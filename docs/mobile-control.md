@@ -2109,10 +2109,12 @@ signal cannot be closed, only kept that narrow.
   `launchd_sim` has been seen, then every 2 s. It saves the members (PID and start time) in
   `lease-tree.json`, so that a process which outlives `launchd_sim` is still found after it
   has been reparented.
-- The sampling thread publishes each inventory's observation to the supervision loop before
-  saving changes to the tree. Seeing `launchd_sim` counts toward the startup window even if
-  the save stalls. An inventory is bounded at 10 s. Neither inventory collection nor saving
-  the tree holds the snapshot lock, so deadline, fence and signal checks continue.
+- The sampling thread publishes the first sighting of `launchd_sim` immediately, so it counts
+  toward the startup window even if the save stalls. A later inventory can trigger teardown
+  because `launchd_sim` disappeared only after its tree changes are saved. That gives recovery
+  the identities of any newly discovered members if the supervisor crashes during teardown.
+  An inventory is bounded at 10 s. The snapshot lock stays available during inventory and
+  saving, so deadline, fence and signal checks continue.
 - Only then does it boot the simulator, with `simctl --set <device set> boot <udid>`. The boot
   may take up to 120 s and the deadline is checked throughout. `simctl` output goes to
   `simulator.log`. The runner never boots a leased simulator and never uses `bootstatus -b`.
@@ -2400,7 +2402,8 @@ that outlives its parent, a shutdown command that fails (with a bystander that o
 the device left alone), a simulator that stops by itself, a refused boot, an interrupted boot
 that completes late, a device that stays `Booting` longer than the settling period, a booted
 simulator whose tree is never observed, an inventory or tree save stalled across a fence,
-a first tree save stalled across the startup cutoff,
+a first tree save stalled across the startup cutoff after the watch read an empty snapshot,
+a root disappearance whose tree save stalls before a supervisor crash,
 a foreign, occupied or unreported device refused before anything spawns, a command killed at
 its limit with its pipe still open, and a signal refused for a PID with another start time.
 

@@ -323,7 +323,8 @@ impl Tree {
     /// started since the last one, and forgets recorded ones that are positively gone.
     /// Returns whether any member is present, and whether the record changed.
     pub fn observe(&mut self, processes: &[Process], excluded: Option<i32>) -> (bool, bool) {
-        let (before, was_observed) = (self.seen.clone(), self.observed);
+        let (before, was_observed, was_truncated) =
+            (self.seen.clone(), self.observed, self.truncated);
         let current = members(processes, &self.device, &self.seen, excluded);
         self.seen.retain(|pid, started| {
             current
@@ -340,7 +341,7 @@ impl Tree {
         }
         (
             !current.is_empty(),
-            before != self.seen || was_observed != self.observed,
+            before != self.seen || was_observed != self.observed || was_truncated != self.truncated,
         )
     }
     /// Every member present in this inventory, with the start time that identifies it.
@@ -568,10 +569,14 @@ mod tests {
             2,
             "launchd_sim /s/1/device-set/AB/data/boot.plist",
         )];
-        for pid in 0..MEMBER_LIMIT as i32 + 5 {
+        for pid in 0..MEMBER_LIMIT as i32 - 1 {
             processes.push(process(10 + pid, 2, 2, "child"));
         }
-        tree.observe(&processes, None);
+        assert_eq!(tree.observe(&processes, None), (true, true));
+        assert!(!tree.truncated);
+        // Crossing the limit changes the record even when the stored PIDs stay the same.
+        processes.push(process(10 + MEMBER_LIMIT as i32, 2, 2, "child"));
+        assert_eq!(tree.observe(&processes, None), (true, true));
         assert!(tree.truncated);
         assert_eq!(tree.seen.len(), MEMBER_LIMIT);
     }
