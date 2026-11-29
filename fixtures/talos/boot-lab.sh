@@ -96,6 +96,8 @@ version_is() {
 cat >"$lab/sans.yaml" <<'YAML'
 machine:
   certSANs: [127.0.0.1]
+  install:
+    extraKernelArgs: [console=ttyS0]
 YAML
 "$old_ctl" gen config disposable-talos "https://10.0.2.15:6443" \
   --install-disk /dev/vda --install-image "$baseline_image" \
@@ -150,7 +152,12 @@ talos apply-config --mode=no-reboot --file "$cfg/controlplane.yaml"
 
 talos rollback
 client_version="$old_version"
-wait_for 18 "rollback boot to $old_version" version_is "$old_version"
+# The extension's pre-shutdown hook alone can take up to 5m10s.
+if ! wait_for 90 "rollback boot to $old_version" version_is "$old_version"; then
+  talos version --short || true
+  talos logs machined --tail 80 || true
+  exit 1
+fi
 talos version --short
 talos get extensions
 exit "$probe_failed"

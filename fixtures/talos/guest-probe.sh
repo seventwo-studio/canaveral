@@ -13,8 +13,9 @@ as_daemon() {
 
 test -S "/host$socket"
 test "$(stat -c '%a:%u:%g' "/host$socket")" = '660:0:10003'
-for suffix in ro admin; do
-  test "$(stat -c '%a:%u' "/host$socket-$suffix")" = '600:0'
+for restricted_socket in /run/libvirt/virtqemud-sock-ro /run/libvirt/virtqemud-admin-sock; do
+  test -S "/host$restricted_socket"
+  test "$(stat -c '%a:%u' "/host$restricted_socket")" = '600:0'
 done
 as_daemon list --all
 if denied="$(chroot --userspec=10001:10001 --groups=10002 /host /usr/local/bin/virsh -c "$uri" list --all 2>&1)"; then
