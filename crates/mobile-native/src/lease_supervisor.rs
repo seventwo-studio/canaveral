@@ -235,6 +235,10 @@ fn save(dir: &Path, name: &str, value: &Value) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)?;
     file.write_all(serde_json::to_string(value)?.as_bytes())?;
+    #[cfg(test)]
+    if name == TREE {
+        tests::before_tree_sync(dir);
+    }
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, dir.join(name))?;
@@ -495,8 +499,10 @@ pub struct Simulator {
     log: Option<File>,
     /// Shared by the sampler and the stop path to serialize durable tree records.
     tree: Arc<Mutex<Tree>>,
-    /// What the sampling thread last recorded. The supervision loop only reads it.
+    /// What the sampling thread last observed. The supervision loop only reads it.
     sampled: Arc<Mutex<Sampled>>,
+    #[cfg(test)]
+    watching: Option<std::sync::mpsc::Sender<tests::WatchProgress>>,
     /// Set when the stop begins: from then on only the stopping thread takes inventories.
     halted: Arc<AtomicBool>,
     inventory: Arc<dyn Fn() -> Result<Vec<Process>> + Send + Sync>,
@@ -536,17 +542,21 @@ struct TreeStop {
 fn record(dir: &Path, identity: &Value, tree: &mut Tree, processes: &[Process]) -> Result<()> {
     let (_, changed) = tree.observe(processes, None);
     if changed {
-        let members: Vec<Value> = tree
-            .seen
-            .iter()
-            .map(|(pid, started)| json!([pid, started]))
-            .collect();
-        let value = json!({"version": 1, "machineId": identity["machineId"], "leaseId": identity["leaseId"],
-            "bootId": identity["bootId"], "members": members,
-            "truncated": tree.truncated, "observed": tree.observed});
-        save(dir, TREE, &value)?;
+        save_tree(dir, identity, tree)?;
     }
     Ok(())
+}
+
+fn save_tree(dir: &Path, identity: &Value, tree: &Tree) -> Result<()> {
+    let members: Vec<Value> = tree
+        .seen
+        .iter()
+        .map(|(pid, started)| json!([pid, started]))
+        .collect();
+    let value = json!({"version": 1, "machineId": identity["machineId"], "leaseId": identity["leaseId"],
+        "bootId": identity["bootId"], "members": members,
+        "truncated": tree.truncated, "observed": tree.observed});
+    save(dir, TREE, &value)
 }
 
 impl Simulator {
@@ -591,6 +601,8 @@ impl Simulator {
             log,
             tree: Arc::new(Mutex::new(Tree::new(&device))),
             sampled: Arc::new(Mutex::new(Sampled::default())),
+            #[cfg(test)]
+            watching: None,
             halted: Arc::new(AtomicBool::new(false)),
             inventory: Arc::new(inventory),
             boot: None,
@@ -679,17 +691,24 @@ impl Simulator {
                     if halted.load(Ordering::SeqCst) {
                         break;
                     }
-                    let failed = record(&dir, &identity, &mut tree, &processes).is_err();
+                    let (_, changed) = tree.observe(&processes, None);
                     let rooted = processes
                         .iter()
                         .any(|p| !p.zombie && is_root(&p.command, &tree.device));
                     let observed = tree.observed;
-                    // The watch loop only locks this snapshot. Tree work and fsync can block.
-                    let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                    sampled.samples += 1;
-                    sampled.rooted = rooted;
-                    sampled.observed = observed;
-                    sampled.failed |= failed;
+                    // Publish the observation before a save can stall across the startup cutoff.
+                    {
+                        let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
+                        sampled.samples += 1;
+                        sampled.rooted = rooted;
+                        sampled.observed = observed;
+                    }
+                    if changed && save_tree(&dir, &identity, &tree).is_err() {
+                        sampled
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .failed = true;
+                    }
                     if observed {
                         pause = SAMPLE_INTERVAL;
                     }
@@ -1261,6 +1280,10 @@ impl Watch<'_> {
 fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'static str {
     let booted = Instant::now();
     let baseline = simulator.map(|sim| sim.sampled().samples);
+    #[cfg(test)]
+    let mut first_read = simulator
+        .and_then(|sim| sim.watching.as_ref())
+        .zip(baseline);
     loop {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(reason) = state.check(group) {
@@ -1269,7 +1292,17 @@ fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'s
         let Some(sim) = simulator else {
             continue;
         };
-        // This only reads what the sampling thread last recorded. The inventory itself runs
+        #[cfg(test)]
+        if let Some((watching, baseline)) = first_read.take() {
+            let (resume, paused) = std::sync::mpsc::channel();
+            let _ = watching.send(tests::WatchProgress::BeforeFirstSample {
+                booted,
+                baseline,
+                resume,
+            });
+            let _ = paused.recv();
+        }
+        // This only reads what the sampling thread last observed. The inventory itself runs
         // on that thread, so a slow or stalled one never delays the check above.
         let sampled = sim.sampled();
         if sampled.failed {
@@ -1278,15 +1311,22 @@ fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'s
         if Some(sampled.samples) == baseline {
             continue;
         }
+        let startup_elapsed = booted.elapsed() >= START_WINDOW;
         if sampled.observed {
             // The device's own launchd_sim is gone: the simulator stopped by itself.
             if !sampled.rooted {
                 return "exited";
             }
-        } else if booted.elapsed() >= START_WINDOW {
+        } else if startup_elapsed {
             // CoreSimulator accepted the boot, yet its launchd_sim never appeared in the
             // process table. The stop of such a simulator cannot be proven, so the lease ends.
             return "unobserved";
+        }
+        #[cfg(test)]
+        if startup_elapsed {
+            if let Some(watching) = &sim.watching {
+                let _ = watching.send(tests::WatchProgress::PastStartupWindow);
+            }
         }
     }
 }
@@ -1297,6 +1337,26 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::sync::OnceLock;
+
+    pub(super) enum WatchProgress {
+        BeforeFirstSample {
+            booted: Instant,
+            baseline: u64,
+            resume: mpsc::Sender<()>,
+        },
+        PastStartupWindow,
+    }
+
+    type SavePause = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    static TREE_SAVE_PAUSES: Mutex<BTreeMap<PathBuf, SavePause>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn before_tree_sync(dir: &Path) {
+        let pause = TREE_SAVE_PAUSES.lock().unwrap().remove(dir);
+        if let Some((entered, release)) = pause {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+    }
     const MACHINE: &str = "11111111-1111-4111-8111-111111111111";
     const LEASE: &str = "22222222-2222-4222-8222-222222222222";
     const BOOT: &str = "33333333-3333-4333-8333-333333333333";
@@ -2062,14 +2122,63 @@ esac
 
     #[test]
     fn a_stalled_tree_record_never_delays_the_fence() {
-        let stand = simulated("stalled-record", IOS_BOOT, GRACEFUL);
-        let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
-        let tree = Arc::clone(&prepared.simulator.as_ref().unwrap().tree);
+        let stand = simulated("stalled-record", ":", GRACEFUL);
+        let (worker, release, _progress) = pause_first_tree_save(&stand);
+        fence_while_paused(stand, worker, || release.send(()).unwrap());
+    }
+
+    #[test]
+    fn a_tree_observed_before_the_startup_cutoff_counts_while_its_save_is_stalled() {
+        let stand = simulated("stalled-startup-record", ":", GRACEFUL);
+        let (worker, release, progress) = pause_first_tree_save(&stand);
+        let passed_cutoff = matches!(
+            progress.recv_timeout(Duration::from_secs(10)),
+            Ok(WatchProgress::PastStartupWindow)
+        );
+        fence_while_paused(stand, worker, || release.send(()).unwrap());
+        assert!(passed_cutoff, "the watch never passed the startup cutoff");
+    }
+
+    /// Boot succeeds before the root appears. Leave an empty post-boot sample, then hold
+    /// the first changed-tree write before it is synced.
+    fn pause_first_tree_save(
+        stand: &Stand,
+    ) -> (
+        std::thread::JoinHandle<i32>,
+        mpsc::Sender<()>,
+        mpsc::Receiver<WatchProgress>,
+    ) {
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let sampled = Arc::clone(&sim.sampled);
+        let (watching, progress) = mpsc::channel();
+        sim.watching = Some(watching);
+        let (entered, waiting) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        TREE_SAVE_PAUSES
+            .lock()
+            .unwrap()
+            .insert(stand.dir.clone(), (entered, paused));
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
-        wait_for_recorded_tree(&stand);
-        // Hold the lock that the sampler keeps while persisting a changed tree.
-        let writing = tree.lock().unwrap();
-        fence_while_paused(stand, worker, || drop(writing));
+        let WatchProgress::BeforeFirstSample {
+            booted,
+            baseline,
+            resume,
+        } = progress.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("expected the watch to start");
+        };
+        until("an empty inventory after boot", 10, || {
+            let sampled = sampled.lock().unwrap();
+            sampled.samples > baseline && !sampled.observed
+        });
+        stand.appear();
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(booted.elapsed() < START_WINDOW);
+        assert!(!stand.dir.join(TREE).exists(), "the save is still pending");
+        // The watch must read the snapshot before its next authorization check.
+        resume.send(()).unwrap();
+        (worker, release, progress)
     }
 
     #[test]
