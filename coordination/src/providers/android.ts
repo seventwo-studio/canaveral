@@ -869,8 +869,8 @@ export class AndroidProvider extends MobileProvider {
     return { startedAt: launch.startedAt, identity: digest(launch) };
   }
   /** cleanupCheck is the assignment authority under which an early-cancelled recorder may be stopped. */
-  openVideo(machine: RecordValue, image: RecordValue, folder: string, options: AndroidVideoOptions, check: Authorized, cleanupCheck?: Authorized): Promise<NativePipe> {
-    return openAndroidVideo(this, machine, image, folder, options, check, cleanupCheck);
+  openVideo(machine: RecordValue, image: RecordValue, folder: string, options: AndroidVideoOptions, check: Authorized, cleanupCheck?: Authorized, beforeDispatch?: () => Promise<void>): Promise<NativePipe> {
+    return openAndroidVideo(this, machine, image, folder, options, check, cleanupCheck, beforeDispatch);
   }
   override async control(machine: RecordValue, image: RecordValue, folder: string, input: DeviceRequest): Promise<RecordValue> {
     this.executionAllowed(machine);

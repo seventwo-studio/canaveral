@@ -12,7 +12,7 @@ export interface IosVideoOptions { durationSeconds: number; bitRate: number; fps
  * A finite-duration timer stops this retained process; the caller must still close on cancellation.
  * Upstream: https://github.com/meta/idb/blob/main/idb/cli/commands/video.py
  */
-export async function openIosVideo(provider: IosProvider, machine: RecordValue, image: RecordValue, _folder: string, options: IosVideoOptions, check: Authorized): Promise<NativePipe> {
+export async function openIosVideo(provider: IosProvider, machine: RecordValue, image: RecordValue, _folder: string, options: IosVideoOptions, check: Authorized, beforeDispatch?: () => Promise<void>): Promise<NativePipe> {
   // Everything before idb is spawned only validates and reads: a refusal here, including
   // authorization that ended meanwhile, provably started no capture and is marked as such.
   const preflight = async () => {
@@ -21,6 +21,8 @@ export async function openIosVideo(provider: IosProvider, machine: RecordValue, 
     if (!provider.transport?.pipe) unsupported("Native iOS video pipe transport is not configured.");
     const ready = await provider.ready(machine, image);
     await authorized(check);
+    await beforeDispatch?.();
+    if (beforeDispatch) await authorized(check);
     return ready;
   };
   const udid = await preflight().catch(error => { throw markCaptureNotRunning(error); });

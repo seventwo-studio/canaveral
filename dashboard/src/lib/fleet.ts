@@ -17,6 +17,10 @@ export function matchesMachineState(
   return stateFilter(machineStatus(machine)) === filter;
 }
 export function hostIssue(host: Host): string | null {
+  if (host.captureRecovery)
+    return host.captureRecovery.state === "awaiting_report"
+      ? "Awaiting capture report"
+      : "Capture needs recovery";
   if (host.maintenance?.phase === "draining")
     return host.online ? "Maintenance" : "Offline · Maintenance";
   if (!host.online) return "Offline";

@@ -88,7 +88,10 @@ Administrator account sessions can also authorize inventory and lifecycle paths.
 | `POST /v1/auth/login` | Verify username/password and issue an expiring session |
 | `POST /v1/auth/logout` | Revoke the presented session |
 | `POST /v1/hosts/enroll` | Register UUID, credential and capacity/template offer |
-| `POST /v1/hosts/{id}/heartbeat` | Update offer and owned machine reports; receive assignments |
+| `POST /v1/hosts/{id}/heartbeat` | Update offer and owned machine reports; receive assignments and capture recovery challenge |
+| `POST /v1/hosts/{id}/capture-recovery/clear` | Administrator action to clear a capture recovery mark, pending a clean runner report |
+| `POST /v1/hosts/{id}/video-sessions/{id}/dispatch` | Authorize native capture after preflight with the assigned host credential and capture generation |
+| `POST /v1/hosts/{id}/video-sessions/{id}/finish` | Accept assigned host cleanup proof or stage a journaled recording finish for broker acceptance |
 | `GET /v1/hosts/{host}/maintenance` | Read current or latest drain status |
 | `POST /v1/hosts/{host}/maintenance` | Begin a drain with id and optional reason |
 | `POST /v1/hosts/{host}/maintenance/{drainId}/resume` | Resume the drain with a requestId |
@@ -113,6 +116,19 @@ Administrator account sessions can also authorize inventory and lifecycle paths.
 Creation fields are `id`, `name`, `templateId`, optional resource overrides (`cpu`, `memoryMiB`, `diskGiB`), and optional `templateRevision`/`arch`/`hostId`. Defaults come from the selected template and are pinned on first creation. Choose a revision explicitly when multiple revisions can be placed. The returned machine includes its pinned template definition, host and desired/observed state. A heartbeat sends `offer` plus `reports`, a map from assignment UUID to `state`, optional `detail` and preparation receipt state. A host cannot report another host's assignment. The API never returns host or guest-preparation credential hashes.
 
 Each host response includes `reserved` with `cpu`, `memoryMiB` and `diskGiB`, calculated from the same admission rules used by the scheduler. These are configured reservations, not live hypervisor utilization. The [optional dashboard](dashboard.md) uses a separate authenticated gateway; the orchestrator's direct browser-origin rejection remains in force.
+
+Host inventory includes `captureRecovery` when capture is blocked. It lists the
+recovery ID, state (`needs_recovery` or `awaiting_report`), time of the mark and
+affected journal or session IDs and reasons. An operator clear takes `{recoveryId}` and
+returns `{captureRecovery}`, with the operator identity and time when it awaits
+confirmation. A repeat clear of the same ID leaves later marks in place. The runner sends `captureJournals` on its authenticated
+heartbeat and echoes an optional confirmation challenge from `captureRecovery`
+in the reply. All capture dispatch and finish requests identify the immutable
+session generation. A successful recording first stages its saved cleanup
+proof with `{generation, cleaned: true, prepareFinish: true}`; the broker
+commits cleanup when authorizing the finish control. See the
+[capture recovery schema](../canaveral/schemas/capture-recovery.schema.json)
+and the [operator procedure](mobile-control.md#live-capture-reservations-and-cleanup-proof).
 
 Persist the controller database, credentials, host identities and template disks separately from disposable processes. Back up the SQLite database consistently with normal SQLite backup tooling. A fresh database is a new controller, not a discovery/import of arbitrary existing VMs. Do not point multiple controllers at the same host state or restore only the database while reusing conflicting identities.
 

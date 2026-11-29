@@ -22,9 +22,10 @@ export function captureConflict(other: 'live' | 'record'): ServiceError {
     ? new ServiceError('A live view still holds this device. Retry recording after the view ends and cleanup is confirmed.', 409, { code: 'device_live_view_active' })
     : new ServiceError('A recording still holds this device. Retry the live view after the recording ends and cleanup is confirmed.', 409, { code: 'device_recording_active' });
 }
-export function captureJournalRefusal(): ServiceError {
-  return new ServiceError('Capture is disabled on this host until an operator resolves its capture journals and restarts the runner.', 409,
-    { code: 'capture_journal_uncertain', retryable: false });
+export { captureJournalRefusal } from './errors.ts';
+export function captureCleanupUnproven(): ServiceError {
+  return new ServiceError('Cleanup of an earlier capture of this device is unproven.', 409,
+    { code: 'capture_cleanup_unproven', retryable: false });
 }
 export const MAX_LIVE_INIT_BYTES = 1_048_576, MAX_LIVE_SEGMENT_BYTES = 8 * 1_048_576, MAX_LIVE_MOOF_BYTES = 1_048_576;
 /** Why the host ended a stream it was still serving. A host whose own authority ended sends

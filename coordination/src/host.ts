@@ -1,12 +1,12 @@
 import { GuestHelperAccess } from "./control/sessions.ts";
 import { appArtifactSource } from './app-artifact-source.ts';
-import { captureNotRunning, markNotStaged } from './providers/mobile.ts';
+import { captureNotRunning, markCaptureNotRunning, markNotStaged } from './providers/mobile.ts';
 import type { WarmAuthorization } from './providers/mobile.ts';
 import { IOS_LEASE_ISOLATION } from './providers/ios.ts';
 import { serveMobileVideo } from './mobile-video.ts';
 import { LiveCaptureHub, LiveCaptureRefused } from './live-capture.ts';
 import type { LiveCaptureSource } from './live-capture.ts';
-import { LIVE_FPS, captureConflict, captureJournalRefusal } from './mobile-live.ts';
+import { LIVE_FPS, captureConflict, captureJournalRefusal, captureCleanupUnproven } from './mobile-live.ts';
 import { CaptureJournals } from './capture-journals.ts';
 import type { GuestHelperBinding } from "./control/session-protocol.ts";
 import type { OwnedGuestAuthority } from "./providers/apple-binding.ts";
@@ -114,7 +114,7 @@ interface Runtime extends NativeProvider {
   operate?(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue, authorized?: () => boolean, handler?: (request: import('./providers/mobile.ts').DeviceRequest) => Promise<RecordValue>): Promise<RecordValue>;
   installArtifact?(machine: RecordValue, image: RecordValue, folder: string, source: import('./providers/mobile.ts').Download, sha256: string, authorized: () => boolean): Promise<RecordValue>;
   inspectInstall?(machine: RecordValue, image: RecordValue, args: RecordValue): Promise<RecordValue>;
-  openVideo?(machine: RecordValue, image: RecordValue, folder: string, options: { fps: number; durationSeconds: number; bitRate: number }, authorized: () => boolean, cleanupAuthorized?: () => boolean): Promise<import('./providers/mobile.ts').NativePipe>;
+  openVideo?(machine: RecordValue, image: RecordValue, folder: string, options: { fps: number; durationSeconds: number; bitRate: number }, authorized: () => boolean, cleanupAuthorized?: () => boolean, beforeDispatch?: () => Promise<void>): Promise<import('./providers/mobile.ts').NativePipe>;
   pipe?(argv: readonly string[]): Promise<import('./providers/mobile.ts').NativePipe>;
   /** Installs one lease tunnel mapping. Throws TunnelMappingError once a mapping may exist; any other error means none was installed. */
   openTunnel?(machine: RecordValue, image: RecordValue, folder: string, spec: TunnelSpec, authorized: () => boolean, onConnection: (socket: import('node:net').Socket) => void): Promise<TunnelEndpoint>;
@@ -220,7 +220,10 @@ export function hostTransport(config: HostConfig): HostTransport {
           try {
             if ((response.statusCode ?? 500) >= 300 && (response.statusCode ?? 500) < 400) throw new ServiceError("Host controller redirects are refused.", 409);
             const value = object(JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown);
-            if ((response.statusCode ?? 500) >= 400) throw new ServiceError(typeof value.error === "string" ? value.error.slice(0, 1000) : "Host controller request failed.", response.statusCode, { retryable: false, ...(value.outcome === "unknown" ? { outcome: "unknown" } : {}) });
+            if ((response.statusCode ?? 500) >= 400) throw new ServiceError(typeof value.error === "string" ? value.error.slice(0, 1000) : "Host controller request failed.", response.statusCode, {
+              retryable: false, ...(value.outcome === "unknown" ? { outcome: "unknown" } : {}),
+              ...(value.code === "capture_journal_uncertain" ? { code: value.code } : {}),
+            });
             finish(undefined, value);
           } catch (error) { finish(error instanceof ServiceError ? error : unknownOutcome("Invalid controller reply; retain local intent.")); }
         });
@@ -414,6 +417,29 @@ export class HostRunner {
   private readonly liveAttempts = new Set<string>();
   private readonly liveAuthority = new Map<string, { at: number; value: boolean }>();
   private readonly captureJournals: CaptureJournals;
+  private captureTraffic: Promise<unknown> = Promise.resolve();
+  private captureRecoveryChallenge: string | undefined;
+
+  /** A heartbeat cannot describe a snapshot taken before an attachment or dispatch the
+   * controller has already accepted. Serialize their bounded requests with capture reports. */
+  private orderCaptureTraffic<T>(send: () => Promise<T>): Promise<T> {
+    const pending = this.captureTraffic.then(send);
+    this.captureTraffic = pending.catch(() => {});
+    return pending;
+  }
+  private async authorizeCaptureDispatch(capture: { id: string; generation: string }, authorized: () => boolean): Promise<void> {
+    await this.orderCaptureTraffic(async () => {
+      const identity = this.identity!;
+      this.captureJournals.scan();
+      this.captureJournals.requireReady();
+      if (!authorized()) throw new ServiceError('Capture authorization ended before dispatch.', 410);
+      const response = await this.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${capture.id}/dispatch`,
+        { generation: capture.generation }, identity.credential, this.stopController.signal);
+      if (response.authorized !== true || !authorized()) throw new ServiceError('Capture authorization ended before dispatch.', 410);
+      this.captureJournals.scan();
+      this.captureJournals.requireReady();
+    });
+  }
   private readonly captureRefusalAttempts = new Set<string>();
   private readonly videoReceipts = new Map<string, Promise<void>>();
   private liveCaptures: LiveCaptureHub | undefined;
@@ -836,7 +862,8 @@ export class HostRunner {
     for (const field of ["leaseProtocol", "leaseImages", "leaseTunnelProtocol", "warmPool"]) delete offer[field];
     return offer;
   }
-  async poll(): Promise<void> {
+  async poll(): Promise<void> { return this.orderCaptureTraffic(() => this.pollOrdered()); }
+  private async pollOrdered(): Promise<void> {
     if (!this.identity) throw new ServiceError("Host is not connected.", 409);
     this.captureJournals.scan();
     const sentReports = new Map(this.reports), deviceReports = firstReport(this.deviceReports, true), inferenceReports = Object.keys(deviceReports).length ? {} : firstReport(this.inferenceReports), imageReports = firstReport(this.imageReports), baselineReports = firstReport(this.baselineReports, true);
@@ -855,10 +882,18 @@ export class HostRunner {
     this.maintenanceProof = undefined;
     const upkeep = this.upkeepReport(), hostOperationReports = upkeep ? Object.fromEntries([...this.hostOperationReports].slice(0, 16)) : {};
     const reportedBusy = upkeep ? upkeep.busy as string[] : [];
-    const body = { offer, reports: Object.fromEntries(sentReports), deviceReports, inferenceReports, imageReports, installedImages: (this.config.templates as RecordValue[]).map(normalizeTemplate), health: this.captureHealth(), maintenance: { version: 1, ...(proof ? { proof } : {}) }, ...(this.resourceSample ? { resources: this.resourceSample } : {}),
+    const body = { offer, reports: Object.fromEntries(sentReports), deviceReports, inferenceReports, imageReports, installedImages: (this.config.templates as RecordValue[]).map(normalizeTemplate), health: this.captureHealth(), captureJournals: this.captureJournals.report(this.captureRecoveryChallenge), maintenance: { version: 1, ...(proof ? { proof } : {}) }, ...(this.resourceSample ? { resources: this.resourceSample } : {}),
       ...(this.pressureReport ? { pressure: this.pressureReport } : {}), ...(upkeep ? { upkeep, hostOperationReports } : {}), ...(this.baselines ? { baselines: this.baselines, baselineReports } : {}) };
-    if (proof && Buffer.byteLength(JSON.stringify(body)) > MAX_HOST_MESSAGE) delete body.maintenance.proof;
+    if (Buffer.byteLength(JSON.stringify(body)) > MAX_HOST_MESSAGE) {
+      delete body.maintenance.proof;
+      if (Buffer.byteLength(JSON.stringify(body)) > MAX_HOST_MESSAGE) {
+        body.captureJournals.entries = [];
+        body.captureJournals.issues = [{ id: 'journal-inventory', reason: 'Capture journal report exceeds the heartbeat size limit.' }];
+      }
+    }
     const response = await this.transport.request("POST", `/v1/hosts/${this.identity.id}/heartbeat`, body, this.identity.credential, this.stopController.signal);
+    const recovery = object(response.captureRecovery ?? {});
+    this.captureRecoveryChallenge = typeof recovery.challenge === "string" ? recovery.challenge : undefined;
     const machines = records(response.machines, "machines");
     if (new Set(machines.map(m => identifier(m.id))).size !== machines.length) throw new ServiceError("Duplicate host assignments.", 409);
     // Validate the complete response before replacing current authorization.
@@ -1417,9 +1452,9 @@ export class HostRunner {
     const livePending = this.unprovenCapture('live', machineId, captureId);
     if (this.captureJournals.blocked) return captureJournalRefusal();
     if (recordingPending) return captureConflict('record');
-    if (livePending) return captureConflict('live');
+    if (livePending) return captureCleanupUnproven();
   }
-  private liveSource(machine: RecordValue): LiveCaptureSource | undefined {
+  private liveSource(machine: RecordValue, capture: { id: string; generation: string }): LiveCaptureSource | undefined {
     const { runtime, image, folder } = this.context(machine), encoder = runtime.config?.videoEncoder;
     // iOS is opt-in per host: idb's stop is unconfirmed on some installations, and there every
     // ended view would leave a capture that only an administrator can abandon.
@@ -1436,7 +1471,11 @@ export class HostRunner {
         if (!record || !lease || lease.id !== leaseId || lease.state !== 'ready' || record.retired || this.guard.allowed(machineId)) return undefined;
         return { cause: 'fence', leaseId, leaseRevision: Number(lease.revision) };
       },
-      openSource: (options, authorized) => runtime.openVideo!(machine, image, folder, options, authorized, () => this.machineAuthorized(String(machine.id)) && sameAssignment()),
+      openSource: async (options, authorized) => {
+        const dispatch = () => this.authorizeCaptureDispatch(capture, authorized);
+        await dispatch().catch(error => { throw markCaptureNotRunning(error); });
+        return runtime.openVideo!(machine, image, folder, options, authorized, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
+      },
       openEncoder: argv => runtime.pipe!(argv) };
   }
   private async runLiveView(job: RecordValue, context: HostWorkContext): Promise<void> {
@@ -1467,7 +1506,7 @@ export class HostRunner {
         if (!ownerAuthorized()) throw new ServiceError('Live view rejected.', 404);
         const saved = this.liveHub.options.load(capture.id, capture.machineId, capture.generation);
         if (job.captureHostAttached === true && !saved) return;
-        source = this.liveSource(machine);
+        source = this.liveSource(machine, capture);
         // The hub checks its live reservation synchronously even if this queue snapshot
         // was cached before a recording reached native dispatch.
         const conflict = this.liveAdmissionRefusal(capture.machineId, capture.id);
@@ -1475,7 +1514,7 @@ export class HostRunner {
         handle = this.liveHub.acquire(capture, source);
       } catch (error) {
         if (this.captureJournals.blocked) { await this.refuseQueuedCapture('live', job, context); return; }
-        if (error instanceof ServiceError && ['device_recording_active', 'device_live_view_active', 'not_found'].includes(error.code)) {
+        if (error instanceof ServiceError && ['device_recording_active', 'capture_cleanup_unproven', 'not_found'].includes(error.code)) {
           // Attaching this refused view starts nothing, but the broker still expects a
           // receipt for its capture. Never overwrite evidence from an earlier attempt.
           const saved = this.liveHub.options.load(capture.id, capture.machineId, capture.generation);
@@ -1486,8 +1525,8 @@ export class HostRunner {
           refusal = error;
         } else if (!(error instanceof LiveCaptureRefused) || !error.journaled) return;
       }
-      channel = await SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/live-views/${id}/${generation}`, identity.credential,
-        { authorized, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) });
+      channel = await this.orderCaptureTraffic(() => SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/live-views/${id}/${generation}`, identity.credential,
+        { authorized, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }));
       recheckAdmission();
       const ready = await channel.receive(30), stream = channel;
       recheckAdmission();
@@ -1734,8 +1773,8 @@ export class HostRunner {
       throw error;
     }
     try {
-      channel = await SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/video-sessions/${identifier(job.id)}/${identifier(job.generation)}`, identity.credential,
-        { authorized: () => !context.signal.aborted && context.authorized(), ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) });
+      channel = await this.orderCaptureTraffic(() => SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/video-sessions/${identifier(job.id)}/${identifier(job.generation)}`, identity.credential,
+        { authorized: () => !context.signal.aborted && context.authorized(), ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }));
       const ready = await channel.receive(30);
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== job.id || ready.generation !== job.generation || ready.capability !== 'video') throw unknownOutcome('Video peers did not attach.');
       this.captureJournals.scan();
@@ -1758,14 +1797,25 @@ export class HostRunner {
       release = this.liveHub.reserveRecording(machineId);
       // Record native dispatch intent before opening the source.
       this.captureJournals.save('video', recordingId, { generation: job.generation, machineId, state: 'started' });
+      const dispatch = () => this.authorizeCaptureDispatch({ id: recordingId, generation }, live);
+      await dispatch();
       captureStarted = true;
-      const source = await runtime.openVideo(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment());
-      await serveMobileVideo(recording, source, argv => runtime.pipe!(argv), encoder, options, live, (positive, parts) => { cleaned = positive; hostCleaned = parts.encoder; });
+      const source = await runtime.openVideo(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
+      await serveMobileVideo(recording, source, argv => runtime.pipe!(argv), encoder, options, live,
+        (positive, parts) => { cleaned = positive; hostCleaned = parts.encoder; },
+        () => this.orderCaptureTraffic(async () => {
+          this.captureJournals.save('video', recordingId, { generation, machineId, state: 'finished', cleaned: true });
+          const response = await this.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${recordingId}/finish`,
+            { generation, cleaned: true, prepareFinish: true }, identity.credential, this.stopController.signal);
+          if (response.prepared !== true) throw unknownOutcome('The controller did not accept the recording finish proof.');
+          this.captureJournals.scan();
+          this.captureJournals.requireReady();
+        }));
       ackReceived = true;
       cleaned = true;
     } catch (error) {
       if (!captureStarted || captureNotRunning(error)) cleaned = true;
-      const refusal = error instanceof ServiceError && ['device_live_view_active', 'device_recording_active'].includes(error.code);
+      const refusal = error instanceof ServiceError && ['device_live_view_active', 'device_recording_active', 'capture_journal_uncertain'].includes(error.code);
       try {
         if (channel && this.captureJournals.blocked) await this.sendCaptureRefusal(channel, captureJournalRefusal());
         else if (channel && refusal) await this.sendCaptureRefusal(channel, error);

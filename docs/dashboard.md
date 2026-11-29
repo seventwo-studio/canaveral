@@ -786,7 +786,7 @@ Refusals a page should expect when opening: 404 for an unowned device or for
 another account's device when the viewer lacks administrator access, 409 for a
 leased or stopped device or a host without capacity for the capture, 409
 `device_recording_active` while a recording holds the same device, including
-while its cleanup is unproven, 409 `capture_cleanup_pending` (retryable) while
+while its cleanup is unproven, 409 `capture_journal_uncertain` (non-retryable) while the host needs operator recovery, and 409 `capture_cleanup_pending` (retryable) while
 an earlier live capture of the device is still being cleaned up, 409
 `capture_cleanup_unproven` (not retryable) once that
 cleanup was not reported within a minute or was abandoned, 409

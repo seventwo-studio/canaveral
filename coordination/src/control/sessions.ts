@@ -12,6 +12,7 @@ import { ConsumerIdentities, identifier } from "../consumers.ts";
 import { RunnerEnrollment } from "../enrollment.ts";
 import type { Binding } from "../enrollment.ts";
 import { LinuxLeases } from "../linux-leases.ts";
+import { captureJournalRefusal } from "../mobile-live.ts";
 import { secret, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import type { ControlModule, ControlOptions, ControlRequest, ControlResponse } from "./contracts.ts";
@@ -299,6 +300,7 @@ interface Pair {
   view: { id: string; generation: string; capability: RelayCapability; direction?: string }; peers: Partial<Record<SessionSide, SocketPeer>>; started: Promise<void>; start(): void; closed: boolean;
   /** Video: the host's finish was relayed, so the consumer may acknowledge it. */
   finished?: boolean;
+  recoveryReported?: boolean;
   /** Tunnel pairs only. */
   gate?: TunnelGate;
 }
@@ -466,9 +468,16 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
     pairs.delete(pair.view.id + ":" + pair.view.generation);
     void client.request({ type: `${prefix}.disconnect`, sessionId: pair.view.id, generation: pair.view.generation }).catch(() => {});
   };
-  const authorized = async (pair: Pair, ready = false): Promise<boolean> => {
-    const result = await client.request({ type: `${prefix}.authorized`, sessionId: pair.view.id, generation: pair.view.generation, ready }) as { authorized?: boolean };
+  const authorized = async (pair: Pair, ready = false, finish = false): Promise<boolean> => {
+    const result = await client.request({ type: `${prefix}.authorized`, sessionId: pair.view.id, generation: pair.view.generation, ready, ...(finish ? { finish: true } : {}) }) as { authorized?: boolean };
     return result?.authorized === true;
+  };
+  const reportRecovery = async (pair: Pair, error: unknown): Promise<void> => {
+    if (pair.recoveryReported || !(error instanceof ServiceError) || error.code !== 'capture_journal_uncertain') return;
+    pair.recoveryReported = true;
+    await pair.peers.consumer?.send(Buffer.from(JSON.stringify({
+      type: 'error', code: error.code, message: captureJournalRefusal().message, outcome: 'unknown',
+    }))).catch(() => {});
   };
   // The monitor shares the controller client's pending-request budget with HTTP traffic.
   // It runs a bounded number of checks at once, and a busy or briefly unavailable
@@ -524,7 +533,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         try { if (pair.gate ? performance.now() - pair.gate.checked < TUNNEL_AUTHORITY_MS - 50 || await attempt(pair) : await authorized(pair)) failures.delete(pair); else disconnect(pair); }
         catch (error) {
           const count = (failures.get(pair) ?? 0) + 1;
-          if (!transient(error) || count >= MONITOR_TRANSIENT_LIMIT) disconnect(pair); else failures.set(pair, count);
+          if (!transient(error) || count >= MONITOR_TRANSIENT_LIMIT) { await reportRecovery(pair, error); disconnect(pair); } else failures.set(pair, count);
         }
       }
     };
@@ -584,21 +593,23 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
           // Only the listening side of a tunnel opens streams: the runner for a reverse tunnel (the
           // device connected), the lease holder for a forward tunnel. The other side never initiates.
           if (view.capability === "tunnel" && !(relayed instanceof Uint8Array) && relayed.type === "open" && (view.direction === "reverse") !== (command.side === "host")) throw new ServiceError("Tunnel streams open only from the listening side.", 409);
+          const finishing = view.capability === "video" && command.side === "host" && !(relayed instanceof Uint8Array) && relayed.type === "finish";
           if (pair.gate) await admit(pair, command.side, message.data.byteLength, !(relayed instanceof Uint8Array) && relayed.type === "open");
-          else if (!await authorized(pair, true)) throw new ServiceError("Session authorization ended.", 410);
+          else if (!await authorized(pair, true, finishing)) throw new ServiceError("Session authorization ended.", 410);
           if (pair.closed) throw new ServiceError("Session authorization ended.", 410);
           const other = pair.peers[command.side === "host" ? "consumer" : "host"];
           if (!other) throw new ServiceError("Session peer ended.", 410);
           // Set before relaying, so an acknowledgement can never race the flag.
-          if (view.capability === "video" && command.side === "host" && !(relayed instanceof Uint8Array) && relayed.type === "finish") pair.finished = true;
+          if (finishing) pair.finished = true;
           await other.send(message.data, message.binary ? 2 : 1);
         }
       } catch (error) {
         if (!upgraded && !socket.destroyed) {
           const status = error instanceof ServiceError ? error.status : 503;
           // No backend error, endpoint, token or payload is copied into the response.
-          socket.end(`HTTP/1.1 ${status} Session Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-        }
+          const recovery = error instanceof ServiceError && error.code === 'capture_journal_uncertain' ? 'X-Canaveral-Error: capture_journal_uncertain\r\n' : '';
+          socket.end(`HTTP/1.1 ${status} Session Rejected\r\n${recovery}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+        } else if (pair) await reportRecovery(pair, error);
       } finally {
         if (pair) disconnect(pair);
         else {
@@ -660,7 +671,8 @@ export class SessionConnection implements SessionChannel {
         }
         stream.pause(); if (head.length) stream.unshift(head); resolve(stream);
       });
-      req.once("response", response => { clearTimeout(timer); response.destroy(); reject(new ServiceError("Session upgrade rejected.", response.statusCode ?? 503)); });
+      req.once("response", response => { clearTimeout(timer); response.destroy(); reject(response.statusCode === 409 && response.headers["x-canaveral-error"] === "capture_journal_uncertain"
+        ? captureJournalRefusal() : new ServiceError("Session upgrade rejected.", response.statusCode ?? 503)); });
       req.once("error", () => { clearTimeout(timer); reject(new ServiceError("Session connection failed; no input is automatically replayed.", 503, { retryable: false })); });
       req.end();
     });

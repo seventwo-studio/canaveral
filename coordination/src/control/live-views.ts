@@ -27,6 +27,7 @@ import { owns, requireScope } from './contracts.ts';
 import type { ControlModule, ControlRequest, Principal } from './contracts.ts';
 import { MachineStore, machineDigest, registerMachineHooks } from './machines.ts';
 import { hostAdmissionClosed, requireHostAdmission } from './maintenance.ts';
+import { captureRecoveryBlocked } from './capture-recovery.ts';
 import { HELD_VIDEO_SESSION } from './video-cleanup.ts';
 import { legacyMachineReady, leaseScopedMember, legacySessionLease } from './leases.ts';
 import type { MobileVideoSessions, VideoSessionRow } from './mobile-video-sessions.ts';
@@ -154,6 +155,7 @@ export class MobileLiveViews implements ControlModule {
   private lapse(db: DatabaseSync, r: Row): string | undefined {
     const now = this.store.clock(), capture = this.capture(db, r.capture), m = this.authority(db, r);
     if (typeof m === 'string') return m;
+    if (captureRecoveryBlocked(db, r.host)) return 'capture_journal_uncertain';
     if (!capture || !LIVE.includes(capture.state)) return 'capture_ended';
     if (binding(m) !== capture.binding || m.host !== r.host || capture.host_credential && capture.host_credential !== m.hostCredential) return 'host_unavailable';
     if (r.state !== 'ready' && now >= r.created + ATTACH_SECONDS) return 'attach_timeout';
@@ -194,6 +196,17 @@ export class MobileLiveViews implements ControlModule {
         if (LIVE.includes(r.state)) { this.end(db, r, this.lapse(db, r) ?? 'disconnected'); this.video.refresh(db); }
         return { disconnected: true };
       }
+      if (command.type === 'live-views.attach') {
+        if (command.side === 'host') {
+          if (uuid(command.ownerId) !== r.host) return fail(403);
+          this.machines.authenticateHost(r.host, command.token);
+        } else {
+          const owner = r.lease ?? r.machine, digest = r.lease ? leaseDigest(command.token) : tokenHash(command.token);
+          if (uuid(command.ownerId) !== owner || digest !== r.credential) return fail(403);
+          if (typeof this.authority(db, r) === 'string') return fail(410);
+        }
+      }
+      this.video.requireCaptureHost(db, r.host);
       const reason = LIVE.includes(r.state) ? this.lapse(db, r) : 'ended';
       if (reason && LIVE.includes(r.state)) { this.end(db, r, reason); this.video.refresh(db); }
       if (command.type === 'live-views.authorized') return { authorized: !reason && (!command.ready || r.state === 'ready') };
@@ -210,8 +223,6 @@ export class MobileLiveViews implements ControlModule {
       }
       if (reason) return fail(410);
       if (command.side === 'host') {
-        if (uuid(command.ownerId) !== r.host) return fail(403);
-        this.machines.authenticateHost(r.host, command.token);
         if (r.host_attached) return fail(409);
         db.prepare('UPDATE mobile_live_views SET host_attached=1,state=? WHERE id=?').run(r.consumer_attached ? 'ready' : 'attaching', r.id);
         if (r.consumer_attached) this.started(db, r);
@@ -219,8 +230,7 @@ export class MobileLiveViews implements ControlModule {
         // capture whose host never attached has nothing to clean up.
         db.prepare("UPDATE mobile_video_sessions SET host_attached=1,host_credential=COALESCE(host_credential,?),state='ready' WHERE id=?").run(machineDigest(command.token), r.capture);
       } else {
-        const owner = r.lease ?? r.machine, digest = r.lease ? leaseDigest(command.token) : tokenHash(command.token);
-        if (uuid(command.ownerId) !== owner || digest !== r.credential || r.consumer_attached) return fail(403);
+        if (r.consumer_attached) return fail(403);
         db.prepare('UPDATE mobile_live_views SET consumer_attached=1,state=? WHERE id=?').run(r.host_attached ? 'ready' : 'attaching', r.id);
         if (r.host_attached) this.started(db, r);
       }
@@ -241,7 +251,6 @@ export class MobileLiveViews implements ControlModule {
   /** Joins the device's live capture or admits one in this write transaction. */
   private admit(db: DatabaseSync, id: string, m: Record<string, unknown>, credential: string, ttl: number, lease: { id: string; consumer: string; credential: string; member: string } | null): Row {
     requireHostAdmission(db, String(m.host));
-    this.video.requireCaptureHost(db, String(m.host));
     this.video.requireExclusive(db, String(m.id), 'record');
     this.limits(db, m, credential);
     const running = db.prepare("SELECT * FROM mobile_video_sessions WHERE machine=? AND kind='live' AND state IN ('pending','attaching','ready')").get(String(m.id)) as unknown as VideoSessionRow | undefined;
@@ -274,6 +283,7 @@ export class MobileLiveViews implements ControlModule {
     if (old) { if (old.lease !== lease.id) return fail(404); if (old.member !== member || old.credential !== lease.credential || old.ttl !== ttl) return fail(409); return { body: view(old) }; }
     const { machine } = leaseScopedMember(db, leaseId, req.token, member, 'displayStream', this.store.clock());
     const m = this.target(db, String(machine.id));
+    this.video.requireCaptureHost(db, String(m.host));
     // iOS simulator leases do not exist yet; their live view arrives with them.
     if (String(object(JSON.parse(String(m.template))).os) !== 'android') return fail(409, 'capability_unsupported');
     return { status: 201, body: view(this.admit(db, id, m, lease.credential!, ttl, { id: lease.id, consumer: lease.consumer, credential: lease.credential!, member: String(member) })) };
@@ -294,6 +304,7 @@ export class MobileLiveViews implements ControlModule {
     if (this.leased(db, String(m.id))) return fail(409);
     requireNotPooled(db, String(m.id));
     if (m.owner == null) return fail(404);
+    this.video.requireCaptureHost(db, String(m.host));
     if (!['android', 'ios'].includes(String(object(JSON.parse(String(m.template))).os))) return fail(409, 'capability_unsupported');
     if (m.enabled !== 1 || m.desired !== 'running' || m.observed !== 'running' || this.store.clock() - Number(m.seen) >= 30) return fail(409);
     return { status: 201, body: view(this.admit(db, id, m, hash, ttl, null)) };

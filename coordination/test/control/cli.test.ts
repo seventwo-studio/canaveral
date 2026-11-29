@@ -42,6 +42,14 @@ test("CLI collection defaults and strict parser retain legacy global flag placem
   assert.throws(() => parseCli(["users", "create", "--username", "a", "--request-id", randomUUID(), "--status", "active"], {}));
   await withFixture(async f => { assert.equal((await f.invoke(["users"])).status, 0); assert.equal((await f.invoke(["tokens"])).status, 0); assert.deepEqual(f.calls.map(c => c.path), ["/v1/users", "/v1/auth/tokens"]); });
 });
+test("capture recovery clear sends the host and the inspected recovery UUID", async () => withFixture(async f => {
+  const host = randomUUID(), recoveryId = randomUUID();
+  assert.equal((await f.invoke(["capture-recovery", "clear", host, recoveryId])).status, 0);
+  assert.deepEqual(f.calls.map(({ token: _token, ...call }) => call), [
+    { method: "POST", path: `/v1/hosts/${host}/capture-recovery/clear`, body: { recoveryId } },
+  ]);
+  assert.throws(() => parseCli(["capture-recovery", "clear", host], {}));
+}));
 test("init creates 0600 credentials and refuses overwrite or dangling symlinks", async () => withFixture(async f => {
   const directory = join(f.root, "secrets"); assert.equal((await f.invoke(["init", directory], false)).status, 0);
   const before = await fs.readFile(join(directory, "admin.token"), "utf8"); assert.match(before, /^[A-Za-z0-9_-]{43}\n$/);

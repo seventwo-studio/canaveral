@@ -83,6 +83,7 @@ controller state.
 | `controller_recently_started` | notice | The controller started under 45 seconds ago and some hosts have not reported since | Run `doctor` again after the stated time |
 | `host_offline` | error | No heartbeat for 30 seconds or more | Check the host service and its route; reservations stay held |
 | `host_draining` | notice | The host refuses new placements | `canaveral accept HOST` when it should take work again |
+| `capture_journal_uncertain` | error | Host capture needs recovery or a clean report after a clear | Follow the [capture recovery procedure](mobile-control.md#live-capture-reservations-and-cleanup-proof) |
 | `host_maintenance` | notice | A maintenance drain is active | `canaveral maintenance status HOST`, then resume |
 | `host_checks_failed` | error | Environment checks failed; names up to five failing checks | Repair the prerequisites and request a check run |
 | `host_checks_stale` | warning | The last check result is older than 120 seconds | Request a check run; restart the host service if it does not refresh |

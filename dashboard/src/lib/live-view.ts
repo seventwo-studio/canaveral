@@ -122,7 +122,7 @@ const endings: Record<string, Omit<LiveEnding, "reason">> = {
   },
   capture_journal_uncertain: {
     message:
-      "Capture is disabled on this host until an operator resolves its capture journals and restarts the runner.",
+      "Capture is disabled on this host until an operator verifies capture has stopped and clears host recovery.",
     again: "no",
   },
   session_incomplete: {

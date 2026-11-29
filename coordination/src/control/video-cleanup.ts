@@ -1,5 +1,5 @@
 /** Cleanup evidence for native-video sessions. Shared by video admission, lease accounting
- * and machine deletion; it imports no control module so lifecycle and leases can depend on it.
+ * and machine deletion. The host recovery fence also gates independent stop settlement.
  *
  * A session holds its reservation until the runner reports positive native cleanup
  * (`cleaned=1`). An administrator may instead abandon a disconnected, uncleaned session.
@@ -11,6 +11,7 @@
  * emulator process group and removes its storage; the runner must still report that its own
  * encoder exited (`host_cleaned`). Only both together count as cleanup. */
 import type { DatabaseSync } from 'node:sqlite';
+import { captureRecoveryBlockedSql } from './capture-recovery.ts';
 
 /** Append-only: one administrator decision per session, never edited or removed. */
 export function initializeVideoResolutions(db: DatabaseSync): void {
@@ -25,7 +26,8 @@ const abandoned = ABANDONED_VIDEO_SESSION;
 const removed = `(EXISTS (SELECT 1 FROM machine_deletions d WHERE d.machine=v.machine AND d.state='complete') OR
   EXISTS (SELECT 1 FROM lease_cleanup_members c WHERE c.machine=v.machine AND c.state='complete'))`;
 /** Host-level predicate over alias `v`: the session still holds host capacity and a slot. */
-export const HELD_VIDEO_SESSION = `v.cleaned=0 AND NOT (${abandoned} AND ${removed})`;
+export const UNRESOLVED_VIDEO_RESERVATION = `v.cleaned=0 AND NOT (${abandoned} AND ${removed})`;
+export const HELD_VIDEO_SESSION = `(${UNRESOLVED_VIDEO_RESERVATION} OR v.recovery_held=1)`;
 
 /** Each held session counts until its own cleanup is proven. */
 export const COUNTED_VIDEO_SESSION = HELD_VIDEO_SESSION;
@@ -47,6 +49,7 @@ export function unresolvedVideoSession(db: DatabaseSync, machineId: string): boo
 export function settleLeaseVideoSessions(db: DatabaseSync): void {
   if (!['mobile_video_sessions', 'lease_cleanup_members'].every(name => tableExists(db, name))) return;
   db.prepare(`UPDATE mobile_video_sessions SET cleaned=1 WHERE cleaned=0 AND lease IS NOT NULL AND host_cleaned=1
+    AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')}
     AND state NOT IN ('pending','attaching','ready')
     AND EXISTS (SELECT 1 FROM lease_cleanup_members c WHERE c.machine=mobile_video_sessions.machine AND c.state='complete')`).run();
 }
@@ -63,6 +66,7 @@ export function settleLeaseVideoSessions(db: DatabaseSync): void {
 export function settleStoppedLiveCaptures(db: DatabaseSync): void {
   if (!['mobile_video_sessions', 'machines'].every(name => tableExists(db, name))) return;
   db.prepare(`UPDATE mobile_video_sessions SET cleaned=1 WHERE cleaned=0 AND kind='live' AND lease IS NULL AND host_cleaned=1
+    AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')}
     AND state NOT IN ('pending','attaching','ready')
     AND EXISTS (SELECT 1 FROM machines m WHERE m.id=mobile_video_sessions.machine AND m.observed='stopped' AND json_extract(m.template,'$.os')='android')`).run();
 }

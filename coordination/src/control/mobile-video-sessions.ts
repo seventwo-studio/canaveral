@@ -13,21 +13,21 @@ import type { DatabaseSync } from 'node:sqlite';
 import { tokenHash } from '../accounts.ts';
 import { ServiceError, object, secret } from '../errors.ts';
 import type { SqliteStore } from '../sqlite.ts';
-import { owns, requireScope } from './contracts.ts';
+import { owns, requireAdmin, requireScope } from './contracts.ts';
 import type { ControlModule, Principal } from './contracts.ts';
 import { MachineStore, machineDigest, registerMachineHooks } from './machines.ts';
 import { uuid } from './transfers.ts';
 import { requireNotPooled } from './pool-ledger.ts';
 import type { SessionSide } from './session-protocol.ts';
-import { ABANDONED_VIDEO_SESSION, COUNTED_VIDEO_SESSION, HELD_VIDEO_SESSION, VIDEO_SESSION_RESERVATION, initializeVideoResolutions, settleLeaseVideoSessions, settleStoppedLiveCaptures } from './video-cleanup.ts';
-import { hostHealth } from './infrastructure.ts';
-import { captureConflict, captureJournalRefusal } from '../mobile-live.ts';
+import { ABANDONED_VIDEO_SESSION, COUNTED_VIDEO_SESSION, HELD_VIDEO_SESSION, UNRESOLVED_VIDEO_RESERVATION, VIDEO_SESSION_RESERVATION, initializeVideoResolutions, settleLeaseVideoSessions, settleStoppedLiveCaptures } from './video-cleanup.ts';
+import { captureRecoveryBlocked, captureRecoveryBlockedSql, clearCaptureRecovery, initializeCaptureRecovery, observeCaptureRecovery, requireCaptureAllowed } from './capture-recovery.ts';
+import { captureConflict } from '../mobile-live.ts';
 import { legacyMachineReady, leaseScopedMember, legacySessionLease, requireApplicationCapacity } from './leases.ts';
 export type VideoSessionCommand =
   | { type: 'video-sessions.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
-  | { type: 'video-sessions.authorized'; sessionId: string; generation: string; ready?: boolean }
+  | { type: 'video-sessions.authorized'; sessionId: string; generation: string; ready?: boolean; finish?: boolean }
   | { type: 'video-sessions.disconnect'; sessionId: string; generation: string };
-type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null;
+type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; journal_state: string | null;
   /** Lease sessions only: the lease and member, and the runner's own encoder-exit receipt. */
   lease: string | null; member: string | null; host_cleaned: number;
   /** `record`: one bounded recording. `live`: the capture shared by a device's live views. */
@@ -59,11 +59,10 @@ export class MobileVideoSessions implements ControlModule {
   liveAuthority: ((db: DatabaseSync, capture: Row) => boolean) | undefined;
   livePreempted: ((db: DatabaseSync, capture: Row) => void) | undefined;
   constructor(readonly store: SqliteStore, readonly machines: MachineStore, readonly principalHash: (db: DatabaseSync, hash: string) => Principal) {
-    store.transaction(db => { db.exec(`CREATE TABLE IF NOT EXISTS mobile_video_sessions (
+    store.transaction(db => { initializeCaptureRecovery(db, this.store.clock()); db.exec(`CREATE TABLE IF NOT EXISTS mobile_video_sessions (
       id TEXT PRIMARY KEY,machine TEXT NOT NULL,host TEXT NOT NULL,binding TEXT NOT NULL,generation TEXT NOT NULL,
       credential TEXT NOT NULL,host_credential TEXT,request TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,deadline REAL NOT NULL,
-      host_attached INTEGER NOT NULL,consumer_attached INTEGER NOT NULL,cleaned INTEGER NOT NULL);
-      UPDATE mobile_video_sessions SET state='disconnected',cleaned=CASE WHEN host_attached=0 THEN 1 ELSE cleaned END WHERE state IN ('pending','attaching','ready');`);
+      host_attached INTEGER NOT NULL,consumer_attached INTEGER NOT NULL,cleaned INTEGER NOT NULL);`);
       // Additive lease columns; administrative sessions keep NULL lease and member.
       const columns = (db.prepare('PRAGMA table_info(mobile_video_sessions)').all() as { name: string }[]).map(c => c.name);
       if (!columns.includes('lease')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN lease TEXT');
@@ -72,8 +71,28 @@ export class MobileVideoSessions implements ControlModule {
       if (!columns.includes('kind')) db.exec("ALTER TABLE mobile_video_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'record'");
       if (!columns.includes('ack_received')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN ack_received INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('fence_revision')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN fence_revision INTEGER');
-      initializeVideoResolutions(db); });
+      if (!columns.includes('journal_state')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN journal_state TEXT');
+      if (!columns.includes('finish_prepared')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN finish_prepared INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('recovery_held')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN recovery_held INTEGER NOT NULL DEFAULT 0');
+      initializeVideoResolutions(db);
+      db.exec(`UPDATE mobile_video_sessions SET state='disconnected',
+        cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END
+        WHERE state IN ('pending','attaching','ready');`);
+    });
     registerMachineHooks(store, {
+      heartbeatFields: ['captureJournals'],
+      beforeHeartbeat: (db, host, body) => {
+        // Unattached offers can expire safely and may legitimately have no journal yet.
+        const expected = db.prepare(`SELECT * FROM mobile_video_sessions v WHERE v.host=? AND v.host_attached=1
+          AND ${UNRESOLVED_VIDEO_RESERVATION}`).all(host) as unknown as Row[];
+        const result = observeCaptureRecovery(db, host, body, expected, this.store.clock());
+        if (result.captureRecovery?.blocked) {
+          db.prepare(`UPDATE mobile_video_sessions AS v SET recovery_held=1 WHERE v.host=? AND ${UNRESOLVED_VIDEO_RESERVATION}`).run(host);
+        } else if (result.captureRecovery) {
+          db.prepare("UPDATE mobile_video_sessions SET recovery_held=0,cleaned=CASE WHEN host_attached=0 AND state='disconnected' THEN 1 ELSE cleaned END WHERE host=? AND recovery_held=1").run(host);
+        }
+        return result;
+      },
       additionalReservationsSql: { id: 'mobile-video-v1', query: reservations },
       additionalReservations: (db, host) => { const r = db.prepare(reservations).get(host)!; return { cpu: Number(r.cpu), memoryMiB: Number(r.memoryMiB) }; },
       heartbeatResponse: (db, host) => {
@@ -87,6 +106,9 @@ export class MobileVideoSessions implements ControlModule {
     if (!m || principal && !owns(principal, m.owner)) return fail(404); return m;
   }
   private current(db: DatabaseSync, r: Row): boolean {
+    return !captureRecoveryBlocked(db, r.host) && this.currentAssignment(db, r);
+  }
+  private currentAssignment(db: DatabaseSync, r: Row): boolean {
     try {
       if (r.kind === 'live') return this.liveAuthority?.(db, r) === true;
       if (r.lease) return this.leaseCurrent(db, r);
@@ -110,7 +132,7 @@ export class MobileVideoSessions implements ControlModule {
   }
   /** A live capture has no fixed length, so its deadline is bounded when it ends: the runner
    * gets a minute to report cleanup before an administrator may abandon it. */
-  private disconnect(db: DatabaseSync, r: Row): void { db.prepare("UPDATE mobile_video_sessions SET state='disconnected',cleaned=CASE WHEN host_attached=0 THEN 1 ELSE cleaned END,deadline=CASE WHEN kind='live' THEN MIN(deadline,?) ELSE deadline END WHERE id=?").run(this.store.clock() + 60, r.id); }
+  private disconnect(db: DatabaseSync, r: Row): void { db.prepare(`UPDATE mobile_video_sessions SET state='disconnected',cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END,deadline=CASE WHEN kind='live' THEN MIN(deadline,?) ELSE deadline END WHERE id=?`).run(this.store.clock() + 60, r.id); }
   /** Administrator decision for a disconnected session whose native cleanup is unknown.
    * It records no cleanup and is not retried by the runner. It permits machine deletion
    * only; the reservation is released when that deletion completes. The same reason
@@ -131,21 +153,40 @@ export class MobileVideoSessions implements ControlModule {
   }
   command(command: VideoSessionCommand): unknown {
     return this.store.transaction(db => {
-      this.refresh(db); const r = row(db, command.sessionId);
+      let r = row(db, command.sessionId);
       if (r.generation !== uuid(command.generation)) return fail(403);
       // A live capture is reached only through its views; it has no broker peers of its own.
       if (r.kind === 'live') return command.type === 'video-sessions.authorized' ? { authorized: false } : fail(409);
       if (command.type === 'video-sessions.disconnect') { this.disconnect(db, r); return { disconnected: true }; }
-      if (command.type === 'video-sessions.authorized') return { authorized: live.includes(r.state) && this.current(db, r) && (!command.ready || r.state === 'ready') };
-      if (!live.includes(r.state) || !this.current(db, r)) return fail(410);
+      if (command.type === 'video-sessions.attach') {
+        if (command.side === 'host') {
+          if (uuid(command.ownerId) !== r.host) return fail(403);
+          this.machines.authenticateHost(r.host, command.token);
+        } else {
+          const owner = r.lease ?? r.machine, digest = r.lease ? leaseDigest(command.token) : tokenHash(command.token);
+          if (uuid(command.ownerId) !== owner || digest !== r.credential) return fail(403);
+          // A revoked owner must not learn the current host's recovery state.
+          if (!this.currentAssignment(db, r)) return fail(410);
+        }
+      }
+      this.requireCaptureHost(db, r.host);
+      this.refresh(db);
+      r = row(db, r.id);
+      const authorized = live.includes(r.state) && this.currentAssignment(db, r);
+      if (command.type === 'video-sessions.authorized') {
+        if (command.finish) {
+          if (!authorized || r.state !== 'ready' || !r.finish_prepared || r.cleaned) return { authorized: false };
+          db.prepare('UPDATE mobile_video_sessions SET cleaned=1,host_cleaned=1 WHERE id=?').run(r.id);
+          return { authorized: true };
+        }
+        return { authorized: authorized && (!command.ready || r.state === 'ready') };
+      }
+      if (!authorized) return fail(410);
       if (command.side === 'host') {
-        if (uuid(command.ownerId) !== r.host) return fail(403);
-        this.machines.authenticateHost(r.host, command.token);
         if (r.host_attached) return fail(409);
         db.prepare("UPDATE mobile_video_sessions SET host_attached=1,host_credential=?,state=? WHERE id=?").run(machineDigest(command.token), r.consumer_attached ? 'ready' : 'attaching', r.id);
       } else {
-        const owner = r.lease ?? r.machine, digest = r.lease ? leaseDigest(command.token) : tokenHash(command.token);
-        if (uuid(command.ownerId) !== owner || digest !== r.credential || r.consumer_attached) return fail(403);
+        if (r.consumer_attached) return fail(403);
         db.prepare('UPDATE mobile_video_sessions SET consumer_attached=1,state=? WHERE id=?').run(r.host_attached ? 'ready' : 'attaching', r.id);
       }
       return view(row(db, r.id));
@@ -153,6 +194,29 @@ export class MobileVideoSessions implements ControlModule {
   }
   handle(req: import('./contracts.ts').ControlRequest) {
     const p = req.parts;
+    const recovery = req.method === 'POST' && p.length === 5 && p[0] === 'v1' && p[1] === 'hosts' && p[3] === 'capture-recovery' && p[4] === 'clear';
+    if (recovery) {
+      const principal = requireAdmin(req), host = uuid(p[2]);
+      exact(req.body, ['recoveryId']); if (req.query.size) return fail(400);
+      return this.store.transaction(db => {
+        if (!db.prepare('SELECT 1 FROM hosts WHERE id=?').get(host)) return fail(404);
+        return { body: { captureRecovery: clearCaptureRecovery(db, host, uuid(req.body.recoveryId), principal, this.store.clock()) } };
+      });
+    }
+    const dispatch = req.method === 'POST' && p.length === 6 && p[0] === 'v1' && p[1] === 'hosts' && p[3] === 'video-sessions' && p[5] === 'dispatch';
+    if (dispatch) {
+      exact(req.body, ['generation']); if (req.query.size) return fail(400);
+      return this.store.transaction(db => {
+        const host = uuid(p[2]);
+        this.machines.authenticateHost(host, req.token);
+        const r = row(db, p[4]!);
+        if (r.host !== host || r.generation !== uuid(req.body.generation)) return fail(403);
+        this.requireCaptureHost(db, host);
+        if (r.state !== 'ready' || !this.current(db, r) || r.cleaned) return fail(410);
+        db.prepare("UPDATE mobile_video_sessions SET journal_state='started' WHERE id=? AND (journal_state IS NULL OR journal_state='attaching')").run(r.id);
+        return { body: { authorized: true } };
+      });
+    }
     const hostFinish = req.method === 'POST' && p.length === 6 && p[0] === 'v1' && p[1] === 'hosts' && p[3] === 'video-sessions' && p[5] === 'finish';
     const machineRoute = p[0] === 'v1' && p[1] === 'machines' && p[3] === 'video-sessions' && (p.length === 4 && req.method === 'POST' || p.length === 5 && req.method === 'GET' || p.length === 6 && (p[5] === 'close' || p[5] === 'abandon') && req.method === 'POST');
     const leaseRoute = p[0] === 'v1' && p[1] === 'leases' && p[3] === 'video-sessions' && (p.length === 4 && req.method === 'POST' || p.length === 5 && req.method === 'GET' || p.length === 6 && p[5] === 'close' && req.method === 'POST');
@@ -167,13 +231,21 @@ export class MobileVideoSessions implements ControlModule {
         // proven emulator removal then completes its cleanup (video-cleanup.ts). A live capture
         // of an owned device may report it too; its device's proven stop then completes it.
         const hostOnly = Object.hasOwn(req.body, 'hostCleaned');
+        const prepare = Object.hasOwn(req.body, 'prepareFinish');
         const ack = Object.hasOwn(req.body, 'ackReceived'), attributed = Object.hasOwn(req.body, 'stop');
-        exact(req.body, ['generation', hostOnly ? 'hostCleaned' : 'cleaned', ...(ack ? ['ackReceived'] : []), ...(attributed ? ['stop'] : [])]);
-        const r = row(db, p[4]!);
+        exact(req.body, ['generation', hostOnly ? 'hostCleaned' : 'cleaned', ...(ack ? ['ackReceived'] : []), ...(attributed ? ['stop'] : []), ...(prepare ? ['prepareFinish'] : [])]);
         this.machines.authenticateHost(uuid(p[2]), req.token);
+        const r = row(db, p[4]!);
         // Current credentials may acknowledge saved cleanup after rotation; they
         // cannot revive capture or acknowledge another immutable assignment.
         if (r.host !== uuid(p[2]) || r.generation !== uuid(req.body.generation) || !r.host_attached || (hostOnly ? req.body.hostCleaned !== true || !(r.lease || r.kind === 'live') : req.body.cleaned !== true) || binding(this.target(db, r.machine)) !== r.binding) return fail(403);
+        this.requireCaptureHost(db, r.host);
+        if (prepare) {
+          if (req.body.prepareFinish !== true || hostOnly || ack || attributed || r.kind !== 'record' || r.cleaned ||
+              r.state !== 'ready' || !this.current(db, r)) return fail(409);
+          db.prepare("UPDATE mobile_video_sessions SET finish_prepared=1,journal_state='finished' WHERE id=?").run(r.id);
+          return { body: { prepared: true } };
+        }
         if (ack && (hostOnly || r.kind !== 'record' || !r.consumer_attached || req.body.ackReceived !== true)) return fail(400);
         if (attributed) {
           const stop = object(req.body.stop);
@@ -197,6 +269,7 @@ export class MobileVideoSessions implements ControlModule {
       const id = uuid(req.body.id), request = videoRequest(req.body), hash = tokenHash(req.token);
       const old = db.prepare('SELECT * FROM mobile_video_sessions WHERE id=?').get(id) as unknown as Row | undefined;
       if (old) { if (old.machine !== m.id || old.binding !== binding(m) || old.credential !== hash || old.request !== request) return fail(409); return { body: present(db, old) }; }
+      this.requireCaptureHost(db, String(m.host));
       requireHostAdmission(db, String(m.host));
       if (!['android','ios'].includes(String(object(JSON.parse(String(m.template))).os)) || m.enabled !== 1 || m.desired !== 'running' || m.observed !== 'running' || this.store.clock() - Number(m.seen) >= 30) return fail(409);
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lease_members'").get() && db.prepare('SELECT 1 FROM lease_members WHERE machine=?').get(m.id as string)) return fail(409);
@@ -224,8 +297,7 @@ export class MobileVideoSessions implements ControlModule {
     if (this.conflict(db, machine, other)) throw captureConflict(other);
   }
   requireCaptureHost(db: DatabaseSync, host: string): void {
-    const { capabilities } = hostHealth(db, host, this.store.clock());
-    if (object(capabilities ?? {}).captureJournalsReady === false) throw captureJournalRefusal();
+    requireCaptureAllowed(db, host);
   }
   private slots(db: DatabaseSync, host: string): number { return Number(db.prepare(`SELECT COUNT(*) AS n FROM mobile_video_sessions v WHERE v.host=? AND ${COUNTED_VIDEO_SESSION}`).get(host)!.n); }
   /** The check and the insert run in the same SQLite write transaction as live admission.
@@ -288,6 +360,7 @@ export class MobileVideoSessions implements ControlModule {
       if (old) { if (old.lease !== lease.id) return fail(404); if (old.member !== member || old.credential !== lease.credential || old.request !== request) return fail(409); return { body: present(db, old) }; }
       const { machine } = leaseScopedMember(db, leaseId, req.token, member, 'displayStream', this.store.clock());
       const m = this.target(db, String(machine.id));
+      this.requireCaptureHost(db, String(m.host));
       // iOS lease recording stays refused: native iOS recording has no accepted stop and cleanup proof.
       if (String(object(JSON.parse(String(m.template))).os) !== 'android') throw new ServiceError('Lease recording is available for Android emulators only.', 409, { code: 'capability_unsupported' });
       this.admit(db, m, lease.consumer);

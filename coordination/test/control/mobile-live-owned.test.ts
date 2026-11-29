@@ -52,6 +52,11 @@ interface Fixture {
   reserved(): Promise<RecordValue>;
   watch(token: string, machineId: string, request?: { ttlSeconds?: number }): Promise<{ id: string; stream: LiveStream; got: ReturnType<typeof collect> }>;
 }
+async function recoveryId(f: Fixture): Promise<{ recoveryId: string }> {
+  const hosts = (await f.api("GET", "/v1/hosts")).body.hosts as RecordValue[];
+  const recovery = hosts.find(host => host.id === f.hostId)?.captureRecovery as RecordValue;
+  return { recoveryId: String(recovery.id) };
+}
 async function fixture(t: TestContext, options: Options = {}): Promise<Fixture> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mobile-live-"))), admin = key(), enrollment = key(), os = options.os ?? "android";
   writeFileSync(join(root, "admin"), admin, { mode: 0o600 }); writeFileSync(join(root, "enroll"), enrollment, { mode: 0o600 });
@@ -541,7 +546,7 @@ test("a restored flat journal fences its recorded device even when the sidecar n
 
   const live = new MachineLiveClient({ baseUrl: f.url, credential: owner.session, allowLoopbackHttp: true });
   const view = await live.create(machineId, { id: randomUUID() });
-  await assert.rejects(live.connect(view, { timeoutMs: 5000 }), { code: "device_live_view_active" });
+  await assert.rejects(live.connect(view, { timeoutMs: 5000 }), { code: "capture_cleanup_unproven", retryable: false });
   assert.equal(f.stats.captures, 0);
 });
 
@@ -569,6 +574,12 @@ test("an unreadable capture retains its reservation but allows stop proof and de
   const path = captureJournal(f.root, machineId, captureId);
   writeFileSync(path, "unreadable");
   await f.runner.poll();
+  const cleanupRoute = `/v1/hosts/${f.hostId}/video-sessions/${captureId}/finish`;
+  const { generation } = (await session()).body;
+  for (const receipt of [{ cleaned: true }, { hostCleaned: true }]) {
+    const refused = await f.api("POST", cleanupRoute, { generation, ...receipt }, f.runner.identity!.credential);
+    assert.deepEqual([refused.status, refused.body.code], [409, "capture_journal_uncertain"]);
+  }
   // Advance the ended session's abandonment deadline without a wall-clock wait.
   using db = new DatabaseSync(join(f.root, "controller.sqlite"));
   db.exec("PRAGMA busy_timeout=5000");
@@ -585,7 +596,12 @@ test("an unreadable capture retains its reservation but allows stop proof and de
   assert.equal(guard.unprovenCapture("live", machineId, randomUUID()), true);
   assert.equal((await f.reserved()).cpu, 1, "the abandoned capture still reserves capacity");
   assert.equal((await f.api("POST", `${route}/delete`, { id: randomUUID() }, owner.session)).status, 200);
-  await until(async () => (await f.reserved()).cpu === 0, "deletion to release the abandoned capture reservation");
+  await until(async () => !(await f.api("GET", "/v1/machines", undefined, owner.session)).body.machines.some((m: RecordValue) => m.id === machineId), "device deletion");
+  assert.equal((await f.reserved()).cpu, 1, "the marked host keeps the abandoned reservation held");
+  rmSync(path);
+  await f.restartRunner();
+  assert.equal((await f.api("POST", `/v1/hosts/${f.hostId}/capture-recovery/clear`, await recoveryId(f))).status, 200);
+  await until(async () => (await f.reserved()).cpu === 0, "operator clear and clean report to release the abandoned reservation");
   assert.equal(f.stats.captures, 1);
 });
 
@@ -643,7 +659,7 @@ test("journal refusal takes precedence while a second viewer waits for broker re
 });
 
 for (const damage of ["flat and scoped copies", "several scoped copies", "uppercase extension", "unparseable body", "duplicate fields",
-  "unattributable legacy journal", "unknown state", "inconsistent cleanup evidence", "filename ownership mismatch"] as const) {
+  "unattributable legacy journal", "rolled back to started", "unknown state", "inconsistent cleanup evidence", "filename ownership mismatch"] as const) {
   test(`capture journals with ${damage} refuse both kinds without releasing a held capture`, { timeout: 30000 }, async t => {
     const f = await fixture(t), owner = await f.account("owner");
     const machineId = await f.device(owner.session), otherDevice = await f.device(owner.session);
@@ -662,6 +678,7 @@ for (const damage of ["flat and scoped copies", "several scoped copies", "upperc
     const session = () => video.inspect(machineId, captureId);
     await until(async () => (await session()).state === "disconnected", "the ended capture");
     const { generation } = await session();
+    await f.runner.poll();
     const before = await f.reserved();
 
     const scoped = captureJournal(f.root, machineId, captureId), work = join(f.root, "runner", "work", "live");
@@ -695,6 +712,9 @@ for (const damage of ["flat and scoped copies", "several scoped copies", "upperc
           offending = flat;
           saveRecord(flat, { generation, state: "attaching" });
           break;
+        case "rolled back to started":
+          saveRecord(scoped, started);
+          break;
         case "unknown state":
           saveRecord(scoped, { ...started, state: "future_state", cleaned: true });
           break;
@@ -721,7 +741,11 @@ for (const damage of ["flat and scoped copies", "several scoped copies", "upperc
     };
     await assertRefusal();
     const diagnostics = (f.runner.captureHealth().checks as RecordValue[]).find(check => check.id === "capture-journals");
-    assert.ok(String(diagnostics?.detail).includes(offending));
+    if (damage === "rolled back to started") {
+      const hosts = (await f.api("GET", "/v1/hosts")).body.hosts as RecordValue[];
+      const status = hosts.find(host => host.id === f.hostId)?.captureRecovery as RecordValue;
+      assert.ok((status.issues as RecordValue[]).some(issue => issue.id === captureId && String(issue.reason).includes("regressed")));
+    } else assert.ok(String(diagnostics?.detail).includes(offending));
     if (damage === "flat and scoped copies") assert.ok(String(diagnostics?.detail).includes(flat));
     if (damage === "several scoped copies") assert.ok(String(diagnostics?.detail).includes(otherScoped));
     assert.deepEqual(receipts, []);
@@ -736,12 +760,12 @@ for (const damage of ["flat and scoped copies", "several scoped copies", "upperc
       await f.restartRunner();
       await f.runner.poll();
       await assertRefusal();
-      await f.restartRunner(() => rmSync(join(f.root, "runner", "capture-journal-uncertain.json")));
+      const clear = `/v1/hosts/${f.hostId}/capture-recovery/clear`;
+      assert.equal((await f.api("POST", clear, {}, owner.session)).status, 403);
+      assert.equal((await f.api("POST", clear, await recoveryId(f))).body.captureRecovery.state, "awaiting_report");
       await f.runner.poll();
-      const resumed = await f.watch(owner.session, otherDevice);
-      await until(() => media(resumed.got).length > 0, "capture after a clean journal scan");
-      resumed.stream.close(); await resumed.got.done;
-      assert.equal((await session()).cleaned, false, "restart does not settle the uncertain capture");
+      await assertRefusal();
+      assert.equal((await session()).cleaned, false, "a clean scan cannot hide a missing held capture");
     }
   });
 }

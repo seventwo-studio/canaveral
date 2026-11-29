@@ -154,6 +154,7 @@
             "device_live_view_active",
             "device_recording_active",
             "capture_journal_uncertain",
+            "capture_cleanup_unproven",
             "upload_publication_uncertain",
             "tunnel_mapping_failed",
             "tunnel_mapping_lost",

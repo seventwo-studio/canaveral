@@ -1,15 +1,16 @@
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CliClient } from '../../src/account-cli.ts';
 import { startController } from '../../src/main.ts';
 import { HostRunner } from '../../src/host.ts';
 import type { HostConfig } from '../../src/host.ts';
-import { MobileProvider } from '../../src/providers/mobile.ts';
+import { MobileProvider, markCaptureNotRunning } from '../../src/providers/mobile.ts';
 import type { Authorized, DeviceRequest, NativePipe, RecordValue } from '../../src/providers/mobile.ts';
 import { MobileVideoClient } from '../../src/video-sdk.ts';
 import { object, ServiceError } from '../../src/errors.ts';
@@ -21,12 +22,13 @@ function box(type: string, body = Buffer.alloc(0)): Buffer { const header = Buff
 const mp4 = Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov'), box('moof'), box('mdat', Buffer.from('fixture encoded video'))]);
 
 /** Real controller, broker, HostRunner and SDK; no installed mobile or encoder executable runs. */
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, preflight?: () => Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'mobile-video-runner-'))), admin = randomBytes(32).toString('base64url'), enrollment = randomBytes(32).toString('base64url');
   const adminFile = join(root, 'admin.token'), enrollmentFile = join(root, 'enrollment.token');
   writeFileSync(adminFile, admin, { mode: 0o600 }); writeFileSync(enrollmentFile, enrollment, { mode: 0o600 });
-  const controller = await startController({ statePath: join(root, 'controller.sqlite'), adminTokenFile: adminFile, enrollmentTokenFile: enrollmentFile,
-    controllerId: randomUUID(), listen: { host: '127.0.0.1', port: 0 } });
+  const controllerConfig = { statePath: join(root, 'controller.sqlite'), adminTokenFile: adminFile, enrollmentTokenFile: enrollmentFile,
+    controllerId: randomUUID(), listen: { host: '127.0.0.1', port: 0 } };
+  let controller = await startController(controllerConfig);
   let runner: HostRunner | undefined, release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const opened = Promise.withResolvers<void>();
@@ -45,8 +47,11 @@ async function fixture(t: TestContext) {
     override async control(_machine: RecordValue, _image: RecordValue, _folder: string, request: DeviceRequest) {
       assert.equal(request.action, 'tap'); taps++; return { output: 'tap dispatched' };
     }
-    async openVideo(_machine: RecordValue, _image: RecordValue, _folder: string, options: { fps: number; durationSeconds: number; bitRate: number }, check: Authorized): Promise<NativePipe> {
-      assert.deepEqual(options, { fps: 30, durationSeconds: 1, bitRate: 4_000_000 }); assert.ok(await check()); captures++; opened.resolve();
+    async openVideo(_machine: RecordValue, _image: RecordValue, _folder: string, options: { fps: number; durationSeconds: number; bitRate: number }, check: Authorized, _cleanupCheck?: Authorized, beforeDispatch?: () => Promise<void>): Promise<NativePipe> {
+      assert.deepEqual(options, { fps: 30, durationSeconds: 1, bitRate: 4_000_000 });
+      await preflight?.();
+      await beforeDispatch?.().catch(error => { throw markCaptureNotRunning(error); });
+      assert.ok(await check()); captures++; opened.resolve();
       let read = false, closed = false;
       return { async read() { await gate; if (read) return Buffer.alloc(0); read = true; return raw; }, async wait() { return 0; },
         async write() { throw new Error('No video source input'); }, async end() { throw new Error('No source EOF injection'); },
@@ -73,11 +78,23 @@ async function fixture(t: TestContext) {
     assert.ok(await predicate(), 'fixture work did not complete');
   }
   await runner.poll(); await runner.step(); await eventually(() => runner!.reports.get(machineId)?.state === 'running'); await runner.poll();
-  const reservedCpu = async () => Number(object(((await client.request('GET', '/v1/hosts')).hosts as RecordValue[]).find(host => host.id === hostId)!.reserved).cpu);
+  const status = async () => ((await client.request('GET', '/v1/hosts')).hosts as RecordValue[]).find(host => host.id === hostId)!;
+  const reservedCpu = async () => Number(object((await status()).reserved).cpu);
+  const clear = `/v1/hosts/${hostId}/capture-recovery/clear`;
+  const mark = (path: string) => {
+    const directory = join(config.stateDir, 'work', 'video');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, path), '{');
+  };
   const request = { fps: 30, durationSeconds: 1, bitRate: 4_000_000 };
-  return { url, admin, config, client, videoApi, machineId, request, eventually, reservedCpu, encoderInput, release, raw, opened: opened.promise,
+  return { url, admin, controllerConfig, hostId, config, client, videoApi, machineId, status, clear, mark, request, eventually, reservedCpu, encoderInput, release, raw, opened: opened.promise,
     get runner() { return runner!; }, get captures() { return captures; }, get taps() { return taps; },
     get sourceClosed() { return sourceClosed; }, get encoderClosed() { return encoderClosed; },
+    async restartController() {
+      const port = controller.address.port;
+      await controller.close();
+      controller = await startController({ ...controllerConfig, listen: { host: '127.0.0.1', port } });
+    },
     async restart(afterClose?: () => void) { await runner!.close(); afterClose?.(); runner = makeRunner(); await runner.initializeProviders(); await runner.connect(); await runner.poll(); await runner.step(); },
   };
 }
@@ -134,7 +151,7 @@ test('runner streams owned video through the real broker without blocking input 
   const legacyVideo = await legacyConnection;
   await assert.rejects(legacyVideo.record({ write: bytes => bytes.length }), { code: 'video_incomplete' });
   const cleanup = { generation: legacy.generation, cleaned: true };
-  assert.deepEqual(reports, [{ ...cleanup, ackReceived: true }, cleanup]);
+  assert.deepEqual(reports, [{ ...cleanup, prepareFinish: true }, { ...cleanup, ackReceived: true }, cleanup]);
   const journal = readRecord(join(config.stateDir, 'work', 'video', `${machineId}.${legacy.id}.json`));
   assert.equal(journal.ackReceived, true);
   assert.equal(journal.legacyReceipt, true);
@@ -186,7 +203,7 @@ test('a broker close during recording stops the started source and proves cleanu
   } finally { consumer.close(); }
 });
 
-for (const scenario of ['finished', 'attaching', 'regressed', 'disappeared'] as const) {
+for (const scenario of ['finished', 'attaching', 'rolled_back', 'disappeared'] as const) {
   test(`recording journal replay with state or fault: ${scenario}`, { timeout: 15000 }, async t => {
     const f = await fixture(t), baseline = await f.reservedCpu();
     const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
@@ -195,33 +212,25 @@ for (const scenario of ['finished', 'attaching', 'regressed', 'disappeared'] as 
     await f.videoApi.close(f.machineId, recording.id);
     host.close();
     const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${recording.id}.json`);
-    const marker = join(f.config.stateDir, 'capture-journal-uncertain.json');
     const intent = { generation: recording.generation, machineId: f.machineId };
     const cleaned = async () => (await f.videoApi.inspect(f.machineId, recording.id)).cleaned;
     const refused = { code: 'capture_journal_uncertain', retryable: false };
     const create = () => f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
-    if (scenario === 'finished' || scenario === 'attaching') {
-      saveRecord(path, { ...intent, state: scenario, ...(scenario === 'finished' ? { cleaned: true } : {}) });
-      await f.restart();
-    } else {
-      saveRecord(path, { ...intent, state: 'unknown', cleaned: false });
-      await f.runner.poll();
-      await f.runner.step();
-      assert.equal(await cleaned(), false);
-      assert.equal(existsSync(marker), false);
-      if (scenario === 'regressed') saveRecord(path, { ...intent, state: 'attaching' });
-      else rmSync(path);
-      await f.runner.poll();
-      await f.runner.step();
-      await assert.rejects(create(), refused);
-      assert.equal(readRecord(marker).path, path);
-      if (scenario === 'disappeared') await f.restart();
+    if (scenario !== 'disappeared') {
+      const state = scenario === 'rolled_back' ? 'started' : scenario;
+      saveRecord(path, { ...intent, state, ...(state === 'finished' ? { cleaned: true } : {}) });
     }
+    if (scenario === 'rolled_back') {
+      // Durable dispatch history is still present after this runner's journal is restored.
+      using db = new DatabaseSync(f.controllerConfig.statePath);
+      db.prepare("UPDATE mobile_video_sessions SET journal_state='finished' WHERE id=?").run(recording.id);
+    }
+    await f.restart();
     if (scenario === 'finished') {
       await f.eventually(async () => await cleaned() === true);
       assert.equal(await f.reservedCpu(), baseline);
     } else {
-      assert.ok(existsSync(marker));
+      assert.equal(object((await f.status()).captureRecovery).state, 'needs_recovery');
       await assert.rejects(create(), refused);
       assert.equal(await cleaned(), false);
       assert.equal(await f.reservedCpu(), baseline + 1);
@@ -229,15 +238,6 @@ for (const scenario of ['finished', 'attaching', 'regressed', 'disappeared'] as 
     assert.equal(f.captures, 0);
   });
 }
-
-test('an unreadable refusal marker blocks admission after startup', { timeout: 15000 }, async t => {
-  const f = await fixture(t);
-  writeFileSync(join(f.config.stateDir, 'capture-journal-uncertain.json'), '{');
-  await f.restart();
-  await assert.rejects(f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() }),
-    { code: 'capture_journal_uncertain', retryable: false });
-  assert.equal(f.captures, 0);
-});
 
 test('a restart without journals retains an already attached recording', { timeout: 15000 }, async t => {
   const f = await fixture(t), baseline = await f.reservedCpu();
@@ -251,6 +251,8 @@ test('a restart without journals retains an already attached recording', { timeo
     const current = await f.videoApi.close(f.machineId, recording.id);
     assert.equal(current.cleaned, false);
     assert.equal(await f.reservedCpu(), baseline + 1);
+    const recovery = object((await f.status()).captureRecovery);
+    assert.deepEqual(recovery.issues, [{ id: recording.id, reason: 'A held capture is missing its journal.' }]);
   } finally { host.close(); }
 });
 
@@ -363,3 +365,129 @@ for (const kind of ['live', 'video'] as const) {
     assert.equal(f.captures, 0);
   });
 }
+
+test('capture recovery survives controller and runner restart and needs an operator plus a clean report', { timeout: 15000 }, async t => {
+  const f = await fixture(t), name = `${randomUUID()}.json`, refused = { code: 'capture_journal_uncertain', retryable: false };
+  const refuseRecording = () => assert.rejects(f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() }), refused);
+  f.mark(name);
+  await f.runner.poll();
+  const initial = object((await f.status()).captureRecovery);
+  assert.equal(initial.state, 'needs_recovery');
+  assert.ok((initial.issues as RecordValue[]).some(issue => issue.id === name));
+  await f.restartController();
+  assert.deepEqual((await f.status()).captureRecovery, initial);
+  await assert.rejects(new CliClient(f.url, f.runner.identity!.credential).request('POST', f.clear, {}), /HTTP 401/);
+  await assert.rejects(new CliClient(f.url, f.config.enrollmentToken!).request('POST', f.clear, {}), /HTTP 401/);
+  const firstClear = { recoveryId: initial.id };
+  const awaiting = object((await f.client.request('POST', f.clear, firstClear)).captureRecovery);
+  assert.equal(awaiting.state, 'awaiting_report');
+  assert.equal(awaiting.clearedBy, 'operator');
+  await refuseRecording();
+  await f.runner.poll();
+  assert.equal(object((await f.status()).captureRecovery).state, 'needs_recovery', 'uncertain report re-marks the host');
+  await f.restart(() => rmSync(join(f.config.stateDir, 'work', 'video', name)));
+  await refuseRecording();
+  const remarked = object((await f.status()).captureRecovery);
+  assert.notEqual(remarked.id, initial.id);
+  assert.deepEqual((await f.client.request('POST', f.clear, firstClear)).captureRecovery, remarked, 'retry cannot clear a newer mark');
+  await f.client.request('POST', f.clear, { recoveryId: remarked.id });
+  await f.runner.poll();
+  await refuseRecording();
+  await f.runner.poll();
+  assert.equal((await f.status()).captureRecovery, null);
+  assert.equal((await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() })).state, 'pending');
+  using db = new DatabaseSync(f.controllerConfig.statePath);
+  assert.deepEqual(db.prepare('SELECT cleared_by,close_reason FROM host_capture_recovery ORDER BY rowid').all().map(row => [row.cleared_by, row.close_reason]),
+    [['operator', 'reported_uncertain'], ['operator', 'reported_clean']]);
+});
+
+test('a controller mark during provider preflight prevents native dispatch', { timeout: 15000 }, async t => {
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const f = await fixture(t, async () => { entered.resolve(); await resume.promise; });
+  const session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const send = f.runner.transport.request.bind(f.runner.transport);
+  const refused = Promise.withResolvers<unknown>();
+  let heartbeat: RecordValue | undefined, preflightEnded = false;
+  t.mock.method(f.runner.transport, 'request', async (...args: Parameters<typeof send>) => {
+    if (args[1].endsWith('/heartbeat')) heartbeat = args[2];
+    if (preflightEnded && args[1].endsWith('/dispatch')) {
+      await send('POST', `/v1/hosts/${f.hostId}/heartbeat`, { ...heartbeat, captureJournals: { version: 1, entries: [],
+        issues: [{ id: session.id, reason: 'Fixture report cannot vouch for the capture.' }] } }, f.runner.identity!.credential);
+      return send(...args).then(value => { refused.resolve(value); return value; }, error => { refused.resolve(error); throw error; });
+    }
+    return send(...args);
+  });
+  const connecting = assert.rejects(f.videoApi.connect(session, { timeoutMs: 5000 }),
+    (error: { code?: string }) => ['capture_journal_uncertain', 'session_disconnected'].includes(error.code ?? ''));
+  try {
+    await f.runner.poll(); await f.runner.step(); await entered.promise;
+    preflightEnded = true;
+    resume.resolve();
+    const refusal = await refused.promise;
+    assert.ok(refusal instanceof ServiceError);
+    assert.equal(refusal.code, 'capture_journal_uncertain');
+    await connecting;
+    assert.equal(f.captures, 0);
+    assert.equal((await f.videoApi.inspect(f.machineId, session.id)).cleaned, false);
+  } finally { resume.resolve(); }
+});
+
+test('a recording whose journal becomes unreadable cannot send a clean finish before the next heartbeat', { timeout: 15000 }, async t => {
+  const f = await fixture(t), session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const connecting = f.videoApi.connect(session, { timeoutMs: 5000 });
+  await f.runner.poll(); await f.runner.step();
+  const consumer = await connecting;
+  await f.opened;
+  const done = assert.rejects(consumer.record({ write: bytes => bytes.length }), { code: 'capture_journal_uncertain' });
+  f.mark(`${f.machineId}.${session.id}.json`);
+  f.release();
+  await done;
+  assert.equal((await f.videoApi.inspect(f.machineId, session.id)).cleaned, false);
+  await f.runner.poll();
+  assert.equal(object((await f.status()).captureRecovery).state, 'needs_recovery');
+});
+
+test('the broker refuses an already staged finish if the host is marked before relay', { timeout: 15000 }, async t => {
+  const f = await fixture(t), session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const prepared = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const send = f.runner.transport.request.bind(f.runner.transport);
+  let heartbeat: RecordValue | undefined;
+  t.mock.method(f.runner.transport, 'request', async (...args: Parameters<typeof send>) => {
+    if (args[1].endsWith('/heartbeat')) heartbeat = args[2];
+    const result = await send(...args);
+    if (args[2].prepareFinish) { prepared.resolve(); await resume.promise; }
+    return result;
+  });
+  const connecting = f.videoApi.connect(session, { timeoutMs: 5000 });
+  try {
+    await f.runner.poll(); await f.runner.step();
+    const consumer = await connecting;
+    const done = assert.rejects(consumer.record({ write: bytes => bytes.length }), { code: 'capture_journal_uncertain' });
+    await f.opened; f.release(); await prepared.promise;
+    await send('POST', `/v1/hosts/${f.hostId}/heartbeat`, { ...heartbeat, captureJournals: { version: 1, entries: [],
+      issues: [{ id: session.id, reason: 'Fixture report cannot vouch for the capture.' }] } }, f.runner.identity!.credential);
+    resume.resolve();
+    await done;
+    assert.equal(consumer.finish, undefined);
+    assert.equal((await f.videoApi.inspect(f.machineId, session.id)).cleaned, false);
+  } finally { resume.resolve(); }
+});
+
+test('recovery migration preserves an earlier controller’s cached runner refusal', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  using db = new DatabaseSync(f.controllerConfig.statePath);
+  db.exec('PRAGMA busy_timeout=5000');
+  db.prepare(`UPDATE host_health SET report=json_set(report,'$.capabilities.captureJournalsReady',json('false')) WHERE host=?`).run(f.hostId);
+  db.exec(`DROP TABLE host_capture_recovery;
+    DROP TABLE host_capture_reporters;
+    ALTER TABLE mobile_video_sessions DROP COLUMN journal_state;
+    ALTER TABLE mobile_video_sessions DROP COLUMN finish_prepared;
+    ALTER TABLE mobile_video_sessions DROP COLUMN recovery_held`);
+  await f.restartController();
+  const status = object((await f.status()).captureRecovery);
+  assert.equal(status.state, 'needs_recovery');
+  await f.runner.poll();
+  assert.equal(object((await f.status()).captureRecovery).state, 'needs_recovery');
+  await assert.rejects(f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() }),
+    { code: 'capture_journal_uncertain', retryable: false });
+});

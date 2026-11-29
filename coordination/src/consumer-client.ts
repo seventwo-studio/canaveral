@@ -1,3 +1,4 @@
+import { captureJournalRefusal } from './errors.ts';
 import { serverSentEvents } from "./sse.ts";
 import type { FileTransfer, FileStep, FileRequest, TransferIntent } from "./linux-transfer-sdk.ts";
 export { uploadWorkspaceFile, downloadWorkspaceFile } from "./linux-transfer-sdk.ts";
@@ -343,6 +344,11 @@ export class Transport {
       request.on("response", response => {
         response.destroy();
         const status = response.statusCode ?? 0;
+        if (status === 409 && response.headers["x-canaveral-error"] === "capture_journal_uncertain") {
+          const refusal = captureJournalRefusal();
+          fail(new ConsumerServiceError(refusal.message, refusal.code, status, { retryable: false }));
+          return;
+        }
         fail(new ConsumerProtocolError("Session upgrade was refused.", status >= 300 && status < 400 ? "redirect_refused" : "session_upgrade_refused", status, {}));
       });
       request.on("upgrade", (response, socket, head) => {

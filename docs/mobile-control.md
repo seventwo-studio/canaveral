@@ -813,7 +813,7 @@ receipt, and the SDK reports `session_disconnected` or `video_incomplete`. Readi
 clean uploads remain available to the current key after the lease ends.
 Like the tunnel bounds below, this holds under normal load and is not hard real-time.
 
-#### Reservations and cleanup proof
+#### Live capture reservations and cleanup proof
 
 A recording or upload keeps its reservation until cleanup is proven, after the lease ends
 too:
@@ -1478,6 +1478,7 @@ The controller records why a view ended in `endReason`:
 | `access_revoked` | The owner route's credential was revoked or expired, lost `machines:access`, or no longer owns the device |
 | `device_stopped` | The device is no longer wanted or observed running, or was deleted |
 | `host_unavailable` | The host is disabled, stale or re-enrolled, or the assignment changed |
+| `capture_journal_uncertain` | The controller fenced capture on the host pending operator recovery |
 | `capture_ended` | The shared capture ended: closed as a video session, or the runner reported it finished |
 | `preempted_by_recording` | A recording on the same host needed a capture slot or capacity, and this view's capture was the oldest live capture there; see [live views and recording on the same device](#live-views-and-recording-on-the-same-device). Open a new view when a slot is free |
 | `disconnected` | A peer's socket dropped and the controller found no other cause. This includes a write to the viewer that stayed blocked for 30 seconds |
@@ -1538,21 +1539,29 @@ by the recording path's rules. A wedged encoder never frees capacity.
   capture. Legacy ownership sidecars are ignored. Unreadable journals, invalid
   or incomplete records, duplicate fields, conflicting copies, and noncanonical
   extensions such as `.JSON` disable capture on the runner. A journal that
-  disappears or changes outside a runner write also disables capture. With
-  matching controller and runner versions that support this refusal, new
-  recordings and live views across the host receive the non-retryable
-  `capture_journal_uncertain` error once the controller sees the runner's
-  health report. The runner also refuses pending attachments and suppresses
-  cleanup receipts. Its logs list the affected paths and reasons. Independent
-  device stop proofs still apply.
+  disappears or changes outside a runner write also disables capture. The
+  controller durably marks a host when a journal report is uncertain or omits
+  a held capture whose host has attached. An unattached offer can legitimately
+  have no journal. The mark blocks recordings and live views across the host
+  with non-retryable `capture_journal_uncertain`, even when the runner or
+  controller restarts. The controller checks the mark before native dispatch
+  and before accepting cleanup, including encoder-only receipts and independent
+  stop settlement. It holds affected reservations during recovery. The runner
+  still refuses locally if its scan finds uncertainty. A recording's clean
+  finish reaches the consumer only after the runner journals positive cleanup
+  and the controller accepts it. These guarantees require matching controller
+  and runner versions.
 - **Replay.** Only a `finished` journal with `cleaned: true` can release a
   reservation by itself. It records the runner's proof that capture never
   started or that it stopped. A saved `hostCleaned: true` receipt can repeat
   proof of encoder exit, and still needs separate proof that the recorder
   stopped. An `attaching` journal found on restart could be an older copy from
   before native dispatch. It triggers host-wide refusal and keeps the
-  reservation held. A `started` or `unknown` journal without cleanup proof
-  keeps its reservation.
+  reservation held. A restored `started` journal for a held capture also
+  triggers recovery. A valid encoder-only receipt is still eligible for
+  independent stop proof when the host is clear. An orphaned live capture
+  journal that still holds a device causes `capture_cleanup_unproven` when
+  opening that device's live view.
 - **Unknown.** An unconfirmed encoder exit, an iOS source whose stop is unproven,
   a source whose dispatch outcome is uncertain, or a runner that restarted mid-capture leaves the
   session uncleaned. It keeps its reservation and its host slot, blocks further
@@ -1561,18 +1570,25 @@ by the recording path's rules. A wedged encoder never frees capacity.
   `POST /v1/machines/{machine}/video-sessions/{captureId}/abandon`, at least a
   minute after the capture ended. For an owned Android device whose encoder exit
   was confirmed, stopping the device settles it instead.
-- **Operator recovery.** Take the runner out of service and verify that the
-  affected recorders and encoders have stopped on the devices and host. Once
-  verified, clear the uncertain capture journals in `<stateDir>/work/live` and
-  `<stateDir>/work/video` and remove
-  `<stateDir>/capture-journal-uncertain.json`. The marker persists the refusal
-  across restarts. A runner that finds the marker or cannot read it refuses
-  capture. Restart the runner. Capture admission resumes only
-  after the restarted runner scans both directories without finding uncertainty.
-  Clearing files and restarting do not release held controller reservations,
-  including requests that had already attached when the refusal took effect.
-  Use the applicable device or lease stop proof, or the abandonment and deletion
-  procedure above, to settle them.
+- **Operator recovery.** Use the host's `captureRecovery` status or
+  `canaveral doctor` to identify the affected journals and sessions.
+  1. Take the runner out of service. Verify the affected recorders and
+     encoders have actually stopped on the devices or the host.
+  2. With the runner stopped, clear the uncertain journals in
+     `<stateDir>/work/live` and `<stateDir>/work/video`. Keep valid journals
+     needed to prove cleanup for other held captures. For a held capture
+     whose journal must be removed, use the administrator abandonment and
+     proven device deletion procedure above. A missing journal for an
+     unresolved held capture will mark the host again. Abandonment and
+     deletion leave the reservation held until recovery is verified.
+  3. Restart the runner. The controller still refuses capture.
+  4. Run `canaveral capture-recovery clear HOST RECOVERY_ID` with an administrator
+     credential, or send `POST /v1/hosts/{host}/capture-recovery/clear` with
+     `{"recoveryId":"…"}` using the mark ID from host status. The controller records the actor and time. It
+     issues a fresh confirmation challenge through the heartbeat and opens
+     admission only when the runner answers it with a clean report. An
+     uncertain report marks the host again. Check host status or
+     `canaveral doctor` to confirm recovery before returning it to service.
 - **A viewer that leaves early.** A run that is still being opened when its last
   viewer leaves is clean at once if the provider refused before it spawned
   anything, which the provider states explicitly. Once the recorder may have been

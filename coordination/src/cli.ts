@@ -44,6 +44,7 @@ logout | account password | users [list|create|update|invite|reset-password|revo
 tokens [list|create|revoke] | admin create|setup-link|recover
 hosts | machines | templates | models | jobs | images | image-tasks
 machine ID | job ID | cancel-job ID | start ID | stop ID | drain ID | accept ID
+capture-recovery clear HOST RECOVERY_ID
 maintenance begin HOST [--id UUID] [--reason TEXT]
 maintenance status HOST | maintenance resume HOST DRAIN_ID [--request-id UUID]
 runtimes show HOST                       Mobile runtimes and system images with their users
@@ -155,6 +156,7 @@ const schemas: Record<string, Schema> = {
   'app-artifact': { positional: 1, flags: ['delete'] },
   template: { actions: ["validate", "prepare"], positional: 1, values: ["cache"] },
   start: { positional: 1 }, stop: { positional: 1 }, drain: { positional: 1 }, accept: { positional: 1 },
+  "capture-recovery": { actions: ["clear"] },
   maintenance: { actions: ["begin", "status", "resume"] },
   runtimes: { actions: ["show", "list", "install", "remove"] }, upkeep: { actions: ["status", "inspect", "purge"] }, "host-operation": { positional: 1, values: ["resolve-file"] },
   apps: { actions: ["list", "create", "credential", "revoke"], defaultAction: "list" },
@@ -170,6 +172,7 @@ const schemas: Record<string, Schema> = {
   doctor: { flags: ["json"] },
 };
 const subSchemas: Record<string, Schema> = {
+  "capture-recovery:clear": { positional: 2 },
   "maintenance:begin": { positional: 1, values: ["id", "reason"] },
   "maintenance:status": { positional: 1 },
   "maintenance:resume": { positional: 2, values: ["request-id"] },
@@ -552,6 +555,10 @@ async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
     }
   } else if (["start", "stop"].includes(args.command)) result = await client.request("POST", `/v1/machines/${uuid(positional(args))}/desired`, { state: args.command === "start" ? "running" : "stopped" });
   else if (["drain", "accept"].includes(args.command)) result = await client.request("POST", `/v1/hosts/${uuid(positional(args))}/accepting`, { enabled: args.command === "accept" });
+  else if (args.command === "capture-recovery") {
+    result = await client.request("POST", `/v1/hosts/${uuid(positional(args))}/capture-recovery/clear`,
+      { recoveryId: uuid(positional(args, 1)) });
+  }
   else if (args.command === "maintenance") {
     const path = `/v1/hosts/${uuid(positional(args))}/maintenance`;
     if (args.action === "status") {

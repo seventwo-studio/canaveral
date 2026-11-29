@@ -272,9 +272,9 @@ export class IosProvider extends MobileProvider {
   /** Lease recording stays refused on iOS. The administrative path fails natively at idb's stop
    * (idb-cli 1.7.8 exits 1 after the graceful interrupt), so every recording would end with
    * unproven cleanup, and its capture process is not scoped to the lease's device set. */
-  async openVideo(machine: RecordValue, image: RecordValue, folder: string, options: IosVideoOptions, check: Authorized): Promise<NativePipe> {
+  async openVideo(machine: RecordValue, image: RecordValue, folder: string, options: IosVideoOptions, check: Authorized, _cleanupCheck?: Authorized, beforeDispatch?: () => Promise<void>): Promise<NativePipe> {
     if (machine.lease != null) unsupported("Lease recording is not available for iOS simulators; native iOS recording has no accepted stop and cleanup proof.");
-    return openIosVideo(this, machine, image, folder, options, check);
+    return openIosVideo(this, machine, image, folder, options, check, beforeDispatch);
   }
   async containerRoot(udid: string, app: unknown): Promise<string> {
     const bundle = text(app, "app bundle ID");

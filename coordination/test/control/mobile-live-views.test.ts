@@ -186,9 +186,6 @@ test("an unversioned runner gets exclusive admissions in pending, attached and r
   const recording = record();
   const attach = { type: "video-sessions.attach", sessionId: String(recording.id), generation: String(recording.generation) } as const;
   assert.throws(() => f.create(), refused(409, "device_recording_active"));
-  f.heartbeat(false);
-  assert.throws(() => f.create(), { code: "capture_journal_uncertain", retryable: false });
-  f.heartbeat(true);
   f.video.command({ ...attach, side: "host", ownerId: f.host, token: f.hostToken });
   assert.throws(() => f.create(), refused(409, "device_recording_active"));
   f.video.command({ ...attach, side: "consumer", ownerId: machine, token: f.ownerToken });

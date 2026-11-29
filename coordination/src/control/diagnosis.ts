@@ -1,3 +1,4 @@
+import { captureRecoveryStatus } from './capture-recovery.ts';
 import type { DatabaseSync } from "node:sqlite";
 import type { ObservabilitySettings } from "../observability.ts";
 import { installAttemptClean } from "./install-cleanup.ts";
@@ -33,6 +34,7 @@ export const FINDING_CODES: Record<string, string> = {
   host_offline: "A host has not reported within the freshness window.",
   host_draining: "A host is set to refuse new placements.",
   host_maintenance: "A host has an active maintenance drain.",
+  capture_journal_uncertain: "A host requires operator capture recovery.",
   host_checks_failed: "A host's environment checks are failing.",
   host_checks_stale: "A host's environment checks are too old to admit placements.",
   host_checks_missing: "A host does not report environment checks.",
@@ -79,6 +81,11 @@ export function diagnose(db: DatabaseSync, now: number, settings: ObservabilityS
     for (const host of hosts) {
       const id = String(host.id), name = label(json(host.offer).name), subject = { type: "host", id }, named = name ? `Host ${name}` : `Host ${id}`;
       const silent = now - Number(host.seen);
+      const recovery = captureRecoveryStatus(db, id);
+      if (recovery) findings.push({ code: "capture_journal_uncertain", severity: "error", subject,
+        summary: recovery.state === "awaiting_report" ? `${named} is waiting for a clean capture journal report.` : `${named} needs capture recovery.`,
+        nextStep: "Follow the capture recovery procedure in docs/mobile-control.md.",
+        details: { recoveryId: recovery.id, markedAt: recovery.markedAt, issues: JSON.stringify(recovery.issues) } });
       if (silent >= HOST_FRESH_SECONDS && settling && Number(host.seen) < started) { unheard++; continue; }
       if (silent >= HOST_FRESH_SECONDS) {
         findings.push({ code: "host_offline", severity: "error", subject, summary: `${named} has not reported for ${age(silent)}.`,

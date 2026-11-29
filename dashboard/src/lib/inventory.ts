@@ -147,8 +147,25 @@ export function hostsResponse(value: unknown): Host[] {
           requiredStrings(record(value), ["id", "label", "status", "detail"]);
       }
     }
+    const recovery =
+      h.captureRecovery == null ? null : record(h.captureRecovery);
+    if (recovery) {
+      requiredStrings(recovery, ["id", "state", "markedAt"]);
+      if (
+        !["needs_recovery", "awaiting_report"].includes(
+          String(recovery.state),
+        ) ||
+        !Array.isArray(recovery.issues)
+      )
+        throw new Error("Invalid capture recovery status.");
+      if (recovery.state === "awaiting_report")
+        requiredStrings(recovery, ["clearedAt", "clearedBy"]);
+      for (const issue of recovery.issues)
+        requiredStrings(record(issue), ["id", "reason"]);
+    }
     return {
       ...h,
+      captureRecovery: recovery,
       maintenance:
         h.maintenance == null ? null : maintenanceSummary(h.maintenance),
       platform: h.platform ?? undefined,

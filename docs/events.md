@@ -231,6 +231,8 @@ Lease kinds cover both lease ledgers; `data.ledger` is `generic` or `linux`.
 | `host.offline` | A host stopped reporting for 30 seconds | `lastSeenAt`, `silentSeconds` |
 | `host.accepting` | A host was set to accept placements | `accepting` |
 | `host.draining` | A host was set to refuse placements | `accepting` |
+| `host.capture_recovery_marked` | Capture admission and cleanup were fenced for a host | `recoveryId` |
+| `host.capture_recovery_cleared` | An operator cleared a host's recovery mark, pending a clean report | `recoveryId`, `clearedBy` |
 | `host.maintenance_began` | A maintenance drain began | `drainId`, `phase` |
 | `host.maintenance_resumed` | A maintenance drain was resumed | `drainId`, `phase` |
 | `host.checks_failed` | Environment checks started failing | `status`, `failedChecks` |
