@@ -2109,8 +2109,9 @@ signal cannot be closed, only kept that narrow.
   `launchd_sim` has been seen, then every 2 s. It saves the members (PID and start time) in
   `lease-tree.json`, so that a process which outlives `launchd_sim` is still found after it
   has been reparented.
-- The supervision loop only reads what the sampling thread last recorded. An inventory is
-  bounded at 10 s, and even a stalled one cannot delay the deadline, fence and signal check.
+- The supervision loop reads a snapshot published after each inventory and its tree write.
+  An inventory is bounded at 10 s. Neither inventory collection nor saving the tree holds
+  the snapshot lock, so either operation can stall while deadline, fence and signal checks continue.
 - Only then does it boot the simulator, with `simctl --set <device set> boot <udid>`. The boot
   may take up to 120 s and the deadline is checked throughout. `simctl` output goes to
   `simulator.log`. The runner never boots a leased simulator and never uses `bootstatus -b`.

@@ -493,11 +493,13 @@ pub struct Simulator {
     environment: Vec<(String, String)>,
     cwd: PathBuf,
     log: Option<File>,
+    /// Shared by the sampler and the stop path to serialize durable tree records.
+    tree: Arc<Mutex<Tree>>,
     /// What the sampling thread last recorded. The supervision loop only reads it.
     sampled: Arc<Mutex<Sampled>>,
     /// Set when the stop begins: from then on only the stopping thread takes inventories.
     halted: Arc<AtomicBool>,
-    inventory: fn() -> Result<Vec<Process>>,
+    inventory: Arc<dyn Fn() -> Result<Vec<Process>> + Send + Sync>,
     /// The exit status of `simctl boot`, when it returned one.
     boot: Option<i32>,
     /// CoreSimulator accepted the boot, the boot result is uncertain, or the device appeared active.
@@ -505,12 +507,14 @@ pub struct Simulator {
     expected: bool,
 }
 
+#[derive(Clone, Copy, Default)]
 struct Sampled {
-    tree: Tree,
     /// Completed inventories.
     samples: u64,
     /// The device's own `launchd_sim` was in the last inventory.
     rooted: bool,
+    /// The device's own `launchd_sim` was observed at least once.
+    observed: bool,
     /// The tree record could not be saved. It ends the lease.
     failed: bool,
 }
@@ -529,24 +533,20 @@ struct TreeStop {
 }
 
 /// Records one inventory: every member present, and the tree record when it changed.
-fn record(dir: &Path, identity: &Value, sampled: &mut Sampled, processes: &[Process]) {
-    let (_, changed) = sampled.tree.observe(processes, None);
-    sampled.samples += 1;
-    sampled.rooted = processes
-        .iter()
-        .any(|p| !p.zombie && is_root(&p.command, &sampled.tree.device));
+fn record(dir: &Path, identity: &Value, tree: &mut Tree, processes: &[Process]) -> Result<()> {
+    let (_, changed) = tree.observe(processes, None);
     if changed {
-        let members: Vec<Value> = sampled
-            .tree
+        let members: Vec<Value> = tree
             .seen
             .iter()
             .map(|(pid, started)| json!([pid, started]))
             .collect();
         let value = json!({"version": 1, "machineId": identity["machineId"], "leaseId": identity["leaseId"],
             "bootId": identity["bootId"], "members": members,
-            "truncated": sampled.tree.truncated, "observed": sampled.tree.observed});
-        sampled.failed |= save(dir, TREE, &value).is_err();
+            "truncated": tree.truncated, "observed": tree.observed});
+        save(dir, TREE, &value)?;
     }
+    Ok(())
 }
 
 impl Simulator {
@@ -589,20 +589,19 @@ impl Simulator {
             environment: environment.to_vec(),
             cwd: dir.to_owned(),
             log,
-            sampled: Arc::new(Mutex::new(Sampled {
-                tree: Tree::new(&device),
-                samples: 0,
-                rooted: false,
-                failed: false,
-            })),
+            tree: Arc::new(Mutex::new(Tree::new(&device))),
+            sampled: Arc::new(Mutex::new(Sampled::default())),
             halted: Arc::new(AtomicBool::new(false)),
-            inventory,
+            inventory: Arc::new(inventory),
             boot: None,
             expected: false,
         })
     }
-    fn sampled(&self) -> MutexGuard<'_, Sampled> {
-        self.sampled.lock().unwrap_or_else(PoisonError::into_inner)
+    fn tree(&self) -> MutexGuard<'_, Tree> {
+        self.tree.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn sampled(&self) -> Sampled {
+        *self.sampled.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Runs `simctl --set <set> <arguments>` in its own process group, never longer than
     /// `limit`, calling `check` while it waits. A stop reason or the limit kills that group.
@@ -662,7 +661,7 @@ impl Simulator {
     fn idle(&self) -> bool {
         self.state().as_deref() == Some("Shutdown")
             && (self.inventory)()
-                .is_ok_and(|processes| self.sampled().tree.alive(&processes, None).is_empty())
+                .is_ok_and(|processes| self.tree().alive(&processes, None).is_empty())
     }
     /// Starts the sampling thread. It takes the inventories, so the supervision loop never
     /// waits for one: a stalled inventory cannot delay a deadline, fence or signal check.
@@ -671,17 +670,27 @@ impl Simulator {
     fn sample(&self, dir: &Path, identity: &Value) {
         let (dir, identity) = (dir.to_owned(), identity.clone());
         let (sampled, halted) = (Arc::clone(&self.sampled), Arc::clone(&self.halted));
-        let inventory = self.inventory;
+        let (tree, inventory) = (Arc::clone(&self.tree), Arc::clone(&self.inventory));
         let _ = std::thread::Builder::new().spawn(move || {
             while !halted.load(Ordering::SeqCst) {
                 let mut pause = FAST_SAMPLE_INTERVAL;
                 if let Ok(processes) = inventory() {
+                    let mut tree = tree.lock().unwrap_or_else(PoisonError::into_inner);
                     if halted.load(Ordering::SeqCst) {
                         break;
                     }
+                    let failed = record(&dir, &identity, &mut tree, &processes).is_err();
+                    let rooted = processes
+                        .iter()
+                        .any(|p| !p.zombie && is_root(&p.command, &tree.device));
+                    let observed = tree.observed;
+                    // The watch loop only locks this snapshot. Tree work and fsync can block.
                     let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                    record(&dir, &identity, &mut sampled, &processes);
-                    if sampled.tree.observed {
+                    sampled.samples += 1;
+                    sampled.rooted = rooted;
+                    sampled.observed = observed;
+                    sampled.failed |= failed;
+                    if observed {
                         pause = SAMPLE_INTERVAL;
                     }
                 }
@@ -730,9 +739,9 @@ impl Simulator {
                 break;
             };
             let alive = {
-                let mut sampled = self.sampled();
-                record(dir, identity, &mut sampled, &processes);
-                sampled.tree.alive(&processes, None)
+                let mut tree = self.tree();
+                let _ = record(dir, identity, &mut tree, &processes);
+                tree.alive(&processes, None)
             };
             let fresh: Vec<(i32, String)> = alive
                 .into_iter()
@@ -770,9 +779,9 @@ impl Simulator {
             // First the inventory, so the last look happens while launchd_sim still parents
             // its tree. Members are recorded on every pass of the stop, not only before it.
             let alive = (self.inventory)().ok().map(|processes| {
-                let mut sampled = self.sampled();
-                record(dir, identity, &mut sampled, &processes);
-                sampled.tree.alive(&processes, None)
+                let mut tree = self.tree();
+                let _ = record(dir, identity, &mut tree, &processes);
+                tree.alive(&processes, None)
             });
             let state = self.state();
             let down = matches!(state.as_deref(), Some("Shutdown" | "absent"));
@@ -781,7 +790,7 @@ impl Simulator {
                 // A late boot can become visible to CoreSimulator after the inventory above.
                 // Record its tree before shutdown can remove the parent.
                 if let Ok(processes) = (self.inventory)() {
-                    record(dir, identity, &mut self.sampled(), &processes);
+                    let _ = record(dir, identity, &mut self.tree(), &processes);
                 }
                 let result = self.run(&["shutdown", &udid], SHUTDOWN_LIMIT, 0, || None);
                 shutdown = result.ok().and_then(|(status, _)| status);
@@ -806,10 +815,10 @@ impl Simulator {
             }
             std::thread::sleep(SETTLE_INTERVAL);
         };
-        let sampled = self.sampled();
+        let tree = self.tree();
         TreeStop {
-            absent: !sampled.tree.truncated && (sampled.tree.observed || !self.expected),
-            observed: sampled.tree.observed,
+            absent: !tree.truncated && (tree.observed || !self.expected),
+            observed: tree.observed,
             forced,
             shutdown,
             device: device.0,
@@ -1269,7 +1278,7 @@ fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'s
         if Some(sampled.samples) == baseline {
             continue;
         }
-        if sampled.tree.observed {
+        if sampled.observed {
             // The device's own launchd_sim is gone: the simulator stopped by itself.
             if !sampled.rooted {
                 return "exited";
@@ -1286,6 +1295,7 @@ fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'s
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
     use std::sync::OnceLock;
     const MACHINE: &str = "11111111-1111-4111-8111-111111111111";
     const LEASE: &str = "22222222-2222-4222-8222-222222222222";
@@ -1994,41 +2004,72 @@ esac
         stand.remove();
     }
 
-    static STALLED: AtomicBool = AtomicBool::new(false);
-    fn stalling() -> Result<Vec<Process>> {
-        if STALLED.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_secs(4));
-            return Err("stalled".into());
+    fn wait_for_recorded_tree(stand: &Stand) {
+        until("the recorded tree", 10, || {
+            read_bounded(&stand.dir, TREE)
+                .is_ok_and(|tree| tree.is_some_and(|tree| tree["observed"] == true))
+        });
+    }
+
+    fn fence_while_paused(
+        stand: Stand,
+        worker: std::thread::JoinHandle<i32>,
+        release: impl FnOnce(),
+    ) {
+        request(&stand.dir, 5000.0, true);
+        let fence = stand.dir.join(FENCED);
+        // Prove ordering by keeping the pause in place until the fence is visible.
+        // The watchdog bounds the test if a regression prevents the fence.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fence.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
-        inventory()
+        let fenced = fence.exists();
+        release();
+        assert_eq!(worker.join().unwrap(), 0);
+        let stopped = stand.stopped();
+        stand.remove();
+        assert!(fenced, "the fence waited for the sampler");
+        assert_eq!(stopped["reason"], "fenced");
+        assert_eq!(stopped["treeAbsent"], true);
     }
 
     #[test]
     fn a_stalled_inventory_never_delays_the_fence() {
         let stand = simulated("stalled", IOS_BOOT, GRACEFUL);
         let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
-        prepared.simulator.as_mut().unwrap().inventory = stalling;
+        let (entered, waiting) = mpsc::channel::<()>();
+        let (release, paused) = mpsc::channel::<()>();
+        let next_pause = Arc::new(Mutex::new(None::<(mpsc::Sender<()>, mpsc::Receiver<()>)>));
+        prepared.simulator.as_mut().unwrap().inventory = {
+            let next_pause = Arc::clone(&next_pause);
+            Arc::new(move || {
+                let pause = next_pause.lock().unwrap().take();
+                if let Some((entered, paused)) = pause {
+                    entered.send(())?;
+                    paused.recv()?;
+                    return Err("stalled".into());
+                }
+                inventory()
+            })
+        };
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
-        until("the recorded tree", 10, || {
-            read_bounded(&stand.dir, TREE)
-                .is_ok_and(|tree| tree.is_some_and(|tree| tree["observed"] == true))
-        });
-        // Every inventory now stalls for four seconds. Within one sample interval the
-        // sampling thread is inside one, and stays there across the fence below.
-        STALLED.store(true, Ordering::SeqCst);
-        std::thread::sleep(SAMPLE_INTERVAL + Duration::from_millis(500));
-        let fenced = Instant::now();
-        request(&stand.dir, 5000.0, true);
-        until("the fence", 10, || stand.dir.join(FENCED).exists());
-        assert!(
-            fenced.elapsed() < Duration::from_secs(1),
-            "the fence waited {:?} for an inventory",
-            fenced.elapsed()
-        );
-        STALLED.store(false, Ordering::SeqCst);
-        assert_eq!(worker.join().unwrap(), 0);
-        assert_eq!(stand.stopped()["treeAbsent"], true);
-        stand.remove();
+        wait_for_recorded_tree(&stand);
+        *next_pause.lock().unwrap() = Some((entered, paused));
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        fence_while_paused(stand, worker, || release.send(()).unwrap());
+    }
+
+    #[test]
+    fn a_stalled_tree_record_never_delays_the_fence() {
+        let stand = simulated("stalled-record", IOS_BOOT, GRACEFUL);
+        let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let tree = Arc::clone(&prepared.simulator.as_ref().unwrap().tree);
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        wait_for_recorded_tree(&stand);
+        // Hold the lock that the sampler keeps while persisting a changed tree.
+        let writing = tree.lock().unwrap();
+        fence_while_paused(stand, worker, || drop(writing));
     }
 
     #[test]
