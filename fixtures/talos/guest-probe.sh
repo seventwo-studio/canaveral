@@ -30,7 +30,11 @@ if [[ ! -c /host/dev/kvm ]]; then
   echo 'Talos has no nested KVM device. Testing QEMU identity and boot using software emulation.'
   hypervisor=qemu
 fi
-as_daemon domcapabilities --virttype "$hypervisor" > /dev/null
+if ! as_daemon domcapabilities --virttype "$hypervisor" > /dev/null; then
+  ls -ldnZ /host/var /host/var/lib /host/var/lib/libvirt /host/var/lib/libvirt/qemu
+  dmesg | grep -Ei 'avc:.*denied|qmp|kvm' | tail -n 25 || true
+  exit 1
+fi
 
 install -d -o 10001 -g 10002 -m 2750 "/host$workspace"
 trap 'as_daemon destroy "$name" >/dev/null 2>&1 || true; rm -rf -- "/host$workspace"' EXIT

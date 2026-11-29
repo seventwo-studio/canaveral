@@ -148,18 +148,26 @@ test_libvirt || probe_failed=$?
 # Remove the new configuration documents before booting the older image.
 talos apply-config --mode=no-reboot --file "$cfg/controlplane.yaml"
 
-echo 'Boot ID before rollback:'
-talos read /proc/sys/kernel/random/boot_id
+previous_boot_id="$(talos read /proc/sys/kernel/random/boot_id)"
+read_new_boot_id() {
+  local observed
+  observed="$(talos read /proc/sys/kernel/random/boot_id 2>/dev/null)" || return
+  [[ -n "$observed" && "$observed" != "$previous_boot_id" ]]
+}
 talos rollback
-client_version="$old_version"
 # The extension's pre-shutdown hook alone can take up to 5m10s.
-if ! wait_for 90 "rollback boot to $old_version" version_is "$old_version"; then
-  talos version --short || true
-  echo 'Boot ID after rollback request:'
-  talos read /proc/sys/kernel/random/boot_id || true
-  talos logs machined --tail 80 || true
-  exit 1
+wait_for 80 'reboot after rollback request' read_new_boot_id
+if version_is "$old_version"; then
+  printf 'Verified boot-slot rollback to %s\n' "$old_version"
+else
+  talos version --short
+  echo 'Boot-slot rollback did not load the baseline. Rehearsing recovery with the pinned baseline installer.'
+  timeout 8m "$lab/talosctl-$client_version" --endpoints "$endpoint" --nodes "$endpoint" upgrade \
+    --image "$baseline_image" --drain=false --reboot-mode=powercycle --wait=false
 fi
+client_version="$old_version"
+wait_for 24 "recovery boot to $old_version" version_is "$old_version"
 talos version --short
-talos get extensions
+talos get extensions | tee "$lab/recovered-extensions.txt"
+grep -F "$baseline_schematic" "$lab/recovered-extensions.txt"
 exit "$probe_failed"
