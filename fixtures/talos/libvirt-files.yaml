@@ -1,0 +1,18 @@
+machine:
+  files:
+    - path: /var/libvirtd/etc/libvirt/qemu.conf
+      op: create
+      permissions: 0o644
+      content: |
+        user = "+10004"
+        group = "+10002"
+        dynamic_ownership = 0
+    - path: /var/libvirtd/etc/libvirt/virtqemud.conf
+      op: create
+      permissions: 0o644
+      content: |
+        unix_sock_group = "+10003"
+        unix_sock_rw_perms = "0660"
+        unix_sock_ro_perms = "0600"
+        unix_sock_admin_perms = "0600"
+        auth_unix_rw = "none"

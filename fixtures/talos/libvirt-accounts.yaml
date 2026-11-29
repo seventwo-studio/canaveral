@@ -1,0 +1,19 @@
+---
+apiVersion: v1alpha1
+kind: EtcFileConfig
+name: passwd
+mode: 0o644
+contents: |
+  root:x:0:0:root:/root:/sbin/nologin
+  canaverald:x:10001:10001:Canaveral daemon:/:/sbin/nologin
+  libvirt-qemu:x:10004:10002:QEMU guest:/:/sbin/nologin
+---
+apiVersion: v1alpha1
+kind: EtcFileConfig
+name: group
+mode: 0o644
+contents: |
+  root:x:0:
+  canaverald:x:10001:
+  canaveral-vm:x:10002:
+  canaveral-libvirt:x:10003:

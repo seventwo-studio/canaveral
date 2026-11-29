@@ -8,6 +8,7 @@ candidate_schematic=c8982d6b9f0c03063568d5b443c05531f1193b54e10c0158dedf50365035
 candidate_image="factory.talos.dev/installer/$candidate_schematic@sha256:6e127741b95b6612d18242dd323ddd93655f7a54f26563e5f63910112e490d9b"
 old_version=v1.13.7
 new_version=v1.14.7
+fixture_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 lab="$(mktemp -d "${RUNNER_TEMP:-/tmp}/talos-libvirt.XXXXXX")"
 vm_pid=
@@ -74,13 +75,14 @@ talos() {
 
 wait_for() {
   local attempts=$1 description=$2
+  local attempt
   shift 2
   for (( attempt = 1; attempt <= attempts; attempt++ )); do
     if "$@"; then
       printf 'Verified %s\n' "$description"
       return
     fi
-    kill -0 "$vm_pid"
+    kill -0 "$vm_pid" || return
     sleep 5
   done
   printf 'Timed out waiting for %s\n' "$description" >&2
@@ -97,7 +99,9 @@ machine:
 YAML
 "$old_ctl" gen config disposable-talos "https://10.0.2.15:6443" \
   --install-disk /dev/vda --install-image "$baseline_image" \
-  --config-patch "@$lab/sans.yaml" --with-docs=false --with-examples=false --output-dir "$cfg"
+  --config-patch "@$lab/sans.yaml" \
+  --config-patch "@$fixture_dir/libvirt-files.yaml" \
+  --with-docs=false --with-examples=false --output-dir "$cfg"
 maintenance_ready() {
   talos version --insecure --json 2>/dev/null | jq -e '.version.tag != null' >/dev/null
 }
@@ -107,20 +111,46 @@ wait_for 24 "$old_version installed from the pinned baseline" version_is "$old_v
 talos version --short
 talos get extensions
 
-# No production Kubernetes context or external control plane is used.
+# Do not wait for a Ready Kubernetes node on the intentionally unbootstrapped VM.
 timeout 8m "$old_ctl" --endpoints "$endpoint" --nodes "$endpoint" upgrade \
-  --image "$candidate_image" --drain=false --reboot-mode=powercycle --wait
+  --image "$candidate_image" --drain=false --reboot-mode=powercycle --wait=false
 client_version="$new_version"
 wait_for 18 "$new_version installed from the pinned candidate" version_is "$new_version"
 talos version --short
 talos get extensions | tee "$lab/extensions.txt"
 grep -F 'libvirtd' "$lab/extensions.txt"
-echo 'KVM device inside Talos:'
-talos ls /dev | awk '$NF=="kvm" {print; found=1} END {if (!found) print "not present"}'
-talos service ext-virtqemud status || true
+
+socket_ready() {
+  talos ls /run/libvirt/virtqemud-sock 2>/dev/null | grep -Fq virtqemud-sock
+}
+
+test_libvirt() {
+  cat "$cfg/controlplane.yaml" "$fixture_dir/libvirt-accounts.yaml" >"$lab/candidate.yaml" || return
+  talos apply-config --mode=no-reboot --file "$lab/candidate.yaml" || return
+  wait_for 8 'virtqemud socket' socket_ready || {
+    talos service ext-virtqemud status
+    talos logs ext-virtqemud --tail 30
+    return 1
+  }
+
+  local probe
+  probe="$(base64 -w0 "$fixture_dir/guest-probe.sh")" || return
+  timeout 4m "$lab/talosctl-$client_version" --endpoints "$endpoint" --nodes "$endpoint" debug \
+    docker.io/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b \
+    --args "/bin/bash,-c,echo $probe | base64 -d | /bin/bash" </dev/null | tee "$lab/probe.log" || return
+  # Require the probe's completion marker even if the debug stream closes early.
+  grep -Fxq 'Verified non-root KVM guest boot and stop' "$lab/probe.log"
+}
+
+probe_failed=0
+test_libvirt || probe_failed=$?
+
+# Remove the new configuration documents before booting the older image.
+talos apply-config --mode=no-reboot --file "$cfg/controlplane.yaml"
 
 talos rollback
 client_version="$old_version"
 wait_for 18 "rollback boot to $old_version" version_is "$old_version"
 talos version --short
 talos get extensions
+exit "$probe_failed"
