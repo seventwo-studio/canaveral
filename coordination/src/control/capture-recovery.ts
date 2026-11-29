@@ -74,7 +74,7 @@ function canonicalUuid(value: unknown): value is string {
 /** Only a host's authenticated report can supply evidence for that host. The caller
  * supplies assignments that already required a journal when the report was made. */
 export function observeCaptureRecovery(db: DatabaseSync, host: string, body: Record<string, unknown>,
-  expected: { id: string; generation: string; machine: string; kind: string; journal_state: string | null; finish_prepared: number }[], now: number) {
+  expected: { id: string; generation: string; machine: string; kind: string; journal_state: string | null; finish_prepared: number; journal_host_cleaned: number }[], now: number) {
   const current = openRecovery(db, host);
   const report = body.captureJournals as Record<string, unknown> | undefined;
   const legacyRefusal = (body.health as { capabilities?: { captureJournalsReady?: boolean } } | undefined)?.capabilities?.captureJournalsReady === false;
@@ -115,14 +115,17 @@ export function observeCaptureRecovery(db: DatabaseSync, host: string, body: Rec
       (entry.restored && (entry.state === 'attaching' || entry.state === 'started')) ||
       (entry.state === 'attaching' && capture.journal_state !== null && capture.journal_state !== 'attaching') ||
       ((capture.finish_prepared === 1 || capture.journal_state === 'finished') && entry.state !== 'finished') ||
-      (capture.journal_state === 'unknown' && entry.state !== 'unknown')
+      (capture.journal_state === 'unknown' && entry.state !== 'unknown') ||
+      (capture.journal_host_cleaned === 1 && entry.hostCleaned !== true)
     ) {
       reason = 'Capture journal regressed or was restored without stop proof.';
-    } else if (entry.state === 'unknown' && !entry.hostCleaned) {
-      reason = 'The held capture has no confirmed stop or encoder exit.';
     } else {
-      db.prepare('UPDATE mobile_video_sessions SET journal_state=? WHERE id=? AND journal_state IS NOT ?')
-        .run(String(entry.state), id, String(entry.state));
+      // An attributable journal can accurately record an unproven native stop.
+      // That reservation stays held under the ordinary device cleanup rules.
+      const hostCleaned = Number(entry.hostCleaned);
+      db.prepare(`UPDATE mobile_video_sessions SET journal_state=?,journal_host_cleaned=? WHERE id=?
+        AND (journal_state IS NOT ? OR journal_host_cleaned<>?)`)
+        .run(String(entry.state), hostCleaned, id, String(entry.state), hostCleaned);
     }
     if (reason) issues.push({ id, reason });
   }

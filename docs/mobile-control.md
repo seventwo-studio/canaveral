@@ -1558,7 +1558,8 @@ by the recording path's rules. A wedged encoder never frees capacity.
   stopped. An `attaching` journal found on restart could be an older copy from
   before native dispatch. It triggers host-wide refusal and keeps the
   reservation held. A restored `started` journal for a held capture also
-  triggers recovery. A valid encoder-only receipt is still eligible for
+  triggers recovery. A valid journal that records unproven native stop
+  keeps the device reserved under the ordinary cleanup rules. A valid encoder-only receipt is still eligible for
   independent stop proof when the host is clear. An orphaned live capture
   journal that still holds a device causes `capture_cleanup_unproven` when
   opening that device's live view.

@@ -108,6 +108,15 @@ test('runner streams owned video through the real broker without blocking input 
   await runner.poll(); await runner.step(); const video = await connecting;
   await eventually(() => f.captures === 1);
   assert.equal(readRecord(join(config.stateDir, 'work', 'video', `${machineId}.${session.id}.json`)).state, 'started');
+  const acknowledge = video.connection.sendControl.bind(video.connection);
+  t.mock.method(video.connection, 'sendControl', async (value: Record<string, unknown>) => {
+    if (value.type === 'ack') {
+      // A heartbeat between finish and ACK must keep the live broker assignment visible.
+      await runner.poll();
+      assert.equal(await reservedCpu(), initialCpu + 1);
+    }
+    await acknowledge(value);
+  });
   const received: Buffer[] = [], recording = video.record({ write(bytes) { const count = Math.min(5, bytes.length); received.push(Buffer.from(bytes.subarray(0, count))); return count; } });
   const operationId = randomUUID();
   await client.request('POST', `/v1/machines/${machineId}/operations`, { id: operationId, action: 'tap', arguments: { x: 12, y: 34 } });
@@ -482,6 +491,8 @@ test('recovery migration preserves an earlier controller’s cached runner refus
     DROP TABLE host_capture_reporters;
     ALTER TABLE mobile_video_sessions DROP COLUMN journal_state;
     ALTER TABLE mobile_video_sessions DROP COLUMN finish_prepared;
+    ALTER TABLE mobile_video_sessions DROP COLUMN finish_accepted;
+    ALTER TABLE mobile_video_sessions DROP COLUMN journal_host_cleaned;
     ALTER TABLE mobile_video_sessions DROP COLUMN recovery_held`);
   await f.restartController();
   const status = object((await f.status()).captureRecovery);

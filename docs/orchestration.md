@@ -126,7 +126,8 @@ heartbeat and echoes an optional confirmation challenge from `captureRecovery`
 in the reply. All capture dispatch and finish requests identify the immutable
 session generation. A successful recording first stages its saved cleanup
 proof with `{generation, cleaned: true, prepareFinish: true}`; the broker
-commits cleanup when authorizing the finish control. See the
+accepts the cleanup proof when authorizing the finish control and keeps the
+session available for acknowledgement and the final receipt. See the
 [capture recovery schema](../canaveral/schemas/capture-recovery.schema.json)
 and the [operator procedure](mobile-control.md#live-capture-reservations-and-cleanup-proof).
 

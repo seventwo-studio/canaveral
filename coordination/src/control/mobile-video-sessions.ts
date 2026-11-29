@@ -27,7 +27,7 @@ export type VideoSessionCommand =
   | { type: 'video-sessions.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
   | { type: 'video-sessions.authorized'; sessionId: string; generation: string; ready?: boolean; finish?: boolean }
   | { type: 'video-sessions.disconnect'; sessionId: string; generation: string };
-type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; journal_state: string | null;
+type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; finish_accepted: number; journal_state: string | null; journal_host_cleaned: number;
   /** Lease sessions only: the lease and member, and the runner's own encoder-exit receipt. */
   lease: string | null; member: string | null; host_cleaned: number;
   /** `record`: one bounded recording. `live`: the capture shared by a device's live views. */
@@ -73,6 +73,8 @@ export class MobileVideoSessions implements ControlModule {
       if (!columns.includes('fence_revision')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN fence_revision INTEGER');
       if (!columns.includes('journal_state')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN journal_state TEXT');
       if (!columns.includes('finish_prepared')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN finish_prepared INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('finish_accepted')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN finish_accepted INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('journal_host_cleaned')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN journal_host_cleaned INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('recovery_held')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN recovery_held INTEGER NOT NULL DEFAULT 0');
       initializeVideoResolutions(db);
       db.exec(`UPDATE mobile_video_sessions SET state='disconnected',
@@ -175,8 +177,10 @@ export class MobileVideoSessions implements ControlModule {
       const authorized = live.includes(r.state) && this.currentAssignment(db, r);
       if (command.type === 'video-sessions.authorized') {
         if (command.finish) {
-          if (!authorized || r.state !== 'ready' || !r.finish_prepared || r.cleaned) return { authorized: false };
-          db.prepare('UPDATE mobile_video_sessions SET cleaned=1,host_cleaned=1 WHERE id=?').run(r.id);
+          if (!authorized || r.state !== 'ready' || !r.finish_prepared || r.finish_accepted || r.cleaned) return { authorized: false };
+          // Accept the journaled cleanup before relaying finish. Keep the session in
+          // the heartbeat queue until the separate receipt so its ACK can still arrive.
+          db.prepare('UPDATE mobile_video_sessions SET finish_accepted=1 WHERE id=?').run(r.id);
           return { authorized: true };
         }
         return { authorized: authorized && (!command.ready || r.state === 'ready') };
