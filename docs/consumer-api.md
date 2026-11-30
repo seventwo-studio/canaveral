@@ -205,3 +205,39 @@ release still requires positive cleanup, not an abort or failed transfer receipt
 ### Linux workspace box concurrency
 
 A box is a queued `linux-lease` request for an approved workspace image; it is not a new request kind. Administrator application `limits.maxConcurrentBoxes` is an optional positive safe integer, defaulting to `activeLeases` and normalized in administrator responses. Existing stored policies remain valid. It counts Linux workspace leases from admission until their held reservation is released, including released, expired or failed leases awaiting positive cleanup (`workspaceRemoved` and `dataPlaneClosed`). Direct acquisition and queued admission enforce it under the same write lock. Over-limit requests wait without a reservation; direct acquisition returns 429. `activeLeases` keeps its existing meaning.
+
+## Account machine cold storage
+
+These controller routes use an account session, personal API token or operator
+credential. They sit alongside the regular machine API. The packaged OpenAPI
+and TypeScript consumer client cover application and lease credentials.
+
+| Method | Route | Request body |
+| --- | --- | --- |
+| GET | `/v1/cold-storage` | None. Returns `{"protocolVersion":1}`. |
+| POST | `/v1/machines/{id}/cold-storage/park` | `{"id":"<request UUID>"}` |
+| POST | `/v1/machines/{id}/cold-storage/restore` | `{"id":"<request UUID>"}` |
+| POST | `/v1/machines/{id}/cold-storage/delete` | `{"id":"<request UUID>"}` |
+| POST | `/v1/machines/{id}/cold-storage/park-abort` | `{"id":"<request UUID>","operationId":"<park request UUID>"}` |
+| POST | `/v1/machines/{id}/cold-storage/restore-abort` | `{"id":"<request UUID>","operationId":"<restore request UUID>"}` |
+| POST | `/v1/machines/{id}/cold-storage/abandon` | `{"id":"<request UUID>","confirmMachineId":"<machine UUID>","loss":"host"}`. Also accepts `"loss":"store"`. |
+| GET | `/v1/machines/{id}/cold-storage/requests/{requestId}` | None. Status remains readable after permanent deletion. |
+
+Accounts with machine read authority can read their own cold storage events at
+`GET /v1/events?kind=machine.cold_storage`. The owner filter still applies
+after the machine has been deleted.
+
+Mutations require machine write authority. Abandon requires administrator
+authority and records permanent loss. Foreign machines and request UUIDs
+return 404. Accepted mutations and their replays return 200 with
+`{id,machineId,action,phase,state,code}`. Keep the request UUID and repeat
+the same body after an interrupted response. If discovery returns 404 or a
+different protocol version, the client treats cold storage as unsupported.
+
+Machine list and detail include `capabilities.park` for current eligibility.
+While cold-managed, `coldStorage.state` carries the authoritative state
+alongside the ordinary desired and observed runtime fields.
+`coldStorage.parked` contains the pinned archive, logical and stored sizes,
+and local-removal status once a pin exists. See the [cold storage
+contract](cold-storage.md#api-and-cli) for the phase table, CLI commands and
+stable failure codes.

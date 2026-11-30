@@ -421,10 +421,18 @@ export class MachineStore implements ControlModule {
     result = lifecycleAssignment(db, { ...result, id: String(row.id) });
     for (const hook of this.hooks) result = hook.assignment?.(db, result, forHost) ?? result;
     if (!forHost) {
+      const cold = coldInventory(coldMachine(db, String(row.id)));
+      result.capabilities.park = !cold && canPark(this, db, row);
+      if (cold) {
+        result.coldStorage = cold;
+        result.ready = false;
+        result.guestConnectionReady = false;
+        for (const name of Object.keys(result.capabilities)) result.capabilities[name] = false;
+      }
       const host = db.prepare(`SELECT enabled,${mobileDisplaySelectors} AS mobileDisplay,${terminalSelectors} AS remoteTerminal FROM hosts h WHERE id=?`).get(row.host!);
-      if (mobile) result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+      if (mobile && !cold) result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
         !result.deletion && !leaseOwned(db, String(row.id)) && offersMobileDisplay(host.mobileDisplay, image);
-      result.capabilities.remoteTerminal = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+      result.capabilities.remoteTerminal = !cold && !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
         !result.deletion && !leaseOwned(db, String(row.id)) && offersTerminal(host.remoteTerminal, image);
     }
     return result;
@@ -481,6 +489,7 @@ export class MachineStore implements ControlModule {
       // Check ownership before comparing an existing receipt or parsing its specification.
       const id = machineIdentifier(value.id), old = db.prepare("SELECT * FROM machines WHERE id=?").get(id);
       if (old && !owns(principal, old.owner)) failure("Unknown machine.", 404);
+      requireUnusedColdRequest(db, principal, id);
       const request = validateMachineRequest(value);
       if (old) {
         if (!equal(JSON.parse(String(old.intent)), request)) failure("Request identity is already used for another specification.", 409);
@@ -489,7 +498,6 @@ export class MachineStore implements ControlModule {
       }
       // A baseline carries its preparer's data, so only an administrator makes an account-owned device from one.
       return this.createMachine(db, request, false, principal.kind === "operator" ? null : principal.user?.id ?? null, principal.kind === "operator" || principal.user?.role === "admin");
-      requireUnusedColdRequest(db, principal, id);
     });
   }
   /** Transaction-local admission for generic leases. Caller authenticates the lease/application
@@ -497,6 +505,7 @@ export class MachineStore implements ControlModule {
   createMachine(db: DatabaseSync, value: Json, leased = false, ownerId: string | null = null, baselines = leased): Json {
     if (!db.isTransaction) throw new TypeError("Machine admission requires the caller transaction.");
     const request = validateMachineRequest(value), id = request.id;
+    if (coldOperation(db, id)) failure("Machine identity already belongs to a lifecycle intent.", 409);
     if (leased && ownerId !== null) failure("Leased machines cannot acquire human ownership.", 409);
     const old = db.prepare("SELECT * FROM machines WHERE id=?").get(id);
     if (old) {
@@ -505,7 +514,6 @@ export class MachineStore implements ControlModule {
       const host = db.prepare("SELECT seen,offer FROM hosts WHERE id=?").get(old.host!);
       return this.machine(db, old, !!host && !!persistedOffer(host.offer) && this.store.clock() - Number(host.seen) < this.leaseSeconds);
     }
-    if (coldOperation(db, id)) failure("Machine identity already belongs to a lifecycle intent.", 409);
     if (leased && request.blueprintId) failure("Application leases require their approved image policy, not a machine blueprint.", 400);
     if (request.hostId) requireHostAdmission(db, request.hostId);
     const preset = request.blueprintId ? blueprint(db, request.blueprintId, request.blueprintRevision) : null;
@@ -569,6 +577,7 @@ export class MachineStore implements ControlModule {
   desired(id: string, state: unknown, req: ControlRequest): Json {
     return this.transaction(db => {
       requireScope(req, "write"); const row = visibleMachine(db, req, id); id = String(row.id);
+      requireNotCold(db, id);
       if (state !== "running" && state !== "stopped") failure("Desired state must be running or stopped.");
       if (deletion(db, id)) failure("A machine with a deletion intent cannot change desired state.", 409);
       if (record(db, "lease_members", id)) failure("Lease-owned machines use lease lifecycle actions.", 409);
@@ -577,7 +586,6 @@ export class MachineStore implements ControlModule {
       if (state === "running" && row.desired !== "running") {
         requireHostAdmission(db, String(row.host));
         if (hasPendingPowerOff(db, id)) failure("Resolve the pending power-off intent before restarting.", 409);
-      requireNotCold(db, id);
         if (table(db, "image_tasks") && db.prepare("SELECT 1 FROM image_tasks WHERE machine=? AND state IN ('queued','running','unknown')").get(id)) failure("Resolve the pending image capture before restarting this machine.", 409);
         const host = db.prepare("SELECT * FROM hosts WHERE id=?").get(row.host!);
         if (!host || !persistedOffer(host.offer) || !host.enabled || !this.healthReady(db, String(row.host)) || this.store.clock() - Number(host.seen) >= this.leaseSeconds) failure("Assigned host is offline or draining.", 409);
@@ -598,6 +606,7 @@ export class MachineStore implements ControlModule {
     return this.transaction(db => {
       const row = db.prepare("SELECT preparation_hash,prepared_at FROM machines WHERE id=?").get(id);
       if (!row?.preparation_hash || !secureEqual(String(row.preparation_hash), machineDigest(credential))) failure("Preparation credential rejected.", 401);
+      requireNotCold(db, id);
       db.prepare("UPDATE machines SET preparation_state='ready',prepared_at=? WHERE id=?").run(Number(row!.prepared_at) || this.store.clock(), id);
       return { prepared: true };
     });
@@ -606,7 +615,6 @@ export class MachineStore implements ControlModule {
     id = machineIdentifier(id); const proposed = validateOffer(value.offer), reports = object(value.reports === undefined ? {} : value.reports);
     if (Object.keys(reports).length > 10000) failure("Invalid machine inventory.");
     return this.transaction(db => {
-      requireNotCold(db, id);
       const host = this.authenticate(db, id, credential);
       let previousProvider: unknown;
       try { previousProvider = object(JSON.parse(String(host.offer))).provider; } catch { /* An opaque legacy row has no usable provider contract. */ }
@@ -665,6 +673,8 @@ export class MachineStore implements ControlModule {
   }
   handle(req: ControlRequest) {
     const { method, parts, body, token } = req;
+    const cold = handleColdStorage(this, req, operation => this.transaction(operation));
+    if (cold) return cold;
     const maintenance = this.maintenance.handle(req, operation => this.transaction(operation));
     if (maintenance) return maintenance;
     if (method === "POST" && req.path === "/v1/hosts/enroll") return { body: this.enroll(body, token) };
@@ -698,6 +708,7 @@ export class MachineStore implements ControlModule {
         fields(body, ["action"]);
         if (body.action !== "read" && body.action !== "write" && body.action !== "access") failure("Invalid authorization action.");
         requireScope(req, body.action as "read" | "write" | "access"); const row = visibleMachine(db, req, id);
+        if (body.action !== "read") requireNotCold(db, String(row.id));
         return { authorized: true, machineId: row.id, action: body.action };
       }) };
     }
@@ -705,4 +716,3 @@ export class MachineStore implements ControlModule {
   }
 }
 export function createModule(store: SqliteStore, options: ControlOptions): ControlModule { return new MachineStore(store, options); }
-        if (body.action !== "read") requireNotCold(db, String(row.id));
