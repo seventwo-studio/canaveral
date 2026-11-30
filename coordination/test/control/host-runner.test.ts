@@ -672,3 +672,57 @@ test("a host-only recording receipt keeps the device held even when a heartbeat 
   assert.equal(internals.capturePending('video', String(m.id)), true, "an external edit cannot supply cleanup proof");
   assert.equal(object(runner.captureHealth().capabilities).captureJournalsReady, false);
 });
+
+test("terminal recovery isolates a retired template and retires receipts on fresh inventory proof", async t => {
+  const { config, image, clock } = setup(t);
+  const apple = { ...image, arch: "arm64", guestAccess: true };
+  const healthy = machine(apple), broken = { ...machine({ ...apple, id: "retired-image" }), observed: "running" } as RecordValue;
+  const resized = { ...machine(apple), observed: "running" } as RecordValue;
+  const deleted = randomUUID(), brokenReceipt = randomUUID(), seen = Promise.withResolvers<void>();
+  const logs: string[] = [];
+  let assignments: RecordValue[] = [];
+  const runner = new HostRunner({ ...config, provider: "apple", hostArch: "arm64", templates: [apple] }, {
+    clock, log: message => logs.push(message), transport: fakeTransport(() => ({ machines: assignments })),
+    guest: { async control() { assert.fail("recovery must not send a close to another assignment"); } },
+    providerFactory: () => ({ kind: "apple", check: async () => ({}), async reconcile(m) {
+      if (m.id === healthy.id) seen.resolve();
+      return { state: m.desired, accessReady: true };
+    } }),
+  });
+  t.after(() => runner.close());
+  await runner.connect();
+  for (const m of [healthy, broken, resized]) Object.assign(m, { hostId: runner.identity!.id, ownerId: randomUUID() });
+  const file = join(String(config.stateDir), "remote-terminals.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE remote_pty_cleanup (id TEXT PRIMARY KEY, machine TEXT NOT NULL, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, pty TEXT NOT NULL, opened INTEGER NOT NULL)");
+  const add = db.prepare("INSERT INTO remote_pty_cleanup VALUES (?,?,?,?,?,1)");
+  add.run(brokenReceipt, String(broken.id), String(broken.ownerId), assignmentFingerprint(broken), randomUUID());
+  add.run(randomUUID(), String(resized.id), String(resized.ownerId), assignmentFingerprint({ ...resized, resources: { ...object(resized.resources), cpu: 2 } }), randomUUID());
+  add.run(randomUUID(), deleted, randomUUID(), "obsolete", randomUUID());
+  db.close();
+  await runner.initializeProviders(); await runner.checkEnvironment();
+  assignments = [healthy, broken, resized];
+  await runner.poll();
+  await runner.step();
+  await seen.promise;
+  const failures = () => logs.filter(line => line.includes(brokenReceipt));
+  assert.deepEqual(failures(), [
+    `Terminal cleanup receipt ${brokenReceipt} for machine ${broken.id}: assignment or adapter recovery failed.`,
+  ]);
+  await runner.step();
+  assert.equal(failures().length, 1, "the same stuck receipt does not log on every step");
+  const retained = () => {
+    const reader = new DatabaseSync(file, { readOnly: true, timeout: 15000 });
+    try { return reader.prepare("SELECT machine FROM remote_pty_cleanup").all().map(row => row.machine).sort(); }
+    finally { reader.close(); }
+  };
+  assert.deepEqual(retained(), [broken.id, resized.id].sort(), "the absent machine releases its permit, while a changed running assignment stays charged");
+  assignments = [healthy, ...[broken, resized].map(m => ({ ...m, desired: "stopped", observed: "stopped" }))];
+  clock.mono++;
+  await runner.poll(); await runner.step();
+  assert.deepEqual(retained(), [], "verified stop releases changed and unresolvable assignments before adapter resolution");
+  assignments = [];
+  await runner.poll();
+  await runner.close();
+
+});

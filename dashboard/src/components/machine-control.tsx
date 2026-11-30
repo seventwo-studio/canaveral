@@ -5,7 +5,7 @@ import type {
   PerformAction,
   WorkspaceMachine,
 } from "@/lib/workspace";
-import { errorMessage } from "@/lib/api";
+import { api, errorMessage } from "@/lib/api";
 import {
   ArrowLeft,
   Monitor,
@@ -51,16 +51,35 @@ export function MachineControl({
   const displaySupported = legacyDevice
     ? capabilities.deviceDisplay === true
     : desktopStream;
+  const standaloneShell = machine.attachedShell === false;
+  const remoteShell = standaloneShell && capabilities.remoteTerminal === true;
   const shellSupported =
     machine.template.os !== "ios" &&
-    (capabilities.shell ?? (legacyGuest || machine.template.os === "android"));
-  const filesSupported = capabilities.files ?? (legacyGuest || legacyDevice);
+    (standaloneShell
+      ? remoteShell
+      : (capabilities.shell ??
+        (legacyGuest || machine.template.os === "android")));
+  const filesSupported =
+    machine.attachedFiles !== false &&
+    (capabilities.files ?? (legacyGuest || legacyDevice));
+  const shellUnavailable =
+    machine.template.os === "ios"
+      ? "iOS simulators have no shell."
+      : standaloneShell && !shellSupported
+        ? "Remote terminals are unavailable on this controller or runner."
+        : undefined;
+  const filesUnavailable =
+    machine.attachedFiles === false
+      ? "Files require a locally attached runner."
+      : undefined;
   const accessibilitySupported = capabilities.accessibility ?? desktopStream;
   const supported = displaySupported || shellSupported || filesSupported;
-  const views: Array<[WorkspaceView, string, LucideIcon]> = [];
+  const views: Array<[WorkspaceView, string, LucideIcon, string?]> = [];
   if (displaySupported) views.push(["desktop", "Desktop", Monitor]);
-  if (filesSupported) views.push(["files", "Files", Folder]);
-  if (shellSupported) views.push(["shells", "Terminals", TerminalSquare]);
+  if (filesSupported || filesUnavailable)
+    views.push(["files", "Files", Folder, filesUnavailable]);
+  if (shellSupported || shellUnavailable)
+    views.push(["shells", "Terminals", TerminalSquare, shellUnavailable]);
   const initialView: WorkspaceView = displaySupported
     ? "desktop"
     : filesSupported
@@ -86,7 +105,9 @@ export function MachineControl({
     setError("");
     const session = crypto.randomUUID();
     try {
-      await operate(machine.id, "shell-open", { session });
+      if (remoteShell)
+        await api(`machines/${machine.id}/terminal-sessions`, { id: session });
+      else await operate(machine.id, "shell-open", { session });
       setSessions((old) => [
         ...old,
         { id: session, name: `Shell ${old.length + 1}` },
@@ -98,10 +119,14 @@ export function MachineControl({
       setBusy(false);
     }
   }
+  const endShell = (id: string) =>
+    remoteShell
+      ? api(`machines/${machine.id}/terminal-sessions/${id}/close`, {})
+      : operate(machine.id, "shell-close", { session: id });
   async function closeShell(id: string) {
     setBusy(true);
     try {
-      await operate(machine.id, "shell-close", { session: id });
+      await endShell(id);
       setSessions((old) => old.filter((s) => s.id !== id));
       if (selected === id)
         setSelected(sessions.find((s) => s.id !== id)?.id || null);
@@ -114,11 +139,7 @@ export function MachineControl({
   async function close() {
     if (busy) return;
     setBusy(true);
-    await Promise.allSettled(
-      sessions.map((s) =>
-        operate(machine.id, "shell-close", { session: s.id }),
-      ),
-    );
+    await Promise.allSettled(sessions.map((s) => endShell(s.id)));
     onClose();
   }
   return (
@@ -159,12 +180,14 @@ export function MachineControl({
             role="group"
             aria-label="Workspace views"
           >
-            {views.map(([key, label, Icon]) => (
+            {views.map(([key, label, Icon, reason]) => (
               <Button
                 size="sm"
                 variant="ghost"
                 className="aria-pressed:bg-raised aria-pressed:shadow-xs"
                 key={key}
+                disabled={!!reason}
+                aria-description={reason}
                 onClick={() => setView(key)}
                 aria-pressed={view === key}
               >
@@ -189,6 +212,11 @@ export function MachineControl({
             )}
           </div>
         </DialogHeader>
+        {(filesUnavailable || shellUnavailable) && (
+          <p className="border-b px-4 py-1.5 text-xs text-muted-foreground">
+            {[filesUnavailable, shellUnavailable].filter(Boolean).join(" ")}
+          </p>
+        )}
         {error && (
           <div
             className="flex shrink-0 items-start justify-between gap-3 border-b px-4 py-2 text-sm text-destructive"
@@ -287,6 +315,7 @@ export function MachineControl({
                         <MachineTerminal
                           machine={machine.id}
                           session={s.id}
+                          remote={remoteShell}
                           active={selected === s.id && view === "shells"}
                           onError={setError}
                         />

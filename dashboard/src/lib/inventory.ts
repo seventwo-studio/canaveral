@@ -197,7 +197,7 @@ export function machinesResponse(value: unknown): Machine[] {
     optionalStrings(t, ["name", "revision"]);
     booleans(t, ["guestAccess"], true);
     requiredStrings(record(m.preparation), ["state"]);
-    booleans(m, ["ready"], true);
+    booleans(m, ["ready", "attachedFiles", "attachedShell"], true);
     optionalStrings(m, ["detail"]);
     if (m.ownerId != null && (!string(m.ownerId) || !m.ownerId))
       throw new Error("Invalid machine owner.");

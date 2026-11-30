@@ -5,10 +5,17 @@ export interface WorkspaceMachine {
   name: string;
   observed: string;
   ready?: boolean;
+  attachedFiles?: boolean;
+  attachedShell?: boolean;
   template: { os: string; arch: string; mode: string; guestAccess?: boolean };
   capabilities?: Partial<
     Record<
-      "desktopStream" | "deviceDisplay" | "shell" | "files" | "accessibility",
+      | "desktopStream"
+      | "deviceDisplay"
+      | "shell"
+      | "files"
+      | "accessibility"
+      | "remoteTerminal",
       boolean
     >
   >;
@@ -164,6 +171,10 @@ export interface ShellStatus {
 }
 export function shellStatus(text: string): ShellStatus {
   const value = record(JSON.parse(text));
+  if (value.type === "truncated") return { truncated: true };
+  if (value.type === "error" && typeof value.message === "string")
+    return { error: value.message };
+  if (value.type === "exited") value.exited = true;
   if (
     (value.truncated !== undefined && typeof value.truncated !== "boolean") ||
     (value.exited !== undefined && typeof value.exited !== "boolean") ||

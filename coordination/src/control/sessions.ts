@@ -293,9 +293,9 @@ export function createModule(store: SqliteStore, options: ControlOptions): Sessi
 
 export interface SessionCommandClient { request(command: SessionCommand | VideoSessionCommand | DisplaySessionCommand | LiveViewCommand | TunnelCommand): Promise<unknown> }
 /** Session families with their own controller modules; ordinary lease sessions use none. */
-export type SessionFamily = 'video' | 'display' | 'live' | 'tunnel';
+export type SessionFamily = 'video' | 'display' | 'terminal' | 'live' | 'tunnel';
 /** Route segment and command prefix of each family, and who may attach its consumer side. */
-const FAMILIES = { video: { segment: 'video-sessions', owners: 'hosts|machines|leases' }, display: { segment: 'display-sessions', owners: 'hosts|machines' }, live: { segment: 'live-views', owners: 'hosts|machines|leases' }, tunnel: { segment: 'tunnels', owners: 'hosts|leases' } } as const;
+const FAMILIES = { video: { segment: 'video-sessions', owners: 'hosts|machines|leases' }, display: { segment: 'display-sessions', owners: 'hosts|machines' }, terminal: { segment: 'terminal-sessions', owners: 'hosts|machines' }, live: { segment: 'live-views', owners: 'hosts|machines|leases' }, tunnel: { segment: 'tunnels', owners: 'hosts|leases' } } as const;
 interface Pair {
   view: { id: string; generation: string; capability: RelayCapability; direction?: string; captureId?: string }; peers: Partial<Record<SessionSide, SocketPeer>>; started: Promise<void>; start(): void; closed: boolean;
   /** Video: the host's finish was relayed, so the consumer may acknowledge it. */
@@ -338,7 +338,7 @@ class SocketPeer {
   private lastFrame = Date.now();
   private lastPing = Date.now();
   private timer: NodeJS.Timeout;
-  constructor(readonly socket: Duplex, readonly server = true, heartbeat: SessionHeartbeat = SESSION_HEARTBEAT) {
+  constructor(readonly socket: Duplex, readonly server = true, heartbeat: SessionHeartbeat = SESSION_HEARTBEAT, readonly writeDeadline = 30_000) {
     socket.on("error", () => {});
     this.timer = setInterval(() => {
       if (Date.now() - this.lastFrame >= heartbeat.timeoutMs) { this.close(); return; }
@@ -391,7 +391,7 @@ class SocketPeer {
   }
   async write(data: Uint8Array): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { this.close(); finish(new ServiceError("Session output remained blocked; delivery is uncertain.", 408, { retryable: false, outcome: "unknown" })); }, 30_000);
+      const timer = setTimeout(() => { this.close(); finish(new ServiceError("Session output remained blocked; delivery is uncertain.", 408, { retryable: false, outcome: "unknown" })); }, this.writeDeadline);
       const closed = (): void => finish(new ServiceError("Session disconnected during output.", 410));
       const finish = (error?: Error | null): void => { clearTimeout(timer); this.socket.off("close", closed); error ? reject(error) : resolve(); };
       this.socket.once("close", closed);
@@ -430,7 +430,7 @@ class SocketPeer {
 }
 
 /** HTTP boundary checks are repeated here before durable attachment, including on direct callers. */
-type AttachCommand = Extract<SessionCommand | VideoSessionCommand | DisplaySessionCommand | LiveViewCommand | TunnelCommand, { type: 'sessions.attach' | 'video-sessions.attach' | 'display-sessions.attach' | 'live-views.attach' | 'tunnels.attach' }>;
+type AttachCommand = Extract<SessionCommand | VideoSessionCommand | DisplaySessionCommand | LiveViewCommand | TunnelCommand, { type: 'sessions.attach' | 'video-sessions.attach' | 'display-sessions.attach' | 'terminal-sessions.attach' | 'live-views.attach' | 'tunnels.attach' }>;
 function upgradeRequest(req: IncomingMessage, family?: SessionFamily): { key: string; token: string; command: AttachCommand } {
   const path = req.url ?? "", p = path.split("/");
   // Video and live-view consumers also attach through their lease; display relays remain owner-only; tunnels are lease-only.
@@ -457,9 +457,10 @@ function upgradeRequest(req: IncomingMessage, family?: SessionFamily): { key: st
 }
 /** Concurrent monitor checks, and consecutive transient failures (at 250 ms) before a pair ends. */
 const MONITOR_CONCURRENCY = 8, MONITOR_TRANSIENT_LIMIT = 40;
-export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; captureDispatchGuard(id: string, generation: string): () => boolean; close(): void } {
-  if ([options.video, options.display, options.live, options.tunnel].filter(Boolean).length > 1) throw new ServiceError("Choose one session family.", 400);
-  const family: SessionFamily | undefined = options.video ? 'video' : options.display ? 'display' : options.live ? 'live' : options.tunnel ? 'tunnel' : undefined;
+export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; terminal?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; captureDispatchGuard(id: string, generation: string): () => boolean; close(): void } {
+  if ([options.video, options.display, options.live, options.tunnel, options.terminal].filter(Boolean).length > 1) throw new ServiceError("Choose one session family.", 400);
+  const family: SessionFamily | undefined = options.video ? 'video' : options.display ? 'display' : options.terminal ? 'terminal' : options.live ? 'live' : options.tunnel ? 'tunnel' : undefined;
+  const capability = family === 'terminal' ? 'pty' : family;
   const prefix = family ? FAMILIES[family].segment : 'sessions' as const;
   const pairs = new Map<string, Pair>(), heartbeat = heartbeatOption(options.heartbeat); let stopped = false, monitoring = false;
   const disconnect = (pair: Pair): void => {
@@ -488,6 +489,16 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
   const transient = (error: unknown) => !(error instanceof ServiceError) || error.status === 429 || error.status >= 500;
   /** One authority check per tunnel pair at a time, shared by the monitor and both relay
    * directions. A success starts a new interval and a new relay budget. */
+  const terminalAuthority = async (pair: Pair): Promise<boolean> => {
+    for (let delay = 50; !pair.closed; delay *= 2) {
+      try { return await authorized(pair, true); }
+      catch (error) {
+        if (!transient(error) || delay > 800) throw error;
+        await pause(delay);
+      }
+    }
+    return false;
+  };
   const attempt = (pair: Pair): Promise<boolean> => {
     const gate = pair.gate!;
     if (!gate.checking) {
@@ -559,7 +570,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         if (head.length > MAX_BINARY_BYTES + 14) throw new ServiceError("Session upgrade input exceeds its budget.", 400);
         socket.pause();
         const view = await client.request(command) as Pair['view']; claimed = command;
-        if (family ? view.capability !== family : view.capability === 'video' || view.capability === 'live') throw new ServiceError('Session capability differs from its broker.', 409);
+        if (family ? view.capability !== capability : view.capability === 'video' || view.capability === 'live') throw new ServiceError('Session capability differs from its broker.', 409);
         if (stopped || socket.destroyed) throw new ServiceError("Session disconnected during admission.", 410);
         const identity = view.id + ":" + view.generation;
         pair = pairs.get(identity);
@@ -569,7 +580,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
           pair = { view, peers: {}, started, start, closed: false, ...(family === 'tunnel' ? { gate: { checked: 0, ready: false, used: unusedBudget() } } : {}) }; pairs.set(identity, pair);
         }
         if (pair.closed || pair.peers[command.side]) throw new ServiceError("Session peer cannot be replaced.", 409);
-        peer = new SocketPeer(socket, true, heartbeat); pair.peers[command.side] = peer;
+        peer = new SocketPeer(socket, true, heartbeat, family === 'terminal' ? 5_000 : undefined); pair.peers[command.side] = peer;
         const currentPair = pair;
         socket.once("close", () => disconnect(currentPair));
         const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -580,7 +591,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         // peer owns startup; socket writes complete before ready is emitted.
         (peer as SocketPeer & { accepted?: boolean }).accepted = true;
         if (Object.values(pair.peers).length === 2 && Object.values(pair.peers).every(p => (p as SocketPeer & { accepted?: boolean }).accepted)) {
-          if (!await authorized(pair, true) || pair.closed || Object.values(pair.peers).some(p => p.socket.destroyed || p.socket.readableEnded)) throw new ServiceError("Session authorization ended.", 410);
+          if (!await (family === 'terminal' ? terminalAuthority(pair) : authorized(pair, true)) || pair.closed || Object.values(pair.peers).some(p => p.socket.destroyed || p.socket.readableEnded)) throw new ServiceError("Session authorization ended.", 410);
           if (pair.gate) { pair.gate.ready = true; pair.gate.checked = performance.now(); pair.gate.used = unusedBudget(); }
           pair.ready = true;
           const ready = Buffer.from(JSON.stringify({ type: "ready", sessionId: view.id, generation: view.generation, capability: view.capability }));
@@ -605,7 +616,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
           if (view.capability === "tunnel" && !(relayed instanceof Uint8Array) && relayed.type === "open" && (view.direction === "reverse") !== (command.side === "host")) throw new ServiceError("Tunnel streams open only from the listening side.", 409);
           const finishing = view.capability === "video" && command.side === "host" && !(relayed instanceof Uint8Array) && relayed.type === "finish";
           if (pair.gate) await admit(pair, command.side, message.data.byteLength, !(relayed instanceof Uint8Array) && relayed.type === "open");
-          else if (!await authorized(pair, true, finishing)) throw new ServiceError("Session authorization ended.", 410);
+          else if (!await (family === 'terminal' ? terminalAuthority(pair) : authorized(pair, true, finishing))) throw new ServiceError("Session authorization ended.", 410);
           if (pair.closed) throw new ServiceError("Session authorization ended.", 410);
           const other = pair.peers[command.side === "host" ? "consumer" : "host"];
           if (!other) throw new ServiceError("Session peer ended.", 410);
@@ -663,7 +674,7 @@ export class SessionConnection implements SessionChannel {
   private check(): void { if (this.failure) throw this.failure; if (!this.allowed()) throw new ServiceError("Session authorization or connection ended.", 410, { code: "session_disconnected", retryable: false }); }
   static async connect(origin: string, path: string, token: string, options: { authorized?: () => boolean; binding?: Binding; ca?: ConnectionOptions["ca"]; heartbeat?: SessionHeartbeat; onUnclaimed?: () => void } = {}): Promise<SessionConnection> {
     let url: URL; try { url = new URL(origin); } catch { throw new ServiceError("Invalid session origin.", 400); }
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash || !/^\/v1\/(?:(hosts|leases)\/[0-9a-f-]+\/(?:sessions|tunnels)|(hosts|machines)\/[0-9a-f-]+\/(?:video-sessions|display-sessions|live-views)|leases\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/.test(path)) throw new ServiceError("Invalid session origin or attachment path.", 400);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash || !/^\/v1\/(?:(hosts|leases)\/[0-9a-f-]+\/(?:sessions|tunnels)|(hosts|machines)\/[0-9a-f-]+\/(?:video-sessions|display-sessions|terminal-sessions|live-views)|leases\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/.test(path)) throw new ServiceError("Invalid session origin or attachment path.", 400);
     secret(token);
     const allowed = options.authorized ?? (() => true), heartbeat = heartbeatOption(options.heartbeat);
     if (!allowed()) { options.onUnclaimed?.(); throw new ServiceError("Session authorization ended.", 410); }
@@ -757,13 +768,16 @@ export class GuestHelperAccess {
     return binding;
   }
   private app(app: string | undefined): void { if (app !== undefined) throw new ServiceError("Native guest files do not use simulator app containers.", 400); }
-  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean, dispatch?: () => void): Promise<Record<string, unknown>> {
     const args = request.arguments;
     if (!args || typeof args !== "object" || Array.isArray(args)) throw new ServiceError("Invalid native guest arguments.", 400);
     const action = request.action;
     if (typeof action === "string" && ["shell-open", "shell-read", "shell-write", "shell-resize", "shell-close"].includes(action)) {
       const b = await this.binding(machine, image, folder);
-      return new GuestChunkShells((path, body) => b.call(path, body, action === "shell-close")).control(action, args as Record<string, unknown>);
+      return new GuestChunkShells((path, body) => {
+        if (terminalAuthority && !terminalAuthority()) throw new ServiceError("Terminal authorization ended before guest dispatch.", 410);
+        return b.call(path, body, action === "shell-close", dispatch);
+      }).control(action, args as Record<string, unknown>);
     }
     if (action === "list-files") {
       const v = exact(args, ["path"]), b = await this.binding(machine, image, folder);

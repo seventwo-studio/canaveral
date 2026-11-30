@@ -289,7 +289,7 @@ function routeAllowed(method: string, route: string): boolean {
   if (method === "GET" && (route === "/api/v1/consumers" || new RegExp(`^/api/v1/(?:runner-enrollments|resource-domains)/${UUID}$`).test(route))) return true;
   if (method === "POST" && (["runners/credential", "runners/revoke", "consumers", "runner-enrollments", "model-catalog", "resource-domains", "model-grants", "model-grants/revoke", "model-runner-approvals", "model-runner-approvals/revoke", "linux-lease-images", "linux-lease-grants", "linux-lease-grants/revoke", "linux-lease-runner-approvals", "linux-lease-runner-approvals/revoke"].some(path => route === `/api/v1/${path}`) || new RegExp(`^/api/v1/(?:consumers/${UUID}/(?:credential|revoke)|runner-enrollments/${UUID}/revoke|updates/artifacts/[a-f0-9]{64})$`).test(route))) return true;
   if (method === "GET" && (["/api/v1/models", "/api/v1/jobs"].includes(route) || new RegExp(`^/api/v1/(?:jobs/${UUID}|app-artifacts/${UUID}|machines/${UUID}/(?:video-sessions|live-views)/${UUID})$`).test(route))) return true;
-  if (method === "POST" && (route === "/api/v1/jobs" || new RegExp(`^/api/v1/(?:jobs/${UUID}/cancel|machines/${UUID}/(?:app-artifacts|video-sessions|live-views)|machines/${UUID}/(?:video-sessions|live-views)/${UUID}/close|app-artifacts/${UUID}/(?:chunks|complete|delete))$`).test(route))) return true;
+  if (method === "POST" && (route === "/api/v1/jobs" || new RegExp(`^/api/v1/(?:jobs/${UUID}/cancel|machines/${UUID}/(?:app-artifacts|video-sessions|live-views|terminal-sessions)|machines/${UUID}/(?:video-sessions|live-views|terminal-sessions)/${UUID}/close|machines/${UUID}/terminal-sessions/${UUID}/reconnect|app-artifacts/${UUID}/(?:chunks|complete|delete))$`).test(route))) return true;
   if (method === "GET" && new RegExp(`^/api/v1/updates/(?:releases|rollouts)(?:/${UUID})?$`).test(route)) return true;
   if (method === "POST" && (route === "/api/v1/updates/releases" || route === "/api/v1/updates/rollouts" || new RegExp(`^/api/v1/updates/rollouts/${UUID}/cancel$`).test(route))) return true;
   if (method === "GET") return ["/api/v1/auth/status", "/api/v1/auth/session", "/api/v1/auth/tokens", "/api/v1/users", "/api/v1/admin/tokens",
@@ -561,7 +561,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
        * cleanup; this gateway also rechecks machine access before the upgrade and every
        * interval after it, and a lost check tears down both sockets. `open` names the controller
        * attachment path once the browser upgrade is validated and access is confirmed. */
-      async function relaySession(machineId: string, open: () => Promise<string>): Promise<void> {
+      async function relaySession(machineId: string, open: () => Promise<string>, terminal = false): Promise<void> {
         if (!upgrade) throw new DashboardError("A same-origin dashboard WebSocket is required.", 403);
         if (!cookieToken || authorization !== undefined || !browserOrigin) throw new DashboardError("A same-origin dashboard WebSocket is required.", 403);
         const key = oneHeader(request, "sec-websocket-key");
@@ -579,7 +579,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
         const socket = upgrade.socket as Socket;
         socket.setTimeout(0);
         const authorized: Authorization = async () => { try { await authorizeMachine(machineId); return true; } catch { return false; } };
-        await guarded(authorized, async () => {
+        const pipe = async () => {
           // Either side may already have closed while the upstream attachment was pending.
           const ended = new Promise<void>(resolve => { socket.once("close", resolve); peer.socket.once("close", resolve); if (socket.destroyed || peer.socket.destroyed) resolve(); });
           const stop = () => { socket.destroy(); peer.socket.destroy(); };
@@ -590,7 +590,9 @@ export function createDashboardServer(config: DashboardConfig): Server {
           if (peer.head.length) socket.write(peer.head);
           socket.pipe(peer.socket).pipe(socket);
           await ended;
-        }, () => { socket.destroy(); peer.socket.destroy(); });
+        };
+        if (terminal) await pipe(); // The terminal broker rechecks access on every message and while idle.
+        else await guarded(authorized, pipe, () => { socket.destroy(); peer.socket.destroy(); });
         socket.destroy(); peer.socket.destroy();
       }
       if (videoRoute && upgrade) { await relaySession(videoRoute[1]!, async () => route.slice(4)); return; }
@@ -623,6 +625,19 @@ export function createDashboardServer(config: DashboardConfig): Server {
           }
           return;
         }
+        if (action.startsWith("shells/") && !connectors.shell && upgrade) {
+          const id = machineRoute[4]!;
+          await relaySession(machineId, async () => {
+            const path = `/v1/machines/${machineId}/terminal-sessions/${id}`;
+            const { body } = await upstream("GET", path, token);
+            if (body.id !== id || body.machineId !== machineId || body.capability !== "pty" ||
+                typeof body.generation !== "string" || !new RegExp(`^${UUID}$`).test(body.generation)) {
+              throw new DashboardError("Terminal session response did not match the request.", 502);
+            }
+            return path + "/" + body.generation;
+          }, true);
+          return;
+        }
         if (action === "desktop" || action.startsWith("shells/")) {
           const connector = action === "desktop" ? connectors.desktop : connectors.shell;
           if (!connector) throw new DashboardError("No interactive transport is attached to this dashboard.", 409);
@@ -643,7 +658,7 @@ export function createDashboardServer(config: DashboardConfig): Server {
           await guarded(authorized, async signal => {
             let closed = () => {};
             const disconnected = new Promise<void>(resolve => { closed = resolve; upgrade.socket.once("close", closed); });
-            try { await Promise.race([connector.attach({ machineId, sessionId: machineRoute[5], request, socket: upgrade.socket, head: upgrade.head, authorized, signal }), disconnected]); }
+            try { await Promise.race([connector.attach({ machineId, sessionId: machineRoute[4], request, socket: upgrade.socket, head: upgrade.head, authorized, signal }), disconnected]); }
             finally { upgrade.socket.off("close", closed); }
           }, () => { upgrade.socket.destroy(); });
           upgrade.socket.end(); return;
@@ -758,6 +773,22 @@ export function createDashboardServer(config: DashboardConfig): Server {
         }
         respond(previewLifecycle.handle(owner,method,id,value,collection === "builds")); return;
       }
+      const terminal = new RegExp(`^/api/v1/machines/(${UUID})/terminal-sessions(?:/${UUID}/(?:close|reconnect))?$`).exec(route);
+      if (terminal) {
+        if (!cookieToken || authorization !== undefined || !browserOrigin) throw new DashboardError("A same-origin dashboard session is required.", 403);
+        await authorizeMachine(terminal[1]!);
+        try {
+          const result = await upstream(method, route.slice(4), token, value);
+          respond(result.body, result.status);
+        } catch (error) {
+          if (error instanceof DashboardError && error.status === 404 && route.endsWith("/terminal-sessions") &&
+              object((await upstream("GET", `/v1/machines/${terminal[1]}`, token)).body.capabilities ?? {}).remoteTerminal === undefined) {
+            throw new DashboardError("The controller does not support remote terminals.", 409, { code: "capability_unsupported" });
+          }
+          throw error;
+        }
+        return;
+      }
       if (route === "/api/v1/auth/logout") setCookie("", true);
       const path = browserCollection.test(route) || browserItem.test(route) ? route.replace("/api/v1/", "/v1/admin/") : route.slice(4);
       if (method === "GET" && maintenanceStatusPath.test(path)) {
@@ -773,13 +804,16 @@ export function createDashboardServer(config: DashboardConfig): Server {
       }
       const result = await upstream(method, forwarded, token, value);
       // Older controllers only expose the provider-level desktopStream flag.
-      if (connectors.desktop && method === "GET" && /^\/api\/v1\/machines(?:\/[a-f0-9-]{36})?$/.test(route)) {
+      if (method === "GET" && /^\/api\/v1\/machines(?:\/[a-f0-9-]{36})?$/.test(route)) {
         const machines = Array.isArray(result.body.machines) ? result.body.machines : [result.body];
         for (const item of machines) {
           const machine = object(item);
-          if (!machine.template || object(machine.template).mode !== "device") continue;
+          if (!machine.template) continue;
           const capabilities = object(machine.capabilities ?? {});
-          machine.capabilities = { ...capabilities, deviceDisplay: !machine.lease && !machine.deletion && capabilities.desktopStream === true };
+          machine.attachedFiles = !!connectors.upload && !!connectors.download;
+          machine.attachedShell = !!connectors.shell;
+          if (connectors.desktop && object(machine.template).mode === "device")
+            machine.capabilities = { ...capabilities, deviceDisplay: !machine.lease && !machine.deletion && capabilities.desktopStream === true };
         }
       }
       if (route === "/api/v1/connection-setups") result.body.controllerUrl = origin.origin;
