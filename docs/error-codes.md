@@ -162,10 +162,14 @@ status.
 | --- | --- | --- | --- |
 | `cold_storage_unavailable` | 503, receipt | The host or verified store is temporarily unavailable | Retry the same request ID when the host and store are reachable |
 | `cold_storage_full` | 409, receipt | Cold-store capacity or quota is exhausted | Free space or raise quota before resuming the same operation |
-| `cold_restore_capacity` | 409 | Restore disk exceeds available working capacity on the host or shared domain | Retry the same request ID later when capacity is available |
+| `cold_restore_capacity` | 409, receipt | Restore disk exceeds host or shared-domain capacity or actual filesystem headroom | Retry the same request ID when capacity is available, or abort before publication |
 | `cold_archive_integrity` | 409, receipt | The archive, its objects or their binding failed verification | Recover the exact pinned bytes before resuming |
 | `cold_archive_version_unsupported` | 409, receipt | The reader does not support this archive format version | Use a compatible reader |
 | `cold_operation_uncertain` | 409, receipt | A cold-storage effect has no confirmed outcome | Retain capacity, inspect the durable journal and recover the same request |
+| `cold_assignment_mismatch` | 409, receipt | The host's recomputed fingerprint differs from the controller assignment binding | Verify the assignment and ownership evidence before resuming |
+| `cold_abort_too_late` | 409, receipt | Removal was issued for park or local publication began for restore | Finish the original work before requesting another operation |
+| `cold_item_invalid` | receipt | The heartbeat item has invalid known fields or a duplicate identity | Drop the rejected item and inspect the sender's batch |
+| `cold_report_stale` | receipt | The report does not match an active binding or a settled replay | Drop the rejected report and retain its journal evidence |
 
 
 ## Linux workspace transfers

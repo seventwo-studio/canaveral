@@ -7,6 +7,7 @@ export const COLD_ENCODED_CHUNK_BYTES = 17 * 1024 ** 2;
 export const COLD_MANIFEST_BYTES = 32 * 1024 ** 2;
 export const COLD_LOGICAL_BYTES = 16 * 1024 ** 4;
 export const COLD_MAX_OBJECTS = 131_072;
+export const COLD_DATA_EXTENT_BYTES = COLD_MAX_OBJECTS * COLD_CHUNK_BYTES;
 export const COLD_MAX_FILES = 4_096;
 export const COLD_MAX_ARCHIVE_BYTES = COLD_MAX_OBJECTS * COLD_ENCODED_CHUNK_BYTES + COLD_MANIFEST_BYTES;
 export const COLD_HEARTBEAT_BATCH = 64;
@@ -18,9 +19,14 @@ export const coldStorageErrors = {
   integrity: { code: "cold_archive_integrity", status: 409, retryable: false },
   version: { code: "cold_archive_version_unsupported", status: 409, retryable: false },
   uncertain: { code: "cold_operation_uncertain", status: 409, retryable: false, outcome: "unknown" },
+  assignment: { code: "cold_assignment_mismatch", status: 409, retryable: false },
+  abortTooLate: { code: "cold_abort_too_late", status: 409, retryable: false },
+  invalidItem: { code: "cold_item_invalid", status: "receipt", retryable: false },
+  staleReport: { code: "cold_report_stale", status: "receipt", retryable: false },
 } as const;
 export type ColdStorageErrorCode = typeof coldStorageErrors[keyof typeof coldStorageErrors]["code"];
-export type ColdWorkErrorCode = ColdStorageErrorCode | "capability_unsupported";
+type ColdRejectionCode = typeof coldStorageErrors.invalidItem.code | typeof coldStorageErrors.staleReport.code;
+export type ColdWorkErrorCode = Exclude<ColdStorageErrorCode, ColdRejectionCode> | "capability_unsupported";
 type ColdRetryCode = typeof coldStorageErrors.unavailable.code | typeof coldStorageErrors.capacity.code;
 type ColdBlockedCode = Exclude<ColdWorkErrorCode, ColdRetryCode>;
 
@@ -70,6 +76,7 @@ export interface ColdArchiveObject {
   offset: number;
   logicalBytes: number;
   storedBytes: number;
+  logicalSha256: string;
   sha256: string;
 }
 
@@ -111,7 +118,8 @@ export interface ColdParkedRecord {
 
 export type ColdMachineStorage =
   | { state: "parking"; parked: null }
-  | { state: "parked" | "restoring" | "stopped" | "deleting"; parked: ColdParkedRecord };
+  | { state: "stopped"; parked: ColdParkedRecord | null }
+  | { state: "parked" | "restoring" | "deleting"; parked: ColdParkedRecord };
 
 export interface ColdDiscovery {
   protocolVersion: 1;
@@ -123,6 +131,8 @@ export interface ColdCapability extends ColdDiscovery {
   ready: boolean;
 }
 
+export interface ColdAssignmentFence { generation: number }
+
 export interface ColdWorkBinding {
   machineId: string;
   hostId: string;
@@ -133,39 +143,47 @@ export interface ColdWorkBinding {
   assignmentSha256: string;
 }
 
-export type ColdWorkPhase = "park-upload" | "park-remove" | "restore-publish" | "restore-delete" | "parked-delete";
+type ColdAbortPhase = "park-abort" | "restore-abort";
+type ColdFenceReleasePhase = ColdAbortPhase | "restore-delete" | "parked-delete";
+export type ColdWorkPhase = "park-upload" | "park-remove" | "restore-publish" | ColdFenceReleasePhase;
 
 export type ColdWorkTask = {
   [P in ColdWorkPhase]: ColdWorkBinding & { phase: P } &
-    (P extends "park-upload" ? { machine: ColdMachineIdentity } : { archive: ColdArchivePin })
+    (P extends "park-upload" ? { machine: ColdMachineIdentity } :
+      P extends "park-abort" ? { abortId: string; archive: ColdArchivePin | null } :
+      P extends "restore-abort" ? { abortId: string; archive: ColdArchivePin } : { archive: ColdArchivePin })
 }[ColdWorkPhase];
 
 type ColdWorkProof = {
   "park-upload": { archive: ColdArchivePin; readBackVerified: true };
   "park-remove": { manifestSha256: string; storageRemoved: true };
+  "park-abort": { localStorageVerified: true; fenceReleased: true; uploadDisposition: "deleted" | "tombstoned" };
   "restore-publish": { manifestSha256: string; storagePublished: true; executionStopped: true };
+  "restore-abort": { manifestSha256: string; stagingRemoved: true; nothingPublished: true };
   "restore-delete": { manifestSha256: string; archiveDeleted: true };
   "parked-delete": { manifestSha256: string; archiveDeleted: true };
 };
 
+type ColdAbortIdentity<P> = P extends ColdAbortPhase ? { abortId: string } : unknown;
 export type ColdWorkReceipt = {
-  [P in ColdWorkPhase]: ColdWorkBinding & { phase: P; state: "complete" } & ColdWorkProof[P]
+  [P in ColdWorkPhase]: ColdWorkBinding & { phase: P; state: "complete" } & ColdAbortIdentity<P> & ColdWorkProof[P]
 }[ColdWorkPhase];
-export type ColdWorkFailure = ColdWorkBinding & { phase: ColdWorkPhase } & (
+type ColdWorkProgress =
   | { state: "retrying"; code: ColdRetryCode }
-  | { state: "blocked"; code: ColdBlockedCode }
-);
-export type ColdParkAbort = ColdWorkBinding & {
-  phase: "park-upload";
-  state: "aborted";
-  code: "capability_unsupported";
-  localStorageVerified: true;
-  uncommittedArchiveAbsent: true;
-};
-export type ColdWorkReport = ColdWorkReceipt | ColdWorkFailure | ColdParkAbort;
+  | { state: "blocked"; code: ColdBlockedCode };
+export type ColdWorkFailure = {
+  [P in ColdWorkPhase]: ColdWorkBinding & { phase: P } & ColdAbortIdentity<P> & ColdWorkProgress
+}[ColdWorkPhase];
+export type ColdFenceRelease = {
+  [P in ColdFenceReleasePhase]: ColdWorkBinding & { phase: P; state: "released" } & ColdAbortIdentity<P>
+}[ColdFenceReleasePhase];
+export type ColdWorkReport = ColdWorkReceipt | ColdWorkFailure | ColdFenceRelease;
 
-export type ColdWorkAcknowledgement = ColdWorkBinding & { phase: ColdWorkPhase };
-export interface ColdHostHeartbeat {
+/** Index in the reports array of the same authenticated heartbeat exchange. */
+export type ColdWorkAcknowledgement =
+  | { reportIndex: number; status: "accepted" }
+  | { reportIndex: number; status: "rejected"; code: ColdRejectionCode };
+export interface ColdHostHeartbeat extends ColdDiscovery {
   capability: ColdCapability | null;
   reports: ColdWorkReport[];
 }
@@ -174,18 +192,22 @@ export interface ColdControllerHeartbeat extends ColdDiscovery {
   acknowledged: ColdWorkAcknowledgement[];
 }
 
-export type ColdAction = "park" | "restore" | "delete";
+export type ColdAction = "park" | "restore" | "delete" | ColdAbortPhase | "abandon";
 export interface ColdActionRequest { id: string }
+export interface ColdAbortRequest extends ColdActionRequest { operationId: string }
+export interface ColdAbandonRequest extends ColdActionRequest {
+  confirmMachineId: string;
+  loss: "host" | "store";
+}
 type ColdActionProgress =
-  | { state: "pending" | "complete"; code: null }
-  | { state: "retrying"; code: ColdRetryCode }
-  | { state: "blocked"; code: ColdBlockedCode }
-  | { state: "aborted"; code: "capability_unsupported" };
+  | { state: "pending" | "complete" | "aborted" | "abandoned"; code: null }
+  | { state: "refused"; code: typeof coldStorageErrors.abortTooLate.code }
+  | ColdWorkProgress;
 export type ColdActionStatus = ColdActionProgress & {
   id: string;
   machineId: string;
   action: ColdAction;
-  phase: ColdWorkPhase;
+  phase: ColdWorkPhase | "abandon";
 };
 
 type Json = Record<string, unknown>;
@@ -198,8 +220,12 @@ function invalid(label: string): never {
 }
 
 function fields(value: Json, label: string, required: readonly string[], optional: readonly string[] = []): void {
-  if (required.some(key => !Object.hasOwn(value, key)) ||
-      Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) invalid(label);
+  requireFields(value, label, required);
+  if (Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) invalid(label);
+}
+
+function requireFields(value: Json, label: string, required: readonly string[]): void {
+  if (required.some(key => !Object.hasOwn(value, key))) invalid(label);
 }
 
 function match(value: unknown, pattern: RegExp): value is string {
@@ -269,11 +295,12 @@ function archiveVersion(value: unknown): void {
 }
 
 const identityFields = ["machineId", "hostId", "ownerId", "name", "template", "diskGiB", "assignmentSha256"] as const;
-export function parseColdMachineIdentity(value: unknown): ColdMachineIdentity {
+export function parseColdMachineIdentity(value: unknown, onWire = false): ColdMachineIdentity {
   const v = object(value);
-  fields(v, "machine identity fields", identityFields);
+  const checkFields = onWire ? requireFields : fields;
+  checkFields(v, "machine identity fields", identityFields);
   const template = object(v.template);
-  fields(template, "template pin fields", ["id", "revision", "arch"]);
+  checkFields(template, "template pin fields", ["id", "revision", "arch"]);
   if (!match(v.machineId, uuid) || !match(v.hostId, uuid) || !(v.ownerId === null || match(v.ownerId, uuid)) ||
       !text(v.name, 100) || !text(template.id, 100) || !text(template.revision, 100) ||
       (template.arch !== "arm64" && template.arch !== "amd64") ||
@@ -283,10 +310,11 @@ export function parseColdMachineIdentity(value: unknown): ColdMachineIdentity {
 
 export function parseColdArchiveObject(value: unknown): ColdArchiveObject {
   const v = object(value);
-  fields(v, "archive object fields", ["objectId", "offset", "logicalBytes", "storedBytes", "sha256"]);
+  fields(v, "archive object fields", ["objectId", "offset", "logicalBytes", "storedBytes", "logicalSha256", "sha256"]);
   if (!match(v.objectId, /^[0-9a-f]{8}$/) || !integer(v.offset, 0, COLD_LOGICAL_BYTES) ||
       !integer(v.logicalBytes, 1, COLD_CHUNK_BYTES) || v.offset + v.logicalBytes > COLD_LOGICAL_BYTES ||
-      !integer(v.storedBytes, 20, COLD_ENCODED_CHUNK_BYTES) || !match(v.sha256, sha256)) invalid("archive object");
+      !integer(v.storedBytes, 20, COLD_ENCODED_CHUNK_BYTES) ||
+      !match(v.logicalSha256, sha256) || !match(v.sha256, sha256)) invalid("archive object");
   return v as unknown as ColdArchiveObject;
 }
 
@@ -320,6 +348,7 @@ export function parseColdArchiveManifest(value: unknown): ColdArchiveManifest {
   const paths = new Set<string>();
   const directories = new Map<string, string>();
   let total = 0;
+  let dataExtentBytes = 0;
   let objectCount = 0;
   let previousPath = "";
   for (const raw of v.files) {
@@ -342,27 +371,44 @@ export function parseColdArchiveManifest(value: unknown): ColdArchiveManifest {
     for (const entry of file.objects) {
       if (entry.objectId !== objectCount.toString(16).padStart(8, "0")) invalid("manifest object ordinal");
       objectCount++;
+      dataExtentBytes += entry.logicalBytes;
+      if (dataExtentBytes > COLD_DATA_EXTENT_BYTES) invalid("manifest data extent size");
     }
   }
   return v as unknown as ColdArchiveManifest;
 }
 
-export function parseColdArchivePin(value: unknown): ColdArchivePin {
+export function parseColdArchivePin(value: unknown, onWire = false): ColdArchivePin {
   const v = object(value);
   if (!Object.hasOwn(v, "formatVersion")) invalid("archive version");
   archiveVersion(v.formatVersion);
-  fields(v, "archive pin fields", ["formatVersion", "manifestSha256", "manifestBytes", "logicalBytes", "archiveBytes"]);
+  const checkFields = onWire ? requireFields : fields;
+  checkFields(v, "archive pin fields", ["formatVersion", "manifestSha256", "manifestBytes", "logicalBytes", "archiveBytes"]);
   if (!match(v.manifestSha256, sha256) || !integer(v.manifestBytes, 1, COLD_MANIFEST_BYTES) ||
       !integer(v.logicalBytes, 0, COLD_LOGICAL_BYTES) ||
       !integer(v.archiveBytes, v.manifestBytes, COLD_MAX_ARCHIVE_BYTES)) invalid("archive pin");
   return v as unknown as ColdArchivePin;
 }
 
+/** Call on the parsed manifest with the byte length and digest of the original bytes. */
+export function validateColdRestoreManifestBinding(
+  manifest: ColdArchiveManifest,
+  binding: Pick<ColdWorkBinding, "machineId" | "archiveId" | "storeId">,
+  pin: ColdArchivePin,
+  bytes: number,
+  digest: string,
+): void {
+  if (manifest.machine.machineId !== binding.machineId || manifest.archiveId !== binding.archiveId ||
+      manifest.storeId !== binding.storeId || bytes !== pin.manifestBytes || digest !== pin.manifestSha256) {
+    throw new ServiceError("Cold archive does not match the pinned restore binding.", coldStorageErrors.integrity.status, coldStorageErrors.integrity);
+  }
+}
+
 export function parseColdParkedRecord(value: unknown): ColdParkedRecord {
   const v = object(value);
-  fields(v, "parked record fields", ["machine", "archiveId", "storeId", "archive", "parkedAt", "localRemoval"]);
-  parseColdMachineIdentity(v.machine);
-  parseColdArchivePin(v.archive);
+  requireFields(v, "parked record fields", ["machine", "archiveId", "storeId", "archive", "parkedAt", "localRemoval"]);
+  parseColdMachineIdentity(v.machine, true);
+  parseColdArchivePin(v.archive, true);
   if (!match(v.archiveId, uuid) || !match(v.storeId, uuid) || !utc(v.parkedAt) ||
       (v.localRemoval !== "pending" && v.localRemoval !== "complete")) invalid("parked record");
   return v as unknown as ColdParkedRecord;
@@ -370,9 +416,11 @@ export function parseColdParkedRecord(value: unknown): ColdParkedRecord {
 
 export function parseColdMachineStorage(value: unknown): ColdMachineStorage {
   const v = object(value);
-  fields(v, "inventory fields", ["state", "parked"]);
+  requireFields(v, "inventory fields", ["state", "parked"]);
   if (v.state === "parking") {
     if (v.parked !== null) invalid("parking inventory");
+  } else if (v.state === "stopped" && v.parked === null) {
+    return { state: "stopped", parked: null };
   } else {
     if (v.state !== "parked" && v.state !== "restoring" && v.state !== "stopped" && v.state !== "deleting") invalid("inventory state");
     const record = parseColdParkedRecord(v.parked);
@@ -383,42 +431,58 @@ export function parseColdMachineStorage(value: unknown): ColdMachineStorage {
 
 export function parseColdDiscovery(value: unknown): ColdDiscovery {
   const v = object(value);
-  if (!Object.hasOwn(v, "protocolVersion")) invalid("discovery version");
+  if (!Object.hasOwn(v, "protocolVersion") || !integer(v.protocolVersion, 1, Number.MAX_SAFE_INTEGER)) invalid("discovery version");
   if (v.protocolVersion !== COLD_STORAGE_VERSION) {
     throw new ServiceError("Unsupported cold storage protocol.", 409, { code: "capability_unsupported" });
   }
-  fields(v, "discovery fields", ["protocolVersion"]);
   return v as unknown as ColdDiscovery;
 }
 
 export function parseColdCapability(value: unknown): ColdCapability {
   const v = object(value);
-  fields(v, "capability fields", ["protocolVersion", "storeId", "ready"]);
-  if (v.protocolVersion !== COLD_STORAGE_VERSION || !match(v.storeId, uuid) || typeof v.ready !== "boolean") invalid("capability");
+  requireFields(v, "capability fields", ["protocolVersion", "storeId", "ready"]);
+  parseColdDiscovery(v);
+  if (!match(v.storeId, uuid) || typeof v.ready !== "boolean") invalid("capability");
   return v as unknown as ColdCapability;
 }
 
+export function parseColdAssignmentFence(value: unknown): ColdAssignmentFence {
+  const v = object(value);
+  requireFields(v, "assignment fence fields", ["generation"]);
+  if (!integer(v.generation, 1, Number.MAX_SAFE_INTEGER)) invalid("assignment fence generation");
+  return { generation: v.generation };
+}
+
 const bindingFields = ["machineId", "hostId", "requestId", "generation", "archiveId", "storeId", "assignmentSha256"] as const;
-const phases = ["park-upload", "park-remove", "restore-publish", "restore-delete", "parked-delete"] as const;
+const phases = ["park-upload", "park-remove", "park-abort", "restore-publish", "restore-abort", "restore-delete", "parked-delete"] as const;
+const releasePhases = ["park-abort", "restore-abort", "restore-delete", "parked-delete"] as const;
 
 function binding(v: Json): ColdWorkPhase {
+  requireFields(v, "work binding fields", [...bindingFields, "phase"]);
   const phase = phases.find(candidate => candidate === v.phase);
   if (!phase || !match(v.machineId, uuid) || !match(v.hostId, uuid) || !match(v.requestId, uuid) ||
       !match(v.archiveId, uuid) || !match(v.storeId, uuid) ||
       !integer(v.generation, 1, Number.MAX_SAFE_INTEGER) || !match(v.assignmentSha256, sha256) ||
-      ((phase === "park-upload" || phase === "park-remove") ? v.archiveId !== v.requestId : v.archiveId === v.requestId)) invalid("work binding");
+      (phase.startsWith("park-") ? v.archiveId !== v.requestId : v.archiveId === v.requestId)) invalid("work binding");
+  if (phase === "park-abort" || phase === "restore-abort") {
+    requireFields(v, "abort identity fields", ["abortId"]);
+    if (!match(v.abortId, uuid) || v.abortId === v.requestId || v.abortId === v.archiveId) invalid("abort identity");
+  }
   return phase;
 }
 
 export function parseColdWorkTask(value: unknown): ColdWorkTask {
   const v = object(value);
   const phase = binding(v);
-  fields(v, "task fields", [...bindingFields, "phase", phase === "park-upload" ? "machine" : "archive"]);
   if (phase === "park-upload") {
-    const machine = parseColdMachineIdentity(v.machine);
+    requireFields(v, "park task fields", ["machine"]);
+    const machine = parseColdMachineIdentity(v.machine, true);
     if (machine.machineId !== v.machineId || machine.hostId !== v.hostId ||
         machine.assignmentSha256 !== v.assignmentSha256) invalid("task machine binding");
-  } else parseColdArchivePin(v.archive);
+  } else {
+    requireFields(v, "archive task fields", ["archive"]);
+    if (phase !== "park-abort" || v.archive !== null) parseColdArchivePin(v.archive, true);
+  }
   return v as unknown as ColdWorkTask;
 }
 
@@ -427,81 +491,138 @@ function validFailure(phase: unknown, state: unknown, failure: unknown): boolean
     (phase === "restore-publish" && failure === coldStorageErrors.capacity.code);
   return state === "blocked" && (failure === coldStorageErrors.full.code ||
     failure === coldStorageErrors.integrity.code || failure === coldStorageErrors.version.code ||
-    failure === coldStorageErrors.uncertain.code || failure === "capability_unsupported");
+    failure === coldStorageErrors.uncertain.code || failure === coldStorageErrors.assignment.code ||
+    (phase === "restore-abort" && failure === coldStorageErrors.abortTooLate.code) || failure === "capability_unsupported");
 }
 
 export function parseColdWorkReport(value: unknown): ColdWorkReport {
   const v = object(value);
   const phase = binding(v);
-  const common = [...bindingFields, "phase", "state"];
-  if (v.state === "aborted") {
-    fields(v, "park abort fields", [...common, "code", "localStorageVerified", "uncommittedArchiveAbsent"]);
-    if (phase !== "park-upload" || v.code !== "capability_unsupported" ||
-        v.localStorageVerified !== true || v.uncommittedArchiveAbsent !== true) invalid("park abort proof");
-    return v as unknown as ColdParkAbort;
+  requireFields(v, "report fields", ["state"]);
+  if (v.state === "released") {
+    if (!releasePhases.some(candidate => candidate === phase)) invalid("fence release");
+    return v as unknown as ColdFenceRelease;
   }
   if (v.state !== "complete") {
-    fields(v, "failure fields", [...common, "code"]);
+    requireFields(v, "failure fields", ["code"]);
     if (!validFailure(phase, v.state, v.code)) invalid("work failure");
     return v as unknown as ColdWorkFailure;
   }
   switch (phase) {
     case "park-upload":
-      fields(v, "park upload receipt fields", [...common, "archive", "readBackVerified"]);
-      parseColdArchivePin(v.archive);
+      requireFields(v, "park upload receipt fields", ["archive", "readBackVerified"]);
+      parseColdArchivePin(v.archive, true);
       if (v.readBackVerified !== true) invalid("archive read-back proof");
       break;
     case "park-remove":
-      fields(v, "park removal receipt fields", [...common, "manifestSha256", "storageRemoved"]);
+      requireFields(v, "park removal receipt fields", ["manifestSha256", "storageRemoved"]);
       if (v.storageRemoved !== true) invalid("local removal proof");
       break;
+    case "park-abort":
+      requireFields(v, "park abort receipt fields", ["localStorageVerified", "fenceReleased", "uploadDisposition"]);
+      if (v.localStorageVerified !== true || v.fenceReleased !== true ||
+          (v.uploadDisposition !== "deleted" && v.uploadDisposition !== "tombstoned")) invalid("park abort proof");
+      break;
     case "restore-publish":
-      fields(v, "restore publication receipt fields", [...common, "manifestSha256", "storagePublished", "executionStopped"]);
+      requireFields(v, "restore publication receipt fields", ["manifestSha256", "storagePublished", "executionStopped"]);
       if (v.storagePublished !== true || v.executionStopped !== true) invalid("restore publication proof");
+      break;
+    case "restore-abort":
+      requireFields(v, "restore abort receipt fields", ["manifestSha256", "stagingRemoved", "nothingPublished"]);
+      if (v.stagingRemoved !== true || v.nothingPublished !== true) invalid("restore abort proof");
       break;
     case "restore-delete":
     case "parked-delete":
-      fields(v, "archive deletion receipt fields", [...common, "manifestSha256", "archiveDeleted"]);
+      requireFields(v, "archive deletion receipt fields", ["manifestSha256", "archiveDeleted"]);
       if (v.archiveDeleted !== true) invalid("archive deletion proof");
       break;
   }
-  if (phase !== "park-upload" && !match(v.manifestSha256, sha256)) invalid("receipt archive binding");
+  if (phase !== "park-upload" && phase !== "park-abort" && !match(v.manifestSha256, sha256)) invalid("receipt archive binding");
   return v as unknown as ColdWorkReceipt;
 }
 
 export function parseColdWorkAcknowledgement(value: unknown): ColdWorkAcknowledgement {
   const v = object(value);
-  fields(v, "acknowledgement fields", [...bindingFields, "phase"]);
-  binding(v);
-  return v as unknown as ColdWorkAcknowledgement;
+  requireFields(v, "acknowledgement fields", ["reportIndex", "status"]);
+  if (!integer(v.reportIndex, 0, COLD_HEARTBEAT_BATCH - 1)) invalid("acknowledgement index");
+  if (v.status === "accepted") return { reportIndex: v.reportIndex, status: v.status };
+  requireFields(v, "rejection fields", ["code"]);
+  if (v.status !== "rejected" || (v.code !== coldStorageErrors.invalidItem.code && v.code !== coldStorageErrors.staleReport.code)) invalid("acknowledgement status");
+  return { reportIndex: v.reportIndex, status: v.status, code: v.code };
 }
 
-function batch<T extends ColdWorkAcknowledgement>(value: unknown, parse: (value: unknown) => T): void {
+export interface ColdParsedBatch<T> {
+  items: { index: number; value: T }[];
+  rejected: { index: number; code: typeof coldStorageErrors.invalidItem.code }[];
+}
+
+function batch<T>(
+  value: unknown,
+  parse: (value: unknown) => T,
+  key: (value: T) => string | number,
+  rawKey?: (value: unknown) => string | number | undefined,
+): ColdParsedBatch<T> {
   if (!Array.isArray(value) || value.length > COLD_HEARTBEAT_BATCH) invalid("heartbeat batch");
-  const seen = new Set<string>();
-  for (const item of value) {
-    const parsed = parse(item);
-    const key = `${parsed.machineId}/${parsed.generation}/${parsed.phase}`;
-    if (seen.has(key)) invalid("duplicate heartbeat item");
-    seen.add(key);
+  const parsed: { index: number; value: T }[] = [];
+  const rejected: ColdParsedBatch<T>["rejected"] = [];
+  const counts = new Map<string | number, number>();
+  const count = (identity: string | number) => counts.set(identity, (counts.get(identity) ?? 0) + 1);
+  for (const [index, raw] of value.entries()) {
+    const rawIdentity = rawKey?.(raw);
+    if (rawIdentity !== undefined) count(rawIdentity);
+    try {
+      const item = parse(raw);
+      if (rawIdentity === undefined) count(key(item));
+      parsed.push({ index, value: item });
+    } catch (error) {
+      if (!(error instanceof ServiceError) || error.status !== 400) throw error;
+      rejected.push({ index, code: coldStorageErrors.invalidItem.code });
+    }
   }
+  const items = parsed.filter(entry => {
+    if (counts.get(key(entry.value)) === 1) return true;
+    rejected.push({ index: entry.index, code: coldStorageErrors.invalidItem.code });
+    return false;
+  });
+  return { items, rejected: rejected.sort((a, b) => a.index - b.index) };
 }
 
-export function parseColdHostHeartbeat(value: unknown): ColdHostHeartbeat {
+export type ColdParsedHostHeartbeat = Omit<ColdHostHeartbeat, "reports"> & { reports: ColdParsedBatch<ColdWorkReport> };
+export type ColdParsedControllerHeartbeat = ColdDiscovery & {
+  tasks: ColdParsedBatch<ColdWorkTask>;
+  acknowledged: ColdParsedBatch<ColdWorkAcknowledgement>;
+};
+
+export function parseColdHostHeartbeat(value: unknown): ColdParsedHostHeartbeat {
   const v = object(value);
-  fields(v, "host heartbeat fields", ["capability", "reports"]);
-  if (v.capability !== null) parseColdCapability(v.capability);
-  batch(v.reports, parseColdWorkReport);
-  return v as unknown as ColdHostHeartbeat;
+  requireFields(v, "host heartbeat fields", ["protocolVersion", "capability", "reports"]);
+  parseColdDiscovery(v);
+  let capability: ColdCapability | null = null;
+  try {
+    if (v.capability !== null) capability = parseColdCapability(v.capability);
+  } catch (error) {
+    if (!(error instanceof ServiceError) || error.status !== 400) throw error;
+  }
+  const reports = batch(v.reports, parseColdWorkReport, report =>
+    `${report.machineId}/${report.generation}/${report.phase}`);
+  return { protocolVersion: COLD_STORAGE_VERSION, capability, reports };
 }
 
-export function parseColdControllerHeartbeat(value: unknown): ColdControllerHeartbeat {
+export function parseColdControllerHeartbeat(value: unknown): ColdParsedControllerHeartbeat {
   const v = object(value);
-  fields(v, "controller heartbeat fields", ["protocolVersion", "tasks", "acknowledged"]);
-  if (v.protocolVersion !== COLD_STORAGE_VERSION) invalid("controller protocol version");
-  batch(v.tasks, parseColdWorkTask);
-  batch(v.acknowledged, parseColdWorkAcknowledgement);
-  return v as unknown as ColdControllerHeartbeat;
+  requireFields(v, "controller heartbeat fields", ["protocolVersion", "tasks", "acknowledged"]);
+  parseColdDiscovery(v);
+  return {
+    protocolVersion: COLD_STORAGE_VERSION,
+    tasks: batch(v.tasks, parseColdWorkTask, task => task.machineId, raw => {
+      if (raw === null || typeof raw !== "object" || !("machineId" in raw)) return undefined;
+      return match(raw.machineId, uuid) ? raw.machineId : undefined;
+    }),
+    acknowledged: batch(v.acknowledged, parseColdWorkAcknowledgement, ack => ack.reportIndex, raw => {
+      if (raw === null || typeof raw !== "object" || !("reportIndex" in raw)) return undefined;
+      return integer(raw.reportIndex, 0, COLD_HEARTBEAT_BATCH - 1) ? raw.reportIndex : undefined;
+    }),
+  };
 }
 
 export function parseColdActionRequest(value: unknown): ColdActionRequest {
@@ -511,16 +632,50 @@ export function parseColdActionRequest(value: unknown): ColdActionRequest {
   return v as unknown as ColdActionRequest;
 }
 
+export function parseColdAbortRequest(value: unknown): ColdAbortRequest {
+  const v = object(value);
+  fields(v, "abort request fields", ["id", "operationId"]);
+  if (!match(v.id, uuid) || !match(v.operationId, uuid) || v.id === v.operationId) invalid("abort request identity");
+  return v as unknown as ColdAbortRequest;
+}
+
+export function parseColdAbandonRequest(value: unknown, machineId: string): ColdAbandonRequest {
+  const v = object(value);
+  fields(v, "abandon request fields", ["id", "confirmMachineId", "loss"]);
+  if (!match(v.id, uuid) || !match(v.confirmMachineId, uuid) || v.confirmMachineId !== machineId ||
+      (v.loss !== "host" && v.loss !== "store")) invalid("abandon confirmation");
+  return v as unknown as ColdAbandonRequest;
+}
+
+const phasesByAction = {
+  park: ["park-upload", "park-remove"], restore: ["restore-publish", "restore-delete"], delete: ["parked-delete"],
+  "park-abort": ["park-abort"], "restore-abort": ["restore-abort"], abandon: ["abandon"],
+} satisfies Record<ColdAction, (ColdWorkPhase | "abandon")[]>;
+
 export function parseColdActionStatus(value: unknown): ColdActionStatus {
   const v = object(value);
-  fields(v, "action status fields", ["id", "machineId", "action", "phase", "state", "code"]);
-  const phasesByAction = { park: ["park-upload", "park-remove"], restore: ["restore-publish", "restore-delete"], delete: ["parked-delete"] };
-  const action = (["park", "restore", "delete"] as const).find(candidate => candidate === v.action);
+  requireFields(v, "action status fields", ["id", "machineId", "action", "phase", "state", "code"]);
+  const action = (Object.keys(phasesByAction) as ColdAction[]).find(candidate => candidate === v.action);
   if (!action || !phasesByAction[action].some(phase => phase === v.phase) || !match(v.id, uuid) || !match(v.machineId, uuid)) invalid("action status");
-  if (v.state === "complete") {
-    if (v.code !== null || v.phase !== phasesByAction[action].at(-1)) invalid("action completion");
-  } else if (v.state === "aborted") {
-    if (v.phase !== "park-upload" || v.code !== "capability_unsupported") invalid("action abort");
-  } else if (v.state === "pending" ? v.code !== null : !validFailure(v.phase, v.state, v.code)) invalid("action progress");
+  switch (v.state) {
+    case "complete":
+      if (v.code !== null || v.phase !== phasesByAction[action].at(-1)) invalid("action completion");
+      break;
+    case "aborted":
+      if (v.code !== null || (action !== "park" && v.phase !== "restore-publish")) invalid("action abort");
+      break;
+    case "abandoned":
+      if (v.code !== null || action === "abandon") invalid("action abandonment");
+      break;
+    case "refused":
+      if (action !== "restore-abort" || v.code !== coldStorageErrors.abortTooLate.code) invalid("abort refusal");
+      break;
+    case "pending":
+      if (v.code !== null || action === "abandon") invalid("pending action");
+      break;
+    default:
+      if (action === "abandon" || v.code === coldStorageErrors.abortTooLate.code ||
+          !validFailure(v.phase, v.state, v.code)) invalid("action progress");
+  }
   return v as unknown as ColdActionStatus;
 }

@@ -30,7 +30,8 @@
           "offset": 8,
           "logicalBytes": 17,
           "storedBytes": 37,
-          "sha256": "53e7691a9682d3a55de6b53dc8775fcc77fa9619464f63c69b95804d8beb1132"
+          "sha256": "53e7691a9682d3a55de6b53dc8775fcc77fa9619464f63c69b95804d8beb1132",
+          "logicalSha256": "8f1f602e6d8d53a34e2b5ec241db3aa0d567b5ac600a792bb23c2f71e2788c22"
         }
       ]
     }

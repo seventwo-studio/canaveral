@@ -83,20 +83,13 @@ deletion contract. Lifecycle expiry and archive-tier rules on the bucket are
 unsupported. Restrict members of the namespace to ordinary retrievable objects.
 The operator verifies these bucket settings before setup. A round-trip probe
 alone does not establish them.
-Canaveral computes SHA-256 itself for each object. ETags are opaque, including
-when S3 requires them for multipart completion. Provider checksum headers are
-optional and never supply the integrity proof. Multipart non-final parts are
-5 MiB through 5 GiB, the final part may be shorter, and there are at most 10,000
-parts. A successful HTTP 200 with an error body for
-`CompleteMultipartUpload` is a failure. The client needs PUT, GET, HEAD,
-DELETE and ListObjectsV2. A multipart implementation additionally needs
-create, upload part, list parts, complete, abort and list multipart uploads for
-recovery. The writer journals multipart intent before create and the upload
-ID before sending parts. Recover a lost create reply by listing incomplete
-uploads under the exclusive archive namespace. Abort unfinished uploads
-before confirming namespace cleanup. All version 1 objects also fit in a
-single PUT.
-No S3 server has been qualified.
+Canaveral computes SHA-256 itself for each object and treats ETags as opaque.
+Provider checksum headers are optional. The client uses PUT, GET, HEAD, DELETE
+and ListObjectsV2. Every object fits one PUT. Version 1 has no multipart upload.
+SigV4 signs the actual payload SHA-256, including for PUT. Never use
+`UNSIGNED-PAYLOAD`. The client signs for the configured region and supports
+path-style addressing against custom HTTPS endpoints. No S3 server has been
+qualified.
 
 Version 1 uses `encryption: "none"`. Use a store the operator runs and
 trusts. Anyone who can read the store can read guest secrets, including the VM's
@@ -105,17 +98,18 @@ change who can read the archives. Client-side encryption with a separately
 saved recovery key is required before supporting any third-party or off-site
 store.
 
-Run preflight on startup, after configuration or credential changes and at
-least every 60 seconds while the store is configured. Preflight writes a unique
-probe under `canaveral-cold/v1/probes/<hostId>/<probe UUID>`, reads and verifies
-its bytes with SHA-256, deletes it and confirms absence in the same store.
-Record the probe key before writing and retry cleanup under that verified store
-identity. A passing result is current for at most 60 seconds from completion.
-Invalidate it immediately on store identity or availability failure. The host
-advertises ready only with a passing current result and a provider with the
-park/restore adapter. The controller requires a current capability on a live,
-enabled host. The API offers park only for eligible machines, and the dashboard
-can consume the eligibility flag once its actions are implemented.
+Run preflight on startup and on a 30-second cadence while configured. Coalesce
+triggers so probes start at most once per 30 seconds. A configuration or
+credential change invalidates readiness immediately and queues a fresh probe.
+Preflight writes a unique probe under
+`canaveral-cold/v1/probes/<hostId>/<probe UUID>`, reopens and verifies its bytes
+with SHA-256, deletes it and confirms absence in the same store. Record the probe
+key before writing and clean it up under that verified store identity. A pass
+is current for 60 seconds from completion. Invalidate it on identity or
+availability failure. Advertise ready only with a current pass and provider
+support. The controller checks that capability on a live, enabled host. The
+API offers park only for eligible machines. A future dashboard can use the
+same eligibility flag.
 
 ## States and fences
 
@@ -126,22 +120,25 @@ host observations cannot advance or roll back a cold lifecycle phase.
 | Inventory state | Current phase | Durable transition |
 | --- | --- | --- |
 | `stopped` | None | A confirmed stopped machine can enter `parking` when admission commits. |
-| `parking` | `park-upload` | A verified archive pin commits and the machine becomes `parked` with local removal pending. A proven abort returns it to `stopped`. |
-| `parked`, removal pending | `park-remove` | A matching owned-removal receipt releases the live disk charge and completes park. |
-| `parked`, removal complete | None | Restore admission reserves disk and enters `restoring`, or delete enters `deleting`. |
-| `restoring` | `restore-publish` | A matching stopped publication receipt commits `stopped` and authorizes archive cleanup. |
-| `stopped`, archive cleanup pending | `restore-delete` | A matching archive deletion receipt completes restore and clears the archive charge. |
-| `deleting` | `parked-delete` | A matching archive deletion receipt clears the archive charge and removes the machine from active inventory. |
-| Deleted | None | A tombstone preserves ownership, creation identity and accepted request results. |
+| `parking` | `park-upload` | A verified archive pin commits and the machine becomes `parked` with local removal pending. An owner or administrator can request `park-abort`. |
+| `parked`, removal pending | `park-remove` queued or issued | Before issuance an owner or administrator can request `park-abort`. After issuance, a matching receipt releases live disk and completes park. Restore is the way back. |
+| `parking` or `parked`, removal pending | `park-abort` | Proven intact local storage and an upload disposition return the machine to `stopped`. Live disk stays reserved. |
+| `parked`, removal complete | None | Restore reserves disk and enters `restoring`, or delete enters `deleting`. |
+| `restoring` | `restore-publish` | Matching stopped publication commits `stopped` and authorizes archive cleanup. An owner or administrator can request `restore-abort` before local publication. |
+| `restoring` | `restore-abort` | Proven removal of staging and absence of publication return the machine to `parked` and release the restore reservation. If publication has begun, finish the original restore. |
+| `stopped`, archive cleanup pending | `restore-delete` | Matching archive deletion clears the archive charge. Ordinary delivery waits for fence release. |
+| `deleting` | `parked-delete` | Matching archive deletion clears the archive charge and removes the machine from active inventory. |
+| Any cold state with permanent host or store loss | `abandon` | An administrator can end the machine and release all held reservations with an explicit, audited tombstone in place of a host receipt. |
+| Deleted or abandoned | None | A tombstone preserves ownership, creation identity and accepted request results. |
 
-A retrying or blocked operation stays in its current phase and keeps every
-charge required by that phase. In-flight phases prevent competing cold actions,
-start, power-off, ordinary delete, migration, capture and new access. Normal
-stopped lifecycle resumes after restore cleanup. Parked machines remain
-parked through host disconnects. They have no ordinary runtime reconciliation
-while parked, even when local storage is still present. A cold directive must route
-the assignment to the cold worker before ordinary preparation or provider
-reconciliation. Omission from a normal assignment list is never deletion authority.
+Retrying and blocked work keeps its phase and charges. In-flight phases prevent
+competing cold actions except the defined exits. They also prevent start,
+power-off, ordinary delete, migration, capture and new access. Rename is allowed
+for an idle parked machine. The manifest's name and owner describe the machine
+at archive creation. Current inventory and authorization use the controller's
+name and owner. A host disconnect never changes cold state. A cold fence routes
+local work away from ordinary preparation and reconciliation. Omission from the
+normal assignment list never grants deletion authority.
 
 ## Archive format 1
 
@@ -155,9 +152,15 @@ store UUIDs, creation time, producing Canaveral version, machine identity with
 nullable `ownerId`, immutable `{id, revision, arch}` template pin, disk GiB,
 provider assignment fingerprint, encryption mode and sorted file entries. Times
 are UTC ISO timestamps with milliseconds. UUIDs and SHA-256 hex use canonical
-lowercase spellings. The host computes the assignment fingerprint using the
-existing Apple fingerprint for `{id, template, resources}` and compares it
-separately from owner, name and host ID.
+lowercase spellings. The controller computes `assignmentSha256` using the
+Apple provider's `assignmentFingerprint` algorithm over `{id, template, resources}`.
+Use the exact pinned definition and resource object delivered in `machines`,
+including the template fields outside the short manifest pin.
+The host independently recomputes it from its local assignment or, before local
+publication, the authorized definition and staged ownership records. A mismatch
+blocks with `cold_assignment_mismatch`. The archive's informational fields
+are excluded from the restore binding check. See
+[Apple assignment fingerprints](../coordination/src/providers/apple.ts).
 
 Each entry names a case-preserving relative path with ASCII letters, digits,
 dots, underscores, hyphens and slash separators. Reject dot components, case
@@ -168,8 +171,9 @@ bits. Never import ownership, symlinks, hard links, extended attributes or
 special files. Create private directories with mode `0700` and stage files
 privately before applying modes. A file's SHA-256 covers its complete logical
 contents, with zeroes in sparse gaps. For each data extent, the entry gives the
-logical offset and length, stored length, compressed-byte SHA-256 and an object
-ordinal. Gaps and trailing sparse regions have no object. Writers may omit
+logical offset and length, stored length, logical chunk SHA-256
+(`logicalSha256`), compressed-byte SHA-256 (`sha256`) and an object ordinal.
+Gaps and trailing sparse regions have no object. Writers may omit
 all-zero regions, and readers recreate holes with positional writes and a
 final truncate. Each object is a single gzip member with no trailing data.
 Decoding is bounded by the declared logical length and must produce exactly
@@ -183,12 +187,17 @@ The archive namespace relative to the configured store is
 manifest at `manifest.json`. Keys derive from validated identities, never from
 manifest paths. Chunk data uses at most 16 MiB logical and 17 MiB encoded per
 object. Limits are 4,096 files, 131,072 objects, a 32 MiB manifest and 16 TiB
-aggregate logical file bytes. Reject a disk reservation above 16 TiB at
-admission and enforce the remaining archive limits during streaming before
-commit. The requested disk GiB is the reservation. `logicalBytes`
-sums logical file lengths, including holes and companion files, and
-`archiveBytes` sums compressed object lengths plus the exact manifest length.
-Neither field is a measurement of filesystem blocks or store billing.
+aggregate logical file bytes. The data extents represented by those objects
+are limited to **2 TiB before compression**. Compression framing can make the
+stored total larger. Before the first PUT, hold the stop fence and count the
+planned chunks and logical extent bytes, including any positional splits.
+Refuse an oversized layout before upload with `capability_unsupported`.
+If the platform cannot enumerate holes, a bounded scan may identify zero regions
+or count the file as dense. Reject a disk reservation above 16 TiB at admission.
+The requested disk GiB is the reservation. `logicalBytes` sums logical file
+lengths, including holes and companion files, and `archiveBytes` sums encoded
+object lengths plus the exact manifest length. Neither measures filesystem
+blocks or store billing.
 
 ### Apple Linux file mapping
 
@@ -230,13 +239,24 @@ the newly published storage.
 
 `ColdStore` uses relative case-sensitive keys and abortable streams.
 `put` checks the indicated size and SHA-256 while consuming the stream. It
-publishes an immutable complete object or returns an error. Reuse an existing
-key only after byte verification, and refuse a different object at that key.
-Directory publication stages in the mounted store, synchronizes the file
-and directory, and prevents replacing a competing key. An aborted or lost
-reply can leave an effect. The journal must reconcile it with a read before
-retry. The single host owner serializes writers per archive and never allows
-concurrent writers for that namespace.
+publishes a complete object or returns an error. Reuse an existing key only
+after byte verification. Replacement requires an explicit, journaled delete
+under the exclusive uncommitted-upload rule below.
+
+A directory store stages a private temporary file on the same filesystem,
+flushes it with the strongest file flush Node exposes, and hard-links that name
+to the final name. An existing final name causes the link to fail without
+replacement. Preflight refuses filesystems without hard-link support. After
+unlinking the temporary name, flush the containing directory with the strongest
+flush the platform provides. Check the final single-link file after reopening
+and verify the bytes before accepting publication. Node cannot guarantee that
+`F_FULLFSYNC` succeeded on macOS because libuv can fall back to ordinary `fsync`.
+Journal the temporary/final name pair so recovery can finish unlinking an
+exact, proven pair after a crash between linking and unlinking.
+The proof is read-back after reopening following the achievable file and
+directory flushes. Apply directory flush and confirmed absence after deletion.
+An aborted or lost reply can leave an effect. Reconcile it by reading the
+journaled key before retrying. The host serializes writers per archive.
 
 `get` accepts an optional zero-based `{offset, length}` with positive length
 and serves exactly the requested span or fails. The returned `bytes` counts
@@ -255,145 +275,247 @@ The existing authenticated `POST /v1/hosts/{host}/heartbeat` carries a top-level
 `coldStorage` extension. An updated controller advertises
 `{protocolVersion:1,tasks:[],acknowledged:[]}` even before the host opts in.
 Only after seeing that version may an updated host send
-`{capability,reports}`, where `capability` is `{protocolVersion:1,storeId,ready}`
-or `null` if unconfigured. Withholding the extension, sending `null`, losing
-liveness or reporting `ready:false` withdraws capability. An opted-in host
-can replay already-persisted receipts while the store is down. A task may
-begin effects only when its required store and provider are current. The
-controller sends tasks only to a negotiated host. Use the existing machine
-assignment payload, with `desired: "stopped"`, alongside park upload,
-park removal and restore publication tasks. The presence of the cold task or
-a retained cold journal excludes ordinary reconciliation. Omit idle parked
-machines and archive-deletion-only tasks from normal runtime assignment
-delivery. The host must also retain the cold fence while offline.
+`{protocolVersion:1,capability,reports}`, where `capability` is
+`{protocolVersion:1,storeId,ready}` or `null` if unconfigured. An older
+controller without the advertisement never receives the extension. Withholding
+it, sending a null or malformed capability, losing liveness or reporting
+`ready:false` withdraws capability. An opted-in host can replay persisted
+receipts while the store is down. Check fresh assignment authority before
+starting effects, the matching store identity before store effects, and provider
+support before local effects. Dispatch local-only aborts even when the store is
+unavailable. Current authority requires a successful authenticated heartbeat
+carrying the directive and a still-fresh host lease, measured from that
+heartbeat's monotonic send time as in host sync. Omitting a task from a fair
+batch does not renew its authority. A superseding directive, explicit
+withdrawal or negotiation loss terminates it immediately. Stop initiating
+effects on expiry or withdrawal. Retain the journal and reconcile uncertain
+effects after authority returns.
 
-Each directive, report and acknowledgement has `machineId`, `hostId`,
-`requestId`, `generation`, `archiveId`, `storeId`, `assignmentSha256`
-and `phase`. The controller allocates a strictly increasing generation per
-machine when it accepts a new operation. It persists each phase before
-sending it. The host persists the latest generation and phase before effects
-and refuses regressions, changed bindings and work from stale authority. A
-repeated directive resumes the same journal or replays its saved proof. Phase
-advancement within one generation needs the matching controller directive.
-The heartbeat accepts at most 64 items per task, report or acknowledgement list.
-Drain larger queues in fair batches. A reconnect is insufficient to adopt a
-different assignment, store or archive.
+Each directive and report has `machineId`, `hostId`, `requestId`, `generation`,
+`archiveId`, `storeId`, `assignmentSha256` and `phase`. The controller allocates a
+strictly increasing generation per machine when admitting park, restore or delete.
+Abort directives retain the original binding and carry a separate `abortId`, the
+abort request UUID, in tasks and reports. The controller persists phase changes
+before sending them. The host persists generation, phase and abort identity
+before effects, refuses changed bindings, and ignores stale work. Identical
+directives resume their journal or replay saved proof. Phase advancement needs
+the matching controller directive. The sole transition back to a prior phase is
+`restore-abort` to `restore-publish` after the controller accepts the too-late
+receipt. The host requires the retained too-late proof before accepting the
+resumed directive and uses the same publication journal.
 
-Tasks carry `machine` for `park-upload` and an `archive` pin for subsequent
-phases. Reports carry `state` of `complete`, `retrying`, `blocked` or `aborted`.
-Completion includes the phase-specific proof in the steps below. Failure carries
-a bounded `code` and never carries provider output or paths. Authenticate the
-host and match the full binding, current phase and pin before accepting a
-report. Accept receipts and update state, accounting and events in the same
-controller transaction. Echo a completed or aborted report's binding and phase in
-`acknowledged` only after that commit, including on an identical replay of a
-previously accepted receipt. Replays with changed proof cannot advance state.
-A stale or unrelated report cannot change state or capacity. The host keeps
-its completion proof until acknowledgement and preserves generation high-water
-marks and any still-required fences after acknowledgement. Report phase changes
-and recovery outcomes outside the latency-sensitive heartbeat work.
+The machine assignment array is the fresh authorization snapshot. Omitting a
+machine revokes ordinary assignment authority, and duplicate assignment IDs
+invalidate the response. Cold effects for an omitted machine need a separate
+authenticated cold task. Follow
+[host heartbeat and authorization](../coordination/src/host.ts) and
+[controller heartbeat delivery](../coordination/src/control/machines.ts).
+Emit an ordinary assignment with `desired:"stopped"` and
+`coldStorageFence:{generation}` as follows. The fence marker blocks normal
+reconciliation even if the cold work batch has no task for this machine.
+The host also retains its cold fence offline. Never send a cold-marked assignment
+to an unnegotiated host.
+
+| Phase or state | Entry in `machines` |
+| --- | --- |
+| `park-upload`, `park-remove`, `park-abort` | Present, including while removal is pending and during abort acknowledgement. |
+| Idle parked, local removal complete | Absent. The host has no local machine to reconcile. |
+| `restore-publish`, `restore-abort` | Present while restoring, even before staging exists. After committed restore abort the machine is parked and the entry is absent. |
+| `restore-delete` and restored machine awaiting fence release | Present and fenced. |
+| `parked-delete` and deleted or abandoned | Absent. The task, if any, carries the complete binding. |
+
+Tasks carry `machine` for `park-upload` and an `archive` pin otherwise.
+A `park-abort` task uses `archive:null` before pin commit. Reports use
+`state:"complete"` for proof, or `retrying` or `blocked` with a bounded `code`.
+A final host report of `state:"released"` confirms the acknowledgement was
+consumed and the fence is released. Authenticate the host and match known
+binding and proof fields before applying a report. Commit proofs, reservations
+and events in one transaction. Unknown additive wire fields are ignored,
+including on nested values. Bindings and proofs compare only known fields.
+Changes to meaning need a capability or protocol/format version bump. Private
+configuration, archive format 1 and mutation request bodies retain strict fields.
+
+Each task, report and acknowledgement array holds at most 64 items. Schedule
+larger queues fairly and keep within the normal host message bound.
+No batch may dispatch two tasks for one machine, including two phases or
+generations. Reject all conflicting entries for that machine. Parse known
+fields per item and preserve original array indexes. A bad item cannot discard
+valid siblings. Only a malformed envelope or an unsupported protocol or archive
+format version refuses the extension. A malformed task does not grant effects.
+A malformed acknowledgement does not retire a host report. When the extension
+is refused, suspend cold effects and preserve existing fences. Ordinary
+heartbeat fields keep their existing validation and semantics.
+
+Acknowledge every valid current report only after committing its accepted
+effect, including identical replays. Return `{reportIndex,status:"accepted"}`
+or `{reportIndex,status:"rejected",code}`, with the zero-based index of the
+**sent report in that heartbeat**, never a detached acknowledgement from another
+request. Use `cold_item_invalid` for item validation failures and duplicates,
+and `cold_report_stale` for a stale, unbound, conflicting or unneeded report.
+The host applies acknowledgements to its snapshot of the sent batch, drops
+rejected messages from the outbound queue and retains local evidence for
+inspection. Rejection never clears a fence or authorizes cleanup. A missing
+acknowledgement leaves the message queued. A changed replay cannot advance state.
+
+After accepted `restore-delete` or `parked-delete`, the host durably clears its
+cold fence **on consumption of the accepted receipt acknowledgement**. Clear
+the restore-abort fence at the same point. For park abort the host has already
+released the exclusive fence to produce its proof. For all four phases it then
+persistently reports `released` with the same binding and any `abortId` until
+accepted. Accept release only after a matching completion receipt. The
+controller resumes ordinary delivery for a restored or park-aborted machine
+only after that release report commits. The deleted machine remains omitted.
+Keep the generation high-water mark to reject stale tasks. A lost
+acknowledgement causes replay, never premature normal delivery.
 
 ### Park
 
-1. The controller authenticates the caller and checks eligibility, confirmed
-   stopped state, host capability, current assignment and that conflicting
-   work is closed. It commits `parking`, the generation, machine identity
-   and operation UUID before dispatching `park-upload`. Storage stays reserved.
-2. The host journals the intent outside the storage tree, verifies current
-   assignment authority and takes an exclusive assignment fence followed by the
-   provider/native stop lock. Prove stopped execution and closed disk handles
-   using [the cold capture and removal rules](power-and-recovery.md). Keep
-   ordinary launch, provisioning and access fenced through the handoff, even
-   after releasing the native lock or restarting the daemon. Pin regular file
-   descriptors and recheck identity, sizes, mtime and ctime under the fence.
-   Stream chunks directly from source, holding bounded chunk buffers, without a
-   second full working-disk copy. Journal the keys, byte lengths and digests
-   before writes. Publish the manifest last. Read back the manifest and every
-   data object from the store and verify the compressed and logical hashes and
-   the pinned source identity before recording `readBackVerified:true` and the
-   `archive` pin in the completion receipt.
-3. The controller commits the pin, archive byte charge, `parkedAt` and
-   `localRemoval:"pending"`. It then acknowledges upload and issues
-   `park-remove`. A successful PUT, completed host upload or lost controller
-   reply alone cannot authorize local erasure. If the read-back and removal
-   happen across a restart, authority gap or store fault, read and verify
-   the entire pinned archive again before starting removal. A previously
-   completed removal replays its receipt without erasing anything again.
-4. Under the assignment fence, use the existing journaled owned removal and
-   native stop/ownership proofs to quarantine and erase local VM storage.
-   Use an operation-scoped receipt outside the tree, distinct from permanent
-   administrative deletion. Remove the archived private guest-binding payload
-   from the local assignment directory by owned, journaled cleanup. Retain the
-   minimal ownership/fence and operation proofs outside that payload. A
-   completed `park-remove` report includes `manifestSha256` and
-   `storageRemoved:true` only after verifying owned removal of both payloads.
-   The controller matches the receipt, releases disk and marks
-   `localRemoval:"complete"` in one transaction. If an effect is ambiguous,
-   retain the charge until a matching durable recovery proof resolves it.
+1. The controller checks eligibility, confirmed stopped state, current host
+   capability, assignment binding and that conflicting work is closed. It
+   commits `parking`, the generation, machine identity and request UUID
+   before dispatching `park-upload`. Storage stays reserved.
+2. The host journals the intent outside the storage tree and takes the
+   exclusive assignment fence followed by the native stop lock. Prove stopped
+   execution and closed handles using the
+   [cold capture and removal rules](power-and-recovery.md). Keep ordinary
+   launch, provisioning and access fenced through restart and handoff. Pin
+   the source descriptors and count the planned extents before the first PUT.
+   Stream directly into bounded chunk buffers without a second full working-disk
+   copy. Journal each chunk's offset, logical digest and key before writing.
+   Progress is keyed by the logical digest at that extent. Neither gzip
+   headers nor compression level form part of that identity.
+3. Before a completion receipt exists, reuse a stored object if it matches the
+   journal's stored digest and still decodes to the same logical chunk. If
+   missing or if its compressed digest differs, verify the unchanged source
+   and exact namespace, remove any uncommitted manifest first, then replace
+   the object and journal the new compressed digest. Journal intent before
+   deletion or PUT. Once a completion receipt exists, replay it and keep
+   its archive immutable. Publish the manifest last with the final digests.
+   Read back the manifest and every object, checking the compressed and logical
+   chunk and file digests and pinned source identity before recording
+   `readBackVerified:true` and the `archive` pin in the completion receipt.
+4. The controller commits the pin, archive byte charge, `parkedAt` and
+   `localRemoval:"pending"`, acknowledges upload and queues `park-remove`.
+   Before the first heartbeat response containing that task, atomically record
+   issuance. That commit is the abort cutoff, even if the response is lost.
+   Only the issued directive authorizes local erasure. If the host restarted,
+   assignment authority expired or was withdrawn, or the store failed since
+   read-back, verify the entire pinned archive again before starting removal.
+   A completed removal replays its receipt without erasing anything again.
+5. Under the assignment fence and native stop lock, recheck pinned source
+   identity immediately before quarantine. Compare device, inode, length,
+   mtime and ctime for archived files and check both ownership bindings.
+   A change blocks removal. Use existing journaled owned removal to
+   quarantine and erase local VM storage. Use an operation-scoped receipt
+   outside the tree, distinct from permanent administrative deletion. Remove
+   the archived private guest-binding payload through owned, journaled cleanup.
+   Retain minimal ownership, fence and proof records. Report
+   `manifestSha256` and `storageRemoved:true` only after verifying removal of
+   both payloads. A matching receipt releases disk and marks
+   `localRemoval:"complete"` in the same transaction. An ambiguous effect
+   retains the charge until resolved by a matching durable proof.
 
 ### Restore
 
-1. The controller checks that local removal completed, the same host reports
-   the same ready store, and the parked pin and assignment still match. In
-   one transaction it reserves working disk under the host and shared-domain
-   limits and enters `restoring` with a new generation. It returns
-   `cold_restore_capacity` before accepting the intent if the disk does not
-   fit. Two simultaneous restore requests cannot reserve twice.
-2. On `restore-publish` the host persists the generation, creates private
-   staging on the target filesystem of each payload root, verifies the pinned
-   manifest, restores sparse files from verified content and verifies the
-   complete logical bytes, ownership and provider bindings. Check actual disk
-   headroom for chunks and companion metadata before and during staging. Sync
-   completed files and directories. No guest starts.
-3. Journal the staged directory identities, destination and publish intent
-   before renaming. Publish storage without replacement. Publish the verified
-   assignment payload under the same fence. The two roots may be on different
+1. Check completed local removal, the same host and ready store and the
+   controller's parked binding. Reserve working disk under the host and shared
+   domain limits in the transaction that admits `restoring` with a new
+   generation. If the disk does not fit, refuse with `cold_restore_capacity`
+   before accepting the intent. Concurrent requests cannot reserve twice.
+2. Before any local write for `restore-publish`, verify the manifest's pinned
+   length and digest and compare `machine.machineId`, `archiveId` and
+   `storeId` with the controller binding. This is the entire identity
+   comparison to the manifest. Name, owner and other manifest metadata do
+   not gate restore. Then persist the generation and stage privately on each
+   payload's target filesystem.
+   Verify encoded digests, logical chunk and file digests and provider
+   ownership bindings independently. Recreate sparse files and check actual
+   disk headroom before and during staging. Sync completed files and
+   directories. No guest starts.
+3. Journal staged identities, destinations and publication intent. Publish
+   without replacement. The storage and assignment roots may be on different
    filesystems, so each publication needs a recoverable identity-bound step,
-   with ordinary reconciliation blocked until both are durably published.
-   Recheck native ownership, run-lock exclusion and closed handles in the final
-   paths. The `restore-publish` receipt carries `manifestSha256`,
-   `storagePublished:true` and `executionStopped:true`. A lost reply replays
-   that receipt and cannot replace a live path.
+   under the same fence. Recheck native ownership, run-lock exclusion and
+   closed handles in the final paths. The `restore-publish` receipt carries
+   `manifestSha256`, `storagePublished:true` and `executionStopped:true`. A lost
+   reply replays the receipt without replacing a live path.
 4. The controller commits `stopped`, with disk still reserved, and acknowledges
    publication before issuing `restore-delete`. Delete the pinned archive by
-   the procedure below. The receipt carries `manifestSha256` and
-   `archiveDeleted:true`. Its acceptance clears the archive charge and
-   completes restore. The next normal lifecycle action uses the restored
-   assignment, its original identity and existing access policy.
+   the procedure below. A matching receipt clears the archive charge. Ordinary
+   delivery resumes after the host confirms fence release.
 
 ### Archive deletion
 
-For explicit parked deletion the controller commits `deleting` and issues
-`parked-delete` only after completed local removal. A restore issues
-`restore-delete` only after durable stopped publication. Under the exclusive
-archive journal the host authenticates the store, verifies the complete
-binding and freezes the namespace against writes. Journal the sealed exact key
-set before starting deletion. Use the pinned manifest's keys and a complete
-prefix listing, reconcile every journaled key and abort any owned unfinished
-multipart uploads. Delete data first and manifest last. A corrupt or missing
-manifest on explicit parked deletion requires positive independent evidence
-from the verified namespace and retained write journal before deleting. Never
-follow keys from an unverified manifest. Confirm absence of the journaled keys
-and complete an empty prefix listing before persisting the deletion receipt.
-A lost delete response is reconciled by proving absence on the same store
-after a matching pre-delete journal. Missing storage or an empty listing alone
-cannot create a receipt. The controller removes a parked machine from active
-inventory only after accepting the matching `archiveDeleted:true` receipt
-with its `manifestSha256`.
+The controller issues `parked-delete` after completed local removal, and
+`restore-delete` after durable stopped publication. Under the exclusive
+archive journal, verify the store identity and freeze the namespace against
+writes. List every page of the controller-bound exclusive archive prefix and
+journal that sealed key set before deletion. The verified store and exact
+namespace suffice even if `manifest.json` is missing, corrupt or unreadable.
+Delete listed data first and manifest last. Confirm absence of the journaled
+keys and complete an empty prefix listing before persisting the receipt. A lost
+delete response is reconciled on the same store using the matching pre-delete
+journal. An empty listing alone cannot create a receipt. The controller
+accepts matching `archiveDeleted:true` with the pinned `manifestSha256` and
+removes a parked deletion from inventory only after that commit.
 
-For a definitively unsupported layout or format limit during `park-upload`,
-the host may terminate the operation with `state:"aborted"`,
-`code:"capability_unsupported"`, `localStorageVerified:true` and
-`uncommittedArchiveAbsent:true`. Hold the source fence and verify intact
-owned local storage. Abort multipart uploads and prove absence of all
-journaled objects and the prefix in the same store. Do this only before any
-upload completion receipt has been persisted or sent, while current controller
-authority still places the operation in `park-upload`. The abort and cleanup
-intent must be journaled before deleting any object so restart cannot complete
-the upload concurrently. A matching abort receipt returns the controller to
-`stopped` with live disk still reserved. The host can clear its park fence on
-acknowledgement. Ambiguous cleanup remains blocked. Never age out a namespace
-or let ordinary orphan cleanup inspect the store as working disk.
+### Park abort
+
+The owner or an administrator can request `park-abort` for the current park
+operation, with any blocked code or none. Admission replaces the current phase
+in a transaction until `park-remove` issuance commits. Once issued, reject
+abort with `cold_abort_too_late`. The host may never initiate an abort.
+
+The directive supersedes upload and prevents acceptance of a late upload
+completion report. Serialize it against the writer and close source handles.
+Under the assignment fence and native stop lock, prove the original local
+payloads are complete, owned, stopped and unchanged. Delete the exclusive
+upload prefix with proof of absence, or persist a tombstone that permanently
+retires the exact prefix and prevents resuming or adopting any object there.
+Confirm that an in-flight write settled before claiming deletion. Tombstoning
+works without store availability and treats in-flight writes as possible leaks.
+Retain the full binding and prove the host issued no further writes. In one
+durable journal transition retire the local fence and record a receipt with
+`localStorageVerified:true`, `fenceReleased:true`, and
+`uploadDisposition:"deleted"` or `"tombstoned"`. The controller returns the
+machine to `stopped`, keeps live disk reserved, marks the original park aborted
+and clears the archive charge if present. A tombstoned namespace is recorded
+as possible leaked storage. Only operator recovery may reclaim it after proving
+ownership, writer exclusion and that no live pin refers to it.
+
+### Restore abort
+
+The owner or an administrator can request `restore-abort` for the current
+restore before local publication. The controller refuses immediately once it
+has committed publication. Before that point, the host serializes abort
+against publication. If any final payload was published, report
+`cold_abort_too_late`. The controller records the abort as refused and reissues
+the original publication phase. A matching publication receipt that raced the
+abort can establish the same refusal and advance to stopped. Resolve uncertain
+publication from the journal before either outcome.
+
+When nothing was published, remove only staging owned by the original restore.
+Persist `stagingRemoved:true`, `nothingPublished:true` and the manifest digest
+after proving both staging roots absent and both publication steps untouched.
+A matching receipt returns the machine to `parked` and releases the restore
+reservation. The archive and its charge stay intact. Retain the fence until
+acknowledgement and settle release before accepting another operation.
+
+### Abandon
+
+Only an administrator can abandon a cold-managed machine after confirming a
+permanently lost host or store. The request names which was lost and explicitly
+confirms the machine UUID. In one transaction revoke further cold and ordinary
+delivery, retire the generation and archive namespace, mark active requests
+abandoned, write the inventory tombstone and release all held reservations and
+archive charge. Record an event with `hostReceipt:false`, the loss kind, the
+possible leaked object prefix and whether local storage or staging may survive.
+Retain the archive identity, store ID and known manifest digest on the
+tombstone. The acknowledgement of an abandonment request confirms the
+controller transaction only. Abandonment accepts data loss and possible leaked
+storage. It proves no erasure and never authorizes purging or reusing the
+original storage if the host or store reappears. The host stops initiating
+effects when authority ends and retains its local fence for operator inspection.
 
 ## Failures and recovery
 
@@ -401,37 +523,61 @@ All retries use the original generation, IDs and namespace. Automatic retry
 uses bounded exponential backoff from 1 to 60 seconds for availability
 failures. A blocked phase requires operator remediation and positive
 reconciliation evidence before the same phase can resume. Retrying a POST
-reads its accepted operation, with no reset or second intent. There is no
-cancel route or forced capacity release. The last verified copy is never
-removed based on an uncertain effect.
+reads its accepted operation, with no reset or second intent. Abort and
+administrative abandonment are separate requests. An uncertain effect never
+authorizes erasure of the last verified copy.
 
 | Failure | Durable state and retained data | Recovery |
 | --- | --- | --- |
-| Crash mid-upload | `parking`. Local source and reservation remain. The journal identifies attempted keys and incomplete multipart uploads. | Reacquire authority and source fence, verify unchanged source and existing keys, and resume under the same IDs. A changed source, conflicting key or unknown ownership requires operator inspection. |
-| Store unreachable or mount missing | Current phase and last verified copy remain. Reservations are unchanged. | Retry after successful preflight on the same store. Verify any effect with a lost reply. A changed store or an unresolvable operation needs an operator. |
-| Store full or quota exceeded | `parking` is blocked, the original is intact and staged objects belong to the journal. | Operator restores capacity on the same store, then the host resumes after rechecking the journal. |
-| Digest mismatch on read-back | Before park commit, keep source and disk charge. During restore, keep the archive pin and disk hold and never publish mismatched staging. | Block automatically. Inspect the store and source where available. Resume only after proving the intended bytes. Never adopt a new digest under the same pin. |
-| Crash after controller records parked, before local removal | `parked` with local removal pending. The archive is pinned and working disk is still charged. | Reconcile the controller directive and the removal journal. Reverify archive before beginning local erasure. Finish proven quarantine/removal or replay its receipt. Unexplained disappearance or uncertain identity requires an operator. |
-| Crash mid-restore | `restoring`, or `stopped` with cleanup pending if publication committed. Keep archive and restored disk charge until the respective receipts. | Reuse verified staging or clean it only with exact journaled ownership and resume the same generation. Recover each publication step by its recorded identity. An occupied destination or unknown provenance blocks for operator inspection. |
-| Working filesystem fills during restore | `restoring` with its archive pin, disk hold and staging journal. | Report `cold_restore_capacity` and retry under the same generation as physical headroom becomes available. |
+| Crash mid-upload | `parking`. Local source and reservation remain. The journal identifies attempted keys and logical chunks. | Reacquire authority and verify source and owned keys before resuming. Use park abort if the source is intact and upload should end. |
+| Store unreachable or mount missing | Current phase and last verified copy remain. Reservations are unchanged. | Retry after preflight on the same store. Verify any uncertain effect. Park abort can tombstone a prefix before removal issuance. Restore abort can release unneeded staging before publication. An administrator may abandon after permanent loss. |
+| Store full, quota exceeded or unsupported layout | `parking` is blocked. The original is intact and any uploaded objects belong to the journal. | Restore quota or request park abort. A layout over the extent cap never starts upload. |
+| Digest mismatch on read-back, or unsupported archive version | Keep source and disk charge during park. During restore keep the pin and disk hold and prevent publication. | Recover the intended bytes or use a compatible reader. Request park abort before removal issuance or restore abort before publication. Never adopt a new digest under a committed pin. |
+| Crash after controller records parked, before local removal | `parked` with local removal pending. The archive is pinned and working disk is still charged. | Park abort remains available until issuance. After issuance reconcile the journal, reverify the archive and finish proven removal before restoring. Unexplained disappearance or changed ownership needs operator inspection. |
+| Assignment fingerprint mismatch | The phase stays blocked. No authority to mutate local storage follows from the mismatched task. | Recover the exact assignment and retry. The respective abort requires its own intact-source or staging proof. Permanent host or store loss permits administrator abandonment. |
+| Crash mid-restore | `restoring`, or `stopped` with cleanup pending if publication committed. Keep the archive and disk charges until the respective receipts. | Resume or reconcile publication under the same generation. Request restore abort before any publication. An occupied destination or unproven provenance requires operator inspection. |
+| Working filesystem fills during restore | `restoring` with its archive pin, disk hold and staging journal. | Report `cold_restore_capacity`, then retry when physical headroom returns or request restore abort before publication. |
 | Same restore requested twice | Identical UUID returns the existing operation. A new UUID during the existing operation conflicts. | No second reservation, worker or publication. Read the existing request or retry it unchanged. |
-| Manifest exists without all objects | Before park commit the original disk remains. After commit the pin remains, and a pending park removal cannot start from this archive. Restore never publishes from an incomplete archive. | Treat it as integrity failure after confirmed absence. An interrupted writer may finish known missing objects only from a reverified source under the same uncommitted journal. A committed incomplete archive needs operator recovery of the pinned bytes. |
-| Crash mid-archive-delete | `deleting` or stopped with restore cleanup pending. The sealed journal and archive charge remain. | Reconcile the pre-delete key set against the same verified store, retry known deletions and replay completed proof. Unexplained absence without journal ownership requires an operator. |
+| Manifest exists without all objects | Keep any original local storage and the applicable disk charge. A committed pin stays bound. Restore never publishes from an incomplete archive. | Before upload completion, resume from the verified source or abort park before removal issuance. After issuance, recover exact pinned bytes before removal. Before restore publication, restore abort is available. An idle parked machine can be deleted by exclusive namespace even if its manifest is unreadable. |
+| Crash mid-archive-delete | `deleting` or stopped with restore cleanup pending. The sealed journal and archive charge remain. | Reconcile the sealed key set against the same verified store and replay confirmed absence. An administrator may abandon if the host or store is permanently lost. |
+| Host or store permanently lost | Preserve cold state and all charges until an explicit decision. | Only an administrator can abandon the machine. Audit the possible object and local-storage leaks and the lack of a host receipt. |
 
 ## Accounting and orphan upkeep
 
-Count live disk under the same logical GiB placement rules as before park.
-Update both the per-host and shared physical-domain reservation queries from
-the same cold ledger. Current capacity queries count all nondeleted persistent
-rows. Merely marking a machine parked would still charge its disk, and using
-the existing permanent deletion row to free it would hide the machine and
-block restoration. Reuse the owned-removal primitive with an operation-scoped
-journal. Keep the parked machine outside ordinary reconciliation and use a
-receipt-backed disk predicate in both ledgers. Cold states do not reserve CPU
-or memory. Keep the cold-store byte charge from archive-pin commit to deletion
-receipt, separately from all host and domain disk limits. Partial uploads have
-no committed archive charge and can still use store quota. A restore holds
-both charges until archive cleanup.
+Use one disk predicate in both ledgers. Charge logical GiB for stopped,
+parking and parked with local removal pending, including park abort. Release
+on the matching local removal receipt. Charge zero for idle parked with
+completed removal and for parked deletion. Charge from restore admission
+through restoring, including pending restore abort, and throughout stopped
+post-restore cleanup and fence release. Release that restore charge only on
+the abort receipt or audited abandonment. Deleted and abandoned machines
+charge zero. Ordinary stopped accounting resumes after fence release.
+
+Cold states override the `observed !== "stopped"` CPU and memory hold, including
+offline unknown observations. Charge zero CPU and memory throughout the cold
+lifecycle. Apply the same override and receipt-backed disk predicate in
+[CapacityLedger.used](../coordination/src/capacity.ts),
+[physical-domain hostReservations](../coordination/src/physical-domains.ts),
+[MachineStore.used](../coordination/src/control/machines.ts) and
+[computeReserved](../coordination/src/control/lifecycle.ts). The archive
+byte charge starts at pin commit and ends on the archive deletion receipt,
+proven park abort or abandonment. Partial uploads and retired leak records
+are separate from committed archive usage and can still consume store quota.
+
+Use an operation-scoped journal for park removal. The existing
+`machine_deletions` table and `isDeleted()` helpers mean permanent deletion,
+so substituting a deletion row at park would both hide the machine and make it
+unrestorable. Audit these query groups in the controller implementation.
+
+| Existing readers or writers | Cold-storage requirement |
+| --- | --- |
+| Capacity, physical domains, machine placement and lifecycle | Use the disk and compute predicates above. Keep permanent tombstone checks for true delete and abandon. |
+| [Machine store](../coordination/src/control/machines.ts) list/detail, assignment delivery, reports and migration template scan | Show parked inventory, apply the delivery table, ignore ordinary reports while fenced, and block migration or pin changes while cold. |
+| [Lifecycle requests and reports](../coordination/src/control/lifecycle.ts) | Gate stop/start, power-off and ordinary deletion. Keep cold proof processing separate from deletion receipt processing. |
+| [Maintenance](../coordination/src/control/maintenance.ts) and [infrastructure](../coordination/src/control/infrastructure.ts) machine and pending-operation queries | Exclude archive-only machines from local stop/restart proof. Preserve in-flight cold work and its storage or staging custody as maintenance blockers. |
+| [Image capture](../coordination/src/control/images.ts) and [orphan/upkeep](../coordination/src/control/upkeep.ts) | Forbid capture while cold. Distinguish cold-managed local custody and expected absence from permanent deletion and unowned storage. |
+| [Leases](../coordination/src/control/leases.ts), [admin lease views](../coordination/src/control/admin-system.ts), [baselines](../coordination/src/control/baselines.ts), [warm pool](../coordination/src/control/warm-pool.ts) and [video cleanup](../coordination/src/control/video-cleanup.ts) | Keep lease/device cleanup queries scoped to their existing populations. Exclude cold-managed candidates from admission or new work wherever they share machine eligibility. Never use parked state as proof that leased or device cleanup completed. |
+| [Deletion event triggers](../coordination/src/events.ts) | Preserve permanent deletion semantics. Emit separate cold transitions, aborts and abandonment with the cold ledger transaction. |
 
 [Orphan inspection and purge](mobile-host-upkeep.md#orphan-storage) must join
 the controller's parked binding and the host's current journal. Completed park
@@ -449,7 +595,8 @@ purge time.
 Use ordinary machine visibility and ownership, including `404` for a foreign
 assignment or request. An account owner with `machines:write` through a
 session or personal API token, or an administrator with equivalent authority,
-can park, restore or delete a parked machine they may already stop and delete.
+can park, restore, abort or delete a parked machine they may already stop and
+delete. Abandon requires administrator authority regardless of ownership.
 Unowned machines are administrative. Application, lease, guest and runner
 credentials cannot authorize user actions. Hosts can report only the tasks
 bound to their own identity. Parking grants no guest access or additional
@@ -462,9 +609,13 @@ machine and host IDs. Use `data.actorKind` (`account` or `admin`),
 `data.actorId` (account UUID, or `null` for the operator credential),
 `data.action`, `data.phase`, `data.state` and optional bounded `data.code`.
 Record the event with the transaction and apply machine ownership filtering
-even after deletion. Omit credential identifiers, manifest keys, file
-paths and free-text provider output. Receipt and request replays do not create
-duplicate transition events.
+even after deletion. Omit credential identifiers, individual object keys, local
+file paths and free-text provider output. For a park-abort tombstone or abandon,
+include `data.possibleObjectPrefix` relative to the store or `null` if no
+namespace may have been used, `data.storeId` and `data.archiveId`. Abandon also
+includes `data.loss` (`host` or `store`), `data.hostReceipt:false` and
+`data.possibleLocalStorage` (boolean). Receipt and request replays do not
+create duplicate events.
 
 ## API and CLI
 
@@ -474,13 +625,23 @@ duplicate transition events.
 | `POST /v1/machines/{id}/cold-storage/park` | Start park. |
 | `POST /v1/machines/{id}/cold-storage/restore` | Restore on the pinned host. |
 | `POST /v1/machines/{id}/cold-storage/delete` | Delete the parked archive. |
+| `POST /v1/machines/{id}/cold-storage/park-abort` | Abort the named park before removal issuance. |
+| `POST /v1/machines/{id}/cold-storage/restore-abort` | Abort the named restore before local publication. |
+| `POST /v1/machines/{id}/cold-storage/abandon` | Administratively end a machine after permanent host or store loss. |
 | `GET /v1/machines/{id}/cold-storage/requests/{requestId}` | Return the authorized operation status, including from a deletion tombstone. |
 
-POST accepts exactly `{"id":"<request UUID>"}`. Accepted and repeated POSTs
-return HTTP 200 with `{id,machineId,action,phase,state,code}`, also returned
-by the status GET. Action is `park`, `restore` or `delete`. State is
-`pending`, `retrying`, `blocked`, `complete` or `aborted`. Code is `null`
-for the pending and complete states and a stable receipt code otherwise. UUIDs are
+Park, restore and delete accept exactly `{"id":"<request UUID>"}`. Abort accepts
+`{"id":"<new request UUID>","operationId":"<original request UUID>"}`.
+Abandon accepts `{"id":"<request UUID>","confirmMachineId":"<route machine UUID>","loss":"host"}`
+or the same body with `"loss":"store"`. Accepted and repeated POSTs return
+HTTP 200 with `{id,machineId,action,phase,state,code}`, also returned by status
+GET. Action is the route verb. Abandon completes in one transaction with
+`phase:"abandon"`. Aborted originals use `state:"aborted"`, and active
+requests superseded by abandonment use `state:"abandoned"`. An abort that
+loses the restore publication race returns `state:"refused"` and
+`cold_abort_too_late`. Other states are `pending`, `retrying`, `blocked`
+and `complete`. Code is present as a stable string for retrying, blocked
+and refused states, and `null` otherwise. UUIDs are
 unique across cold and existing machine lifecycle intents. A different target
 or action under an existing visible UUID returns `conflict`. An unaccepted
 request has no operation row and can be retried after the refusal condition
@@ -489,8 +650,10 @@ clears. Once accepted, repeat the same UUID after an uncertain response.
 Updated machine list and detail responses add
 `coldStorage: {state,parked}` only during an active cold lifecycle or while
 parked. State follows the table (`parking`, `parked`, `restoring`, `stopped`
-or `deleting`). `parked` is the shared `ColdParkedRecord` or `null` before
-pin commit. Keep the parked record visible until archive cleanup completes.
+or `deleting`). `parked` is the shared `ColdParkedRecord`, or `null` before
+pin commit and while stopped awaiting fence release after the pin is cleared.
+Keep the parked record visible until archive cleanup completes or park abort
+clears the pin.
 Preserve the existing `desired` and `observed` runtime vocabulary and use
 `coldStorage.state` for the authoritative inventory state when present.
 Expose eligible park on `capabilities.park` and suppress guest access and
@@ -499,7 +662,10 @@ ordinary lifecycle mutations while fenced. The existing administrative
 
 Use `canaveral park <machine-id> --request-id <uuid>`,
 `canaveral restore <machine-id> --request-id <uuid>`,
-`canaveral delete-parked <machine-id> --request-id <uuid>` and
+`canaveral delete-parked <machine-id> --request-id <uuid>`,
+`canaveral park-abort <machine-id> --request-id <uuid> --operation-id <uuid>`,
+`canaveral restore-abort <machine-id> --request-id <uuid> --operation-id <uuid>`,
+`canaveral abandon-parked <machine-id> --request-id <uuid> --confirm-machine-id <machine-id> --loss <host|store>` and
 `canaveral cold-storage-request <machine-id> --request-id <uuid>`.
 `canaveral machines` and `canaveral machine <machine-id>` show cold state
 and sizes alongside existing inventory. Mutations return the operation record
@@ -513,14 +679,18 @@ when refusing admission and the reason codes for accepted operation status.
 
 | Code | HTTP status | Retry guidance |
 | --- | --- | --- |
-| `capability_unsupported` | 409 | Upgrade both peers or choose an eligible machine. |
+| `capability_unsupported` | 409, receipt | Upgrade both peers or choose an eligible machine. Abort an unsupported upload before removal issuance. |
 | `conflict` | 409 | Inspect lifecycle or request state. Resolve the conflicting operation first. |
-| `cold_storage_unavailable` | 503 | Retry the same ID when the host and verified store are reachable. Automatic retry for accepted work. |
-| `cold_storage_full` | 409 | Free store space or raise its quota. Resume the same accepted work. |
-| `cold_restore_capacity` | 409 | Retry the same ID later when host and domain working-disk capacity is available. |
-| `cold_archive_integrity` | 409 | Inspect and recover the exact pinned bytes. |
-| `cold_archive_version_unsupported` | 409 | Use a reader that supports that archive version. |
-| `cold_operation_uncertain` | 409 | An effect may have occurred. Inspect the retained journal and recover against the same ID. |
+| `cold_storage_unavailable` | 503, receipt | Retry the same ID when the host and verified store are reachable. Automatic retry for accepted work. |
+| `cold_storage_full` | 409, receipt | Free space, raise the quota or request park abort before removal issuance. |
+| `cold_restore_capacity` | 409, receipt | Retry when host/domain capacity or actual filesystem headroom is available. |
+| `cold_archive_integrity` | 409, receipt | Inspect and recover the exact pinned bytes or request an eligible abort. |
+| `cold_archive_version_unsupported` | 409, receipt | Use a reader that supports that archive version. |
+| `cold_operation_uncertain` | 409, receipt | An effect may have occurred. Inspect the retained journal and recover against the same ID. |
+| `cold_assignment_mismatch` | 409, receipt | Verify the current assignment and pinned provider binding before resuming. |
+| `cold_abort_too_late` | 409, receipt | Park removal was issued or restore publication began. Finish original work before another operation. |
+| `cold_item_invalid` | receipt | Drop the rejected item and inspect its known fields or batch identity. |
+| `cold_report_stale` | receipt | Drop the rejected report and retain its durable evidence for inspection. |
 
 Wire failure reports use `retrying` for `cold_storage_unavailable` and for
 `cold_restore_capacity` during restore publication. Other host failures are

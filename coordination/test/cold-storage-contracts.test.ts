@@ -5,13 +5,14 @@ import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { ServiceError } from "../src/errors.ts";
 import {
-  COLD_CHUNK_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_HEARTBEAT_BATCH, COLD_LOGICAL_BYTES,
+  COLD_CHUNK_BYTES, COLD_DATA_EXTENT_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_HEARTBEAT_BATCH, COLD_LOGICAL_BYTES,
   COLD_MANIFEST_BYTES, COLD_MAX_ARCHIVE_BYTES, COLD_MAX_FILES, COLD_MAX_OBJECTS, coldStorageErrors,
-  parseColdActionRequest, parseColdActionStatus, parseColdArchiveFile, parseColdArchiveManifest,
+  parseColdAbandonRequest, parseColdAbortRequest, parseColdActionRequest, parseColdActionStatus,
+  parseColdArchiveFile, parseColdArchiveManifest, parseColdAssignmentFence,
   parseColdArchiveObject, parseColdArchivePin, parseColdCapability, parseColdControllerHeartbeat,
   parseColdDiscovery, parseColdHostHeartbeat, parseColdMachineIdentity, parseColdMachineStorage,
   parseColdParkedRecord, parseColdS3Credentials, parseColdStoreConfig, parseColdWorkAcknowledgement,
-  parseColdWorkReport, parseColdWorkTask,
+  parseColdWorkReport, parseColdWorkTask, validateColdRestoreManifestBinding,
 } from "../src/cold-storage/contracts.ts";
 
 const bytes = readFileSync(new URL("../../../fixtures/cold-storage/manifest-v1.json", import.meta.url));
@@ -29,7 +30,12 @@ const requestId = "993204e3-7ae4-4943-90e6-e1ad6b8bf003";
 const { machineId, hostId, assignmentSha256 } = machine;
 const park = { machineId, hostId, assignmentSha256, requestId: archiveId, generation: 1, archiveId, storeId };
 const restore = { ...park, requestId, generation: 2 };
+const abortId = "1763ab70-24a4-4bfc-a0fb-0060c92b6bf5";
+const parkAbort = { ...park, phase: "park-abort", abortId };
+const restoreAbort = { ...restore, phase: "restore-abort", abortId };
+const parkAbortProof = { ...parkAbort, state: "complete", localStorageVerified: true, fenceReleased: true, uploadDisposition: "tombstoned" };
 const manifestProof = { manifestSha256: archive.manifestSha256 };
+const restoreAbortProof = { ...restoreAbort, state: "complete", ...manifestProof, stagingRemoved: true, nothingPublished: true };
 const tasks = [
   { ...park, phase: "park-upload", machine },
   { ...park, phase: "park-remove", archive },
@@ -97,6 +103,7 @@ test("objects bound offsets and encoded and logical lengths", () => {
   assert.deepEqual(parseColdArchiveObject(entry), entry);
   rejects(parseColdArchiveObject, [
     { ...entry, path: "replacement" }, { ...entry, objectId: "0000000G" }, { ...entry, sha256: entry.sha256.toUpperCase() },
+    { ...entry, logicalSha256: "wrong" },
     { ...entry, offset: -1 }, { ...entry, offset: COLD_LOGICAL_BYTES }, { ...entry, offset: 0.1 },
     { ...entry, logicalBytes: 0 }, { ...entry, logicalBytes: COLD_CHUNK_BYTES + 1 },
     { ...entry, storedBytes: 0 }, { ...entry, storedBytes: COLD_ENCODED_CHUNK_BYTES + 1 },
@@ -124,12 +131,15 @@ test("manifest fixture describes a gzip object, leading and trailing holes, and 
   assert.equal(encoded.length, entry.storedBytes);
   const payload = gunzipSync(encoded);
   assert.equal(payload.length, entry.logicalBytes);
+  assert.equal(digest(payload), entry.logicalSha256);
   const disk = Buffer.alloc(file.logicalBytes);
   payload.copy(disk, entry.offset);
   assert.equal(digest(disk), file.sha256);
 });
 
 test("manifest version, encryption, sizes, collisions and object sequence are strict", () => {
+  assert.equal(COLD_DATA_EXTENT_BYTES, 2 * 1024 ** 4);
+  assert.equal(COLD_DATA_EXTENT_BYTES, COLD_CHUNK_BYTES * COLD_MAX_OBJECTS);
   const withPaths = (...paths: string[]) => ({ ...manifest, files: paths.map(path => ({ ...file, path, objects: [] })) });
   const maxFile = { ...file, path: "a", logicalBytes: COLD_LOGICAL_BYTES, objects: [] };
   rejects(parseColdArchiveManifest, [
@@ -159,28 +169,47 @@ test("archive pins validate lengths and parked inventory preserves pending local
   assert.deepEqual(parseColdParkedRecord(pending), pending);
   assert.deepEqual(parseColdParkedRecord(parked), parked);
   rejects(parseColdParkedRecord, [
-    { ...parked, key: "host-local" }, { ...parked, archiveId: "other" }, { ...parked, storeId: "other" },
+    { ...parked, archiveId: "other" }, { ...parked, storeId: "other" },
     { ...parked, parkedAt: "yesterday" }, { ...parked, localRemoval: "unknown" }, { ...parked, archive: {} },
   ]);
   assert.deepEqual(parseColdMachineStorage({ state: "parking", parked: null }), { state: "parking", parked: null });
+  assert.deepEqual(parseColdMachineStorage({ state: "stopped", parked: null }), { state: "stopped", parked: null });
   assert.deepEqual(parseColdMachineStorage({ state: "parked", parked: pending }), { state: "parked", parked: pending });
   for (const state of ["parked", "restoring", "stopped", "deleting"]) {
     assert.deepEqual(parseColdMachineStorage({ state, parked }), { state, parked });
   }
   rejects(parseColdMachineStorage, [
     { state: "parking", parked }, { state: "unknown", parked }, { state: "parked", parked: null },
-    { state: "deleting", parked: pending }, { state: "parked", parked, extra: true },
+    { state: "deleting", parked: pending },
   ]);
 });
 
-test("work directives strictly bind each phase and pin to a generation", () => {
+test("restore binds exact manifest bytes and namespace independently of display and owner metadata", () => {
+  const renamedBinding = { ...restore, name: "Renamed", ownerId: abortId };
+  validateColdRestoreManifestBinding(manifest, renamedBinding, archive, bytes.length, digest(bytes));
+  const error = { code: coldStorageErrors.integrity.code };
+  for (const binding of [{ ...restore, machineId: abortId }, { ...restore, archiveId: abortId }, { ...restore, storeId: abortId }]) {
+    assert.throws(() => validateColdRestoreManifestBinding(manifest, binding, archive, bytes.length, digest(bytes)), error);
+  }
+  assert.throws(() => validateColdRestoreManifestBinding(manifest, restore, archive, bytes.length - 1, digest(bytes)), error);
+  assert.throws(() => validateColdRestoreManifestBinding(manifest, restore, archive, bytes.length, entry.sha256), error);
+});
+
+test("work directives bind phases, abort requests and assignment fences to a generation", () => {
   for (const task of tasks) assert.deepEqual(parseColdWorkTask(task), task);
+  for (const task of [{ ...parkAbort, archive: null }, { ...parkAbort, archive }, { ...restoreAbort, archive }]) {
+    assert.deepEqual(parseColdWorkTask(task), task);
+  }
+  assert.deepEqual(parseColdAssignmentFence({ generation: 1, extra: true }), { generation: 1 });
+  rejects(parseColdAssignmentFence, [{}, { generation: 0 }, { generation: Number.MAX_SAFE_INTEGER + 1 }]);
   rejects(parseColdWorkTask, [
-    { ...tasks[0], archive }, { ...tasks[0], generation: 0 }, { ...tasks[0], phase: "unknown" },
+    { ...tasks[0], machine: undefined }, { ...tasks[0], generation: 0 }, { ...tasks[0], phase: "unknown" },
     { ...tasks[0], generation: Number.MAX_SAFE_INTEGER + 1 }, { ...tasks[0], requestId },
     { ...tasks[0], machine: { ...machine, hostId: requestId } },
     { ...tasks[0], machine: { ...machine, assignmentSha256: archive.manifestSha256 } },
-    { ...tasks[1], archive: null }, { ...tasks[2], requestId: archiveId }, { ...tasks[2], extra: true },
+    { ...tasks[1], archive: null }, { ...tasks[2], requestId: archiveId },
+    { ...parkAbort, archive, abortId: archiveId }, { ...parkAbort, archive, abortId: undefined },
+    { ...restoreAbort, archive: null },
   ]);
 });
 
@@ -189,68 +218,121 @@ test("work reports require phase-specific positive proof and bounded failure rea
   const retry = { ...park, phase: "park-upload", state: "retrying", code: coldStorageErrors.unavailable.code };
   const capacity = { ...restore, phase: "restore-publish", state: "retrying", code: coldStorageErrors.capacity.code };
   const blocked = { ...restore, phase: "restore-publish", state: "blocked", code: coldStorageErrors.integrity.code };
-  const abort = { ...park, phase: "park-upload", state: "aborted", code: "capability_unsupported",
-    localStorageVerified: true, uncommittedArchiveAbsent: true };
-  for (const report of [retry, capacity, blocked, abort]) assert.deepEqual(parseColdWorkReport(report), report);
+  const tooLate = { ...restoreAbort, state: "blocked", code: coldStorageErrors.abortTooLate.code };
+  const mismatch = { ...blocked, code: coldStorageErrors.assignment.code };
+  const unsupported = { ...blocked, code: "capability_unsupported" };
+  const released = { ...restoreAbort, state: "released" };
+  for (const report of [retry, capacity, blocked, mismatch, unsupported, tooLate, released, parkAbortProof, restoreAbortProof,
+    { ...parkAbortProof, uploadDisposition: "deleted" }, { ...parkAbort, state: "released" },
+    { ...restore, phase: "restore-delete", state: "released" }, { ...restore, phase: "parked-delete", state: "released" }]) {
+    assert.deepEqual(parseColdWorkReport(report), report);
+  }
   rejects(parseColdWorkReport, [
     { ...receipts[0], readBackVerified: false }, { ...receipts[1], storageRemoved: 1 }, { ...receipts[1], manifestSha256: "wrong" },
     { ...receipts[2], executionStopped: undefined }, { ...receipts[2], storagePublished: false },
-    { ...receipts[3], archiveDeleted: false }, { ...receipts[4], archiveDeleted: null }, { ...receipts[4], extra: true },
+    { ...receipts[3], archiveDeleted: false }, { ...receipts[4], archiveDeleted: null },
     { ...retry, state: "done" }, { ...retry, code: coldStorageErrors.capacity.code }, { ...retry, code: "other" },
-    { ...blocked, state: "retrying" }, { ...blocked, code: coldStorageErrors.unavailable.code }, { ...blocked, detail: "private" },
-    { ...abort, localStorageVerified: false }, { ...abort, uncommittedArchiveAbsent: false },
-    { ...abort, phase: "park-remove" }, { ...abort, code: coldStorageErrors.uncertain.code },
+    { ...blocked, state: "retrying" }, { ...blocked, code: coldStorageErrors.unavailable.code },
+    { ...parkAbortProof, localStorageVerified: false }, { ...parkAbortProof, fenceReleased: false },
+    { ...parkAbortProof, uploadDisposition: "unknown" }, { ...restoreAbortProof, nothingPublished: false },
+    { ...restoreAbortProof, stagingRemoved: false }, { ...released, abortId: undefined },
+    { ...park, phase: "park-upload", state: "released" }, { ...park, phase: "park-upload", state: "aborted" },
+    { ...blocked, code: coldStorageErrors.abortTooLate.code },
   ]);
 });
 
-test("capability, negotiation, acknowledgement and heartbeat batches are strict", () => {
+test("heartbeat parsing retains additive siblings and indexes malformed and duplicate items", () => {
   const discovered = { protocolVersion: 1 };
-  const capability = { ...discovered, storeId, ready: true };
-  const acknowledged = { ...park, phase: "park-upload" };
-  const controller = { ...discovered, acknowledged: [acknowledged], tasks: [tasks[1]] };
-  const host = { capability, reports: [receipts[0]] };
-  assert.deepEqual(parseColdDiscovery(discovered), discovered);
-  assert.deepEqual(parseColdCapability(capability), capability);
-  assert.deepEqual(parseColdCapability({ ...capability, ready: false }).ready, false);
-  assert.deepEqual(parseColdWorkAcknowledgement(acknowledged), acknowledged);
-  assert.deepEqual(parseColdControllerHeartbeat(controller), controller);
-  assert.deepEqual(parseColdHostHeartbeat(host), host);
-  assert.deepEqual(parseColdHostHeartbeat({ capability: null, reports: [] }), { capability: null, reports: [] });
-  rejects(parseColdDiscovery, [{ ...discovered, extra: true }, {}]);
-  rejects(parseColdDiscovery, [{ protocolVersion: 2 }, { protocolVersion: 2, futureField: true }], "capability_unsupported");
-  rejects(parseColdCapability, [
-    { ...capability, protocolVersion: 2 }, { ...capability, storeId: null }, { ...capability, ready: "yes" }, { ...capability, extra: true },
-  ]);
+  const capability = { ...discovered, storeId, ready: true, extra: true };
+  const accepted = { reportIndex: 0, status: "accepted" };
+  const rejected = { reportIndex: 1, status: "rejected", code: coldStorageErrors.staleReport.code };
+  const malformed = { reportIndex: 2, status: "rejected", code: coldStorageErrors.invalidItem.code };
+  assert.equal(parseColdDiscovery({ ...discovered, extra: true }).protocolVersion, 1);
+  assert.equal(parseColdCapability(capability).storeId, storeId);
+  assert.equal(parseColdCapability({ ...capability, ready: false }).ready, false);
+  assert.deepEqual(parseColdWorkAcknowledgement({ ...accepted, extra: true }), accepted);
+  for (const ack of [rejected, malformed]) assert.deepEqual(parseColdWorkAcknowledgement(ack), ack);
+
+  const first = { ...receipts[0], archive: { ...archive, extra: true }, extra: true };
+  const host = parseColdHostHeartbeat({ ...discovered, capability, reports: [first, null, receipts[1], receipts[1]], extra: true });
+  assert.equal(host.capability?.ready, true);
+  assert.deepEqual(host.reports.items, [{ index: 0, value: first }]);
+  assert.deepEqual(host.reports.rejected, [1, 2, 3].map(index => ({ index, code: coldStorageErrors.invalidItem.code })));
+  const badCapability = parseColdHostHeartbeat({ ...discovered, capability: {}, reports: [first] });
+  assert.equal(badCapability.capability, null);
+  assert.equal(badCapability.reports.items.length, 1);
+  assert.equal(parseColdHostHeartbeat({ ...discovered, capability: { ...capability, protocolVersion: "1" }, reports: [first] }).reports.items.length, 1);
+  assert.equal(parseColdHostHeartbeat({ ...discovered, capability: null, reports: [] }).capability, null);
+
+  const nextTask = { ...tasks[0], machineId: abortId, machine: { ...machine, machineId: abortId, extra: true } };
+  const controller = parseColdControllerHeartbeat({
+    ...discovered, tasks: [tasks[0], tasks[2], nextTask, null], acknowledged: [accepted, null, rejected, rejected, malformed],
+    extra: true,
+  });
+  assert.deepEqual(controller.tasks.items, [{ index: 2, value: nextTask }]);
+  assert.deepEqual(controller.tasks.rejected, [0, 1, 3].map(index => ({ index, code: coldStorageErrors.invalidItem.code })));
+  assert.deepEqual(controller.acknowledged.items, [{ index: 0, value: accepted }, { index: 4, value: malformed }]);
+  assert.deepEqual(controller.acknowledged.rejected, [1, 2, 3].map(index => ({ index, code: coldStorageErrors.invalidItem.code })));
+  for (const duplicate of [tasks[0], tasks[1], { machineId }]) {
+    const result = parseColdControllerHeartbeat({ ...discovered, tasks: [tasks[0], duplicate], acknowledged: [] });
+    assert.equal(result.tasks.items.length, 0);
+    assert.deepEqual(result.tasks.rejected.map(entry => entry.index), [0, 1]);
+  }
+  const badDuplicateAck = parseColdControllerHeartbeat({ ...discovered, tasks: [], acknowledged: [accepted, { reportIndex: 0 }] });
+  assert.deepEqual(badDuplicateAck.acknowledged.items, []);
+  assert.deepEqual(badDuplicateAck.acknowledged.rejected.map(entry => entry.index), [0, 1]);
+
+  rejects(parseColdDiscovery, [{}, { protocolVersion: "1" }]);
+  rejects(parseColdDiscovery, [{ protocolVersion: 2, futureField: true }], "capability_unsupported");
+  rejects(parseColdCapability, [{ ...capability, ready: "yes" }, { ...capability, storeId: null }]);
   rejects(parseColdWorkAcknowledgement, [
-    { ...acknowledged, generation: 0 }, { ...acknowledged, phase: "not-a-phase" }, { ...acknowledged, proof: true },
+    { ...accepted, reportIndex: -1 }, { ...accepted, reportIndex: 64 }, { ...accepted, status: "unknown" },
+    { ...rejected, code: coldStorageErrors.integrity.code },
   ]);
   rejects(parseColdHostHeartbeat, [
-    { ...host, extra: true }, { ...host, capability: {} }, { ...host, reports: [null] },
-    { ...host, reports: [receipts[0], receipts[0]] },
-    { ...host, reports: Array(COLD_HEARTBEAT_BATCH + 1).fill(receipts[0]) },
+    { capability, reports: [] }, { ...discovered, capability, reports: {} },
+    { ...discovered, capability, reports: Array(COLD_HEARTBEAT_BATCH + 1).fill(receipts[0]) },
   ]);
   rejects(parseColdControllerHeartbeat, [
-    { ...controller, protocolVersion: 2 }, { ...controller, tasks: {} }, { ...controller, tasks: [tasks[1], tasks[1]] },
-    { ...controller, acknowledged: [acknowledged, acknowledged] }, { ...controller, extra: true },
-    { ...controller, acknowledged: Array(COLD_HEARTBEAT_BATCH + 1).fill(acknowledged) },
+    { ...discovered, tasks: {}, acknowledged: [] },
+    { ...discovered, tasks: [], acknowledged: Array(COLD_HEARTBEAT_BATCH + 1).fill(accepted) },
   ]);
+  rejects(parseColdControllerHeartbeat, [{ protocolVersion: 2, tasks: [], acknowledged: [] }], "capability_unsupported");
+  const future = { ...archive, formatVersion: 2 };
+  rejects(parseColdHostHeartbeat, [{ ...discovered, capability, reports: [{ ...receipts[0], archive: future }] }], coldStorageErrors.version.code);
+  rejects(parseColdControllerHeartbeat, [{ ...discovered, tasks: [{ ...tasks[1], archive: future }], acknowledged: [] }], coldStorageErrors.version.code);
 });
 
-test("action requests and progress reject unknown fields and mismatched terminal phases", () => {
+test("action requests and progress validate abort targeting and exact abandonment confirmation", () => {
   const request = { id: requestId };
   const status = { id: requestId, machineId, action: "restore", phase: "restore-publish", state: "pending", code: null };
   assert.deepEqual(parseColdActionRequest(request), request);
-  assert.deepEqual(parseColdActionStatus(status), status);
-  const done = { ...status, phase: "restore-delete", state: "complete" };
+  const targetAbort = { id: abortId, operationId: requestId };
+  assert.deepEqual(parseColdAbortRequest(targetAbort), targetAbort);
+  const abandon = { id: abortId, confirmMachineId: machineId, loss: "store" };
+  assert.deepEqual(parseColdAbandonRequest(abandon, machineId), abandon);
+  assert.equal(parseColdAbandonRequest({ ...abandon, loss: "host" }, machineId).loss, "host");
+  const done = { ...status, phase: "restore-delete", state: "complete", extra: true };
   const retry = { ...status, state: "retrying", code: coldStorageErrors.capacity.code };
   const blocked = { ...status, state: "blocked", code: coldStorageErrors.uncertain.code };
-  const aborted = { ...status, action: "park", phase: "park-upload", state: "aborted", code: "capability_unsupported" };
-  for (const progress of [done, retry, blocked, aborted]) assert.deepEqual(parseColdActionStatus(progress), progress);
+  const aborted = { ...status, action: "park", phase: "park-remove", state: "aborted" };
+  const refusal = { ...status, id: abortId, action: "restore-abort", phase: "restore-abort", state: "refused", code: coldStorageErrors.abortTooLate.code };
+  const abandoned = { ...status, state: "abandoned" };
+  const archiveAbandoned = { ...status, id: abortId, action: "abandon", phase: "abandon", state: "complete" };
+  for (const progress of [status, done, retry, blocked, aborted, refusal, abandoned, archiveAbandoned,
+    { ...status, id: abortId, action: "park-abort", phase: "park-abort", state: "complete" },
+    { ...status, id: abortId, action: "restore-abort", phase: "restore-abort", state: "complete" }]) {
+    assert.equal(parseColdActionStatus(progress).state, progress.state);
+  }
   rejects(parseColdActionRequest, [{}, { ...request, reason: "extra" }, { id: "uuid" }]);
+  rejects(parseColdAbortRequest, [request, { ...targetAbort, id: requestId }, { ...targetAbort, extra: true }]);
+  rejects(value => parseColdAbandonRequest(value, machineId), [
+    request, { ...abandon, confirmMachineId: requestId }, { ...abandon, loss: "temporary" }, { ...abandon, extra: true },
+  ]);
   rejects(parseColdActionStatus, [
     { ...status, code: coldStorageErrors.capacity.code }, { ...status, state: "complete" },
     { ...status, action: "park" }, { ...status, state: "retrying" }, { ...status, state: "failed" },
-    { ...done, detail: "private" }, { ...done, code: coldStorageErrors.uncertain.code },
-    { ...aborted, phase: "park-remove" }, { ...aborted, code: null },
+    { ...done, code: coldStorageErrors.uncertain.code }, { ...aborted, code: "capability_unsupported" },
+    { ...refusal, action: "park-abort", phase: "park-abort" }, { ...archiveAbandoned, state: "pending" },
   ]);
 });
