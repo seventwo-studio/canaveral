@@ -29,8 +29,22 @@ test("leases are gated to supervised Android emulators with a native clock", () 
 });
 
 test("two agents share a one-emulator host: ready only when checked, scoped control, waiting, expiry in use, proven cleanup, clean hand-over", { skip, timeout: 120000 }, async t => {
-  const h = await harness(t), app = await h.application();
+  let firstStorage: string | undefined;
+  let stopped: RecordValue | undefined;
+  const h = await harness(t, 1, { leases: {
+    ...nativeLeaseSupervisor,
+    async status(helper, storage) {
+      const status = await nativeLeaseSupervisor.status(helper, storage);
+      // Observe the native receipt after the lock is released and before the runner can remove storage.
+      if (storage === firstStorage && status.supervisor === "free" && stopped === undefined) {
+        const file = join(storage, "lease-stopped.json");
+        if (existsSync(file)) stopped = JSON.parse(readFileSync(file, "utf8")) as RecordValue;
+      }
+      return status;
+    },
+  } }), app = await h.application();
   const a = await acquire(h, app, 15);
+  firstStorage = h.storage(a.machineId);
   assert.ok(h.counters.get(`cvm-${a.machineId}:shell pm path android`), "readiness checked the package manager");
   assert.ok(h.counters.get(`cvm-${a.machineId}:shell getprop sys.boot_completed`), "readiness checked boot completion");
   // Readiness also proved the guest cannot reach the host: adb, its own ports and the controller.
@@ -39,7 +53,7 @@ test("two agents share a one-emulator host: ready only when checked, scoped cont
   for (const port of [5037, Number(new URL(h.url).port)]) assert.ok(isolation.ports.includes(port), `probe covered ${port}`);
   assert.deepEqual(launched.argv.slice(-LEASE_ISOLATION_ARGUMENTS.length), LEASE_ISOLATION_ARGUMENTS);
   assert.ok(LEASE_ISOLATION_ARGUMENTS.join(" ").includes("-network-user-mode-options restrict=on,ipv6=off -wifi-user-mode-options restrict=on,ipv6=off"));
-  const first = supervised(h, a.machineId), receipt = watchReceipt(t, join(h.storage(a.machineId), "lease-stopped.json"));
+  const first = supervised(h, a.machineId);
   assert.ok(alive(first.childPid) && groupAlive(first.childPid));
   // Scoped control: screenshot, input, launch and logs through A's lease key only.
   const shot = await operate(h, a.id, a.key, "screenshot");
@@ -51,7 +65,6 @@ test("two agents share a one-emulator host: ready only when checked, scoped cont
   assert.equal((await h.api("POST", `/v1/leases/${a.id}/operations`, { id: randomUUID(), member: "primary", action: "tap", arguments: { x: 1, y: 1 } }, app)).status, 401);
   // Agent B queues while the host is full; nothing is reserved for it.
   const b = await acquire(h, app, 60, false);
-  await new Promise(resolve => setTimeout(resolve, 1500));
   assert.equal((await h.api("GET", `/v1/requests/${b.id}`, undefined, app)).body.state, "waiting");
   assert.equal(emulators(h.registry).length, 1);
   // A keeps sending input until its lease expires; the old key is refused immediately afterwards.
@@ -64,10 +77,10 @@ test("two agents share a one-emulator host: ready only when checked, scoped cont
   await until(async () => ["expired", "failed"].includes((await h.api("GET", `/v1/leases/${a.id}`, undefined, app)).body.state), "terminal lease");
   assert.equal((await h.api("POST", `/v1/leases/${a.id}/operations`, { id: randomUUID(), member: "primary", action: "tap", arguments: { x: 1, y: 1 } }, a.key)).status, 410);
   // The supervisor stops the whole group, then cleanup proves removal and releases the reservation.
-  await until(() => !alive(first.childPid) && !groupAlive(first.childPid), "supervised group stop");
-  await until(() => receipt() !== undefined, "stop receipt"); const stopped = receipt();
-  assert.equal(stopped.groupAbsent, true); assert.equal(stopped.childPid, first.childPid);
   await cleaned(h, app, a.id);
+  assert.ok(stopped, "the native supervisor published a stop receipt before cleanup");
+  assert.equal(stopped.groupAbsent, true); assert.equal(stopped.childPid, first.childPid);
+  assert.ok(!alive(first.childPid) && !groupAlive(first.childPid));
   assert.equal(existsSync(h.storage(a.machineId)), false);
   assert.equal(existsSync(join(h.root, "devices", "avds", `cvm-${a.machineId}.ini`)), false);
   // B is admitted to a clean, distinct emulator; A's key cannot reach it.
