@@ -472,9 +472,12 @@ test("a runner that stops proves its running capture clean first, and a view tha
   const capture = viewer.stream.view.captureId;
   const send = f.runner.transport.request.bind(f.runner.transport);
   let saved: RecordValue | undefined;
-  t.mock.method(f.runner.transport, "request", (...args: Parameters<typeof send>) => {
-    if (args[1].endsWith(`/video-sessions/${capture}/finish`) && !saved) {
-      saved = JSON.parse(readFileSync(captureJournal(f.root, watched, capture), "utf8")) as RecordValue;
+  t.mock.method(f.runner.transport, "request", async (...args: Parameters<typeof send>) => {
+    if (args[1].endsWith(`/video-sessions/${capture}/finish`)) {
+      saved ??= JSON.parse(readFileSync(captureJournal(f.root, watched, capture), "utf8")) as RecordValue;
+      // Hold the receipt so the controller does not close the broker before the
+      // viewer can observe the host's in-band end. Then let the real receipt settle.
+      await viewer.got.done;
     }
     return send(...args);
   });

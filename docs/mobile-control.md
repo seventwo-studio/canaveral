@@ -1758,8 +1758,9 @@ by the recording path's rules. A wedged encoder never frees capacity.
   spawned, the runner stops that exact recorder and proves it, as for any early
   end. Only an opening whose outcome the provider cannot state stays unknown.
 - A graceful runner shutdown stops active live captures first, while the runner can
-  still prove each recorder stopped, and reports them; their viewers read
-  `capture_ended` from the host. An idle live hub stops immediately. A view that
+  still prove each recorder stopped, and reports them. The host sends
+  `capture_ended` while the broker is open. If the broker closes first, the SDK
+  reads the recorded reason from the controller. An idle live hub stops immediately. A view that
   arrives while the runner stops is not taken: the runner neither journals nor
   attaches for it, so its capture never had a host attached and the controller
   releases it by itself when the view ends, at the latest by `attach_timeout`. A
