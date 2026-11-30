@@ -18,7 +18,8 @@ export function coldHeartbeat(db: DatabaseSync, host: string, enabled: boolean, 
       refused = true;
     }
   }
-  const cap = extension?.capability ?? null;
+  const offered = extension?.capability;
+  const cap = offered ? { protocolVersion: COLD_STORAGE_VERSION, storeId: offered.storeId, ready: offered.ready } : null;
   db.prepare(`INSERT INTO cold_host_protocol (host,capability,negotiated) VALUES (?,?,?)
     ON CONFLICT(host) DO UPDATE SET capability=excluded.capability,negotiated=excluded.negotiated`)
     .run(host, cap && JSON.stringify(cap), Number(!!extension));
