@@ -619,8 +619,10 @@ storage. It proves no erasure and never authorizes purging or reusing the
 original storage if the host or store reappears. The host stops initiating
 effects when authority ends and retains its local fence for operator inspection.
 This machine-ending transaction applies to `loss:"host"` in any cold state,
-including while a release receipt is outstanding. The host must be offline.
-A fresh host lease refuses host-loss abandon with `conflict`.
+including while a release receipt is outstanding. A host whose lease is fresh
+is still live and host-loss abandon returns `conflict`. To abandon a machine on
+a still-heartbeating host, stop its daemon or disconnect it from the network,
+wait for its lease to expire, then submit `loss:"host"`.
 With `loss:"store"` it applies only in idle parked after removal completes
 or in deleting, where the archive was the only copy.
 
@@ -852,7 +854,10 @@ WHERE (state IS NOT NULL AND state <> 'retired')
 ```
 
 Permanent cold deletions and machine-ending abandonments also retain ordinary
-deletion tombstones for older controllers. A version upgrade must preserve
+deletion tombstones for older controllers. After a downgrade, never purge local
+storage that belonged to an abandoned machine. An older controller sees it as
+ordinarily deleted and can offer the leftover storage as removable. A version
+upgrade must preserve
 unresolved state, journals and pins.
 
 Once a format ships, later readers must read every shipped version and test

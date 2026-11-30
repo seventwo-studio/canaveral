@@ -433,6 +433,12 @@ for (const disposition of ["tombstoned", "deleted"] as const) test(`store loss p
   const cleanup = f.task(disposition === "deleted" ? publication : f.beat([], "down"), "restore-delete");
   assert.ok(cleanup.phase === "restore-delete");
   assert.equal(cleanup.abandonId, disposition === "deleted" ? undefined : op.id);
+  if (disposition === "tombstoned") {
+    assert.equal(publication.coldStorage.tasks.length, 0);
+    assert.deepEqual(f.beat([receipt(cleanup, erased)], "down").coldStorage.acknowledged, stale);
+    assert.equal(f.status(machine, op.id).state, "pending");
+    assert.equal(f.archiveBytes(), archive.archiveBytes);
+  }
   const proof = disposition === "deleted" ? erased : { ...digest, archiveTombstoned: true };
   assert.deepEqual(f.beat([receipt(cleanup, proof)], "down").coldStorage.acknowledged, accepted);
   assert.equal(f.status(machine, op.id).state, "complete");
