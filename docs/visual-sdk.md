@@ -108,7 +108,7 @@ key, the application key and administrative credentials are refused.
 
 To play a recording while it is captured, `video.chunks()` is a pull-driven async
 iterator of MP4 byte chunks; boundaries are neither decoded frames nor complete MP4
-boxes. To watch a device without recording it, use a [live screen view](#live-screen-views). Feed them
+boxes. To watch a device live, use a [live screen view](#live-screen-views). Feed them
 to an appropriate fragmented-MP4 player or decoder with backpressure. Initialization
 precedes media fragments, and the stream identifies its codec family as `avc1`.
 A browser MediaSource adapter must inspect the initialization segment for the
@@ -146,6 +146,13 @@ handling and recovery; they do not establish a working native 30 fps recording.
 
 ## Live screen views
 
+Watching and recording the same device are mutually exclusive. A recording
+request returns `device_live_view_active` while a live view or unproven live
+capture still holds the device. A watch request returns
+`device_recording_active` while a recording or its unproven cleanup still holds
+it. Both return HTTP 409. Retry after the other session ends and cleanup is
+confirmed. The SDK exposes the code on the error.
+
 `LeaseLiveClient` (also `LeaseClient.live` in `coordination/src/sdk.ts`) and
 `MachineLiveClient`, both exported from `canaveral-machines/video-sdk`, watch a
 device's screen as it happens. The contract, its limits and its open native
@@ -178,8 +185,7 @@ to 120.
 
 - `kind: 'init'` is the initialization segment (`ftyp` and `moov`) that opens an
   epoch. An epoch is one run of the device's native capture, at most 180 seconds;
-  a longer view receives a new `init` and continues. A recording of the same device
-  also appears as an epoch.
+  a longer view receives a new `init` and continues.
 - `kind: 'media'` is one `moof` with its `mdat`. `sequence` only increases within an
   epoch. The first media segment of an epoch, and the first after any gap in
   `sequence`, has `keyframe: true`. A gap means the runner skipped this viewer
@@ -188,8 +194,8 @@ to 120.
 The SDK checks this ordering and that each segment consists of exactly the expected
 boxes; a violation is a `session_protocol_error`. It does not decode video. Feed
 the segments in order to a fragmented-MP4 decoder. A browser `SourceBuffer` should
-accept them after the page reads the codec profile from the initialization segment;
-no browser has been tried. The stream
+accept them after the page reads the codec profile from the initialization segment.
+Chromium has played fixture segments. Native browser playback remains open. The stream
 identifies its codec family as `avc1`. Consuming a stream twice is rejected.
 
 The iterator waits without a time limit for the next segment, because Android
@@ -200,8 +206,8 @@ own request timeout. Pass `signal` to cancel.
 **Renewal.** A view lasts `ttlSeconds` and ends with `view_expired` unless renewed.
 With `autoRenew` (default `true`) the stream sends a renewal after every third of
 that lifetime, but only while the caller is waiting in the iterator: a consumer
-that stops pulling stops renewing, and the broker also drops a viewer that reads
-nothing for 30 seconds. `stream.renew()` renews explicitly when `autoRenew` is
+that stops pulling stops renewing. The session also closes if a write to the viewer
+stays blocked for 30 seconds. `stream.renew()` renews explicitly when `autoRenew` is
 `false`. `stream.authorizationDeadline` is the controller's latest answer. Renewal
 never renews, extends or releases a lease.
 
@@ -211,7 +217,7 @@ never renews, extends or releases a lease.
 | `source` | Meaning |
 | --- | --- |
 | `host` | The capturing host ended a stream it was still serving: `capture_failed`, `capture_unavailable` or `capture_ended` |
-| `controller` | The stream dropped and the SDK read the view's recorded `endReason`, such as `lease_expired`, `lease_released`, `lease_failed`, `key_rotated`, `device_stopped`, `access_revoked`, `view_expired`, `closed` or `disconnected`. `credential_rejected` means the credential that opened the view can no longer read it (rotated or revoked) |
+| `controller` | The stream dropped and the SDK read the view's recorded `endReason`, such as `lease_expired`, `lease_released`, `lease_failed`, `key_rotated`, `device_stopped`, `access_revoked`, `view_expired`, `closed`, `capture_ended`, `preempted_by_recording` (historical reason from a controller that displaced a view; open a new view later) or `disconnected`. `credential_rejected` means the credential that opened the view can no longer read it (rotated or revoked) |
 | `client` | This client ended it: `closed` (`stream.close()`), `cancelled` (the signal) or `connection_lost`: the controller could not be reached, or the connection dropped and the controller recorded no cause. `ended.error` then holds the connection failure |
 
 A stream drops when the broker closes its sockets. A connection reset counts as a

@@ -384,7 +384,14 @@ Recover in this order:
 4. **Delete** the machine. Abandonment unblocks only this deletion. It still
    blocks another capture on that machine, and the session keeps its 1 CPU and
    256 MiB reservation, and its host slot, until the deletion completes. The
-   operator owns any residue, which the device's deletion removes.
+   operator owns any residue. A confirmed device stop permits this recovery
+   even if the capture journal is unreadable.
+
+On iOS, the source runs as a host process. Completing an abandoned simulator's
+deletion releases the capture reservation without checking that the host-side
+source or encoder exited. Before abandoning an iOS capture, independently
+verify both exits on the host. This remains an operator gate for iOS live
+view, which is off by default.
 
 A positive cleanup receipt that arrives after abandonment is still recorded and
 releases the reservation as usual. Sessions left uncleaned on machines deleted
@@ -832,7 +839,7 @@ receipt, and the SDK reports `session_disconnected` or `video_incomplete`. Readi
 clean uploads remain available to the current key after the lease ends.
 Like the tunnel bounds below, this holds under normal load and is not hard real-time.
 
-#### Reservations and cleanup proof
+#### Live capture reservations and cleanup proof
 
 A recording or upload keeps its reservation until cleanup is proven, after the lease ends
 too:
@@ -1451,8 +1458,10 @@ A leased device's screen is visible to its lease holder only. The lease route
 refuses the application key, the operator, account credentials and another lease's
 key with 401, as every lease session does. The machine route refuses a leased
 machine with 409, so no operator or owner view of a leased device exists. On the
-machine route another account receives 404, a token without `machines:access` 403,
-and a view is bound to the credential that created it: another credential of the
+machine route an unowned device returns 404, as does another account’s device for
+a non-administrator. A view ends with `access_revoked` if the machine loses
+its owner. A token without `machines:access` receives 403. A view is bound
+to the credential that created it, so another credential of the
 same owner cannot read or close it. iOS simulator leases do not exist yet; their
 live view arrives with them.
 
@@ -1494,9 +1503,13 @@ message followed by exactly `bytes` bytes in binary messages of at most 64 KiB:
 `sequence` counts the fragments of the epoch from zero. A viewer's first media
 segment of an epoch is always a key frame segment, so a viewer that joins later
 starts at the most recent key frame the runner still holds, or else at the next
-one. A viewer that cannot keep up is not disconnected: the runner drops its backlog
-of more than 4 MiB and continues at a key frame, which shows as a gap in `sequence`.
-The first segment after any gap is a key frame segment. A new epoch starts with a new
+one. A viewer that reads slowly is not disconnected for that: the runner drops its
+backlog of more than 4 MiB and continues at a key frame, which shows as a gap in
+`sequence`. The first segment after any gap is a key frame segment. A viewer that
+stops reading is disconnected: once a write towards it, by the broker or by the
+runner, has been blocked for 30 seconds, its session closes like any other broker
+session and the view ends as `disconnected`. Each viewer has its own queue, so the
+device's other viewers are not held back meanwhile. A new epoch starts with a new
 `init`, and a consumer restarts its decoder with it. A browser page appends it to
 the `SourceBuffer` it already has; the dashboard's screen wall does so, and Chromium
 accepts it for fixture segments. No native stream has been tried.
@@ -1537,9 +1550,10 @@ renew only while its picture is visible.
 - **One capture per device.** The first view of a device admits its live capture;
   later views join it and take no further slot or reservation. All viewers receive
   the same segments.
-- **Capture runs only while watched.** The runner starts the native capture when a
-  viewer with current authority is subscribed and stops it when the last one
-  leaves or loses authority. The capture session ends with its last view.
+- **Capture follows viewer authority.** A local subscription with current
+  authority is required to start a native epoch. The runner stops capture when
+  it observes that the last viewer left or lost authority. The capture session
+  ends with its last view.
 - **Bounds.** At most four views per device, sixteen per host and eight per
   creating credential (429 `live_view_limit`). At most one live capture per device.
   A live capture is one of the host's **four** video sessions, together with
@@ -1552,52 +1566,91 @@ renew only while its picture is visible.
   end the capture as failed.
 
 The interactive dashboard viewer uses one-shot PNG screenshots and device input
-through the display adapter. It can stay open during live video, recording and
-the handover between them. It starts no recorder, joins no video stream and
-holds no video capture reservation. Fixture tests cover this coexistence.
-Native acceptance of concurrent operation remains open.
+through the display adapter. It can stay open during either a live view or a
+recording, including while one ends and the other opens. It starts no recorder,
+joins no video stream and holds no video capture reservation. Fixture tests
+cover coexistence. Native acceptance of concurrent operation remains open.
 
-### A live view beside a recording
+### Live views and recording on the same device
 
-A device never runs two native captures at once; the regime the
-[native trials](#dashboard-capture) covered stays the only one. A live capture and
-a recording of one device therefore coexist as follows.
+A device can be watched live or recorded. A pending or attached live view, or
+an ended live capture with unproven cleanup, blocks recording with 409
+`device_live_view_active`. An admitted, attaching or running recording, or
+an ended recording with unproven cleanup, blocks live views with 409
+`device_recording_active`. Retry after the other session ends and cleanup is
+confirmed. An unproven live capture keeps its slot and reservation.
 
-- The "one per machine" rule keeps its meaning for each kind: one recording, and
-  one live capture. A live capture that is still running does not refuse a
-  recording. Both share one host slot and reservation on the same device. A recording
-  short of host capacity can end the oldest eligible live capture on another device.
-  That capture keeps its reservation until its own cleanup is proven.
-- **A recording takes the device.** Before a recording opens its native source,
-  the runner stops the live epoch and requires the same proof as for a cancelled
-  recording. The recording's start is delayed by that stop, within the bounds in
-  [Android recorder cleanup](#android-recorder-cleanup-after-early-cancellation);
-  the native recording trial proved a cancelled recorder stopped in about five
-  seconds, and the delay for a live epoch has no native measurement. The runner
-  waits at most 15 seconds for the proof, and counts that time separately from
-  the requested recording duration.
-  If the stop cannot be proven, the recording captures nothing and ends with
-  `session_incomplete`; its session is cleaned because it started no capture.
-- **Viewers follow the recording.** While it runs, the runner also feeds the
-  recording's own stream to the device's viewers, as a new epoch. A viewer who joins
-  during a recording joins that stream. The recording receives exactly the bytes it
-  would have received alone, and its digest, receipt and cleanup are unchanged;
-  viewers see the recording's bit rate for its duration. A stream the runner cannot
-  segment ends the copy for the viewers, never the recording.
-- **Afterwards.** When the recording ends with positive cleanup, the live capture
-  starts its own next epoch. When the recording's cleanup is unknown, the device
-  has no provable capture state: the views end with `capture_unavailable`, and the
-  live capture, which ran nothing unproven itself, is reported clean.
-- An ended session of either kind without positive cleanup refuses a new live
-  view (409 `capture_cleanup_pending`, retryable) and a new recording (409) of that
-  device, as an unclean recording already refused another recording.
+The controller checks and reserves the device in one transaction, and the
+runner independently checks the device before opening a native source. On
+27 November 2026, we chose mutual exclusion because handover repeatedly
+allowed races across mixed controller and runner versions. The mutual-exclusion
+guarantee applies when the controller and runner both run this version. Viewers
+cannot watch a device while it records.
+
+Upgrade the controller and hosts together to enable the dispatch and recording
+finish checks. Standalone capture remains available in either pairing with
+v0.7.1. A new runner paired with a v0.7.1 controller uses legacy broker readiness
+and finish. The controller has no newer dispatch authorization to check before
+the runner starts a source. The runner still enforces its local per-device
+guard, and capture capacity stays subject to the controller's cleanup receipt
+rules. A v0.7.1 controller can still end its oldest live capture when a
+recording needs capacity. A new controller allows the v0.7.1 finish sequence for recording sessions
+attached by a runner that has never reported capture journals, and enforces
+exclusion at admission. If a runner that previously reported capture journals
+is downgraded to v0.7.1, the new controller refuses capture with
+`capture_journal_uncertain` until recovery completes.
+
+A recording closed before attachment can leave a journal when a new runner is
+paired with a v0.7.1 controller. A v0.7.1 runner also retains completed journals,
+even with a new controller. Upgrade both sides so the current runner can report
+them and the current controller can acknowledge matching, settled captures. If
+the inventory already exceeds the report limits, follow operator recovery below.
+
+The four slots are shared across the host and assigned first-come. There is no
+per-principal share. One principal can watch four devices and hold all four slots
+by renewing those views. A current controller never ends an existing live view
+to admit a recording, on either the same device or a different device. If all
+four slots are held, a request for another capture receives 429. Unproven
+cleanup keeps the slot until positive evidence or until an administrator
+abandons cleanup and the device's deletion completes. An active host recovery
+mark can also hold the reservation through deletion. For a second live capture
+of the same device, the
+`capture_cleanup_pending` and `capture_cleanup_unproven` codes still distinguish
+whether waiting for a receipt may help. When positive cleanup stays
+unavailable, an administrator can abandon the session to allow the machine's
+deletion. Abandonment alone never permits another capture on the same device.
+
+Before native dispatch on matching versions, the controller checks authority
+and the broker rechecks that an eligible pair from the original check is still
+open. A viewer can disconnect just after that recheck, before the runner sees
+the socket close. An Android recorder or iOS capture process can start in that
+window, including at a live epoch rollover or at recording start. The broker
+still checks authority on relay, and a closed pair cannot deliver further
+media. The runner stops when it observes the lost authority. The reservation
+remains held until the applicable cleanup rule settles it.
 
 ### Endings
 
-A live view ends with its authority within about a second: the broker rechecks
-every view on each relayed message and every 250 ms, and the runner evaluates its
-own assignment and lease authority at most 250 ms apart. Leased captures also keep
-the recording path's native check of the lease supervisor about once a second.
+A live view ends with its authority. The broker rechecks every view on each
+relayed message and every 250 ms, and the runner evaluates its own assignment and
+lease authority at most 250 ms apart. What is asserted, on fixtures:
+
+- **An ending the controller decides or is told of.** No segment reaches the
+  viewer later than **one second** after the controller answered the request that
+  ended the authority (a release, a key rotation, a credential revocation, a device
+  stop, a close of the view or of its capture), or after a deadline (a lease's
+  `expiresAt`, an unrenewed view's `authorizationDeadline`).
+- **A loss nobody reports.** A leased capture keeps the recording path's native
+  check of the lease supervisor, about once a second. No segment reaches the
+  viewer later than **2.5 seconds** after a supervisor was killed. The fixture
+  host polls every 0.25 seconds, so its lease guard usually reports the loss
+  before that check finds it; a host on the default five-second poll relies on
+  the check.
+
+These bounds are measured under normal load on loopback with stand-in devices.
+They can be exceeded if the event loop is starved. Native timing remains unmeasured.
+A viewer on a slow link can still receive data already in flight. The end reason
+can settle up to three seconds after the stream stops, as described below.
 
 The controller records why a view ended in `endReason`:
 
@@ -1612,13 +1665,15 @@ The controller records why a view ended in `endReason`:
 | `access_revoked` | The owner route's credential was revoked or expired, lost `machines:access`, or no longer owns the device |
 | `device_stopped` | The device is no longer wanted or observed running, or was deleted |
 | `host_unavailable` | The host is disabled, stale or re-enrolled, or the assignment changed |
+| `capture_journal_uncertain` | The controller fenced capture on the host pending operator recovery |
 | `capture_ended` | The shared capture ended: closed as a video session, or the runner reported it finished |
-| `disconnected` | A peer's socket dropped and the controller found no other cause |
+| `preempted_by_recording` | Historical reason from controllers that displaced a live capture for a recording. Open a new view when a slot is free |
+| `disconnected` | A peer's socket dropped and the controller found no other cause. This includes a write to the viewer that stayed blocked for 30 seconds |
 | `controller_restarted` | The controller restarted; all sessions end |
 
 The host can also end a stream it is still serving, in-band, with `{type:"end"}`
-and one of `capture_failed` (the native capture or encoder failed; it is never
-retried), `capture_unavailable` (a recording of the device ended without provable
+and one of `capture_failed` (the native capture or encoder failed and is never
+retried), `capture_unavailable` (reported by legacy runners after unproven recording
 cleanup) or `capture_ended` (the capture this view belongs to is ending, or was
 attempted before a runner restart; open a new view). A host whose own authority
 ended sends nothing more; the controller records that cause.
@@ -1649,7 +1704,8 @@ A live capture holds its slot and reservation from its first view until proof,
 by the recording path's rules. A wedged encoder never frees capacity.
 
 - **The runner's proof.** The runner journals the capture before its first
-  attachment and again before native dispatch (`work/live/{capture}.json`). When
+  attachment and again before native dispatch
+  (`work/live/{machine}.{capture}.json`). When
   the last viewer leaves, each epoch has either ended by itself or been stopped
   with the exact-recorder proof, and each encoder's exit was confirmed. The runner
   then reports positive cleanup through the recording's finish route. A capture
@@ -1664,6 +1720,62 @@ by the recording path's rules. A wedged encoder never frees capacity.
   `stopped`. The host reports that only after the emulator process has exited, and
   the recorder ran inside that process. This rule applies to live captures only;
   recording cleanup is unchanged.
+- **Journal ownership.** The runner scans `<stateDir>/work/live` and
+  `<stateDir>/work/video` before replay. It accepts a legacy flat journal when
+  its body identifies exactly one device and no other journal claims that
+  capture. Legacy ownership sidecars are ignored. Unreadable journals, invalid
+  or incomplete records, duplicate fields, conflicting copies, and noncanonical
+  extensions such as `.JSON` disable capture on the runner. A journal that
+  disappears or changes outside a runner write also disables capture. The
+  controller durably marks a host when a journal report is uncertain or omits
+  a held capture whose host has attached. The controller leaves its recorded
+  journal history untouched when a report is uncertain. Completed captures may
+  omit their journals, but any journal they report must agree with the recorded
+  state. The controller acknowledges up to 256 reported terminal journals per
+  heartbeat after positive cleanup. The runner removes them once their work
+  has drained. With v0.7.1, a successful cleanup receipt or durable proof of a
+  pre-claim refusal allows retirement once the work leaves the queue. The runner
+  retries saved cleanup receipts for up to four off-queue captures per heartbeat.
+  Each journal gets at most three legacy finish requests in total, including the
+  first request, with minimum delays of one and then two seconds between sends.
+  The attempt count survives runner restart. Once exhausted, the journal waits
+  for a current controller. A late 410 on a closed recording offer gives no proof
+  that the host never attached, and v0.7.1 rejects the finish if no host attached.
+  The retained journal records that no native capture started and does not block
+  that device by itself. The current controller can acknowledge it from the
+  original assignment history.
+  Unresolved journals stay on disk. An unattached offer can have no journal.
+  On runner restart, an attaching or started journal is recoverable if the
+  controller never accepted a host peer, or if the attachment required a
+  dispatch check and the controller never granted it. When a grant exists or
+  the attached runner could dispatch without a check, the journal and reservation
+  stay held for that device. A runner that
+  discovers a fault after receiving work reports it in a heartbeat without
+  attaching the queued captures. The mark blocks recordings and live views across the host
+  with non-retryable `capture_journal_uncertain`, even when the runner or
+  controller restarts. An inventory above 32,768 entries or too large for the
+  heartbeat is reported as uncertain. A v0.7.1 controller ignores that inventory
+  report. A current controller returns the host-wide refusal for every device on
+  the affected host. An upgrade can retire acknowledged journals when the
+  inventory fits. If it is already oversized, operator recovery must restore a
+  reportable inventory and clear the mark before capture resumes. The controller
+  checks the mark before native dispatch
+  and before accepting cleanup, including encoder-only receipts and independent
+  stop settlement. It holds affected reservations during recovery. The runner
+  still refuses locally if its scan finds uncertainty. A recording's clean
+  finish reaches the consumer only after the runner journals positive cleanup
+  and the controller accepts it. These guarantees require matching controller
+  and runner versions.
+- **Replay.** Only a `finished` journal with `cleaned: true` can release a
+  reservation by itself. It records the runner's proof that capture never
+  started or that it stopped. A saved `hostCleaned: true` receipt can repeat
+  proof of encoder exit, and still needs separate proof that the recorder
+  stopped. A journal that contradicts recorded terminal evidence still triggers
+  host-wide recovery. A valid journal that records unproven native stop
+  keeps the device reserved under the ordinary cleanup rules. A valid encoder-only receipt is still eligible for
+  independent stop proof when the host is clear. An orphaned live capture
+  journal that still holds a device causes `capture_cleanup_unproven` when
+  opening a recording or another live view of that device.
 - **Unknown.** An unconfirmed encoder exit, an iOS source whose stop is unproven,
   a source whose dispatch outcome is uncertain, or a runner that restarted mid-capture leaves the
   session uncleaned. It keeps its reservation and its host slot, blocks further
@@ -1672,14 +1784,51 @@ by the recording path's rules. A wedged encoder never frees capacity.
   `POST /v1/machines/{machine}/video-sessions/{captureId}/abandon`, at least a
   minute after the capture ended. For an owned Android device whose encoder exit
   was confirmed, stopping the device settles it instead.
+- **Operator recovery.** Use the host's `captureRecovery` status or
+  `canaveral doctor` to identify the affected journals and sessions.
+  1. Take the runner out of service. Verify the affected recorders and
+     encoders have actually stopped on the devices or the host.
+  2. With the runner stopped, clear the uncertain journals in
+     `<stateDir>/work/live` and `<stateDir>/work/video`. Keep valid journals
+     needed to prove cleanup for other held captures. For a held capture
+     whose journal must be removed, use the administrator abandonment and
+     proven device deletion procedure above. A missing journal for an
+     unresolved held capture will mark the host again. Abandonment and
+     deletion leave the reservation held until recovery is verified.
+  3. Restart the runner. The controller still refuses capture.
+  4. Run `canaveral capture-recovery clear HOST RECOVERY_ID` with an administrator
+     credential, or send `POST /v1/hosts/{host}/capture-recovery/clear` with
+     `{"recoveryId":"…"}` using the mark ID from host status. The controller records the actor and time. It
+     issues a fresh confirmation challenge through the heartbeat and opens
+     admission only when the runner answers it with a clean report. An
+     uncertain report marks the host again. Check host status or
+     `canaveral doctor` to confirm recovery before returning it to service.
+- **A viewer that leaves early.** A run that is still being opened when its last
+  viewer leaves is clean at once if the provider refused before it spawned
+  anything, which the provider states explicitly. Once the recorder may have been
+  spawned, the runner stops that exact recorder and proves it, as for any early
+  end. Only an opening whose outcome the provider cannot state stays unknown.
 - A graceful runner shutdown stops active live captures first, while the runner can
-  still prove each recorder stopped. An idle live hub stops immediately. A runner
-  that is killed during a capture leaves its cleanup unknown.
+  still prove each recorder stopped, and reports them. The host sends
+  `capture_ended` while the broker is open. If the broker closes first, the SDK
+  reads the recorded reason from the controller. An idle live hub stops immediately. A view that
+  arrives while the runner stops is not taken: the runner neither journals nor
+  attaches for it, so its capture never had a host attached and the controller
+  releases it by itself when the view ends, at the latest by `attach_timeout`. A
+  runner that is killed during a capture leaves its cleanup unknown.
 
 Machine deletion is refused while the device's live capture is live or uncleaned,
 as for recordings. `GET .../video-sessions/{captureId}` shows the capture with
 `kind: "live"`, `cleaned` and `hostCleaned`; closing it there ends every view of
 the device.
+
+A lease's live capture is a video session of the lease's machine, like a lease
+recording. An administrator can therefore read that metadata, close the capture
+and, after its deadline, abandon it through
+`/v1/machines/{machine}/video-sessions/{captureId}`. Closing it ends the lease
+holder's views with `capture_ended`. That route carries no stream and returns no
+picture: an administrator can end a lease's views, never watch them. The lease key
+reads the same session through `/v1/leases/{lease}/video-sessions/{captureId}`.
 
 ### Input beside the stream
 
@@ -1739,8 +1888,7 @@ The native trial covered one Android lease and one viewer. Open:
   (`trun`, `tfhd`, `trex`). The dashboard's verifier read the same flags from
   natively recorded files. The runner's parser delivered decodable fragments
   from one native Android lease stream.
-- The picture's pause at an epoch rollover, and when a recording takes over and
-  hands back.
+- The picture's pause at an epoch rollover.
 - The first picture on a static Android screen, where the encoder may not finish
   probing its input until the screen changes.
 - Encoder and recorder CPU and memory for a capture that runs for hours.
@@ -1748,8 +1896,11 @@ The native trial covered one Android lease and one viewer. Open:
   process): the runner shares one evaluation per device per 250 ms, measured on
   fixtures only.
 - Rotation during a view, and iOS as described above.
-- Runner or controller loss during a live view is not covered, as for lease
-  recordings.
+- A runner that is killed, or a controller that is lost, during a live view is
+  not covered, as for lease recordings. A graceful runner stop is covered on
+  fixtures.
+- How soon a stream stops after its authority ended, on a real host and network.
+  The bounds in [endings](#endings) are fixture measurements.
 
 ### Verification of live views
 
@@ -1758,26 +1909,45 @@ The native trial covered one Android lease and one viewer. Open:
   supervisor and SDK; stand-in adb, emulator and encoder). It covers ordered
   segments through a lease key; two viewers on one capture; capture stopping with
   the last viewer; refusal of the application key, the operator and another
-  lease's key; the per-device viewer limit; input beside the stream; renewal,
-  expiry of an unrenewed view and close; the stream ending at lease expiry, key
-  rotation, release and supervisor loss, each with its reservation released only on
-  proof; a wedged encoder held until abandonment; a recording before and during a
-  view with never more than one recorder on the device; epoch rollover; and the
-  application's resource limits.
+  lease's key; an administrator reading and closing the capture as a video session
+  without any stream; the per-device viewer limit; input beside the stream;
+  renewal, expiry of an unrenewed view and close; the stream ending at lease
+  expiry, key rotation, release and supervisor loss, each within the bound in
+  [endings](#endings) and with its reservation released only on proof; a wedged
+  encoder held until abandonment, refusing both views and recordings;
+  mutual exclusion with at most one recorder on the
+  device; epoch rollover; and the application's resource limits.
+- [mobile-live-android.test.ts](../coordination/test/control/mobile-live-android.test.ts)
+  uses the same harness for the points where the real Android provider decides a
+  capture's cleanup. A viewer leaves while the first run is being opened (during
+  the preflight and around the recorder’s spawn, using fixture gates),
+  before its second and third segment, and while the next run opens after a
+  rollover; each time the runner reports positive cleanup and the device can be
+  watched again. An account-owned device is stopped while watched, with a guest
+  that no longer answers the recorder probe and an emulator that takes two seconds
+  to exit: the capture stays held while the provider reports `stopping` and is
+  released only after the process is gone.
 - [mobile-live-owned.test.ts](../coordination/test/control/mobile-live-owned.test.ts)
   uses a device-free provider behind a real controller, broker, runner, dashboard
   gateway and SDK. It covers the owner, an administrator and a non-owner; viewer
-  and host slot limits shared with recordings; a device stop and the Android
-  settlement rule; token revocation; an unprovable iOS stop; the iOS opt-in; a
-  recording beside a view; and the gateway relay with in-band renewal.
+  and host slot limits shared with recordings, including refusal at capacity; a device stop and the Android settlement
+  rule, on a stand-in device that reports `stopping` until its process has exited;
+  token revocation; one of two viewers losing its authority, or being closed,
+  while the other keeps the same run without a gap; a runner that stops while one
+  device is watched and a view of another arrives; an unprovable iOS stop; the iOS
+  opt-in; refusal to record beside a view; and the gateway relay with in-band renewal.
 - [mobile-live-views.test.ts](../coordination/test/control/mobile-live-views.test.ts)
   runs the controller module on real SQLite with an injected clock: the lifetime
   from readiness, renewal and expiry, the attach timeout, retention of an ended
   view, a draining host, the three-second window for a dropped socket's cause, the
-  viewer and row limits, recordings beside live captures, and a controller restart.
+  viewer and row limits, mutual exclusion through unproven cleanup and abandonment,
+  and a controller restart.
 - [mobile-live.test.ts](../coordination/test/control/mobile-live.test.ts) covers
   the segmenter, key frame detection, the wire contract against the packaged
-  schema and OpenAPI document, and the runner hub in isolation.
+  schema and OpenAPI document, and the runner hub in isolation, including the
+  4 MiB limit of a slow viewer's backlog and a hub that refuses a view while it
+  stops. No test holds a viewer's socket blocked for 30 seconds; that close is the
+  session connection's own, shared with every broker session.
 
 The stand-in encoder emits real MP4 box structure around opaque payloads. These
 tests prove authority, sharing, ordering, limits and accounting. They do not prove

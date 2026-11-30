@@ -22,6 +22,14 @@ export interface HostUsage extends ResourceSample {
   };
 }
 export interface Host extends CatalogueHost {
+  captureRecovery?: {
+    id: string;
+    state: "needs_recovery" | "awaiting_report";
+    markedAt: string;
+    issues: Array<{ id: string; reason: string }>;
+    clearedAt?: string;
+    clearedBy?: string;
+  } | null;
   maintenance?: import("./maintenance").MaintenanceSummary | null;
   enabled: boolean;
   placementReady?: boolean;

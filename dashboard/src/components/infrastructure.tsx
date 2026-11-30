@@ -351,10 +351,26 @@ export function InfrastructureCard({
           {host.maintenance?.phase === "draining" && (
             <Badge variant="warning">Maintenance</Badge>
           )}
+          {host.captureRecovery && (
+            <Badge variant="warning">
+              {host.captureRecovery.state === "awaiting_report"
+                ? "Awaiting capture report"
+                : "Capture needs recovery"}
+            </Badge>
+          )}
           <Health host={host} />
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
+        {host.captureRecovery && (
+          <ul className="space-y-1 text-xs text-muted-foreground">
+            {host.captureRecovery.issues.map(({ id, reason }, index) => (
+              <li className="break-words" key={index}>
+                {id} · {reason}
+              </li>
+            ))}
+          </ul>
+        )}
         <a
           href={resourcesHref}
           aria-label={`View resources for ${host.name}`}

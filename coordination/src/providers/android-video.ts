@@ -93,7 +93,7 @@ export async function stopAndroidRecorder(provider: AndroidProvider, machine: Re
 }
 
 export async function openAndroidVideo(provider: AndroidProvider, machine: RecordValue, image: RecordValue, _folder: string,
-  options: AndroidVideoOptions, check: Authorized, cleanupCheck?: Authorized): Promise<AndroidVideoPipe> {
+  options: AndroidVideoOptions, check: Authorized, cleanupCheck?: Authorized, beforeDispatch?: () => Promise<void>): Promise<AndroidVideoPipe> {
   // Everything before the recorder is spawned only validates and reads: a refusal here, including
   // authorization that ended meanwhile, provably started no capture and is marked as such.
   const preflight = async () => {
@@ -109,6 +109,8 @@ export async function openAndroidVideo(provider: AndroidProvider, machine: Recor
     if (!initial) throw new ServiceError('Android capture requires an owned boot identity.', 409);
     const epoch = canonical(initial), elapsed = provider.transport.elapsed ?? (() => performance.now() / 1000), started = elapsed();
     if (!Number.isFinite(started)) throw new ServiceError('Android capture clock is unavailable.', 409);
+    await beforeDispatch?.();
+    if (beforeDispatch) await authorized(check);
     return { seconds, bitRate, serial, epoch, elapsed, started };
   };
   const { seconds, bitRate, serial, epoch, elapsed, started } = await preflight().catch(error => { throw markCaptureNotRunning(error); });

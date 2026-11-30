@@ -146,9 +146,11 @@ test('real mobile-video broker relays encoded bytes and controls, rejects consum
   await first.host.sendControl(metadata); assert.deepEqual(await first.consumer.receive(2),metadata);
   const bytes = Buffer.from('synthetic fragmented MP4 payload'); await first.host.sendBytes(bytes); assert.deepEqual(await first.consumer.receive(2),bytes);
   const finish = {type:'finish',bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),cleaned:true};
+  await new CliClient(origin,hostToken).request('POST',`/v1/hosts/${hostId}/video-sessions/${session.id}/finish`,{generation:session.generation,cleaned:true,prepareFinish:true});
+  assert.equal(await reserved(),initial + 1,'staged proof alone cannot release the reservation');
   await first.host.sendControl(finish); assert.deepEqual(await first.consumer.receive(2),finish);
   await first.consumer.sendControl({type:'ack'}); assert.deepEqual(await first.host.receive(2),{type:'ack'});
-  assert.equal(await reserved(),initial + 1,'relay finish alone cannot release native reservations');
+  assert.equal(await reserved(),initial + 1,'broker acceptance keeps the session available for acknowledgement and its final receipt');
   await new CliClient(origin,hostToken).request('POST',`/v1/hosts/${hostId}/video-sessions/${session.id}/finish`,{generation:session.generation,cleaned:true});
   assert.equal(await reserved(),initial); first.host.close(); first.consumer.close();
   const nextBody = request(), next = await client.request('POST',path,nextBody) as unknown as View, second = await pair(next);

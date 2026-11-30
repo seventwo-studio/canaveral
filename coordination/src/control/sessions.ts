@@ -12,6 +12,7 @@ import { ConsumerIdentities, identifier } from "../consumers.ts";
 import { RunnerEnrollment } from "../enrollment.ts";
 import type { Binding } from "../enrollment.ts";
 import { LinuxLeases } from "../linux-leases.ts";
+import { captureJournalRefusal } from "../mobile-live.ts";
 import { secret, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import type { ControlModule, ControlOptions, ControlRequest, ControlResponse } from "./contracts.ts";
@@ -296,9 +297,11 @@ export type SessionFamily = 'video' | 'display' | 'live' | 'tunnel';
 /** Route segment and command prefix of each family, and who may attach its consumer side. */
 const FAMILIES = { video: { segment: 'video-sessions', owners: 'hosts|machines|leases' }, display: { segment: 'display-sessions', owners: 'hosts|machines' }, live: { segment: 'live-views', owners: 'hosts|machines|leases' }, tunnel: { segment: 'tunnels', owners: 'hosts|leases' } } as const;
 interface Pair {
-  view: { id: string; generation: string; capability: RelayCapability; direction?: string }; peers: Partial<Record<SessionSide, SocketPeer>>; started: Promise<void>; start(): void; closed: boolean;
+  view: { id: string; generation: string; capability: RelayCapability; direction?: string; captureId?: string }; peers: Partial<Record<SessionSide, SocketPeer>>; started: Promise<void>; start(): void; closed: boolean;
   /** Video: the host's finish was relayed, so the consumer may acknowledge it. */
   finished?: boolean;
+  ready?: boolean;
+  recoveryReported?: boolean;
   /** Tunnel pairs only. */
   gate?: TunnelGate;
 }
@@ -454,7 +457,7 @@ function upgradeRequest(req: IncomingMessage, family?: SessionFamily): { key: st
 }
 /** Concurrent monitor checks, and consecutive transient failures (at 250 ms) before a pair ends. */
 const MONITOR_CONCURRENCY = 8, MONITOR_TRANSIENT_LIMIT = 40;
-export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; close(): void } {
+export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; captureDispatchGuard(id: string, generation: string): () => boolean; close(): void } {
   if ([options.video, options.display, options.live, options.tunnel].filter(Boolean).length > 1) throw new ServiceError("Choose one session family.", 400);
   const family: SessionFamily | undefined = options.video ? 'video' : options.display ? 'display' : options.live ? 'live' : options.tunnel ? 'tunnel' : undefined;
   const prefix = family ? FAMILIES[family].segment : 'sessions' as const;
@@ -466,9 +469,16 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
     pairs.delete(pair.view.id + ":" + pair.view.generation);
     void client.request({ type: `${prefix}.disconnect`, sessionId: pair.view.id, generation: pair.view.generation }).catch(() => {});
   };
-  const authorized = async (pair: Pair, ready = false): Promise<boolean> => {
-    const result = await client.request({ type: `${prefix}.authorized`, sessionId: pair.view.id, generation: pair.view.generation, ready }) as { authorized?: boolean };
+  const authorized = async (pair: Pair, ready = false, finish = false): Promise<boolean> => {
+    const result = await client.request({ type: `${prefix}.authorized`, sessionId: pair.view.id, generation: pair.view.generation, ready, ...(finish ? { finish: true } : {}) }) as { authorized?: boolean };
     return result?.authorized === true;
+  };
+  const reportRecovery = async (pair: Pair, error: unknown): Promise<void> => {
+    if (pair.recoveryReported || !(error instanceof ServiceError) || error.code !== 'capture_journal_uncertain') return;
+    pair.recoveryReported = true;
+    await pair.peers.consumer?.send(Buffer.from(JSON.stringify({
+      type: 'error', code: error.code, message: captureJournalRefusal().message, outcome: 'unknown',
+    }))).catch(() => {});
   };
   // The monitor shares the controller client's pending-request budget with HTTP traffic.
   // It runs a bounded number of checks at once, and a busy or briefly unavailable
@@ -524,13 +534,21 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         try { if (pair.gate ? performance.now() - pair.gate.checked < TUNNEL_AUTHORITY_MS - 50 || await attempt(pair) : await authorized(pair)) failures.delete(pair); else disconnect(pair); }
         catch (error) {
           const count = (failures.get(pair) ?? 0) + 1;
-          if (!transient(error) || count >= MONITOR_TRANSIENT_LIMIT) disconnect(pair); else failures.set(pair, count);
+          if (!transient(error) || count >= MONITOR_TRANSIENT_LIMIT) { await reportRecovery(pair, error); disconnect(pair); } else failures.set(pair, count);
         }
       }
     };
     void Promise.all(Array.from({ length: MONITOR_CONCURRENCY }, work)).finally(() => { monitoring = false; });
   }, 250); timer.unref();
+  const open = (pair: Pair) => pair.ready && !pair.closed && Object.values(pair.peers).every(p =>
+    !p.socket.destroyed && !p.socket.readableEnded && !p.socket.writableEnded);
   return {
+    captureDispatchGuard(id, generation) {
+      const eligible = family === 'video' ? [pairs.get(id + ':' + generation)] :
+        family === 'live' ? [...pairs.values()].filter(pair => pair.view.captureId === id) : [];
+      const snapshot = eligible.filter((pair): pair is Pair => pair !== undefined && open(pair) === true);
+      return () => snapshot.some(open);
+    },
     close(): void { stopped = true; clearInterval(timer); for (const pair of [...pairs.values()]) disconnect(pair); },
     async handle(req, socket, head): Promise<void> {
       let pair: Pair | undefined, peer: SocketPeer | undefined, claimed: AttachCommand | undefined, upgraded = false;
@@ -562,14 +580,15 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         // peer owns startup; socket writes complete before ready is emitted.
         (peer as SocketPeer & { accepted?: boolean }).accepted = true;
         if (Object.values(pair.peers).length === 2 && Object.values(pair.peers).every(p => (p as SocketPeer & { accepted?: boolean }).accepted)) {
-          if (!await authorized(pair, true)) throw new ServiceError("Session authorization ended.", 410);
+          if (!await authorized(pair, true) || pair.closed || Object.values(pair.peers).some(p => p.socket.destroyed || p.socket.readableEnded)) throw new ServiceError("Session authorization ended.", 410);
           if (pair.gate) { pair.gate.ready = true; pair.gate.checked = performance.now(); pair.gate.used = unusedBudget(); }
+          pair.ready = true;
           const ready = Buffer.from(JSON.stringify({ type: "ready", sessionId: view.id, generation: view.generation, capability: view.capability }));
           await Promise.all(Object.values(pair.peers).map(p => p.send(ready))); pair.start();
         }
         await pair.started;
         while (!pair.closed) {
-          const message = await peer.message(); if (!message) break;
+          const message = await peer.message(); if (!message || pair.closed) break;
           const relayed = validateRelayMessage(view.capability, command.side, message.data, message.binary);
           // The video consumer may only acknowledge a relayed finish. An early message would sit
           // unread in the capturing runner and is never a valid completion proof.
@@ -584,21 +603,23 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
           // Only the listening side of a tunnel opens streams: the runner for a reverse tunnel (the
           // device connected), the lease holder for a forward tunnel. The other side never initiates.
           if (view.capability === "tunnel" && !(relayed instanceof Uint8Array) && relayed.type === "open" && (view.direction === "reverse") !== (command.side === "host")) throw new ServiceError("Tunnel streams open only from the listening side.", 409);
+          const finishing = view.capability === "video" && command.side === "host" && !(relayed instanceof Uint8Array) && relayed.type === "finish";
           if (pair.gate) await admit(pair, command.side, message.data.byteLength, !(relayed instanceof Uint8Array) && relayed.type === "open");
-          else if (!await authorized(pair, true)) throw new ServiceError("Session authorization ended.", 410);
+          else if (!await authorized(pair, true, finishing)) throw new ServiceError("Session authorization ended.", 410);
           if (pair.closed) throw new ServiceError("Session authorization ended.", 410);
           const other = pair.peers[command.side === "host" ? "consumer" : "host"];
           if (!other) throw new ServiceError("Session peer ended.", 410);
           // Set before relaying, so an acknowledgement can never race the flag.
-          if (view.capability === "video" && command.side === "host" && !(relayed instanceof Uint8Array) && relayed.type === "finish") pair.finished = true;
+          if (finishing) pair.finished = true;
           await other.send(message.data, message.binary ? 2 : 1);
         }
       } catch (error) {
         if (!upgraded && !socket.destroyed) {
           const status = error instanceof ServiceError ? error.status : 503;
           // No backend error, endpoint, token or payload is copied into the response.
-          socket.end(`HTTP/1.1 ${status} Session Rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-        }
+          const recovery = error instanceof ServiceError && error.code === 'capture_journal_uncertain' ? 'X-Canaveral-Error: capture_journal_uncertain\r\n' : '';
+          socket.end(`HTTP/1.1 ${status} Session Rejected\r\n${recovery}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+        } else if (pair) await reportRecovery(pair, error);
       } finally {
         if (pair) disconnect(pair);
         else {
@@ -636,16 +657,16 @@ export class SessionConnection implements SessionChannel {
     void this.pending.catch(() => {});
     return this.pending;
   }
-  private allowed(): boolean { try { return this.authorized() === true && !this.peer.socket.destroyed; } catch { return false; } }
+  private allowed(): boolean { try { return this.authorized() === true && !this.peer.socket.destroyed && !this.peer.socket.readableEnded; } catch { return false; } }
   /** False once the controller ends the pair (for example on revocation) or authority lapses. */
   get open(): boolean { return !this.failure && this.allowed(); }
   private check(): void { if (this.failure) throw this.failure; if (!this.allowed()) throw new ServiceError("Session authorization or connection ended.", 410, { code: "session_disconnected", retryable: false }); }
-  static async connect(origin: string, path: string, token: string, options: { authorized?: () => boolean; binding?: Binding; ca?: ConnectionOptions["ca"]; heartbeat?: SessionHeartbeat } = {}): Promise<SessionConnection> {
+  static async connect(origin: string, path: string, token: string, options: { authorized?: () => boolean; binding?: Binding; ca?: ConnectionOptions["ca"]; heartbeat?: SessionHeartbeat; onUnclaimed?: () => void } = {}): Promise<SessionConnection> {
     let url: URL; try { url = new URL(origin); } catch { throw new ServiceError("Invalid session origin.", 400); }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash || !/^\/v1\/(?:(hosts|leases)\/[0-9a-f-]+\/(?:sessions|tunnels)|(hosts|machines)\/[0-9a-f-]+\/(?:video-sessions|display-sessions|live-views)|leases\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/.test(path)) throw new ServiceError("Invalid session origin or attachment path.", 400);
     secret(token);
     const allowed = options.authorized ?? (() => true), heartbeat = heartbeatOption(options.heartbeat);
-    if (!allowed()) throw new ServiceError("Session authorization ended.", 410);
+    if (!allowed()) { options.onUnclaimed?.(); throw new ServiceError("Session authorization ended.", 410); }
     const key = randomBytes(16).toString("base64"), expected = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
     const socket = await new Promise<Duplex>((resolve, reject) => {
       const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, { method: "GET", path, agent: false, timeout: 20_000,
@@ -660,7 +681,15 @@ export class SessionConnection implements SessionChannel {
         }
         stream.pause(); if (head.length) stream.unshift(head); resolve(stream);
       });
-      req.once("response", response => { clearTimeout(timer); response.destroy(); reject(new ServiceError("Session upgrade rejected.", response.statusCode ?? 503)); });
+      req.once("response", response => {
+        clearTimeout(timer); response.destroy();
+        // Capture brokers return these authentication and identity refusals
+        // before claiming a peer, including in v0.7.1. EOF and other statuses
+        // can occur after a durable claim, so they cannot prove non-attachment.
+        if ([401, 403, 404].includes(response.statusCode ?? 0)) options.onUnclaimed?.();
+        reject(response.statusCode === 409 && response.headers["x-canaveral-error"] === "capture_journal_uncertain"
+          ? captureJournalRefusal() : new ServiceError("Session upgrade rejected.", response.statusCode ?? 503));
+      });
       req.once("error", () => { clearTimeout(timer); reject(new ServiceError("Session connection failed; no input is automatically replayed.", 503, { retryable: false })); });
       req.end();
     });

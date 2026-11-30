@@ -132,7 +132,8 @@ export function envelope(error: unknown, requestId: string, mutation: boolean) {
 }
 
 /** Control modules get first refusal. Only an unowned route reaches identity. */
-export function createControllerHandler(control: Requester, identities: IdentityClient): ControllerHandler {
+export function createControllerHandler(control: Requester, identities: IdentityClient,
+  captureDispatchGuard?: (id: string, generation: string) => () => boolean): ControllerHandler {
   const bodies = new WeakMap<IncomingMessage, Record<string, unknown>>();
   const identity = createIdentityHandler(identities, request => bodies.get(request));
   const streams = createEventStream(control as unknown as StreamRequester);
@@ -251,8 +252,11 @@ export function createControllerHandler(control: Requester, identities: Identity
         respond(response, view); return;
       }
       const command: HttpCommand = { type: "http", method: request.method, path: target.path, query: target.query.toString(), token: target.token, body };
+      const dispatch = command.method === 'POST' && /^\/v1\/hosts\/[^/]+\/video-sessions\/([^/]+)\/dispatch$/.exec(command.path);
+      const stillOpen = dispatch && typeof body.generation === 'string' && captureDispatchGuard?.(dispatch[1]!, body.generation);
       dispatched = true;
       const result = await control.request(command);
+      if (dispatch && result && (!stillOpen || !stillOpen())) throw new ServiceError('Capture peers ended before dispatch.', 410);
       if (response.destroyed) return;
       if (result === undefined) {
         if (/^\/v1\/(?:auth(?:\/|$)|users(?:\/|$)|admin\/tokens(?:\/|$))/.test(target.path)) throw new ServiceError("Unknown endpoint.", 404);

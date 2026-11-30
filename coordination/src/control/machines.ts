@@ -1,3 +1,4 @@
+import { captureRecoveryStatus } from './capture-recovery.ts';
 import { timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { ServiceError, object, secret } from "../errors.ts";
@@ -419,7 +420,8 @@ export class MachineStore implements ControlModule {
       requireAdmin(req);
       return db.prepare("SELECT * FROM hosts ORDER BY id").all().filter(row => !(table(db, "retired_runners") && db.prepare("SELECT 1 FROM retired_runners WHERE id=?").get(row.id!))).map(row => {
         const offer = persistedOffer(row.offer), maintenance = this.maintenance.summary(db, String(row.id));
-        if (!offer) return { id: row.id, name: row.id, provider: "unsupported", maintenance, online: false, enabled: Boolean(row.enabled), lastSeen: row.seen, placementReady: false, invalidOffer: true, detail: "Host offer is unsupported. Review any outstanding assignments and resources before cleanup.", templates: [], reserved: this.used(db, String(row.id)), capacity: { cpu: 0, memoryMiB: 0, diskGiB: 0 }, available: { cpu: 0, memoryMiB: 0, diskGiB: 0 } };
+        const captureRecovery = captureRecoveryStatus(db, String(row.id));
+        if (!offer) return { id: row.id, captureRecovery, name: row.id, provider: "unsupported", maintenance, online: false, enabled: Boolean(row.enabled), lastSeen: row.seen, placementReady: false, invalidOffer: true, detail: "Host offer is unsupported. Review any outstanding assignments and resources before cleanup.", templates: [], reserved: this.used(db, String(row.id)), capacity: { cpu: 0, memoryMiB: 0, diskGiB: 0 }, available: { cpu: 0, memoryMiB: 0, diskGiB: 0 } };
         const online = this.store.clock() - Number(row.seen) < this.leaseSeconds;
         const health = table(db, "host_health") ? db.prepare("SELECT * FROM host_health WHERE host=?").get(row.id!) : undefined;
         const sample = table(db, "resource_samples") ? db.prepare("SELECT * FROM resource_samples WHERE host=? ORDER BY captured DESC LIMIT 1").get(row.id!) : undefined;
@@ -427,7 +429,7 @@ export class MachineStore implements ControlModule {
         const system = report?.environment?.system;
         const platforms: Record<string, string> = { Darwin: "macos", Linux: "linux", Windows: "windows", apple: "macos", ios: "macos", hyperv: "windows", libvirt: "linux", macos: "macos", linux: "linux", windows: "windows" };
         const reserved = this.used(db, String(row.id)), limits = this.limits(db, row), physical = physicalBudget(db, { hostId: String(row.id) });
-        return { ...offer, id: row.id, maintenance, online, enabled: Boolean(row.enabled), lastSeen: row.seen, reserved, ...(physical ? { physicalDomainId: physical.domainId, effectiveCapacity: physical.capacity } : {}), kind: "host", health: report ? { ...report, receivedAt: health!.received, fresh: this.store.clock() - Number(health!.received) < 120 } : null,
+        return { ...offer, id: row.id, maintenance, captureRecovery, online, enabled: Boolean(row.enabled), lastSeen: row.seen, reserved, ...(physical ? { physicalDomainId: physical.domainId, effectiveCapacity: physical.capacity } : {}), kind: "host", health: report ? { ...report, receivedAt: health!.received, fresh: this.store.clock() - Number(health!.received) < 120 } : null,
           platform: platforms[system] ?? platforms[offer.provider] ?? null, runtimes: [
             ...(offer.runtimes ?? [offer.provider]),
             ...(offer.inference || (physical && table(db, "model_runner_approvals")

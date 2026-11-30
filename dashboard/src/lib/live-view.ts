@@ -89,6 +89,11 @@ const endings: Record<string, Omit<LiveEnding, "reason">> = {
     message: "The device's capture ended.",
     again: "now",
   },
+  preempted_by_recording: {
+    message:
+      "A recording on this device's host needed the capture slot this view was using.",
+    again: "later",
+  },
   capture_failed: {
     message: "The device's screen capture failed. It is not retried by itself.",
     again: "later",
@@ -110,10 +115,29 @@ const endings: Record<string, Omit<LiveEnding, "reason">> = {
     again: "no",
     state: "Not offered",
   },
+  device_recording_active: {
+    message:
+      "This device is recording or awaiting recording cleanup. Try again after recording ends and cleanup is confirmed.",
+    again: "later",
+  },
+  capture_journal_uncertain: {
+    message:
+      "Capture is disabled on this host until an operator verifies capture has stopped and clears host recovery.",
+    again: "no",
+  },
+  session_incomplete: {
+    message: "The live view ended without confirmed completion.",
+    again: "no",
+  },
   capture_cleanup_pending: {
     message:
       "An earlier capture of this device is still being cleaned up. Try again shortly.",
     again: "later",
+  },
+  capture_cleanup_unproven: {
+    message:
+      "Cleanup of an earlier capture of this device is unproven. Its screen stays unavailable until cleanup is confirmed.",
+    again: "no",
   },
   live_view_limit: {
     message:

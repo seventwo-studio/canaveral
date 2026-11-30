@@ -53,3 +53,29 @@ it("never calls failed, stale or offline hosts healthy", () => {
     hostIssue({ ...host, health: { status: "failed", fresh: true } }),
   ).toBe("Checks failed");
 });
+
+it("shows capture recovery even when the runner's health looks clear", () => {
+  const host = { online: true, enabled: true } as Host;
+  const captureRecovery = {
+    id: "fixture-recovery",
+    markedAt: "2026-11-29T20:00:00.000Z",
+    issues: [{ id: "journal", reason: "The journal is unreadable." }],
+  };
+  expect(
+    hostIssue({
+      ...host,
+      captureRecovery: { ...captureRecovery, state: "needs_recovery" },
+    }),
+  ).toBe("Capture needs recovery");
+  expect(
+    hostIssue({
+      ...host,
+      captureRecovery: {
+        ...captureRecovery,
+        state: "awaiting_report",
+        clearedAt: captureRecovery.markedAt,
+        clearedBy: "operator",
+      },
+    }),
+  ).toBe("Awaiting capture report");
+});

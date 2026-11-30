@@ -1,0 +1,270 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Canaveral host capture recovery",
+  "description": "Capture-specific fields of the host heartbeat, operator host inventory and capture recovery routes.",
+  "$defs": {
+    "Issue": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 600
+        }
+      },
+      "required": [
+        "id",
+        "reason"
+      ]
+    },
+    "Journal": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        },
+        "machineId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        },
+        "kind": {
+          "enum": [
+            "record",
+            "live"
+          ]
+        },
+        "state": {
+          "enum": [
+            "attaching",
+            "started",
+            "finished",
+            "unknown"
+          ]
+        },
+        "restored": {
+          "type": "boolean"
+        },
+        "hostCleaned": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "machineId",
+        "generation",
+        "kind",
+        "state",
+        "restored",
+        "hostCleaned"
+      ]
+    },
+    "HeartbeatReport": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "entries": {
+          "type": "array",
+          "maxItems": 32768,
+          "items": {
+            "$ref": "#/$defs/Journal"
+          }
+        },
+        "issues": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/Issue"
+          }
+        },
+        "challenge": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "version",
+        "entries",
+        "issues"
+      ]
+    },
+    "HeartbeatRecovery": {
+      "type": "object",
+      "properties": {
+        "blocked": {
+          "type": "boolean"
+        },
+        "challenge": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "blocked"
+      ]
+    },
+    "CaptureRecovery": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            },
+            "state": {
+              "const": "needs_recovery"
+            },
+            "markedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "issues": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/Issue"
+              }
+            }
+          },
+          "required": [
+            "id",
+            "state",
+            "markedAt",
+            "issues"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            },
+            "state": {
+              "const": "awaiting_report"
+            },
+            "markedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "issues": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "#/$defs/Issue"
+              }
+            },
+            "clearedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "clearedBy": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "state",
+            "markedAt",
+            "issues",
+            "clearedAt",
+            "clearedBy"
+          ]
+        }
+      ]
+    },
+    "OperatorClearRequest": {
+      "type": "object",
+      "properties": {
+        "recoveryId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "recoveryId"
+      ],
+      "additionalProperties": false
+    },
+    "OperatorClearResponse": {
+      "type": "object",
+      "properties": {
+        "captureRecovery": {
+          "$ref": "#/$defs/CaptureRecovery"
+        }
+      },
+      "required": [
+        "captureRecovery"
+      ]
+    },
+    "DispatchRequest": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "generation"
+      ],
+      "additionalProperties": false
+    },
+    "DispatchResponse": {
+      "type": "object",
+      "properties": {
+        "authorized": {
+          "const": true
+        }
+      },
+      "required": [
+        "authorized"
+      ]
+    },
+    "PrepareFinishRequest": {
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        },
+        "cleaned": {
+          "const": true
+        },
+        "prepareFinish": {
+          "const": true
+        }
+      },
+      "required": [
+        "generation",
+        "cleaned",
+        "prepareFinish"
+      ],
+      "additionalProperties": false
+    },
+    "PrepareFinishResponse": {
+      "type": "object",
+      "properties": {
+        "prepared": {
+          "const": true
+        }
+      },
+      "required": [
+        "prepared"
+      ]
+    }
+  }
+}

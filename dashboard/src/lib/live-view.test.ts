@@ -258,6 +258,27 @@ test("a socket that drops reads the controller's reason for the ending", async (
       state: "Paused",
     },
   ]);
+  // A recording that took the capture's slot: the view can be opened again once a slot is free.
+  const taken = await ready();
+  reply = (call) =>
+    creating(call)
+      ? receipt(call)
+      : {
+          id: taken.id,
+          machineId: machine,
+          state: "ended",
+          endReason: "preempted_by_recording",
+        };
+  taken.socket.close();
+  await settle();
+  expect(taken.seen.endings).toEqual([
+    {
+      reason: "preempted_by_recording",
+      message:
+        "A recording on this device's host needed the capture slot this view was using.",
+      again: "later",
+    },
+  ]);
   // The record cannot be read, for example after the credential ended: the drop itself is reported.
   const next = await ready();
   reply = (call) =>
@@ -285,6 +306,17 @@ test("refusals when opening are explained and attach nothing", async () => {
       409,
       "capture_cleanup_pending",
       { reason: "capture_cleanup_pending", again: "later" },
+    ],
+    [
+      409,
+      "device_recording_active",
+      { reason: "device_recording_active", again: "later" },
+    ],
+    // Waiting does not clear this one, so the page must not offer to try again.
+    [
+      409,
+      "capture_cleanup_unproven",
+      { reason: "capture_cleanup_unproven", again: "no" },
     ],
     [429, "live_view_limit", { reason: "live_view_limit", state: "Full" }],
     [429, "limit_exceeded", { reason: "limit_exceeded", state: "Full" }],
@@ -454,4 +486,18 @@ test("a receipt for another view or another kind of session is refused", async (
     expect(sockets).toEqual([]);
     reply = base;
   }
+});
+
+test("capture journal refusal is permanent in both admission and the stream", async () => {
+  const code = "capture_journal_uncertain";
+  const opened = await ready();
+  opened.socket.control({ type: "error", code, outcome: "unknown" });
+  expect(opened.seen.endings[0]).toMatchObject({ reason: code, again: "no" });
+
+  reply = () =>
+    response({ code, error: "Capture journals are uncertain." }, 409);
+  const refused = watch();
+  await settle();
+  expect(refused.seen.endings[0]).toMatchObject({ reason: code, again: "no" });
+  expect(sockets).toHaveLength(1);
 });

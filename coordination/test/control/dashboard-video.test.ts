@@ -87,9 +87,10 @@ test('dashboard relays an owned video session to a cookie client with matching O
   while (Buffer.concat(received).length < mp4.length) { const chunk = await viewer.next(); assert.ok(Buffer.isBuffer(chunk)); received.push(chunk); }
   assert.deepEqual(Buffer.concat(received), mp4);
   const finish = { type: 'finish', bytes: mp4.length, sha256: createHash('sha256').update(mp4).digest('hex'), cleaned: true };
+  await new CliClient(origin, hostToken).request('POST', `/v1/hosts/${hostId}/video-sessions/${session.id}/finish`, { generation: session.generation, cleaned: true, prepareFinish: true });
   await host.sendControl(finish); assert.deepEqual(JSON.parse(String(await viewer.next())), finish);
   viewer.socket.send(JSON.stringify({ type: 'ack' })); assert.deepEqual(await host.receive(5), { type: 'ack' });
-  // As the runner does: close the channel, then report positive native cleanup.
+  // After the acknowledgement, the runner closes the channel and records delivery.
   host.close(); assert.equal(await viewer.next(), null); assert.equal(viewer.closed, true);
   await new CliClient(origin, hostToken).request('POST', `/v1/hosts/${hostId}/video-sessions/${session.id}/finish`, { generation: session.generation, cleaned: true });
   const done = await (await fetch(`${home}/api/v1/machines/${machineId}/video-sessions/${session.id}`, { headers: cookie(owner) })).json() as { state: string };

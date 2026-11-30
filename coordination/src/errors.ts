@@ -20,6 +20,11 @@ export class ServiceError extends Error {
   }
 }
 
+export function captureJournalRefusal(): ServiceError {
+  return new ServiceError('Capture is disabled on this host until an operator verifies capture has stopped and clears host recovery.', 409,
+    { code: 'capture_journal_uncertain', retryable: false });
+}
+
 /** A complete, verified guest JSON response that refused one operation. */
 export class GuestOperationError extends ServiceError {}
 /** A later explicit request may resolve anew; the current request is never replayed. */

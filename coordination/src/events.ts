@@ -44,6 +44,8 @@ export const EVENT_KINDS: Record<string, EventKind> = {
   "host.offline": { summary: "A host stopped reporting within the freshness window.", attention: true },
   "host.accepting": { summary: "A host was set to accept new placements." },
   "host.draining": { summary: "A host was set to stop accepting new placements." },
+  "host.capture_recovery_marked": { summary: "A host needs operator capture recovery.", attention: true },
+  "host.capture_recovery_cleared": { summary: "An operator cleared a host's capture recovery mark." },
   "host.maintenance_began": { summary: "A maintenance drain began on a host.", attention: true },
   "host.maintenance_resumed": { summary: "A maintenance drain was resumed and admission reopened." },
   "host.checks_failed": { summary: "Host environment checks started failing.", attention: true },
@@ -387,6 +389,10 @@ function triggerDefinitions(has: (table: string) => boolean): TriggerDefinition[
       emit({ kind: "'host.enrolled'", host: "NEW.id", subject: "NEW.id", data: { name: jx("NEW.offer", "$.name"), provider: jx("NEW.offer", "$.provider") } })] },
     { name: "host_accepting", table: "hosts", timing: "AFTER UPDATE OF enabled", when: "OLD.enabled IS NOT NEW.enabled", body: [
       emit({ kind: "CASE WHEN NEW.enabled=1 THEN 'host.accepting' ELSE 'host.draining' END", host: "NEW.id", subject: "NEW.id", data: { accepting: "json(CASE WHEN NEW.enabled=1 THEN 'true' ELSE 'false' END)" } })] },
+    { name: "host_capture_recovery_marked", table: "host_capture_recovery", timing: "AFTER INSERT", body: [
+      emit({ kind: "'host.capture_recovery_marked'", host: "NEW.host", subject: "NEW.host", data: { recoveryId: "NEW.id" } })] },
+    { name: "host_capture_recovery_cleared", table: "host_capture_recovery", timing: "AFTER UPDATE OF cleared_at", when: "OLD.cleared_at IS NULL AND NEW.cleared_at IS NOT NULL", body: [
+      emit({ kind: "'host.capture_recovery_cleared'", host: "NEW.host", subject: "NEW.host", data: { recoveryId: "NEW.id", clearedBy: "NEW.cleared_by" } })] },
     { name: "host_maintenance_began", table: "host_maintenance", timing: "AFTER INSERT", when: "NEW.phase='draining'", body: [
       emit({ kind: "'host.maintenance_began'", host: "NEW.host", subject: "NEW.host", data: { drainId: "NEW.id", phase: "NEW.phase" } })] },
     { name: "host_maintenance_resumed", table: "host_maintenance", timing: "AFTER UPDATE OF phase", when: "OLD.phase IS NOT NEW.phase AND NEW.phase='resumed'", body: [

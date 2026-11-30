@@ -126,8 +126,11 @@ status.
 | `unsupported` | receipt | The host does not support the requested upkeep operation | Choose a host and platform with that capability |
 | `update_fenced` | receipt | A pending host update prevented the runner from starting upkeep | Wait for the update and confirm host readiness before retrying |
 | `upkeep_unsupported` | 409, receipt | The host does not offer runtime or storage upkeep for this platform | Choose a host with the required upkeep capability |
+| `capture_journal_uncertain` | 409, receipt, client | The controller marked the host for capture recovery or is awaiting a clean report after an operator clear | Non-retryable. Verify capture stopped, clear uncertain journals, restart the runner and use `canaveral capture-recovery clear HOST RECOVERY_ID`. |
+| `device_live_view_active` | 409, client | A live view or its unproven capture cleanup holds the device | Retry recording after all views end and cleanup is confirmed |
+| `device_recording_active` | 409, client | A recording or its unproven cleanup holds the device | Retry the live view after recording ends and cleanup is confirmed |
 | `capture_cleanup_pending` | 409 | A prior live capture or recording has ended and its stop proof is still pending | Wait for the host to report cleanup before requesting another capture |
-| `capture_cleanup_unproven` | 409 | The prior capture's stop proof is missing after the reporting deadline, or its cleanup was abandoned | Resolve the device or lease cleanup before requesting another capture |
+| `capture_cleanup_unproven` | 409 | The prior capture's stop proof is missing after the reporting deadline, its cleanup was abandoned, or a leftover live capture journal holds the device | Resolve the device or lease cleanup before requesting another capture |
 | `live_view_limit` | 429 | A device, host or credential reached its viewer limit, or the device reached its limit for retained view records | Wait for a view to close or a retained record to expire, then retry after `Retry-After` |
 | `tunnel_cancelled` | client | The caller cancelled the tunnel before attaching its peer | Inspect the tunnel receipt if a create request was sent |
 | `tunnel_ended` | 410, client | The tunnel identity already attached or reached a terminal state | Use a new UUID when opening another tunnel |
