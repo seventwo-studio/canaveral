@@ -419,6 +419,7 @@ export class HostRunner {
   private readonly captureJournals: CaptureJournals;
   private captureTraffic: Promise<unknown> = Promise.resolve();
   private captureRecoveryChallenge: string | undefined;
+  private captureDispatch = false;
 
   /** A heartbeat cannot describe a snapshot taken before an attachment or dispatch the
    * controller has already accepted. Serialize their bounded requests with capture reports. */
@@ -427,12 +428,14 @@ export class HostRunner {
     this.captureTraffic = pending.catch(() => {});
     return pending;
   }
-  private async authorizeCaptureDispatch(capture: { id: string; generation: string }, authorized: () => boolean): Promise<void> {
+  private async authorizeCaptureDispatch(capture: { id: string; generation: string }, authorized: () => boolean, requireDispatch: boolean): Promise<void> {
     await this.orderCaptureTraffic(async () => {
       const identity = this.identity!;
       this.captureJournals.scan();
       this.captureJournals.requireReady();
       if (!authorized()) throw new ServiceError('Capture authorization ended before dispatch.', 410);
+      // v0.7.1 provides broker readiness and local authority but has no dispatch route.
+      if (!requireDispatch) return;
       const response = await this.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${capture.id}/dispatch`,
         { generation: capture.generation }, identity.credential, this.stopController.signal);
       if (response.authorized !== true || !authorized()) throw new ServiceError('Capture authorization ended before dispatch.', 410);
@@ -918,6 +921,7 @@ export class HostRunner {
     for (const machine of machines) this.updateAssignments.set(String(machine.id), structuredClone(machine));
     for (const [id, record] of this.guard.records) if (record.retired) this.updateAssignments.delete(id);
     saveRecord(join(this.state, "update-assignments.json"), { machines: [...this.updateAssignments.values()] });
+    this.captureDispatch = response.captureDispatch === true;
     this.assignments = machines; this.queues = queues; this.lastContact = timed ? sent : 0;
     // Delivered: work that ended before this heartbeat has now been counted as activity.
     for (const id of reportedBusy) this.recentlyBusy.delete(id);
@@ -1466,7 +1470,8 @@ export class HostRunner {
         return { cause: 'fence', leaseId, leaseRevision: Number(lease.revision) };
       },
       openSource: async (options, authorized) => {
-        const dispatch = () => this.authorizeCaptureDispatch(capture, authorized);
+        const requireDispatch = this.captureDispatch;
+        const dispatch = () => this.authorizeCaptureDispatch(capture, authorized, requireDispatch);
         await dispatch().catch(error => { throw markCaptureNotRunning(error); });
         return runtime.openVideo!(machine, image, folder, options, authorized, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
       },
@@ -1786,7 +1791,8 @@ export class HostRunner {
       release = this.liveHub.reserveRecording(machineId);
       // Record native dispatch intent before opening the source.
       this.captureJournals.save('video', recordingId, { generation: job.generation, machineId, state: 'started' });
-      const dispatch = () => this.authorizeCaptureDispatch({ id: recordingId, generation }, live);
+      const requireDispatch = this.captureDispatch;
+      const dispatch = () => this.authorizeCaptureDispatch({ id: recordingId, generation }, live, requireDispatch);
       await dispatch();
       captureStarted = true;
       const source = await runtime.openVideo(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
@@ -1799,6 +1805,7 @@ export class HostRunner {
           await this.captureTraffic;
           this.captureJournals.scan();
           this.captureJournals.requireReady();
+          if (!requireDispatch) return;
           const response = await this.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${recordingId}/finish`,
             { generation, cleaned: true, prepareFinish: true }, identity.credential, this.stopController.signal);
           if (response.prepared !== true) throw unknownOutcome('The controller did not accept the recording finish proof.');

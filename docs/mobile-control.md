@@ -1569,6 +1569,14 @@ allowed races across mixed controller and runner versions. The mutual-exclusion
 guarantee applies when the controller and runner both run this version. Viewers
 cannot watch a device while it records.
 
+Upgrade the controller and hosts together to enable the dispatch and recording
+finish checks. Standalone capture remains available in either pairing with
+v0.7.1. A new runner uses the legacy readiness and finish protocol when the
+controller heartbeat does not advertise dispatch checks. A new controller
+allows the v0.7.1 finish sequence for recording sessions attached by a runner
+that has never reported capture journals. The new peer still enforces its
+per-device capture guard.
+
 A recording short of host capacity can still end the oldest eligible live
 capture on a different device. That live capture keeps its reservation until
 positive cleanup. For a second live capture of the same device, the

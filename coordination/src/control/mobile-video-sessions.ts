@@ -27,7 +27,7 @@ export type VideoSessionCommand =
   | { type: 'video-sessions.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
   | { type: 'video-sessions.authorized'; sessionId: string; generation: string; ready?: boolean; finish?: boolean }
   | { type: 'video-sessions.disconnect'; sessionId: string; generation: string };
-type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; finish_accepted: number; journal_state: string | null; journal_host_cleaned: number;
+type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; finish_accepted: number; dispatch_required: number; journal_state: string | null; journal_host_cleaned: number;
   /** Lease sessions only: the lease and member, and the runner's own encoder-exit receipt. */
   lease: string | null; member: string | null; host_cleaned: number;
   /** `record`: one bounded recording. `live`: the capture shared by a device's live views. */
@@ -76,6 +76,7 @@ export class MobileVideoSessions implements ControlModule {
       if (!columns.includes('finish_accepted')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN finish_accepted INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('journal_host_cleaned')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN journal_host_cleaned INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('recovery_held')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN recovery_held INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('dispatch_required')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN dispatch_required INTEGER NOT NULL DEFAULT 0');
       initializeVideoResolutions(db);
       db.exec(`UPDATE mobile_video_sessions SET state='disconnected',
         cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END
@@ -100,7 +101,7 @@ export class MobileVideoSessions implements ControlModule {
       additionalReservations: (db, host) => { const r = db.prepare(reservations).get(host)!; return { cpu: Number(r.cpu), memoryMiB: Number(r.memoryMiB) }; },
       heartbeatResponse: (db, host) => {
         this.refresh(db);
-        return { videoSessions: (db.prepare(`SELECT * FROM mobile_video_sessions v WHERE v.host=? AND v.kind='record' AND ${HELD_VIDEO_SESSION} ORDER BY created,id LIMIT 4`).all(host) as unknown as Row[]).map(r => ({ ...view(r), hostId: r.host, hostAttached: r.host_attached === 1 })) };
+        return { captureDispatch: true, videoSessions: (db.prepare(`SELECT * FROM mobile_video_sessions v WHERE v.host=? AND v.kind='record' AND ${HELD_VIDEO_SESSION} ORDER BY created,id LIMIT 4`).all(host) as unknown as Row[]).map(r => ({ ...view(r), hostId: r.host, hostAttached: r.host_attached === 1 })) };
       },
     });
   }
@@ -178,7 +179,7 @@ export class MobileVideoSessions implements ControlModule {
       const authorized = live.includes(r.state) && this.currentAssignment(db, r);
       if (command.type === 'video-sessions.authorized') {
         if (command.finish) {
-          if (!authorized || r.state !== 'ready' || !r.finish_prepared || r.finish_accepted || r.cleaned) return { authorized: false };
+          if (!authorized || r.state !== 'ready' || (r.dispatch_required && !r.finish_prepared) || r.finish_accepted || r.cleaned) return { authorized: false };
           // Accept the journaled cleanup before relaying finish. Keep the session in
           // the heartbeat queue until the separate receipt so its ACK can still arrive.
           db.prepare('UPDATE mobile_video_sessions SET finish_accepted=1 WHERE id=?').run(r.id);
@@ -189,7 +190,7 @@ export class MobileVideoSessions implements ControlModule {
       if (!authorized) return fail(410);
       if (command.side === 'host') {
         if (r.host_attached) return fail(409);
-        db.prepare("UPDATE mobile_video_sessions SET host_attached=1,host_credential=?,state=? WHERE id=?").run(machineDigest(command.token), r.consumer_attached ? 'ready' : 'attaching', r.id);
+        db.prepare("UPDATE mobile_video_sessions SET host_attached=1,host_credential=?,dispatch_required=EXISTS (SELECT 1 FROM host_capture_reporters WHERE host=?),state=? WHERE id=?").run(machineDigest(command.token), r.host, r.consumer_attached ? 'ready' : 'attaching', r.id);
       } else {
         if (r.consumer_attached) return fail(403);
         db.prepare('UPDATE mobile_video_sessions SET consumer_attached=1,state=? WHERE id=?').run(r.host_attached ? 'ready' : 'attaching', r.id);

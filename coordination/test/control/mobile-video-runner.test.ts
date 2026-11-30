@@ -22,7 +22,7 @@ function box(type: string, body = Buffer.alloc(0)): Buffer { const header = Buff
 const mp4 = Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov'), box('moof'), box('mdat', Buffer.from('fixture encoded video'))]);
 
 /** Real controller, broker, HostRunner and SDK; no installed mobile or encoder executable runs. */
-async function fixture(t: TestContext, preflight?: () => Promise<void>) {
+async function fixture(t: TestContext, preflight?: () => Promise<void>, peer?: 'legacy-controller' | 'legacy-runner') {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'mobile-video-runner-'))), admin = randomBytes(32).toString('base64url'), enrollment = randomBytes(32).toString('base64url');
   const adminFile = join(root, 'admin.token'), enrollmentFile = join(root, 'enrollment.token');
   writeFileSync(adminFile, admin, { mode: 0o600 }); writeFileSync(enrollmentFile, enrollment, { mode: 0o600 });
@@ -69,7 +69,29 @@ async function fixture(t: TestContext, preflight?: () => Promise<void>) {
   const clock = { suspendAware: true, now: () => performance.now() / 1000, wall: () => Date.now() / 1000 };
   const makeRunner = () => new HostRunner(config, { clock, providerFactory: (settings, state) => new FixtureMobile({ ...settings,
     transport: { run: async () => { throw new Error('Native SDK execution is forbidden in this fixture.'); }, elapsed: clock.now } }, state) });
-  runner = makeRunner(); await runner.initializeProviders(); await runner.connect(); await runner.checkEnvironment(); await runner.poll();
+  runner = makeRunner();
+  if (peer) {
+    const send = runner.transport.request.bind(runner.transport);
+    t.mock.method(runner.transport, 'request', async (...args: Parameters<typeof send>) => {
+      if (args[1].endsWith('/heartbeat')) {
+        // v0.7.1 host.ts sends no inventory; its controller ignores the new field
+        // and sends neither a recovery response nor a dispatch capability.
+        const { captureJournals: _inventory, ...legacyBody } = args[2];
+        const reply = await send(args[0], args[1], legacyBody, args[3], args[4]);
+        if (peer === 'legacy-runner') return reply;
+        const { captureDispatch: _dispatch, captureRecovery: _recovery, ...legacyReply } = reply;
+        return legacyReply;
+      }
+      if (peer === 'legacy-controller') {
+        if (args[1].endsWith('/dispatch')) throw new ServiceError('Unknown endpoint.', 404);
+        if (args[1].endsWith('/finish') && Object.hasOwn(args[2], 'prepareFinish')) {
+          throw new ServiceError('Mobile video session rejected.', 400);
+        }
+      }
+      return send(...args);
+    });
+  }
+  await runner.initializeProviders(); await runner.connect(); await runner.checkEnvironment(); await runner.poll();
   const hostId = runner.identity!.id, machineId = randomUUID();
   await client.request('POST', '/v1/machines', { id: machineId, name: 'video-phone', templateId: image.id, resources: image.minimum });
   async function eventually(predicate: () => boolean | Promise<boolean>) {
@@ -166,6 +188,45 @@ test('runner streams owned video through the real broker without blocking input 
   assert.equal(journal.legacyReceipt, true);
   assert.equal((await videoApi.inspect(machineId, legacy.id)).ackReceived, undefined);
   assert.equal(await reservedCpu(), initialCpu);
+});
+
+test('a new runner records against the v0.7.1 controller wire contract', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-controller'), baseline = await f.reservedCpu();
+  const session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const pending = f.videoApi.connect(session, { timeoutMs: 5000 });
+  await f.runner.poll(); await f.runner.step();
+  const video = await pending;
+  const chunks: Buffer[] = [];
+  f.release();
+  const finish = await video.record({ write(bytes) { chunks.push(Buffer.from(bytes)); return bytes.length; } });
+  assert.equal(finish.sha256, createHash('sha256').update(mp4).digest('hex'));
+  assert.deepEqual(Buffer.concat(chunks), mp4);
+  assert.equal((await f.videoApi.inspect(f.machineId, session.id)).ackReceived, true);
+  assert.equal(await f.reservedCpu(), baseline);
+});
+
+test('a new broker acknowledges a standalone recording from the v0.7.1 runner', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-runner'), baseline = await f.reservedCpu();
+  const session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const identity = f.runner.identity!;
+  const host = await SessionConnection.connect(f.url, `/v1/hosts/${identity.id}/video-sessions/${session.id}/${session.generation}`, identity.credential);
+  t.after(() => host.close());
+  const pending = f.videoApi.connect(session, { timeoutMs: 5000 });
+  assert.equal(object(await host.receive()).type, 'ready');
+  // v0.7.1 serveMobileVideo sends finish directly, then runVideo reports
+  // the positive cleanup and ACK through the exact-body finish endpoint.
+  await host.sendControl({ type: 'video', mediaType: 'video/mp4', codec: 'avc1', fps: 30 });
+  const video = await pending;
+  const recording = video.record({ write: bytes => bytes.length });
+  await host.sendBytes(mp4);
+  const finish = { type: 'finish', bytes: mp4.length, sha256: createHash('sha256').update(mp4).digest('hex'), cleaned: true };
+  await host.sendControl(finish);
+  assert.deepEqual(await host.receive(5), { type: 'ack' });
+  host.close();
+  await f.runner.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${session.id}/finish`,
+    { generation: session.generation, cleaned: true, ackReceived: true }, identity.credential);
+  assert.deepEqual(await recording, finish);
+  assert.equal(await f.reservedCpu(), baseline);
 });
 
 test('a broker close observed after ready prevents recording dispatch despite cached runner authority', { timeout: 15000 }, async t => {
