@@ -2173,14 +2173,19 @@ If the sampler's handoff failed or the final tree could not be saved, the marker
 the receipt reports `treeAbsent: false`.
 
 `treeAbsent` is true only when the sampler accounted for any in-flight inventory, the settling
-period completed, the tree was saved, the record lost no member (more than 1,024 alive at once
-marks it `truncated`), and one of these holds:
+period completed, the tree was saved, the record lost no member, and one of these holds:
 
 - the device's `launchd_sim` was observed at some point (`treeObserved`), so its absence means
   something; or
 - the boot command was never sent or returned a definite failure, and CoreSimulator
   gave no indication that the device left `Shutdown`. If the boot was interrupted,
   timed out or lost its exit status, cleanup requires an observed tree.
+
+The retained tree is limited to 1,024 members. The supervisor can temporarily hold more while
+combining the sampler handoff with the teardown inventories. It reconciles that overlap against
+a fresh inventory before applying the limit. Departed members do not count toward the limit.
+If a reconciled inventory still exceeds 1,024 live members, the record is marked `truncated`
+and the stop remains unproven.
 
 A simulator that CoreSimulator booted but whose `launchd_sim` was never seen gets
 `treeAbsent: false` and `treeObserved: false`. The premise that the tree is visible in the

@@ -570,6 +570,15 @@ impl RecordedTree {
         self.dirty |= changed;
     }
 
+    fn detect_first_sighting(&mut self, processes: &[Process], _dir: &Path) -> bool {
+        self.observe(processes);
+        #[cfg(test)]
+        if self.tree.observed {
+            tests::after_sighting_detection(_dir);
+        }
+        self.tree.observed
+    }
+
     /// Returns whether the on-disk tree reflects the latest inventory.
     fn persist(&mut self, dir: &Path, identity: &Value) -> bool {
         if self.dirty {
@@ -779,12 +788,7 @@ impl Simulator {
                     true
                 } else {
                     let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                    record.observe(&processes);
-                    #[cfg(test)]
-                    if record.tree.observed {
-                        tests::before_sighting_publication(&dir);
-                    }
-                    sampled.observed = record.tree.observed;
+                    sampled.observed = record.detect_first_sighting(&processes, &dir);
                     sampled.observed
                 };
                 let latest = record.clone();
@@ -850,21 +854,20 @@ impl Simulator {
     }
 
     fn tree_snapshot(&self) -> (RecordedTree, bool) {
-        let record = match self.tree.try_lock() {
-            Ok(tree) => tree.clone(),
-            Err(TryLockError::Poisoned(tree)) => return (tree.into_inner().clone(), false),
+        let locked = match self.tree.try_lock() {
+            Ok(tree) => Ok(tree),
+            Err(TryLockError::Poisoned(tree)) => Err(tree),
             Err(TryLockError::WouldBlock) => {
-                // The sampler is publishing its latest tree.
-                return (
-                    RecordedTree {
-                        tree: Tree::new(&format!("{}/{}", self.set, self.udid)),
-                        dirty: false,
-                    },
-                    false,
-                );
+                #[cfg(test)]
+                tests::snapshot_contended(&self.cwd);
+                // Publication holds this lock only for an in-memory update.
+                self.tree.lock()
             }
         };
-        (record, true)
+        match locked {
+            Ok(tree) => (tree.clone(), true),
+            Err(tree) => (tree.into_inner().clone(), false),
+        }
     }
 
     /// Asks CoreSimulator to boot the device, checking the deadline throughout. Returns the
@@ -1544,6 +1547,10 @@ fn watch(
         if startup_elapsed && !sampled.observed {
             // CoreSimulator accepted the boot, yet its launchd_sim never appeared in the
             // process table. The stop of such a simulator cannot be proven, so the lease ends.
+            #[cfg(test)]
+            if let Some(watching) = &sim.watching {
+                let _ = watching.send(tests::WatchProgress::StartupUnobserved);
+            }
             return "unobserved";
         }
         #[cfg(test)]
@@ -1562,10 +1569,12 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::OnceLock;
 
+    #[derive(Debug)]
     pub(super) enum WatchProgress {
         AfterUnobservedSnapshot { resume: mpsc::Sender<()> },
         PastStartupWindow,
         StartupObservationPending,
+        StartupUnobserved,
     }
 
     type SavePause = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -1576,6 +1585,8 @@ mod tests {
     static TREE_SAVE_PAUSES: Mutex<BTreeMap<PathBuf, SavePause>> = Mutex::new(BTreeMap::new());
     static FENCE_SAVE_PAUSES: Mutex<BTreeMap<PathBuf, SavePause>> = Mutex::new(BTreeMap::new());
     static SIGHTING_PAUSES: Mutex<BTreeMap<PathBuf, SavePause>> = Mutex::new(BTreeMap::new());
+    static SNAPSHOT_CONTENTIONS: Mutex<BTreeMap<PathBuf, mpsc::Sender<()>>> =
+        Mutex::new(BTreeMap::new());
 
     pub(super) fn before_tree_sync(dir: &Path) {
         let pause = TREE_SAVE_PAUSES.lock().unwrap().remove(dir);
@@ -1585,11 +1596,17 @@ mod tests {
         }
     }
 
-    pub(super) fn before_sighting_publication(dir: &Path) {
+    pub(super) fn after_sighting_detection(dir: &Path) {
         let pause = SIGHTING_PAUSES.lock().unwrap().remove(dir);
         if let Some((entered, release)) = pause {
             let _ = entered.send(());
             let _ = release.recv();
+        }
+    }
+
+    pub(super) fn snapshot_contended(dir: &Path) {
+        if let Some(entered) = SNAPSHOT_CONTENTIONS.lock().unwrap().remove(dir) {
+            let _ = entered.send(());
         }
     }
 
@@ -2540,25 +2557,59 @@ esac
         waiting.recv_timeout(WATCHDOG).unwrap();
         past_cutoff.store(true, Ordering::SeqCst);
         resume.send(()).unwrap();
-        assert!(matches!(
-            progress.recv_timeout(WATCHDOG),
-            Ok(WatchProgress::StartupObservationPending)
-        ));
+        let decision = progress.recv_timeout(WATCHDOG).unwrap();
+        let deferred = matches!(decision, WatchProgress::StartupObservationPending);
         release.send(()).unwrap();
-        loop {
-            match progress.recv_timeout(WATCHDOG).unwrap() {
-                WatchProgress::StartupObservationPending => continue,
-                WatchProgress::PastStartupWindow => break,
-                _ => panic!("unexpected watch progress"),
+        if deferred {
+            loop {
+                match progress.recv_timeout(WATCHDOG).unwrap() {
+                    WatchProgress::StartupObservationPending => continue,
+                    WatchProgress::PastStartupWindow => break,
+                    _ => panic!("unexpected watch progress"),
+                }
             }
+            assert!(!stand.dir.join(FENCED).exists());
+            request(&stand.dir, 5000.0, true);
         }
-        assert!(!stand.dir.join(FENCED).exists());
-        request(&stand.dir, 5000.0, true);
         await_group_stop(&stand, group_gone).send(()).unwrap();
         assert_eq!(worker.join().unwrap(), 0);
-        assert_eq!(stand.stopped()["reason"], "fenced");
-        assert_eq!(stand.stopped()["treeAbsent"], true);
+        let stopped = stand.stopped();
         stand.remove();
+        assert!(
+            deferred,
+            "expected the watch to defer the startup decision, got {decision:?}, stop reason {}",
+            stopped["reason"]
+        );
+        assert_eq!(stopped["reason"], "fenced");
+        assert_eq!(stopped["treeAbsent"], true);
+    }
+
+    #[test]
+    fn a_contended_teardown_snapshot_still_allows_a_proven_stop() {
+        let stand = simulated("contended-teardown", IOS_BOOT, GRACEFUL);
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let tree = Arc::clone(&sim.tree);
+        let group_gone = pause_after_group_stop(sim);
+        let (entered, waiting) = mpsc::channel();
+        SNAPSHOT_CONTENTIONS
+            .lock()
+            .unwrap()
+            .insert(stand.dir.clone(), entered);
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        wait_for_recorded_tree(&stand);
+        request(&stand.dir, 5000.0, true);
+        let resume = await_group_stop(&stand, group_gone);
+        let publishing = tree.lock().unwrap();
+        resume.send(()).unwrap();
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        drop(publishing);
+        assert_eq!(worker.join().unwrap(), 0);
+        let stopped = stand.stopped();
+        let pending = stand.dir.join(TREE_PENDING).exists();
+        stand.remove();
+        assert_eq!(stopped["treeAbsent"], true);
+        assert!(!pending);
     }
 
     #[test]

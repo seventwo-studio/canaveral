@@ -331,7 +331,13 @@ impl Tree {
                 .iter()
                 .any(|p| p.pid == *pid && &p.started == started)
         });
-        self.remember_members(&current);
+        // A stop may have temporarily retained members from overlapping inventories.
+        // Apply the cap only after this fresh inventory has removed departed members.
+        if let Some(&first_excess) = self.seen.keys().nth(MEMBER_LIMIT) {
+            self.seen.split_off(&first_excess);
+            self.truncated = true;
+        }
+        self.remember_members(&current, MEMBER_LIMIT);
         (
             !current.is_empty(),
             before != self.seen || was_observed != self.observed || was_truncated != self.truncated,
@@ -345,19 +351,19 @@ impl Tree {
         let before = (self.seen.len(), self.observed, self.truncated);
         let mut current = members(processes, &self.device, &self.seen, None);
         current.extend(members(processes, &self.device, &earlier.seen, None));
-        let complete = self.remember_members(&current);
+        let complete = self.remember_members(&current, usize::MAX);
         let changed = before != (self.seen.len(), self.observed, self.truncated);
         (changed, complete)
     }
 
-    fn remember_members(&mut self, current: &[&Process]) -> bool {
+    fn remember_members(&mut self, current: &[&Process], limit: usize) -> bool {
         let mut complete = true;
         for p in current {
             self.observed |= is_root(&p.command, &self.device);
             if let Some(started) = self.seen.get(&p.pid) {
                 // Overlapping snapshots do not establish which identity came last.
                 complete &= started == &p.started;
-            } else if self.seen.len() >= MEMBER_LIMIT {
+            } else if self.seen.len() >= limit {
                 self.truncated = true;
             } else {
                 self.seen.insert(p.pid, p.started.clone());
@@ -605,6 +611,33 @@ mod tests {
         );
         let survivors = [process(102, 1, 100, "child"), Process { ppid: 1, ..late }];
         assert_eq!(pids(handed_over.alive(&survivors, None)), vec![102, 103]);
+    }
+
+    #[test]
+    fn churn_at_capacity_does_not_truncate_overlapping_inventories() {
+        let mut handed_over = Tree::new(DEVICE);
+        let mut current = vec![process(
+            2,
+            1,
+            2,
+            "launchd_sim /s/1/device-set/AB/data/boot.plist",
+        )];
+        for pid in 10..(10 + (MEMBER_LIMIT - 1) as i32) {
+            current.push(process(pid, 2, 2, "child"));
+        }
+        handed_over.observe(&current, None);
+        let earlier = handed_over.clone();
+
+        // The new member replaces a departing child and is then reparented.
+        let replacement = 10_000;
+        *current.last_mut().unwrap() = process(replacement, 2, 2, "replacement");
+        handed_over.remember(&current, &earlier);
+        current.last_mut().unwrap().ppid = 1;
+        handed_over.observe(&current, None);
+
+        assert!(!handed_over.truncated);
+        assert_eq!(handed_over.seen.len(), MEMBER_LIMIT);
+        assert!(handed_over.seen.contains_key(&replacement));
     }
 
     #[test]
