@@ -194,9 +194,11 @@ are limited to **2 TiB before compression**. Compression framing can make the
 stored total larger. Before the first PUT, hold the stop fence and count the
 planned chunks and logical extent bytes.
 Refuse an oversized layout before upload with `capability_unsupported`.
-Node has no `SEEK_DATA`. Scan fixed 16 MiB logical chunks aligned from offset
-zero, with a shorter final chunk if needed. A chunk with any nonzero byte is
-a data extent. An all-zero chunk is a hole. At admission cap the disk
+Node has no `SEEK_DATA`. The version 1 writer scans fixed 16 MiB logical chunks
+aligned from offset zero, with a shorter final chunk if needed. A chunk with
+any nonzero byte is a data extent. An all-zero chunk is a hole. Readers accept
+any ordered, disjoint extent layout within the format limits, including
+unaligned offsets and short extents. At admission cap the disk
 reservation at `COLD_MAX_DISK_GIB` (15,360 GiB) to leave room for companion files.
 The requested disk GiB is the reservation. `logicalBytes` sums logical file
 lengths, including holes and companion files, and `archiveBytes` sums encoded
