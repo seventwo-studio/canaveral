@@ -3,7 +3,7 @@ import RFB from "@novnc/novnc";
 import type { RFBChannel } from "@novnc/novnc";
 import type { RefObject } from "react";
 import { displayMessage } from "@/lib/workspace";
-import { roleColor } from "@/lib/appearance";
+import { consoleColor } from "@/lib/appearance";
 import type { DisplayActions } from "@/lib/workspace";
 import { errorMessage } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -180,7 +180,7 @@ export function DesktopView({
       connection.viewOnly = true;
       connection.scaleViewport = true;
       connection.resizeSession = false;
-      connection.background = roleColor("--console", "#090909");
+      connection.background = consoleColor();
       if (actionsRef)
         actionsRef.current = {
           owned: () =>

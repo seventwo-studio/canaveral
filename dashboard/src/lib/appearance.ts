@@ -106,12 +106,13 @@ export function useAppearance(): Appearance {
   );
 }
 
-/** A colour role for drawing surfaces that take a literal colour, such as a terminal. */
-export function roleColor(name: `--${string}`, fallback: string) {
+/** The console role, for the terminal and remote display that need a literal colour. It is the
+ * same in both appearances; the fallback only serves environments without the stylesheet. */
+export function consoleColor() {
   const value = getComputedStyle(document.documentElement)
-    .getPropertyValue(name)
+    .getPropertyValue("--console")
     .trim();
-  return value || fallback;
+  return value || "#090909";
 }
 
 /** Test seam: forget module state between unit tests. */

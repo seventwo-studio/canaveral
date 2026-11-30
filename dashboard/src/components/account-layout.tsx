@@ -13,7 +13,7 @@ export function AccountLayout({ children }: { children: ReactNode }) {
       </section>
       <aside
         aria-hidden="true"
-        className="launch-poster relative hidden overflow-hidden border-l bg-media lg:block"
+        className="launch-poster relative hidden overflow-hidden border-l bg-poster lg:block"
       >
         <RocketArt />
       </aside>

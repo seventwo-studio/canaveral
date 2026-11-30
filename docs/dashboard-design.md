@@ -110,26 +110,35 @@ appearances, so a value can change without touching components.
 | `raised` | Selected segment on a muted track | #ffffff | #34322f |
 | `muted`, `accent`, `sidebar-accent` | Tracks, hover, selected navigation row | #f7f7f7, #eeeeee, #eaeaea | #232220, #2c2b29, #302e2c |
 | `foreground`, `muted-foreground` | Main and supporting text | #202020, #666666 | #ebe9e5, #a29e98 |
-| `border`, `input`, `ring` | Rules, field outlines, focus outline | #e3e3e3, #cccccc, #616161 | #302e2b, #504d49, #a9a59f |
+| `border`, `input`, `ring` | Rules, control boundaries, focus outline | #e3e3e3, #cccccc, #616161 | #302e2b, #7f7a74, #a9a59f |
+| `selected-edge` | Inset edge of a selected segment or option | transparent | #8c877f |
 | `primary` | Default command fill | #242424 | #e9e7e3 |
 | `brand`, `brand-action` | Mark and checks; create and submit fill | #ea4b0b, #bd3900 | unchanged; hover lightens to #c9420a |
 | `success`, `warning`, `destructive` | State text on their `-surface` pill | #456b2f, #815500, #b42318 | #8fcf8f, #e2a64c, #f58471 |
 | `destructive-action` | Fill behind a destructive command | #b42318 | unchanged, near-white label |
-| `media`, `console` | Remote display, launch photograph, terminal | near-black | unchanged |
+| `media`, `console` | Remote display and screen tiles; terminal and remote canvas | near-black | unchanged |
+| `poster` | Behind the launch photograph while it decodes | #000000 | unchanged |
 
 **Rules applied.**
 
 - Depth comes from tone. Each level above the canvas is a slightly lighter step
   (canvas → rail → card → sheet → popover → raised), so a menu opened inside a
   dialog still separates from it. Shadows stay but carry no meaning in dark.
-- Neutrals carry the faint warmth of the orange mark. Neither appearance uses
-  pure black or pure white for canvas or text.
+- Dark neutrals carry the faint warmth of the orange mark and use no pure black
+  or pure white for canvas or text. Light keeps its original white canvas.
 - Contrast is checked separately in each appearance: text meets WCAG AA (4.5:1,
   or 3:1 for large text) on every surface it can sit on, and the focus outline
-  reaches 3:1 against the surface around it. State text is lifted in dark rather
-  than reusing the light values.
-- State keeps its written label; colour supports it. Selection stays a tonal
-  change plus its existing mark; focus stays a 2px outline.
+  reaches 3:1 against the surface around it. In dark, every input, select,
+  textarea and segmented-control boundary reaches 3:1 (WCAG non-text contrast)
+  on any surface from canvas to popover, and placeholders reach 4.5:1. State
+  text is lifted in dark rather than reusing the light values.
+- State keeps its written label; colour supports it. A selected segment or
+  option is a lighter tone plus a `selected-edge` inset edge that reaches 3:1
+  against its track in dark; light keeps its tone and shadow. Focus stays a 2px
+  outline.
+- Light control boundaries (#cccccc, about 1.6:1) and its tonal selected segment
+  are unchanged from before this appearance work and do not reach 3:1; changing
+  them is a separate decision for the light design.
 - Remote pixels, the launch photograph and terminal output keep their own dark
   field in both appearances. Charts mix `foreground` toward `background`, so
   their grey ramp moves with the appearance and the emphasised series stays the
@@ -144,9 +153,9 @@ class. If no role fits, add one to both `:root` and `:root.dark` in
 `style.css`, map it in `@theme inline`, and document it here. For a surface
 that sits on another surface, take the next lighter level so it still separates
 in dark. Canvas and terminal libraries that need a literal colour read the role
-with `roleColor()` from `src/lib/appearance.ts`. Then run
-`e2e/appearance.spec.js`, which audits text contrast and focus in both
-appearances, and look at the screen in both.
+with `consoleColor()` from `src/lib/appearance.ts`, or add a reader like it. Then run
+`e2e/appearance.spec.js`, which audits text, placeholder, control boundary,
+selection and focus contrast, and look at the screen in both.
 
 ## Canaveral screen map
 

@@ -5,7 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import { api, errorMessage } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { cspNonce } from "@/lib/csp";
-import { roleColor } from "@/lib/appearance";
+import { consoleColor } from "@/lib/appearance";
 import { shellStatus } from "@/lib/workspace";
 export function MachineTerminal({
   machine,
@@ -62,7 +62,7 @@ export function MachineTerminal({
       fontFamily: '"Geist Mono", monospace',
       fontSize: 13,
       scrollback: 2000,
-      theme: { background: roleColor("--console", "#090909") },
+      theme: { background: consoleColor() },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);

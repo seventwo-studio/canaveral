@@ -46,6 +46,8 @@
   --color-media-foreground: var(--media-foreground);
   --color-media-muted-foreground: var(--media-muted-foreground);
   --color-console: var(--console);
+  --color-poster: var(--poster);
+  --color-selected-edge: var(--selected-edge);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -106,6 +108,8 @@
   --border: #e3e3e3;
   --input: #cccccc;
   --ring: #616161;
+  /* Edge of a selected segment, drawn in dark only. Light carries selection with tone and shadow. */
+  --selected-edge: transparent;
   --sidebar: #f8f8f8;
   --sidebar-foreground: #353535;
   --sidebar-primary: var(--brand);
@@ -120,6 +124,8 @@
   --media-foreground: oklch(92.2% 0 0);
   --media-muted-foreground: oklch(87% 0 0);
   --console: #090909;
+  /* Behind the launch photograph while it decodes. */
+  --poster: #000000;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
@@ -154,8 +160,10 @@
   --brand-action-hover: #c9420a;
   --brand-action-foreground: #fff8f3;
   --border: #302e2b;
-  --input: #504d49;
+  /* Control boundaries reach 3:1 on every surface a control sits on (canvas to popover). */
+  --input: #7f7a74;
   --ring: #a9a59f;
+  --selected-edge: #8c877f;
   --sidebar: #1a1918;
   --sidebar-foreground: #d9d6d1;
   --sidebar-accent: #302e2c;
@@ -165,8 +173,18 @@
   :root.dark {
     --muted-foreground: #c2beb8;
     --border: #4d4a46;
-    --input: #75716b;
+    --input: #9a958d;
+    --selected-edge: #b4afa7;
   }
+}
+/* A selected segment carries an edge in dark, where its lighter tone alone stays under 3:1 against
+   the track. Light keeps its tone and shadow. Keyboard focus remains the 2px outline. */
+:root.dark
+  :is(
+    [data-slot="toggle-group-item"][data-spacing="0"][data-state="on"],
+    [role="group"] > [data-slot="button"][aria-pressed="true"]
+  ) {
+  box-shadow: inset 0 0 0 1px var(--selected-edge);
 }
 /* A change of appearance settles in one frame instead of animating every control. */
 :root[data-appearance-switching] *,
