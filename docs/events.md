@@ -109,12 +109,12 @@ database.
 | `GET /v1/admin/events` | Administrator | All events, oldest first |
 | `GET /v1/admin/events/kinds` | Administrator | The kind catalogue |
 | `GET /v1/admin/events/stream` | Administrator | Live follow, server-sent events |
-| `GET /v1/events` | Application | That application's events |
-| `GET /v1/events/stream` | Application | Live follow of that application's events |
+| `GET /v1/events` | Application or account with machine read scope | The application's events or the account's cold storage events |
+| `GET /v1/events/stream` | Application or account with machine read scope | Live follow of the same view |
 
 Administrator means the operator credential or an active account with administrator
-scope. Application routes accept only the application credential. A lease key, host
-key or administrator credential is refused with 401.
+scope. A lease key, host key or operator credential is refused with 401 on
+`/v1/events` and its stream.
 
 Query parameters of the list routes:
 
@@ -126,7 +126,8 @@ Query parameters of the list routes:
 | `since` | UTC RFC3339 lower bound on `at` |
 | `kind` | A kind, or a family such as `lease.*`. Repeat it or separate with commas, at most 32 |
 | `lease`, `request` | Only events about that UUID |
-| `application`, `host`, `machine` | Administrator routes only |
+| `application`, `host` | Administrator routes only |
+| `machine` | Administrator routes and the account list view |
 
 An unknown kind or family returns 400 `event_kind_unknown`. The response is
 `{events, cursor, more, truncated}`. Pass `cursor` as the next `after`. `more` says
@@ -201,6 +202,10 @@ SQL from the authenticated application. `hostId` and the administrator filters a
 not part of the application view. Sequences are positions in the controller-wide
 log, so an application's events are not consecutive.
 
+The account view contains `machine.cold_storage` events for machines owned by
+the authenticated account, including tombstoned machines. A request or machine
+filter applies inside that ownership scope.
+
 ## Kinds
 
 Lease kinds cover both lease ledgers; `data.ledger` is `generic` or `linux`.
@@ -252,6 +257,7 @@ Lease kinds cover both lease ledgers; `data.ledger` is `generic` or `linux`.
 | `machine.deletion_requested` | Owned storage deletion was requested | `requestId`, `state` |
 | `machine.deletion_blocked` | Deletion became blocked | `requestId`, `state`, `previous` |
 | `machine.deleted` | Deletion completed | `requestId`, `state`, `previous` |
+| `machine.cold_storage` | A cold storage action was accepted or its phase or progress changed | `actorKind`, `actorId`, `action`, `phase`, `state`, optional `code` and tombstone details |
 | `operation.succeeded` | A device or command operation succeeded | `operationId`, `ledger`, `action` |
 | `operation.failed` | It failed | `operationId`, `ledger`, `action` |
 | `operation.unknown` | Its outcome is unknown | `operationId`, `ledger`, `action` |
