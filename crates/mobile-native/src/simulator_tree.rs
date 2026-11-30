@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Recorded members beyond this bound make the proof incomplete instead of unbounded.
 pub const MEMBER_LIMIT: usize = 1024;
 const INVENTORY_BYTES: u64 = 64 << 20;
-/// One inventory, however it stalls, returns within this bound.
+/// Process runtime allowed for an inventory, followed by up to 2 s to drain output.
 pub const INVENTORY_LIMIT: Duration = Duration::from_secs(10);
 /// Re-reading one process's start time before a signal returns within this bound.
 const IDENTITY_LIMIT: Duration = Duration::from_secs(2);
@@ -331,18 +331,39 @@ impl Tree {
                 .iter()
                 .any(|p| p.pid == *pid && &p.started == started)
         });
-        for p in &current {
+        self.remember_members(&current);
+        (
+            !current.is_empty(),
+            before != self.seen || was_observed != self.observed || was_truncated != self.truncated,
+        )
+    }
+
+    /// Merge a possibly overlapping snapshot, keeping members already identified by
+    /// the sampler until a fresh inventory can account for them.
+    /// Returns whether the record changed and whether the identities agree.
+    pub fn remember(&mut self, processes: &[Process], earlier: &Tree) -> (bool, bool) {
+        let before = (self.seen.len(), self.observed, self.truncated);
+        let mut current = members(processes, &self.device, &self.seen, None);
+        current.extend(members(processes, &self.device, &earlier.seen, None));
+        let complete = self.remember_members(&current);
+        let changed = before != (self.seen.len(), self.observed, self.truncated);
+        (changed, complete)
+    }
+
+    fn remember_members(&mut self, current: &[&Process]) -> bool {
+        let mut complete = true;
+        for p in current {
             self.observed |= is_root(&p.command, &self.device);
-            if self.seen.len() >= MEMBER_LIMIT && !self.seen.contains_key(&p.pid) {
+            if let Some(started) = self.seen.get(&p.pid) {
+                // Overlapping snapshots do not establish which identity came last.
+                complete &= started == &p.started;
+            } else if self.seen.len() >= MEMBER_LIMIT {
                 self.truncated = true;
             } else {
                 self.seen.insert(p.pid, p.started.clone());
             }
         }
-        (
-            !current.is_empty(),
-            before != self.seen || was_observed != self.observed || was_truncated != self.truncated,
-        )
+        complete
     }
     /// Every member present in this inventory, with the start time that identifies it.
     pub fn alive(&self, processes: &[Process], excluded: Option<i32>) -> Vec<(i32, String)> {
@@ -558,6 +579,32 @@ mod tests {
         let app = vec![process(110, 1, 110, "/s/1/device-set/AB/data/app")];
         assert_eq!(tree.observe(&app, None), (true, true));
         assert!(!tree.observed);
+    }
+
+    #[test]
+    fn overlapping_stop_inventory_keeps_both_sets_of_members() {
+        let root = process(
+            100,
+            1,
+            100,
+            "launchd_sim /s/1/device-set/AB/data/boot.plist",
+        );
+        let parent = process(101, 100, 100, "parent");
+        let mut earlier = Tree::new(DEVICE);
+        earlier.observe(&[root.clone(), parent], None);
+
+        let mut handed_over = earlier.clone();
+        let late = process(103, 100, 100, "late");
+        handed_over.observe(&[root, late.clone()], None);
+        // Only the earlier record can identify this already reparented parent.
+        let orphaned_parent = process(101, 1, 100, "parent");
+        let child = process(102, 101, 100, "child");
+        assert_eq!(
+            handed_over.remember(&[orphaned_parent, child], &earlier),
+            (true, true)
+        );
+        let survivors = [process(102, 1, 100, "child"), Process { ppid: 1, ..late }];
+        assert_eq!(pids(handed_over.alive(&survivors, None)), vec![102, 103]);
     }
 
     #[test]

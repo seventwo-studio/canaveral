@@ -2105,15 +2105,19 @@ signal cannot be closed, only kept that narrow.
 - It refuses to start (status 75) unless CoreSimulator reports the device `Shutdown` and no
   member exists. Before spawning the companion, it creates and syncs `lease-tree.pending`.
   If CoreSimulator does not answer or the recovery marker cannot be saved, it refuses to start.
+  If syncing the new marker or starting the companion fails, the supervisor removes the
+  marker it created for that attempt. No boot was issued. If storage prevents that rollback
+  and the marker survives, recovery stays blocked.
 - It records `lease-supervisor.json`, which names the device set and the UDID, and starts a
   sampling thread. That thread takes the inventories: every 250 ms until the device's
   `launchd_sim` has been seen, then every 2 s. It saves the members (PID and start time) in
   `lease-tree.json`, so that a process which outlives `launchd_sim` is still found after it
   has been reparented.
-- The sampling thread publishes the first verified sighting of `launchd_sim` before saving
-  the tree. If a sighting is being published at the end of the startup window, the watch defers
+- The sampler detects and publishes the first sighting of `launchd_sim` under the snapshot
+  lock. If a sighting is being processed at the end of the startup window, the watch defers
   that decision and continues checking the deadline, fence and signals. Inventory and tree
-  saves run outside the snapshot lock. Inventory collection is bounded at 10 s.
+  saves run outside the snapshot lock. The inventory command has a 10 s runtime budget and
+  up to 2 s more for output to drain after it exits.
   A later inventory can trigger teardown because `launchd_sim` disappeared only after its
   tree changes are saved.
 - Only then does it boot the simulator, with `simctl --set <device set> boot <udid>`. The boot
@@ -2124,18 +2128,21 @@ signal cannot be closed, only kept that narrow.
   times out, or the device's `launchd_sim` disappears on its own. It also stops, with reason
   `unobserved`, when CoreSimulator accepted the boot but the device's `launchd_sim` never
   appeared in the process table within 30 s. Sampler startup or inventory failure, or 15 s
-  without a completed sample, ends the lease with reason `inventory`. A tree save failure
-  ends it with reason `record`.
+  without a completed sample, ends the lease with reason `inventory`. The 15 s budget is
+  an unmeasured fail-closed threshold. A tree save failure ends the lease with reason `record`.
 
 #### The stop
 
 1. It tells the sampler to finish its current inventory and attempts to write
    `lease-fenced.json` in the background. Once the fence file appears, the runner refuses
-   device commands.
+   device commands. The supervisor can publish the stop receipt while that write is pending.
 2. It stops the companion's process group (SIGTERM, 5 s, SIGKILL) and waits until the group is gone.
    That stop proceeds even if the fence write or sampler is blocked.
-3. It waits up to 10 s for the sampler to finish and hand over its tree record. If the handoff
-   fails, it still shuts down the device and uses the last available members for cleanup.
+3. It takes an inventory and checks CoreSimulator. Unless the device is already `Shutdown`
+   or absent, it takes another inventory and requests shutdown before waiting for the sampler.
+   It then waits up to 10 s for the handoff and adds members from those inventories to the handed-over
+   record. If the evidence is incomplete, it uses the available members for cleanup and keeps
+   the stop unproven.
 4. It then repeats the following, every 500 ms, and waits for positive shutdown evidence:
    - it takes an inventory and tracks every member in memory, including any that a member
      started during the stop;
@@ -2192,12 +2199,19 @@ When the receipt was written, on this host and among the processes this macOS ac
 
 #### What it does not establish
 
-- **A process that a member started and that outlived it unrecorded.** A member can start a
-  child and exit, or the child's parent can exit, between two samples. The child then names
-  nothing, descends from nothing and is not found. The target sampling intervals are 250 ms before the tree is first observed, 2 s
-  during the lease and 500 ms between graceful stop passes. Process inventory
-  and CoreSimulator calls can extend the gap between stop samples. It exists for the whole lease, not only at its end. The forced path closes it
-  by stopping members before killing them; the graceful path cannot.
+- **Descendants missed between inventories.** Later inventories cannot identify a descendant
+  created and reparented between samples if its executable is outside the device directory and
+  it no longer descends from a known member. The target intervals are 250 ms before first
+  observing the tree, 2 s during the lease and 500 ms between graceful stop passes. Inventory
+  and CoreSimulator calls can extend those gaps. Freezing known members before killing them
+  prevents further forks from those processes.
+- **Deadline enforcement during a storage stall.** The companion starts before the supervisor
+  synchronously saves its launch record. The watch also reads authorization synchronously.
+  A storage stall at either point can delay deadline enforcement.
+- **Runner admission after an early stop.** If the fence write fails or stalls while the lease
+  authorization is still valid, the runner can continue to admit direct `simctl` operations
+  until the authorization expires or the stop receipt appears. The companion is stopped and
+  simulator shutdown proceeds during that window.
 - **Work handed to the host outside the tree**: a launchd job the simulated code registered, a
   host service that launchd started on its behalf, a file it wrote outside the device set, or
   anything it did to another process of the same account.
