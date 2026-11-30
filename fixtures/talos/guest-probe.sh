@@ -6,6 +6,8 @@ socket=/run/libvirt/virtqemud-sock
 uri="qemu+unix:///system?socket=$socket"
 workspace=/var/lib/libvirt/talos-lab
 name=talos-lab-guest
+mode="${1:?Pass seed or verify}"
+[[ "$mode" == seed || "$mode" == verify ]]
 
 as_daemon() {
   chroot --userspec=10001:10001 --groups=10003 /host /usr/local/bin/virsh -c "$uri" "$@"
@@ -25,20 +27,24 @@ fi
 printf '%s\n' "$denied" | grep -F 'Permission denied'
 echo 'Verified writable socket access for group 10003 and denial without it'
 
-# Talos creates /var/lib as root:root 0700. Grant only path traversal
-# to the two lab identities and preserve the original ACL for cleanup.
+# Seed the ACL once on the disposable disk. Subsequent probes only read it.
 apt-get -qq update
 apt-get -qq install --no-install-recommends -y acl
-parent_acl="$(mktemp)"
-getfacl --absolute-names /host/var/lib >"$parent_acl"
+if [[ "$mode" == seed ]]; then
+  setfacl -m u:10001:--x,u:10004:--x /host/var/lib
+fi
+acl="$(getfacl --omit-header --numeric --absolute-names /host/var/lib)"
+expected_acl="$(printf '%s\n' 'user::rwx' 'user:10001:--x' 'user:10004:--x' 'group::---' 'mask::--x' 'other::---')"
+if [[ "$acl" != "$expected_acl" ]]; then
+  printf 'Unexpected /var/lib ACL on %s boot:\n%s\n' "$mode" "$acl" >&2
+  exit 1
+fi
+echo "Verified traversal-only ACL ($mode)"
 cleanup() {
   as_daemon destroy "$name" >/dev/null 2>&1 || true
   rm -rf -- "/host$workspace"
-  setfacl --restore="$parent_acl"
-  rm -f -- "$parent_acl"
 }
 trap cleanup EXIT
-setfacl -m u:10001:--x,u:10004:--x /host/var/lib
 
 hypervisor=kvm
 if [[ ! -c /host/dev/kvm ]]; then

@@ -125,8 +125,7 @@ socket_ready() {
 }
 
 test_libvirt() {
-  cat "$cfg/controlplane.yaml" "$fixture_dir/libvirt-accounts.yaml" >"$lab/candidate.yaml" || return
-  talos apply-config --mode=no-reboot --file "$lab/candidate.yaml" || return
+  local mode=$1
   wait_for 8 'virtqemud socket' socket_ready || {
     talos service ext-virtqemud status
     talos logs ext-virtqemud --tail 30
@@ -137,23 +136,34 @@ test_libvirt() {
   probe="$(base64 -w0 "$fixture_dir/guest-probe.sh")" || return
   timeout 4m "$lab/talosctl-$client_version" --endpoints "$endpoint" --nodes "$endpoint" debug \
     docker.io/library/ubuntu@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b \
-    --args "/bin/bash,-c,echo $probe | base64 -d | /bin/bash" </dev/null | tee "$lab/probe.log" || return
+    --args "/bin/bash,-c,echo $probe | base64 -d | /bin/bash -s -- $mode" </dev/null | tee "$lab/probe.log" || return
   # Require the probe's completion marker even if the debug stream closes early.
   grep -Fxq 'Verified non-root KVM guest boot and stop' "$lab/probe.log"
 }
 
-probe_failed=0
-test_libvirt || probe_failed=$?
-
-# Remove the new configuration documents before booting the older image.
-talos apply-config --mode=no-reboot --file "$cfg/controlplane.yaml"
-
-previous_boot_id="$(talos read /proc/sys/kernel/random/boot_id)"
 read_new_boot_id() {
   local observed
   observed="$(talos read /proc/sys/kernel/random/boot_id 2>/dev/null)" || return
   [[ -n "$observed" && "$observed" != "$previous_boot_id" ]]
 }
+
+cat "$cfg/controlplane.yaml" "$fixture_dir/libvirt-accounts.yaml" >"$lab/candidate.yaml"
+talos apply-config --mode=no-reboot --file "$lab/candidate.yaml"
+probe_failed=0
+test_libvirt seed || probe_failed=$?
+if (( probe_failed == 0 )); then
+  for reboot_number in 1 2; do
+    previous_boot_id="$(talos read /proc/sys/kernel/random/boot_id)"
+    talos reboot --mode=powercycle --wait=false
+    wait_for 24 "candidate reboot $reboot_number" read_new_boot_id
+    version_is "$new_version"
+    test_libvirt verify || { probe_failed=$?; break; }
+  done
+fi
+
+# Remove the new configuration documents before booting the older image.
+talos apply-config --mode=no-reboot --file "$cfg/controlplane.yaml"
+previous_boot_id="$(talos read /proc/sys/kernel/random/boot_id)"
 talos rollback
 # The extension's pre-shutdown hook alone can take up to 5m10s.
 wait_for 80 'reboot after rollback request' read_new_boot_id

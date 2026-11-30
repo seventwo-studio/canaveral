@@ -2,7 +2,7 @@ name: Talos libvirt boot lab
 
 on:
   push:
-    branches: ['hl-33-talos-libvirt-lab']
+    branches: ['hl-33-talos-persistent-permissions']
 
 permissions:
   contents: read
