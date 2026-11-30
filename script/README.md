@@ -78,6 +78,10 @@ completed their cutover. [Existing KubeVirt installations](../docs/getting-start
    push it. This push authorizes automatic publication. An optional pre-existing
    draft must target the full commit SHA, never the string main. The workflow
    otherwise creates an exact-commit draft after validating release identity.
+   It checks the release list immediately and, while the tag is absent, retries
+   after 1, 2, 4 and 8 seconds. Preparation starts only when the list shows
+   exactly one release for the tag and it is an unfinished draft targeting the
+   full source commit. If the draft stays absent, inspect the release before retrying.
 3. To retry a failed unfinished release, dispatch **Publish Canaveral release**
    on the same tag, supplying that tag as input:
    `gh workflow run release.yaml --ref v0.8.0 -f tag=v0.8.0`.

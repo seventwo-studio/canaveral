@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as wait } from 'node:timers/promises';
 import { ROOT } from './tasks.mjs';
 import { uniqueJSON } from './json.mjs';
 export const SOURCE='https://github.com/seventwo-studio/canaveral';
@@ -258,7 +259,7 @@ export function bundle(version,revision,images,helperDigests,output,sourceRoot=R
 }
 export function draftRelease(pages,tag,revision) {
   const matches=pages.flat().filter(r=>r.tag_name===tag);
-  if(matches.length!==1 || matches[0].draft!==true || matches[0].target_commitish!==revision) throw new Error('One unfinished draft targeting the exact source commit is required.');
+  if(matches.length!==1 || matches[0].draft!==true || matches[0].target_commitish!==revision) throw new PublicationFailure('One unfinished draft targeting the exact source commit is required.');
   return matches[0];
 }
 // Never relay subprocess stderr/stdout on failure: remote errors can contain credentials.
@@ -272,25 +273,30 @@ export function capture(command,args) {
 }
 export const STABLE_TAG=/^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 export function releaseIdentity(tag,configured,lock,revision,tagRevision,remoteTagRevision,eventRevision) {
-  if(!STABLE_TAG.test(tag??'')) throw new Error('Stable release tag required.');
-  if(configured!==tag.slice(1) || lock.version!==configured || lock.packages?.['']?.version!==configured) throw new Error('Release tag differs from package/lock version.');
-  if(!/^[a-f0-9]{40}$/.test(revision) || tagRevision!==revision || remoteTagRevision!==revision || eventRevision!==undefined && eventRevision!==revision) throw new Error('Checked-out release identity differs.');
+  if(!STABLE_TAG.test(tag??'')) throw new PublicationFailure('Stable release tag required.');
+  if(configured!==tag.slice(1) || lock.version!==configured || lock.packages?.['']?.version!==configured) throw new PublicationFailure('Release tag differs from package/lock version.');
+  if(!/^[a-f0-9]{40}$/.test(revision) || tagRevision!==revision || remoteTagRevision!==revision || eventRevision!==undefined && eventRevision!==revision) throw new PublicationFailure('Checked-out release identity differs.');
 }
 export function remoteTag(output,tag) {
   const refs=new Map(output.split('\n').filter(Boolean).map(line=>line.split(/\s+/).reverse()));
   return refs.get('refs/tags/'+tag+'^{}')??refs.get('refs/tags/'+tag);
 }
-export function ensureDraft(pages,tag,revision,create,reload) {
-  if(!pages.flat().some(r=>r.tag_name===tag)) {
-    create(['release','create',tag,'--verify-tag','--draft','--target',revision,'--title',tag,'--notes','Release metadata and signed deployment artifact are prepared by the release workflow.']);
-    pages=reload();
+export async function ensureDraft(pages,tag,revision,create,reload,pause=wait) {
+  if(pages.flat().some(r=>r.tag_name===tag)) return draftRelease(pages,tag,revision);
+  create(['release','create',tag,'--verify-tag','--draft','--target',revision,'--title',tag,'--notes','Release metadata and signed deployment artifact are prepared by the release workflow.']);
+  // A successful create can precede visibility in the paginated release list.
+  // Retry only absence. Any visible conflict still fails immediately.
+  for(const delay of [0,1000,2000,4000,8000]) {
+    if(delay) await pause(delay);
+    const current=reload();
+    if(current.flat().some(r=>r.tag_name===tag)) return draftRelease(current,tag,revision);
   }
-  return draftRelease(pages,tag,revision);
+  throw new PublicationFailure('The new draft was not visible in the release list after five readback attempts. Inspect the draft before retrying.');
 }
 export async function main(finalize=false,{execute=capture,connect=packageName=>Registry.connect(packageName),root=ROOT,pause}={}) {
   const capture=execute,run=(command,args)=>{execute(command,args);};
   const tag=process.env.RELEASE_TAG;
-  if(!STABLE_TAG.test(tag??'')) throw new Error('Stable release tag required.');
+  if(!STABLE_TAG.test(tag??'')) throw new PublicationFailure('Stable release tag required.');
   const version=tag.slice(1), configured=uniqueJSON(readFileSync(join(root,'package.json'),'utf8')).version;
   const lock=uniqueJSON(readFileSync(join(root,'package-lock.json'),'utf8'));
   const revision=capture('git',['rev-parse','HEAD']);
@@ -299,7 +305,7 @@ export async function main(finalize=false,{execute=capture,connect=packageName=>
   releaseIdentity(tag,configured,lock,revision,capture('git',['rev-parse','refs/tags/'+tag+'^{commit}']),remoteTag(capture('git',['ls-remote','origin','refs/tags/'+tag,'refs/tags/'+tag+'^{}']),tag),process.env.GITHUB_SHA);
   const releases=()=>uniqueJSON(capture('gh',['api','--paginate','--slurp','repos/seventwo-studio/canaveral/releases?per_page=100']));
   if(finalize) draftRelease(releases(),tag,revision);
-  else ensureDraft(releases(),tag,revision,args=>run('gh',args),releases);
+  else await ensureDraft(releases(),tag,revision,args=>run('gh',args),releases,pause);
   const dist=join(root,'dist');mkdirSync(dist,{recursive:true});
   const temporary=mkdtempSync(join(tmpdir(),'canaveral-release-'));const metadata=join(dist,'release.json');
   try {
