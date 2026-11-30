@@ -284,6 +284,8 @@ Changes to the template, ownership or lease can prevent the old adapter from
 being resolved. The permit then stays held until stop is verified. If the
 runner's permits are full, the terminal displays a capacity message that
 names existing terminals and unconfirmed cleanup.
+The runner log identifies stuck receipts by receipt ID, machine ID and cause.
+
 
 A viewer that disconnects can reconnect to its still-running PTY for 30
 seconds using the same credential and a new attachment generation. Reconnect

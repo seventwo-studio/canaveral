@@ -18,6 +18,7 @@ export interface TerminalTarget {
   fingerprint: string;
   canRetryClose: boolean;
   authorized(): boolean;
+  bootStopped?(): boolean;
   /** Call dispatch immediately before handing an open to the provider. A refusal before it has no effect. */
   control(operation: ReturnType<typeof operationRequest>, check?: () => boolean, dispatch?: () => void): Promise<RecordValue>;
   release(): void;
@@ -45,12 +46,13 @@ interface Terminal {
 export class RemoteTerminals {
   private readonly terminals = new Map<string, Terminal>();
   private readonly receipts: Map<string, CleanupReceipt>;
+  private readonly reportedFailure = new Map<string, Set<string>>();
   private readonly attempted = new Map<string, string>();
   private jobs = new Map<string, TerminalJob>();
   private closing = false;
   private refusal?: { work: Promise<void>; close(): void };
   constructor(private readonly clock: () => number, private readonly wall: () => number, private readonly attachments: TerminalAttachments,
-    private readonly store: SqliteStore) {
+    private readonly store: SqliteStore, private readonly log: (message: string) => void = () => {}) {
     this.receipts = new Map(store.transaction(db => {
       db.exec(`CREATE TABLE IF NOT EXISTS remote_pty_cleanup (
       id TEXT PRIMARY KEY, machine TEXT NOT NULL, owner TEXT NOT NULL, fingerprint TEXT NOT NULL, pty TEXT NOT NULL, opened INTEGER NOT NULL)`);
@@ -76,18 +78,23 @@ export class RemoteTerminals {
       try {
         if (gone(r.machine)) { this.forget(r.id); continue; }
         owned = recover(r);
-      } catch { continue; }
-      if (!owned) continue;
+      } catch { this.reportFailure(r, "assignment or adapter recovery failed"); continue; }
+      if (!owned) { this.reportFailure(r, "assignment or adapter unavailable"); continue; }
+      this.reportedFailure.delete(r.id);
       const job: TerminalJob = { id: r.id, ownerId: r.owner, machineId: r.machine, generation: '', state: 'detached', reconnect: true, attachBefore: '' };
       this.terminals.set(r.id, { job, target: owned, pty: r.pty, created: 0, used: 0, opened: r.opened === 1,
         mayExist: true, retired: true, recovered: true, retryAt: this.clock(), failures: 0 });
     }
     for (const t of this.terminals.values()) {
       try {
-        t.stopProven ||= gone(t.job.machineId);
+        t.stopProven ||= gone(t.job.machineId) || t.target.bootStopped?.() === true;
         if (t.stopProven || !this.active(t)) t.retired = true;
         if (t.retired) { t.channel?.close(); this.cleanup(t); }
-      } catch { t.retired = true; t.channel?.close(); }
+      } catch {
+        t.retired = true; t.channel?.close();
+        const receipt = this.receipts.get(t.job.id);
+        if (receipt) this.reportFailure(receipt, "stop verification or cleanup failed");
+      }
     }
     if (this.closing) return;
     for (const job of jobs) {
@@ -214,9 +221,21 @@ export class RemoteTerminals {
     } finally { detach?.(); channel.close(); delete t.channel; }
   }
 
+  private reportFailure(receipt: CleanupReceipt, cause: string): void {
+    const causes = this.reportedFailure.get(receipt.id) ?? new Set<string>();
+    if (causes.has(cause)) return;
+    causes.add(cause);
+    this.reportedFailure.set(receipt.id, causes);
+    const safeId = (id: string) => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) ? id : "invalid";
+    // Report only fixed causes. Provider errors can contain transport details.
+    try { this.log(`Terminal cleanup receipt ${safeId(receipt.id)} for machine ${safeId(receipt.machine)}: ${cause}.`); }
+    catch { /* Logging must never make cleanup block another assignment. */ }
+  }
+
   private forget(id: string): void {
     this.store.transaction(db => db.prepare('DELETE FROM remote_pty_cleanup WHERE id=?').run(id));
     this.receipts.delete(id);
+    this.reportedFailure.delete(id);
   }
 
   private release(t: Terminal): void {
@@ -227,7 +246,7 @@ export class RemoteTerminals {
 
   private cleanup(t: Terminal): void {
     if (t.work) return;
-    if (!t.mayExist || t.stopProven) { this.release(t); return; }
+    if (!t.mayExist || t.stopProven || t.target.bootStopped?.()) { this.release(t); return; }
     if (this.clock() < t.retryAt) return;
     if (t.closeUncertain && !t.target.canRetryClose) return;
     this.work(t, async () => {
@@ -237,6 +256,8 @@ export class RemoteTerminals {
       } catch (error) {
         if (error instanceof ServiceError && error.status === 404 && t.opened && (!t.recovered || t.target.canRetryClose)) { this.release(t); return; }
       }
+      const receipt = this.receipts.get(t.job.id);
+      if (receipt) this.reportFailure(receipt, "PTY close remains unconfirmed");
       t.closeUncertain = true;
       t.retryAt = this.clock() + Math.min(30, 2 ** Math.min(t.failures++, 5));
     });

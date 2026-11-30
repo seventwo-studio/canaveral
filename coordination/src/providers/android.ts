@@ -75,6 +75,7 @@ async function receiptLine(pipe: NativePipe, check: Authorized): Promise<Buffer>
 
 export class AndroidProvider extends MobileProvider {
   override readonly kind = "android";
+  private readonly terminalStopWatchers = new Map<string, Set<() => void>>();
   readonly processes = new Map<string, NativeChild>();
   tool(name: "adb" | "emulator" | "avdmanager"): string {
     const sdk = text(this.config.androidSDK, "androidSDK");
@@ -253,6 +254,13 @@ export class AndroidProvider extends MobileProvider {
       if (stop) {
         if (stop.acknowledged !== true) return { state: "unknown", detail: "Shutdown was not acknowledged; inspect its process and receipts." };
         if (!await this.processStopped(machine, storage)) return { state: "stopping", detail: "Waiting for the owned emulator process to exit." };
+        const stoppedLaunch = readJson(launchPath);
+        this.forgetStoppedShells(machine);
+        if (stoppedLaunch) {
+          const identity = digest(stoppedLaunch);
+          for (const notify of this.terminalStopWatchers.get(identity) ?? []) notify();
+          this.terminalStopWatchers.delete(identity);
+        }
         for (const file of [launchPath, stopPath, path.join(storage, "endpoint.json")]) fs.rmSync(file, { force: true });
         this.processes.delete(uuid(machine.id));
         if (machine.desired === "stopped") return { state: "stopped" };
@@ -863,6 +871,15 @@ export class AndroidProvider extends MobileProvider {
         }
       } finally { await source.close(); }
     }
+  }
+  /** An exact launch receipt, matched only after the owned process exits. */
+  watchTerminalStop(identity: string, notify: () => void): () => void {
+    const watchers = this.terminalStopWatchers.get(identity) ?? new Set<() => void>();
+    watchers.add(notify); this.terminalStopWatchers.set(identity, watchers);
+    return () => {
+      watchers.delete(notify);
+      if (!watchers.size && this.terminalStopWatchers.get(identity) === watchers) this.terminalStopWatchers.delete(identity);
+    };
   }
   displayEpoch(machine: RecordValue, image: RecordValue): RecordValue | undefined {
     const storage = this.storage(machine, image), launch = readJson(path.join(storage, "launch.json"));

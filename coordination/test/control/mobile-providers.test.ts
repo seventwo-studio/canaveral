@@ -184,3 +184,33 @@ test("Android stop proceeds while an owned PTY close fails", async t => {
   assert.equal((await f.provider.reconcile(stopping, f.image, f.root)).state, "stopped");
   assert.equal(closeCalls, 1);
 });
+
+test("Android retires the old terminal boot on verified exit before an immediate restart", async t => {
+  const f = androidFixture(t), machine = { ...f.machine, ownerId: randomUUID() };
+  let opens = 0, closeAttempts = 0, verified = 0;
+  f.transport.shells = { async open() {
+    opens++;
+    return {
+      async read() { return {}; }, async write() { return {}; }, async resize() { return {}; },
+      async close() { closeAttempts++; throw new Error("PTY close unconfirmed"); },
+    };
+  } };
+  await f.provider.reconcile(machine, f.image, f.root);
+  f.setDevices({ "emulator-5554": "device" });
+  const boot = f.provider.displayEpoch(machine, f.image);
+  assert.equal(typeof boot?.identity, "string");
+  const unwatch = f.provider.watchTerminalStop(String(boot!.identity), () => { verified++; });
+  t.after(unwatch);
+  const job = operationRequest({ id: randomUUID(), action: "shell-open", arguments: { session: randomUUID() } });
+  await f.provider.ownerShellControl(machine, f.image, f.root, job);
+  assert.equal((await f.provider.reconcile({ ...machine, desired: "stopped" }, f.image, f.root)).state, "stopping");
+  assert.equal(closeAttempts, 1);
+  assert.equal(verified, 0, "sending stop and losing the PTY close acknowledgement proves no exit");
+  f.setStopped();
+  assert.equal((await f.provider.reconcile(machine, f.image, f.root)).state, "starting");
+  assert.equal(verified, 1);
+  assert.equal(f.spawned, 2);
+  f.setDevices({ "emulator-5554": "device" });
+  await f.provider.ownerShellControl(machine, f.image, f.root, job);
+  assert.equal(opens, 2, "the same private identity opens a new PTY instead of finding the failed old close");
+});

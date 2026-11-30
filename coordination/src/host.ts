@@ -721,7 +721,7 @@ export class HostRunner {
       if (terminalPlatforms.size) {
         this.offer.remoteTerminal = [...terminalPlatforms].sort();
         this.remoteTerminals = new RemoteTerminals(() => this.clock.now(), () => this.clock.wall(), terminalAttachments(this),
-          new SqliteStore(join(this.state, "remote-terminals.sqlite")));
+          new SqliteStore(join(this.state, "remote-terminals.sqlite")), this.log);
       }
       this.outboundSessions = new RunnerSessions({
         authorized: job => this.sessionAuthorized(job),
@@ -1813,10 +1813,14 @@ export class HostRunner {
       try { boot = mobileDisplayBoot(runtime, machine, image, folder); } catch { return; }
     }
     const release = this.beginLocalWork(!!recovery);
+    let stopped = false;
+    const unwatch = boot && runtime instanceof AndroidProvider ? runtime.watchTerminalStop(boot.identity, () => { stopped = true; }) : undefined;
     return {
       fingerprint,
       canRetryClose: !(runtime instanceof AndroidProvider),
-      authorized: () => authorized() && (!boot || sameMobileDisplayBoot(runtime, machine, image, folder, boot)), release,
+      authorized: () => authorized() && (!boot || sameMobileDisplayBoot(runtime, machine, image, folder, boot)),
+      bootStopped: () => stopped,
+      release: () => { unwatch?.(); release(); },
       control: (request, live, dispatch) => assignmentAccess(machine, folder, async () => {
         if (live && !live()) throw new ServiceError('Terminal assignment ended.', 410);
         runtime.executionAllowed?.(machine);

@@ -231,9 +231,9 @@ test('queued terminal input cannot acknowledge the exit frame', { timeout: 5000 
 
 test('a dispatched open with a lost acknowledgement retains its permit until stop proof', { timeout: 5000 }, async t => {
   const f = fixture(t), job = f.job();
-  let cleanupAttempted = false, released = false;
+  let cleanupAttempted = false, released = false, bootStopped = false;
   const target: TerminalTarget = {
-    fingerprint: 'fixture', canRetryClose: true, authorized: () => true, release() { released = true; },
+    fingerprint: 'fixture', canRetryClose: true, authorized: () => true, bootStopped: () => bootStopped, release() { released = true; },
     async control(request, _check, dispatch) {
       if (request.action === 'shell-open') {
         dispatch?.();
@@ -248,12 +248,13 @@ test('a dispatched open with a lost acknowledgement retains its permit until sto
     const channel = f.channel(j, allowed);
     return { ...channel, get open() { return channel.open; }, async sendControl() { channel.close(); } };
   };
-  const step = (stopped = false) => f.terminals.step([job], () => target, connect, () => undefined, () => stopped);
+  const step = () => f.terminals.step([job], () => target, connect, () => undefined);
   step();
   await until(() => { step(); return cleanupAttempted; }, t.signal);
   assert.equal(released, false);
   assert.equal(f.store.read(db => db.prepare('SELECT COUNT(*) AS n FROM remote_pty_cleanup').get()!.n), 1);
-  await until(() => { step(true); return released; }, t.signal);
+  bootStopped = true;
+  await until(() => { step(); return released; }, t.signal);
   assert.equal(f.store.read(db => db.prepare('SELECT COUNT(*) AS n FROM remote_pty_cleanup').get()!.n), 0);
   await f.terminals.close();
 });
