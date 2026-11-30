@@ -420,8 +420,22 @@ fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
+struct LifetimeLock(File);
+
+impl Drop for LifetimeLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still share this open file description.
+        // Unlock it explicitly so that child's descriptor cannot extend the lock.
+        while unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
 /// Whether a live supervisor holds this storage's lifetime lock. The kernel drops the
-/// lock when the supervisor process ends, however it ends, so a free lock is positive
+/// lock when the last reference to its descriptor closes. A free lock is positive
 /// proof that no supervisor for this storage is running; PIDs are never consulted.
 pub fn status(path: &str) -> Result<&'static str> {
     let dir = PathBuf::from(path);
@@ -433,8 +447,12 @@ pub fn status(path: &str) -> Result<&'static str> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok("absent"),
         Err(error) => return Err(error.into()),
     };
-    // A successful probe releases the lock when `file` closes on return.
-    Ok(if try_lock(&file)? { "free" } else { "held" })
+    if try_lock(&file)? {
+        let _probe = LifetimeLock(file);
+        Ok("free")
+    } else {
+        Ok("held")
+    }
 }
 
 struct Group {
@@ -1107,7 +1125,7 @@ pub struct Prepared {
     log: File,
     started: f64,
     simulator: Option<Simulator>,
-    _lock: File,
+    _lock: LifetimeLock,
 }
 
 /// Validates one launch request and takes the storage's lifetime lock. Any error here
@@ -1127,6 +1145,7 @@ pub fn prepare(path: &str, request: &Value, elapsed: fn() -> Result<f64>) -> Res
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let lock = LifetimeLock(lock);
     for name in [SUPERVISOR, FENCED, STOPPED, TREE, TREE_PENDING] {
         if std::fs::symlink_metadata(dir.join(name)).is_ok() {
             return Err("A supervised launch already used this assignment".into());
@@ -2242,6 +2261,10 @@ esac
     /// in flight and returns once the supervisor has killed that client.
     fn interrupted(stand: &Stand) -> std::thread::JoinHandle<i32> {
         let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        run_interrupted(stand, prepared)
+    }
+
+    fn run_interrupted(stand: &Stand, prepared: Prepared) -> std::thread::JoinHandle<i32> {
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
         until("the boot request", 10, || {
             stand.set.join(format!("{UDID}.requested")).exists()
@@ -2294,8 +2317,27 @@ esac
     fn a_device_that_is_still_booting_holds_the_supervisor_however_long_its_tree_is_absent() {
         // CoreSimulator reports Booting with no process yet, for longer than the settling
         // period. An empty process table is not evidence while the device is not shut down.
-        let stand = simulated("booting", BLOCKED_BOOT, GRACEFUL);
-        let worker = interrupted(&stand);
+        let stand = simulated(
+            "booting",
+            BLOCKED_BOOT,
+            &format!(r#"[ -e "$dir/root-observed" ] || exit 1; {GRACEFUL}"#),
+        );
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let device = stand.device().to_str().unwrap().to_owned();
+        let observed = stand.dir.join("root-observed");
+        // A shutdown request already in flight can otherwise catch the root as it
+        // appears, before any inventory has had a chance to record it.
+        prepared.simulator.as_mut().unwrap().inventory = Arc::new(move || {
+            let processes = inventory()?;
+            if processes
+                .iter()
+                .any(|p| !p.zombie && is_root(&p.command, &device))
+            {
+                std::fs::write(&observed, [])?;
+            }
+            Ok(processes)
+        });
+        let worker = run_interrupted(&stand, prepared);
         stand.state("Booting");
         std::thread::sleep(SETTLE + Duration::from_millis(1500));
         assert!(
@@ -3346,6 +3388,13 @@ wait
             false,
         );
         let prepared = prepare(&path, &launch(&dir, ("warmId", HOLD)), real_clock).unwrap();
+        let lock = &prepared._lock.0;
+        let flags = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        // Keep a reference to the same open file description, as a helper between
+        // fork and exec would. Supervisor return must release the lock while it is open.
+        let inherited = lock.try_clone().unwrap();
+        assert_eq!(status(&path).unwrap(), "held");
         let mut spawned = None;
         // Nothing rewrites the authorization: the supervisor alone enforces the hold.
         let code = run(prepared, real_clock, |line| {
@@ -3360,6 +3409,7 @@ wait
         assert_eq!(stopped["groupAbsent"], true);
         assert_eq!(record(&dir, FENCED)["warmId"], HOLD);
         assert_eq!(status(&path).unwrap(), "free");
+        drop(inherited);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

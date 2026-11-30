@@ -584,10 +584,11 @@ travels on stdin. Its owner is a lease (`leaseId`), or a warm hold (`warmId`) fo
 both, and a record never names both. The supervisor:
 
 - takes an exclusive `flock` on `<storage>/lease-supervisor.lock` before anything else
-  and holds it for its whole life. The descriptor is close-on-exec, so the emulator
-  never inherits it. The kernel releases the lock however the supervisor ends,
-  including SIGKILL. The runner tests it with a non-blocking try-lock
-  (`canaveral-mobile-native lease-status <storage>`), so supervisor liveness never
+  and holds it through shutdown and receipt publication. Close-on-exec closes the
+  descriptor when a helper execs. Normal supervisor teardown unlocks explicitly, so a
+  helper still between fork and exec cannot delay release. After SIGKILL, the lock stays
+  held until the last inherited reference closes. The runner tests it with a non-blocking
+  try-lock (`canaveral-mobile-native lease-status <storage>`), so supervisor liveness never
   depends on a PID that could be reused;
 - validates the request, reads the authorization and samples the clock, all before
   spawning. If anything fails before spawn it exits with the dedicated status 75 and
@@ -613,7 +614,7 @@ both, and a record never names both. The supervisor:
   stop, which cannot return early: an error while waiting counts as "not yet exited"
   and the SIGKILL loop continues;
 - writes `lease-stopped.json` (`groupAbsent: true`) only after the leader is reaped
-  and the whole group is gone, then releases the lock by exiting. It never exits while
+  and the whole group is gone, then releases the lock and exits. It never exits while
   a group member may survive. It refuses a second launch in the same storage, and a
   second supervisor while the first holds the lock.
 
@@ -2161,7 +2162,7 @@ signal cannot be closed, only kept that narrow.
      no member is present, in every sample of a 5 s settling period of at least five
      consecutive samples. Any other sample starts the period again.
 5. It saves the final tree record before clearing the recovery marker if the stop is proven.
-   It writes `lease-stopped.json`, then releases the lock by exiting. Beside `groupAbsent` the
+   It writes `lease-stopped.json`, then releases the lock and exits. Beside `groupAbsent` the
    receipt carries `deviceState`, `settledSeconds`, `treeAbsent`, `treeObserved`, `treeForced`,
    `bootStatus` and `shutdownStatus`.
 
