@@ -314,7 +314,7 @@ for (const scheme of ["light", "dark"])
     await page.emulateMedia({ colorScheme: scheme });
     await fixtures(page, { signedIn: false });
     await page.goto("/");
-    await expect(page.getByLabel("Username")).toBeEditable();
+    await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled();
     const report = { login: await contrastFailures(page, { nonText }) };
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await fixtures(page);
