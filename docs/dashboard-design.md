@@ -89,6 +89,65 @@ The Machines and Hosts lists keep creation actions in the sticky destination hea
 
 Forms use 16px between fields and 6px between a label and its control. Dialog headings align left. A horizontal rule and 12px of top padding separate footer actions from content. The overlay darkens the workspace while leaving its context visible.
 
+## Dark appearance
+
+Dark is a second composition of the same roles, not an inversion. Light keeps
+the values in the specification above.
+
+**Roles, not colours.** `dashboard/src/style.css` defines each colour role once
+under `:root` and again under `:root.dark`. Components use only roles (Tailwind
+classes such as `bg-card`, `text-muted-foreground`, `bg-success-surface`) and
+never a literal colour or a `dark:` variant. A role keeps its name in both
+appearances, so a value can change without touching components.
+
+| Role | Job | Light | Dark |
+| --- | --- | --- | --- |
+| `background` | Canvas | #ffffff | #151413 |
+| `sidebar` | Rail and sticky header | #f8f8f8 | #1a1918 |
+| `card` | Grouped panels, tables, fields | #ffffff | #1c1b1a |
+| `sheet` | Dialogs, alert dialogs and side sheets | #ffffff | #211f1e |
+| `popover` | Menus, select lists and tooltips | #ffffff | #2a2826 |
+| `raised` | Selected segment on a muted track | #ffffff | #34322f |
+| `muted`, `accent`, `sidebar-accent` | Tracks, hover, selected navigation row | #f7f7f7, #eeeeee, #eaeaea | #232220, #2c2b29, #302e2c |
+| `foreground`, `muted-foreground` | Main and supporting text | #202020, #666666 | #ebe9e5, #a29e98 |
+| `border`, `input`, `ring` | Rules, field outlines, focus outline | #e3e3e3, #cccccc, #616161 | #302e2b, #504d49, #a9a59f |
+| `primary` | Default command fill | #242424 | #e9e7e3 |
+| `brand`, `brand-action` | Mark and checks; create and submit fill | #ea4b0b, #bd3900 | unchanged; hover lightens to #c9420a |
+| `success`, `warning`, `destructive` | State text on their `-surface` pill | #456b2f, #815500, #b42318 | #8fcf8f, #e2a64c, #f58471 |
+| `destructive-action` | Fill behind a destructive command | #b42318 | unchanged, near-white label |
+| `media`, `console` | Remote display, launch photograph, terminal | near-black | unchanged |
+
+**Rules applied.**
+
+- Depth comes from tone. Each level above the canvas is a slightly lighter step
+  (canvas → rail → card → sheet → popover → raised), so a menu opened inside a
+  dialog still separates from it. Shadows stay but carry no meaning in dark.
+- Neutrals carry the faint warmth of the orange mark. Neither appearance uses
+  pure black or pure white for canvas or text.
+- Contrast is checked separately in each appearance: text meets WCAG AA (4.5:1,
+  or 3:1 for large text) on every surface it can sit on, and the focus outline
+  reaches 3:1 against the surface around it. State text is lifted in dark rather
+  than reusing the light values.
+- State keeps its written label; colour supports it. Selection stays a tonal
+  change plus its existing mark; focus stays a 2px outline.
+- Remote pixels, the launch photograph and terminal output keep their own dark
+  field in both appearances. Charts mix `foreground` toward `background`, so
+  their grey ramp moves with the appearance and the emphasised series stays the
+  brightest or darkest mark.
+- Increased contrast (`prefers-contrast: more`) lifts supporting text and rules
+  in dark, where tonal steps compress. Forced colours and reduced motion behave
+  as before. A change of appearance settles in one frame without animating
+  controls.
+
+**Adding a component.** Pick the role for the job from the table and use its
+class. If no role fits, add one to both `:root` and `:root.dark` in
+`style.css`, map it in `@theme inline`, and document it here. For a surface
+that sits on another surface, take the next lighter level so it still separates
+in dark. Canvas and terminal libraries that need a literal colour read the role
+with `roleColor()` from `src/lib/appearance.ts`. Then run
+`e2e/appearance.spec.js`, which audits text contrast and focus in both
+appearances, and look at the screen in both.
+
 ## Canaveral screen map
 
 | Entry | Destination | Next steps |
