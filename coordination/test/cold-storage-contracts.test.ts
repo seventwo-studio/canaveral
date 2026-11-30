@@ -7,12 +7,12 @@ import { ServiceError } from "../src/errors.ts";
 import {
   APPLE_LINUX_COLD_FILES, classifyColdAppleSourceEntry, type ColdAppleSourceDirectory,
   COLD_CHUNK_BYTES, COLD_DATA_EXTENT_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_HEARTBEAT_BATCH, COLD_LOGICAL_BYTES,
-  COLD_MANIFEST_BYTES, COLD_MAX_ARCHIVE_BYTES, COLD_MAX_FILES, COLD_MAX_OBJECTS, coldStorageErrors,
+  COLD_MANIFEST_BYTES, COLD_MAX_ARCHIVE_BYTES, COLD_MAX_DISK_GIB, COLD_MAX_FILES, COLD_MAX_OBJECTS, coldStorageErrors,
   parseColdAbandonRequest, parseColdAbortRequest, parseColdActionRequest, parseColdActionStatus,
   parseColdArchiveFile, parseColdArchiveManifest, parseColdAssignmentFence,
   parseColdArchiveObject, parseColdArchivePin, parseColdCapability, parseColdControllerHeartbeat,
   parseColdDiscovery, parseColdHostHeartbeat, parseColdMachineIdentity, parseColdMachineStorage,
-  parseColdParkedRecord, parseColdS3Credentials, parseColdStoreConfig, parseColdWorkAcknowledgement,
+  parseColdParkedRecord, parseColdS3Credentials, parseColdStoreConfig, parseColdStoreKey, parseColdWorkAcknowledgement,
   parseColdWorkReport, parseColdWorkTask, validateColdRestoreManifestBinding,
 } from "../src/cold-storage/contracts.ts";
 
@@ -38,7 +38,7 @@ const parkAbortProof = { ...parkAbort, state: "complete", localStorageVerified: 
 const manifestProof = { manifestSha256: archive.manifestSha256 };
 const restoreAbortProof = { ...restoreAbort, state: "complete", ...manifestProof, stagingRemoved: true, nothingPublished: true };
 const tasks = [
-  { ...park, phase: "park-upload", machine },
+  { ...park, phase: "park-upload", machine, formatVersion: 1 },
   { ...park, phase: "park-remove", archive },
   { ...restore, phase: "restore-publish", archive },
   { ...restore, phase: "restore-delete", archive },
@@ -72,8 +72,17 @@ test("store config requires a private named directory or HTTPS S3 settings", () 
     ...["vol/cold", "/", "/mnt/root/../cold", "/mnt/cold/", "/mnt/cold\0"].map(root => ({ ...directory, root })),
     ...["http://example.net", "https://example.net/objects", "https://example.net/a/..", "https://@example.net", "https://user:pw@example.net", "https://example.net/?x", "https://example.net/#x"].map(endpoint => ({ ...s3, endpoint })),
     { ...s3, region: "" }, { ...s3, bucket: "wrong/bucket" }, { ...s3, prefix: "other/../cold" },
+    { ...s3, prefix: "Cold/production" },
     { ...s3, pathStyle: 1 }, { ...s3, credentialsFile: "credentials.json" }, { ...s3, caFile: null }, { ...s3, insecure: true },
   ]);
+});
+
+test("store keys accept the lowercase alphabet without traversal or XML entities", () => {
+  const key = "canaveral-cold/v1/objects/0_1.json";
+  assert.equal(parseColdStoreKey(key), key);
+  assert.equal(parseColdStoreKey(".canaveral-cold-store.json"), ".canaveral-cold-store.json");
+  rejects(parseColdStoreKey, ["", "/leading", "outer//inner", "parent/../key", "dot/./key",
+    "upper/Key", "a&b", "encoded%2fkey", "back\\slash", "trailing/", "a\n"]);
 });
 
 test("S3 credentials are strictly shaped and never echoed in validation errors", () => {
@@ -94,7 +103,7 @@ test("a machine identity uses the pinned template, canonical IDs and bounded log
   rejects(parseColdMachineIdentity, [
     { ...machine, ownerId: "owner" }, { ...machine, machineId: machineId.toUpperCase() },
     { ...machine, hostId: hostId + "\n" }, { ...machine, name: " " }, { ...machine, diskGiB: 0 },
-    { ...machine, diskGiB: COLD_LOGICAL_BYTES / 1024 ** 3 + 1 }, { ...machine, assignmentSha256: "wrong" },
+    { ...machine, diskGiB: COLD_MAX_DISK_GIB + 1 }, { ...machine, assignmentSha256: "wrong" },
     { ...machine, template: { ...machine.template, arch: "riscv" } },
     { ...machine, template: { ...machine.template, privatePath: "/bad" } }, { ...machine, extra: true },
   ]);
@@ -152,13 +161,19 @@ test("Apple Linux source mapping classifies known files and fails closed before 
   assert.throws(() => classifyColdAppleSourceEntry("storage/native", machineId, "legacy-power-off-other.json", regular), error);
   assert.throws(() => classifyColdAppleSourceEntry("assignment", machineId, "deletion.json", regular), error);
   assert.throws(() => classifyColdAppleSourceEntry("storage/native", machineId, "lease-fenced.json", regular), error);
+  for (const name of ["installer.iso", "installer.RAW8"]) {
+    assert.equal(classifyColdAppleSourceEntry("storage/native", machineId, name, regular), "optional");
+  }
+  for (const name of ["installer.", "installer.tar.gz", "installer.tooLong99", "installer.a-b"]) {
+    assert.throws(() => classifyColdAppleSourceEntry("storage/native", machineId, name, regular), error);
+  }
   const layoutFailure = { ...park, phase: "park-upload", state: "blocked", code: coldStorageErrors.sourceLayout.code };
   assert.deepEqual(parseColdWorkReport(layoutFailure), layoutFailure);
   assert.equal(parseColdWorkReport({ ...layoutFailure, phase: "park-remove" }).phase, "park-remove");
   rejects(parseColdWorkReport, [{ ...layoutFailure, ...restore, phase: "restore-publish" }]);
 });
 
-test("manifest fixture describes a gzip object, leading and trailing holes, and byte digests", () => {
+test("manifest fixture describes aligned chunks, a leading hole, and byte digests", () => {
   const encoded = Buffer.from("1f8b08000000000000134b4ecc4b2c4b2d4acc5148cbac28292d4a0500a361052911000000", "hex");
   assert.equal(digest(encoded), entry.sha256);
   assert.equal(encoded.length, entry.storedBytes);
@@ -168,6 +183,21 @@ test("manifest fixture describes a gzip object, leading and trailing holes, and 
   const disk = Buffer.alloc(file.logicalBytes);
   payload.copy(disk, entry.offset);
   assert.equal(digest(disk), file.sha256);
+  assert.equal(entry.offset, COLD_CHUNK_BYTES);
+});
+
+test("manifest accepts unaligned short extents and rejects overlap and descending offsets", () => {
+  const first = { ...entry, offset: 3, logicalBytes: 2 };
+  const second = { ...entry, objectId: "00000001", offset: 9, logicalBytes: 1 };
+  const withExtents = (objects: typeof file.objects) => ({
+    ...manifest, files: [{ ...file, logicalBytes: 20, objects }],
+  });
+  const valid = withExtents([first, second]);
+  assert.deepEqual(parseColdArchiveManifest(valid), valid);
+  rejects(parseColdArchiveManifest, [
+    withExtents([first, { ...second, offset: 4 }]),
+    withExtents([{ ...first, offset: 9 }, { ...second, offset: 3 }]),
+  ]);
 });
 
 test("manifest version, encryption, sizes, collisions and object sequence are strict", () => {
@@ -295,6 +325,7 @@ test("heartbeat parsing retains additive siblings and indexes malformed and dupl
   assert.equal(badCapability.capability, null);
   assert.equal(badCapability.reports.items.length, 1);
   assert.equal(parseColdHostHeartbeat({ ...discovered, capability: { ...capability, protocolVersion: "1" }, reports: [first] }).reports.items.length, 1);
+  assert.equal(parseColdHostHeartbeat({ ...discovered, capability: { ...capability, protocolVersion: 2 }, reports: [first] }).capability, null);
   assert.equal(parseColdHostHeartbeat({ ...discovered, capability: null, reports: [] }).capability, null);
 
   const nextTask = { ...tasks[0], machineId: abortId, machine: { ...machine, machineId: abortId, extra: true } };
@@ -332,8 +363,15 @@ test("heartbeat parsing retains additive siblings and indexes malformed and dupl
   ]);
   rejects(parseColdControllerHeartbeat, [{ protocolVersion: 2, tasks: [], acknowledged: [] }], "capability_unsupported");
   const future = { ...archive, formatVersion: 2 };
-  rejects(parseColdHostHeartbeat, [{ ...discovered, capability, reports: [{ ...receipts[0], archive: future }] }], coldStorageErrors.version.code);
-  rejects(parseColdControllerHeartbeat, [{ ...discovered, tasks: [{ ...tasks[1], archive: future }], acknowledged: [] }], coldStorageErrors.version.code);
+  const badVersion = [{ index: 0, code: coldStorageErrors.invalidItem.code }];
+  const mixedReports = parseColdHostHeartbeat({ ...discovered, capability, reports: [{ ...receipts[0], archive: future }, receipts[1]] });
+  assert.deepEqual(mixedReports.reports.rejected, badVersion);
+  assert.deepEqual(mixedReports.reports.items, [{ index: 1, value: receipts[1] }]);
+  for (const task of [{ ...tasks[0], formatVersion: 2 }, { ...tasks[1], archive: future }]) {
+    const mixedTasks = parseColdControllerHeartbeat({ ...discovered, tasks: [task, nextTask], acknowledged: [] });
+    assert.deepEqual(mixedTasks.tasks.rejected, badVersion);
+    assert.deepEqual(mixedTasks.tasks.items, [{ index: 1, value: nextTask }]);
+  }
 });
 
 test("action requests and progress validate abort targeting and exact abandonment confirmation", () => {
@@ -353,6 +391,7 @@ test("action requests and progress validate abort targeting and exact abandonmen
   const abandoned = { ...status, state: "abandoned" };
   const archiveAbandoned = { ...status, id: abortId, action: "abandon", phase: "abandon", state: "complete" };
   for (const progress of [status, done, retry, blocked, aborted, refusal, abandoned, archiveAbandoned,
+    { ...refusal, action: "park-abort", phase: "park-abort" }, { ...archiveAbandoned, state: "pending" },
     { ...status, id: abortId, action: "park-abort", phase: "park-abort", state: "complete" },
     { ...status, id: abortId, action: "restore-abort", phase: "restore-abort", state: "complete" }]) {
     assert.equal(parseColdActionStatus(progress).state, progress.state);
@@ -366,6 +405,21 @@ test("action requests and progress validate abort targeting and exact abandonmen
     { ...status, code: coldStorageErrors.capacity.code }, { ...status, state: "complete" },
     { ...status, action: "park" }, { ...status, state: "retrying" }, { ...status, state: "failed" },
     { ...done, code: coldStorageErrors.uncertain.code }, { ...aborted, code: "capability_unsupported" },
-    { ...refusal, action: "park-abort", phase: "park-abort" }, { ...archiveAbandoned, state: "pending" },
+    { ...refusal, action: "park", phase: "park-remove" }, { ...archiveAbandoned, state: "pending", code: coldStorageErrors.uncertain.code },
+  ]);
+});
+
+test("park abort accepts a quarantine refusal and restore cleanup has exactly one proof", () => {
+  const tooLate = { ...parkAbort, state: "blocked", code: coldStorageErrors.abortTooLate.code };
+  assert.deepEqual(parseColdWorkReport(tooLate), tooLate);
+  const task = { ...tasks[3], abandonId: abortId };
+  assert.deepEqual(parseColdWorkTask(task), task);
+  rejects(parseColdWorkTask, [{ ...task, abandonId: requestId }, { ...task, abandonId: archiveId }, { ...task, abandonId: null },
+    { ...tasks[0], formatVersion: undefined }]);
+  const tombstone = { ...restore, phase: "restore-delete", state: "complete", ...manifestProof, archiveTombstoned: true };
+  assert.deepEqual(parseColdWorkReport(tombstone), tombstone);
+  rejects(parseColdWorkReport, [
+    { ...tombstone, archiveDeleted: true }, { ...tombstone, archiveTombstoned: false },
+    { ...tombstone, phase: "parked-delete" }, { ...tombstone, manifestSha256: "" },
   ]);
 });

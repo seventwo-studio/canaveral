@@ -6,6 +6,7 @@ export const COLD_CHUNK_BYTES = 16 * 1024 ** 2;
 export const COLD_ENCODED_CHUNK_BYTES = 17 * 1024 ** 2;
 export const COLD_MANIFEST_BYTES = 32 * 1024 ** 2;
 export const COLD_LOGICAL_BYTES = 16 * 1024 ** 4;
+export const COLD_MAX_DISK_GIB = 15 * 1024;
 export const COLD_MAX_OBJECTS = 131_072;
 export const COLD_DATA_EXTENT_BYTES = COLD_MAX_OBJECTS * COLD_CHUNK_BYTES;
 export const COLD_MAX_FILES = 4_096;
@@ -98,7 +99,7 @@ export const APPLE_LINUX_COLD_FILES = {
   },
   "storage/native": {
     required: ["disk.img", "machine.json", "native-prepared", "efi.bin", "identity.bin"],
-    optional: ["cloud-init.iso", "installer.iso"],
+    optional: ["cloud-init.iso"],
     excluded: ["runner.log", "console.log", "status.json", "runner-launch.json", "runtime.lock",
       "shutdown.request", "power-off.request", "fenced-stop.json"],
   },
@@ -110,6 +111,7 @@ export const APPLE_LINUX_COLD_FILES = {
 } as const;
 export type ColdAppleSourceDirectory = keyof typeof APPLE_LINUX_COLD_FILES;
 const legacyPowerOffFile = /^legacy-power-off-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/;
+export const COLD_APPLE_INSTALLER_FILE = /^installer\.[A-Za-z0-9]{1,8}$/;
 
 /** Classify from lstat, without following links. The caller must settle excluded runtime evidence. */
 export function classifyColdAppleSourceEntry(
@@ -123,7 +125,8 @@ export function classifyColdAppleSourceEntry(
   if (stat.isFile() && stat.nlink === 1) {
     const files = APPLE_LINUX_COLD_FILES[directory];
     if (files.required.some(file => file === name)) return "required";
-    if (files.optional.some(file => file === name)) return "optional";
+    if (files.optional.some(file => file === name) ||
+        (directory === "storage/native" && match(name, COLD_APPLE_INSTALLER_FILE))) return "optional";
     if (files.excluded.some(file => file === name) ||
         (directory === "storage/native" && match(name, legacyPowerOffFile))) return "excluded";
   }
@@ -191,8 +194,9 @@ export type ColdWorkPhase = "park-upload" | "park-remove" | "restore-publish" | 
 
 export type ColdWorkTask = {
   [P in ColdWorkPhase]: ColdWorkBinding & { phase: P } &
-    (P extends "park-upload" ? { machine: ColdMachineIdentity } :
+    (P extends "park-upload" ? { machine: ColdMachineIdentity; formatVersion: 1 } :
       P extends "park-abort" ? { abortId: string; archive: ColdArchivePin | null } :
+      P extends "restore-delete" ? { archive: ColdArchivePin; abandonId?: string } :
       P extends "restore-abort" ? { abortId: string; archive: ColdArchivePin } : { archive: ColdArchivePin })
 }[ColdWorkPhase];
 
@@ -202,7 +206,10 @@ type ColdWorkProof = {
   "park-abort": { localStorageVerified: true; fenceReleased: true; uploadDisposition: "deleted" | "tombstoned" };
   "restore-publish": { manifestSha256: string; storagePublished: true; executionStopped: true };
   "restore-abort": { manifestSha256: string; stagingRemoved: true; nothingPublished: true };
-  "restore-delete": { manifestSha256: string; archiveDeleted: true };
+  "restore-delete": { manifestSha256: string } & (
+    | { archiveDeleted: true; archiveTombstoned?: never }
+    | { archiveTombstoned: true; archiveDeleted?: never }
+  );
   "parked-delete": { manifestSha256: string; archiveDeleted: true };
 };
 
@@ -297,6 +304,15 @@ function relative(value: unknown): value is string {
     match(part, /^[A-Za-z0-9._-]{1,255}$/) && part !== "." && part !== ".." && !part.endsWith("."));
 }
 
+function validStoreKey(value: unknown): value is string {
+  return relative(value) && match(value, /^[a-z0-9._/-]+$/);
+}
+
+export function parseColdStoreKey(value: unknown): string {
+  if (!validStoreKey(value)) invalid("store key");
+  return value;
+}
+
 function endpoint(value: unknown): boolean {
   if (!text(value, 2048) || !match(value, /^https:\/\/[^\s\\/?#@]+\/?$/)) return false;
   const url = URL.parse(value);
@@ -315,7 +331,7 @@ export function parseColdStoreConfig(value: unknown): ColdStoreConfig {
   fields(v, "S3 store fields", ["kind", "storeId", "endpoint", "region", "bucket", "prefix", "pathStyle", "credentialsFile"], ["caFile"]);
   if (!endpoint(v.endpoint) || !match(v.region, /^[A-Za-z0-9_-]{1,64}$/) ||
       !match(v.bucket, /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/) || v.bucket.includes("..") ||
-      !(v.prefix === "" || relative(v.prefix) && v.prefix.length <= 512) ||
+      !(v.prefix === "" || validStoreKey(v.prefix) && v.prefix.length <= 512) ||
       typeof v.pathStyle !== "boolean" || !absolute(v.credentialsFile) ||
       (Object.hasOwn(v, "caFile") && !absolute(v.caFile))) invalid("S3 store configuration");
   return v as unknown as ColdStoreConfig;
@@ -346,7 +362,7 @@ export function parseColdMachineIdentity(value: unknown, onWire = false): ColdMa
   if (!match(v.machineId, uuid) || !match(v.hostId, uuid) || !(v.ownerId === null || match(v.ownerId, uuid)) ||
       !text(v.name, 100) || !text(template.id, 100) || !text(template.revision, 100) ||
       (template.arch !== "arm64" && template.arch !== "amd64") ||
-      !integer(v.diskGiB, 1, COLD_LOGICAL_BYTES / 1024 ** 3) || !match(v.assignmentSha256, sha256)) invalid("machine identity");
+      !integer(v.diskGiB, 1, COLD_MAX_DISK_GIB) || !match(v.assignmentSha256, sha256)) invalid("machine identity");
   return v as unknown as ColdMachineIdentity;
 }
 
@@ -517,7 +533,8 @@ export function parseColdWorkTask(value: unknown): ColdWorkTask {
   const v = object(value);
   const phase = binding(v);
   if (phase === "park-upload") {
-    requireFields(v, "park task fields", ["machine"]);
+    requireFields(v, "park task fields", ["machine", "formatVersion"]);
+    archiveVersion(v.formatVersion);
     const machine = parseColdMachineIdentity(v.machine, true);
     if (machine.machineId !== v.machineId || machine.hostId !== v.hostId ||
         machine.assignmentSha256 !== v.assignmentSha256) invalid("task machine binding");
@@ -525,6 +542,8 @@ export function parseColdWorkTask(value: unknown): ColdWorkTask {
     requireFields(v, "archive task fields", ["archive"]);
     if (phase !== "park-abort" || v.archive !== null) parseColdArchivePin(v.archive, true);
   }
+  if (phase === "restore-delete" && Object.hasOwn(v, "abandonId") &&
+      (!match(v.abandonId, uuid) || v.abandonId === v.requestId || v.abandonId === v.archiveId)) invalid("abandon identity");
   return v as unknown as ColdWorkTask;
 }
 
@@ -535,7 +554,8 @@ function validFailure(phase: unknown, state: unknown, failure: unknown): boolean
     failure === coldStorageErrors.integrity.code || failure === coldStorageErrors.version.code ||
     failure === coldStorageErrors.uncertain.code || failure === coldStorageErrors.assignment.code ||
     ((phase === "park-upload" || phase === "park-remove") && failure === coldStorageErrors.sourceLayout.code) ||
-    (phase === "restore-abort" && failure === coldStorageErrors.abortTooLate.code) || failure === "capability_unsupported");
+    ((phase === "park-abort" || phase === "restore-abort") && failure === coldStorageErrors.abortTooLate.code) ||
+    failure === "capability_unsupported");
 }
 
 export function parseColdWorkReport(value: unknown): ColdWorkReport {
@@ -575,9 +595,13 @@ export function parseColdWorkReport(value: unknown): ColdWorkReport {
       if (v.stagingRemoved !== true || v.nothingPublished !== true) invalid("restore abort proof");
       break;
     case "restore-delete":
+      if (Object.hasOwn(v, "archiveTombstoned")
+        ? v.archiveTombstoned !== true || Object.hasOwn(v, "archiveDeleted")
+        : v.archiveDeleted !== true) invalid("restore archive cleanup proof");
+      break;
     case "parked-delete":
       requireFields(v, "archive deletion receipt fields", ["manifestSha256", "archiveDeleted"]);
-      if (v.archiveDeleted !== true) invalid("archive deletion proof");
+      if (v.archiveDeleted !== true || Object.hasOwn(v, "archiveTombstoned")) invalid("archive deletion proof");
       break;
   }
   if (phase !== "park-upload" && phase !== "park-abort" && !match(v.manifestSha256, sha256)) invalid("receipt archive binding");
@@ -618,7 +642,7 @@ function batch<T>(
       if (rawIdentity === undefined) count(key(item));
       parsed.push({ index, value: item });
     } catch (error) {
-      if (!(error instanceof ServiceError) || error.status !== 400) throw error;
+      if (!(error instanceof ServiceError) || (error.status !== 400 && error.code !== coldStorageErrors.version.code)) throw error;
       rejected.push({ index, code: coldStorageErrors.invalidItem.code });
     }
   }
@@ -644,7 +668,7 @@ export function parseColdHostHeartbeat(value: unknown): ColdParsedHostHeartbeat 
   try {
     if (v.capability !== null) capability = parseColdCapability(v.capability);
   } catch (error) {
-    if (!(error instanceof ServiceError) || error.status !== 400) throw error;
+    if (!(error instanceof ServiceError) || (error.status !== 400 && error.code !== "capability_unsupported")) throw error;
   }
   const reports = batch(v.reports, parseColdWorkReport, report =>
     `${report.machineId}/${report.generation}/${report.phase}`);
@@ -711,10 +735,10 @@ export function parseColdActionStatus(value: unknown): ColdActionStatus {
       if (v.code !== null || action === "abandon") invalid("action abandonment");
       break;
     case "refused":
-      if (action !== "restore-abort" || v.code !== coldStorageErrors.abortTooLate.code) invalid("abort refusal");
+      if ((action !== "park-abort" && action !== "restore-abort") || v.code !== coldStorageErrors.abortTooLate.code) invalid("abort refusal");
       break;
     case "pending":
-      if (v.code !== null || action === "abandon") invalid("pending action");
+      if (v.code !== null) invalid("pending action");
       break;
     default:
       if (action === "abandon" || v.code === coldStorageErrors.abortTooLate.code ||
