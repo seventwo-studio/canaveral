@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
-  COLD_STORAGE_VERSION, coldStorageErrors, parseColdAbandonRequest,
+  COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseColdAbandonRequest,
   parseColdAbortRequest, parseColdActionRequest, parseColdMachineIdentity,
 } from "../cold-storage/contracts.ts";
 import type {
@@ -28,6 +28,9 @@ const phases = {
 } as const;
 const unsupported = () => new ServiceError("Cold storage is unsupported for this machine or host.", 409, { code: "capability_unsupported" });
 const conflict = () => new ServiceError("Cold storage operation conflicts with current state.", 409);
+const hostLimitReached = (db: DatabaseSync, host: string) => Number(db.prepare(
+  "SELECT COUNT(*) AS n FROM cold_machines WHERE host=? AND phase IS NOT NULL",
+).get(host)!.n) >= COLD_HEARTBEAT_BATCH;
 const missing = () => new ServiceError("Unknown cold storage request.", 404);
 function coldError(detail: string, error: typeof coldStorageErrors.unavailable | typeof coldStorageErrors.capacity | typeof coldStorageErrors.abortTooLate | typeof coldStorageErrors.assignment): never {
   throw new ServiceError(detail, error.status, error);
@@ -82,7 +85,7 @@ export function canPark(store: MachineStore, db: DatabaseSync, row: MachineRow):
   if (coldMachine(db, String(row.id))?.state != null || row.desired !== "stopped" || row.observed !== "stopped") return false;
   const host = db.prepare("SELECT * FROM hosts WHERE id=?").get(row.host!);
   if (!liveHost(db, host, store.store.clock(), store.leaseSeconds) || !capability(db, String(row.host))?.ready ||
-      hostAdmissionClosed(db, String(row.host)).closed) return false;
+      hostAdmissionClosed(db, String(row.host)).closed || hostLimitReached(db, String(row.host))) return false;
   try {
     parkEligibility(db, row, host);
     parkBinding(store, db, row);
@@ -157,6 +160,7 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
   }
   if (isDeleted(db, machineId)) throw missing();
   const hostId = String(machine.host), phase = phases[action], cold = coldMachine(db, machineId);
+  if (cold?.awaiting_release) throw conflict();
   const currentPin = cold && coldParked(cold);
   const original = abort && coldOperation(db, abort.operationId);
   if (abort) {
@@ -168,6 +172,15 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
 
   if (abandon) {
     if (!cold?.state) throw conflict();
+    if (abandon.loss === "store") {
+      if (cold.abandon) throw conflict();
+      if (cold.phase === "restore-delete" && cold.state === "stopped" && currentPin) {
+        db.prepare("UPDATE cold_machines SET abandon=?,issued=0 WHERE machine=?").run(input.id, machineId);
+        insertOperation("pending");
+        return status(coldOperation(db, input.id)!);
+      }
+      if (!(cold.state === "parked" && cold.phase === null && currentPin?.localRemoval === "complete") && cold.state !== "deleting") throw conflict();
+    }
     const possibleLocalStorage = cold.state !== "deleting" && (cold.state !== "parked" || currentPin?.localRemoval !== "complete");
     const details = leak(db, cold, input.id, possibleLocalStorage, abandon.loss);
     const active = db.prepare("SELECT id,phase FROM cold_operations WHERE machine=? AND state IN ('pending','retrying','blocked')").all(machineId);
@@ -175,10 +188,10 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
     db.prepare("UPDATE cold_machines SET state='retired',phase=NULL,awaiting_release=0,parked=NULL WHERE machine=?").run(machineId);
     insertOperation("complete", { ...details, loss: abandon.loss, hostReceipt: false, possibleLocalStorage });
   } else if (abort) {
-    if (!cold || cold.request !== abort.operationId) throw conflict();
-    if (action === "park-abort" ? cold.removal_issued : original?.phase === "restore-delete" ||
-        !!db.prepare("SELECT 1 FROM cold_receipts WHERE request=? AND phase='restore-abort' AND state='blocked'").get(abort.operationId))
+    const cutoff = action === "park-abort" ? original?.phase === "park-remove" && original.state === "complete" : original?.phase === "restore-delete";
+    if (cutoff || db.prepare("SELECT 1 FROM cold_receipts WHERE request=? AND phase=? AND state='blocked'").get(abort.operationId, action))
       coldError("The original cold storage operation has passed its abort cutoff.", coldStorageErrors.abortTooLate);
+    if (!cold || cold.request !== abort.operationId) throw conflict();
     if (cold.abort !== null || !cold.phase ||
         (action === "park-abort" ? !["park-upload", "park-remove"].includes(cold.phase) : cold.phase !== "restore-publish")) throw conflict();
     db.prepare("UPDATE cold_machines SET abort=?,phase=?,issued=0 WHERE machine=?").run(input.id, phase, machineId);
@@ -192,15 +205,16 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
     if (!db.prepare("SELECT negotiated FROM cold_host_protocol WHERE host=?").get(hostId)?.negotiated) throw unsupported();
     if (!liveHost(db, host, store.store.clock(), store.leaseSeconds) || !cap?.ready || (cold?.state === "parked" && cold.store !== cap.storeId))
       coldError("The pinned cold storage host or store is unavailable.", coldStorageErrors.unavailable);
+    if (hostLimitReached(db, hostId)) coldError("The host has reached its active cold storage operation limit.", coldStorageErrors.unavailable);
     const identity = action === "park" ? parkBinding(store, db, machine) : coldIdentity(cold!);
-    if (action !== "park" && identity.assignmentSha256 !== assignmentFingerprint(store.machine(db, machine, true, true)))
+    if (action === "restore" && identity.assignmentSha256 !== assignmentFingerprint(store.machine(db, machine, true, true)))
       coldError("The current assignment differs from the archived assignment.", coldStorageErrors.assignment);
     if (action === "restore" && identity.diskGiB > store.remainingCapacity(db, hostId, machineId).diskGiB)
       coldError("The assigned host has insufficient unreserved disk for restore.", coldStorageErrors.capacity);
     db.prepare(`INSERT INTO cold_machines (machine,host,generation,state,request,phase,identity,archive,store,parked,manifest_sha256)
       VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(machine) DO UPDATE SET host=excluded.host,generation=excluded.generation,
-      state=excluded.state,request=excluded.request,abort=NULL,phase=excluded.phase,identity=excluded.identity,
-      archive=excluded.archive,store=excluded.store,parked=excluded.parked,manifest_sha256=excluded.manifest_sha256,issued=0,upload_issued=0,removal_issued=0,publish_issued=0,awaiting_release=0`)
+      state=excluded.state,request=excluded.request,abort=NULL,abandon=NULL,phase=excluded.phase,identity=excluded.identity,
+      archive=excluded.archive,store=excluded.store,parked=excluded.parked,manifest_sha256=excluded.manifest_sha256,issued=0,upload_issued=0,remove_delivered=0,publish_issued=0,cleanup_delivered=0,awaiting_release=0`)
       .run(machineId, hostId, (cold?.generation ?? 0) + 1, action === "park" ? "parking" : action === "restore" ? "restoring" : "deleting",
         input.id, phase, JSON.stringify(identity), action === "park" ? input.id : cold!.archive, cap!.storeId,
         action === "park" ? null : cold!.parked, action === "park" ? null : cold!.manifest_sha256);
@@ -242,8 +256,9 @@ export function coldWorkBinding(row: ColdMachineRow): ColdWorkBinding {
 
 export function coldBindingMatches(row: ColdMachineRow, report: ColdWorkReport): boolean {
   const binding = coldWorkBinding(row);
-  return (Object.keys(binding) as (keyof ColdWorkBinding)[]).every(key => binding[key] === report[key]) &&
-    ((report.phase !== "park-abort" && report.phase !== "restore-abort") || row.abort === report.abortId);
+  const abort = report.phase === "park-abort" || report.phase === "restore-abort";
+  return (Object.keys(binding) as (keyof ColdWorkBinding)[]).every(key => (abort && key === "assignmentSha256") || binding[key] === report[key]) &&
+    (!abort || row.abort === report.abortId);
 }
 
 function knownArchive(pin: ColdArchivePin): ColdArchivePin {
@@ -254,7 +269,8 @@ function knownArchive(pin: ColdArchivePin): ColdArchivePin {
 function knownProof(report: ColdWorkReport): string {
   return JSON.stringify([
     report.machineId, report.hostId, report.requestId, report.generation, report.archiveId, report.storeId,
-    report.assignmentSha256, "abortId" in report && (report.phase === "park-abort" || report.phase === "restore-abort") ? report.abortId : null,
+    report.phase === "park-abort" || report.phase === "restore-abort" ? report.abortId : report.assignmentSha256,
+    report.state === "complete" && report.phase === "restore-delete" ? report.archiveTombstoned ?? false : null,
     report.state === "complete" && report.phase === "park-upload" ? knownArchive(report.archive) : null,
     report.state === "complete" && report.phase !== "park-upload" && report.phase !== "park-abort" ? report.manifestSha256 : null,
     report.state === "complete" && report.phase === "park-abort" ? report.uploadDisposition : null,
@@ -275,24 +291,33 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
   if (report.state === "released") {
     if (!row.awaiting_release || row.phase !== report.phase) return false;
     saveProof();
-    const op = coldOperation(db, operation)!;
+    const op = coldOperation(db, row.abandon ?? operation)!;
     emit(db, op, { state: "released" });
     db.prepare(`UPDATE cold_machines SET phase=NULL,awaiting_release=0,state=CASE WHEN state='stopped' THEN NULL ELSE state END WHERE machine=?`).run(row.machine);
     return true;
   }
   if (!row.phase || row.awaiting_release) return false;
-  const raced = row.phase === "restore-abort" && report.phase === "restore-publish" && report.state === "complete" && row.publish_issued;
-  if (!raced && (row.phase !== report.phase || !row.issued)) return false;
+  const raced = report.state === "complete" && (
+    row.phase === "park-abort" && report.phase === "park-remove" && row.remove_delivered ||
+    row.phase === "restore-abort" && report.phase === "restore-publish" && row.publish_issued
+  );
+  const cleanupRace = row.abandon && row.cleanup_delivered && report.phase === "restore-delete" &&
+    report.state === "complete" && report.archiveDeleted === true;
+  if (!raced && (row.phase !== report.phase || (!row.issued && !cleanupRace))) return false;
   if (report.state !== "complete") {
-    if (report.phase === "restore-abort" && report.code === coldStorageErrors.abortTooLate.code) {
+    if ((report.phase === "park-abort" || report.phase === "restore-abort") && report.code === coldStorageErrors.abortTooLate.code) {
+      if (report.phase === "park-abort" ? !row.remove_delivered : !row.publish_issued) return false;
       saveProof();
-      refuseAbort();
-      db.prepare("UPDATE cold_machines SET phase='restore-publish',issued=publish_issued,abort=NULL WHERE machine=?").run(row.machine);
-      updateOperation(db, row.request, "restore-publish", "pending");
+      refuseAbort(report.phase);
+      const resume = report.phase === "park-abort" ? "park-remove" : "restore-publish";
+      db.prepare("UPDATE cold_machines SET phase=?,issued=?,abort=NULL WHERE machine=?")
+        .run(resume, report.phase === "park-abort" ? row.remove_delivered : row.publish_issued, row.machine);
+      updateOperation(db, row.request, resume, "pending");
     } else updateOperation(db, operation, report.phase, report.state, report.code);
     return true;
   }
   const parked = coldParked(row);
+  if (report.phase === "restore-delete" && (report.archiveTombstoned ? !row.abandon : !row.cleanup_delivered)) return false;
   if (report.phase !== "park-upload" && report.phase !== "park-abort" && report.manifestSha256 !== parked?.archive.manifestSha256) return false;
   saveProof();
   switch (report.phase) {
@@ -305,8 +330,9 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
       break;
     }
     case "park-remove":
-      advance("parked", null, { ...parked!, localRemoval: "complete" });
-      updateOperation(db, operation, report.phase, "complete");
+      if (raced) refuseAbort("park-abort");
+      advance("parked", null, { ...parked!, localRemoval: "complete" }, false, null);
+      updateOperation(db, row.request, report.phase, "complete");
       break;
     case "park-abort": {
       const details = report.uploadDisposition === "tombstoned" ? leak(db, row, operation, true) : {};
@@ -316,7 +342,7 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
       break;
     }
     case "restore-publish":
-      if (raced) refuseAbort();
+      if (raced) refuseAbort("restore-abort");
       advance("stopped", "restore-delete", parked, false, null);
       updateOperation(db, row.request, "restore-delete", "pending");
       break;
@@ -326,15 +352,24 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
       updateOperation(db, operation, report.phase, "complete");
       break;
     case "restore-delete":
+      if (row.abandon) {
+        const details = report.archiveTombstoned ? leak(db, row, row.abandon, false, "store")
+          : { possibleObjectPrefix: null, storeId: row.store, archiveId: row.archive };
+        updateOperation(db, row.abandon, "abandon", "complete", null,
+          { ...details, loss: "store", hostReceipt: true, possibleLocalStorage: false });
+      }
+      advance("stopped", report.phase, null, true);
+      updateOperation(db, row.request, report.phase, "complete");
+      break;
     case "parked-delete":
-      advance(report.phase === "restore-delete" ? "stopped" : "retired", report.phase, null, true);
+      advance("retired", report.phase, null, true);
       updateOperation(db, operation, report.phase, "complete");
       break;
   }
   return true;
 
-  function refuseAbort(): void {
-    updateOperation(db, operation, "restore-abort", "refused", coldStorageErrors.abortTooLate.code);
+  function refuseAbort(phase: "park-abort" | "restore-abort"): void {
+    updateOperation(db, operation, phase, "refused", coldStorageErrors.abortTooLate.code);
   }
   function saveProof(): void {
     db.prepare("INSERT INTO cold_receipts VALUES (?,?,?,?)").run(report.requestId, report.phase, report.state, proof);
@@ -346,6 +381,11 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
   }
 }
 
-export function recordColdRemovalIssuance(db: DatabaseSync, id: string): void {
-  emit(db, coldOperation(db, id)!, { issued: true });
+/** A rejected item can identify current work without establishing any of its claimed effects. */
+export function blockRejectedColdReport(db: DatabaseSync, host: string, raw: unknown): void {
+  if (!raw || typeof raw !== "object" || !("machineId" in raw) || typeof raw.machineId !== "string") return;
+  const report = raw as Record<string, unknown>, row = coldMachine(db, raw.machineId);
+  if (!row?.phase || row.awaiting_release || row.host !== host ||
+      report.requestId !== row.request || report.generation !== row.generation || report.phase !== row.phase) return;
+  updateOperation(db, row.abort ?? row.request, row.phase, "blocked", coldStorageErrors.uncertain.code);
 }

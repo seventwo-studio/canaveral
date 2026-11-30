@@ -228,8 +228,12 @@ Accounts with machine read authority can read their own cold storage events at
 after the machine has been deleted.
 
 Mutations require machine write authority. Abandon requires administrator
-authority and records permanent loss. Foreign machines and request UUIDs
-return 404. Accepted mutations and their replays return 200 with
+authority and records permanent loss. If restore has already published the
+machine locally, store-loss abandonment retires only the archive after the
+host confirms the tombstone. If park removal or restore publication wins an
+abort race, the abort status is `refused` with `cold_abort_too_late`. The host
+can have up to 64 active cold storage operations. Foreign machines and
+request UUIDs return 404. Accepted mutations and their replays return 200 with
 `{id,machineId,action,phase,state,code}`. Keep the request UUID and repeat
 the same body after an interrupted response. If discovery returns 404 or a
 different protocol version, the client treats cold storage as unsupported.

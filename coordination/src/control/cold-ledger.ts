@@ -10,6 +10,7 @@ export interface ColdMachineRow {
   state: ColdMachineStorage["state"] | "retired" | null;
   request: string;
   abort: string | null;
+  abandon: string | null;
   phase: ColdWorkPhase | null;
   identity: string;
   archive: string;
@@ -18,8 +19,9 @@ export interface ColdMachineRow {
   issued: number;
   upload_issued: number;
   manifest_sha256: string | null;
-  removal_issued: number;
+  remove_delivered: number;
   publish_issued: number;
+  cleanup_delivered: number;
   awaiting_release: number;
 }
 
@@ -40,10 +42,10 @@ export function initializeColdStorage(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS cold_machines (
       machine TEXT PRIMARY KEY, host TEXT NOT NULL, generation INTEGER NOT NULL,
-      state TEXT, request TEXT NOT NULL, abort TEXT, phase TEXT, identity TEXT NOT NULL,
+      state TEXT, request TEXT NOT NULL, abort TEXT, abandon TEXT, phase TEXT, identity TEXT NOT NULL,
       archive TEXT NOT NULL, store TEXT NOT NULL, parked TEXT, manifest_sha256 TEXT,
       issued INTEGER NOT NULL DEFAULT 0, upload_issued INTEGER NOT NULL DEFAULT 0,
-      removal_issued INTEGER NOT NULL DEFAULT 0, publish_issued INTEGER NOT NULL DEFAULT 0,
+      remove_delivered INTEGER NOT NULL DEFAULT 0, publish_issued INTEGER NOT NULL DEFAULT 0, cleanup_delivered INTEGER NOT NULL DEFAULT 0,
       awaiting_release INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS cold_machines_delivery ON cold_machines(host,machine) WHERE phase IS NOT NULL;

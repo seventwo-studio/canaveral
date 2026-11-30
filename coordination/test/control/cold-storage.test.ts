@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { CapacityLedger } from "../../src/capacity.ts";
 import type { ColdArchivePin, ColdControllerHeartbeat, ColdWorkTask } from "../../src/cold-storage/contracts.ts";
-import { parseColdActionStatus, parseColdControllerHeartbeat } from "../../src/cold-storage/contracts.ts";
+import { COLD_MAX_DISK_GIB, parseColdActionStatus, parseColdControllerHeartbeat } from "../../src/cold-storage/contracts.ts";
 import { ConsumerIdentities } from "../../src/consumers.ts";
 import { MachineStore } from "../../src/control/machines.ts";
 import { createModule as lifecycle } from "../../src/control/lifecycle.ts";
@@ -117,7 +117,8 @@ function fixture(t: TestContext) {
 function receipt(task: ColdWorkTask, proof: Record<string, unknown>, state = "complete") {
   const { machineId, hostId, requestId, generation, archiveId, storeId, assignmentSha256, phase } = task;
   return { machineId, hostId, requestId, generation, archiveId, storeId, assignmentSha256, phase,
-    ...(phase === "park-abort" || phase === "restore-abort" ? { abortId: task.abortId } : {}), state, ...proof };
+    ...(phase === "park-abort" || phase === "restore-abort" ? { abortId: task.abortId } : {}),
+    state, ...proof };
 }
 function refusal(fn: () => unknown, code: string, status = 409) {
   assert.throws(fn, error => error instanceof ServiceError && error.status === status && error.code === code);
@@ -132,6 +133,9 @@ test("park to durable stopped restore, with accounting, replay and fence release
   assert.deepEqual(f.route("/v1/cold-storage"), { protocolVersion: 1 });
   f.beat();
   assert.equal(f.detail(machine).capabilities.park, true);
+  const oversized = f.add(f.stranger.user!.id, COLD_MAX_DISK_GIB + 1);
+  refusal(() => f.post(oversized, "park", { id: randomUUID() }, f.stranger), "capability_unsupported");
+  f.store.transaction(db => db.prepare("DELETE FROM machines WHERE id=?").run(oversized));
   const id = randomUUID(), park = f.post(machine, "park", { id });
   assert.deepEqual(f.post(machine, "park", { id }), park);
   assert.equal(f.events().length, 1);
@@ -160,10 +164,14 @@ test("park to durable stopped restore, with accounting, replay and fence release
   assert.equal(f.detail(machine).coldStorage.parked.localRemoval, "pending");
   assert.equal(f.archiveBytes(), archive.archiveBytes);
   assert.equal(f.reserved().diskGiB, 20);
-  refusal(() => f.post(machine, "park-abort", { id: randomUUID(), operationId: id }), "cold_abort_too_late");
+  assert.deepEqual(f.beat([receipt(remove, { ...removed, manifestSha256: "b".repeat(64) })]).coldStorage.acknowledged,
+    [{ reportIndex: 0, status: "rejected", code: "cold_report_stale" }]);
+  assert.equal(f.status(machine, id).code, "cold_operation_uncertain");
+  assert.equal(f.reserved().diskGiB, 20);
   f.restart();
   assert.deepEqual(f.beat([receipt(remove, removed)]).coldStorage.acknowledged, accepted);
   assert.equal(f.status(machine, id).state, "complete");
+  refusal(() => f.post(machine, "park-abort", { id: randomUUID(), operationId: id }), "cold_abort_too_late");
   assert.equal(f.reserved().diskGiB, 10);
   const list = f.route("/v1/machines") as { machines: { coldStorage: unknown }[] };
   assert.deepEqual(list.machines.map(row => row.coldStorage), [f.detail(machine).coldStorage]);
@@ -224,9 +232,11 @@ test("disk admission checks host and shared domain and ordinary work is fenced",
 test("parked delete uses archive proof and retains owner-visible request and events", t => {
   const f = fixture(t), machine = f.add();
   f.beat(); f.park(machine);
+  const pinnedHash = f.detail(machine).coldStorage.parked.machine.assignmentSha256;
   const op = f.post(machine, "delete");
   const response = f.beat(), deletion = f.task(response, "parked-delete");
   assert.equal(response.machines.length, 0);
+  assert.equal(deletion.assignmentSha256, pinnedHash);
   assert.equal(f.detail(machine).coldStorage.state, "deleting");
   assert.equal(f.reserved().diskGiB, 0);
   assert.equal(f.archiveBytes(), archive.archiveBytes);
@@ -244,20 +254,22 @@ for (const disposition of ["deleted", "tombstoned"] as const) test(`park abort w
   f.beat();
   const park = f.post(machine, "park"), upload = f.task(f.beat(), "park-upload");
   if (disposition === "tombstoned") {
-    const pin = f.beat([receipt(upload, uploaded)], "down");
-    assert.equal(pin.coldStorage.tasks.length, 0);
+    const pin = f.beat([receipt(upload, uploaded)]);
+    f.task(pin, "park-remove");
     assert.equal(f.archiveBytes(), archive.archiveBytes);
   }
   const abort = f.post(machine, "park-abort", { id: randomUUID(), operationId: park.id });
   const task = f.task(f.beat([], "down"), "park-abort");
   assert.equal(task.generation, upload.generation);
   assert.equal(f.reserved().diskGiB, 10);
-  const finish = f.beat([receipt(task, { localStorageVerified: true, fenceReleased: true, uploadDisposition: disposition })], "down");
+  const finish = f.beat([receipt(task, { localStorageVerified: true, fenceReleased: true, uploadDisposition: disposition, assignmentSha256: "f".repeat(64) })], "down");
   assert.deepEqual(finish.coldStorage.acknowledged, accepted);
   assert.ok(finish.machines[0]?.coldStorageFence);
   assert.equal(f.status(machine, park.id).state, "aborted");
   assert.equal(f.status(machine, abort.id).state, "complete");
   assert.equal(f.archiveBytes(), 0);
+  refusal(() => f.post(machine, "park"), "conflict");
+  refusal(() => f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "host" }, operator), "conflict");
   assert.equal(f.store.read(db => db.prepare("SELECT count(*) AS n FROM cold_leaks").get()?.n), disposition === "tombstoned" ? 1 : 0);
   assert.deepEqual(f.beat([receipt(task, {}, "released")], "down").coldStorage.acknowledged, accepted);
   assert.equal(f.detail(machine).coldStorage, undefined);
@@ -271,7 +283,7 @@ test("restore abort releases disk only on staging proof and waits for release be
   const abort = f.post(machine, "restore-abort", { id: randomUUID(), operationId: restore.id });
   assert.equal(f.reserved().diskGiB, 10);
   const task = f.task(f.beat([], "down"), "restore-abort");
-  const finished = f.beat([receipt(task, { ...digest, stagingRemoved: true, nothingPublished: true })]);
+  const finished = f.beat([receipt(task, { ...digest, stagingRemoved: true, nothingPublished: true, assignmentSha256: "f".repeat(64) })]);
   assert.deepEqual(finished.coldStorage.acknowledged, accepted);
   assert.equal(finished.machines.length, 0);
   assert.equal(f.reserved().diskGiB, 0);
@@ -311,13 +323,17 @@ for (const race of ["publication receipt", "too-late failure"]) test(`restore pu
 for (const loss of ["host", "store"] as const) test(`administrator can abandon permanently lost ${loss}`, t => {
   const f = fixture(t), machine = f.add();
   f.beat(); f.park(machine);
-  const restore = f.post(machine, "restore"), task = f.task(f.beat(), "restore-publish");
-  if (loss === "host") f.tick(31); else f.beat([], "down");
+  let restore: ReturnType<typeof f.post> | undefined, task: ColdWorkTask | undefined;
+  if (loss === "host") {
+    restore = f.post(machine, "restore");
+    task = f.task(f.beat(), "restore-publish");
+    f.tick(31);
+  } else f.beat([], "down");
   const body = { id: randomUUID(), confirmMachineId: machine, loss };
   refusal(() => f.post(machine, "abandon", body), "forbidden", 403);
   const abandon = f.post(machine, "abandon", body, operator);
   assert.deepEqual(f.post(machine, "abandon", { loss, confirmMachineId: machine, id: body.id }, operator), abandon);
-  assert.equal(f.status(machine, restore.id).state, "abandoned");
+  if (restore) assert.equal(f.status(machine, restore.id).state, "abandoned");
   assert.equal(f.reserved().diskGiB, 0);
   assert.equal(f.archiveBytes(), 0);
   refusal(() => f.detail(machine), "not_found", 404);
@@ -325,23 +341,24 @@ for (const loss of ["host", "store"] as const) test(`administrator can abandon p
   assert.equal(event.data.hostReceipt, false);
   assert.equal(event.data.loss, loss);
   assert.equal(event.data.actorId, null);
-  const late = f.beat([receipt(task, published)]);
-  assert.deepEqual(late.coldStorage.acknowledged, [{ reportIndex: 0, status: "rejected", code: "cold_report_stale" }]);
+  const late = f.beat(task ? [receipt(task, published)] : []);
+  if (task) assert.deepEqual(late.coldStorage.acknowledged, [{ reportIndex: 0, status: "rejected", code: "cold_report_stale" }]);
   assert.equal(late.machines.length, 0);
 });
 
-test("heartbeats isolate invalid and stale reports and rotate bounded tasks", t => {
+test("heartbeats isolate invalid and stale reports and cap active work per host", t => {
   const f = fixture(t);
   f.beat();
-  for (let n = 0; n < 65; n++) f.post(f.add(), "park");
+  for (let n = 0; n < 64; n++) f.post(f.add(), "park");
+  const blocked = f.add(), id = randomUUID();
+  refusal(() => f.post(blocked, "park", { id }), "cold_storage_unavailable", 503);
+  assert.equal(f.detail(blocked).capabilities.park, false);
   const first = f.beat().coldStorage.tasks;
-  const second = f.beat().coldStorage.tasks;
   assert.equal(first.length, 64);
-  assert.equal(second.length, 64);
   assert.equal(new Set(first.map(task => task.machineId)).size, 64);
-  assert.equal(new Set([...first, ...second].map(task => task.machineId)).size, 65);
+  assert.ok(first.every(task => task.phase === "park-upload" && task.formatVersion === 1));
   const response = f.beat([
-    receipt(first[0]!, { ...uploaded, readBackVerified: false }),
+    receipt(first[0]!, { ...uploaded, archive: { ...archive, formatVersion: 2 } }),
     receipt(first[1]!, { ...uploaded, generation: 999 }),
     receipt(first[2]!, uploaded),
     receipt(first[3]!, uploaded),
@@ -356,4 +373,76 @@ test("heartbeats isolate invalid and stale reports and rotate bounded tasks", t 
   ]);
   assert.equal(f.detail(first[2]!.machineId).coldStorage.state, "parked");
   assert.equal(f.detail(first[3]!.machineId).coldStorage.state, "parking");
+  for (const index of [0, 3]) {
+    const work = first[index]!;
+    assert.equal(f.status(work.machineId, work.requestId).code, "cold_operation_uncertain");
+  }
+  assert.equal(f.status(first[1]!.machineId, first[1]!.requestId).state, "pending");
+  const remove = f.task(response, "park-remove");
+  f.beat([receipt(remove, removed)]);
+  assert.equal(f.post(blocked, "park", { id }).state, "pending");
+});
+
+for (const race of ["removal receipt", "too-late failure"]) test(`park removal wins abort via ${race}`, t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  const park = f.post(machine, "park");
+  const remove = f.task(f.beat([receipt(f.task(f.beat(), "park-upload"), uploaded)]), "park-remove");
+  const abort = f.post(machine, "park-abort", { id: randomUUID(), operationId: park.id });
+  if (race === "too-late failure") {
+    const abortTask = f.task(f.beat([], "down"), "park-abort");
+    assert.deepEqual(f.task(f.beat([receipt(abortTask, { code: "cold_abort_too_late" }, "blocked")]), "park-remove"), remove);
+  }
+  assert.deepEqual(f.beat([receipt(remove, removed)]).coldStorage.acknowledged, accepted);
+  assert.equal(f.status(machine, park.id).state, "complete");
+  assert.equal(f.status(machine, abort.id).state, "refused");
+  assert.equal(f.status(machine, abort.id).code, "cold_abort_too_late");
+  assert.equal(f.reserved().diskGiB, 0);
+});
+
+for (const disposition of ["tombstoned", "deleted"] as const) test(`store loss preserves local storage after archive ${disposition} proof`, t => {
+  const f = fixture(t), machine = f.add();
+  const abandon = () => f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "store" }, operator);
+  f.beat();
+  f.post(machine, "park");
+  refusal(abandon, "conflict");
+  const upload = f.task(f.beat(), "park-upload"), remove = f.task(f.beat([receipt(upload, uploaded)]), "park-remove");
+  refusal(abandon, "conflict");
+  f.beat([receipt(remove, removed)]);
+  const restore = f.post(machine, "restore"), publish = f.task(f.beat(), "restore-publish");
+  refusal(abandon, "conflict");
+  const publication = f.beat([receipt(publish, published)], disposition === "deleted" ? "ready" : "down");
+  const op = abandon();
+  assert.equal(op.state, "pending");
+  assert.equal(f.archiveBytes(), archive.archiveBytes);
+  const cleanup = f.task(disposition === "deleted" ? publication : f.beat([], "down"), "restore-delete");
+  assert.ok(cleanup.phase === "restore-delete");
+  assert.equal(cleanup.abandonId, disposition === "deleted" ? undefined : op.id);
+  const proof = disposition === "deleted" ? erased : { ...digest, archiveTombstoned: true };
+  assert.deepEqual(f.beat([receipt(cleanup, proof)], "down").coldStorage.acknowledged, accepted);
+  assert.equal(f.status(machine, op.id).state, "complete");
+  assert.equal(f.status(machine, restore.id).state, "complete");
+  assert.equal(f.archiveBytes(), 0);
+  assert.equal(f.reserved().diskGiB, 10);
+  const event = f.events().find(event => event.requestId === op.id && event.data.state === "complete");
+  if (disposition === "tombstoned") assert.match(event.data.possibleObjectPrefix, /canaveral-cold\/v1\/hosts\//);
+  else assert.equal(event.data.possibleObjectPrefix, null);
+  assert.equal(event.data.possibleLocalStorage, false);
+  refusal(() => f.post(machine, "park"), "conflict");
+  assert.deepEqual(f.beat([receipt(cleanup, {}, "released")], "down").coldStorage.acknowledged, accepted);
+  assert.equal(f.detail(machine).coldStorage, undefined);
+});
+
+test("host loss supersedes an archive-only abandon without claiming a host receipt", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  f.park(machine);
+  f.post(machine, "restore");
+  f.beat([receipt(f.task(f.beat(), "restore-publish"), published)], "down");
+  const pending = f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "store" }, operator);
+  const ended = f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "host" }, operator);
+  assert.equal(f.status(machine, pending.id).state, "abandoned");
+  assert.equal(ended.state, "complete");
+  assert.equal(f.events().find(event => event.requestId === ended.id).data.hostReceipt, false);
+  assert.equal(f.reserved().diskGiB, 0);
 });
