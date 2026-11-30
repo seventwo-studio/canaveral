@@ -583,6 +583,34 @@ test('the runner refuses a live view after a heartbeat delivers a recording whil
   await f.videoApi.close(f.machineId, recording.id);
 });
 
+test('an admitted recording still refuses a forgotten live capture with unproven cleanup', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const ready = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+  const connect = SessionConnection.connect;
+  t.mock.method(SessionConnection, 'connect', async (...args: Parameters<typeof connect>) => {
+    const channel = await connect(...args), receive = channel.receive.bind(channel);
+    if (args[1].startsWith('/v1/hosts/')) t.mock.method(channel, 'receive', async (seconds?: number) => {
+      const message = await receive(seconds);
+      ready.resolve();
+      await proceed.promise;
+      return message;
+    });
+    return channel;
+  });
+  const refused = assert.rejects(f.videoApi.connect(recording, { timeoutMs: 5000 }), { code: 'capture_cleanup_unproven' });
+  try {
+    await f.runner.poll(); await f.runner.step();
+    await ready.promise;
+    // Simulate a forgotten live attempt after recording admission. Its controller
+    // queues and in-memory hub entry are absent, but its stop is still unproven.
+    saveRecord(join(f.config.stateDir, 'work', 'live', `${randomUUID()}.json`),
+      { generation: randomUUID(), machineId: f.machineId, state: 'unknown', cleaned: false });
+  } finally { proceed.resolve(); }
+  await refused;
+  assert.equal(f.captures, 0);
+});
+
 for (const kind of ['live', 'video'] as const) {
   test(`an unlisted unproven ${kind} journal blocks native dispatch after runner restart`, { timeout: 15000 }, async t => {
     const f = await fixture(t), capture = { id: randomUUID(), generation: randomUUID(), machineId: f.machineId, state: 'unknown', cleaned: false };
