@@ -1545,9 +1545,10 @@ renew only while its picture is visible.
 - **One capture per device.** The first view of a device admits its live capture;
   later views join it and take no further slot or reservation. All viewers receive
   the same segments.
-- **Capture runs only while watched.** The runner starts the native capture when a
-  viewer with current authority is subscribed and stops it when the last one
-  leaves or loses authority. The capture session ends with its last view.
+- **Capture follows viewer authority.** A local subscription with current
+  authority is required to start a native epoch. The runner stops capture when
+  it observes that the last viewer left or lost authority. The capture session
+  ends with its last view.
 - **Bounds.** At most four views per device, sixteen per host and eight per
   creating credential (429 `live_view_limit`). At most one live capture per device.
   A live capture is one of the host's **four** video sessions, together with
@@ -1577,22 +1578,39 @@ cannot watch a device while it records.
 
 Upgrade the controller and hosts together to enable the dispatch and recording
 finish checks. Standalone capture remains available in either pairing with
-v0.7.1. A new runner uses the legacy readiness and finish protocol when the
-controller heartbeat does not advertise dispatch checks. A new controller
-allows the v0.7.1 finish sequence for recording sessions attached by a runner
-that has never reported capture journals. The new peer still enforces its
-per-device capture guard. If a runner that previously reported capture journals
+v0.7.1. A new runner paired with a v0.7.1 controller uses legacy broker readiness
+and finish. The controller has no newer dispatch authorization to check before
+the runner starts a source. The runner still enforces its local per-device
+guard, and capture capacity stays subject to the controller's cleanup receipt
+rules. A v0.7.1 controller can still end its oldest live capture when a
+recording needs capacity. A new controller allows the v0.7.1 finish sequence for recording sessions
+attached by a runner that has never reported capture journals, and enforces
+exclusion at admission. If a runner that previously reported capture journals
 is downgraded to v0.7.1, the new controller refuses capture with
 `capture_journal_uncertain` until recovery completes.
 
-A recording or new live capture receives 429 while all four host slots are
-held. An ended capture still holds its slot while cleanup is unproven. If all
-slots are held, wait for one to clear before requesting a new capture. For a
-second live capture of the same device, the
+The four slots are shared across the host and assigned first-come. There is no
+per-principal share. One principal can watch four devices and hold all four slots
+by renewing those views. A current controller never ends an existing live view
+to admit a recording, on either the same device or a different device. If all
+four slots are held, a request for another capture receives 429. Unproven
+cleanup keeps the slot until positive evidence or until an administrator
+abandons cleanup and the device's deletion completes. An active host recovery
+mark can also hold the reservation through deletion. For a second live capture
+of the same device, the
 `capture_cleanup_pending` and `capture_cleanup_unproven` codes still distinguish
 whether waiting for a receipt may help. When positive cleanup stays
 unavailable, an administrator can abandon the session to allow the machine's
 deletion. Abandonment alone never permits another capture on the same device.
+
+Before native dispatch on matching versions, the controller checks authority
+and the broker rechecks that an eligible pair from the original check is still
+open. A viewer can disconnect just after that recheck, before the runner sees
+the socket close. An Android recorder or iOS capture process can start in that
+window, including at a live epoch rollover or at recording start. The broker
+still checks authority on relay, and a closed pair cannot deliver further
+media. The runner stops when it observes the lost authority. The reservation
+remains held until the applicable cleanup rule settles it.
 
 ### Endings
 
@@ -1698,13 +1716,17 @@ by the recording path's rules. A wedged encoder never frees capacity.
   omit their journals, but any journal they report must agree with the recorded
   state. The controller acknowledges up to 256 reported terminal journals per
   heartbeat after positive cleanup. The runner removes them once their work
-  has drained. With v0.7.1, a successful cleanup receipt confirms retirement.
-  Unresolved journals stay on disk. An unattached offer can legitimately have no journal.
-  On runner restart, an attaching journal is recoverable if the controller never
-  accepted a host peer, or if the attachment required a dispatch check and the
-  controller never granted it. If dispatch was granted or the attached runner
-  could dispatch without a check, the journal and reservation remain held for
-  that device. A runner that
+  has drained. With v0.7.1, a successful cleanup receipt or durable proof of a
+  pre-claim refusal allows retirement once the work leaves the queue. The runner
+  retries saved, unacknowledged positive cleanup receipts for up to four
+  off-queue captures per heartbeat. A lost reply or an ambiguous attach failure
+  does not prove non-attachment.
+  Unresolved journals stay on disk. An unattached offer can have no journal.
+  On runner restart, an attaching or started journal is recoverable if the
+  controller never accepted a host peer, or if the attachment required a
+  dispatch check and the controller never granted it. When a grant exists or
+  the attached runner could dispatch without a check, the journal and reservation
+  stay held for that device. A runner that
   discovers a fault after receiving work reports it in a heartbeat without
   attaching the queued captures. The mark blocks recordings and live views across the host
   with non-retryable `capture_journal_uncertain`, even when the runner or
@@ -1719,7 +1741,7 @@ by the recording path's rules. A wedged encoder never frees capacity.
   reservation by itself. It records the runner's proof that capture never
   started or that it stopped. A saved `hostCleaned: true` receipt can repeat
   proof of encoder exit, and still needs separate proof that the recorder
-  stopped. A restored `started` journal for a held capture still triggers
+  stopped. A journal that contradicts recorded terminal evidence still triggers
   host-wide recovery. A valid journal that records unproven native stop
   keeps the device reserved under the ordinary cleanup rules. A valid encoder-only receipt is still eligible for
   independent stop proof when the host is clear. An orphaned live capture
