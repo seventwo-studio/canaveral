@@ -33,7 +33,7 @@ test("a view closed during preflight, recorder spawn, streaming or rollover leav
   let preflight: (() => Promise<void>) | undefined;
   let skipPreflight = false;
   let authorized: Parameters<typeof openVideo>[4];
-  t.mock.method(provider, "openVideo", (...[machine, image, folder, video, check, cleanupCheck]: Parameters<typeof openVideo>) => {
+  t.mock.method(provider, "openVideo", (...[machine, image, folder, video, check, cleanupCheck, beforeDispatch]: Parameters<typeof openVideo>) => {
     authorized = check;
     const pause = skipPreflight ? undefined : preflight;
     if (!skipPreflight) preflight = undefined;
@@ -42,7 +42,7 @@ test("a view closed during preflight, recorder spawn, streaming or rollover leav
     return openVideo(machine, image, folder, video, async () => {
       if (firstCheck) { firstCheck = false; await pause?.(); }
       return check();
-    }, cleanupCheck);
+    }, cleanupCheck, beforeDispatch);
   });
   const leave = async (viewer: Viewer, label: string, resume?: () => void): Promise<void> => {
     const capture = viewer.stream.view.captureId, segments = media(viewer).length, left = Date.now();
@@ -63,15 +63,15 @@ test("a view closed during preflight, recorder spawn, streaming or rollover leav
   // Hold the provider at its first authorization check or just after the fixture recorder spawns.
   for (const stage of ["preflight", "spawn", "rollover"] as const) {
     const gate = Promise.withResolvers<void>();
-    let reached = false;
-    const pause = async () => { reached = true; await gate.promise; };
+    const reached = Promise.withResolvers<void>();
+    const pause = async () => { reached.resolve(); await gate.promise; };
     const before = recorders().length, expectedStarts = before + (stage === "preflight" ? 0 : 1);
     skipPreflight = stage === "rollover";
     if (stage === "spawn") options.afterRecorderSpawn = pause;
     else preflight = pause;
     try {
       const viewer = await watch();
-      await until(() => reached, `${stage} fixture gate`);
+      await reached.promise;
       assert.equal(recorders().length, expectedStarts);
       assert.equal(recorders().slice(before).some(recorder => recorder.running), stage === "spawn");
       if (stage !== "rollover") assert.equal(media(viewer).length, 0);

@@ -9,10 +9,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startController } from "../../src/main.ts";
 import { startDashboard } from "../../src/dashboard.ts";
+import { LiveCaptureHub, LiveCaptureRefused } from "../../src/live-capture.ts";
 import { HostRunner } from "../../src/host.ts";
 import { SessionConnection } from "../../src/control/sessions.ts";
 import { saveRecord } from "../../src/runtime-process.ts";
-import type { HostConfig } from "../../src/host.ts";
+import type { HostConfig, HostWorkContext } from "../../src/host.ts";
 import { MobileProvider, markCaptureNotRunning } from "../../src/providers/mobile.ts";
 import type { Authorized, NativePipe, RecordValue } from "../../src/providers/mobile.ts";
 import { MachineLiveClient, MobileVideoClient } from "../../src/video-sdk.ts";
@@ -467,9 +468,46 @@ test("a runner that stops proves its running capture clean first, and a view tha
   const viewer = await f.watch(owner.session, watched);
   await until(() => media(viewer.got).length >= 3, "live segments");
   const capture = viewer.stream.view.captureId;
-  // The runner begins to stop, and a view of another device arrives while it does.
-  const stopping = f.runner.close(), late = await live.create(other, { id: randomUUID() });
-  await stopping;
+  const id = randomUUID();
+  const dispatched = Promise.withResolvers<void>(), hubClosing = Promise.withResolvers<void>(), lateDone = Promise.withResolvers<void>();
+  const runner = f.runner as unknown as { launch(key: string, authorized: () => boolean, work: (context: HostWorkContext) => Promise<void>): void };
+  const launch = runner.launch.bind(runner);
+  t.mock.method(runner, "launch", (key: string, authorized: () => boolean, work: (context: HostWorkContext) => Promise<void>) => {
+    if (key !== `live:${id}`) return launch(key, authorized, work);
+    launch(key, authorized, async context => {
+      dispatched.resolve();
+      await hubClosing.promise;
+      try { await work(context); } finally { lateDone.resolve(); }
+    });
+  });
+  const close = LiveCaptureHub.prototype.close;
+  t.mock.method(LiveCaptureHub.prototype, "close", async function (this: LiveCaptureHub) {
+    const closing = close.call(this);
+    hubClosing.resolve();
+    await Promise.all([closing, lateDone.promise]);
+  });
+  let unjournaled = false, attachmentAttempts = 0;
+  const acquire = LiveCaptureHub.prototype.acquire;
+  t.mock.method(LiveCaptureHub.prototype, "acquire", function (this: LiveCaptureHub, ...args: Parameters<typeof acquire>) {
+    try { return acquire.apply(this, args); }
+    catch (error) {
+      if (args[0].machineId === other) unjournaled = error instanceof LiveCaptureRefused && !error.journaled;
+      throw error;
+    }
+  });
+  const connect = SessionConnection.connect;
+  t.mock.method(SessionConnection, "connect", (...args: Parameters<typeof connect>) => {
+    if (args[1].includes(`/live-views/${id}/`)) { attachmentAttempts++; throw new Error("Unexpected late attachment"); }
+    return connect(...args);
+  });
+  let late;
+  try {
+    late = await live.create(other, { id });
+    await dispatched.promise;
+    await f.runner.close();
+  } finally { hubClosing.resolve(); lateDone.resolve(); }
+  assert.equal(unjournaled, true, "the dispatched view reached the stopped hub without a journal");
+  assert.equal(attachmentAttempts, 0);
   await viewer.got.done;
   // Its viewer is told by the host, in-band, that the capture is ending.
   assert.deepEqual(viewer.stream.ended, { reason: "capture_ended", source: "host" });
