@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { ServiceError } from "../errors.ts";
-import { COLD_MANIFEST_BYTES, coldStorageErrors } from "./contracts.ts";
+import { COLD_MANIFEST_BYTES, coldStorageErrors, parseColdStoreKey } from "./contracts.ts";
 import type { ColdObjectPut, ColdObjectRange } from "./contracts.ts";
 
 export const markerKey = ".canaveral-cold-store.json";
@@ -27,9 +27,9 @@ export function mapStoreError(error: unknown, fallback: "unavailable" | "uncerta
 }
 
 export function validKey(key: string): boolean {
-  return typeof key === "string" && key.length <= 1024 && key.split("/").every(part =>
-    /^[A-Za-z0-9._-]{1,255}$/.test(part) && part !== "." && part !== ".." && !part.endsWith(".") &&
-    !part.startsWith(tempPrefix)) && key !== markerKey;
+  try {
+    return parseColdStoreKey(key) !== markerKey && !key.split("/").some(part => part.startsWith(tempPrefix));
+  } catch { return false; }
 }
 
 export function checkKey(key: string): void {
@@ -109,12 +109,14 @@ export async function digest(body: AsyncIterable<Uint8Array>): Promise<string> {
   return hash.digest("hex");
 }
 
-export async function readSmallFile(path: string, limit: number, privateFile = false): Promise<Buffer> {
+export async function readSmallFile(path: string, limit: number, policy?: "private" | "ca"): Promise<Buffer> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || (privateFile &&
-      (stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o600))) {
+    const uid = process.getuid?.();
+    if (!stat.isFile() || (policy !== "ca" && stat.nlink !== 1) ||
+        (policy === "private" && (stat.uid !== uid || (stat.mode & 0o7777) !== 0o600)) ||
+        (policy === "ca" && ((stat.uid !== uid && stat.uid !== 0) || (stat.mode & 0o022) !== 0))) {
       throw storeError("unavailable", "Cold storage metadata file has unsafe attributes.");
     }
     const buffer = Buffer.alloc(limit + 1);

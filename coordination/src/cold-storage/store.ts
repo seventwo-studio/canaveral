@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parseColdStoreConfig } from "./contracts.ts";
 import type { ColdStore, ColdStoreConfig } from "./contracts.ts";
 import { DirectoryColdStore } from "./directory-store.ts";
+import type { ProbeStore } from "./directory-store.ts";
 import { S3ColdStore } from "./s3-store.ts";
 import { digest, mapStoreError, storeError, syncColdDirectory, uuidPattern } from "./store-common.ts";
 
@@ -16,7 +17,7 @@ export interface ColdStoreContext {
   sameDevice?: (root: bigint, working: bigint) => boolean;
 }
 
-async function probe(store: ColdStore, context: ColdStoreContext, signal?: AbortSignal): Promise<void> {
+async function probe(store: ProbeStore, context: ColdStoreContext, signal?: AbortSignal): Promise<void> {
   const { hostId, stateDirectory } = context;
   const prefix = `canaveral-cold/v1/probes/${hostId}/`;
   const journalPrefix = `cold-probe-${store.storeId}-${hostId}-`;
@@ -52,21 +53,22 @@ async function probe(store: ColdStore, context: ColdStoreContext, signal?: Abort
   await cleanup(id);
 }
 
-export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<ColdStore> {
+export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<ColdStore & { close?: () => Promise<void> }> {
   try {
     config = parseColdStoreConfig(config);
     context = { ...context };
     if (!uuidPattern.test(context.hostId)) throw storeError("unavailable", "Invalid cold storage probe host.");
-    let store: ColdStore;
+    if (config.kind === "directory") {
+      return await DirectoryColdStore.open(config, context.workingStorage, context.stateDirectory,
+        (store, signal) => probe(store, context, signal), context.sameDevice);
+    }
     let pending = Promise.resolve();
     const preflight: ColdStore["preflight"] = signal => {
       const next = pending.then(() => probe(store, context, signal)).catch(error => { throw mapStoreError(error); });
       pending = next.catch(() => {});
       return next;
     };
-    store = config.kind === "directory"
-      ? await DirectoryColdStore.open(config, context.workingStorage, context.stateDirectory, preflight, context.sameDevice)
-      : new S3ColdStore(config, preflight);
+    const store = new S3ColdStore(config, preflight);
     return store;
   } catch (error) { throw mapStoreError(error); }
 }

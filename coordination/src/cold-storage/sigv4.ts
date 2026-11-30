@@ -8,9 +8,12 @@ function encode(value: string): string {
 }
 
 export function s3RequestTarget(path: string, query: Record<string, string> = {}): { path: string; query: string } {
+  const pairs = Object.entries(query).map(([name, value]) => [encode(name), encode(value)] as const);
+  pairs.sort(([nameA, valueA], [nameB, valueB]) =>
+    nameA < nameB ? -1 : nameA > nameB ? 1 : valueA < valueB ? -1 : valueA > valueB ? 1 : 0);
   return {
     path: path.split("/").map(encode).join("/"),
-    query: Object.entries(query).map(([name, value]) => `${encode(name)}=${encode(value)}`).sort().join("&"),
+    query: pairs.map(([name, value]) => `${name}=${value}`).join("&"),
   };
 }
 

@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request } from "node:https";
 import { isIP } from "node:net";
@@ -13,7 +12,8 @@ import {
 } from "./store-common.ts";
 
 type Config = Extract<ColdStoreConfig, { kind: "s3" }>;
-const requestTimeoutMs = 60_000;
+const idleTimeoutMs = 30_000;
+const overallTimeoutMs = 30 * 60_000;
 const identityTtlMs = 30_000;
 
 function lengthHeader(response: IncomingMessage): number {
@@ -71,7 +71,7 @@ export class S3ColdStore implements ColdStore {
     this.storeId = config.storeId;
     this.origin = new URL(config.endpoint);
     if (this.origin.protocol !== "https:" || !config.pathStyle &&
-        isIP(this.origin.hostname.replace(/^\[|\]$/g, ""))) {
+        (config.bucket.includes(".") || isIP(this.origin.hostname.replace(/^\[|\]$/g, "")))) {
       throw storeError("unavailable", "Invalid cold storage HTTPS endpoint.");
     }
     if (!config.pathStyle) this.origin.hostname = `${config.bucket}.${this.origin.hostname}`;
@@ -105,17 +105,17 @@ export class S3ColdStore implements ColdStore {
   private async send(method: string, key: string, signal?: AbortSignal, options: {
     query?: Record<string, string>; headers?: Record<string, string>; put?: ColdObjectPut;
   } = {}): Promise<IncomingMessage> {
-    const timeout = AbortSignal.timeout(requestTimeoutMs);
+    const timeout = AbortSignal.timeout(overallTimeoutMs);
     const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
     deadline.throwIfAborted();
     let credentials;
     let ca;
     try {
-      credentials = parseColdS3Credentials(JSON.parse(await readSmallFile(this.config.credentialsFile, 32 * 1024, true).then(
+      credentials = parseColdS3Credentials(JSON.parse(await readSmallFile(this.config.credentialsFile, 32 * 1024, "private").then(
         bytes => new TextDecoder("utf-8", { fatal: true }).decode(bytes))));
       // Credential IDs appear in a delimited Authorization field and cannot contain its separators.
       if (/[,/=]/.test(credentials.accessKeyId)) throw new Error();
-      if (this.config.caFile) ca = [...getCACertificates("default"), await readFile(this.config.caFile, { signal: deadline })];
+      if (this.config.caFile) ca = [...getCACertificates("default"), await readSmallFile(this.config.caFile, 1024 * 1024, "ca")];
     } catch { throw storeError("unavailable", "Cannot read cold storage credentials or CA configuration."); }
     deadline.throwIfAborted();
     const target = s3RequestTarget(key ? `${this.bucketPath}/${this.namespace}${key}` :
@@ -132,6 +132,12 @@ export class S3ColdStore implements ColdStore {
       method, path: target.path + (target.query ? "?" + target.query : ""), headers: { ...headers, authorization },
       ...(ca ? { ca } : {}), signal: deadline, rejectUnauthorized: true, agent: false,
     });
+    const timedOut = () => req.destroy(new Error("Cold storage HTTPS connection was idle."));
+    const connectTimer = setTimeout(timedOut, idleTimeoutMs);
+    connectTimer.unref();
+    req.once("socket", socket => socket.once("secureConnect", () => clearTimeout(connectTimer)));
+    req.once("close", () => clearTimeout(connectTimer));
+    req.setTimeout(idleTimeoutMs, timedOut);
     const sending = new AbortController();
     let response: IncomingMessage | undefined;
     const received = new Promise<IncomingMessage>((resolve, reject) => {
@@ -207,21 +213,28 @@ export class S3ColdStore implements ColdStore {
     }
   }
 
-  private async *readBody(response: IncomingMessage, bytes: number, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
-    try {
-      signal?.throwIfAborted();
-      let count = 0;
-      for await (const chunk of response) {
-        count += chunk.length;
-        if (count > bytes) throw storeError("integrity", "Cold storage response exceeded its declared length.");
-        yield chunk;
-      }
-      signal?.throwIfAborted();
-      if (!response.complete || count !== bytes) throw storeError("integrity", "Truncated cold storage object.");
-    } catch (error) {
-      this.invalidate();
-      throw mapStoreError(error);
-    } finally { response.destroy(); }
+  private readBody(response: IncomingMessage, bytes: number, signal?: AbortSignal): AsyncIterable<Uint8Array> {
+    const abandoned = setTimeout(() => response.destroy(new Error("Cold storage response body was abandoned.")), idleTimeoutMs);
+    abandoned.unref();
+    response.once("close", () => clearTimeout(abandoned));
+    const store = this;
+    return (async function* () {
+      try {
+        clearTimeout(abandoned);
+        signal?.throwIfAborted();
+        let count = 0;
+        for await (const chunk of response) {
+          count += chunk.length;
+          if (count > bytes) throw storeError("integrity", "Cold storage response exceeded its declared length.");
+          yield chunk;
+        }
+        signal?.throwIfAborted();
+        if (!response.complete || count !== bytes) throw storeError("integrity", "Truncated cold storage object.");
+      } catch (error) {
+        store.invalidate();
+        throw mapStoreError(error);
+      } finally { response.destroy(); }
+    })();
   }
 
   async get(key: string, range?: ColdObjectRange, signal?: AbortSignal): Promise<ColdObjectRead | null> {
@@ -271,7 +284,7 @@ export class S3ColdStore implements ColdStore {
     this.checkLength(key);
     checkPut(value);
     return this.run(async () => {
-      const operation = AbortSignal.timeout(requestTimeoutMs);
+      const operation = AbortSignal.timeout(overallTimeoutMs);
       const deadline = signal ? AbortSignal.any([signal, operation]) : operation;
       await this.verifyIdentity(deadline);
       if (await this.compare(key, value, deadline)) {
@@ -286,14 +299,12 @@ export class S3ColdStore implements ColdStore {
       } catch (error) {
         if (codeIs(error, "cold_archive_integrity")) {
           // Reconcile independently of the aborted PUT connection.
+          const inspection = new AbortController();
           try {
-            await this.verifyIdentity(undefined, true);
-            const existing = await this.read(key);
-            if (existing) {
-              const hash = await digest(existing.body);
-              if (existing.bytes !== value.bytes || hash !== value.sha256) await this.delete(key);
-            }
-          } catch { throw storeError("uncertain", "Cannot reconcile a mismatched cold storage upload."); }
+            await this.verifyIdentity(inspection.signal, true);
+            if (await this.read(key, undefined, inspection.signal)) throw new Error();
+          } catch { throw storeError("uncertain", "Cannot confirm absence after a mismatched cold storage upload."); }
+          finally { inspection.abort(); }
         }
         throw error;
       }
@@ -311,6 +322,9 @@ export class S3ColdStore implements ColdStore {
       await smallResponse(response, 0).catch(() => {
         throw storeError("uncertain", "Cold storage did not complete the upload response.");
       });
+      if (!(await this.compare(key, value, deadline))) {
+        throw storeError("uncertain", "Cold storage object was missing after upload.");
+      }
     }, true);
   }
 
@@ -320,14 +334,18 @@ export class S3ColdStore implements ColdStore {
     return this.run(async () => {
       await this.verifyIdentity(signal, true);
       const response = await this.send("DELETE", key, signal);
-      if (response.statusCode !== 204) {
-        response.destroy();
-        throw storeError("uncertain", "Cold storage did not confirm deletion.");
-      }
       try {
-        await smallResponse(response, 0);
-        if (await this.head(key, signal) === null) return;
+        if (response.statusCode === 404 &&
+            s3ErrorCode(await smallResponse(response, 16 * 1024)) === "NoSuchKey") {
+          await this.verifyIdentity(signal, true);
+          return;
+        }
+        if (response.statusCode === 204) {
+          await smallResponse(response, 0);
+          if (await this.head(key, signal) === null) return;
+        }
       } catch { /* The deletion still needs reconciliation. */ }
+      finally { response.destroy(); }
       throw storeError("uncertain", "Cannot confirm cold storage deletion.");
     }, true);
   }
@@ -339,7 +357,7 @@ export class S3ColdStore implements ColdStore {
     return this.run(async () => {
       await this.verifyIdentity(signal);
       const query: Record<string, string> = {
-        "list-type": "2", "encoding-type": "url", "max-keys": String(pageSize), prefix: this.namespace + prefix,
+        "list-type": "2", "max-keys": String(pageSize), prefix: this.namespace + prefix,
       };
       if (cursor) query["continuation-token"] = cursor;
       const response = await this.send("GET", "", signal, { query });

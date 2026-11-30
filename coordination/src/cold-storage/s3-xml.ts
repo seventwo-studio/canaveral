@@ -29,9 +29,22 @@ function textValue(raw: string): string {
 }
 
 function parseXml(body: Buffer): Element {
-  let source = new TextDecoder("utf-8", { fatal: true }).decode(body).trim();
-  source = source.replace(/^<\?xml version="1\.0"(?: encoding="UTF-8")?\?>\s*/i, "");
+  let source = new TextDecoder("utf-8", { fatal: true }).decode(body);
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/.test(source) || source.includes("]]>")) invalid();
+  source = source.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  const declaration = /^<\?xml((?:\s+[A-Za-z][A-Za-z0-9_-]*\s*=\s*(?:"[^"<>]*"|'[^'<>]*'))+)\s*\?>/.exec(source);
+  if (declaration) {
+    const attributes = new Map<string, string>();
+    for (const [, name, doubleQuoted, singleQuoted] of declaration[1]!.matchAll(
+      /([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(?:"([^"<>]*)"|'([^'<>]*)')/g)) {
+      const value = doubleQuoted ?? singleQuoted;
+      if (!name || value === undefined || attributes.has(name)) invalid();
+      attributes.set(name, value);
+    }
+    if (attributes.get("version") !== "1.0" || (attributes.get("encoding") ?? "UTF-8").toUpperCase() !== "UTF-8" ||
+        (attributes.has("standalone") && !["yes", "no"].includes(attributes.get("standalone")!))) invalid();
+    source = source.slice(declaration[0].length).trimStart();
+  }
   const tokens = /<\/?[A-Za-z][A-Za-z0-9]*(?: xmlns="http:\/\/s3\.amazonaws\.com\/doc\/2006-03-01\/")?\s*\/?>|[^<]+/gy;
   const stack: Element[] = [];
   let root: Element | undefined;
@@ -81,14 +94,13 @@ export function s3ErrorCode(body: Buffer): string {
 export function parseS3Page(body: Buffer, bucket: string, namespace: string, prefix: string, cursor?: string): ColdObjectPage {
   const root = parseXml(body);
   if (root.name !== "ListBucketResult") invalid();
-  const values = fields(root, ["Name", "Prefix", "EncodingType", "KeyCount", "MaxKeys", "IsTruncated",
+  const values = fields(root, ["Name", "Prefix", "KeyCount", "MaxKeys", "IsTruncated",
     "ContinuationToken", "NextContinuationToken", "StartAfter", "Delimiter"], ["Contents"]);
   const contents = root.children.filter(child => child.name === "Contents");
   const next = values.get("NextContinuationToken");
   const truncated = values.get("IsTruncated");
-  if (values.get("Name") !== bucket || values.get("EncodingType") !== "url" ||
-      decodeURIComponent(values.get("Prefix") ?? "%") !== namespace + prefix ||
-      values.get("MaxKeys") !== String(pageSize) || values.get("KeyCount") !== String(contents.length) ||
+  if (values.get("Name") !== bucket || values.get("Prefix") !== namespace + prefix ||
+      values.get("MaxKeys") !== String(pageSize) || (values.has("KeyCount") && values.get("KeyCount") !== String(contents.length)) ||
       contents.length > pageSize || (truncated !== "true" && truncated !== "false") ||
       (truncated === "true" ? !next || !contents.length || next.length > 4096 || next === cursor : next !== undefined) ||
       values.has("StartAfter") || (values.get("Delimiter") ?? "") !== "" ||
@@ -100,8 +112,8 @@ export function parseS3Page(body: Buffer, bucket: string, namespace: string, pre
     if (owners.length > 1 || owners[0] && !fields(owners[0], ["ID", "DisplayName"]).get("ID")) invalid();
     const size = data.get("Size");
     if (!size || !/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) invalid();
-    const fullKey = decodeURIComponent(data.get("Key") ?? "%");
-    if (!fullKey.startsWith(namespace + prefix)) invalid();
+    const fullKey = data.get("Key");
+    if (!fullKey?.startsWith(namespace + prefix)) invalid();
     const key = fullKey.slice(namespace.length);
     if ((key !== markerKey && !validKey(key)) || keys.has(key)) invalid();
     keys.add(key);
