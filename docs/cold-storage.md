@@ -12,9 +12,13 @@ Version 1 applies to persistent Linux VMs using the Apple provider, including
 account-owned and unowned administrative machines. It excludes leases and
 lease members, warm devices, unresolved deletion or power-off, and machines with
 an open capture, display or terminal session. Capture, access and launch gates
-exclude new work before the host starts a park. No cold-storage operation in
-this contract has run on real hardware. This change specifies the interfaces and
-tests their validation only.
+exclude new work before the host starts a park.
+
+One native trial has run: park, restore, park abort and parked delete of one
+Apple Linux desktop against a directory store. See the
+[trial record](../coordination/native-acceptance/cold-storage-apple-linux.md).
+No S3 server has been used, and no crash recovery, restore abort or abandon
+has run on real hardware. Those have fixture coverage only.
 
 ## Host configuration and capability
 
@@ -861,8 +865,8 @@ upgrade must preserve
 unresolved state, journals and pins.
 
 Once a format ships, later readers must read every shipped version and test
-against a committed complete fixture archive for each version. The current
-contract fixture exercises manifest validation. Reading bytes from an earlier
+against a committed complete fixture archive for each version. The reader
+tests restore the version 1 archive in `fixtures/cold-storage/v1`. Reading bytes from an earlier
 version does not guarantee that the guest still boots.
 
 Version 1 excludes cross-host restore, Android devices, iOS simulators,

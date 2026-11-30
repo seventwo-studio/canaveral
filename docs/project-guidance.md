@@ -15,7 +15,7 @@ interpreter dependency to the controller, host or SDK; see
 - [android transfer](android-transfer.md)
 - [applications](applications.md)
 - [client recovery](client-recovery.md)
-- [cold storage](cold-storage.md) (contract for parked Apple Linux VMs; native acceptance pending)
+- [cold storage](cold-storage.md) (park, restore and delete stopped Apple Linux VMs in an S3-compatible or directory store; one native trial with a directory store, no S3 server qualified)
 - [real browser API and agent-runtime forwarding](browser-api.md)
 - [consumer api](consumer-api.md)
 - [TypeScript consumer SDK](consumer-sdk.md)
