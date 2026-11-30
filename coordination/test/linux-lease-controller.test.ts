@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { openLiveStateDb } from "./live-state-db.ts";
 import { ConsumerClient, ConsumerServiceError, LeaseClient } from "../src/consumer-client.ts";
 import type { AcquireRequest, Lease } from "../src/consumer-client.ts";
 
@@ -158,7 +159,7 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
   const inspectDomain = async (id: string) => (await ok(get(`/v1/resource-domains/${id}`, admin))) as { reserved: { cpu: number }; reservations: number };
   const acquire = (extra: Partial<AcquireRequest> = {}): AcquireRequest => ({ id: randomUUID(), templateId: IMAGE.id, templateRevision: IMAGE.revision, arch: "amd64", ...extra });
   function rows(sql: string): Body[] {
-    const db = new DatabaseSync(statePath, { timeout: 15000 });
+    const db = openLiveStateDb(statePath);
     try { return db.prepare(sql).all().map(row => ({ ...row })) as Body[]; } finally { db.close(); }
   }
   await ok(post("/v1/linux-lease-images", IMAGE, admin));
