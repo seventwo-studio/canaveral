@@ -82,6 +82,7 @@ test.each(["android", "ios"])(
       <MachineControl machine={device} onClose={() => {}} />,
     );
     expect(screen.queryByRole("button", { name: "Desktop" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Inspect" })).toBeTruthy();
     rendered.rerender(
       <MachineControl
         machine={{
