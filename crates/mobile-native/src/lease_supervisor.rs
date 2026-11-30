@@ -32,7 +32,9 @@
 //! stopping tree members, so a boot that completes late is still shut down here. The
 //! result is recorded as `treeAbsent` beside `groupAbsent`. A tree that was never
 //! observed is reported as unproven. Native acceptance of that proof is open.
-use crate::simulator_tree::{bounded, inventory, is_root, signal, Halt, Process, Tree};
+use crate::simulator_tree::{
+    bounded, inventory, is_root, signal, Halt, Process, Tree, INVENTORY_LIMIT,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -44,6 +46,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -56,7 +59,7 @@ const STOPPED: &str = "lease-stopped.json";
 const LOCK: &str = "lease-supervisor.lock";
 /// Simulator tree members recorded while their parents were alive.
 const TREE: &str = "lease-tree.json";
-/// A save or teardown can leave the last committed tree incomplete for recovery.
+/// Until teardown proves absence, the last committed tree is incomplete for recovery.
 const TREE_PENDING: &str = "lease-tree.pending";
 /// The private device set is always this directory of the assignment's storage.
 const DEVICE_SET: &str = "device-set";
@@ -78,10 +81,12 @@ const SETTLE_SAMPLES: u32 = 5;
 const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
 /// A boot that CoreSimulator accepted but whose `launchd_sim` never appears in the
 /// process table within this window ends the lease: its stop could not be proven.
-const START_WINDOW: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+const START_WINDOW: Duration = Duration::from_secs(30);
 /// The sampling thread's interval, before and after the tree was first observed.
 const FAST_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+/// Allow one full inventory, its interval, and time to publish the result.
+const SAMPLE_STALE: Duration = Duration::from_secs(15);
 /// Inventories taken to stop every member before the kill, in one forced pass.
 const FREEZE_PASSES: usize = 8;
 /// Exit status that proves no emulator was spawned. Any other status is not that proof.
@@ -499,13 +504,21 @@ pub struct Simulator {
     environment: Vec<(String, String)>,
     cwd: PathBuf,
     log: Option<File>,
-    /// Shared by the sampler and the stop path to serialize durable tree records.
+    /// Latest in-memory record. The sampler never holds this lock during disk I/O.
     tree: Arc<Mutex<RecordedTree>>,
     /// What the sampling thread last observed. The supervision loop only reads it.
     sampled: Arc<Mutex<Sampled>>,
     #[cfg(test)]
-    watching: Option<std::sync::mpsc::Sender<tests::WatchProgress>>,
-    /// Set when the stop begins: from then on only the stopping thread takes inventories.
+    watching: Option<mpsc::Sender<tests::WatchProgress>>,
+    #[cfg(test)]
+    startup_elapsed: Box<dyn Fn(Instant) -> Duration + Send>,
+    #[cfg(test)]
+    watch_tick: Option<Box<dyn Fn() + Send>>,
+    #[cfg(test)]
+    group_stopped: Option<Box<dyn Fn() + Send>>,
+    #[cfg(test)]
+    handoff_limit: Duration,
+    /// Set when the stop begins so the sampler finishes without starting another inventory.
     halted: Arc<AtomicBool>,
     inventory: Arc<dyn Fn() -> Result<Vec<Process>> + Send + Sync>,
     /// The exit status of `simctl boot`, when it returned one.
@@ -517,14 +530,14 @@ pub struct Simulator {
 
 #[derive(Clone, Copy, Default)]
 struct Sampled {
-    /// Inventories whose tree changes have been saved.
-    samples: u64,
+    /// When the last inventory finished and its changes were saved.
+    progress: Option<Instant>,
     /// A committed inventory no longer contained the previously observed root.
     root_disappeared: bool,
     /// The device's own `launchd_sim` was observed, even if that first save is pending.
     observed: bool,
-    /// The tree record could not be saved. It ends the lease.
-    failed: bool,
+    /// A sampler error ends the lease.
+    failure: Option<&'static str>,
 }
 
 /// What the simulator stop established.
@@ -540,6 +553,7 @@ struct TreeStop {
     settled: f64,
 }
 
+#[derive(Clone)]
 struct RecordedTree {
     tree: Tree,
     /// Keeps a failed save eligible for another write, even with an identical inventory.
@@ -559,26 +573,19 @@ impl RecordedTree {
         }
         !self.dirty
     }
-
-    fn record_stopping(&mut self, dir: &Path, identity: &Value, processes: &[Process]) {
-        self.observe(processes);
-        // Keep identifying and stopping known members. A failed save leaves the tree
-        // dirty and the recovery marker stays in place until the evidence is committed.
-        self.persist(dir, identity);
-    }
 }
 
 fn mark_tree_pending(dir: &Path) -> Result<()> {
-    match OpenOptions::new()
+    #[cfg(test)]
+    if tests::MARKER_WRITES_BLOCKED.lock().unwrap().contains(dir) {
+        return Err("Fixture marker write failed".into());
+    }
+    OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join(TREE_PENDING))
-    {
-        Ok(_) => (),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(error) => return Err(error.into()),
-    }
+        .open(dir.join(TREE_PENDING))?
+        .sync_all()?;
     File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -642,6 +649,14 @@ impl Simulator {
             sampled: Arc::new(Mutex::new(Sampled::default())),
             #[cfg(test)]
             watching: None,
+            #[cfg(test)]
+            startup_elapsed: Box::new(|booted| booted.elapsed()),
+            #[cfg(test)]
+            watch_tick: None,
+            #[cfg(test)]
+            group_stopped: None,
+            #[cfg(test)]
+            handoff_limit: INVENTORY_LIMIT,
             halted: Arc::new(AtomicBool::new(false)),
             inventory: Arc::new(inventory),
             boot: None,
@@ -718,78 +733,121 @@ impl Simulator {
             && (self.inventory)()
                 .is_ok_and(|processes| self.tree().tree.alive(&processes, None).is_empty())
     }
-    /// Starts the sampling thread. It takes the inventories, so the supervision loop never
-    /// waits for one: a stalled inventory cannot delay a deadline, fence or signal check.
-    /// Until the device's own `launchd_sim` has been seen it samples every 250 ms, then
-    /// every 2 s. A thread that cannot be started only loses the samples before the stop.
-    fn sample(&self, dir: &Path, identity: &Value) {
+    /// Collects inventories and saves them without blocking the watch. Once halted,
+    /// the sampler finishes any inventory it already started and transfers ownership.
+    fn sample(&self, dir: &Path, identity: &Value) -> io::Result<mpsc::Receiver<bool>> {
         let (dir, identity) = (dir.to_owned(), identity.clone());
         let (sampled, halted) = (Arc::clone(&self.sampled), Arc::clone(&self.halted));
         let (tree, inventory) = (Arc::clone(&self.tree), Arc::clone(&self.inventory));
-        let _ = std::thread::Builder::new().spawn(move || {
+        let mut record = self.tree().clone();
+        let (finished, handoff) = mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let mut complete = true;
             while !halted.load(Ordering::SeqCst) {
-                let mut pause = FAST_SAMPLE_INTERVAL;
-                if let Ok(processes) = inventory() {
-                    let mut tree = tree.lock().unwrap_or_else(PoisonError::into_inner);
-                    if halted.load(Ordering::SeqCst) {
+                let Ok(processes) = inventory() else {
+                    sampled
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .failure = Some("inventory");
+                    complete = false;
+                    break;
+                };
+                record.observe(&processes);
+                let latest = record.clone();
+                *tree.lock().unwrap_or_else(PoisonError::into_inner) = latest;
+                let observed = record.tree.observed;
+                {
+                    let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(test)]
+                    if observed && !sampled.observed {
+                        tests::before_sighting_publication(&dir);
+                    }
+                    sampled.observed = observed;
+                }
+                let rooted = processes
+                    .iter()
+                    .any(|p| !p.zombie && is_root(&p.command, &record.tree.device));
+                let saved = record.persist(&dir, &identity);
+                tree.lock().unwrap_or_else(PoisonError::into_inner).dirty = record.dirty;
+                {
+                    let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !saved {
+                        sampled.failure = Some("record");
                         break;
                     }
-                    let observed = {
-                        let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                        tree.observe(&processes);
-                        let observed = tree.tree.observed;
-                        #[cfg(test)]
-                        if observed && !sampled.observed {
-                            tests::before_sighting_publication(&dir);
-                        }
-                        sampled.observed = observed;
-                        observed
-                    };
-                    let rooted = processes
-                        .iter()
-                        .any(|p| !p.zombie && is_root(&p.command, &tree.tree.device));
-                    let saved = !tree.dirty
-                        || (mark_tree_pending(&dir).is_ok()
-                            && tree.persist(&dir, &identity)
-                            && std::fs::remove_file(dir.join(TREE_PENDING)).is_ok());
-                    {
-                        let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                        if !saved {
-                            sampled.failed = true;
-                        } else {
-                            // Recovery needs the saved members before an exit can trigger teardown.
-                            sampled.samples += 1;
-                            sampled.root_disappeared = observed && !rooted;
-                        }
-                    }
-                    if observed {
-                        pause = SAMPLE_INTERVAL;
-                    }
+                    sampled.progress = Some(Instant::now());
+                    sampled.root_disappeared = observed && !rooted;
                 }
+                let pause = if observed {
+                    SAMPLE_INTERVAL
+                } else {
+                    FAST_SAMPLE_INTERVAL
+                };
                 let until = Instant::now() + pause;
                 while Instant::now() < until && !halted.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-        });
+            let _ = finished.send(complete);
+        })?;
+        Ok(handoff)
     }
-    /// After publishing the fence, drain any in-progress sample before signalling the
-    /// companion. The sampler checks halted under the same lock before touching the tree.
-    fn begin_stop(&self, dir: &Path) {
-        self.halted.store(true, Ordering::SeqCst);
-        drop(self.tree());
-        // The companion's absence can let recovery proceed. Keep the hold until the
-        // marker is durable, then leave it in place throughout teardown.
-        while mark_tree_pending(dir).is_err() {
-            std::thread::sleep(SHUTDOWN_RETRY);
+
+    fn check_sampler(
+        &self,
+        last_progress: &mut Instant,
+    ) -> std::result::Result<Option<Sampled>, &'static str> {
+        let sampled = self.sampled();
+        if let Some(sampled) = sampled {
+            if let Some(reason) = sampled.failure {
+                return Err(reason);
+            }
+            if let Some(progress) = sampled.progress {
+                *last_progress = progress;
+            }
         }
+        if last_progress.elapsed() >= SAMPLE_STALE {
+            return Err("inventory");
+        }
+        Ok(sampled)
     }
+
+    /// Wait for the in-flight inventory and any write to finish before taking over.
+    /// On timeout the last in-memory members are still useful for stopping, but the
+    /// sampler may know about other members or still write its record to disk.
+    fn stop_record(&self, handoff: Option<mpsc::Receiver<bool>>) -> (RecordedTree, bool) {
+        let limit = INVENTORY_LIMIT;
+        #[cfg(test)]
+        let limit = limit.min(self.handoff_limit);
+        let complete = handoff.is_none_or(|handoff| handoff.recv_timeout(limit) == Ok(true));
+        let record = match self.tree.try_lock() {
+            Ok(tree) => tree.clone(),
+            Err(TryLockError::Poisoned(tree)) => return (tree.into_inner().clone(), false),
+            Err(TryLockError::WouldBlock) => {
+                // The sampler is publishing its latest tree.
+                return (
+                    RecordedTree {
+                        tree: Tree::new(&format!("{}/{}", self.set, self.udid)),
+                        dirty: false,
+                    },
+                    false,
+                );
+            }
+        };
+        (record, complete)
+    }
+
     /// Asks CoreSimulator to boot the device, checking the deadline throughout. Returns the
     /// reason to stop, if the boot did not succeed. An interrupted boot may still complete:
     /// only the stop below establishes that it did not, or shuts it down when it does.
-    fn boot(&mut self, check: impl FnMut() -> Option<&'static str>) -> Option<&'static str> {
-        let udid = self.udid.clone();
-        match self.run(&["boot", &udid], BOOT_LIMIT, 0, check) {
+    fn boot(
+        &mut self,
+        mut check: impl FnMut() -> Option<&'static str>,
+        last_progress: &mut Instant,
+    ) -> Option<&'static str> {
+        match self.run(&["boot", &self.udid], BOOT_LIMIT, 0, || {
+            check().or_else(|| self.check_sampler(last_progress).err())
+        }) {
             Ok((Some(0), _)) => {
                 self.boot = Some(0);
                 self.expected = true;
@@ -815,17 +873,14 @@ impl Simulator {
     /// inventory and its signal: a stopped process cannot fork. It repeats until an inventory
     /// shows no member that is not already stopped, then kills them. Every signal is sent
     /// only after that PID's start time was re-read immediately before it.
-    fn force(&self, dir: &Path, identity: &Value) {
+    fn force(&self, tree: &mut RecordedTree) {
         let mut frozen: BTreeMap<i32, String> = BTreeMap::new();
         for _ in 0..FREEZE_PASSES {
             let Ok(processes) = (self.inventory)() else {
                 break;
             };
-            let alive = {
-                let mut tree = self.tree();
-                tree.record_stopping(dir, identity, &processes);
-                tree.tree.alive(&processes, None)
-            };
+            tree.observe(&processes);
+            let alive = tree.tree.alive(&processes, None);
             let fresh: Vec<(i32, String)> = alive
                 .into_iter()
                 .filter(|(pid, started)| frozen.get(pid) != Some(started))
@@ -849,7 +904,13 @@ impl Simulator {
     /// CoreSimulator to shut the device down, keeps recording the members it sees, and kills
     /// those that outlive the grace. A boot that was interrupted, or that completes late, is
     /// therefore still shut down by this process, which holds its lock until then.
-    fn stop(&mut self, dir: &Path, identity: &Value) -> TreeStop {
+    fn stop(
+        &mut self,
+        dir: &Path,
+        identity: &Value,
+        handoff: Option<mpsc::Receiver<bool>>,
+    ) -> TreeStop {
+        let (mut recorded, complete) = self.stop_record(handoff);
         let began = Instant::now();
         let (mut forced, mut shutdown) = (false, None);
         // When the shutdown was first asked, and when it was last asked. The grace before
@@ -861,9 +922,8 @@ impl Simulator {
             // First the inventory, so the last look happens while launchd_sim still parents
             // its tree. Members are recorded on every pass of the stop, not only before it.
             let alive = (self.inventory)().ok().map(|processes| {
-                let mut tree = self.tree();
-                tree.record_stopping(dir, identity, &processes);
-                tree.tree.alive(&processes, None)
+                recorded.observe(&processes);
+                recorded.tree.alive(&processes, None)
             });
             let state = self.state();
             let down = matches!(state.as_deref(), Some("Shutdown" | "absent"));
@@ -872,7 +932,7 @@ impl Simulator {
                 // A late boot can become visible to CoreSimulator after the inventory above.
                 // Record its tree before shutdown can remove the parent.
                 if let Ok(processes) = (self.inventory)() {
-                    self.tree().record_stopping(dir, identity, &processes);
+                    recorded.observe(&processes);
                 }
                 let result = self.run(&["shutdown", &udid], SHUTDOWN_LIMIT, 0, || None);
                 shutdown = result.ok().and_then(|(status, _)| status);
@@ -882,7 +942,7 @@ impl Simulator {
             let quiet = alive.as_ref().is_some_and(Vec::is_empty);
             if alive.is_some() && !quiet && asked.unwrap_or(began).elapsed() >= TREE_GRACE {
                 forced = true;
-                self.force(dir, identity);
+                self.force(&mut recorded);
             }
             // `down` and `quiet` were read before any shutdown or kill of this pass, so a
             // pass that had to act never counts towards the settling period.
@@ -897,12 +957,15 @@ impl Simulator {
             }
             std::thread::sleep(SETTLE_INTERVAL);
         };
-        let recorded = self.tree();
-        let tree = &recorded.tree;
-        let committed = !recorded.dirty && std::fs::remove_file(dir.join(TREE_PENDING)).is_ok();
+        // An unaccounted sampler may still be writing. Leave its recovery hold intact.
+        let committed = complete && recorded.persist(dir, identity);
+        let absent = committed
+            && !recorded.tree.truncated
+            && (recorded.tree.observed || !self.expected)
+            && std::fs::remove_file(dir.join(TREE_PENDING)).is_ok();
         TreeStop {
-            absent: committed && !tree.truncated && (tree.observed || !self.expected),
-            observed: tree.observed,
+            absent,
+            observed: recorded.tree.observed,
             forced,
             shutdown,
             device: device.0,
@@ -1134,6 +1197,9 @@ pub fn run(prepared: Prepared, elapsed: fn() -> Result<f64>, announce: impl FnOn
     let Ok(stderr) = writer.try_clone() else {
         return REFUSED;
     };
+    if simulator.is_some() && mark_tree_pending(&dir).is_err() {
+        return REFUSED;
+    }
     let child = match command.stdout(writer).stderr(stderr).spawn() {
         Ok(child) => child,
         // std reaps a child whose exec failed before returning the error.
@@ -1164,6 +1230,7 @@ pub fn run(prepared: Prepared, elapsed: fn() -> Result<f64>, announce: impl FnOn
         current,
         elapsed,
     };
+    let mut handoff = None;
     let reason = match save(&dir, SUPERVISOR, &launch.record(&state.identity)) {
         Ok(()) => {
             announce(&json!({"supervisorPid": std::process::id(), "childPid": pid}));
@@ -1172,10 +1239,16 @@ pub fn run(prepared: Prepared, elapsed: fn() -> Result<f64>, announce: impl FnOn
             // before the boot, so a tree that appears during a slow boot is recorded.
             match simulator.as_mut() {
                 Some(sim) => {
-                    sim.sample(&dir, &state.identity.record());
-                    match sim.boot(|| state.check(&group)) {
-                        Some(reason) => reason,
-                        None => watch(&mut state, &group, Some(sim)),
+                    let mut last_progress = Instant::now();
+                    match sim.sample(&dir, &state.identity.record()) {
+                        Ok(sampler) => {
+                            handoff = Some(sampler);
+                            match sim.boot(|| state.check(&group), &mut last_progress) {
+                                Some(reason) => reason,
+                                None => watch(&mut state, &group, Some((sim, last_progress))),
+                            }
+                        }
+                        Err(_) => "inventory",
                     }
                 }
                 None => watch(&mut state, &group, None),
@@ -1183,18 +1256,33 @@ pub fn run(prepared: Prepared, elapsed: fn() -> Result<f64>, announce: impl FnOn
         }
         Err(_) => "record",
     };
-    // An emulator that exited on its own needs no fence. A simulator is still shut down
-    // below, which takes time, so its fence is always published first.
-    if reason != "exited" || simulator.is_some() {
-        // A failed sticky marker must never prevent stopping the group.
+    let fence_writer = if reason != "exited" || simulator.is_some() {
         let mut fence = state.identity.record();
         fence["reason"] = json!(reason);
-        let _ = save(&dir, FENCED, &fence);
-    }
-    if let Some(sim) = simulator.as_ref() {
-        sim.begin_stop(&dir);
-    }
+        if let Some(sim) = &simulator {
+            sim.halted.store(true, Ordering::SeqCst);
+            let dir = dir.clone();
+            // Close admission at the runner without making the native stop wait for disk.
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = save(&dir, FENCED, &fence);
+                })
+                .ok()
+        } else {
+            let _ = save(&dir, FENCED, &fence);
+            None
+        }
+    } else {
+        None
+    };
     let status = group.stop(Duration::from_secs(5));
+    #[cfg(test)]
+    if let Some(acknowledge) = simulator
+        .as_ref()
+        .and_then(|sim| sim.group_stopped.as_ref())
+    {
+        acknowledge();
+    }
     // The receipt names the owner at the stop: the lease after an adoption, the hold before it.
     let mut receipt = launch.record(&state.identity);
     receipt["reason"] = json!(reason);
@@ -1202,7 +1290,7 @@ pub fn run(prepared: Prepared, elapsed: fn() -> Result<f64>, announce: impl FnOn
     receipt["exitStatus"] = json!(status);
     if let Some(sim) = simulator.as_mut() {
         // Never exits while the device may still boot or a member of its tree may survive.
-        let stopped = sim.stop(&dir, &state.identity.record());
+        let stopped = sim.stop(&dir, &state.identity.record(), handoff);
         receipt["simulator"] = json!({"deviceSet": sim.set, "udid": sim.udid});
         receipt["deviceState"] = json!(stopped.device);
         receipt["settledSeconds"] = json!(stopped.settled);
@@ -1211,6 +1299,9 @@ pub fn run(prepared: Prepared, elapsed: fn() -> Result<f64>, announce: impl FnOn
         receipt["treeForced"] = json!(stopped.forced);
         receipt["bootStatus"] = json!(sim.boot);
         receipt["shutdownStatus"] = json!(stopped.shutdown);
+    }
+    if let Some(writer) = fence_writer {
+        let _ = writer.join();
     }
     // The lifetime lock is released only after the receipt, when `_lock` drops.
     if save(&dir, STOPPED, &receipt).is_ok() {
@@ -1350,25 +1441,35 @@ impl Watch<'_> {
     }
 }
 
-fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'static str {
+fn watch(
+    state: &mut Watch,
+    group: &Group,
+    mut simulator: Option<(&Simulator, Instant)>,
+) -> &'static str {
     let booted = Instant::now();
-    let mut baseline = simulator.and_then(|sim| sim.sampled().map(|sampled| sampled.samples));
     #[cfg(test)]
-    let mut pause_after_empty = simulator.and_then(|sim| sim.watching.as_ref());
+    let mut pause_after_empty = simulator.and_then(|(sim, _)| sim.watching.as_ref());
     loop {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(reason) = state.check(group) {
             return reason;
         }
-        let Some(sim) = simulator else {
+        let Some((sim, last_progress)) = simulator.as_mut() else {
             continue;
         };
         // Read the clock first. An empty snapshot taken before the cutoff cannot decide
         // that the startup window expired.
+        #[cfg(not(test))]
         let startup_elapsed = booted.elapsed() >= START_WINDOW;
+        #[cfg(test)]
+        let startup_elapsed = (sim.startup_elapsed)(booted) >= START_WINDOW;
         // A sighting under publication can postpone the startup decision, never a fence
-        // check. Neither inventory collection nor disk writes hold the snapshot lock.
-        let Some(sampled) = sim.sampled() else {
+        // check. A sampler that stops making progress also ends the lease.
+        let sampled = match sim.check_sampler(last_progress) {
+            Ok(sampled) => sampled,
+            Err(reason) => return reason,
+        };
+        let Some(sampled) = sampled else {
             #[cfg(test)]
             if startup_elapsed {
                 if let Some(watching) = &sim.watching {
@@ -1377,21 +1478,18 @@ fn watch(state: &mut Watch, group: &Group, simulator: Option<&Simulator>) -> &'s
             }
             continue;
         };
-        if sampled.failed {
-            return "record";
-        }
-        if sampled.samples == *baseline.get_or_insert(sampled.samples) {
-            continue;
-        }
         if sampled.root_disappeared {
             return "exited";
         }
         #[cfg(test)]
+        if let Some(acknowledge) = &sim.watch_tick {
+            acknowledge();
+        }
+        #[cfg(test)]
         if !sampled.observed {
             if let Some(watching) = pause_after_empty.take() {
-                let (resume, paused) = std::sync::mpsc::channel();
-                let _ =
-                    watching.send(tests::WatchProgress::AfterUnobservedSnapshot { booted, resume });
+                let (resume, paused) = mpsc::channel();
+                let _ = watching.send(tests::WatchProgress::AfterUnobservedSnapshot { resume });
                 let _ = paused.recv();
             }
         }
@@ -1417,15 +1515,14 @@ mod tests {
     use std::sync::OnceLock;
 
     pub(super) enum WatchProgress {
-        AfterUnobservedSnapshot {
-            booted: Instant,
-            resume: mpsc::Sender<()>,
-        },
+        AfterUnobservedSnapshot { resume: mpsc::Sender<()> },
         PastStartupWindow,
         StartupObservationPending,
     }
 
     type SavePause = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    pub(super) static MARKER_WRITES_BLOCKED: Mutex<std::collections::BTreeSet<PathBuf>> =
+        Mutex::new(std::collections::BTreeSet::new());
     static TREE_SAVE_PAUSES: Mutex<BTreeMap<PathBuf, SavePause>> = Mutex::new(BTreeMap::new());
     static SIGHTING_PAUSES: Mutex<BTreeMap<PathBuf, SavePause>> = Mutex::new(BTreeMap::new());
 
@@ -1930,7 +2027,7 @@ esac
         assert_eq!(record["childPid"], companion);
         assert_eq!(
             stand.status(),
-            json!({"version": 1, "tree": "present", "observed": true})
+            json!({"version": 1, "tree": "unknown", "observed": false})
         );
         assert_eq!(status(&stand.path).unwrap(), "held");
         // The fence: the companion's group and the simulator's tree both stop.
@@ -2132,7 +2229,8 @@ esac
         // CoreSimulator accepts the boot and reports Booted, but nothing in the process
         // table is the device's launchd_sim: the premise of the proof does not hold.
         let stand = simulated("unnamed", UNNAMED_BOOT, GRACEFUL);
-        let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        prepared.simulator.as_mut().unwrap().startup_elapsed = Box::new(|_| START_WINDOW);
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
         let quiet = number(stand.set.join(format!("{UDID}.pid")));
         assert_eq!(worker.join().unwrap(), 0);
@@ -2145,7 +2243,7 @@ esac
         assert_eq!(stopped["treeAbsent"], false);
         assert_eq!(
             stand.status(),
-            json!({"version": 1, "tree": "absent", "observed": false})
+            json!({"version": 1, "tree": "unknown", "observed": false})
         );
         assert!(!process_alive(quiet), "the graceful shutdown still ran");
         stand.remove();
@@ -2158,34 +2256,43 @@ esac
         });
     }
 
-    fn fence_while_paused(
-        stand: Stand,
-        worker: std::thread::JoinHandle<i32>,
-        check_before_release: impl FnOnce(&Stand) -> bool,
-        release: impl FnOnce(),
-    ) {
-        let began = Instant::now();
-        request(&stand.dir, 5000.0, true);
-        let fence = stand.dir.join(FENCED);
-        let limit = Duration::from_secs(1);
-        let deadline = began + limit;
-        while !fence.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let fenced = fence.exists();
-        let elapsed = began.elapsed();
-        let no_early_receipt = check_before_release(&stand);
-        release();
-        assert_eq!(worker.join().unwrap(), 0);
-        let stopped = stand.stopped();
-        stand.remove();
-        assert!(fenced && elapsed < limit, "fence exceeded 1 s: {elapsed:?}");
-        assert!(
-            no_early_receipt,
-            "a receipt appeared while the save was paused"
-        );
-        assert_eq!(stopped["reason"], "fenced");
-        assert_eq!(stopped["treeAbsent"], true);
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
+    type StopPause = (mpsc::Receiver<()>, mpsc::Sender<()>);
+
+    fn pause_after_group_stop(sim: &mut Simulator) -> StopPause {
+        let (stopped, wait) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        sim.group_stopped = Some(Box::new(move || {
+            let _ = stopped.send(());
+            let _ = paused.recv_timeout(WATCHDOG);
+        }));
+        (wait, resume)
+    }
+
+    fn await_group_stop(stand: &Stand, (stopped, resume): StopPause) -> mpsc::Sender<()> {
+        stopped
+            .recv_timeout(WATCHDOG)
+            .expect("companion group did not stop");
+        let companion = record(&stand.dir, SUPERVISOR)["childPid"].as_i64().unwrap() as i32;
+        assert!(!group_alive(companion));
+        assert_eq!(status(&stand.path).unwrap(), "held");
+        assert!(stand.dir.join(TREE_PENDING).exists());
+        assert!(!stand.dir.join(STOPPED).exists());
+        resume
+    }
+
+    fn startup_clock(sim: &mut Simulator) -> Arc<AtomicBool> {
+        let past_cutoff = Arc::new(AtomicBool::new(false));
+        let clock = Arc::clone(&past_cutoff);
+        sim.startup_elapsed = Box::new(move |_| {
+            if clock.load(Ordering::SeqCst) {
+                START_WINDOW
+            } else {
+                Duration::ZERO
+            }
+        });
+        past_cutoff
     }
 
     fn pause_tree_save(dir: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -2199,70 +2306,165 @@ esac
     }
 
     #[test]
-    fn a_stalled_inventory_never_delays_the_fence() {
-        let stand = simulated("stalled", IOS_BOOT, GRACEFUL);
-        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
-        let (entered, waiting) = mpsc::channel::<()>();
-        let (release, paused) = mpsc::channel::<()>();
-        let next_pause = Arc::new(Mutex::new(None::<(mpsc::Sender<()>, mpsc::Receiver<()>)>));
-        prepared.simulator.as_mut().unwrap().inventory = {
-            let next_pause = Arc::clone(&next_pause);
-            Arc::new(move || {
-                let pause = next_pause.lock().unwrap().take();
-                if let Some((entered, paused)) = pause {
-                    entered.send(())?;
-                    paused.recv()?;
-                    return Err("stalled".into());
-                }
-                inventory()
-            })
-        };
-        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
-        wait_for_recorded_tree(&stand);
-        *next_pause.lock().unwrap() = Some((entered, paused));
-        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-        fence_while_paused(stand, worker, |_| true, || release.send(()).unwrap());
+    fn a_fence_accounts_for_an_inventory_captured_before_the_parent_exited() {
+        stop_with_inventory_in_flight(false);
     }
 
     #[test]
-    fn a_stalled_tree_record_never_delays_the_fence() {
-        let stand = simulated("stalled-record", ":", GRACEFUL);
-        let (worker, release, _progress) = pause_first_tree_save(&stand, false);
-        fence_while_paused(
-            stand,
-            worker,
-            |stand| {
-                // Give the stop enough time to settle if it bypasses the pending save.
-                std::thread::sleep(SETTLE + 2 * SETTLE_INTERVAL);
-                !stand.dir.join(STOPPED).exists()
-            },
-            || release.send(()).unwrap(),
+    fn an_unaccounted_inventory_keeps_the_stop_unproven() {
+        stop_with_inventory_in_flight(true);
+    }
+
+    fn stop_with_inventory_in_flight(timeout: bool) {
+        let stand = simulated("inventory-handoff", "touch boot-ran", GRACEFUL);
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        let capture = Arc::new(AtomicBool::new(false));
+        let group_gone = pause_after_group_stop(sim);
+        if timeout {
+            sim.handoff_limit = Duration::ZERO;
+        }
+        sim.inventory = {
+            let capture = Arc::clone(&capture);
+            let dir = stand.dir.clone();
+            let supervisor = OnceLock::new();
+            let paused = Mutex::new(Some(paused));
+            Arc::new(move || {
+                let current = std::thread::current().id();
+                supervisor.get_or_init(|| current);
+                let mut processes = inventory()?;
+                if supervisor.get() != Some(&current) {
+                    let child = std::fs::read_to_string(
+                        dir.join(DEVICE_SET)
+                            .join(UDID)
+                            .join("data/launchd_bootstrap.plist.child"),
+                    )
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i32>().ok());
+                    if capture.load(Ordering::SeqCst) {
+                        if let (Some(child), Some(paused)) = (child, paused.lock().unwrap().take())
+                        {
+                            assert!(processes.iter().any(|p| p.pid == child));
+                            entered.send(())?;
+                            paused.recv_timeout(WATCHDOG)?;
+                        }
+                    } else {
+                        let device = dir.join(DEVICE_SET).join(UDID);
+                        let root = processes
+                            .iter()
+                            .find(|p| is_root(&p.command, device.to_str().unwrap()))
+                            .map(|p| p.pid);
+                        processes.retain(|p| Some(p.ppid) != root);
+                    }
+                }
+                Ok(processes)
+            })
+        };
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        until("the boot client to run", 10, || {
+            stand.dir.join("boot-ran").exists()
+        });
+        // Wait for preflight to finish before introducing a tree into the device set.
+        let root = stand.appear();
+        let child = number(stand.device().join("data/launchd_bootstrap.plist.child"));
+        wait_for_recorded_tree(&stand);
+        assert_eq!(
+            record(&stand.dir, TREE)["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
+        capture.store(true, Ordering::SeqCst);
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        request(&stand.dir, 5000.0, true);
+        let continue_stop = await_group_stop(&stand, group_gone);
+        unsafe { libc::kill(root, libc::SIGKILL) };
+        until("the orphan to be reparented", 10, || {
+            inventory()
+                .unwrap()
+                .iter()
+                .any(|p| p.pid == child && !p.zombie && p.ppid != root)
+        });
+        if !timeout {
+            release.send(()).unwrap();
+        }
+        continue_stop.send(()).unwrap();
+        if timeout {
+            until("the unproven receipt", 10, || {
+                stand.dir.join(STOPPED).exists()
+            });
+            let _ = release.send(());
+        }
+        assert_eq!(worker.join().unwrap(), 0);
+        let stopped = stand.stopped();
+        let orphan_alive = process_alive(child);
+        if orphan_alive {
+            unsafe { libc::kill(child, libc::SIGKILL) };
+        }
+        assert_eq!(stopped["reason"], "fenced");
+        assert_eq!(stopped["treeObserved"], true);
+        assert_eq!(stopped["treeAbsent"], !timeout);
+        assert_eq!(orphan_alive, timeout);
+        assert_eq!(stand.dir.join(TREE_PENDING).exists(), timeout);
+        if timeout {
+            assert_eq!(stand.status()["tree"], "unknown");
+        } else {
+            assert_eq!(stopped["treeForced"], true);
+        }
+        stand.remove();
+    }
+
+    #[test]
+    fn a_stalled_tree_save_never_delays_companion_revocation() {
+        let stand = simulated("stalled-record", ":", GRACEFUL);
+        let (worker, release, _progress, group_gone) =
+            pause_first_tree_save(&stand, false, Duration::ZERO);
+        request(&stand.dir, 5000.0, true);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        until("the unproven receipt with a stalled save", 10, || {
+            stand.dir.join(STOPPED).exists()
+        });
+        assert_eq!(worker.join().unwrap(), 0);
+        let stopped = stand.stopped();
+        assert_eq!(stopped["reason"], "fenced");
+        assert_eq!(stopped["deviceState"], "Shutdown");
+        assert_eq!(stopped["treeObserved"], true);
+        assert_eq!(stopped["treeAbsent"], false);
+        assert_eq!(stand.status()["tree"], "unknown");
+        stand.remove();
+        drop(release);
     }
 
     #[test]
     fn a_tree_observed_before_the_startup_cutoff_counts_while_its_save_is_stalled() {
         let stand = simulated("stalled-startup-record", ":", GRACEFUL);
-        let (worker, release, progress) = pause_first_tree_save(&stand, true);
-        let passed_cutoff = matches!(
-            progress.recv_timeout(Duration::from_secs(10)),
+        let (worker, release, progress, group_gone) =
+            pause_first_tree_save(&stand, true, INVENTORY_LIMIT);
+        assert!(matches!(
+            progress.recv_timeout(WATCHDOG),
             Ok(WatchProgress::PastStartupWindow)
-        );
-        fence_while_paused(
-            stand,
-            worker,
-            |stand| !stand.dir.join(STOPPED).exists(),
-            || release.send(()).unwrap(),
-        );
-        assert!(passed_cutoff, "the watch never passed the startup cutoff");
+        ));
+        request(&stand.dir, 5000.0, true);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
+        assert_eq!(stand.stopped()["reason"], "fenced");
+        assert_eq!(stand.stopped()["treeAbsent"], true);
+        stand.remove();
     }
 
     #[test]
     fn a_root_sighting_in_progress_prevents_a_startup_timeout() {
         let stand = simulated("startup-sighting", ":", GRACEFUL);
         let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
         let (watching, progress) = mpsc::channel();
-        prepared.simulator.as_mut().unwrap().watching = Some(watching);
+        sim.watching = Some(watching);
+        let past_cutoff = startup_clock(sim);
+        let group_gone = pause_after_group_stop(sim);
         let (entered, waiting) = mpsc::channel();
         let (release, paused) = mpsc::channel();
         SIGHTING_PAUSES
@@ -2270,27 +2472,133 @@ esac
             .unwrap()
             .insert(stand.dir.clone(), (entered, paused));
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
-        let WatchProgress::AfterUnobservedSnapshot { booted, resume } =
-            progress.recv_timeout(Duration::from_secs(10)).unwrap()
+        let WatchProgress::AfterUnobservedSnapshot { resume } =
+            progress.recv_timeout(WATCHDOG).unwrap()
         else {
             panic!("expected the watch to start");
         };
         stand.appear();
-        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(booted.elapsed() < START_WINDOW);
-        std::thread::sleep(START_WINDOW.saturating_sub(booted.elapsed()));
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        past_cutoff.store(true, Ordering::SeqCst);
         resume.send(()).unwrap();
-        let pending = matches!(
-            progress.recv_timeout(Duration::from_secs(1)),
+        assert!(matches!(
+            progress.recv_timeout(WATCHDOG),
             Ok(WatchProgress::StartupObservationPending)
+        ));
+        request(&stand.dir, 5000.0, true);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
+        assert_eq!(stand.stopped()["reason"], "fenced");
+        assert_eq!(stand.stopped()["treeAbsent"], true);
+        stand.remove();
+    }
+
+    #[test]
+    fn a_failed_recovery_hold_refuses_launch_before_spawn() {
+        let stand = simulated("marker-preflight", "touch boot-ran", GRACEFUL);
+        let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        MARKER_WRITES_BLOCKED
+            .lock()
+            .unwrap()
+            .insert(stand.dir.clone());
+        assert_eq!(
+            run(prepared, clock, |_| panic!("companion spawned")),
+            REFUSED
         );
-        fence_while_paused(
-            stand,
-            worker,
-            |stand| !stand.dir.join(STOPPED).exists(),
-            || release.send(()).unwrap(),
-        );
-        assert!(pending, "the watch did not defer the startup decision");
+        MARKER_WRITES_BLOCKED.lock().unwrap().remove(&stand.dir);
+        assert!(!stand.dir.join("boot-ran").exists());
+        assert!(!stand.dir.join(STOPPED).exists());
+        stand.remove();
+    }
+
+    #[test]
+    fn a_failed_inventory_revokes_access_even_when_fence_and_marker_writes_fail() {
+        let stand = simulated("failed-inventory", ":", GRACEFUL);
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let group_gone = pause_after_group_stop(sim);
+        let fail = Arc::new(AtomicBool::new(false));
+        sim.inventory = {
+            let fail = Arc::clone(&fail);
+            let supervisor = OnceLock::new();
+            Arc::new(move || {
+                let current = std::thread::current().id();
+                if supervisor.get_or_init(|| current) != &current && fail.load(Ordering::SeqCst) {
+                    return Err("Fixture inventory failed".into());
+                }
+                Ok(Vec::new())
+            })
+        };
+        let (in_watch, watching) = mpsc::channel();
+        sim.watch_tick = Some(Box::new(move || {
+            let _ = in_watch.send(());
+        }));
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        watching.recv_timeout(WATCHDOG).unwrap();
+        MARKER_WRITES_BLOCKED
+            .lock()
+            .unwrap()
+            .insert(stand.dir.clone());
+        std::fs::create_dir(
+            stand
+                .dir
+                .join(format!(".{FENCED}.{}.tmp", std::process::id())),
+        )
+        .unwrap();
+        fail.store(true, Ordering::SeqCst);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
+        MARKER_WRITES_BLOCKED.lock().unwrap().remove(&stand.dir);
+        assert!(!stand.dir.join(FENCED).exists());
+        assert_eq!(stand.stopped()["reason"], "inventory");
+        assert_eq!(stand.stopped()["treeAbsent"], false);
+        assert_eq!(stand.status()["tree"], "unknown");
+        stand.remove();
+    }
+
+    #[test]
+    fn stalled_sampling_revokes_access_under_valid_authorization() {
+        let stand = simulated("stale-sampling", ":", GRACEFUL);
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        sim.handoff_limit = Duration::ZERO;
+        let group_gone = pause_after_group_stop(sim);
+        let sampled = Arc::clone(&sim.sampled);
+        let (entered, waiting) = mpsc::channel();
+        let (release, paused) = mpsc::channel();
+        sim.inventory = {
+            let supervisor = OnceLock::new();
+            let paused = Mutex::new(Some(paused));
+            Arc::new(move || {
+                let current = std::thread::current().id();
+                if supervisor.get_or_init(|| current) != &current {
+                    if let Some(paused) = paused.lock().unwrap().take() {
+                        entered.send(())?;
+                        paused.recv_timeout(WATCHDOG)?;
+                    }
+                }
+                Ok(Vec::new())
+            })
+        };
+        let (in_watch, watching) = mpsc::channel();
+        sim.watch_tick = Some(Box::new(move || {
+            let _ = in_watch.send(());
+        }));
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        watching.recv_timeout(WATCHDOG).unwrap();
+        sampled.lock().unwrap().progress = Some(Instant::now() - SAMPLE_STALE);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        until("the stale-sampler receipt", 10, || {
+            stand.dir.join(STOPPED).exists()
+        });
+        let _ = release.send(());
+        assert_eq!(worker.join().unwrap(), 0);
+        assert_eq!(stand.stopped()["reason"], "inventory");
+        assert_eq!(stand.stopped()["treeAbsent"], false);
+        assert_eq!(stand.status()["tree"], "unknown");
+        stand.remove();
     }
 
     fn fixture_tree(stand: &Stand, members: usize) -> Vec<Process> {
@@ -2328,10 +2636,12 @@ esac
         let identity = prepared.identity.record();
         let processes = fixture_tree(&stand, 2);
         let obstacle = block_tree_save(&stand.dir);
-        tree.record_stopping(&stand.dir, &identity, &processes);
+        tree.observe(&processes);
+        tree.persist(&stand.dir, &identity);
         assert!(!stand.dir.join(TREE).exists());
         std::fs::remove_dir(obstacle).unwrap();
-        tree.record_stopping(&stand.dir, &identity, &processes);
+        tree.observe(&processes);
+        tree.persist(&stand.dir, &identity);
         let saved = read_bounded(&stand.dir, TREE).unwrap();
         stand.remove();
         let saved = saved.expect("the identical inventory was not saved");
@@ -2394,32 +2704,34 @@ esac
     fn pause_first_tree_save(
         stand: &Stand,
         cross_cutoff: bool,
+        handoff_limit: Duration,
     ) -> (
         std::thread::JoinHandle<i32>,
         mpsc::Sender<()>,
         mpsc::Receiver<WatchProgress>,
+        StopPause,
     ) {
         let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
         let sim = prepared.simulator.as_mut().unwrap();
+        sim.handoff_limit = handoff_limit;
         let (watching, progress) = mpsc::channel();
         sim.watching = Some(watching);
+        let past_cutoff = startup_clock(sim);
+        let group_gone = pause_after_group_stop(sim);
         let (waiting, release) = pause_tree_save(&stand.dir);
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
-        let WatchProgress::AfterUnobservedSnapshot { booted, resume } =
-            progress.recv_timeout(Duration::from_secs(10)).unwrap()
+        let WatchProgress::AfterUnobservedSnapshot { resume } =
+            progress.recv_timeout(WATCHDOG).unwrap()
         else {
             panic!("expected the watch to start");
         };
         stand.appear();
         waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(booted.elapsed() < START_WINDOW);
         assert!(!stand.dir.join(TREE).exists(), "the save is still pending");
-        if cross_cutoff {
-            std::thread::sleep(START_WINDOW.saturating_sub(booted.elapsed()));
-        }
+        past_cutoff.store(cross_cutoff, Ordering::SeqCst);
         // The watch resumes with its earlier empty copy. The save is still pending.
         resume.send(()).unwrap();
-        (worker, release, progress)
+        (worker, release, progress, group_gone)
     }
 
     #[test]
@@ -2428,7 +2740,7 @@ esac
     }
 
     #[test]
-    fn a_fenced_companion_stops_only_after_the_tree_is_saved() {
+    fn a_fenced_companion_stops_even_if_the_tree_save_stalls() {
         crash_during_tree_update(true);
     }
 
@@ -2437,7 +2749,7 @@ esac
         // and releases its lock without running either the stop path or a test cleanup hook.
         const CHILD_LAUNCH: &str = "CANAVERAL_FIXTURE_CRASH_LAUNCH";
         let test = if fence_requested {
-            "lease_supervisor::tests::a_fenced_companion_stops_only_after_the_tree_is_saved"
+            "lease_supervisor::tests::a_fenced_companion_stops_even_if_the_tree_save_stalls"
         } else {
             "lease_supervisor::tests::a_pending_root_disappearance_cannot_enable_cleanup_after_a_crash"
         };
@@ -2506,19 +2818,17 @@ wait
         let members = candidate["members"].as_array().unwrap();
         assert!(members.iter().any(|member| member[0] == orphan));
         assert!(members.iter().all(|member| member[0] != root));
-        let began = Instant::now();
         if fence_requested {
             request(&stand.dir, 5000.0, true);
-            until("the requested fence", 1, || stand.dir.join(FENCED).exists());
-        }
-        let fence_elapsed = began.elapsed();
-        // Allow several watch ticks while the root is absent from the pending inventory.
-        std::thread::sleep(Duration::from_millis(750));
-        let companion_waited = process_alive(companion);
-        if fence_requested && companion_waited {
-            std::fs::write(stand.dir.join("release-save"), []).unwrap();
+            until("the requested fence", 10, || {
+                stand.dir.join(FENCED).exists()
+            });
             until("the companion group to stop", 10, || {
-                !group_alive(companion)
+                stand.dir.join("group-stopped").exists()
+            });
+        } else {
+            until("a watch tick during the pending save", 10, || {
+                stand.dir.join("watch-checked").exists()
             });
         }
         supervisor.kill().unwrap();
@@ -2542,16 +2852,11 @@ wait
         assert_eq!(supervisor_status, "free");
         assert!(orphan_alive);
         assert!(!stopped);
+        assert_eq!(saved_tree, prior);
         if fence_requested {
-            assert!(fence_elapsed < Duration::from_secs(1) && fenced);
+            assert!(fenced);
             assert!(!companion_alive);
-            assert!(
-                companion_waited,
-                "the companion stopped before the tree save"
-            );
-            assert_eq!(saved_tree, candidate);
         } else {
-            assert_eq!(saved_tree, prior);
             assert!(
                 companion_alive && !fenced,
                 "the watch acted on an uncommitted disappearance"
@@ -2564,7 +2869,20 @@ wait
         let path = launch["cwd"].as_str().unwrap();
         let dir = PathBuf::from(path);
         let mut prepared = prepare(path, &launch, clock).unwrap();
-        prepared.simulator.as_mut().unwrap().inventory = {
+        let sim = prepared.simulator.as_mut().unwrap();
+        sim.watch_tick = Some(Box::new({
+            let dir = dir.clone();
+            move || {
+                if dir.join("save-paused").exists() {
+                    std::fs::write(dir.join("watch-checked"), []).unwrap();
+                }
+            }
+        }));
+        sim.group_stopped = Some(Box::new({
+            let dir = dir.clone();
+            move || std::fs::write(dir.join("group-stopped"), []).unwrap()
+        }));
+        sim.inventory = {
             let dir = dir.clone();
             let preflight = AtomicBool::new(true);
             Arc::new(move || {
@@ -2576,10 +2894,6 @@ wait
                         until("the later inventory to start", 10, || {
                             dir.join("sample-later").exists()
                         });
-                        if dir.join("release-save").exists() {
-                            // Leave the just-committed sample in place when the supervisor crashes.
-                            std::thread::park_timeout(Duration::from_secs(10));
-                        }
                     }
                 }
                 inventory()
@@ -2591,12 +2905,9 @@ wait
             std::fs::write(dir.join("armed"), []).unwrap();
             waiting.recv_timeout(Duration::from_secs(10)).unwrap();
             std::fs::write(dir.join("save-paused"), []).unwrap();
-            until(
-                "the test to release the save or kill the supervisor",
-                20,
-                || dir.join("release-save").exists(),
-            );
-            release.send(()).unwrap();
+            // Keep the save paused until the parent kills this process.
+            std::thread::park_timeout(WATCHDOG);
+            drop(release);
         });
         panic!(
             "fixture supervisor exited before the crash: {}",

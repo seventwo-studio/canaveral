@@ -300,7 +300,7 @@ pub fn members<'a>(
 
 /// Members seen while their parents were alive, so a process that outlives the
 /// simulator's `launchd_sim` is still found after it has been reparented.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tree {
     /// The lease's own device directory, `<device set>/<UDID>`.
     pub device: String,
