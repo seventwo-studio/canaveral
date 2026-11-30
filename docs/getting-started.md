@@ -81,3 +81,22 @@ sanitized logs. [License](../LICENSE) · [GitHub issues](https://github.com/seve
 For code changes, start with the checks for the component you touched. The
 technical guide points to source contracts and records which runtime paths
 have been exercised on real hardware. [Developer commands](../script/README.md) · [Technical guide](project-guidance.md)
+
+### Run focused coordination tests
+
+Install the locked coordination dependencies and build once in a fresh worktree.
+Rebuild after changing TypeScript sources.
+
+```sh
+npm --prefix coordination ci --ignore-scripts
+npm --prefix coordination run build
+node --test coordination/dist/test/error-catalogue.test.js
+npm --prefix coordination run test:parallel -- --shard=1/2
+npm --prefix coordination run test:timed -- --shard=2/2 --dry-run
+```
+
+Shard indices start at 1. Add `--dry-run` to print the selected files and their
+estimated total duration. The timed shards run one file at a time. Some
+coordination fixtures need the Rust helpers built and installed, as shown in
+the [Validate workflow](../.github/workflows/validate.yaml). Root `npm test`
+runs the full local suite.

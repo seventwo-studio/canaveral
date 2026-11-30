@@ -10,6 +10,30 @@ import { NAMESPACE,DEPLOYMENT,SOURCE,IMAGES,bundle,checkIdentity,draftRelease,Re
 import { inspectArtifact } from './build_android_transfer.mjs';
 import { violations,scan } from './check_no_python.mjs';
 import { uniqueJSON } from './json.mjs';
+import { planShards } from './coordination_tests.mjs';
+
+test('coordination shards cover each suite once, including suites without durations', () => {
+ const sourceRoot = new URL('../coordination/', import.meta.url);
+ const discovered = ['test', 'test/control'].flatMap(dir =>
+  readdirSync(new URL(dir, sourceRoot)).filter(file => file.endsWith('.test.ts'))
+   .map(file => `dist/${dir}/${file.replace(/\.ts$/, '.js')}`)).sort();
+ const files = [...discovered, 'dist/test/control/new-unmeasured-suite.test.js'];
+ const measured = planShards(files, 2);
+ const unmeasured = planShards(files, 2, {});
+ for (const plan of [measured, unmeasured]) {
+  const shards = [...plan.parallel, ...plan.timed];
+  assert.equal(shards.length, 4);
+  assert.ok(shards.every(shard => shard.files.length > 0 && shard.milliseconds > 0));
+  const assigned = shards.flatMap(shard => shard.files);
+  assert.equal(new Set(assigned).size, assigned.length);
+  assert.deepEqual(assigned.sort(), [...files].sort());
+ }
+ const membership = plan => Object.values(plan).map(shards =>
+  shards.map(shard => [...shard.files].sort()));
+ assert.deepEqual(membership(measured), membership(planShards([...files].reverse(), 2)));
+ assert.ok([...unmeasured.parallel, ...unmeasured.timed]
+  .every(shard => shard.milliseconds === 1000 * shard.files.length));
+});
 
 function directory(t) {const root=mkdtempSync(join(tmpdir(),'canaveral-tools-'));t.after(()=>rmSync(root,{recursive:true,force:true}));return root;}
 function evidence() {
