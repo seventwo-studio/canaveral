@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { constants, lstatSync, readFileSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -54,7 +55,12 @@ export async function inStore<T>(store: ColdStore, binding: ColdArchiveBinding, 
   signal?.throwIfAborted();
   if (store.storeId !== binding.storeId) throw failure("unavailable", "Cold store identity differs from the archive binding.");
   try {
-    const result = await operation();
+    if (!signal) return await operation();
+    const pending = operation();
+    const aborted = Promise.withResolvers<never>();
+    using listener = addAbortListener(signal, () => aborted.reject(signal.reason));
+    // The race observes late failures even after cancellation has released the journal.
+    const result = await Promise.race([pending, aborted.promise]);
     signal?.throwIfAborted();
     return result;
   } catch (error) {
