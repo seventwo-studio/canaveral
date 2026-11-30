@@ -581,10 +581,10 @@ export class IosProvider extends MobileProvider {
   }
   /** Counts consecutive positive checks on the host's continuous clock. Any negative check
    * removes the record, so the settling period always starts again from the first one. */
-  private settled(storage: string, status: LeaseSupervisorStatus): boolean {
+  private settled(storage: string, status: LeaseSupervisorStatus, bootId: unknown): boolean {
     const file = path.join(storage, "lease-stop-observation.json"), previous = readJson(file);
-    if (!previous || previous.bootSessionID !== status.bootSessionID || typeof previous.since !== "number" || !Number.isSafeInteger(previous.samples) || status.continuous < previous.since) {
-      saveJson(file, { version: 1, bootSessionID: status.bootSessionID, since: status.continuous, samples: 1 });
+    if (!previous || previous.bootId !== bootId || previous.bootSessionID !== status.bootSessionID || typeof previous.since !== "number" || !Number.isSafeInteger(previous.samples) || status.continuous < previous.since) {
+      saveJson(file, { version: 1, bootId, bootSessionID: status.bootSessionID, since: status.continuous, samples: 1 });
       return false;
     }
     const samples = Number(previous.samples) + 1;
@@ -607,6 +607,10 @@ export class IosProvider extends MobileProvider {
     const observation = path.join(storage, "lease-stop-observation.json");
     try {
       const attested = !!receipt && receipt.groupAbsent === true && receipt.treeAbsent === true && ["Shutdown", "absent"].includes(String(receipt.deviceState));
+      // The native helper must see the orphaned companion and live root before
+      // they disappear to distinguish a lost running supervisor from interrupted teardown.
+      const recovering = record && !receipt
+        ? await leases.simulatorTree(helper, storage, scope.set, udid, "probe") : undefined;
       if (!attested) {
         // The companion is only observed, never signalled. A launch without a supervisor record
         // may still have left a supervisor or a companion behind: both name this lease's storage.
@@ -614,7 +618,7 @@ export class IosProvider extends MobileProvider {
           : !(await leases.commandLines()).some(line => line.includes(`lease-supervise ${storage}`) || line.includes(scope.companion));
         if (!gone) { fs.rmSync(observation, { force: true }); return false; }
       }
-      const tree = await leases.simulatorTree(helper, storage, scope.set, udid), state = await this.leasedState(scope, udid);
+      const tree = recovering ?? await leases.simulatorTree(helper, storage, scope.set, udid), state = await this.leasedState(scope, udid);
       const quiet = tree.tree === "absent" && (state === "Shutdown" || state === "absent");
       if (attested) return quiet;
       // The device's launchd_sim seen once, by the supervisor or by this runner after it was
@@ -624,7 +628,12 @@ export class IosProvider extends MobileProvider {
       if (tree.observed && !fs.existsSync(seen)) saveJson(seen, { version: 1, bootId: launch.bootId });
       // The boot is issued only after the supervisor record exists, so without one nothing booted.
       if (!quiet || record && !fs.existsSync(seen)) { fs.rmSync(observation, { force: true }); return false; }
-      return this.settled(storage, status);
+      if (!this.settled(storage, status, launch.bootId)) return false;
+      if (!tree.recovering) return true;
+      const finished = await leases.simulatorTree(helper, storage, scope.set, udid, "finish");
+      if (finished.tree === "absent" && finished.observed) return true;
+      fs.rmSync(observation, { force: true });
+      return false;
     } catch { fs.rmSync(observation, { force: true }); return false; }
   }
   private readonly stopChecks = new Map<string, { at: number; state: "ended" | "lost" }>();
@@ -653,6 +662,9 @@ export class IosProvider extends MobileProvider {
     }
     const outcome = receipt ? "ended" : "lost", checked = this.stopChecks.get(machineId);
     if (checked && checked.state === outcome && performance.now() - checked.at < STOP_RECHECK_MS) return outcome;
+    // Recovery takes the same lock as the supervisor. Fence admission before another
+    // observer could mistake a recovery probe for an active supervisor.
+    if (record && !receipt) this.fenceLease(storage);
     if (!await this.stopEvidence(storage, launch, record, receipt, status)) { this.stopChecks.set(machineId, { at: performance.now(), state: outcome }); return outcome; }
     this.stopChecks.delete(machineId);
     // Single-use storage: nothing boots this simulator again, so the proof is recorded once.
