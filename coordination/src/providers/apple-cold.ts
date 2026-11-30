@@ -77,7 +77,7 @@ export function appleColdSources(paths: AppleColdPaths, machineId: string, abort
       if (stat.uid !== process.getuid?.()) throw failure("sourceLayout", "Cold layout is not owned by the service account.");
       if (kind === "excluded" || kind === "native-directory") continue;
       if (stat.mode & 0o7022) throw failure("sourceLayout", "Cold source has unsupported permissions.");
-      sources.push({ path: prefix + "/" + name, sourcePath, mode: stat.mode & 0o777 });
+      sources.push({ path: prefix + "/" + name, sourcePath });
     }
     for (const name of APPLE_LINUX_COLD_FILES[prefix].required) {
       if (!sources.some(source => source.path === prefix + "/" + name)) throw failure("sourceLayout", "Cold source lacks a required file.");
@@ -124,6 +124,8 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
       (!abort && (definition.mode !== (image.mode === "headless" ? "server" : "desktop") || definition.cpuCount !== resources.cpu ||
         Number(definition.memoryGiB) * 1024 !== resources.memoryMiB || definition.diskGiB !== resources.diskGiB)) ||
       !Number.isSafeInteger(definition.diskGiB) || Number(definition.diskGiB) <= 0 ||
+      !["ready", "pending"].includes(String(definition.installation)) ||
+      readSmall(join(native, "native-prepared")).toString("utf8") !== "prepared\n" ||
       file(join(native, "disk.img")).size !== Number(definition.diskGiB) * 1024 ** 3 ||
       ["efi.bin", "identity.bin"].some(name => !file(join(native, name)).size)) {
     throw failure("integrity", "Apple Linux native definition differs from its owned payload.");
@@ -131,6 +133,7 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
   const finalNative = join(finalStorage, id.toUpperCase());
   const installers = readdirSync(native).filter(name => COLD_APPLE_INSTALLER_FILE.test(name));
   const installer = definition.installerPath;
+  if (definition.installation === "pending" && installer == null) throw failure("integrity", "Pending Apple installation lacks its media.");
   if (installer != null) {
     if (typeof installer !== "string" || !isAbsolute(installer) || resolve(installer) !== installer) {
       throw failure("integrity", "Apple installer path is invalid.");

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as yieldToIO } from "node:timers/promises";
@@ -24,7 +24,7 @@ const leafs = ["canaveral-owner.json", "apple-prepare.json", "seed.json", "cloud
 const nativeLeafs = ["machine.json", "native-prepared", "efi.bin", "identity.bin", "cloud-init.iso"];
 const assignmentLeafs = ["assignment.json", "preparation.json", "access-token.json", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"];
 
-async function fixture(t: TestContext, options: { configured?: boolean; supported?: boolean } = {}) {
+async function fixture(t: TestContext, options: { configured?: boolean; supported?: boolean; configFile?: boolean } = {}) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "canaveral-cold-host-"));
   const state = join(root, "state"), storageRoot = join(root, "storage"), storeRoot = join(root, "store");
   const machineId = randomUUID(), hostId = randomUUID(), storeId = randomUUID(), archiveId = randomUUID();
@@ -75,6 +75,11 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   const config: HostConfig = { url: "http://127.0.0.1:1", stateDir: state, name: "fixture", provider: supported ? "apple" : "libvirt",
     storage: storageRoot, templates: [image], capacity: { cpu: 4, memoryMiB: 4096, diskGiB: 16 },
     ...(options.configured !== false ? { coldStorage: { kind: "directory", root: storeRoot, storeId } } : {}) };
+  const configFile = join(root, "host.json"), credentialsFile = join(root, "credentials.json");
+  if (options.configFile) {
+    config.coldStorageConfigFile = configFile;
+    saveRecord(configFile, { coldStorage: config.coldStorage });
+  }
   const clock = { mono: 10, now() { return this.mono; }, wall() { return boot + this.mono; }, suspendAware: true };
   const runners: HostRunner[] = [];
   t.after(async () => { for (const runner of runners) await runner.close(); await rm(root, { recursive: true, force: true }); });
@@ -84,10 +89,10 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   let probeFails = false;
   let afterCommand: ((mode: string, path: string) => void) | undefined;
   let afterPut: (() => void | Promise<void>) | undefined;
-  let duringGet: (() => void | Promise<void>) | undefined;
+  let afterDelete: (() => void | Promise<void>) | undefined;
   const store: ColdStore = {
-    storeId, head: fixtureStore.head.bind(fixtureStore), list: fixtureStore.list.bind(fixtureStore), delete: fixtureStore.delete.bind(fixtureStore),
-    async get(...args) { await duringGet?.(); return fixtureStore.get(...args); },
+    storeId, head: fixtureStore.head.bind(fixtureStore), list: fixtureStore.list.bind(fixtureStore), get: fixtureStore.get.bind(fixtureStore),
+    async delete(...args) { await fixtureStore.delete(...args); await afterDelete?.(); },
     async put(...args) { puts++; await fixtureStore.put(...args); await afterPut?.(); },
     async preflight(signal) { preflightCount++; if (probeFails) throw new Error("Offline fixture"); await fixtureStore.preflight(signal); },
   };
@@ -120,7 +125,12 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   const dependencies: HostDependencies = { clock, platform: "darwin",
     providerFactory: () => supported ? apple : { kind: "libvirt", check: async () => ({}), reconcile: apple.reconcile },
     openColdStore: async () => store, log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
-    transport: { request: async (_method, _path, body) => { sent = body.coldStorage as ColdHostHeartbeat | undefined; return response; } },
+    transport: { request: async (_method, _path, body) => {
+      sent = body.coldStorage as ColdHostHeartbeat | undefined;
+      const result = response;
+      if (response.coldStorage) response = { ...response, coldStorage: { ...(response.coldStorage as RecordValue), acknowledged: [] } };
+      return result;
+    } },
   };
   async function restart() {
     await runners.at(-1)?.close();
@@ -153,17 +163,23 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
     assert.ok(reportIndex !== undefined && reportIndex >= 0);
     reply(machines, tasks, [{ reportIndex, status, ...(status === "rejected" ? { code: "cold_report_stale" } : {}) }]);
   }
-  return { root, state, machine, archiveId, base, upload, stopped, storage, native, assignment, store, clock, ready, nextReport, ack, reply,
+  return { root, state, machine, archiveId, base, upload, configFile, credentialsFile, stopped, storage, native, assignment, store, clock, ready, nextReport, ack, reply,
     get runner() { return runner; }, get sent() { return sent; }, get puts() { return puts; }, get calls() { return calls; },
     get probes() { return preflightCount; }, set probeFails(value: boolean) { probeFails = value; },
     set afterCommand(value: typeof afterCommand) { afterCommand = value; }, set afterPut(value: typeof afterPut) { afterPut = value; },
-    set duringGet(value: typeof duringGet) { duringGet = value; }, offline: () => { response = { machines: [] }; },
+    set afterDelete(value: typeof afterDelete) { afterDelete = value; }, offline: () => { response = { machines: [] }; },
     restart: async () => { runner = await restart(); },
   };
 }
 
 const complete = (phase: ColdWorkReport["phase"]) => (report: ColdWorkReport) => report.phase === phase && report.state === "complete";
 const blocked = (code: string) => (report: ColdWorkReport) => report.state === "blocked" && report.code === code;
+
+async function digestFile(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest("hex");
+}
 
 async function uploadMachine(f: Awaited<ReturnType<typeof fixture>>) {
   await f.ready();
@@ -173,12 +189,13 @@ async function uploadMachine(f: Awaited<ReturnType<typeof fixture>>) {
   return pin;
 }
 
-const timeout = { timeout: 45_000 };
+const timeout = { timeout: 90_000 };
 
 test("park, replay, remove through quarantine, restore sparse files and release", timeout, async t => {
   const f = await fixture(t);
   const paths = [...leafs.map(name => join(f.storage, name)), ...nativeLeafs.map(name => join(f.native, name)), ...assignmentLeafs.map(name => join(f.assignment, name))];
   const before = await Promise.all(paths.map(async path => ({ bytes: await readFile(path), mode: (await lstat(path)).mode & 0o777 })));
+  const diskPath = join(f.native, "disk.img"), diskPin = await digestFile(diskPath);
   const pin = await uploadMachine(f);
   await f.restart();
   await f.ready();
@@ -214,7 +231,8 @@ test("park, replay, remove through quarantine, restore sparse files and release"
     assert.deepEqual(await readFile(path), before[i]!.bytes);
     assert.equal((await lstat(path)).mode & 0o777, before[i]!.mode);
   }
-  const stat = await lstat(join(f.native, "disk.img"));
+  assert.equal(await digestFile(diskPath), diskPin);
+  const stat = await lstat(diskPath);
   assert.equal(stat.size, GiB);
   assert.ok(stat.blocks * 512 < GiB / 4, "restored disk stays sparse");
   const disk = await open(join(f.native, "disk.img"));
@@ -231,6 +249,12 @@ test("park, replay, remove through quarantine, restore sparse files and release"
 
   const cleanup = { ...restore, phase: "restore-delete" };
   f.ack(published, [f.stopped(2)], [cleanup]);
+  f.afterDelete = () => { throw new Error("Lost delete reply"); };
+  const lostDelete = await f.nextReport(report => report.phase === "restore-delete" && report.state === "retrying");
+  f.afterDelete = undefined;
+  await f.restart();
+  await f.ready();
+  f.ack(lostDelete, [f.stopped(2)], [cleanup]);
   const deleted = await f.nextReport(complete("restore-delete"));
   assert.ok(deleted.phase === "restore-delete" && deleted.state === "complete" && deleted.archiveDeleted);
   assert.deepEqual((await f.store.list(archivePrefix(f.base))).keys, []);
@@ -279,6 +303,28 @@ test("unconfigured host does not opt in and configured host withdraws failed pre
   while (f.sent?.capability?.ready) { await yieldToIO(10, undefined, { signal: t.signal }); await f.runner.poll(); }
   assert.equal(f.probes, probes + 1);
   assert.equal(f.sent?.capability?.ready, false);
+});
+
+test("configuration and credential rotation invalidate readiness within the coalesced probe cadence", timeout, async t => {
+  const f = await fixture(t, { configFile: true });
+  await f.ready();
+  const configuration = { kind: "s3", storeId: f.base.storeId, endpoint: "https://objects.example.net", region: "us-east-1",
+    bucket: "canaveral-fixture", prefix: "", pathStyle: true, credentialsFile: f.credentialsFile };
+  saveRecord(f.credentialsFile, { accessKeyId: "fixture", secretAccessKey: "fixture" });
+  saveRecord(f.configFile, { coldStorage: configuration });
+  await f.runner.poll();
+  assert.equal(f.sent?.capability?.ready, false);
+  assert.equal(f.probes, 1);
+  f.clock.mono += 30;
+  await f.ready();
+  assert.equal(f.probes, 2);
+  saveRecord(f.credentialsFile, { accessKeyId: "fixture-rotated", secretAccessKey: "fixture-rotated" });
+  await f.runner.poll();
+  assert.equal(f.sent?.capability?.ready, false);
+  assert.equal(f.probes, 2);
+  f.clock.mono += 30;
+  await f.ready();
+  assert.equal(f.probes, 3);
 });
 
 test("marker alone survives omission and restart; stale or duplicate directives do not escape it", timeout, async t => {

@@ -2751,7 +2751,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   const setup = options["--setup-file"] ? object(JSON.parse(readFileSync(String(options["--setup-file"]), "utf8")) as unknown) : undefined;
   const local = setup ? object(setup.config) : loadHostConfig(String(options["--config"]));
   const token = options["--enrollment-token-file"] ? readFileSync(String(options["--enrollment-token-file"]), "utf8").trim() : setup?.enrollmentToken;
-  const config: HostConfig = { ...local, url: text(setup?.controllerUrl ?? options["--url"], "controller URL", 8000), stateDir: String(options["--state"]), allowHTTP: options["--allow-http"] === true, ...(token ? { enrollmentToken: secret(token) } : {}), ...(options["--ca-file"] ? { caFile: String(options["--ca-file"]) } : {}) };
+  const config: HostConfig = { ...local, url: text(setup?.controllerUrl ?? options["--url"], "controller URL", 8000), stateDir: String(options["--state"]), ...(setup ? {} : { coldStorageConfigFile: resolve(String(options["--config"])) }), allowHTTP: options["--allow-http"] === true, ...(token ? { enrollmentToken: secret(token) } : {}), ...(options["--ca-file"] ? { caFile: String(options["--ca-file"]) } : {}) };
   const controller = new AbortController();
   const stop = (): void => controller.abort();
   process.once("SIGINT", stop); process.once("SIGTERM", stop);

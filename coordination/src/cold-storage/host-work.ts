@@ -101,7 +101,7 @@ export class ColdHostWork {
       const result = await writeColdArchive({ store, binding: task, machine: task.machine, sources,
         journalDirectory: this.archiveDirectory, producerVersion: this.version, signal });
       if (JSON.stringify(appleColdSources(paths, task.machineId)) !== JSON.stringify(sources)) {
-        throw failure("integrity", "Apple archive source file set changed while uploading.");
+        throw failure("sourceLayout", "Apple archive source file set changed while uploading.");
       }
       journal.write("source.json", { sources: result.sources, parents: {
         storage: coldDirectory(dirname(paths.storage)), assignment: coldDirectory(dirname(paths.assignment)),
@@ -133,7 +133,7 @@ export class ColdHostWork {
       await provider.withColdStop(machine, image, paths, signal, async sources => {
         if (sources.length !== source.sources.length ||
             sources.some((file, i) => file.path !== source.sources[i]?.path || file.sourcePath !== source.sources[i]?.sourcePath)) {
-          throw failure("integrity", "Apple payload file set differs from the pinned source.");
+          throw failure("sourceLayout", "Apple payload file set differs from the pinned source.");
         }
         await verifyColdSources(source.sources, signal);
         const pin = (key: RootKey): RemovalRoot => ({
@@ -150,7 +150,7 @@ export class ColdHostWork {
       const pending = removal;
       await provider.withColdStop(machine, image, paths, signal, async sources => {
         if (sources.length !== source.sources.length || sources.some((file, i) => file.path !== source.sources[i]?.path)) {
-          throw failure("integrity", "Apple removal source differs from the pinned archive.");
+          throw failure("sourceLayout", "Apple removal source differs from the pinned archive.");
         }
         await verifyColdSources(source.sources, signal);
         await this.quarantine(task, pending);
@@ -297,13 +297,7 @@ export class ColdHostWork {
       verified = archive.files;
       journal.write("verified-staging.json", verified);
     }
-    const sources = verified.map(file => {
-      const [root, sub, leaf] = file.path.split("/");
-      const key: RootKey = root === "storage" ? "storage" : "assignment";
-      const directory = published[roots.indexOf(key)] ? paths[key] : stagePath(paths[key], task);
-      return { path: file.path, sourcePath: leaf ? join(directory, task.machineId.toUpperCase(), leaf) : join(directory, sub!), mode: 0, identity: file.identity };
-    });
-    await verifyColdSources(sources, signal);
+    await this.verifyRestoredFiles(task, verified, published);
     for (const [index, key] of roots.entries()) {
       const item = staging[key], live = paths[key], stage = stagePath(live, task);
       if (!item?.directory) throw failure("uncertain", "Verified staging directory is unpinned.");
@@ -324,6 +318,22 @@ export class ColdHostWork {
     return provider.withColdStop(machine, image, paths, signal, async () => ({
       manifestSha256: task.archive.manifestSha256, storagePublished: true, executionStopped: true,
     }), false, true);
+  }
+
+  private async verifyRestoredFiles(task: ColdWorkTask, files: ColdStagingResult["files"], published: boolean[]): Promise<void> {
+    const { target: { paths }, signal } = this;
+    const sources = files.map(file => {
+      const [root, sub, leaf] = file.path.split("/");
+      const key: RootKey = root === "storage" ? "storage" : "assignment";
+      const directory = published[roots.indexOf(key)] ? paths[key] : stagePath(paths[key], task);
+      return { path: file.path, sourcePath: leaf ? join(directory, task.machineId.toUpperCase(), leaf) : join(directory, sub!),
+        mode: file.identity.mode, identity: file.identity };
+    });
+    try { await verifyColdSources(sources, signal); }
+    catch (error) {
+      signal.throwIfAborted();
+      throw failure("integrity", "Verified cold restore files changed before receipt.");
+    }
   }
 
   private async abortRestore(task: Extract<ColdWorkTask, { phase: "restore-abort" }>): Promise<RecordValue> {
@@ -356,17 +366,28 @@ export class ColdHostWork {
   }
 
   private async deleteArchive(task: Extract<ColdWorkTask, { phase: "restore-delete" | "parked-delete" }>): Promise<RecordValue> {
-    const { journal, signal, target: { paths } } = this;
-    if (task.phase === "parked-delete" && roots.some(key => present(paths[key]))) {
-      throw failure("uncertain", "Archive deletion needs confirmed absence of the parked payload.");
+    const { journal, signal, target: { provider, machine, image, paths } } = this;
+    if (task.phase === "parked-delete") {
+      if (roots.some(key => present(paths[key]))) throw failure("uncertain", "Archive deletion needs confirmed absence of the parked payload.");
+      return { ...await deleteColdArchive({ store: this.needStore(), binding: task, pin: task.archive,
+        journalDirectory: this.archiveDirectory, signal }) };
     }
-    if (task.phase === "restore-delete" && task.abandonId) {
-      journal.write("archive-tombstone.json", { ...workBinding(task), abandonId: task.abandonId, prefix: archivePrefix(task),
-        manifestSha256: task.archive.manifestSha256 });
-      return { manifestSha256: task.archive.manifestSha256, archiveTombstoned: true };
+
+    const staging = journal.read<Staging>("staging.json");
+    const verified = journal.read<ColdStagingResult["files"]>("verified-staging.json");
+    if (!staging || !verified || !roots.every(key => this.publication(task, staging, key))) {
+      throw failure("uncertain", "Archive cleanup requires both verified restored payloads.");
     }
-    return { ...await deleteColdArchive({ store: this.needStore(), binding: task, pin: task.archive,
-      journalDirectory: this.archiveDirectory, signal }) };
+    return provider.withColdStop(machine, image, paths, signal, async () => {
+      await this.verifyRestoredFiles(task, verified, [true, true]);
+      if (task.abandonId) {
+        journal.write("archive-tombstone.json", { ...workBinding(task), abandonId: task.abandonId, prefix: archivePrefix(task),
+          manifestSha256: task.archive.manifestSha256 });
+        return { manifestSha256: task.archive.manifestSha256, archiveTombstoned: true };
+      }
+      return { ...await deleteColdArchive({ store: this.needStore(), binding: task, pin: task.archive,
+        journalDirectory: this.archiveDirectory, signal }) };
+    }, false, true);
   }
 }
 

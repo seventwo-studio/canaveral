@@ -322,8 +322,9 @@ export class ColdHost {
     for (const { value: ack } of extension?.acknowledged.items ?? []) {
       const item = sent[ack.reportIndex];
       if (!item) continue;
-      const record = this.journals().get(item.machineId);
-      if (!record) continue;
+      const saved = this.journals().get(item.machineId);
+      if (!saved) continue;
+      const record = structuredClone(saved);
       const evidence = record.reports.find(e => same(e.report, item.evidence.report));
       if (!evidence || evidence.delivery) continue;
       evidence.delivery = ack.status;
@@ -382,7 +383,7 @@ export class ColdHost {
       if (this.active.size >= limit) break;
       if (this.active.has(id) || this.options.busy(id) || !this.authorized(id, directive)) continue;
       const task = directive.task;
-      const record = this.journals().get(id) ?? { generation: task.generation, fenced: true, reports: [] };
+      const record = structuredClone(this.journals().get(id) ?? { generation: task.generation, fenced: true, reports: [] });
       if (task.generation < record.generation || !advance(record, task)) continue;
       if (record.reports.some(e => e.report.generation === task.generation && e.report.phase === task.phase &&
           (e.report.state === "complete" || e.delivery === "rejected"))) continue;
@@ -424,7 +425,9 @@ export class ColdHost {
       report = parseColdWorkReport({ ...fields(task), state: "complete", ...proof });
     } catch (error) {
       if (signal.aborted) return;
-      const code = error instanceof ServiceError ? error.code : "";
+      const errno = (error as NodeJS.ErrnoException | undefined)?.code;
+      const code = error instanceof ServiceError ? error.code :
+        task.phase === "restore-publish" && (errno === "ENOSPC" || errno === "EDQUOT") ? coldStorageErrors.capacity.code : "";
       if (code === coldStorageErrors.unavailable.code && store) {
         this.readyUntil = -Infinity;
         for (const [other, work] of this.active) if (other !== id && work.usesStore) work.controller.abort();
@@ -438,13 +441,14 @@ export class ColdHost {
     }
     // An acknowledgement may have updated the same record during the effect.
     const current = this.journals().get(id);
-    if (current !== record || !same(current.task, task)) return;
+    if (!current || current.generation !== task.generation || !same(current.task, task)) return;
+    const next = structuredClone(current);
     if (report.state === "complete" && task.phase === "park-remove") {
-      record.parked = { pin: task.archive, archiveId: task.archiveId, storeId: task.storeId, assignmentSha256: task.assignmentSha256 };
+      next.parked = { pin: task.archive, archiveId: task.archiveId, storeId: task.storeId, assignmentSha256: task.assignmentSha256 };
     }
-    if (!record.reports.some(e => same(e.report, report))) {
-      record.reports.push({ report });
-      this.save(id, record);
+    if (!next.reports.some(e => same(e.report, report))) {
+      next.reports.push({ report });
+      this.save(id, next);
       if (report.state !== "complete" && report.state !== "released") this.options.log(`Cold storage ${task.phase} ${report.state} (${report.code}).`);
     }
   }
