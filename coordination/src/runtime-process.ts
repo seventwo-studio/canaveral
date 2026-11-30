@@ -39,11 +39,16 @@ export function readRecord(path: string, maximum = 1_048_576,
 export function syncDirectory(path: string): void { const fd = openSync(path, constants.O_RDONLY); try { fsyncSync(fd); } finally { closeSync(fd); } }
 /** Synchronized replacement, private temporary file, never follow destination links. */
 export function saveRecord(path: string, value: unknown): void {
+  saveRecordBytes(path, JSON.stringify(value));
+}
+export function saveRecordBytes(path: string, value: string | Uint8Array): void {
   privateDirectory(dirname(path)); noLinks(path);
   const temporary = join(dirname(path), `.${randomUUID()}.tmp`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
-  try { noLinks(path); renameSync(temporary, path); syncDirectory(dirname(path)); }
+  try {
+    try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
+    noLinks(path); renameSync(temporary, path); syncDirectory(dirname(path));
+  }
   finally { if (present(temporary)) unlinkSync(temporary); }
 }
 export function assignmentFingerprint(machine: RecordValue): string {

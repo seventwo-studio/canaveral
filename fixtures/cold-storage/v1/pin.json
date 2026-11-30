@@ -1,0 +1,15 @@
+{
+  "binding": {
+    "hostId": "00000000-0000-4000-8000-000000000001",
+    "machineId": "00000000-0000-4000-8000-000000000002",
+    "archiveId": "00000000-0000-4000-8000-000000000003",
+    "storeId": "00000000-0000-4000-8000-000000000004"
+  },
+  "pin": {
+    "formatVersion": 1,
+    "manifestSha256": "3b06b6256353a4605086d22f62bcfe096f71abefb1f58f4e07b2400c8d40cbb6",
+    "manifestBytes": 1506,
+    "logicalBytes": 48,
+    "archiveBytes": 1591
+  }
+}
