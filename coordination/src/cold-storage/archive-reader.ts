@@ -268,29 +268,13 @@ async function stage(options: ColdStageOptions): Promise<ColdStagingResult> {
     try {
       let writtenBlocks = 0n;
       await verifyFile(store, binding, prefix, target.file, zero, signal, async (bytes, offset) => {
-        const granularity = 64 * 1024;
-        let start = 0;
-        while (start < bytes.length) {
-          const end = Math.min(start + granularity, bytes.length);
-          if (bytes.subarray(start, end).equals(zero.subarray(0, end - start))) {
-            start = end;
-            continue;
-          }
-          let runEnd = end;
-          while (runEnd < bytes.length) {
-            const next = Math.min(runEnd + granularity, bytes.length);
-            if (bytes.subarray(runEnd, next).equals(zero.subarray(0, next - runEnd))) break;
-            runEnd = next;
-          }
-          const { block, free } = await filesystemCapacity(parent);
-          const first = BigInt(offset + start) / block;
-          const last = (BigInt(offset + runEnd) + block - 1n) / block;
-          const from = first > writtenBlocks ? first : writtenBlocks;
-          if (free < floor + (last - from) * block) throw failure("capacity", "Working filesystem has insufficient restore headroom.");
-          writtenBlocks = last;
-          await writePositionally(handle, bytes.subarray(start, runEnd), offset + start, signal);
-          start = runEnd;
-        }
+        const { block, free } = await filesystemCapacity(parent);
+        const first = BigInt(offset) / block;
+        const end = (BigInt(offset + bytes.length) + block - 1n) / block;
+        const from = first > writtenBlocks ? first : writtenBlocks;
+        if (free < floor + (end - from) * block) throw failure("capacity", "Working filesystem has insufficient restore headroom.");
+        writtenBlocks = end;
+        await writePositionally(handle, bytes, offset, signal);
       });
       signal?.throwIfAborted();
       await handle.truncate(target.file.logicalBytes);
