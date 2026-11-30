@@ -87,15 +87,26 @@ export class MobileVideoSessions implements ControlModule {
       beforeHeartbeat: (db, host, body) => {
         // Unattached offers need no journal. Completed or resolved captures may
         // discard theirs, but a journal that reappears must still agree with history.
-        const expected = db.prepare(`SELECT *, (${UNRESOLVED_VIDEO_RESERVATION}) AS journal_required
-          FROM mobile_video_sessions v WHERE v.host=? AND v.host_attached=1`).all(host) as unknown as (Row & { journal_required: number })[];
+        const entries = (body.captureJournals as { entries?: unknown } | undefined)?.entries;
+        const reported = Array.isArray(entries) && entries.length <= 32768 ? entries : [];
+        const ids = reported.flatMap(e => typeof e?.id === 'string' ? [e.id] : []);
+        const expected = db.prepare(`SELECT *, (v.host_attached=1 AND ${UNRESOLVED_VIDEO_RESERVATION}) AS journal_required
+          FROM mobile_video_sessions v WHERE v.host=? AND ((v.host_attached=1 AND ${UNRESOLVED_VIDEO_RESERVATION})
+            OR v.id IN (SELECT value FROM json_each(?)))`).all(host, JSON.stringify(ids)) as unknown as (Row & { journal_required: number })[];
         const result = observeCaptureRecovery(db, host, body, expected, this.store.clock());
         if (result.captureRecovery?.blocked) {
           db.prepare(`UPDATE mobile_video_sessions AS v SET recovery_held=1 WHERE v.host=? AND ${UNRESOLVED_VIDEO_RESERVATION}`).run(host);
         } else if (result.captureRecovery) {
           db.prepare("UPDATE mobile_video_sessions SET recovery_held=0,cleaned=CASE WHEN host_attached=0 AND state='disconnected' THEN 1 ELSE cleaned END WHERE host=? AND recovery_held=1").run(host);
         }
-        return result;
+        if (result.captureRecovery?.blocked !== false) return result;
+        const cleaned = new Map(expected.filter(r => r.cleaned === 1).map(r => [r.id, r]));
+        const captureJournalAcknowledged = reported.filter(entry => {
+          const r = cleaned.get(entry.id);
+          return r && r.generation === entry.generation && r.machine === entry.machineId && r.kind === entry.kind &&
+            (entry.state === 'finished' || entry.state === 'unknown');
+        }).slice(0, 256).map(entry => entry.id as string);
+        return { ...result, captureJournalAcknowledged };
       },
       additionalReservationsSql: { id: 'mobile-video-v1', query: reservations },
       additionalReservations: (db, host) => { const r = db.prepare(reservations).get(host)!; return { cpu: Number(r.cpu), memoryMiB: Number(r.memoryMiB) }; },

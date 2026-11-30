@@ -474,12 +474,19 @@ export class HostRunner {
       this.captureJournals.requireReady();
       return this.transport.request('POST', path, { generation, ...body }, identity.credential, this.stopController.signal);
     };
+    const acknowledge = async (body: RecordValue) => {
+      const reply = await send(body);
+      if (!this.captureDispatch && reply.cleaned === true && body.cleaned === true) {
+        const saved = this.captureJournals.load(kind, machineId, id, generation)?.saved;
+        if (saved) this.captureJournals.save(kind, id, { ...saved, cleanupAcknowledged: true });
+      }
+    };
     const report = (async () => {
       const { ackReceived, stop, ...cleanup } = receipt;
-      if (ackReceived === undefined && stop === undefined) { await send(cleanup); return; }
+      if (ackReceived === undefined && stop === undefined) { await acknowledge(cleanup); return; }
       const { saved } = journal;
       if (saved.legacyReceipt !== true) {
-        try { await send(receipt); return; }
+        try { await acknowledge(receipt); return; }
         catch (error) {
           // Older controllers reject the extra fields with their exact-body validation.
           if (!(error instanceof ServiceError) || error.status !== 400 || error.code !== 'invalid_request' || error.outcome === 'unknown') throw error;
@@ -492,7 +499,7 @@ export class HostRunner {
         try { this.captureJournals.save(kind, id, { ...current, legacyReceipt: true }); }
         catch { this.log('Could not journal that the controller refused recording or fence evidence.'); }
       }
-      await send(cleanup);
+      await acknowledge(cleanup);
     })();
     this.videoReceipts.set(journal.path, report);
     try { await report; } finally { this.videoReceipts.delete(journal.path); }
@@ -923,6 +930,10 @@ export class HostRunner {
     saveRecord(join(this.state, "update-assignments.json"), { machines: [...this.updateAssignments.values()] });
     this.captureDispatch = response.captureDispatch === true;
     this.assignments = machines; this.queues = queues; this.lastContact = timed ? sent : 0;
+    const acknowledged = new Set(Array.isArray(response.captureJournalAcknowledged) ? response.captureJournalAcknowledged : []);
+    const heldCaptures = new Set([...queues.video, ...queues.liveCaptures].map(job => job.id));
+    this.captureJournals.retire(body.captureJournals, acknowledged, id => heldCaptures.has(id) ||
+      this.active.has(`video:${id}`) || this.active.has(`live-capture:${id}`) || this.liveCaptures?.active(id) === true, !this.captureDispatch);
     // Delivered: work that ended before this heartbeat has now been counted as activity.
     for (const id of reportedBusy) this.recentlyBusy.delete(id);
     if (maintenance !== undefined) this.maintenanceFence = maintenance;

@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { identifier } from './consumers.ts';
@@ -17,13 +17,14 @@ const uuid = (value: unknown): string => {
 };
 
 function validate(kind: Kind, saved: Saved): void {
-  const { state, cleaned, hostCleaned, deviceStopped, ackReceived, legacyReceipt, stop } = saved;
+  const { state, cleaned, hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, stop } = saved;
   const unfinished = state === 'attaching' || state === 'started';
   const finished = state === 'finished' && cleaned === true;
   const unknown = state === 'unknown' && cleaned === false;
   if (unfinished ? cleaned !== undefined : !finished && !unknown) throw new Error('Invalid capture state or cleanup marker.');
-  if ([hostCleaned, deviceStopped, ackReceived, legacyReceipt].some(value => value !== undefined && value !== true) ||
-      (unfinished && [hostCleaned, deviceStopped, ackReceived, legacyReceipt, stop].some(value => value !== undefined)) ||
+  if ([hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged].some(value => value !== undefined && value !== true) ||
+      (unfinished && [hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, stop].some(value => value !== undefined)) ||
+      (cleanupAcknowledged && !finished) ||
       (ackReceived && (kind !== 'video' || !finished)) ||
       (deviceStopped && (kind !== 'live' || hostCleaned !== true))) throw new Error('Invalid capture cleanup evidence.');
   if (stop !== undefined) {
@@ -176,6 +177,7 @@ export class CaptureJournals {
       // Once capture ends, only receipt compatibility and independent device stop proof can be added.
       if ((current.state === 'finished' || current.state === 'unknown') &&
           !isDeepStrictEqual({ ...current, ...(saved.legacyReceipt ? { legacyReceipt: true } : {}),
+            ...(saved.cleanupAcknowledged ? { cleanupAcknowledged: true } : {}),
             ...(saved.deviceStopped ? { deviceStopped: true } : {}), ...(saved.ackReceived ? { ackReceived: true } : {}) }, saved)) {
         throw unknownOutcome('Capture journal cannot change settled capture evidence.');
       }
@@ -200,6 +202,21 @@ export class CaptureJournals {
         kind: kind === 'video' ? 'record' : 'live', id, machineId, generation, state: saved.state,
         restored, hostCleaned: saved.hostCleaned === true,
       })) };
+  }
+
+  /** Accept only acknowledgements of entries in the heartbeat snapshot, after work has drained. */
+  retire(report: ReturnType<CaptureJournals['report']>, acknowledged: Set<unknown>, busy: (id: string) => boolean, legacy: boolean): void {
+    if (this.blocked) return;
+    for (const observed of report.entries) {
+      if (busy(observed.id) || !['finished', 'unknown'].includes(String(observed.state))) continue;
+      const entry = this.entries.get(observed.id);
+      if (!entry || entry.saved.state !== observed.state || entry.generation !== observed.generation ||
+          !(acknowledged.has(entry.id) || legacy && entry.saved.cleanupAcknowledged === true)) continue;
+      this.read(entry);
+      unlinkSync(entry.path);
+      this.entries.delete(entry.id);
+      this.stamps.delete(entry.path);
+    }
   }
 
   forDevice(kind: Kind, machineId: string): { id: string; saved: Saved }[] {

@@ -1687,7 +1687,10 @@ by the recording path's rules. A wedged encoder never frees capacity.
   a held capture whose host has attached. The controller leaves its recorded
   journal history untouched when a report is uncertain. Completed captures may
   omit their journals, but any journal they report must agree with the recorded
-  state. An unattached offer can legitimately have no journal. A runner that
+  state. The controller acknowledges up to 256 reported terminal journals per
+  heartbeat after positive cleanup. The runner removes them once their work
+  has drained. With v0.7.1, a successful cleanup receipt confirms retirement.
+  Unresolved journals stay on disk. An unattached offer can legitimately have no journal. A runner that
   discovers a fault after receiving work reports it in a heartbeat without
   attaching the queued captures. The mark blocks recordings and live views across the host
   with non-retryable `capture_journal_uncertain`, even when the runner or

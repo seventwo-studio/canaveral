@@ -231,6 +231,32 @@ test('a new broker acknowledges a standalone recording from the v0.7.1 runner', 
   assert.equal(await f.reservedCpu(), baseline);
 });
 
+for (const peer of ['current', 'legacy-controller'] as const) {
+  test(`retire only acknowledged terminal capture journals with a ${peer} peer`, { timeout: 15000 }, async t => {
+    const f = await fixture(t, undefined, peer === 'current' ? undefined : peer);
+    const unknown = join(f.config.stateDir, 'work', 'video', `${randomUUID()}.json`);
+    saveRecord(unknown, { state: 'unknown', cleaned: false, generation: randomUUID(), machineId: randomUUID() });
+    const session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+    const finished = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${session.id}.json`);
+    const pending = f.videoApi.connect(session, { timeoutMs: 5000 });
+    await f.runner.poll(); await f.runner.step();
+    const video = await pending;
+    await f.opened;
+    await f.runner.poll();
+    assert.equal(readRecord(finished).state, 'started', 'a held journal must survive heartbeat');
+    f.release();
+    await video.record({ write: bytes => bytes.length });
+    assert.equal(readRecord(finished).state, 'finished');
+    // The worker receipt and heartbeat can cross. Poll until the acknowledged
+    // terminal journal has retired, including the case of an active receipt send.
+    for (let polls = 0; polls < 25 && existsSync(finished); polls++) await f.runner.poll();
+    assert.equal(existsSync(finished), false);
+    assert.equal(readRecord(unknown).state, 'unknown');
+    await f.runner.poll();
+    assert.equal((await f.status()).captureRecovery, null);
+  });
+}
+
 test('a broker close observed after ready prevents recording dispatch despite cached runner authority', { timeout: 15000 }, async t => {
   const f = await fixture(t), recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
   const connect = SessionConnection.connect.bind(SessionConnection);
