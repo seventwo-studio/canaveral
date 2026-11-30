@@ -18,8 +18,8 @@ export interface TerminalTarget {
   fingerprint: string;
   canRetryClose: boolean;
   authorized(): boolean;
-  stopped(): boolean;
-  control(operation: ReturnType<typeof operationRequest>, check?: () => boolean): Promise<RecordValue>;
+  /** Call dispatch immediately before handing an open to the provider. A refusal before it has no effect. */
+  control(operation: ReturnType<typeof operationRequest>, check?: () => boolean, dispatch?: () => void): Promise<RecordValue>;
   release(): void;
 }
 interface CleanupReceipt { id: string; machine: string; owner: string; fingerprint: string; pty: string; opened: number }
@@ -32,6 +32,7 @@ interface Terminal {
   opened: boolean;
   mayExist: boolean;
   retired: boolean;
+  stopProven?: boolean;
   closeUncertain?: boolean;
   recovered?: boolean;
   channel?: TerminalChannel;
@@ -47,6 +48,7 @@ export class RemoteTerminals {
   private readonly attempted = new Map<string, string>();
   private jobs = new Map<string, TerminalJob>();
   private closing = false;
+  private refusal?: { work: Promise<void>; close(): void };
   constructor(private readonly clock: () => number, private readonly wall: () => number, private readonly attachments: TerminalAttachments,
     private readonly store: SqliteStore) {
     this.receipts = new Map(store.transaction(db => {
@@ -64,20 +66,28 @@ export class RemoteTerminals {
 
   step(jobs: readonly TerminalJob[], target: (job: TerminalJob) => TerminalTarget | undefined,
     connect: (job: TerminalJob, check: () => boolean) => Promise<TerminalChannel>,
-    recover: (receipt: CleanupReceipt) => TerminalTarget | undefined): void {
+    recover: (receipt: CleanupReceipt) => TerminalTarget | undefined,
+    gone: (machine: string) => boolean = () => false): void {
     this.jobs = new Map(jobs.map(job => [job.id, job]));
     for (const id of this.attempted.keys()) if (!this.jobs.has(id)) this.attempted.delete(id);
     for (const r of this.receipts.values()) {
       if (this.terminals.has(r.id)) continue;
-      const owned = recover(r);
+      let owned: TerminalTarget | undefined;
+      try {
+        if (gone(r.machine)) { this.forget(r.id); continue; }
+        owned = recover(r);
+      } catch { continue; }
       if (!owned) continue;
       const job: TerminalJob = { id: r.id, ownerId: r.owner, machineId: r.machine, generation: '', state: 'detached', reconnect: true, attachBefore: '' };
       this.terminals.set(r.id, { job, target: owned, pty: r.pty, created: 0, used: 0, opened: r.opened === 1,
         mayExist: true, retired: true, recovered: true, retryAt: this.clock(), failures: 0 });
     }
     for (const t of this.terminals.values()) {
-      if (!this.active(t)) t.retired = true;
-      if (t.retired) { t.channel?.close(); this.cleanup(t); }
+      try {
+        t.stopProven ||= gone(t.job.machineId);
+        if (t.stopProven || !this.active(t)) t.retired = true;
+        if (t.retired) { t.channel?.close(); this.cleanup(t); }
+      } catch { t.retired = true; t.channel?.close(); }
     }
     if (this.closing) return;
     for (const job of jobs) {
@@ -88,8 +98,12 @@ export class RemoteTerminals {
         const unclaimed = [...this.receipts.values()].filter(r => !this.terminals.has(r.id));
         if (this.terminals.size + unclaimed.length >= TERMINALS_PER_HOST ||
             [...this.terminals.values()].filter(other => other.job.machineId === job.machineId).length +
-            unclaimed.filter(r => r.machine === job.machineId).length >= TERMINALS_PER_MACHINE) continue;
-        const owned = target(job);
+            unclaimed.filter(r => r.machine === job.machineId).length >= TERMINALS_PER_MACHINE) {
+          if (!this.refusal) this.refuseCapacity(job, connect);
+          continue;
+        }
+        let owned: TerminalTarget | undefined;
+        try { owned = target(job); } catch { continue; }
         if (!owned) continue;
         const now = this.clock();
         t = { job, target: owned, pty: randomUUID(), created: now, used: now, opened: false, mayExist: false, retired: false, retryAt: now, failures: 0 };
@@ -99,6 +113,25 @@ export class RemoteTerminals {
       const terminal = t;
       this.work(t, () => this.attach(terminal, job, connect));
     }
+  }
+
+  private refuseCapacity(job: TerminalJob, connect: (job: TerminalJob, check: () => boolean) => Promise<TerminalChannel>): void {
+    // One refusal connection per runner. It owns no PTY and never queues native work.
+    let channel: TerminalChannel | undefined;
+    const allowed = () => !this.closing && this.jobs.get(job.id)?.generation === job.generation;
+    this.attempted.set(job.id, job.generation);
+    const work = (async () => {
+      channel = await connect(job, allowed);
+      if (!await this.ready(channel, job) || !allowed()) return;
+      await terminalError(channel, 'Remote terminal capacity is full. Existing terminals or unconfirmed cleanup still hold permits.');
+    })().catch(() => {}).finally(() => { channel?.close(); delete this.refusal; });
+    this.refusal = { work, close: () => channel?.close() };
+  }
+
+  private async ready(channel: TerminalChannel, job: TerminalJob): Promise<boolean> {
+    const ready = await channel.receive(30);
+    return !!ready && !(ready instanceof Uint8Array) && ready.type === 'ready' &&
+      ready.sessionId === job.id && ready.generation === job.generation && ready.capability === 'pty';
   }
 
   private work(t: Terminal, operation: () => Promise<void>): void {
@@ -121,25 +154,35 @@ export class RemoteTerminals {
     this.attempted.set(job.id, job.generation);
     t.failures = 0;
     const live = () => allowed() && channel.open;
-    const control = (action: string, args: RecordValue, check?: () => boolean) =>
-      t.target.control(operationRequest({ id: randomUUID(), action, arguments: { ...args, session: t.pty } }), check);
+    const control = (action: string, args: RecordValue, check?: () => boolean, dispatch?: () => void) =>
+      t.target.control(operationRequest({ id: randomUUID(), action, arguments: { ...args, session: t.pty } }), check, dispatch);
     let detach: (() => void) | undefined;
     try {
-      const ready = await channel.receive(30);
-      if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== job.id || ready.generation !== job.generation || ready.capability !== 'pty' || !live()) return;
+      if (!await this.ready(channel, job) || !live()) return;
       if (job.reconnect && !t.opened) {
-        t.retired = true;
-        await terminalError(channel, 'This terminal has ended. Open a new terminal.');
+        try { await terminalError(channel, 'This terminal has ended. Open a new terminal.'); }
+        finally { t.retired = true; }
         return;
       }
       detach = this.attachments.claim(job.machineId, t.pty);
       if (!t.opened) {
         const receipt = { id: job.id, machine: job.machineId, owner: job.ownerId, fingerprint: t.target.fingerprint, pty: t.pty, opened: 0 };
-        this.store.transaction(db => db.prepare('INSERT INTO remote_pty_cleanup VALUES (?,?,?,?,?,0)')
-          .run(receipt.id, receipt.machine, receipt.owner, receipt.fingerprint, receipt.pty));
-        this.receipts.set(job.id, receipt);
-        t.mayExist = true; // Set before dispatch, including a lost open acknowledgement.
-        if ((await control('shell-open', {}, live)).session !== t.pty) throw new ServiceError('Terminal open was not confirmed.', 409);
+        const dispatch = () => {
+          if (t.mayExist) return;
+          this.store.transaction(db => db.prepare('INSERT INTO remote_pty_cleanup VALUES (?,?,?,?,?,0)')
+            .run(receipt.id, receipt.machine, receipt.owner, receipt.fingerprint, receipt.pty));
+          this.receipts.set(job.id, receipt);
+          t.mayExist = true;
+        };
+        try {
+          const result = await control('shell-open', {}, live, dispatch);
+          // A response from an adapter already holding this identity is also evidence.
+          dispatch();
+          if (result.session !== t.pty) throw new ServiceError('Terminal open was not confirmed.', 409);
+        } catch (error) {
+          if (!t.mayExist) this.release(t);
+          throw error;
+        }
         t.opened = true;
         this.store.transaction(db => db.prepare('UPDATE remote_pty_cleanup SET opened=1 WHERE id=?').run(job.id));
         receipt.opened = 1;
@@ -153,7 +196,6 @@ export class RemoteTerminals {
           if (request.action !== 'shell-read' || result.data) t.used = this.clock();
           return result;
         } catch (error) {
-
           // Never let a new viewer take over a PTY with uncertain native input.
           if (request.action !== 'shell-read' || error instanceof ServiceError && error.status === 404) t.retired = true;
           throw error;
@@ -161,35 +203,39 @@ export class RemoteTerminals {
       }, live, {
         async onExit() {
           // Keep the connection open until the browser receives the exit status.
-          try { await channel.receive(2); } finally { t.retired = true; }
+          try { await awaitViewerClose(channel); } finally { t.retired = true; }
         },
       });
     } catch {
-
-      if (t.mayExist && !t.opened) t.retired = true;
       if (live()) {
         try { await terminalError(channel, 'The runner could not open this terminal.'); } catch { /* Peer ended. */ }
       }
+      if (t.mayExist && !t.opened) t.retired = true;
     } finally { detach?.(); channel.close(); delete t.channel; }
   }
 
+  private forget(id: string): void {
+    this.store.transaction(db => db.prepare('DELETE FROM remote_pty_cleanup WHERE id=?').run(id));
+    this.receipts.delete(id);
+  }
+
+  private release(t: Terminal): void {
+    if (this.receipts.has(t.job.id)) this.forget(t.job.id);
+    t.target.release();
+    this.terminals.delete(t.job.id);
+  }
+
   private cleanup(t: Terminal): void {
-    if (t.work || this.clock() < t.retryAt) return;
-    const release = () => {
-      if (t.mayExist) {
-        this.store.transaction(db => db.prepare('DELETE FROM remote_pty_cleanup WHERE id=?').run(t.job.id));
-        this.receipts.delete(t.job.id);
-      }
-      t.target.release(); this.terminals.delete(t.job.id);
-    };
-    if (!t.mayExist || t.target.stopped()) { release(); return; }
+    if (t.work) return;
+    if (!t.mayExist || t.stopProven) { this.release(t); return; }
+    if (this.clock() < t.retryAt) return;
     if (t.closeUncertain && !t.target.canRetryClose) return;
     this.work(t, async () => {
       try {
         const result = await t.target.control(operationRequest({ id: randomUUID(), action: 'shell-close', arguments: { session: t.pty } }));
-        if (result.closed === true || result.state === 'closed') { release(); return; }
+        if (result.closed === true || result.state === 'closed') { this.release(t); return; }
       } catch (error) {
-        if (error instanceof ServiceError && error.status === 404 && t.opened && (!t.recovered || t.target.canRetryClose)) { release(); return; }
+        if (error instanceof ServiceError && error.status === 404 && t.opened && (!t.recovered || t.target.canRetryClose)) { this.release(t); return; }
       }
       t.closeUncertain = true;
       t.retryAt = this.clock() + Math.min(30, 2 ** Math.min(t.failures++, 5));
@@ -198,7 +244,9 @@ export class RemoteTerminals {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.refusal?.close();
     for (const t of this.terminals.values()) t.channel?.close();
+    await this.refusal?.work;
     await Promise.allSettled([...this.terminals.values()].map(t => t.work));
     for (const t of this.terminals.values()) { t.retryAt = this.clock(); this.cleanup(t); }
     await Promise.allSettled([...this.terminals.values()].map(t => t.work));
@@ -219,5 +267,14 @@ async function terminalReadRetry(work: () => Promise<RecordValue>, read: boolean
 
 async function terminalError(channel: TerminalChannel, message: string): Promise<void> {
   await channel.sendControl({ type: 'error', code: 'session_incomplete', message, outcome: 'unknown' });
-  await channel.receive(2);
+  await awaitViewerClose(channel);
+}
+
+/** The dashboard closes its socket after consuming exited. Input already in
+ * flight cannot acknowledge output. A single deadline bounds the entire drain. */
+async function awaitViewerClose(channel: TerminalChannel): Promise<void> {
+  const deadline = setTimeout(() => channel.close(), 2000);
+  try {
+    while (channel.open) await channel.receive(2);
+  } finally { clearTimeout(deadline); }
 }

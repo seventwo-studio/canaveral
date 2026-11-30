@@ -227,12 +227,13 @@ export class UploadReader {
 export class GuestHelperBinding {
   constructor(readonly request: (path: string, body: Record<string, unknown> | null) => Promise<unknown>, readonly authorized: () => boolean,
     readonly cleanupAuthorized?: () => boolean) {}
-  async call(path: string, body: Record<string, unknown> | null, cleanup = false): Promise<Record<string, unknown>> {
+  async call(path: string, body: Record<string, unknown> | null, cleanup = false, dispatch?: () => void): Promise<Record<string, unknown>> {
     if (cleanup && !["/v1/display/release", "/v1/shell/close"].includes(path)) throw new ServiceError("This operation is not owned input or terminal cleanup.", 409);
     const allowed = cleanup ? this.cleanupAuthorized ?? this.authorized : this.authorized;
     const check = (): boolean => { try { return allowed() === true; } catch { return false; } };
     if (!check()) throw new ServiceError("Guest assignment authorization ended.", 410);
     let result: unknown;
+    dispatch?.();
     try { result = await this.request(path, body); }
     catch (error) {
       const known = error instanceof ServiceError && error.status === 409 && ["input_busy", "input_stale", "input_reset_uncertain", "capability_unsupported"].includes(error.code);

@@ -130,10 +130,11 @@ export class GuestAccess {
     void response.catch(() => {});
     return { request, response };
   }
-  private async json(b: GuestBinding, method: string, route: string, body: Buffer, headers: Record<string, string | number> = {}, terminalLookup = false): Promise<Record<string, unknown>> {
+  private async json(b: GuestBinding, method: string, route: string, body: Buffer, headers: Record<string, string | number> = {}, terminalLookup = false, dispatch?: () => void): Promise<Record<string, unknown>> {
     const { request, response } = this.open(b, method, route, { "Content-Type": "application/json", "Content-Length": body.length, ...headers });
     const timer = setTimeout(() => request.destroy(), 12000);
     try {
+      dispatch?.();
       request.end(body); const r = await response, chunks: Buffer[] = []; let size = 0;
       for await (const part of r) {
         if (!authorized(b.authorized)) throw transportError(method === "POST");
@@ -163,12 +164,12 @@ export class GuestAccess {
     if (receipt.state === "intent" || componentTargetKey(receipt.target) !== componentTargetKey(request.target) || (["jobId", "attemptId", "installationId", "releaseId", "fileSetDigest"] as const).some(k => receipt[k] !== request[k])) throw transportError(true);
     return receipt as ComponentAdoptionReceipt;
   }
-  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean): Promise<Record<string, unknown>> {
+  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean, dispatch?: () => void): Promise<Record<string, unknown>> {
     if (image.mode === "headless" && ["screenshot", "hierarchy", "accessibility", "accessibility-action", "tap", "swipe", "text", "key"].includes(request.action as string)) throw new InputDenied("This headless guest has no graphical control or accessibility service.", 409, { code: "capability_unsupported" });
     const binding = await this.binding(machine, image, folder);
     if (terminalAuthority && !terminalAuthority()) throw new ServiceError("Terminal authorization ended before guest dispatch.", 410);
     const terminalLookup = terminalAuthority !== undefined && ["shell-read", "shell-close"].includes(String(request.action));
-    try { const value = await this.json(binding, "POST", "/control", jsonBytes(request, 1048576), {}, terminalLookup); this.connectionSucceeded(uuid(machine.id)); return value; }
+    try { const value = await this.json(binding, "POST", "/control", jsonBytes(request, 1048576), {}, terminalLookup, dispatch); this.connectionSucceeded(uuid(machine.id)); return value; }
     catch (error) { if (!(error instanceof InputDenied || error instanceof GuestOperationError)) this.connectionFailed(uuid(machine.id)); throw error; }
   }
   async shutdown(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, boot: string): Promise<void> {

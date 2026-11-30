@@ -768,7 +768,7 @@ export class GuestHelperAccess {
     return binding;
   }
   private app(app: string | undefined): void { if (app !== undefined) throw new ServiceError("Native guest files do not use simulator app containers.", 400); }
-  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean): Promise<Record<string, unknown>> {
+  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean, dispatch?: () => void): Promise<Record<string, unknown>> {
     const args = request.arguments;
     if (!args || typeof args !== "object" || Array.isArray(args)) throw new ServiceError("Invalid native guest arguments.", 400);
     const action = request.action;
@@ -776,7 +776,7 @@ export class GuestHelperAccess {
       const b = await this.binding(machine, image, folder);
       return new GuestChunkShells((path, body) => {
         if (terminalAuthority && !terminalAuthority()) throw new ServiceError("Terminal authorization ended before guest dispatch.", 410);
-        return b.call(path, body, action === "shell-close");
+        return b.call(path, body, action === "shell-close", dispatch);
       }).control(action, args as Record<string, unknown>);
     }
     if (action === "list-files") {

@@ -228,6 +228,7 @@ export class AndroidProvider extends MobileProvider {
     if (machine.warm != null && machine.lease != null) this.resumeDiscard(machine, folder);
     const storage = this.storage(machine, image);
     const report = await this.reconcileLocked(machine, image, storage, folder, typeof lease === "function" ? lease as () => LeaseAuthorization : undefined, typeof warm === "function" ? warm as () => WarmAuthorization : undefined);
+    if (report.state === "stopped") this.forgetStoppedShells(machine);
     if (machine.warm == null) return report;
     // Every report of a pool device says which binding it describes, so the controller never takes a
     // warm-phase observation for the adopted device, and learns whether the lease got the warm device.
@@ -238,7 +239,7 @@ export class AndroidProvider extends MobileProvider {
   private reconcileLocked(machine: RecordValue, image: RecordValue, storage: string, folder: string, lease: (() => LeaseAuthorization) | undefined, warm: (() => WarmAuthorization) | undefined): Promise<RecordValue> {
     return locked(path.join(storage, "assignment.lock"), async () => {
       if (machine.desired !== "running" && machine.desired !== "stopped") throw new ServiceError("Invalid desired mobile state.", 400);
-      if (machine.desired === "stopped") { await this.closeShells(machine); await this.closeTunnels(machine); }
+      if (machine.desired === "stopped") { void this.closeShells(machine).catch(() => {}); await this.closeTunnels(machine); }
       if (machine.lease != null || machine.warm != null) return this.reconcileSupervised(machine, image, storage, folder, lease, warm);
       const endpoint = await this.endpoint(machine, storage), launchPath = path.join(storage, "launch.json"), stopPath = path.join(storage, "stop.json");
       if (endpoint) {
@@ -666,7 +667,7 @@ export class AndroidProvider extends MobileProvider {
     const storage = this.leaseStorage(machine);
     if (!fs.existsSync(storage)) return { state: "stopped" };
     await this.closeShells(machine); await this.closeTunnels(machine);
-    if (await this.leaseStopped(machine, storage)) { this.supervisors.delete(uuid(machine.id)); return { state: "stopped" }; }
+    if (await this.leaseStopped(machine, storage)) { this.supervisors.delete(uuid(machine.id)); this.forgetStoppedShells(machine); return { state: "stopped" }; }
     this.fenceLease(storage);
     return { state: "stopping" };
   }
@@ -874,11 +875,11 @@ export class AndroidProvider extends MobileProvider {
   }
   /** Only opening a PTY needs ADB endpoint discovery. I/O and owned cleanup
    * address the already opened native process, under the runner's boot fence. */
-  async ownerShellControl(machine: RecordValue, image: RecordValue, folder: string, request: DeviceRequest): Promise<RecordValue> {
+  async ownerShellControl(machine: RecordValue, image: RecordValue, folder: string, request: DeviceRequest, dispatch?: () => void): Promise<RecordValue> {
     if (typeof machine.ownerId !== "string" || machine.lease != null || machine.warm != null)
       throw new ServiceError("Account terminal authority ended.", 410);
     this.executionAllowed(machine);
-    if (request.action === "shell-open") return this.control(machine, image, folder, request);
+    if (request.action === "shell-open") return this.control(machine, image, folder, request, dispatch);
     const result = await this.shellControl(machine, request, []);
     if (request.action === "shell-resize" && result.rows === request.arguments.rows && result.cols === request.arguments.cols)
       return { resized: true };
@@ -888,7 +889,7 @@ export class AndroidProvider extends MobileProvider {
     }
     return result;
   }
-  override async control(machine: RecordValue, image: RecordValue, folder: string, input: DeviceRequest): Promise<RecordValue> {
+  override async control(machine: RecordValue, image: RecordValue, folder: string, input: DeviceRequest, dispatch?: () => void): Promise<RecordValue> {
     this.executionAllowed(machine);
     const request = operationRequest(input), args = request.arguments, action = request.action;
     if (action === "accessibility" || action === "accessibility-action") return this.mobileAccessibility(machine, image, folder, request);
@@ -897,7 +898,7 @@ export class AndroidProvider extends MobileProvider {
     const serial = await this.endpoint(machine, storage);
     if (!serial && stopped && await this.processStopped(machine, storage)) stopped();
     if (!serial || await this.adb(serial, ["shell", "getprop", "sys.boot_completed"]) !== "1") throw new ServiceError("Android device is not ready.");
-    if (action.startsWith("shell-")) return this.shellControl(machine, request, [this.tool("adb"), "-s", serial, "shell", "-tt"]);
+    if (action.startsWith("shell-")) return this.shellControl(machine, request, [this.tool("adb"), "-s", serial, "shell", "-tt"], dispatch);
     if (action === "list-files") {
       const directory = text(args.path, "guest directory");
       if ("app" in args || !directory.startsWith("/")) throw new ServiceError("Android browsing requires an absolute path without app.", 400);

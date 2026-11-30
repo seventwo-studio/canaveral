@@ -160,3 +160,27 @@ test("iOS lost delete response waits for absence without repeating the command",
   assert.equal((await remove()).state, "complete");
   assert.equal(attempts, 1);
 });
+
+test("Android stop proceeds while an owned PTY close fails", async t => {
+  const f = androidFixture(t), closing = Promise.withResolvers<void>();
+  void closing.promise.catch(() => {});
+
+  let closeCalls = 0;
+  f.transport.shells = { async open() { return {
+    async read() { return {}; }, async write() { return {}; }, async resize() { return {}; },
+    close() { closeCalls++; return closing.promise; },
+  }; } };
+  const machine = { ...f.machine, ownerId: randomUUID() };
+  await f.provider.reconcile(machine, f.image, f.root);
+  f.setDevices({ "emulator-5554": "device" });
+  const open = operationRequest({ id: randomUUID(), action: "shell-open", arguments: { session: randomUUID() } });
+  await f.provider.ownerShellControl(machine, f.image, f.root, open);
+  const stopping = { ...machine, desired: "stopped" };
+  const work = f.provider.reconcile(stopping, f.image, f.root);
+  closing.reject(new Error("PTY close unconfirmed"));
+  assert.equal((await work).state, "stopping");
+  assert.equal(f.calls.filter(argv => argv.slice(-2).join(" ") === "emu kill").length, 1);
+  f.setStopped();
+  assert.equal((await f.provider.reconcile(stopping, f.image, f.root)).state, "stopped");
+  assert.equal(closeCalls, 1);
+});

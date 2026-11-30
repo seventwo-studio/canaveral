@@ -1782,7 +1782,15 @@ export class HostRunner {
       (job, authorized) => SessionConnection.connect(this.config.url,
         `/v1/hosts/${identity.id}/terminal-sessions/${job.id}/${job.generation}`, identity.credential,
         { authorized, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }),
-      receipt => this.fresh() ? this.terminalTarget({ machineId: receipt.machine, ownerId: receipt.owner }, receipt.fingerprint) : undefined);
+      receipt => this.fresh() ? this.terminalTarget({ machineId: receipt.machine, ownerId: receipt.owner }, receipt.fingerprint) : undefined,
+      machineId => this.fresh() && this.terminalBootGone(machineId));
+  }
+  private terminalBootGone(id: string): boolean {
+    const assigned = this.assignments.find(machine => machine.id === id);
+    const retained = assigned ?? this.updateAssignments.get(id);
+    // A fresh inventory omits assignments that have left this runner. For a
+    // retained machine, only observed stop is a proof across assignment changes.
+    return !retained || retained.observed === "stopped";
   }
   private terminalTarget(job: Pick<TerminalJob, "machineId" | "ownerId">, recovery?: string): TerminalTarget | undefined {
     const assigned = this.assignments.find(m => m.id === job.machineId);
@@ -1809,21 +1817,17 @@ export class HostRunner {
       fingerprint,
       canRetryClose: !(runtime instanceof AndroidProvider),
       authorized: () => authorized() && (!boot || sameMobileDisplayBoot(runtime, machine, image, folder, boot)), release,
-      stopped: () => {
-        const current = this.assignments.find(m => m.id === job.machineId) ?? this.updateAssignments.get(job.machineId);
-        if (current?.hostId !== host || assignmentFingerprint(current) !== fingerprint) return false;
-        return current.observed === 'stopped' || current.desired === 'stopped' && this.reports.get(job.machineId)?.state === 'stopped';
-      },
-      control: (request, live) => assignmentAccess(machine, folder, async () => {
+      control: (request, live, dispatch) => assignmentAccess(machine, folder, async () => {
         if (live && !live()) throw new ServiceError('Terminal assignment ended.', 410);
         runtime.executionAllowed?.(machine);
         if (readRecord(join(folder, "assignment.json")).fingerprint !== fingerprint) throw new ServiceError('Terminal assignment changed.', 410);
         if (runtime instanceof AndroidProvider && backend === runtime) {
-          const operate = () => runtime.ownerShellControl(machine, image, folder, request);
+          const operate = () => runtime.ownerShellControl(machine, image, folder, request, dispatch);
           return live ? runtime.withDisplayAuthorization(live, operate) : operate();
         }
         if (backend instanceof LinuxGuestAccess || backend instanceof GuestHelperAccess)
-          return backend.control(machine, image, folder, { ...request }, live ?? (() => true));
+          return backend.control(machine, image, folder, { ...request }, live ?? (() => true), dispatch);
+        dispatch?.();
         return backend.control!(machine, image, folder, { ...request });
       }),
     };

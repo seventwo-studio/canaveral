@@ -272,10 +272,18 @@ Each host can hold 16 remote PTYs, with four per machine and eight per owner
 on that host. The controller also limits each credential to eight live
 sessions and each machine to 64 new session IDs per five minutes. Attaching
 takes at most 30 seconds. A terminal ends after five minutes without input,
-resize or output, or one hour after admission. Permits include pending opens,
-detached PTYs and unconfirmed cleanup. A runner restart can recover cleanup
-from private receipts. It cannot resume the old viewer or assume that an
-uncertain PTY has ended.
+resize or output, or one hour after admission.
+
+The runner reserves a permit before attachment and writes a private cleanup
+receipt just before open dispatch. A definite pre-dispatch refusal releases
+the permit. A detached PTY, a lost open acknowledgement, or unconfirmed
+cleanup retains it across runner restarts. Confirmed cleanup or verified
+stop releases it. A fresh heartbeat also releases a receipt when the machine
+is absent from both the runner's assignments and its retained assignments.
+Changes to the template, ownership or lease can prevent the old adapter from
+being resolved. The permit then stays held until stop is verified. If the
+runner's permits are full, the terminal displays a capacity message that
+names existing terminals and unconfirmed cleanup.
 
 A viewer that disconnects can reconnect to its still-running PTY for 30
 seconds using the same credential and a new attachment generation. Reconnect
