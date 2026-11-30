@@ -695,3 +695,19 @@ test("a transient source-check error leaves abort retryable", async t => {
   assert.deepEqual(await abortColdUpload(options), { prefix, uploadDisposition: "deleted" });
   assert.equal(f.store.objects.size, 0);
 });
+
+test("restore leaves zero blocks sparse within a nonempty archive chunk", async t => {
+  const f = await setup(t);
+  f.upload.chunkBytes = COLD_CHUNK_BYTES;
+  // APFS may allocate small files on truncate. A second all-zero chunk
+  // keeps this fixture sparse while the first chunk still tests partial writes.
+  const bytes = Buffer.alloc(2 * COLD_CHUNK_BYTES);
+  bytes.fill(0x5a, 4 * 65536, 5 * 65536);
+  await writeFile(f.diskPath, bytes);
+  const { archive } = await writeColdArchive(f.upload);
+  const path = join(f.staging, "storage", "native", "disk.img");
+  await stageColdArchive({ ...f.stage, pin: archive });
+  assert.deepEqual(await readFile(path), bytes);
+  const info = await stat(path);
+  assert.ok(info.blocks * 512 < COLD_CHUNK_BYTES / 4, "zero blocks within the chunk remain unallocated");
+});

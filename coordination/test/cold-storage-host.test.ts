@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { closeSync, constants, createReadStream, existsSync, openSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,10 +12,11 @@ import { HostRunner } from "../src/host.ts";
 import type { HostConfig, HostDependencies } from "../src/host.ts";
 import { normalizeOperatorTemplate } from "../src/control/templates.ts";
 import { AppleProvider, legacyDigest } from "../src/providers/apple.ts";
+import { appleColdSources } from "../src/providers/apple-cold.ts";
 import { guestMAC } from "../src/providers/guest-tls.ts";
 import { assignmentFingerprint, readRecord, saveRecord } from "../src/runtime-process.ts";
 import type { RecordValue } from "../src/runtime-process.ts";
-import { archivePrefix } from "../src/cold-storage/archive.ts";
+import { archivePrefix, writeColdArchive } from "../src/cold-storage/archive.ts";
 import { openColdStore } from "../src/cold-storage/store.ts";
 import type { ColdStore, ColdHostHeartbeat, ColdWorkBinding, ColdWorkReport } from "../src/cold-storage/contracts.ts";
 
@@ -25,7 +26,7 @@ const leafs = ["canaveral-owner.json", "apple-prepare.json", "seed.json", "cloud
 const nativeLeafs = ["machine.json", "native-prepared", "efi.bin", "identity.bin", "cloud-init.iso"];
 const assignmentLeafs = ["assignment.json", "preparation.json", "access-token.json", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"];
 
-async function fixture(t: TestContext, options: { configured?: boolean; supported?: boolean; configFile?: boolean; guestAccess?: boolean; nativeLocks?: boolean; realReconcile?: boolean; probeIO?: boolean } = {}) {
+async function fixture(t: TestContext, options: { configured?: boolean; supported?: boolean; configFile?: boolean; guestAccess?: boolean; nativeLocks?: boolean; realReconcile?: boolean; probeIO?: boolean; settlesWrites?: boolean } = {}) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "canaveral-cold-host-"));
   const state = join(root, "state"), storageRoot = join(root, "storage"), storeRoot = join(root, "store");
   const machineId = randomUUID(), hostId = randomUUID(), storeId = randomUUID(), archiveId = randomUUID();
@@ -41,7 +42,7 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   const base: ColdWorkBinding = { machineId, hostId, storeId, requestId: archiveId, archiveId, generation: 1, assignmentSha256: fingerprint };
   const upload = { ...base, phase: "park-upload", formatVersion: 1, machine: {
     machineId, hostId, assignmentSha256: fingerprint, diskGiB: 1, name: machine.name, ownerId: null,
-    template: { id: image.id, revision: image.revision, arch: image.arch },
+    template: { id: image.id, revision: image.revision, arch: "arm64" },
   } } as const;
 
   await Promise.all([native, assignment, storeRoot].map(path => mkdir(path, { mode: 0o700, recursive: true })));
@@ -109,7 +110,10 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   let beforeErase: ((path: string) => Promise<void>) | undefined;
   let afterCommand: ((mode: string, path: string) => void) | undefined;
   let afterPut: (() => void | Promise<void>) | undefined;
+  let onSettle: (() => void) | undefined;
   let duringPut: (() => Promise<void>) | undefined;
+  const storedKeys: string[] = [];
+  let contend = false, lockAttempts = 0;
   let afterDelete: (() => void | Promise<void>) | undefined;
   const store: ColdStore = {
     storeId, head: fixtureStore.head.bind(fixtureStore), list: fixtureStore.list.bind(fixtureStore),
@@ -129,6 +133,7 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
         })() };
       }
       await fixtureStore.put(key, value, signal);
+      storedKeys.push(key);
       await afterPut?.();
     },
     async preflight(signal) { preflightCount++; await beforeProbe?.(); if (probeFails) throw new Error("Offline fixture"); if (options.probeIO !== false) await fixtureStore.preflight(signal); },
@@ -141,7 +146,11 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   }
   const apple = new AppleProvider({
     storage: storageRoot, templates: [image], runner: join(root, "unused-runner"), nativeHelper: join(root, "fixture-removal-helper"),
-    ...(!nativeLocks ? { withFileLock: async (_path: string, call: () => Promise<unknown>) => call(),
+    ...(!nativeLocks ? { withFileLock: async (_path: string, call: () => Promise<unknown>) => {
+      lockAttempts++;
+      if (contend) throw Object.assign(new Error("Fixture lock held"), { code: "EAGAIN" });
+      return call();
+    },
       withRuntimeLock: async (_path: string, call: () => Promise<unknown>) => call() } : {}),
     probeCommand: async () => {
       if (nativeLocks) {
@@ -180,7 +189,11 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   if (!options.realReconcile) apple.reconcile = async current => { calls++; return { state: current.desired }; };
   const dependencies: HostDependencies = { clock, platform: "darwin",
     providerFactory: () => supported ? apple : { kind: "libvirt", check: async () => ({}), reconcile: apple.reconcile },
-    openColdStore: async () => ({ ...store, close: async () => { closureCount++; } }), log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
+    openColdStore: async () => ({ ...store, close: async () => { closureCount++; },
+      ...(options.settlesWrites ? { settleWrites: (signal: AbortSignal) => {
+        onSettle?.();
+        return fixtureStore.settleWrites!(signal);
+      } } : {}) }), log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
     transport: { request: async (_method, _path, body) => {
       sent = body.coldStorage as ColdHostHeartbeat | undefined;
       const result = response;
@@ -188,8 +201,8 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
       return result;
     } },
   };
-  async function restart() {
-    await runners.at(-1)?.close();
+  async function restart(crash = false) {
+    if (!crash) await runners.at(-1)?.close();
     const runner = new HostRunner(config, dependencies);
     runners.push(runner);
     await runner.initializeProviders();
@@ -203,6 +216,8 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   async function nextReport(predicate: (report: ColdWorkReport) => boolean): Promise<ColdWorkReport> {
     while (!t.signal.aborted) {
       await runner.step();
+      const active = Reflect.get(Reflect.get(runner, "cold"), "active") as Map<string, { done: Promise<void> }>;
+      await active.get(machineId)?.done;
       await runner.poll();
       const report = sent?.reports.find(predicate);
       if (report) return report;
@@ -212,7 +227,12 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   }
   async function ready() {
     reply();
-    do { await runner.poll(); await yieldToIO(10, undefined, { signal: t.signal }); } while (!sent?.capability?.ready);
+    do {
+      await runner.poll();
+      const probe = Reflect.get(Reflect.get(runner, "cold"), "probe") as Promise<void> | undefined;
+      if (probe) await probe;
+      else await yieldToIO(10, undefined, { signal: t.signal });
+    } while (!sent?.capability?.ready);
   }
   function ack(report: ColdWorkReport, machines: RecordValue[], tasks: unknown[] = [], status = "accepted") {
     const reportIndex = sent?.reports.findIndex(value => JSON.stringify(report) === JSON.stringify(value));
@@ -226,8 +246,10 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
     malformed: (machines: RecordValue[] = []) => { response = { machines, coldStorage: { protocolVersion: 1, tasks: null } }; }, get closures() { return closureCount; }, set probeFails(value: boolean) { probeFails = value; },
     set afterCommand(value: typeof afterCommand) { afterCommand = value; }, set afterPut(value: typeof afterPut) { afterPut = value; },
     set duringPut(value: typeof duringPut) { duringPut = value; },
+    set onSettle(value: typeof onSettle) { onSettle = value; },
     set afterDelete(value: typeof afterDelete) { afterDelete = value; }, offline: () => { response = { machines: [] }; },
-    restart: async () => { runner = await restart(); },
+    restart: async (crash = false) => { runner = await restart(crash); },
+    storedKeys, get lockAttempts() { return lockAttempts; }, set contend(value: boolean) { contend = value; },
   };
 }
 
@@ -251,7 +273,7 @@ async function uploadMachine(f: Awaited<ReturnType<typeof fixture>>) {
 const timeout = { timeout: 150_000 };
 
 test("park, replay, remove through quarantine, restore sparse files and release", timeout, async t => {
-  const f = await fixture(t, { guestAccess: true, nativeLocks: true });
+  const f = await fixture(t, { guestAccess: true, nativeLocks: true, settlesWrites: true });
   const paths = [...leafs.map(name => join(f.storage, name)), ...nativeLeafs.map(name => join(f.native, name)), ...assignmentLeafs.map(name => join(f.assignment, name))];
   const before = await Promise.all(paths.map(async path => ({ bytes: await readFile(path), mode: (await lstat(path)).mode & 0o777 })));
   const diskPath = join(f.native, "disk.img"), diskPin = await digestFile(diskPath);
@@ -332,6 +354,45 @@ test("park, replay, remove through quarantine, restore sparse files and release"
       closeSync(openSync(lock, constants.O_RDONLY | constants.O_NONBLOCK | 0x20));
     }
   }
+  const secondId = randomUUID();
+  const second = { ...f.upload, generation: 3, requestId: secondId, archiveId: secondId };
+  const writes = f.storedKeys.length;
+  const { promise: streaming, resolve: entered } = Promise.withResolvers<void>();
+  const { promise: allowWrite, resolve: resumeWrite } = Promise.withResolvers<void>();
+  const { promise: settling, resolve: queued } = Promise.withResolvers<void>();
+  f.duringPut = async () => {
+    if (f.storedKeys.length >= writes + 2) { entered(); await allowWrite; }
+  };
+  f.onSettle = queued;
+  f.reply([f.stopped(3)], [second]);
+  await f.runner.poll();
+  await f.runner.step();
+  await streaming;
+  const abort = { ...second, phase: "park-abort", archive: null, abortId: randomUUID() };
+  f.reply([f.stopped(3)], [abort]);
+  await f.runner.poll();
+  const finishedAbort = f.nextReport(complete("park-abort"));
+  try {
+    await settling;
+    assert.ok(!f.sent?.reports.some(complete("park-abort")));
+  } finally { resumeWrite(); }
+  const aborted = await finishedAbort;
+  assert.ok(aborted.phase === "park-abort" && aborted.state === "complete" && aborted.uploadDisposition === "deleted");
+  assert.deepEqual((await f.store.list(archivePrefix(second))).keys, []);
+  f.ack(aborted, [f.stopped(3)]);
+  const secondRelease = await f.nextReport(report => report.phase === "park-abort" && report.state === "released");
+  f.ack(secondRelease, [f.machine]);
+  await f.runner.poll();
+  const journals = join(f.state, "cold-storage", f.base.machineId);
+  assert.deepEqual((await readdir(journals)).filter(name => name !== "work.sqlite").sort(),
+    ["final-1.json", "final-2.json", "final-3.json", "state.json"]);
+  const compact = readRecord(join(journals, "state.json"));
+  assert.equal(compact.generation, 3);
+  assert.deepEqual(compact.reports, []);
+  await f.restart();
+  await f.ready();
+  assert.equal(f.runner.context(f.machine).folder, f.assignment);
+
 });
 
 for (const kind of ["unknown", "symbolic link", "hard link", "pending boot", "unsupported"] as const) {
@@ -621,7 +682,43 @@ test("one corrupt or malformed fence stays isolated from other assignments", tim
   assert.equal(f.puts, 0);
 });
 
-test("a malformed extension revokes an upload and a fresh directive resumes its interrupted chunk", timeout, async t => {
+test("an interrupted chunk resumes without uploading already committed objects again", timeout, async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const afterCommitted = 2;
+  f.duringPut = async () => {
+    if (f.storedKeys.length === afterCommitted) throw new Error("Simulated crash during chunk PUT");
+  };
+  f.reply([f.stopped(1)], [f.upload]);
+  const write = ArchiveJournal.prototype.write;
+  ArchiveJournal.prototype.write = function (name, value) {
+    if (name === "state.json" && ((value as RecordValue).reports as unknown[]).length > 0) {
+      throw new Error("Simulated crash before saving the failed PUT receipt");
+    }
+    write.call(this, name, value);
+  };
+  try {
+    await f.runner.poll();
+    await f.runner.step();
+    const active = Reflect.get(Reflect.get(f.runner, "cold"), "active") as Map<string, { done: Promise<void> }>;
+    const upload = active.get(f.base.machineId);
+    assert.ok(upload);
+    await upload.done;
+  } finally { ArchiveJournal.prototype.write = write; }
+  const committed = [...f.storedKeys];
+  assert.equal(committed.length, afterCommitted);
+  const putsBeforeRestart = f.puts;
+  assert.equal(putsBeforeRestart, afterCommitted + 1);
+  f.duringPut = undefined;
+  await f.restart(true);
+  await f.ready();
+  f.reply([f.stopped(1)], [f.upload]);
+  await f.nextReport(complete("park-upload"));
+  for (const key of committed) assert.equal(f.storedKeys.filter(stored => stored === key).length, 1);
+  assert.equal(f.puts, f.storedKeys.length + 1, "only the interrupted PUT was attempted twice");
+});
+
+test("a malformed extension revokes an in-flight upload", timeout, async t => {
   const f = await fixture(t);
   await f.ready();
   const { promise: entered, resolve: enter } = Promise.withResolvers<void>();
@@ -887,4 +984,134 @@ test("blocked removal rechecks the manifest without rereading unchanged archive 
   await f.runner.poll();
   await f.nextReport(complete("park-remove"));
   assert.equal(f.gets, gets + 1);
+});
+
+test("restart discards temporary files left before the first machine journal was published", timeout, async t => {
+  const f = await fixture(t);
+  const dir = join(f.state, "cold-storage", f.base.machineId);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = join(dir, `.${randomUUID()}.tmp`);
+  await writeFile(temp, "{torn", { mode: 0o600 });
+  await f.restart();
+  await f.ready();
+  assert.equal(existsSync(temp), false);
+  assert.equal(f.runner.context(f.machine).folder, f.assignment);
+  assert.deepEqual(f.runner.captureHealth().checks, []);
+});
+
+test("snapshot selects the newest pending receipt for a phase", timeout, async t => {
+  const f = await fixture(t);
+  const dir = join(f.state, "cold-storage", f.base.machineId);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const proof = { ...f.base, phase: "park-remove", state: "complete", manifestSha256: "1".repeat(64), storageRemoved: true };
+  saveRecord(join(dir, "state.json"), { generation: 1, fenced: true, reports: [
+    { report: { ...f.base, phase: "park-remove", state: "blocked", code: "cold_operation_uncertain" } },
+    { report: proof },
+  ] });
+  await f.restart();
+  await f.ready();
+  assert.deepEqual(f.sent?.reports, [proof]);
+});
+
+test("native lock contention backs off to 60 seconds and becomes visible after ten minutes", timeout, async t => {
+  const f = await fixture(t, { probeIO: false });
+  await f.ready();
+  f.contend = true;
+  f.reply([f.stopped(1)], [f.upload]);
+  const active = Reflect.get(Reflect.get(f.runner, "cold"), "active") as Map<string, { done: Promise<void> }>;
+  const times = [0, 1, 3, 7, ...Array.from({ length: 60 }, (_, i) => (i + 1) * 10)];
+  for (const elapsed of times) {
+    f.clock.mono = 10 + elapsed;
+    await f.runner.poll();
+    await f.runner.step();
+    await active.get(f.base.machineId)?.done;
+    if (elapsed < 600) assert.deepEqual(f.sent?.reports, []);
+    if (elapsed === 10) assert.equal(f.lockAttempts, 4);
+  }
+  await f.runner.poll();
+  assert.ok(f.sent?.reports.some(blocked("cold_operation_uncertain")));
+  assert.ok(f.lockAttempts < 20);
+});
+
+for (const [field, wrong] of [
+  ["isoSha256", "0".repeat(64)],
+  ["macAddress", "02:00:00:00:00:00"],
+  ["preparationTokenHash", "0".repeat(64)],
+] as const) {
+  test(`a mismatched seed ${field} blocks park and restore publication`, timeout, async t => {
+    const f = await fixture(t, { guestAccess: true });
+    const seed = join(f.storage, "seed.json");
+    saveRecord(seed, { ...readRecord(seed), [field]: wrong });
+    await f.ready();
+    f.reply([f.stopped(1)], [f.upload]);
+    await f.nextReport(blocked("cold_archive_integrity"));
+    assert.equal(f.puts, 0);
+
+    // Archive the bad fixture directly so restore sees a valid archive containing inconsistent custody.
+    const sources = appleColdSources({ storage: f.storage, assignment: f.assignment }, f.base.machineId);
+    const { archive } = await writeColdArchive({ store: f.store, binding: f.base, machine: f.upload.machine,
+      journalDirectory: join(f.root, "fixture-archive"), producerVersion: "0.8.0", sources });
+    await rm(f.storage, { recursive: true });
+    await rm(f.assignment, { recursive: true });
+    const dir = join(f.state, "cold-storage", f.base.machineId);
+    const task = { ...f.base, phase: "park-remove", archive };
+    saveRecord(join(dir, "state.json"), { generation: 1, fenced: true, task, assignment: f.machine,
+      parked: { pin: archive, archiveId: task.archiveId, storeId: task.storeId, assignmentSha256: task.assignmentSha256 },
+      reports: [{ delivery: "accepted", report: { ...f.base, phase: task.phase, state: "complete",
+        manifestSha256: archive.manifestSha256, storageRemoved: true } }] });
+    await f.restart();
+    await f.ready();
+    const restore = { ...f.base, phase: "restore-publish", generation: 2, requestId: randomUUID(), archive };
+    f.reply([f.stopped(2)], [restore]);
+    await f.nextReport(report => report.phase === restore.phase && blocked("cold_archive_integrity")(report));
+    assert.equal(existsSync(f.storage), false);
+    assert.equal(existsSync(f.assignment), false);
+  });
+}
+
+test("an unavailable store preserves the abort tombstone after journal compaction", timeout, async t => {
+  const f = await fixture(t, { settlesWrites: true });
+  const pin = await uploadMachine(f);
+  f.probeFails = true;
+  f.clock.mono += 30;
+  while (f.sent?.capability?.ready) {
+    await f.runner.poll();
+    await yieldToIO(10, undefined, { signal: t.signal });
+  }
+  const abort = { ...f.base, phase: "park-abort", archive: pin.archive, abortId: randomUUID() };
+  f.ack(pin, [f.stopped(1)], [abort]);
+  const receipt = await f.nextReport(complete("park-abort"));
+  assert.ok(receipt.phase === "park-abort" && receipt.state === "complete" && receipt.uploadDisposition === "tombstoned");
+  f.ack(receipt, [f.stopped(1)]);
+  const released = await f.nextReport(report => report.state === "released");
+  f.ack(released, [f.machine]);
+  await f.runner.poll();
+  const dir = join(f.state, "cold-storage", f.base.machineId);
+  assert.equal(readRecord(join(dir, "final-1.json")).uploadDisposition, "tombstoned");
+  assert.ok(!existsSync(join(dir, `archive-${f.base.archiveId}`)));
+  assert.ok((await f.store.list(archivePrefix(f.base))).keys.length > 0);
+});
+
+test("startup compacts fully acknowledged journals from before compaction was introduced", timeout, async t => {
+  const f = await fixture(t);
+  const dir = join(f.state, "cold-storage", f.base.machineId);
+  const generation = join(dir, "generation-1"), archive = join(dir, `archive-${f.base.archiveId}`);
+  await mkdir(generation, { mode: 0o700, recursive: true });
+  await mkdir(archive, { mode: 0o700 });
+  const task = { ...f.base, phase: "park-abort", abortId: randomUUID(), archive: null };
+  const binding = { ...f.base, phase: task.phase, abortId: task.abortId };
+  saveRecord(join(archive, "aborted.json"), { uploadDisposition: "tombstoned", prefix: archivePrefix(f.base) });
+  saveRecord(join(dir, "state.json"), {
+    generation: 1, fenced: false, task, assignment: f.machine, reports: [
+      { delivery: "accepted", report: { ...binding, state: "complete", localStorageVerified: true,
+        fenceReleased: true, uploadDisposition: "tombstoned" } },
+      { delivery: "accepted", report: { ...binding, state: "released" } },
+    ],
+  });
+  await f.restart();
+  await f.ready();
+  assert.equal(f.runner.context(f.machine).folder, f.assignment);
+  assert.deepEqual((await readdir(dir)).sort(), ["final-1.json", "state.json"]);
+  assert.deepEqual(readRecord(join(dir, "state.json")).reports, []);
+  assert.equal((readRecord(join(dir, "final-1.json")).tombstone as RecordValue).prefix, archivePrefix(f.base));
 });
