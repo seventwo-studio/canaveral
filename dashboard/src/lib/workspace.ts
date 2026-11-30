@@ -7,7 +7,10 @@ export interface WorkspaceMachine {
   ready?: boolean;
   template: { os: string; arch: string; mode: string; guestAccess?: boolean };
   capabilities?: Partial<
-    Record<"desktopStream" | "shell" | "files" | "accessibility", boolean>
+    Record<
+      "desktopStream" | "deviceDisplay" | "shell" | "files" | "accessibility",
+      boolean
+    >
   >;
 }
 export type PerformAction = (
@@ -109,6 +112,7 @@ export function accessibilitySnapshot(value: unknown): AccessibilitySnapshot {
 }
 
 export type DisplayMessage =
+  | { type: "error"; code: "capability_unsupported" }
   | {
       type: "control";
       state: "owned" | "busy" | "view-only" | "reset-uncertain" | "not-ready";
@@ -123,7 +127,11 @@ export function displayMessage(text: string): DisplayMessage | null {
   if (new TextEncoder().encode(text).length > 16384)
     throw new Error("Display control envelope exceeded.");
   const value = record(JSON.parse(text));
-  if (value.type === "control") {
+  if (value.type === "error") {
+    return value.code === "capability_unsupported"
+      ? { type: "error", code: "capability_unsupported" }
+      : null;
+  } else if (value.type === "control") {
     if (
       typeof value.state !== "string" ||
       !["owned", "busy", "view-only", "reset-uncertain", "not-ready"].includes(

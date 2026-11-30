@@ -364,6 +364,10 @@ export class MobileProvider {
     if (machine.lease != null || machine.warm != null) unsupported("Native mobile lease fencing and cleanup acceptance are outstanding; consumer execution is disabled.");
   }
   async displayDensity(_machine: RecordValue, _image: RecordValue): Promise<number> { return 1; }
+  /** Recheck display authority at native command boundaries without journaling frames or input. */
+  withDisplayAuthorization<T>(check: () => boolean, work: () => Promise<T>): Promise<T> {
+    return this.authorization.run(check, work);
+  }
   async operate(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue, check: Authorized = () => true, handler?: (request: DeviceRequest) => Promise<RecordValue>): Promise<OperationReport> {
     this.executionAllowed(machine);
     const request = operationRequest({ id: operation.id, action: operation.action, arguments: operation.arguments });

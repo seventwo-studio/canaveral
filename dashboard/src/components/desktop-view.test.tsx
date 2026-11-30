@@ -20,6 +20,7 @@ interface FixtureConnection extends EventTarget {
   viewOnly: boolean;
   focus: Mock;
   disconnect: Mock;
+  sendKey: Mock;
   clipboardPasteFrom: Mock<(value: string) => void>;
 }
 const state = vi.hoisted(() => ({
@@ -33,6 +34,7 @@ vi.mock("@novnc/novnc", () => ({
     channel: RFBChannel;
     focus: Mock;
     disconnect: Mock;
+    sendKey = vi.fn();
     constructor(_target: Element, channel: RFBChannel) {
       super();
       this.channel = channel;
@@ -48,6 +50,59 @@ afterEach(() => {
   state.connections.length = 0;
   vi.unstubAllGlobals();
 });
+
+test.each(["android", "ios"])(
+  "%s viewer enables navigation only after a relay grants input",
+  (os) => {
+    class Socket extends EventTarget {
+      static OPEN = 1;
+      readyState = 1;
+      send = vi.fn<(value: string) => void>();
+      constructor() {
+        super();
+        state.socket = this;
+      }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    render(
+      <DesktopView
+        machine={{ id: "fixture", template: { mode: "device", os } }}
+      />,
+    );
+    const connection = state.connections[0]!,
+      socket = state.socket!;
+    const control = (value: unknown) =>
+      act(() =>
+        socket.dispatchEvent(
+          new MessageEvent("message", { data: JSON.stringify(value) }),
+        ),
+      );
+    control({ type: "ready", capability: "display" });
+    act(() => connection.dispatchEvent(new Event("connect")));
+    fireEvent.click(screen.getByRole("button", { name: "Take control" }));
+    const home = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Home",
+    });
+    expect(home.disabled).toBe(true);
+    expect(socket.send).toHaveBeenLastCalledWith(
+      JSON.stringify({ type: "input-control", action: "take" }),
+    );
+    control({ type: "control", state: "owned" });
+    expect(home.disabled).toBe(false);
+    fireEvent.click(home);
+    expect(connection.sendKey).toHaveBeenLastCalledWith(0x1008ff18, null);
+    const back = screen.queryByRole("button", { name: "Back" });
+    if (os === "android") {
+      fireEvent.click(back!);
+      expect(connection.sendKey).toHaveBeenLastCalledWith(0xff1b, null);
+    } else expect(back).toBeNull();
+    control({ type: "error", code: "capability_unsupported" });
+    expect(connection.disconnect).toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toMatch(
+      /does not support interactive display/,
+    );
+  },
+);
 
 test("owned actions wait for their receipt and disconnect never replays them", async () => {
   class Socket extends EventTarget {

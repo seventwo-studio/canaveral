@@ -45,9 +45,10 @@ export function MachineControl({
   const capabilities = machine.capabilities || {};
   const legacyGuest = Boolean(machine.template.guestAccess);
   const legacyDevice = machine.template.mode === "device";
-  const displaySupported =
-    machine.template.mode !== "headless" &&
-    (capabilities.desktopStream ?? (legacyGuest || legacyDevice));
+  const displaySupported = legacyDevice
+    ? capabilities.deviceDisplay === true
+    : machine.template.mode !== "headless" &&
+      (capabilities.desktopStream ?? legacyGuest);
   const shellSupported =
     machine.template.os !== "ios" &&
     (capabilities.shell ?? (legacyGuest || machine.template.os === "android"));

@@ -25,6 +25,8 @@ import { libvirtLeaseTemplate, localLibvirtUri } from "./providers/libvirt.ts";
 import { checkLibvirtLeaseHelper, libvirtLeaseHelper, libvirtLeaseKernelSupported } from "./providers/libvirt-native.ts";
 import { createProvider } from "./providers/index.ts";
 import type { NativeProvider } from "./providers/index.ts";
+import { simulatorDisplay } from "./providers/simulator-display.ts";
+import type { SimulatorDisplayProvider } from "./providers/simulator-display.ts";
 import { ImageLibrary, prepareImage, specification } from "./control/images.ts";
 import type { CaptureProvider, ImageReader, ImportOptions } from "./control/images.ts";
 import { inferenceOffer, INFERENCE_HOST_PROVIDERS } from "./control/inference.ts";
@@ -101,7 +103,7 @@ export interface HostDependencies {
   /** One raw memory and disk reading; fixtures script it instead of reading this machine. */
   pressureSample?: () => Promise<PressureSample> | PressureSample;
 }
-interface Runtime extends NativeProvider {
+interface Runtime extends NativeProvider, SimulatorDisplayProvider {
   guestHelperBinding?(machine: RecordValue, image: RecordValue, folder: string, authority: OwnedGuestAuthority): Promise<GuestHelperBinding>;
   closeMachine?(id: string): Promise<void>;
   updateStopped?(machine: RecordValue, image: RecordValue, folder: string, readOnly?: boolean): Promise<boolean>;
@@ -130,7 +132,6 @@ interface Runtime extends NativeProvider {
   sweep?(active: Set<string>): Promise<unknown>;
   close?(): Promise<unknown>;
   resourceProcesses?(machine: RecordValue, image: RecordValue, folder: string): Promise<unknown[]>;
-  control?(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue): Promise<RecordValue>;
   streamUpload?: GuestAccess["streamUpload"];
   streamDownload?: GuestAccess["streamDownload"];
   desktop?: GuestAccess["desktop"];
@@ -620,6 +621,9 @@ export class HostRunner {
     }
     if (!this.dependencies.sessions) {
       this.displayControls = new DisplayControls(join(this.state, "display-controls.sqlite"));
+      const mobile = [...this.runtimes].filter(([name, runtime]) => ["android", "ios"].includes(name) && runtime.kind === name &&
+        runtime.control && runtime.displayDensity && runtime.withDisplayAuthorization).map(([name]) => name).sort();
+      if (mobile.length) this.offer.mobileDisplay = mobile;
       this.outboundSessions = new RunnerSessions({
         authorized: job => this.sessionAuthorized(job),
         beginExecution: job => {
@@ -1556,8 +1560,7 @@ export class HostRunner {
     if (!machine?.lease) return true;
     return machine.ready === true && object(machine.lease).state === "ready" && this.offer.leaseProtocol === 1 && this.leaseEligible(machine);
   }
-  /** Owner desktop viewers relayed by a standalone dashboard through the controller. Only
-   * unleased desktop assignments qualify; leased machines use their lease's sessions. */
+  /** Account display viewers relayed by a standalone dashboard through the controller. */
   private stepDisplay(): void {
     const queued = new Set((this.queues.display ?? []).map(job => `${String(job.id)}:${String(job.generation)}`));
     for (const attempt of this.displayAttempts) if (!queued.has(attempt)) this.displayAttempts.delete(attempt);
@@ -1575,7 +1578,6 @@ export class HostRunner {
   private async runDisplaySession(id: string, generation: string, machineId: string, context: HostWorkContext): Promise<void> {
     const identity = this.identity, machine = this.assignments.find(m => m.id === machineId), controls = this.displayControls;
     if (!identity || !machine || !controls || !context.authorized()) return;
-    const { image, folder } = this.context(machine), backend = this.accessBackend(machine);
     let channel: SessionConnection | undefined;
     // Input authority is tied to the relayed socket: once the controller ends the pair,
     // no further buffered event is written to the guest.
@@ -1585,12 +1587,26 @@ export class HostRunner {
         { authorized: () => !context.signal.aborted && context.authorized(), ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) });
       const ready = await channel.receive(30);
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== id || ready.generation !== generation || ready.capability !== 'display') return;
-      if (image.mode !== 'desktop' || !backend.desktop) return;
-      const endpoint = new DisplayEndpoint(controls, machineId, () => backend.desktop!(machine, image, folder), live, { viewer: id });
+      const { runtime, image, folder } = this.context(machine), backend = this.accessBackend(machine);
+      const mobile = image.mode === 'device' && typeof machine.ownerId === 'string' && runtime.kind === image.os &&
+        Array.isArray(this.offer.mobileDisplay) && this.offer.mobileDisplay.includes(image.os) &&
+        runtime.control && runtime.displayDensity && runtime.withDisplayAuthorization;
+      const desktop = image.mode === 'desktop' && backend.desktop;
+      if (!mobile && !desktop) throw new ServiceError('This host has no adapter for the display session.', 409, { code: 'capability_unsupported' });
+      const check = mobile ? () => live() && this.assignments.find(m => m.id === machineId)?.ownerId === machine.ownerId : live;
+      const endpoint = new DisplayEndpoint(controls, machineId,
+        () => desktop ? desktop.call(backend, machine, image, folder) : simulatorDisplay(runtime, machine, image, folder, check), check, { viewer: id });
       const stop = () => endpoint.close();
       context.signal.addEventListener('abort', stop, { once: true });
       try { await endpoint.runDisplay(channel); } finally { context.signal.removeEventListener('abort', stop); }
-    } catch {
+    } catch (error) {
+      if (channel?.open && error instanceof ServiceError && error.code === 'capability_unsupported') {
+        try {
+          await channel.sendControl({ type: 'error', code: error.code, message: WORKER_MESSAGES.capability_unsupported!, outcome: 'unknown' });
+          // Let the broker forward the refusal before closing the worker socket.
+          await channel.receive(2);
+        } catch { /* The viewer already disconnected. */ }
+      }
       // A viewer session holds no durable intent: a refused attach, a closed viewer or lost
       // authority ends it, and the endpoint has already reset any held input.
     } finally { channel?.close(); }

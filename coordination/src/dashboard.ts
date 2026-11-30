@@ -772,6 +772,16 @@ export function createDashboardServer(config: DashboardConfig): Server {
         respond(data, 200, "text/csv; charset=utf-8"); return;
       }
       const result = await upstream(method, forwarded, token, value);
+      // Older controllers only expose the provider-level desktopStream flag.
+      if (connectors.desktop && method === "GET" && /^\/api\/v1\/machines(?:\/[a-f0-9-]{36})?$/.test(route)) {
+        const machines = Array.isArray(result.body.machines) ? result.body.machines : [result.body];
+        for (const item of machines) {
+          const machine = object(item);
+          if (!machine.template || object(machine.template).mode !== "device") continue;
+          const capabilities = object(machine.capabilities ?? {});
+          machine.capabilities = { ...capabilities, deviceDisplay: !machine.lease && !machine.deletion && capabilities.desktopStream === true };
+        }
+      }
       if (route === "/api/v1/connection-setups") result.body.controllerUrl = origin.origin;
       if (["/api/v1/auth/login", "/api/v1/auth/setup", "/api/v1/auth/claim"].includes(route)) {
         let sessionToken: string;

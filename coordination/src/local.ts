@@ -235,6 +235,7 @@ export interface LocalRuntime extends Partial<LocalAccess> {
   operationReceipt?(machine: Json, image: Json, id: string): { state: "succeeded" | "failed" | "unknown"; result?: unknown };
   displayEpoch?(machine: Json, image: Json, folder?: string): Json | null | undefined | Promise<Json | null | undefined>;
   displayDensity?(machine: Json, image: Json): Promise<number>;
+  withDisplayAuthorization?<T>(check: Check, work: () => Promise<T>): Promise<T>;
   access?: LocalAccess;
 }
 export interface LocalAttachedHost extends CliService {
@@ -341,9 +342,8 @@ export function createLocalConnectors(options: LocalConnectorOptions): Dashboard
     const access = backend(context);
     if (access.desktop) return access.desktop(context.machine, context.image, context.folder);
     if (!["android", "ios"].includes(String(context.image.os)) || !context.runtime.control || !context.runtime.displayDensity) throw new ServiceError("This provider has no display connection.", 409, { code: "capability_unsupported" });
-    const { SimulatorScreen } = await import("./providers/mobile.ts");
-    const screen = new SimulatorScreen({ control: (m, i, f, r) => context.runtime.control!(m, i, f, r as unknown as Json), displayDensity: (m, i) => context.runtime.displayDensity!(m, i) }, context.machine, context.image, context.folder, check);
-    return simulatorConnection(screen, check);
+    const { simulatorDisplay } = await import("./providers/simulator-display.ts");
+    return simulatorDisplay(context.runtime, context.machine, context.image, context.folder, check);
   }
   return {
     upload: {
@@ -503,30 +503,6 @@ function refreshImages(host: LocalAttachedHost, library: ImageLibrary): void {
   }
 }
 
-/** A bounded pair of private in-memory byte queues for the simulator's RFB adapter. */
-async function simulatorConnection(screen: import("./providers/mobile.ts").SimulatorScreen, check: Check): Promise<DisplayConnection> {
-  class Queue {
-    data: Buffer = Buffer.alloc(0); dead = false; wake: (() => void) | undefined;
-    push(data: Uint8Array) { if (this.dead || this.data.length + data.length > 6 * 1048576) throw new ServiceError("Simulator display backpressure exceeded.", 409); this.data = Buffer.concat([this.data, data]); this.wake?.(); }
-    async read(n: number, timeout: number): Promise<Buffer | null> {
-      if (!this.data.length && !this.dead) await new Promise<void>(done => { const ready = () => { clearTimeout(timer); if (this.wake === ready) this.wake = undefined; done(); }; const timer = setTimeout(ready, timeout); this.wake = ready; });
-      if (!check()) throw new ServiceError("Simulator display authorization ended.", 410);
-      if (!this.data.length) return this.dead ? Buffer.alloc(0) : null;
-      const part = this.data.subarray(0, n); this.data = this.data.subarray(part.length); return part;
-    }
-    close() { this.dead = true; this.wake?.(); }
-  }
-  const input = new Queue(), output = new Queue(); let ended = false;
-  const close = () => { ended = true; input.close(); output.close(); screen.resetInput(); };
-  const serving = screen.serve({
-    async read(n, timeout) { while (!ended && check()) { const value = await input.read(n, Math.min(timeout, 100)); if (value !== null) return value; } return Buffer.alloc(0); },
-    async write(data) { if (!check()) throw new ServiceError("Simulator display authorization ended.", 410); output.push(data); return data.length; },
-    async close() { close(); },
-    async end() { input.close(); },
-    async wait() { await serving; return 0; },
-  }, () => { screen.resetInput(); return true; }).catch(() => { close(); });
-  return { read: (n, seconds = 0.1) => output.read(n, seconds * 1000), async write(data) { if (!check()) throw new ServiceError("Simulator display authorization ended.", 410); input.push(data); }, async close() { close(); await serving; }, async cancelInput() { screen.resetInput(); return true; } };
-}
 const displayControls = new WeakMap<LocalAttachedHost, import("./guest/display.ts").DisplayControls>();
 async function attachLocalDisplay(request: StreamAttachment, factory: () => Promise<DisplayConnection>, context: AttachedContext, check: Check): Promise<void> {
   const { DisplayControls, DisplayEndpoint } = await import("./guest/display.ts");

@@ -138,9 +138,9 @@ controller to the machine's host:
    `POST /v1/machines/{id}/display-sessions` with `{id}`, under the browser's own
    credential, and attaches as its consumer.
 3. The host learns of the session from its heartbeat and attaches outbound. It
-   serves only unleased `desktop` assignments; leased machines keep their lease
-   sessions. The host runs the same display endpoint and input arbiter as lease
-   display sessions.
+   serves unleased `desktop` assignments and account-owned Android and iOS
+   `device` assignments whose runner advertises a matching mobile display adapter.
+   The host uses the same display endpoint and exclusive input arbiter for both.
 4. The controller relays each message only after checking, in process, that the
    creating credential still has `machines:access` to that exact running,
    unleased assignment on a fresh host whose credential has not rotated. A
@@ -150,8 +150,9 @@ controller to the machine's host:
    gateway also rechecks machine access every second. A lost check closes both
    sockets.
 
-The session is bound to the credential that created it: another account cannot
-open it, and another credential of the same owner cannot read or close it. Both
+Machine owners and administrators with desktop access can open a session. Lease
+membership refuses the account viewer even for an administrator. The creating
+credential binds the session, so a different credential cannot read or close it. Both
 peers must attach within 30 seconds; a ready session lasts as long as the viewer
 and the checks above, and releases its slot if the broker stops re-checking it
 for 10 seconds, for example after a lost disconnect. Every check is evaluated,
@@ -163,8 +164,8 @@ of their credentials, and one credential eight. At most 64 sessions per machine 
 within five minutes. Closing the viewer closes the session. A controller restart
 disconnects every live session; the viewer reconnects with a new one.
 
-Input stops when access is lost. Logout, a scope change, stopping the machine
-or losing the host refuses the next relayed message and closes the pair. The
+Input stops when access is lost. Logout, a scope change, stopping or deleting
+the machine, changing its owner or losing the host closes the pair. The
 host checks its socket before writing each event to the guest. Messages the
 controller forwarded before the loss can still be applied while they drain from
 the connection's buffers; nothing sent after it is.
@@ -326,12 +327,16 @@ and [target describe](https://github.com/facebook/idb/blob/main/idb/cli/commands
 | Headless Linux without guest access | No graphical display claimed | Access-service provisioning remains open |
 | TV and paired Watch | Runtime/schema and live acceptance remain open | Do not infer support from the phone adapters |
 
-Machine `capabilities.desktopStream` describes configured provider support, not
-proof that every dashboard has an attached connector or that preparation is
-complete. The workspace uses declared capabilities to select supported services.
-Existing compatibility responses without capability flags retain a fallback.
-Remote providers still need an outbound broker before this local display route
-can reach them. The unified contract does not mark those platforms delivered.
+For a device, the workspace requires `capabilities.deviceDisplay: true`. The
+controller derives it from the running account-owned assignment and the host's
+`mobileDisplay` runtime selectors. An older controller omits the capability. A
+runner without a matching selector gets no attach request and direct admission
+returns 409 `capability_unsupported`. An attached local dashboard also exposes
+the capability for its local device adapter.
+
+The remote Android and iOS relay has fixture coverage for frames, input and
+authorization. Native acceptance is open. Its one-shot PNG captures can coexist
+with either a live video view or an MP4 recording.
 
 Local display connections and outbound broker workers now use the same
 runner-owned input arbiter. New viewers start view-only; Take control waits for
