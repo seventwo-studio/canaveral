@@ -19,14 +19,22 @@ async function timeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   try { return await Promise.race([promise, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new ServiceError("Native mobile command timed out; effects may be uncertain.", 409, { outcome: "unknown" })), Math.max(1, ms)); })]); }
   finally { if (timer) clearTimeout(timer); }
 }
+/** The display adapter can release input when the SDK process never started. */
+export class NativeCommandNotStarted extends Error {}
+
 export class NodeMobilePipe implements NativePipe {
   readonly child: ChildProcessWithoutNullStreams;
+  readonly exited: Promise<void>;
   private readonly completion: Promise<{ code: number; error?: Error }>;
   private failure: Error | undefined;
   private closed = false;
   constructor(argv: readonly string[], options: RunOptions) {
     const [executable, args] = command(argv);
     this.child = nodeSpawn(executable, args, { env: options.env, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true });
+    this.exited = new Promise(resolve => {
+      this.child.once("exit", () => resolve());
+      this.child.once("error", () => { if (this.child.pid === undefined) resolve(); });
+    });
     this.child.stderr.resume();
     this.child.stdout.on("error", error => { this.failure = error; });
     this.child.stdin.on("error", error => { this.failure = error; });
@@ -106,7 +114,10 @@ export function mobileNativeHelper(config: RecordValue): string {
 export function createNodeMobileTransport(config: RecordValue, selection?: NodeNativeHelperSelection): MobileTransport {
   return {
     async run(argv, options): Promise<CommandResult> {
-      const pipe = new NodeMobilePipe(argv, options), output: Buffer[] = [];
+      let pipe: NodeMobilePipe;
+      try { pipe = new NodeMobilePipe(argv, options); }
+      catch (error) { if (!options.waitForExit) throw error; throw new NativeCommandNotStarted("Unable to start display SDK command.", { cause: error }); }
+      const output: Buffer[] = [];
       const deadline = performance.now() + options.timeoutMs; let length = 0;
       try {
         const input = (async () => { if (options.input) await pipe.write(options.input, Math.max(1, deadline - performance.now())); await pipe.end(); })();
@@ -122,7 +133,14 @@ export function createNodeMobileTransport(config: RecordValue, selection?: NodeN
         const results = await Promise.allSettled([input, receive]);
         for (const result of results) if (result.status === "rejected") throw result.reason;
         return { stdout: Buffer.concat(output), exitCode: await pipe.wait(Math.max(1, deadline - performance.now())) };
-      } finally { await pipe.close(); }
+      } catch (error) {
+        if (options.waitForExit && pipe.child.pid === undefined) throw new NativeCommandNotStarted("Unable to start display SDK command.", { cause: error });
+        throw error;
+      } finally {
+        await pipe.close();
+        // Display permits belong to native work, even when its viewer already left.
+        if (options.waitForExit) await pipe.exited;
+      }
     },
     async spawn(argv, options) {
       const [executable, args] = command(argv);

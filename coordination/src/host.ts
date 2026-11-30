@@ -25,7 +25,7 @@ import { libvirtLeaseTemplate, localLibvirtUri } from "./providers/libvirt.ts";
 import { checkLibvirtLeaseHelper, libvirtLeaseHelper, libvirtLeaseKernelSupported } from "./providers/libvirt-native.ts";
 import { createProvider } from "./providers/index.ts";
 import type { NativeProvider } from "./providers/index.ts";
-import { simulatorDisplay } from "./providers/simulator-display.ts";
+import { mobileDisplayBoot, sameMobileDisplayBoot, SimulatorDisplays } from "./providers/simulator-display.ts";
 import type { SimulatorDisplayProvider } from "./providers/simulator-display.ts";
 import { ImageLibrary, prepareImage, specification } from "./control/images.ts";
 import type { CaptureProvider, ImageReader, ImportOptions } from "./control/images.ts";
@@ -506,6 +506,12 @@ export class HostRunner {
   }
   private outboundSessions: RunnerSessions | undefined;
   private displayControls: DisplayControls | undefined;
+  readonly simulatorDisplays = new SimulatorDisplays();
+  private localDisplayControls: DisplayControls | undefined;
+  /** Both mobile paths use the existing local input ledger, including its retained fences. */
+  attachedDisplayControls(): DisplayControls {
+    return this.localDisplayControls ??= new DisplayControls(join(this.state, "local-access.sqlite"));
+  }
   private usage = new ProcessUsageCollector();
   resourceSample: RecordValue | undefined;
   private hostCpu: { idle: number; total: number } | undefined;
@@ -622,7 +628,7 @@ export class HostRunner {
     if (!this.dependencies.sessions) {
       this.displayControls = new DisplayControls(join(this.state, "display-controls.sqlite"));
       const mobile = [...this.runtimes].filter(([name, runtime]) => ["android", "ios"].includes(name) && runtime.kind === name &&
-        runtime.control && runtime.displayDensity && runtime.withDisplayAuthorization).map(([name]) => name).sort();
+        runtime.control && runtime.displayDensity && runtime.displayEpoch && runtime.withDisplayAuthorization && runtime.executionAllowed).map(([name]) => name).sort();
       if (mobile.length) this.offer.mobileDisplay = mobile;
       this.outboundSessions = new RunnerSessions({
         authorized: job => this.sessionAuthorized(job),
@@ -1590,12 +1596,18 @@ export class HostRunner {
       const { runtime, image, folder } = this.context(machine), backend = this.accessBackend(machine);
       const mobile = image.mode === 'device' && typeof machine.ownerId === 'string' && runtime.kind === image.os &&
         Array.isArray(this.offer.mobileDisplay) && this.offer.mobileDisplay.includes(image.os) &&
-        runtime.control && runtime.displayDensity && runtime.withDisplayAuthorization;
-      const desktop = image.mode === 'desktop' && backend.desktop;
+        runtime.control && runtime.displayDensity && runtime.displayEpoch && runtime.withDisplayAuthorization && runtime.executionAllowed;
+      const desktop = image.mode === 'desktop' ? backend.desktop : undefined;
       if (!mobile && !desktop) throw new ServiceError('This host has no adapter for the display session.', 409, { code: 'capability_unsupported' });
-      const check = mobile ? () => live() && this.assignments.find(m => m.id === machineId)?.ownerId === machine.ownerId : live;
-      const endpoint = new DisplayEndpoint(controls, machineId,
-        () => desktop ? desktop.call(backend, machine, image, folder) : simulatorDisplay(runtime, machine, image, folder, check), check, { viewer: id });
+      const boot = mobile ? mobileDisplayBoot(runtime, machine, image, folder) : null;
+      const check = boot ? () => {
+        const current = this.assignments.find(m => m.id === machineId);
+        return live() && current?.ownerId === machine.ownerId && !current?.warm &&
+          sameMobileDisplayBoot(runtime, machine, image, folder, boot);
+      } : live;
+      const endpoint = new DisplayEndpoint(boot ? this.attachedDisplayControls() : controls, machineId,
+        () => boot ? this.simulatorDisplays.connect(runtime, machine, image, folder, boot, check) : desktop!.call(backend, machine, image, folder),
+        check, { viewer: id, epoch: () => boot });
       const stop = () => endpoint.close();
       context.signal.addEventListener('abort', stop, { once: true });
       try { await endpoint.runDisplay(channel); } finally { context.signal.removeEventListener('abort', stop); }
@@ -2226,6 +2238,8 @@ export class HostRunner {
     for (const machine of this.leaseGuard?.assignments(this.assignments) ?? []) await cleanup(() => this.closeAccessShells(machine));
     if (this.outboundSessions) await cleanup(() => this.outboundSessions!.close());
     if (this.displayControls) await cleanup(async () => this.displayControls!.close());
+    if (this.localDisplayControls) await cleanup(async () => this.localDisplayControls!.close());
+    await cleanup(() => this.simulatorDisplays.close());
     for (const adapter of [this.guest, this.inferenceAdapter, this.imageAdapter, this.sessionAdapter, ...new Set([...this.runtimes.values(), ...this.retainedAccess])]) if (adapter?.close) await cleanup(() => adapter.close!());
     await cleanup(() => Promise.allSettled([...quiescence, ...this.loops, ...[...this.active.values()].map(w => w.promise)]));
     // A still-running in-process adapter could mutate state. Keep the lock until

@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SimulatorScreen, compactLength, dimensions } from "../../src/providers/mobile.ts";
+import { MobileProvider, SimulatorScreen, compactLength, dimensions } from "../../src/providers/mobile.ts";
 import type { DeviceRequest, NativePipe, RecordValue } from "../../src/providers/mobile.ts";
+import { ServiceError } from "../../src/errors.ts";
+import { MOBILE_DISPLAY_CAPTURES_PER_HOST, SimulatorDisplays } from "../../src/providers/simulator-display.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 function png(width = 1080, height = 2400): Buffer { const value = Buffer.alloc(24); Buffer.from("89504e470d0a1a0a", "hex").copy(value); value.writeUInt32BE(13, 8); value.write("IHDR", 12); value.writeUInt32BE(width, 16); value.writeUInt32BE(height, 20); return value; }
 function screen(system = "android") {
   const calls: DeviceRequest[] = []; let density = 3, observations = 0, allowed = true, frame = png();
@@ -36,4 +42,102 @@ test("private RFB duplex performs handshake, demand captures and discrete input 
   await assert.rejects(f.value.serve(pipe), /interrupted/);
   assert.equal(Buffer.concat(output).subarray(0, 12).toString(), "RFB 003.008\n"); assert.ok(closed); assert.equal(f.calls.filter(c => c.action === "screenshot").length, 3);
   assert.deepEqual(f.calls.filter(c => c.action !== "screenshot").map(c => [c.action, c.arguments]), [["tap", { x: 50, y: 60 }], ["text", { text: "a" }]]);
+});
+
+test("shared screenshot commands keep the per-device and host permits through viewer churn", async () => {
+  const displays = new SimulatorDisplays(), release = Promise.withResolvers<void>(), admitted = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  const provider = {
+    async control(machine: RecordValue) {
+      starts.push(String(machine.id));
+      if (starts.length === MOBILE_DISPLAY_CAPTURES_PER_HOST) admitted.resolve();
+      await release.promise;
+      return { data: png().toString("base64") };
+    },
+    async displayDensity() { return 1; },
+  };
+  const open = (id: string) => displays.connect(provider, { id }, { os: "android" }, "/fixture", { identity: "boot", startedAt: 1 }, () => true);
+  const original = Array.from({ length: MOBILE_DISPLAY_CAPTURES_PER_HOST }, (_, i) => open(String(i)));
+  await admitted.promise;
+  for (const viewer of original) await viewer.close();
+  try {
+    for (let i = 0; i < 20; i++) {
+      const replacement = open("0");
+      const excess = open("another");
+      await assert.rejects(excess.read(12, 1), /authorization ended/);
+      await replacement.close();
+    }
+    assert.deepEqual(starts, ["0", "1", "2", "3"]);
+    const first = open("0"), second = open("0");
+    release.resolve();
+    assert.equal(Buffer.from((await first.read(12, 1))!).toString(), "RFB 003.008\n");
+    assert.equal(Buffer.from((await second.read(12, 1))!).toString(), "RFB 003.008\n");
+    assert.equal(starts.length, 4);
+    await first.close(); await second.close();
+    const available = open("another");
+    assert.equal(Buffer.from((await available.read(12, 1))!).toString(), "RFB 003.008\n");
+    assert.equal(starts.length, 5);
+    await available.close();
+  } finally { release.resolve(); }
+});
+
+test("a slow reader hits the private output bound without delaying another viewer", async () => {
+  const displays = new SimulatorDisplays(), frame = Buffer.alloc(3_400_000);
+  png().copy(frame);
+  const provider = { async control() { return { data: frame.toString("base64") }; }, async displayDensity() { return 1; } };
+  const open = () => displays.connect(provider, { id: "shared" }, { os: "android" }, "/fixture", { identity: "boot", startedAt: 1 }, () => true);
+  const slow = open(), fast = open();
+  try {
+    for (const viewer of [slow, fast]) {
+      assert.equal(Buffer.from((await viewer.read(12, 1))!).toString(), "RFB 003.008\n");
+      await viewer.write(Buffer.from("RFB 003.008\n")); assert.deepEqual(await viewer.read(2, 1), Buffer.from([1, 1]));
+      await viewer.write(Buffer.from([1])); assert.deepEqual(await viewer.read(4, 1), Buffer.alloc(4));
+      await viewer.write(Buffer.from([1])); assert.equal((await viewer.read(65536, 1))?.length, 24 + "Canaveral display".length);
+      await viewer.write(Buffer.from([2, 0, 0, 1, 255, 255, 254, 252]));
+    }
+    const refresh = Buffer.from([3, 0, 0, 0, 0, 0, 0, 32, 0, 24]);
+    for (let i = 0; i < 2; i++) {
+      await slow.write(refresh);
+      await fast.write(refresh);
+      let bytes = 0;
+      const size = 17 + compactLength(frame.length).length + frame.length;
+      while (bytes < size) {
+        const part = await fast.read(65536, 1);
+        assert.ok(part?.length);
+        bytes += part.length;
+      }
+      assert.equal(bytes, size);
+      if (!i) await delay(275);
+    }
+    await assert.rejects(slow.read(65536, 1), /authorization ended/);
+    assert.equal(await fast.cancelInput?.(), true);
+  } finally { await slow.close(); await fast.close(); }
+});
+
+test("display checks provider execution and refuses leased and warm assignments before native work", async () => {
+  const displays = new SimulatorDisplays(), checked: RecordValue[] = [];
+  const provider = {
+    executionAllowed(machine: RecordValue) { checked.push(machine); },
+    async control() { assert.fail("unexpected provider command"); }
+  };
+  for (const member of [{ lease: { id: "leased" } }, { warm: { id: "held" } }]) {
+    assert.throws(() => displays.connect(provider, { id: "device", ...member }, { os: "android" }, "/fixture",
+      { identity: "boot", startedAt: 1 }, () => true), { code: "capability_unsupported" });
+  }
+  assert.equal(checked.length, 2);
+  assert.throws(() => displays.connect({ ...provider, executionAllowed() { throw new ServiceError("Provider refused execution."); } },
+    { id: "device" }, { os: "android" }, "/fixture", { identity: "boot", startedAt: 1 }, () => true), /Provider refused/);
+  const changed: RecordValue = { id: "became-warm" };
+  const viewer = displays.connect(provider, changed, { os: "android" }, "/fixture", { identity: "boot", startedAt: 1 }, () => true);
+  changed.warm = { id: "hold" };
+  await assert.rejects(viewer.read(12, 1), /authorization ended/);
+  assert.equal(checked.length, 4, "provider authorization is checked again at dispatch");
+});
+
+test("a definite SDK spawn failure does not leave input uncertain", async () => {
+  const provider = new MobileProvider({}, tmpdir()), states: string[] = [];
+  await assert.rejects(provider.withDisplayAuthorization(() => true,
+    () => provider.run([join(tmpdir(), randomUUID(), "missing-sdk")], { displayInput: true }),
+    state => states.push(state)), /unavailable/);
+  assert.deepEqual(states, ["pending", "confirmed"]);
 });

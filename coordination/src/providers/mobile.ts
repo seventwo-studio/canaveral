@@ -5,14 +5,15 @@ import * as path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ServiceError, object } from "../errors.ts";
 import { noLinks, present } from "../runtime-process.ts";
-import { createNodeMobileTransport, nativeElapsedClock } from "./mobile-native.ts";
+import { createNodeMobileTransport, nativeElapsedClock, NativeCommandNotStarted } from "./mobile-native.ts";
 import { Inspections, inspectProvider, snapshot } from "../accessibility-sdk.ts";
 
 export const MAX_OUTPUT = 4 * 1048576;
 export const MAX_RESULT = 6 * 1048576;
 export type RecordValue = Record<string, unknown>;
 export type Authorized = () => boolean | Promise<boolean>;
-export interface RunOptions { env: Record<string, string>; timeoutMs: number; maxBytes: number; input?: Uint8Array }
+export interface RunOptions { env: Record<string, string>; timeoutMs: number; maxBytes: number; input?: Uint8Array; displayInput?: boolean; waitForExit?: boolean }
+export type DisplayInput = (state: "pending" | "confirmed" | "uncertain") => void;
 export interface CommandResult { stdout: Uint8Array | string; exitCode: number }
 /** read must return at most count bytes, write may be short; implementations enforce timeoutMs. */
 export interface NativePipe {
@@ -124,7 +125,8 @@ export function integer(value: unknown, label: string, minimum: number, maximum:
   return value as number;
 }
 export function decodeData(value: unknown, limit = 524288): Buffer {
-  if (typeof value !== "string" || value.length > Math.ceil(limit / 3) * 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) throw new ServiceError("Invalid or oversized base64 data.", 400);
+  if (typeof value !== "string" || value.length > Math.ceil(limit / 3) * 4 || value.length % 4 ||
+      /[^A-Za-z0-9+/]/.test(value.replace(/={1,2}$/, ""))) throw new ServiceError("Invalid or oversized base64 data.", 400);
   const bytes = Buffer.from(value, "base64");
   if (bytes.length > limit) throw new ServiceError("File chunk exceeds its envelope.", 400);
   return bytes;
@@ -264,7 +266,7 @@ export class MobileProvider {
   readonly transport: MobileTransport | undefined;
   readonly inspections: Inspections;
   private readonly elapsed: () => number;
-  private readonly authorization = new AsyncLocalStorage<Authorized>();
+  private readonly authorization = new AsyncLocalStorage<{ check: Authorized; display?: true; input?: DisplayInput }>();
   private readonly sessions = new Map<string, ShellConnection>();
   constructor(config: RecordValue, state: string) {
     this.transport = config.transport as MobileTransport | undefined ?? createNodeMobileTransport(config);
@@ -329,11 +331,22 @@ export class MobileProvider {
     return { ...Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined)), LC_ALL: "C", LANG: "C" };
   }
   async run(argv: readonly string[], options: Partial<RunOptions> = {}): Promise<Buffer> {
-    const check = this.authorization.getStore(); if (check) await authorized(check);
+    const authority = this.authorization.getStore(), check = authority?.check;
+    if (check) await authorized(check);
     if (!this.transport) unsupported("Native mobile transport is not configured; native acceptance is outstanding.");
+    if (authority?.display && authority.check() !== true) throw new ServiceError("Mobile display authorization ended.", 401);
+    const { displayInput, ...runOptions } = options;
+    const input = displayInput ? authority?.input : undefined;
+    const invocation = { env: this.environment(), timeoutMs: 60000, maxBytes: MAX_OUTPUT, ...runOptions, ...(authority?.display ? { waitForExit: true } : {}) };
     let result: CommandResult;
-    try { result = await this.transport.run(argv, { env: this.environment(), timeoutMs: 60000, maxBytes: MAX_OUTPUT, ...options }); }
-    catch { throw new ServiceError("Device command unavailable or timed out; its effects may be uncertain.", 409, { outcome: "unknown" }); }
+    input?.("pending");
+    try {
+      result = await this.transport.run(argv, invocation);
+    } catch (error) {
+      input?.(error instanceof NativeCommandNotStarted ? "confirmed" : "uncertain");
+      throw new ServiceError("Device command unavailable or timed out; its effects may be uncertain.", 409, { outcome: "unknown" });
+    }
+    input?.(result.exitCode === 0 ? "confirmed" : "uncertain");
     if (check) await authorized(check);
     if (result.exitCode !== 0) throw new ServiceError("Device command failed; inspect device state before retrying.", 409, { outcome: "unknown" });
     const output = Buffer.from(result.stdout);
@@ -365,8 +378,8 @@ export class MobileProvider {
   }
   async displayDensity(_machine: RecordValue, _image: RecordValue): Promise<number> { return 1; }
   /** Recheck display authority at native command boundaries without journaling frames or input. */
-  withDisplayAuthorization<T>(check: () => boolean, work: () => Promise<T>): Promise<T> {
-    return this.authorization.run(check, work);
+  withDisplayAuthorization<T>(check: () => boolean, work: () => Promise<T>, input?: DisplayInput): Promise<T> {
+    return this.authorization.run({ check, display: true, ...(input ? { input } : {}) }, work);
   }
   async operate(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue, check: Authorized = () => true, handler?: (request: DeviceRequest) => Promise<RecordValue>): Promise<OperationReport> {
     this.executionAllowed(machine);
@@ -390,7 +403,7 @@ export class MobileProvider {
         try {
           await authorized(check);
           // Accessibility may be supplied by the shared native inspection module through handler.
-          const result = await this.authorization.run(check, () => handler ? handler(request) : this.control(machine, image, folder, request));
+          const result = await this.authorization.run({ check }, () => handler ? handler(request) : this.control(machine, image, folder, request));
           await authorized(check);
           report = { state: "succeeded", result };
         } catch (error) {
@@ -431,7 +444,7 @@ export class MobileProvider {
     return (readJson(path.join(this.storage(machine, image), "operations", uuid(operationId) + ".json"))?.report as OperationReport | undefined) ?? { state: "unknown", result: { detail: "No completed local receipt is available. Inspect before retrying." } };
   }
   async shellControl(machine: RecordValue, request: DeviceRequest, argv: readonly string[]): Promise<RecordValue> {
-    const check = this.authorization.getStore(); if (check) await authorized(check);
+    const check = this.authorization.getStore()?.check; if (check) await authorized(check);
     const args = request.arguments, key = uuid(machine.id) + ":" + uuid(args.session);
     if (request.action === "shell-open") {
       if (this.sessions.has(key)) return { session: args.session, state: "open" };
@@ -586,7 +599,7 @@ export class SimulatorScreen {
     rectangles.push(Buffer.concat([rectangle(next, -260), Buffer.from([0xa0]), compactLength(png.length), png]));
     return Buffer.concat([Buffer.from([0, 0, 0, rectangles.length]), ...rectangles]);
   }
-  async serve(connection: NativePipe, reset?: (token: Buffer, reset: boolean) => boolean | Promise<boolean>): Promise<void> {
+  async serve(connection: NativePipe, requestFrame?: (work: () => Promise<void>) => void): Promise<void> {
     const read = async (size: number) => {
       const parts: Buffer[] = []; let remaining = size;
       while (remaining) { await authorized(this.check); const chunk = Buffer.from(await connection.read(remaining, 30000)); if (!chunk.length || chunk.length > remaining) throw new ServiceError("Display connection interrupted."); parts.push(chunk); remaining -= chunk.length; }
@@ -608,13 +621,18 @@ export class SimulatorScreen {
         const kind = (await read(1))[0];
         if (kind === 0) await read(19);
         else if (kind === 2) { const count = (await read(3)).readUInt16BE(1); if (count > 256) throw new ServiceError("Too many display encodings."); const raw = await read(count * 4); encodings = new Set(Array.from({ length: count }, (_, i) => raw.readInt32BE(i * 4))); }
-        else if (kind === 3) { await read(9); await send(await this.frame(encodings)); }
+        else if (kind === 3) {
+          await read(9);
+          const negotiated = encodings;
+          const work = async () => send(await this.frame(negotiated));
+          if (requestFrame) requestFrame(work); else await work();
+        }
         else if (kind === 4) { const raw = await read(7); await this.key(raw[0] !== 0, raw.readUInt32BE(3)); }
         else if (kind === 5) { const raw = await read(5); await this.pointer(raw[0]!, raw.readUInt16BE(1), raw.readUInt16BE(3)); }
         else if (kind === 6) { const size = (await read(7)).readUInt32BE(3); if (size > 16000) throw new ServiceError("Clipboard exceeds control envelope."); await this.action("text", { text: new TextDecoder("utf-8", { fatal: true }).decode(await read(size)) }); }
         else if (kind === 249 || kind === 250) {
           const token = await read(16), observed = this.barriers.get(token.toString("hex"));
-          if (!observed && (!reset || !await reset(token, kind === 249))) throw new ServiceError("Unknown simulator input reset.");
+          if (!observed) throw new ServiceError("Unknown simulator input reset.");
           if (kind === 249) this.resetInput(); observed?.();
         }
         else throw new ServiceError("Unsupported RFB client message.");

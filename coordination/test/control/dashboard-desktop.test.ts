@@ -16,6 +16,9 @@ import { AndroidProvider } from '../../src/providers/android.ts';
 import { IosProvider } from '../../src/providers/ios.ts';
 import { compactLength } from '../../src/providers/mobile.ts';
 import { androidFixture, displayFrame, iosFixture } from './mobile-provider-fixture.ts';
+import { createLocalConnectors } from '../../src/local.ts';
+import type { LocalAttachedHost } from '../../src/local.ts';
+import { SqliteStore } from '../../src/sqlite.ts';
 
 const key = () => randomBytes(32).toString('base64url');
 const PROTOCOL = 'canaveral-session-v1';
@@ -82,8 +85,10 @@ class FixtureDisplay implements DisplayConnection {
 }
 
 /** Browser side of the RFB handshake through the relay, ending view-only. */
-async function handshake(viewer: Viewer, width = 1440): Promise<void> {
-  const ready = await viewer.control(); assert.equal(ready.type, 'ready'); assert.equal(ready.capability, 'display');
+async function handshake(viewer: Viewer, width = 1440, relayed = true): Promise<void> {
+  if (relayed) {
+    const ready = await viewer.control(); assert.equal(ready.type, 'ready'); assert.equal(ready.capability, 'display');
+  }
   assert.equal((await viewer.bytes(12)).toString(), 'RFB 003.008\n');
   viewer.socket.send(Buffer.from('RFB 003.008\n')); assert.deepEqual(await viewer.bytes(2), Buffer.from([1, 1]));
   viewer.socket.send(Buffer.from([1])); assert.deepEqual(await viewer.bytes(4), Buffer.alloc(4));
@@ -200,9 +205,14 @@ test('standalone dashboard relays Android and iOS frames and owned input through
   const dashboard = await startDashboard({ orchestratorUrl: origin, listen: { host: '127.0.0.1', port: 0 }, reauthorizeMs: 100 });
   const home = `http://127.0.0.1:${dashboard.address.port}`;
   const runners: HostRunner[] = [];
+  const local = await startDashboard({ orchestratorUrl: origin, listen: { host: '127.0.0.1', port: 0 }, reauthorizeMs: 100,
+    connectors: createLocalConnectors({ hosts: () => runners as unknown as LocalAttachedHost[], machine: id => runners.flatMap(runner => runner.assignments).find(m => m.id === id),
+      store: new SqliteStore(join(root, 'db')), signal: new AbortController().signal }) });
+  const localHome = `http://127.0.0.1:${local.address.port}`;
   const android = androidFixture(t), ios = iosFixture(t);
   t.after(async () => {
     await dashboard.close();
+    await local.close();
     await Promise.all(runners.map(runner => runner.close()));
     await controller.close();
     rmSync(root, { recursive: true, force: true });
@@ -220,14 +230,19 @@ test('standalone dashboard relays Android and iOS frames and owned input through
   const pointer = (mask: number, x: number, y: number) => {
     const frame = Buffer.from([5, mask, 0, 0, 0, 0]); frame.writeUInt16BE(x, 2); frame.writeUInt16BE(y, 4); return frame;
   };
-  async function frame(viewer: Viewer) {
+  function requestFrame(viewer: Viewer) {
     viewer.socket.send(Buffer.from([3, 0, 0, 0, 0, 0, 0, 32, 0, 24]));
+  }
+  async function receiveFrame(viewer: Viewer) {
     const length = compactLength(displayFrame.length);
     const bytes = await viewer.bytes(17 + length.length + displayFrame.length);
     assert.equal(bytes.readInt32BE(12), -260);
     assert.deepEqual(bytes.subarray(17 + length.length), displayFrame);
   }
+  async function frame(viewer: Viewer) { requestFrame(viewer); await receiveFrame(viewer); }
   for (const os of ['android', 'ios'] as const) {
+    let failTap = false;
+    let holdScreenshot: Promise<void> | undefined, screenshotPending = false;
     const owner = await account(`owner-${os}`), client = new CliClient(origin, owner);
     const machineId = randomUUID();
     const fixture = os === 'android' ? android : ios;
@@ -238,7 +253,17 @@ test('standalone dashboard relays Android and iOS frames and owned input through
       storage: join(root, `${os}-devices`), templates: [image], hostArch: 'arm64', capacity: { cpu: 4, memoryMiB: 8192, diskGiB: 32 },
       pressure: { enabled: false }, pollIntervalSeconds: .25, ...(os === 'android' ? { androidSDK: '/fixture/sdk' } : {}) },
     { platform: 'darwin', providerFactory: (config, state) => {
-      const settings = { ...config, transport: fixture.transport };
+      const transport = { ...fixture.transport, async run(argv: readonly string[], options: Parameters<typeof fixture.transport.run>[1]) {
+        if (argv.includes('screenshot') || argv.includes('screencap')) assert.equal(options.waitForExit, true);
+        if (failTap && argv.includes('tap')) return { stdout: '', exitCode: 1 };
+        if (holdScreenshot && argv.includes('screenshot')) {
+          screenshotPending = true;
+          await holdScreenshot;
+          screenshotPending = false;
+        }
+        return fixture.transport.run(argv, options);
+      } };
+      const settings = { ...config, transport };
       const provider = os === 'android' ? new AndroidProvider(settings, state) : new IosProvider(settings, state, { platform: 'darwin' });
       return Object.assign(provider, { check: async () => ({}) });
     } });
@@ -277,9 +302,10 @@ test('standalone dashboard relays Android and iOS frames and owned input through
       assert.equal((await unsupported.control()).code, 'capability_unsupported');
       await eventually(() => unsupported.closed, 'a stale advertisement ends with a worker refusal');
     } finally { Reflect.deleteProperty(runtime, 'withDisplayAuthorization'); }
-    const viewer = browser(socketPath, cookie(owner)), observer = browser(socketPath, cookie(managerToken));
+    const localViewer = () => browser(localHome.replace('http:', 'ws:') + '/api' + machinePath + '/desktop', { ...cookie(managerToken), Origin: localHome });
+    const viewer = browser(socketPath, cookie(owner)), observer = localViewer();
     assert.equal(await viewer.opened, true); assert.equal(await observer.opened, true);
-    await handshake(viewer, 32); await handshake(observer, 32);
+    await handshake(viewer, 32); await handshake(observer, 32, false);
     viewer.socket.send(Buffer.from([2, 0, 0, 1, 255, 255, 254, 252])); // TightPNG (-260)
     const inputs = () => os === 'android'
       ? android.calls.filter(argv => argv.at(-1)?.includes("'input'") || argv.at(-1)?.startsWith('input text')).map(argv => argv.at(-1))
@@ -324,8 +350,40 @@ test('standalone dashboard relays Android and iOS frames and owned input through
       await take(observer);
       observer.socket.close();
     } else {
+      // The PNG command outlasts the input barrier while either path can hand off control.
+      const screenshot = Promise.withResolvers<void>();
+      holdScreenshot = screenshot.promise;
+      requestFrame(viewer);
+      try {
+        await eventually(() => screenshotPending, 'native screenshot started');
+        viewer.socket.send(JSON.stringify({ type: 'input-control', action: 'release' }));
+        assert.deepEqual(await viewer.control(), { type: 'control', state: 'view-only' });
+        await take(observer);
+        viewer.socket.send(JSON.stringify({ type: 'input-control', action: 'take' }));
+        assert.deepEqual(await viewer.control(), { type: 'control', state: 'busy' });
+        await new Promise(resolve => setTimeout(resolve, 2100));
+        assert.equal(screenshotPending, true);
+        observer.socket.send(JSON.stringify({ type: 'input-control', action: 'release' }));
+        assert.deepEqual(await observer.control(), { type: 'control', state: 'view-only' });
+        await take(viewer);
+      } finally { holdScreenshot = undefined; screenshot.resolve(); }
+      await receiveFrame(viewer);
+      failTap = true;
+      viewer.socket.send(Buffer.concat([pointer(1, 8, 10), pointer(0, 8, 10)]));
+      await eventually(() => viewer.closed, 'a dispatched input failure closes the viewer');
+      observer.socket.send(JSON.stringify({ type: 'input-control', action: 'take' }));
+      assert.deepEqual(await observer.control(), { type: 'control', state: 'reset-uncertain' });
+
       await client.request('POST', machinePath + '/desired', { state: 'stopped' });
       await eventually(() => viewer.closed && observer.closed, 'stopping the device closes both viewers');
+      await eventually(async () => (await client.request('GET', machinePath)).observed === 'stopped', 'confirmed simulator shutdown');
+      await client.request('POST', machinePath + '/desired', { state: 'running' });
+      await eventually(capability, 'the restarted simulator is ready');
+      const restarted = localViewer();
+      assert.equal(await restarted.opened, true);
+      await handshake(restarted, 32, false);
+      await take(restarted);
+      restarted.socket.close();
     }
   }
 });
@@ -348,4 +406,30 @@ test('a connection reset while the desktop relay is authorizing does not crash t
   socket.resetAndDestroy();
   await new Promise(resolve => setTimeout(resolve, 800));
   assert.ok((await fetch(home + '/')).status < 500);
+});
+
+test('a new standalone gateway leaves old controller devices unadvertised and refuses direct upgrades', async t => {
+  const { createServer } = await import('node:http');
+  const machineId = randomUUID();
+  const target = `/v1/machines/${machineId}`;
+  let attempts = 0;
+  const upstream = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === target) response.end(JSON.stringify({ id: machineId, template: { mode: 'device', os: 'android' }, capabilities: { desktopStream: true } }));
+    else if (request.url === target + '/authorize') response.end(JSON.stringify({ authorized: true, action: 'access', machineId }));
+    else if (request.url === target + '/display-sessions') {
+      attempts++;
+      response.writeHead(409).end(JSON.stringify({ code: 'conflict', error: 'Desktop display session rejected.' }));
+    } else response.writeHead(404).end('{}');
+  });
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const dashboard = await startDashboard({ orchestratorUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}`, listen: { host: '127.0.0.1', port: 0 } });
+  t.after(async () => { await dashboard.close(); await new Promise<void>(resolve => upstream.close(() => resolve())); });
+  const home = `http://127.0.0.1:${dashboard.address.port}`, headers = { Cookie: `canaveral_session=${key()}`, Origin: home };
+  const inventory = await fetch(home + '/api' + target, { headers });
+  assert.equal(inventory.status, 200);
+  assert.deepEqual((await inventory.json() as { capabilities: unknown }).capabilities, { desktopStream: true });
+  const direct = browser(home.replace('http:', 'ws:') + '/api' + target + '/desktop', headers);
+  assert.equal(await direct.opened, false);
+  assert.equal(attempts, 1);
 });

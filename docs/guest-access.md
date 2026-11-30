@@ -174,9 +174,13 @@ the connection before any of its events is applied, on both the relayed and
 local paths. The local viewer also stops applying input once its socket closes.
 
 The relayed viewer does not support accessibility actions over its stream; use
-the guarded operation queue. The in-process `canaveral local` viewer and a
-relayed viewer of the same host use separate input arbiters, so attach a
-standalone dashboard to a deployed controller, not to `canaveral local`.
+the guarded operation queue. For Android and iOS, the runner shares one input
+arbiter and boot identity across local and relayed viewers. A pending PNG
+request does not delay input release. Unconfirmed native input blocks the next
+claim until the runner verifies a new device boot.
+
+Local VM viewers and relayed VM viewers use separate input arbiters. Attach
+a standalone dashboard for VM viewing to a deployed controller.
 
 ## Headless Linux setup
 
@@ -334,9 +338,22 @@ runner without a matching selector gets no attach request and direct admission
 returns 409 `capability_unsupported`. An attached local dashboard also exposes
 the capability for its local device adapter.
 
+With an older controller, a new standalone dashboard hides the device viewer
+because inventory lacks the capability. A direct WebSocket attempt or a tab
+holding stale inventory sees a disconnected viewer. The browser's WebSocket
+API does not expose the HTTP conflict from the rejected upgrade. A fixture
+covers the missing capability and refused upgrade.
+
 The remote Android and iOS relay has fixture coverage for frames, input and
 authorization. Native acceptance is open. Its one-shot PNG captures can coexist
 with either a live video view or an MP4 recording.
+
+Viewers share on-demand PNG capture per device. A runner can run up to four
+native screenshot commands at once across its devices, and it keeps a command
+slot until native exit even if every viewer disconnects. A slow viewer gets a
+bounded private output queue. Adapter fixtures cover viewer churn and overflow
+without delaying another viewer. Slow-reader behavior across the full network
+relay remains unverified.
 
 Local display connections and outbound broker workers now use the same
 runner-owned input arbiter. New viewers start view-only; Take control waits for

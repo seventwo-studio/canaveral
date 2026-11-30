@@ -57,7 +57,11 @@ export class DisplayControls {
     }
     // Missing boot evidence may never erase a known boot's held-input fence.
     if (previous && boot === null) return "stale";
-    if (record.phase === "blocked") return "reset-uncertain";
+    if (record.phase === "blocked") {
+      // An older journal without boot evidence cannot clear on first observation.
+      if (!previous && boot) { record.epoch = boot; this.save(machine, record); }
+      return "reset-uncertain";
+    }
     if (record.phase === "active") return record.owner === viewer && isDeepStrictEqual(record.epoch, boot) ? "owned" : "busy";
     record.phase = "active"; record.owner = viewer; record.epoch = boot; this.save(machine, record);
     return "owned";
@@ -237,6 +241,7 @@ export interface DisplayConnection {
   write(data: Uint8Array): Promise<void>;
   close(): void | Promise<void>;
   cancelInput?(): Promise<boolean>;
+  inputResetIndependent?: true;
   takeInput?(): Promise<"owned" | "busy" | "reset-uncertain">;
   controlAction?(request: OperationRequest): Promise<Record<string, unknown>>;
 }
@@ -354,7 +359,7 @@ export class DisplayEndpoint {
     try { await this.remote!.write(data); } catch (error) { this.streamOK = false; throw error; }
   }
   async resetInput(): Promise<boolean> {
-    if (!this.streamOK || !this.remote) return false;
+    if (!this.remote || (!this.streamOK && !this.remote.inputResetIndependent)) return false;
     try {
       if (this.remote.cancelInput) { if (await this.remote.cancelInput() !== true) return false; }
       else {

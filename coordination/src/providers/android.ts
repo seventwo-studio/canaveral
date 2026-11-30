@@ -864,8 +864,8 @@ export class AndroidProvider extends MobileProvider {
     }
   }
   displayEpoch(machine: RecordValue, image: RecordValue): RecordValue | undefined {
-    const launch = readJson(path.join(this.storage(machine, image), "launch.json"));
-    if (!launch || launch.version !== 2 || launch.fingerprint !== digest(this.binding(machine, image))) return undefined;
+    const storage = this.storage(machine, image), launch = readJson(path.join(storage, "launch.json"));
+    if (!launch || launch.version !== 2 || launch.machineId !== machine.id || launch.fingerprint !== digest(this.binding(machine, image)) || readJson(path.join(storage, "stop.json"))) return undefined;
     return { startedAt: launch.startedAt, identity: digest(launch) };
   }
   /** cleanupCheck is the assignment authority under which an early-cancelled recorder may be stopped. */
@@ -915,7 +915,7 @@ export class AndroidProvider extends MobileProvider {
       if (/[^\x00-\x7f]|[\r\n]/.test(value)) throw new ServiceError("Android input supports single-line ASCII.", 400);
       const commands: string[] = [];
       value.split("%s").forEach((chunk, i) => { if (i) commands.push("input text %", "input text s"); if (chunk) commands.push("input text " + quote(chunk.replaceAll(" ", "%s"))); });
-      return { output: commands.length ? await this.adb(serial, ["shell", commands.join(" && ")]) : "" };
+      return { output: commands.length ? await this.adb(serial, ["shell", commands.join(" && ")], { displayInput: true }) : "" };
     } else if (action === "key") argv = ["shell", "input", "keyevent", String(args.key)];
     else if (action === "location") argv = ["emu", "geo", "fix", String(args.longitude), String(args.latitude)];
     else if (action === "logs") argv = ["logcat", "-d", "-t", "200"];
@@ -924,7 +924,7 @@ export class AndroidProvider extends MobileProvider {
     else if (action === "rotate") argv = ["shell", "wm", "user-rotation", "lock", String({ PORTRAIT: 0, LANDSCAPE_LEFT: 1, PORTRAIT_UPSIDE_DOWN: 2, LANDSCAPE_RIGHT: 3 }[args.orientation as "PORTRAIT"])];
     else return unsupported("Native accessibility inspection requires the shared revalidation handler.");
     if (argv[0] === "shell") argv = ["shell", argv.slice(1).map(quote).join(" ")];
-    return { output: await this.adb(serial, argv) };
+    return { output: await this.adb(serial, argv, { displayInput: ["tap", "swipe", "key"].includes(action) }) };
   }
   requireDurableUpload(image: RecordValue): void {
     if (this.config.transferHelperManifest == null) unsupported("Android durable uploads require a configured native transfer helper.");
