@@ -1,0 +1,38 @@
+{
+  "formatVersion": 1,
+  "machine": {
+    "machineId": "4ca798cb-7101-4d86-b3c8-039289879177",
+    "hostId": "10a218c5-c283-42df-8854-bab1f74a6699",
+    "ownerId": null,
+    "name": "Cold storage fixture",
+    "template": {
+      "id": "linux",
+      "revision": "1",
+      "arch": "arm64"
+    },
+    "diskGiB": 1,
+    "assignmentSha256": "c65fa2ae99849c9feb50e112032209a32887e8a913b9c26d4ab0ffddda80911d"
+  },
+  "archiveId": "ccd8075d-65ec-48a5-b76f-1169e493def9",
+  "storeId": "37d60df9-3019-42e5-84ec-6ba772f5588e",
+  "createdAt": "2026-11-30T00:00:00.000Z",
+  "producerVersion": "0.8.0-fixture",
+  "encryption": "none",
+  "files": [
+    {
+      "path": "storage/native/disk.img",
+      "mode": 384,
+      "logicalBytes": 64,
+      "sha256": "625584ca179e8d76ad2374a395b22894e7dea2a8856a7e793f3fdde0238fa3e8",
+      "objects": [
+        {
+          "objectId": "00000000",
+          "offset": 8,
+          "logicalBytes": 17,
+          "storedBytes": 37,
+          "sha256": "53e7691a9682d3a55de6b53dc8775fcc77fa9619464f63c69b95804d8beb1132"
+        }
+      ]
+    }
+  ]
+}

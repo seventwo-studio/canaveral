@@ -156,6 +156,18 @@ status.
 | `upload_temporary_cleanup_failed` | 409 | An owned temporary file of an upload could not be cleaned up before anything was published | No. Inspect and remove the temporary file |
 | `operation_incomplete` | 409 | A guest request ended without a confirmed result and without a more specific code | No. Inspect the guest; the request is never replayed |
 
+## Cold storage
+
+| Code | Status | Meaning | Retry |
+| --- | --- | --- | --- |
+| `cold_storage_unavailable` | 503, receipt | The host or verified store is temporarily unavailable | Retry the same request ID when the host and store are reachable |
+| `cold_storage_full` | 409, receipt | Cold-store capacity or quota is exhausted | Free space or raise quota before resuming the same operation |
+| `cold_restore_capacity` | 409 | Restore disk exceeds available working capacity on the host or shared domain | Retry the same request ID later when capacity is available |
+| `cold_archive_integrity` | 409, receipt | The archive, its objects or their binding failed verification | Recover the exact pinned bytes before resuming |
+| `cold_archive_version_unsupported` | 409, receipt | The reader does not support this archive format version | Use a compatible reader |
+| `cold_operation_uncertain` | 409, receipt | A cold-storage effect has no confirmed outcome | Retain capacity, inspect the durable journal and recover the same request |
+
+
 ## Linux workspace transfers
 
 | Code | Status | Meaning | Retry |
