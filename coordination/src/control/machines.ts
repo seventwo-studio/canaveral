@@ -1,3 +1,6 @@
+import { coldDiskReserved, coldFenced, coldInventory, coldMachine, coldOperation, initializeColdStorage, requireNotCold } from "./cold-ledger.ts";
+import { coldAssignment, coldHeartbeat } from "./cold-heartbeat.ts";
+import { canPark, handleColdStorage, requireUnusedColdRequest } from "./cold-storage.ts";
 import { captureRecoveryStatus } from './capture-recovery.ts';
 import { timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
@@ -215,6 +218,7 @@ export function offersMobileDisplay(selectors: unknown, image: Json): boolean {
  */
 export function initializeMachines(db: DatabaseSync): void {
   initializeBlueprints(db);
+  initializeColdStorage(db);
   db.exec(`CREATE TABLE IF NOT EXISTS hosts (id TEXT PRIMARY KEY,credential TEXT NOT NULL,offer TEXT NOT NULL,seen REAL NOT NULL,enabled INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY,request TEXT NOT NULL,host TEXT NOT NULL,template TEXT NOT NULL,desired TEXT NOT NULL,observed TEXT NOT NULL,detail TEXT NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS templates (id TEXT NOT NULL,revision TEXT NOT NULL,arch TEXT NOT NULL,definition TEXT NOT NULL,PRIMARY KEY(id,revision,arch));`);
@@ -623,7 +627,7 @@ export class MachineStore implements ControlModule {
         if (typeof detail !== "string" || [...detail].length > 2000) failure("Invalid status detail.");
         const row = db.prepare("SELECT * FROM machines WHERE id=?").get(machineId);
         if (!row || row.host !== id) failure("Cannot report a machine assigned to another host.", 403);
-        if (isDeleted(db, machineId)) continue;
+        if (isDeleted(db, machineId) || coldFenced(db, machineId)) continue;
         const knownReportFields = new Set(["powerOffId", "deletion", "leaseCleanup", ...this.hooks.flatMap(h => h.reportFields ?? [])]);
         for (const field of ["powerOffId", "deletion", "leaseCleanup", "leaseFenced"]) if (report[field] != null && !knownReportFields.has(field)) failure(`Machine receipt ${field} has no registered controller handler.`, 503);
         if (!reportLifecycle(db, id, machineId, report, this.store.clock())) continue;
@@ -640,11 +644,18 @@ export class MachineStore implements ControlModule {
       if (table(db, "inference_jobs") && !this.hooks.some(h => h.heartbeatFields?.includes("inferenceReports"))) reportInferenceJobs(db, id, value.inferenceReports ?? {}, this.store.clock());
       db.prepare("UPDATE hosts SET offer=?,seen=? WHERE id=?").run(JSON.stringify(proposed), this.store.clock(), id);
       for (const hook of this.hooks) hook.afterHeartbeat?.(db, id, value);
-      const machines = db.prepare("SELECT * FROM machines WHERE host=?").all(id).filter(row => !isDeleted(db, String(row.id))).map(row => this.machine(db, row, true, true));
+      const coldStorage = coldHeartbeat(db, id, !!host.enabled, value.coldStorage, this.store.clock());
+      const machines = db.prepare("SELECT * FROM machines WHERE host=?").all(id).flatMap(row => {
+        if (isDeleted(db, String(row.id))) return [];
+        const fence = coldAssignment(db, id, String(row.id));
+        if (fence === null) return [];
+        const assignment = this.machine(db, row, true, true);
+        return [fence ? { ...assignment, desired: "stopped", coldStorageFence: fence } : assignment];
+      });
       if (table(db, "image_tasks")) extra = { ...extra, imageTasks: assignedImageTasks(db, id, row => this.machine(db, row as MachineRow, true, true)), imageAcknowledged: acknowledgedImages(db, id) };
       if (table(db, "inference_jobs")) extra.inferenceJobs = assignedInferenceJobs(db, id, this.store.clock());
       for (const hook of this.hooks) extra = { ...extra, ...hook.heartbeatResponse?.(db, id, value) };
-      return { checksRequestedAt: 0, inferenceJobs: [], deviceOperations: [], accessSessions: [], imageTasks: [], imageAcknowledged: {}, ...extra, machines };
+      return { checksRequestedAt: 0, inferenceJobs: [], deviceOperations: [], accessSessions: [], imageTasks: [], imageAcknowledged: {}, ...extra, machines, ...(coldStorage ? { coldStorage } : {}) };
     });
   }
   handle(req: ControlRequest) {
