@@ -82,10 +82,13 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   }
   const clock = { mono: 10, now() { return this.mono; }, wall() { return boot + this.mono; }, suspendAware: true };
   const runners: HostRunner[] = [];
-  t.after(async () => { for (const runner of runners) await runner.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => {
+    try { for (const runner of runners) await runner.close(); }
+    finally { await fixtureStore.close?.(); await rm(root, { recursive: true, force: true }); }
+  });
   const fixtureStore = await openColdStore({ kind: "directory", root: storeRoot, storeId },
     { hostId, stateDirectory: state, workingStorage: storageRoot, sameDevice: () => false });
-  let response: RecordValue = { machines: [] }, sent: ColdHostHeartbeat | undefined, calls = 0, puts = 0, preflightCount = 0;
+  let response: RecordValue = { machines: [] }, sent: ColdHostHeartbeat | undefined, calls = 0, puts = 0, preflightCount = 0, closureCount = 0;
   let probeFails = false;
   let afterCommand: ((mode: string, path: string) => void) | undefined;
   let afterPut: (() => void | Promise<void>) | undefined;
@@ -124,7 +127,7 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   apple.reconcile = async current => { calls++; return { state: current.desired }; };
   const dependencies: HostDependencies = { clock, platform: "darwin",
     providerFactory: () => supported ? apple : { kind: "libvirt", check: async () => ({}), reconcile: apple.reconcile },
-    openColdStore: async () => store, log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
+    openColdStore: async () => ({ ...store, close: async () => { closureCount++; } }), log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
     transport: { request: async (_method, _path, body) => {
       sent = body.coldStorage as ColdHostHeartbeat | undefined;
       const result = response;
@@ -165,7 +168,7 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   }
   return { root, state, machine, archiveId, base, upload, configFile, credentialsFile, stopped, storage, native, assignment, store, clock, ready, nextReport, ack, reply,
     get runner() { return runner; }, get sent() { return sent; }, get puts() { return puts; }, get calls() { return calls; },
-    get probes() { return preflightCount; }, set probeFails(value: boolean) { probeFails = value; },
+    get probes() { return preflightCount; }, get closures() { return closureCount; }, set probeFails(value: boolean) { probeFails = value; },
     set afterCommand(value: typeof afterCommand) { afterCommand = value; }, set afterPut(value: typeof afterPut) { afterPut = value; },
     set afterDelete(value: typeof afterDelete) { afterDelete = value; }, offline: () => { response = { machines: [] }; },
     restart: async () => { runner = await restart(); },
@@ -321,6 +324,7 @@ test("configuration and credential rotation invalidate readiness within the coal
   f.clock.mono += 30;
   await f.ready();
   assert.equal(f.probes, 2);
+  assert.equal(f.closures, 1);
   saveRecord(f.credentialsFile, { accessKeyId: "fixture-rotated", secretAccessKey: "fixture-rotated" });
   await f.runner.poll();
   assert.equal(f.sent?.capability?.ready, false);
@@ -328,6 +332,7 @@ test("configuration and credential rotation invalidate readiness within the coal
   f.clock.mono += 30;
   await f.ready();
   assert.equal(f.probes, 3);
+  assert.equal(f.closures, 2);
 });
 
 test("marker alone survives omission and restart; stale or duplicate directives do not escape it", timeout, async t => {

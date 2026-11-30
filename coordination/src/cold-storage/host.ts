@@ -11,7 +11,6 @@ import { COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseCol
   parseColdAssignmentFence, parseColdControllerHeartbeat, parseColdMachineIdentity, parseColdStoreConfig, parseColdWorkReport } from "./contracts.ts";
 import type { ColdArchivePin, ColdHostHeartbeat, ColdStore, ColdStoreConfig, ColdWorkReport, ColdWorkTask } from "./contracts.ts";
 import { openColdStore } from "./store.ts";
-import type { ColdStoreContext } from "./store.ts";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const releasePhases = ["park-abort", "restore-abort", "restore-delete", "parked-delete"];
@@ -44,6 +43,9 @@ interface Active {
   usesStore: boolean;
   done: Promise<void>;
 }
+type OpenStore = typeof openColdStore;
+type OpenedStore = Awaited<ReturnType<OpenStore>>;
+
 export interface ColdHostOptions {
   state: string;
   now(): number;
@@ -55,7 +57,7 @@ export interface ColdHostOptions {
   closeAccess(id: string): Promise<void>;
   target(machineId: string, assignment: RecordValue | undefined): ColdHostTarget;
   log(message: string): void;
-  openStore?: (config: ColdStoreConfig, context: ColdStoreContext) => Promise<ColdStore>;
+  openStore?: OpenStore;
 }
 
 function fields(task: ColdWorkTask) {
@@ -177,7 +179,8 @@ export class ColdHost {
   private readonly retries = new Map<string, { task: ColdWorkTask; at: number; delay: number }>();
   private settings: ColdStoreConfig | undefined;
   private settingsKey: string | undefined;
-  private store: ColdStore | undefined;
+  private store: OpenedStore | undefined;
+  private readonly closingStores = new Map<OpenedStore, Promise<void>>();
   private readyUntil = -Infinity;
   private nextProbe = -Infinity;
   private probe: Promise<void> | undefined;
@@ -229,6 +232,14 @@ export class ColdHost {
     return !!this.store && this.options.now() < this.readyUntil && !!this.options.storage();
   }
 
+  private closeStore(store: OpenedStore | undefined): void {
+    if (!store?.close || this.closingStores.has(store)) return;
+    const closed = Promise.resolve().then(() => store.close!()).catch(() => {
+      this.options.log("Cold storage store closure was not confirmed.");
+    }).finally(() => this.closingStores.delete(store));
+    this.closingStores.set(store, closed);
+  }
+
   private refreshSettings(): void {
     let settings: ColdStoreConfig | undefined, key: string | undefined;
     try {
@@ -245,22 +256,28 @@ export class ColdHost {
     this.readyUntil = -Infinity;
     this.settingsKey = key;
     this.settings = settings;
+    const store = this.store;
     this.store = undefined;
     this.probeController?.abort();
     for (const work of this.active.values()) if (work.usesStore) work.controller.abort();
+    this.closeStore(store);
   }
 
   tick(): void {
     this.refreshSettings();
     for (const [id, work] of this.active) if (!this.authorized(id, work.directive)) work.controller.abort();
     const settings = this.settings, workingStorage = this.options.storage(), hostId = this.options.hostId();
-    if (this.stopped || !settings || !workingStorage || !hostId || this.probe || this.options.now() < this.nextProbe) return;
-    this.nextProbe = this.options.now() + 30;
+    if (this.stopped || !settings || !workingStorage || !hostId || this.probe) return;
+    const now = this.options.now();
+    if (!Number.isFinite(now) || now < this.nextProbe) return;
+    this.nextProbe = now + 30;
     const controller = this.probeController = new AbortController();
     const signal = controller.signal;
     this.probe = Promise.resolve().then(async () => {
+      const existing = this.store;
+      let store = existing;
       try {
-        const store = this.store ?? await (this.options.openStore ?? openColdStore)(settings,
+        store ??= await (this.options.openStore ?? openColdStore)(settings,
           { hostId, workingStorage, stateDirectory: this.options.state });
         signal.throwIfAborted();
         this.store = store;
@@ -271,7 +288,10 @@ export class ColdHost {
           this.readyUntil = -Infinity;
           for (const work of this.active.values()) if (work.usesStore) work.controller.abort();
           this.options.log("Cold storage preflight failed. Readiness is withdrawn.");
-        } else this.store = undefined;
+        } else if (!existing) {
+          if (this.store === store) this.store = undefined;
+          this.closeStore(store);
+        }
       } finally { this.probe = undefined; this.probeController = undefined; }
     });
   }
@@ -458,5 +478,8 @@ export class ColdHost {
     this.probeController?.abort();
     for (const work of this.active.values()) work.controller.abort();
     await Promise.all([...this.active.values()].map(work => work.done).concat(this.probe ?? []));
+    this.closeStore(this.store);
+    this.store = undefined;
+    await Promise.all(this.closingStores.values());
   }
 }

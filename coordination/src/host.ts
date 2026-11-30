@@ -641,7 +641,7 @@ export class HostRunner {
     this.state = resolve(config.stateDir);
     if (config.coldStorage !== undefined) this.config.coldStorage = parseColdStoreConfig(config.coldStorage);
     this.cold = new ColdHost({
-      state: this.state, now: () => this.clock.now(), hostId: () => this.identity?.id,
+      state: this.state, now: () => this.heartbeatClock() ?? NaN, hostId: () => this.identity?.id,
       config: this.config.coldStorageConfigFile ?
         coldConfigFromFile(this.config.coldStorageConfigFile) : () => this.config.coldStorage,
       storage: () => {
@@ -2287,11 +2287,11 @@ export class HostRunner {
           if (!live()) return undefined;
           if (++entries > 20_000) { complete = false; break; }
           const bookkeeping = journalRoots.has(root) ? machineBookkeeping(root, entry.name) : undefined;
-          if (bookkeeping === "owned" || bookkeeping === undefined && !entry.isDirectory() && !entry.isSymbolicLink()) continue;
-          const path = join(root, entry.name);
-          const quarantine = removalQuarantine.test(entry.name);
-          if (quarantine && entry.isDirectory() && known.quarantines.has(path)) continue;
           const coldStage = /^\.cold-restore-([a-f0-9-]{36})-[1-9][0-9]*$/.test(entry.name);
+          const quarantine = removalQuarantine.test(entry.name);
+          if (bookkeeping === "owned" || bookkeeping === undefined && !coldStage && !quarantine && !entry.isDirectory() && !entry.isSymbolicLink()) continue;
+          const path = join(root, entry.name);
+          if (quarantine && entry.isDirectory() && known.quarantines.has(path)) continue;
           // Retirement only explains an old journal, never backing storage that still exists.
           const unexplainedJournal = journalRoots.has(root) && !known.folders.has(path) && !this.guard.records.get(entry.name)?.retired;
           const unexplainedStorage = storageRoots.has(root) && !known.storage.has(path) && storageId.test(entry.name);
