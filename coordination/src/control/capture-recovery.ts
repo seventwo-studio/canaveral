@@ -71,10 +71,11 @@ function canonicalUuid(value: unknown): value is string {
   try { return identifier(value) === value; } catch { return false; }
 }
 
-/** Only a host's authenticated report can supply evidence for that host. The caller
- * supplies assignments that already required a journal when the report was made. */
+/** Only a host's authenticated report can supply evidence for that host. Compare
+ * the report with attached assignments, including ones whose journals are optional. */
 export function observeCaptureRecovery(db: DatabaseSync, host: string, body: Record<string, unknown>,
-  expected: { id: string; generation: string; machine: string; kind: string; journal_state: string | null; finish_prepared: number; journal_host_cleaned: number }[], now: number) {
+  expected: { id: string; generation: string; machine: string; kind: string; state: string; journal_required: number;
+    journal_state: string | null; finish_prepared: number; journal_host_cleaned: number }[], now: number) {
   const current = openRecovery(db, host);
   const report = body.captureJournals as Record<string, unknown> | undefined;
   const legacyRefusal = (body.health as { capabilities?: { captureJournalsReady?: boolean } } | undefined)?.capabilities?.captureJournalsReady === false;
@@ -101,33 +102,42 @@ export function observeCaptureRecovery(db: DatabaseSync, host: string, body: Rec
         issues.push({ id: typeof entry?.id === 'string' ? entry.id.slice(0, 300) : host, reason: 'Invalid capture journal entry.' });
         continue;
       }
-      if (found.has(entry.id)) issues.push({ id: entry.id, reason: 'Duplicate capture journal entry.' });
+      if (found.has(entry.id)) {
+        issues.push({ id: entry.id, reason: 'Duplicate capture journal entry.' });
+        continue;
+      }
       found.set(entry.id, entry);
     }
   }
+  const observations: { id: string; state: string; hostCleaned: number }[] = [];
   for (const capture of expected) {
     const { id } = capture, entry = found.get(id);
+    if (!entry) {
+      if (capture.journal_required) issues.push({ id, reason: 'A held capture is missing its journal.' });
+      continue;
+    }
     let reason: string | undefined;
-    if (!entry) reason = 'A held capture is missing its journal.';
-    else if (entry.generation !== capture.generation || entry.machineId !== capture.machine || entry.kind !== capture.kind) {
+    if (entry.generation !== capture.generation || entry.machineId !== capture.machine || entry.kind !== capture.kind) {
       reason = 'Capture journal disagrees with the controller assignment.';
     } else if (
       (entry.restored && (entry.state === 'attaching' || entry.state === 'started')) ||
       (entry.state === 'attaching' && capture.journal_state !== null && capture.journal_state !== 'attaching') ||
-      ((capture.finish_prepared === 1 || capture.journal_state === 'finished') && entry.state !== 'finished') ||
-      (capture.journal_state === 'unknown' && entry.state !== 'unknown') ||
+      ((capture.state === 'finished' || capture.finish_prepared === 1 || capture.journal_state === 'finished') && entry.state !== 'finished') ||
+      (capture.state !== 'finished' && capture.journal_state === 'unknown' && entry.state !== 'unknown') ||
       (capture.journal_host_cleaned === 1 && entry.hostCleaned !== true)
     ) {
       reason = 'Capture journal regressed or was restored without stop proof.';
     } else {
       // An attributable journal can accurately record an unproven native stop.
       // That reservation stays held under the ordinary device cleanup rules.
-      const hostCleaned = Number(entry.hostCleaned);
-      db.prepare(`UPDATE mobile_video_sessions SET journal_state=?,journal_host_cleaned=? WHERE id=?
-        AND (journal_state IS NOT ? OR journal_host_cleaned<>?)`)
-        .run(String(entry.state), hostCleaned, id, String(entry.state), hostCleaned);
+      observations.push({ id, state: String(entry.state), hostCleaned: Number(entry.hostCleaned) });
     }
     if (reason) issues.push({ id, reason });
+  }
+  if (!issues.length && observations.length) {
+    const update = db.prepare(`UPDATE mobile_video_sessions SET journal_state=?,journal_host_cleaned=? WHERE id=?
+      AND (journal_state IS NOT ? OR journal_host_cleaned<>?)`);
+    for (const { id, state, hostCleaned } of observations) update.run(state, hostCleaned, id, state, hostCleaned);
   }
 
   // An in-flight report sent before the operator action cannot verify recovery.

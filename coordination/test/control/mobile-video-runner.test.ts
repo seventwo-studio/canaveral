@@ -265,15 +265,86 @@ test('a restart without journals retains an already attached recording', { timeo
   } finally { host.close(); }
 });
 
-test('a recording queued before journal refusal receives the non-retryable broker error', { timeout: 15000 }, async t => {
-  const f = await fixture(t);
+test('a queued recording refused after queue delivery never attaches and releases after recovery', { timeout: 15000 }, async t => {
+  const f = await fixture(t), baseline = await f.reservedCpu(), fault = `${randomUUID()}.json`;
   const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
-  saveRecord(join(f.config.stateDir, 'work', 'live', `${randomUUID()}.json`), { generation: randomUUID(), state: 'attaching' });
+  await f.runner.poll();
   const refused = assert.rejects(f.videoApi.connect(recording, { timeoutMs: 5000 }), { code: 'capture_journal_uncertain', retryable: false });
-  await f.runner.poll(); await f.runner.step();
+  f.mark(fault);
+  await f.runner.step();
   await refused;
   assert.equal(f.captures, 0);
   assert.equal((await f.videoApi.inspect(f.machineId, recording.id)).cleaned, false);
+  assert.equal(await f.reservedCpu(), baseline + 1);
+  using db = new DatabaseSync(f.controllerConfig.statePath);
+  const session = db.prepare('SELECT state,host_attached,journal_state FROM mobile_video_sessions WHERE id=?');
+  assert.deepEqual({ ...session.get(recording.id) }, { state: 'disconnected', host_attached: 0, journal_state: null });
+  const recovery = object((await f.status()).captureRecovery);
+  assert.deepEqual((recovery.issues as RecordValue[]).map(issue => issue.id), [fault]);
+  await f.restart(() => rmSync(join(f.config.stateDir, 'work', 'video', fault)));
+  await f.client.request('POST', f.clear, { recoveryId: recovery.id });
+  await f.runner.poll();
+  await f.runner.poll();
+  assert.equal((await f.status()).captureRecovery, null);
+  assert.equal((await f.videoApi.inspect(f.machineId, recording.id)).cleaned, true);
+  assert.equal(await f.reservedCpu(), baseline);
+});
+
+test('a completed recording journal is optional but cannot roll back to started', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const { credential } = f.runner.identity!;
+  const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${recording.id}.json`);
+  const intent = { generation: recording.generation, machineId: f.machineId };
+  const host = await SessionConnection.connect(f.url, `/v1/hosts/${f.hostId}/video-sessions/${recording.id}/${recording.generation}`, credential);
+  try {
+    await f.runner.transport.request('POST', `/v1/hosts/${f.hostId}/video-sessions/${recording.id}/finish`,
+      { generation: recording.generation, cleaned: true }, credential);
+  } finally { host.close(); }
+  assert.equal((await f.videoApi.inspect(f.machineId, recording.id)).cleaned, true);
+  await f.restart();
+  assert.equal((await f.status()).captureRecovery, null);
+  await f.restart(() => saveRecord(path, { ...intent, state: 'started' }));
+  const recovery = object((await f.status()).captureRecovery);
+  assert.equal(recovery.state, 'needs_recovery');
+  assert.deepEqual((recovery.issues as RecordValue[]).map(issue => issue.id), [recording.id]);
+  assert.equal(f.captures, 0);
+});
+
+test('a conflicting journal report cannot advance capture history', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const { credential } = f.runner.identity!;
+  const host = await SessionConnection.connect(f.url, `/v1/hosts/${f.hostId}/video-sessions/${recording.id}/${recording.generation}`, credential);
+  const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${recording.id}.json`);
+  try {
+    // This capture has an attributable journal, but no positive stop proof.
+    saveRecord(path, { generation: recording.generation, machineId: f.machineId, state: 'unknown', cleaned: false });
+    const send = f.runner.transport.request.bind(f.runner.transport);
+    let duplicate = true;
+    t.mock.method(f.runner.transport, 'request', async (...args: Parameters<typeof send>) => {
+      if (duplicate && args[1].endsWith('/heartbeat')) {
+        const report = object(args[2].captureJournals), entries = report.entries as RecordValue[];
+        assert.equal(entries.length, 1);
+        args[2] = { ...args[2], captureJournals: { ...report, entries: [...entries, { ...entries[0], state: 'finished' }] } };
+      }
+      return send(...args);
+    });
+    await f.runner.poll();
+    const recovery = object((await f.status()).captureRecovery);
+    assert.equal(recovery.state, 'needs_recovery');
+    assert.ok((recovery.issues as RecordValue[]).some(issue => issue.reason === 'Duplicate capture journal entry.'));
+    using db = new DatabaseSync(f.controllerConfig.statePath);
+    const state = db.prepare('SELECT journal_state FROM mobile_video_sessions WHERE id=?');
+    assert.equal(state.get(recording.id)?.journal_state, null);
+    duplicate = false;
+    await f.client.request('POST', f.clear, { recoveryId: recovery.id });
+    await f.runner.poll();
+    await f.runner.poll();
+    assert.equal((await f.status()).captureRecovery, null);
+    assert.equal(state.get(recording.id)?.journal_state, 'unknown');
+    assert.equal((await f.videoApi.inspect(f.machineId, recording.id)).cleaned, false);
+  } finally { host.close(); }
 });
 
 test('the runner refuses a recording when an old controller queues an overlapping live capture', { timeout: 15000 }, async t => {
@@ -348,7 +419,7 @@ for (const kind of ['live', 'video'] as const) {
     await f.restart();
     if (kind === 'live') {
       const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
-      const refused = assert.rejects(f.videoApi.connect(recording, { timeoutMs: 5000 }), { code: 'device_live_view_active' });
+      const refused = assert.rejects(f.videoApi.connect(recording, { timeoutMs: 5000 }), { code: 'capture_cleanup_unproven' });
       await f.runner.poll(); await f.runner.step();
       await refused;
       await f.eventually(async () => (await f.videoApi.inspect(f.machineId, recording.id)).cleaned === true);
@@ -479,6 +550,33 @@ test('the broker refuses an already staged finish if the host is marked before r
     await done;
     assert.equal(consumer.finish, undefined);
     assert.equal((await f.videoApi.inspect(f.machineId, session.id)).cleaned, false);
+  } finally { resume.resolve(); }
+});
+
+test('a stalled recording finish does not delay the runner heartbeat', { timeout: 15000 }, async t => {
+  const f = await fixture(t), session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const preparing = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const send = f.runner.transport.request.bind(f.runner.transport);
+  t.mock.method(f.runner.transport, 'request', async (...args: Parameters<typeof send>) => {
+    if (args[2].prepareFinish) { preparing.resolve(); await resume.promise; }
+    return send(...args);
+  });
+  const connecting = f.videoApi.connect(session, { timeoutMs: 5000 });
+  try {
+    await f.runner.poll(); await f.runner.step();
+    const consumer = await connecting;
+    const done = consumer.record({ write: bytes => bytes.length });
+    void done.catch(() => {});
+    await f.opened; f.release(); await preparing.promise;
+    let polled = false;
+    const heartbeat = f.runner.poll().then(() => { polled = true; });
+    await f.eventually(() => polled);
+    await heartbeat;
+    assert.equal((await f.status()).captureRecovery, null);
+    assert.equal(consumer.finish, undefined);
+    resume.resolve();
+    await done;
+    await f.eventually(async () => (await f.videoApi.inspect(f.machineId, session.id)).cleaned === true);
   } finally { resume.resolve(); }
 });
 

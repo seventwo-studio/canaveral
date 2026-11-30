@@ -1541,8 +1541,12 @@ by the recording path's rules. A wedged encoder never frees capacity.
   extensions such as `.JSON` disable capture on the runner. A journal that
   disappears or changes outside a runner write also disables capture. The
   controller durably marks a host when a journal report is uncertain or omits
-  a held capture whose host has attached. An unattached offer can legitimately
-  have no journal. The mark blocks recordings and live views across the host
+  a held capture whose host has attached. The controller leaves its recorded
+  journal history untouched when a report is uncertain. Completed captures may
+  omit their journals, but any journal they report must agree with the recorded
+  state. An unattached offer can legitimately have no journal. A runner that
+  discovers a fault after receiving work reports it in a heartbeat without
+  attaching the queued captures. The mark blocks recordings and live views across the host
   with non-retryable `capture_journal_uncertain`, even when the runner or
   controller restarts. The controller checks the mark before native dispatch
   and before accepting cleanup, including encoder-only receipts and independent
@@ -1562,7 +1566,7 @@ by the recording path's rules. A wedged encoder never frees capacity.
   keeps the device reserved under the ordinary cleanup rules. A valid encoder-only receipt is still eligible for
   independent stop proof when the host is clear. An orphaned live capture
   journal that still holds a device causes `capture_cleanup_unproven` when
-  opening that device's live view.
+  opening a recording or another live view of that device.
 - **Unknown.** An unconfirmed encoder exit, an iOS source whose stop is unproven,
   a source whose dispatch outcome is uncertain, or a runner that restarted mid-capture leaves the
   session uncleaned. It keeps its reservation and its host slot, blocks further

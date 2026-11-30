@@ -440,7 +440,7 @@ export class HostRunner {
       this.captureJournals.requireReady();
     });
   }
-  private readonly captureRefusalAttempts = new Set<string>();
+  private captureFaultReport: Promise<void> | undefined;
   private readonly videoReceipts = new Map<string, Promise<void>>();
   private liveCaptures: LiveCaptureHub | undefined;
   /** One shared native capture per watched device (live-capture.ts). Its journal lives beside
@@ -454,6 +454,9 @@ export class HostRunner {
     });
   }
   private async reportVideoReceipt(kind: 'live' | 'video', machineId: string, id: string, generation: string): Promise<void> {
+    // Let older heartbeat snapshots reach the controller before this receipt
+    // establishes the completed state. The receipt itself never holds the queue.
+    await this.captureTraffic;
     this.captureJournals.scan();
     const journal = this.captureJournals.load(kind, machineId, id, generation);
     if (!journal) throw unknownOutcome('Capture journal is unavailable.');
@@ -1321,8 +1324,11 @@ export class HostRunner {
       });
     }
     this.outboundSessions?.step((this.queues.sessions ?? []) as unknown as RunnerSessionJob[]);
-    this.stepVideo();
-    this.stepLive();
+    if (this.queues.video?.length || this.queues.live?.length || this.queues.liveCaptures?.length) {
+      this.captureJournals.scan();
+      if (this.captureJournals.blocked) void this.reportCaptureFault();
+      else { this.stepVideo(); this.stepLive(); }
+    }
     this.stepDisplay();
     this.stepTunnels();
     this.stepHostOperations();
@@ -1337,20 +1343,12 @@ export class HostRunner {
     }
   }
   private stepVideo(): void {
-    if (!this.queues.video?.length) { this.captureRefusalAttempts.clear(); return; }
-    this.captureJournals.scan();
-    if (this.captureJournals.blocked) {
-      const queued = new Set(this.queues.video.map(job => String(job.id)));
-      for (const id of this.captureRefusalAttempts) if (!queued.has(id)) this.captureRefusalAttempts.delete(id);
-    }
-    for (const job of this.queues.video) {
+    for (const job of this.queues.video ?? []) {
       const id = identifier(job.id), key = `video:${id}`, machineId = identifier(job.machineId), generation = identifier(job.generation);
       if (this.active.has(key) || !this.fresh() || this.updateAdmissionBlocked) continue;
       let saved: RecordValue | undefined;
-      if (!this.captureJournals.blocked) {
-        try { saved = this.captureJournals.load('video', machineId, id, generation)?.saved; }
-        catch { /* The journal scan or read latched the refusal. */ }
-      }
+      try { saved = this.captureJournals.load('video', machineId, id, generation)?.saved; }
+      catch { void this.reportCaptureFault(); return; }
       if (saved) {
         // A lease session may repeat its host-only receipt: the encoder exited, and the lease's own
         // proven emulator removal settles the guest recorder on the controller.
@@ -1363,13 +1361,7 @@ export class HostRunner {
       if (job.hostAttached === true || !['pending','attaching','ready'].includes(String(job.state))) continue;
       const allowed = () => this.fresh() && this.machineAuthorized(machineId) && this.leasedCaptureAuthorized(machineId) && this.queues.video!.some(j => j.id === id && j.generation === generation && j.machineId === machineId && ['pending','attaching','ready'].includes(String(j.state))) && this.clock.wall() < Date.parse(String(job.authorizationDeadline)) / 1000;
       this.recentlyBusy.add(machineId);
-      if (this.captureJournals.blocked) {
-        if (!allowed() || this.captureRefusalAttempts.has(id)) continue;
-        this.captureRefusalAttempts.add(id);
-        this.launch(key, allowed, context => this.refuseQueuedCapture('video', job, context));
-      } else {
-        this.launch(key, allowed, context => this.runVideo(job, context));
-      }
+      this.launch(key, allowed, context => this.runVideo(job, context));
     }
   }
   /** Live views: one outbound broker session per viewer, all fed by the device's one capture. */
@@ -1377,17 +1369,15 @@ export class HostRunner {
     // A stopping runner takes no new view: it could no longer journal and prove its capture.
     if (this.closed) return;
     const identity = this.identity;
-    if (this.queues.live?.length || this.queues.liveCaptures?.length) this.captureJournals.scan();
     // Repeat a saved cleanup receipt the controller has not acknowledged.
     // A capture this process no longer holds is never resumed.
     for (const job of this.queues.liveCaptures ?? []) {
       const id = identifier(job.id), key = `live-capture:${id}`, generation = identifier(job.generation), machineId = identifier(job.machineId);
       if (!identity || this.active.has(key) || !this.fresh() || this.liveCaptures?.active(id)) continue;
       if (this.queues.live!.some(view => view.captureId === id && this.active.has(`live:${String(view.id)}`))) continue;
-      if (this.captureJournals.blocked) break;
       let saved: RecordValue | undefined;
       try { saved = this.captureJournals.load('live', machineId, id, generation)?.saved; }
-      catch { break; }
+      catch { void this.reportCaptureFault(); return; }
       if (!saved) continue;
       if (!savedCaptureReceipt(saved)) continue;
       this.launch(key, () => this.fresh(), () => this.reportVideoReceipt('live', machineId, id, generation));
@@ -1403,8 +1393,7 @@ export class HostRunner {
       const allowed = () => this.liveAuthorized(machineId) && this.queues.live!.some(j => j.id === id && j.generation === generation && j.machineId === machineId);
       if (!allowed()) continue;
       this.liveAttempts.add(attempt);
-      this.launch(key, allowed, context => this.captureJournals.blocked
-        ? this.refuseQueuedCapture('live', job, context) : this.runLiveView(job, context));
+      this.launch(key, allowed, context => this.runLiveView(job, context));
     }
   }
   /** Assignment and lease authority for a device's viewers, evaluated at most once per 250 ms
@@ -1431,24 +1420,22 @@ export class HostRunner {
     // only encoder exit, so the controller settles it when it observes the stop.
     return saved.cleaned === true || kind === 'live' && saved.hostCleaned === true && saved.deviceStopped === true;
   }
-  /** A heartbeat can be stale or come from an older controller. Retain unproven
-   * sessions even when they are absent from the queue. */
-  private capturePending(kind: 'live' | 'video', machineId: string): boolean {
+  private queuedCapture(kind: 'live' | 'video', machineId: string): boolean {
     let journals: ReturnType<CaptureJournals['forDevice']>;
     try { journals = this.captureJournals.forDevice(kind, machineId); } catch { return true; }
-    if (journals.some(({ saved }) => saved.state !== 'attaching' && !this.captureClean(kind, saved))) return true;
     const queue = kind === 'video' ? this.queues.video : this.queues.liveCaptures;
     return (queue ?? []).some(job => job.machineId === machineId && !journals.some(({ id, saved }) =>
       id === job.id && saved.generation === job.generation && this.captureClean(kind, saved)));
   }
-  private unprovenCapture(kind: 'live' | 'video', machineId: string, except: string): boolean {
+  /** Retain unproven captures even when a heartbeat omits them. */
+  private unprovenCapture(kind: 'live' | 'video', machineId: string, except?: string): boolean {
     try {
       return this.captureJournals.forDevice(kind, machineId).some(({ id, saved }) =>
         id !== except && saved.state !== 'attaching' && !this.captureClean(kind, saved));
     } catch { return true; }
   }
   private liveAdmissionRefusal(machineId: string, captureId: string): ServiceError | undefined {
-    const recordingPending = this.capturePending('video', machineId);
+    const recordingPending = this.queuedCapture('video', machineId) || this.unprovenCapture('video', machineId);
     const livePending = this.unprovenCapture('live', machineId, captureId);
     if (this.captureJournals.blocked) return captureJournalRefusal();
     if (recordingPending) return captureConflict('record');
@@ -1513,7 +1500,7 @@ export class HostRunner {
         if (conflict) throw conflict;
         handle = this.liveHub.acquire(capture, source);
       } catch (error) {
-        if (this.captureJournals.blocked) { await this.refuseQueuedCapture('live', job, context); return; }
+        if (this.captureJournals.blocked) { await this.reportCaptureFault(); return; }
         if (error instanceof ServiceError && ['device_recording_active', 'capture_cleanup_unproven', 'not_found'].includes(error.code)) {
           // Attaching this refused view starts nothing, but the broker still expects a
           // receipt for its capture. Never overwrite evidence from an earlier attempt.
@@ -1552,7 +1539,7 @@ export class HostRunner {
         }
       } finally { subscription.close(); }
     } catch {
-      if (!channel && this.captureJournals.blocked) await this.refuseQueuedCapture('live', job, context);
+      if (!channel && this.captureJournals.blocked) await this.reportCaptureFault();
       // A viewer holds no durable intent: a refused attach, a departed viewer or lost authority
       // ends it. The capture's own journal and receipt are the hub's.
     } finally { channel?.close(); handle?.release(); }
@@ -1741,20 +1728,11 @@ export class HostRunner {
     // consumer processes the error and closes, with a bound for abandoned peers.
     await channel.receive(2);
   }
-  /** A queue entry can predate the heartbeat that closes capture admission. */
-  private async refuseQueuedCapture(kind: 'live' | 'video', job: RecordValue, context: HostWorkContext): Promise<void> {
-    const identity = this.identity, machine = this.assignments.find(m => m.id === job.machineId);
-    if (!identity || !machine || !context.authorized() || (kind === 'live' && machine.lease == null && typeof machine.ownerId !== 'string')) return;
-    const id = identifier(job.id), generation = identifier(job.generation), route = kind === 'live' ? 'live-views' : 'video-sessions';
-    let channel: SessionConnection | undefined;
-    try {
-      channel = await SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/${route}/${id}/${generation}`, identity.credential,
-        { authorized: () => !context.signal.aborted && context.authorized(), ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) });
-      const ready = await channel.receive(30);
-      if (ready && !(ready instanceof Uint8Array) && ready.type === 'ready' && ready.sessionId === id &&
-          ready.generation === generation && ready.capability === kind) await this.sendCaptureRefusal(channel, captureJournalRefusal());
-    } catch { /* The peer may have left before the refusal arrived. */ }
-    finally { channel?.close(); }
+  /** Tell the controller to end queued captures without claiming their host peers. */
+  private reportCaptureFault(): Promise<void> {
+    return this.captureFaultReport ??= this.poll()
+      .catch(() => this.log('Capture journal fault could not be reported; capture remains blocked locally.'))
+      .finally(() => { this.captureFaultReport = undefined; });
   }
   private async runVideo(job: RecordValue, context: HostWorkContext): Promise<void> {
     const identity = this.identity, machine = this.assignments.find(m => m.id === job.machineId);
@@ -1769,7 +1747,7 @@ export class HostRunner {
     const generation = identifier(job.generation);
     try { this.captureJournals.save('video', recordingId, { generation, machineId, state: 'attaching' }); }
     catch (error) {
-      if (this.captureJournals.blocked) { await this.refuseQueuedCapture('video', job, context); return; }
+      if (this.captureJournals.blocked) { await this.reportCaptureFault(); return; }
       throw error;
     }
     try {
@@ -1789,10 +1767,12 @@ export class HostRunner {
       const sameAssignment = this.assignmentUnchanged(machine);
       const recording = channel, live = () => !context.signal.aborted && recording.open;
       if (!live()) throw new ServiceError('Video authorization ended before capture.', 410);
-      const livePending = this.capturePending('live', machineId);
+      const livePending = this.queuedCapture('live', machineId) || this.queues.live?.some(view => view.machineId === machineId);
+      const liveUnproven = this.unprovenCapture('live', machineId);
       const recordingPending = this.unprovenCapture('video', machineId, recordingId);
       this.captureJournals.requireReady();
-      if (livePending || this.queues.live?.some(view => view.machineId === machineId)) throw captureConflict('live');
+      if (livePending) throw captureConflict('live');
+      if (liveUnproven) throw captureCleanupUnproven();
       if (recordingPending) throw captureConflict('record');
       release = this.liveHub.reserveRecording(machineId);
       // Record native dispatch intent before opening the source.
@@ -1803,19 +1783,24 @@ export class HostRunner {
       const source = await runtime.openVideo(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
       await serveMobileVideo(recording, source, argv => runtime.pipe!(argv), encoder, options, live,
         (positive, parts) => { cleaned = positive; hostCleaned = parts.encoder; },
-        () => this.orderCaptureTraffic(async () => {
+        async () => {
           this.captureJournals.save('video', recordingId, { generation, machineId, state: 'finished', cleaned: true });
+          // Drain snapshots that could still say "started". Later heartbeats can
+          // report the saved finish even while the prepare request is outstanding.
+          await this.captureTraffic;
+          this.captureJournals.scan();
+          this.captureJournals.requireReady();
           const response = await this.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${recordingId}/finish`,
             { generation, cleaned: true, prepareFinish: true }, identity.credential, this.stopController.signal);
           if (response.prepared !== true) throw unknownOutcome('The controller did not accept the recording finish proof.');
           this.captureJournals.scan();
           this.captureJournals.requireReady();
-        }));
+        });
       ackReceived = true;
       cleaned = true;
     } catch (error) {
       if (!captureStarted || captureNotRunning(error)) cleaned = true;
-      const refusal = error instanceof ServiceError && ['device_live_view_active', 'device_recording_active', 'capture_journal_uncertain'].includes(error.code);
+      const refusal = error instanceof ServiceError && ['device_live_view_active', 'device_recording_active', 'capture_cleanup_unproven', 'capture_journal_uncertain'].includes(error.code);
       try {
         if (channel && this.captureJournals.blocked) await this.sendCaptureRefusal(channel, captureJournalRefusal());
         else if (channel && refusal) await this.sendCaptureRefusal(channel, error);

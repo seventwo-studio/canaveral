@@ -84,9 +84,10 @@ export class MobileVideoSessions implements ControlModule {
     registerMachineHooks(store, {
       heartbeatFields: ['captureJournals'],
       beforeHeartbeat: (db, host, body) => {
-        // Unattached offers can expire safely and may legitimately have no journal yet.
-        const expected = db.prepare(`SELECT * FROM mobile_video_sessions v WHERE v.host=? AND v.host_attached=1
-          AND ${UNRESOLVED_VIDEO_RESERVATION}`).all(host) as unknown as Row[];
+        // Unattached offers need no journal. Completed or resolved captures may
+        // discard theirs, but a journal that reappears must still agree with history.
+        const expected = db.prepare(`SELECT *, (${UNRESOLVED_VIDEO_RESERVATION}) AS journal_required
+          FROM mobile_video_sessions v WHERE v.host=? AND v.host_attached=1`).all(host) as unknown as (Row & { journal_required: number })[];
         const result = observeCaptureRecovery(db, host, body, expected, this.store.clock());
         if (result.captureRecovery?.blocked) {
           db.prepare(`UPDATE mobile_video_sessions AS v SET recovery_held=1 WHERE v.host=? AND ${UNRESOLVED_VIDEO_RESERVATION}`).run(host);
@@ -259,7 +260,7 @@ export class MobileVideoSessions implements ControlModule {
           db.prepare('UPDATE mobile_video_sessions SET fence_revision=COALESCE(fence_revision,?) WHERE id=?').run(stop.leaseRevision, r.id);
         }
         if (hostOnly) { if (live.includes(r.state)) this.disconnect(db, r); db.prepare('UPDATE mobile_video_sessions SET host_cleaned=1 WHERE id=?').run(r.id); settleLeaseVideoSessions(db); settleStoppedLiveCaptures(db); }
-        else db.prepare("UPDATE mobile_video_sessions SET state='finished',cleaned=1,host_cleaned=1,ack_received=MAX(ack_received,?) WHERE id=?").run(Number(ack), r.id);
+        else db.prepare("UPDATE mobile_video_sessions SET state='finished',cleaned=1,host_cleaned=1,journal_state='finished',ack_received=MAX(ack_received,?) WHERE id=?").run(Number(ack), r.id);
         return { body: present(db, row(db, r.id)) };
       }
       const principal = requireScope(req, 'access'), m = this.target(db, p[2]!, principal);
