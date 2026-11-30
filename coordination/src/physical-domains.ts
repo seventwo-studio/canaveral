@@ -1,3 +1,4 @@
+import { coldDiskReserved, coldFenced } from "./control/cold-ledger.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { Resources } from "./consumers.ts";
 import { identifier } from "./consumers.ts";
@@ -65,11 +66,11 @@ function hostReservations(db: DatabaseSync, host: string, exclude?: string): Res
     const id = String(row.id);
     if (id === exclude || complete(db, "machine_deletions", id) || complete(db, "lease_cleanup_members", id)) continue;
     const r = size(JSON.parse(String(row.request)).resources);
-    used.diskGiB = amount(used.diskGiB + r.diskGiB);
+    if (coldDiskReserved(db, id)) used.diskGiB = amount(used.diskGiB + r.diskGiB);
     const held = row.desired === "running" || row.observed !== "stopped" ||
       (table(db, "lease_members") && !!db.prepare("SELECT 1 FROM lease_members WHERE machine=?").get(id)) ||
       (table(db, "machine_power_offs") && !!db.prepare("SELECT 1 FROM machine_power_offs WHERE machine=? AND state!='succeeded'").get(id));
-    if (held) { used.cpu = amount(used.cpu + r.cpu); used.memoryMiB = amount(used.memoryMiB + r.memoryMiB); }
+    if (held && !coldFenced(db, id)) { used.cpu = amount(used.cpu + r.cpu); used.memoryMiB = amount(used.memoryMiB + r.memoryMiB); }
   }
   if (table(db, "inference_jobs")) for (const row of db.prepare("SELECT definition FROM inference_jobs WHERE host=? AND state NOT IN ('succeeded','failed','cancelled')").all(host)) add(used, size(JSON.parse(String(row.definition)).resources));
   if (table(db, "images")) {

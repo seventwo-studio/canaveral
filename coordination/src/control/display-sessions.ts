@@ -1,6 +1,7 @@
 /** Owner display and terminal sessions for unleased machines. The dashboard opens one per viewer under the
  * viewer's own credential; the machine's host attaches outbound. Every relayed message
  * and a 250 ms monitor re-check this same ownership, scope and assignment state. */
+import { coldFenced, requireNotCold } from "./cold-ledger.ts";
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { tokenHash } from '../accounts.ts';
@@ -90,6 +91,7 @@ export class OwnerDisplaySessions implements ControlModule {
       const principal = this.principalHash(db, r.credential), m = this.target(db, r.machine, principal);
       if (this.terminal && principal.kind === 'token' && !principal.scopes.includes('machines:access')) return false;
       if (!(principal.kind === 'operator' || principal.user?.role === 'admin' && principal.scopes.includes('admin') || principal.scopes.includes('machines:access'))) return false;
+      if (coldFenced(db, r.machine)) return false;
       const now = this.store.clock();
       return binding(m) === r.binding && m.host === r.host && m.enabled === 1 && m.desired === 'running' && m.observed === 'running' && now - Number(m.seen) < 30 &&
         !deletion(db, r.machine) && !leaseOwned(db, r.machine) && this.supported(m) &&
@@ -175,6 +177,7 @@ export class OwnerDisplaySessions implements ControlModule {
         return { body: this.view(this.row(db, id), db) };
       }
       const template = object(JSON.parse(String(m.template)));
+      requireNotCold(db, String(m.id));
       if (m.enabled !== 1 || m.desired !== 'running' || m.observed !== 'running' || this.store.clock() - Number(m.seen) >= 30 || deletion(db, String(m.id)) || leaseOwned(db, String(m.id))) return this.fail(409);
       if (!this.supported(m, template)) {
         if (this.terminal) throw new ServiceError('This machine has no remote terminal adapter.', 409, { code: 'capability_unsupported' });

@@ -335,6 +335,7 @@ export class MachineStore implements ControlModule {
       }
       for (const row of db.prepare("SELECT * FROM machines WHERE host=?").all(id)) {
         if (isDeleted(db, String(row.id))) continue;
+        requireNotCold(db, String(row.id));
         if (computeReserved(db, { id: String(row.id), desired: String(row.desired), observed: String(row.observed) })) failure("Confirm all assigned machines stopped before migration.", 409);
         if (!proposed.templates.some((template: Json) => equal(template, JSON.parse(String(row.template))))) failure("Retain all assigned template definitions before migration.", 409);
       }
@@ -381,7 +382,7 @@ export class MachineStore implements ControlModule {
     for (const row of db.prepare("SELECT * FROM machines WHERE host=?").all(hostId)) {
       if (row.id === exclude || isDeleted(db, String(row.id))) continue;
       const size = machineResources(JSON.parse(String(row.request)).resources);
-      used.diskGiB += size.diskGiB;
+      if (coldDiskReserved(db, String(row.id))) used.diskGiB += size.diskGiB;
       if (computeReserved(db, { id: String(row.id), desired: String(row.desired), observed: String(row.observed) })) { used.cpu += size.cpu; used.memoryMiB += size.memoryMiB; }
     }
     if (table(db, "inference_jobs")) for (const row of db.prepare("SELECT definition FROM inference_jobs WHERE host=? AND state NOT IN ('succeeded','failed','cancelled')").all(hostId)) {
@@ -488,6 +489,7 @@ export class MachineStore implements ControlModule {
       }
       // A baseline carries its preparer's data, so only an administrator makes an account-owned device from one.
       return this.createMachine(db, request, false, principal.kind === "operator" ? null : principal.user?.id ?? null, principal.kind === "operator" || principal.user?.role === "admin");
+      requireUnusedColdRequest(db, principal, id);
     });
   }
   /** Transaction-local admission for generic leases. Caller authenticates the lease/application
@@ -503,6 +505,7 @@ export class MachineStore implements ControlModule {
       const host = db.prepare("SELECT seen,offer FROM hosts WHERE id=?").get(old.host!);
       return this.machine(db, old, !!host && !!persistedOffer(host.offer) && this.store.clock() - Number(host.seen) < this.leaseSeconds);
     }
+    if (coldOperation(db, id)) failure("Machine identity already belongs to a lifecycle intent.", 409);
     if (leased && request.blueprintId) failure("Application leases require their approved image policy, not a machine blueprint.", 400);
     if (request.hostId) requireHostAdmission(db, request.hostId);
     const preset = request.blueprintId ? blueprint(db, request.blueprintId, request.blueprintRevision) : null;
@@ -574,6 +577,7 @@ export class MachineStore implements ControlModule {
       if (state === "running" && row.desired !== "running") {
         requireHostAdmission(db, String(row.host));
         if (hasPendingPowerOff(db, id)) failure("Resolve the pending power-off intent before restarting.", 409);
+      requireNotCold(db, id);
         if (table(db, "image_tasks") && db.prepare("SELECT 1 FROM image_tasks WHERE machine=? AND state IN ('queued','running','unknown')").get(id)) failure("Resolve the pending image capture before restarting this machine.", 409);
         const host = db.prepare("SELECT * FROM hosts WHERE id=?").get(row.host!);
         if (!host || !persistedOffer(host.offer) || !host.enabled || !this.healthReady(db, String(row.host)) || this.store.clock() - Number(host.seen) >= this.leaseSeconds) failure("Assigned host is offline or draining.", 409);
@@ -602,6 +606,7 @@ export class MachineStore implements ControlModule {
     id = machineIdentifier(id); const proposed = validateOffer(value.offer), reports = object(value.reports === undefined ? {} : value.reports);
     if (Object.keys(reports).length > 10000) failure("Invalid machine inventory.");
     return this.transaction(db => {
+      requireNotCold(db, id);
       const host = this.authenticate(db, id, credential);
       let previousProvider: unknown;
       try { previousProvider = object(JSON.parse(String(host.offer))).provider; } catch { /* An opaque legacy row has no usable provider contract. */ }
@@ -700,3 +705,4 @@ export class MachineStore implements ControlModule {
   }
 }
 export function createModule(store: SqliteStore, options: ControlOptions): ControlModule { return new MachineStore(store, options); }
+        if (body.action !== "read") requireNotCold(db, String(row.id));

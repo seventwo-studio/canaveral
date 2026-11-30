@@ -1,3 +1,5 @@
+import { coldDiskReserved } from "./control/cold-ledger.ts";
+import { computeReserved, isDeleted } from "./control/lifecycle.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { identifier } from "./consumers.ts";
 import type { Resources } from "./consumers.ts";
@@ -59,11 +61,6 @@ export class CapacityLedger {
     return configured ? size(storedObject(configured.limits)) : size(storedObject(row.offer).capacity);
   }
 
-  private deleted(db: DatabaseSync, machine: string): boolean {
-    return !!db.prepare("SELECT 1 FROM machine_deletions WHERE machine=? AND state='complete'").get(machine) ||
-      !!db.prepare("SELECT 1 FROM lease_cleanup_members WHERE machine=? AND state='complete'").get(machine);
-  }
-
   used(db: DatabaseSync, host: string, exclude?: string): Resources {
     transaction(db);
     const physical = physicalBudget(db, { hostId: host }, exclude);
@@ -83,11 +80,10 @@ export class CapacityLedger {
     for (const row of db.prepare("SELECT reserved_disk FROM image_tasks WHERE host=? AND state IN ('queued','running','unknown')").all(host)) used.diskGiB = sum(used.diskGiB, amount(row.reserved_disk));
     for (const row of db.prepare("SELECT id,request,desired,observed FROM machines WHERE host=?").all(host)) {
       const id = String(row.id);
-      if (id === exclude || this.deleted(db, id)) continue;
+      if (id === exclude || isDeleted(db, id)) continue;
       const reserved = size(storedObject(row.request).resources);
-      used.diskGiB = sum(used.diskGiB, reserved.diskGiB);
-      const held = !!db.prepare("SELECT 1 FROM lease_members WHERE machine=?").get(id) || row.desired === "running" || row.observed !== "stopped" ||
-        !!db.prepare("SELECT 1 FROM machine_power_offs WHERE machine=? AND state!='succeeded'").get(id);
+      if (coldDiskReserved(db, id)) used.diskGiB = sum(used.diskGiB, reserved.diskGiB);
+      const held = computeReserved(db, { id, desired: String(row.desired), observed: String(row.observed) });
       if (held) for (const key of ["cpu", "memoryMiB"] as const) used[key] = sum(used[key], reserved[key]);
     }
     return used;
