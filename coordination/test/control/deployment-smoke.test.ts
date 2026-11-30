@@ -213,6 +213,15 @@ test('deployment smoke rejects HTTP and TLS diagnostics before opening the crede
   }
 });
 
+test('deployment smoke help explains token scopes and operator cleanup', async () => {
+  const { stdout, stderr } = await exec(process.execPath, [script, '--help']);
+  assert.equal(stderr, '');
+  assert.match(stdout, /machines:read, machines:write and machines:access/);
+  assert.match(stdout, /administrator's personal token works/);
+  assert.match(stdout, /unowned, administrator-only machine/);
+  assert.match(stdout, /--keep-on-failure, the\s+command leaves that machine for an administrator to remove/);
+});
+
 test('deployment smoke distinguishes invalid arguments', async () => {
   await assert.rejects(exec(process.execPath, [script, '--unknown']), (error: unknown) => {
     const result = error as { code: number; stderr: string };

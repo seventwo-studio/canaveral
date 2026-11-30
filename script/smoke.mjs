@@ -8,6 +8,14 @@ import { getCACertificates } from 'node:tls';
 import { parseArgs } from 'node:util';
 
 const usage = 'node script/smoke.mjs --url <controller URL> --token-file <path> --template <id> [--ca-file <path>] [--name <prefix>] [--timeout-seconds N] [--keep-on-failure] [--json]';
+const help = `${usage}
+
+Use a personal API token with machines:read, machines:write and machines:access.
+An administrator's personal token works. The admin scope is unnecessary.
+
+The controller's operator credential is not intended for this command. It
+creates an unowned, administrator-only machine. With --keep-on-failure, the
+command leaves that machine for an administrator to remove.`;
 const protocol = 'canaveral-session-v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 class SmokeError extends Error {}
@@ -393,6 +401,11 @@ async function smoke(config, sdk, visual, transport) {
   }
   if (abort.signal.aborted && !evidence.failure) evidence.failure = { phase, message: 'Interrupted by ' + abort.signal.reason + '.' };
   return evidence;
+}
+
+if (process.argv.length === 3 && process.argv[2] === '--help') {
+  console.log(help);
+  process.exit(0);
 }
 
 let config, sdk, visual, transport;

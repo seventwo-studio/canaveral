@@ -161,11 +161,14 @@ a separate inference service. See [inference.md](inference.md).
 
 ## Smoke-test a deployment
 
-From a source checkout with the coordination SDK built, use the controller origin
-and a private file containing an account session or a personal API token. A token
-from any account, including an administrator account, needs only
-`machines:read`, `machines:write` and `machines:access`. The `admin` scope is
-unnecessary.
+From a source checkout with the coordination SDK built, use the controller
+origin and a private file containing a personal API token with `machines:read`,
+`machines:write` and `machines:access`. An administrator's personal token works.
+The `admin` scope is unnecessary.
+
+The controller's operator credential is not intended for this command. It
+creates an unowned, administrator-only machine. With `--keep-on-failure`, the
+command leaves that machine for an administrator to remove.
 
 ```sh
 npm run --silent smoke -- --url https://controller.example.com --token-file ./secrets/smoke.token --template my-template --json
