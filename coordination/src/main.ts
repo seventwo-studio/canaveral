@@ -116,7 +116,11 @@ export async function startController(config: ControllerConfig) {
       ...(config.browserGateway ? { browserHosts: Object.keys(config.browserGateway.workers) } : {}),
       ...(config.observability === undefined ? {} : { observability: config.observability }) });
     await control.ready;
-    const handleController = createControllerHandler(control, client);
+    const handleController = createControllerHandler(control, client, (id, generation) => {
+      const videoOpen = videoBroker!.captureDispatchGuard(id, generation);
+      const liveOpen = liveBroker!.captureDispatchGuard(id, generation);
+      return () => videoOpen() || liveOpen();
+    });
     streams = handleController;
     const handler: typeof handleController = (req, res) => {
       if (browsers?.matches(req)) { void browsers.handle(req, res); return; }

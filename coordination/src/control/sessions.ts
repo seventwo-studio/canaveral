@@ -297,9 +297,10 @@ export type SessionFamily = 'video' | 'display' | 'live' | 'tunnel';
 /** Route segment and command prefix of each family, and who may attach its consumer side. */
 const FAMILIES = { video: { segment: 'video-sessions', owners: 'hosts|machines|leases' }, display: { segment: 'display-sessions', owners: 'hosts|machines' }, live: { segment: 'live-views', owners: 'hosts|machines|leases' }, tunnel: { segment: 'tunnels', owners: 'hosts|leases' } } as const;
 interface Pair {
-  view: { id: string; generation: string; capability: RelayCapability; direction?: string }; peers: Partial<Record<SessionSide, SocketPeer>>; started: Promise<void>; start(): void; closed: boolean;
+  view: { id: string; generation: string; capability: RelayCapability; direction?: string; captureId?: string }; peers: Partial<Record<SessionSide, SocketPeer>>; started: Promise<void>; start(): void; closed: boolean;
   /** Video: the host's finish was relayed, so the consumer may acknowledge it. */
   finished?: boolean;
+  ready?: boolean;
   recoveryReported?: boolean;
   /** Tunnel pairs only. */
   gate?: TunnelGate;
@@ -456,7 +457,7 @@ function upgradeRequest(req: IncomingMessage, family?: SessionFamily): { key: st
 }
 /** Concurrent monitor checks, and consecutive transient failures (at 250 ms) before a pair ends. */
 const MONITOR_CONCURRENCY = 8, MONITOR_TRANSIENT_LIMIT = 40;
-export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; close(): void } {
+export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; captureDispatchGuard(id: string, generation: string): () => boolean; close(): void } {
   if ([options.video, options.display, options.live, options.tunnel].filter(Boolean).length > 1) throw new ServiceError("Choose one session family.", 400);
   const family: SessionFamily | undefined = options.video ? 'video' : options.display ? 'display' : options.live ? 'live' : options.tunnel ? 'tunnel' : undefined;
   const prefix = family ? FAMILIES[family].segment : 'sessions' as const;
@@ -539,7 +540,15 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
     };
     void Promise.all(Array.from({ length: MONITOR_CONCURRENCY }, work)).finally(() => { monitoring = false; });
   }, 250); timer.unref();
+  const open = (pair: Pair) => pair.ready && !pair.closed && Object.values(pair.peers).every(p =>
+    !p.socket.destroyed && !p.socket.readableEnded && !p.socket.writableEnded);
   return {
+    captureDispatchGuard(id, generation) {
+      const eligible = family === 'video' ? [pairs.get(id + ':' + generation)] :
+        family === 'live' ? [...pairs.values()].filter(pair => pair.view.captureId === id) : [];
+      const snapshot = eligible.filter((pair): pair is Pair => pair !== undefined && open(pair) === true);
+      return () => snapshot.some(open);
+    },
     close(): void { stopped = true; clearInterval(timer); for (const pair of [...pairs.values()]) disconnect(pair); },
     async handle(req, socket, head): Promise<void> {
       let pair: Pair | undefined, peer: SocketPeer | undefined, claimed: AttachCommand | undefined, upgraded = false;
@@ -573,6 +582,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         if (Object.values(pair.peers).length === 2 && Object.values(pair.peers).every(p => (p as SocketPeer & { accepted?: boolean }).accepted)) {
           if (!await authorized(pair, true) || pair.closed || Object.values(pair.peers).some(p => p.socket.destroyed || p.socket.readableEnded)) throw new ServiceError("Session authorization ended.", 410);
           if (pair.gate) { pair.gate.ready = true; pair.gate.checked = performance.now(); pair.gate.used = unusedBudget(); }
+          pair.ready = true;
           const ready = Buffer.from(JSON.stringify({ type: "ready", sessionId: view.id, generation: view.generation, capability: view.capability }));
           await Promise.all(Object.values(pair.peers).map(p => p.send(ready))); pair.start();
         }

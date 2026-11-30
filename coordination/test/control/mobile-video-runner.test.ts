@@ -14,6 +14,8 @@ import { MobileProvider, markCaptureNotRunning } from '../../src/providers/mobil
 import type { Authorized, DeviceRequest, NativePipe, RecordValue } from '../../src/providers/mobile.ts';
 import { MobileVideoClient } from '../../src/video-sdk.ts';
 import { object, ServiceError } from '../../src/errors.ts';
+import { ControlClient } from '../../src/control/client.ts';
+import type { ControlCommand } from '../../src/control/client.ts';
 import { SessionConnection } from '../../src/control/sessions.ts';
 import { readRecord, saveRecord } from '../../src/runtime-process.ts';
 
@@ -256,6 +258,45 @@ test('a broker close observed after ready prevents recording dispatch despite ca
     await f.eventually(async () => (await f.videoApi.inspect(f.machineId, recording.id)).cleaned === true);
     assert.equal(f.captures, 0);
   } finally { consumer.close(); resume.resolve(); }
+});
+
+test('broker closure vetoes an in-flight dispatch despite delayed EOF and a lost disconnect', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const request = ControlClient.prototype.request;
+  const checked = Promise.withResolvers<void>(), closed = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>(), cleaned = Promise.withResolvers<void>();
+  t.mock.method(ControlClient.prototype, 'request', async function (this: ControlClient, command: ControlCommand) {
+    if (command.type === 'video-sessions.disconnect' && command.sessionId === recording.id) {
+      closed.resolve();
+      throw new ServiceError('Controller service is busy.', 429);
+    }
+    const result: unknown = await Reflect.apply(request, this, [command]);
+    if (command.type === 'http' && command.path.endsWith(`/${recording.id}/dispatch`)) {
+      assert.deepEqual(object(result).body, { authorized: true });
+      checked.resolve();
+      await reply.promise;
+    }
+    if (command.type === 'http' && command.path.endsWith(`/${recording.id}/finish`)) cleaned.resolve();
+    return result;
+  });
+  const connect = SessionConnection.connect.bind(SessionConnection);
+  t.mock.method(SessionConnection, 'connect', async (...args: Parameters<typeof connect>) => {
+    const channel = await connect(...args);
+    if (args[1].startsWith('/v1/hosts/')) t.mock.getter(channel, 'open', () => true);
+    return channel;
+  });
+  const consumer = await connect(f.url, `/v1/machines/${f.machineId}/video-sessions/${recording.id}/${recording.generation}`, f.admin);
+  try {
+    await f.runner.poll(); await f.runner.step();
+    await checked.promise;
+    consumer.close();
+    await closed.promise;
+    assert.equal((await f.videoApi.inspect(f.machineId, recording.id)).state, 'ready');
+    reply.resolve();
+    await cleaned.promise;
+    assert.equal(f.captures, 0, 'dispatch cannot rely on the worker or runner observing broker closure');
+  } finally { consumer.close(); reply.resolve(); }
 });
 
 test('a broker close during recording stops the started source and proves cleanup', { timeout: 15000 }, async t => {
