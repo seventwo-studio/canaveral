@@ -39,10 +39,9 @@ type Retirement = {
 const MAX_PAGE_BYTES = 8 * 1024 ** 2;
 interface SealedKeys { pages: number; manifestPresent: boolean }
 
-function retire(journal: ArchiveJournal, options: CleanupOptions, manifestSha256: string | null,
-  abortId?: string): Retirement {
+function retirement(journal: ArchiveJournal, options: CleanupOptions, manifestSha256: string | null, abortId?: string) {
   const identity = checkedBinding(options.binding);
-  const upload = journal.read<{ binding: ColdArchiveBinding }>("upload.json", 64 * 1024 ** 2);
+  const upload = journal.read<{ binding: ColdArchiveBinding; sources: ColdPinnedSource[] }>("upload.json", 64 * 1024 ** 2);
   const uploaded = journal.read<{ archive: ColdArchivePin }>("uploaded.json");
   if ((upload && JSON.stringify(upload.binding) !== JSON.stringify(identity)) ||
       (uploaded && manifestSha256 !== null && uploaded.archive.manifestSha256 !== manifestSha256)) {
@@ -56,9 +55,8 @@ function retire(journal: ArchiveJournal, options: CleanupOptions, manifestSha256
     ...(abortId === undefined ? {} : { abortId }),
   };
   const existing = journal.read<Retirement>("retired.json");
-  if (!existing) journal.write("retired.json", record);
-  else if (JSON.stringify(existing) !== JSON.stringify(record)) throw failure("uncertain", "Cold archive retirement binding differs.");
-  return record;
+  if (existing && JSON.stringify(existing) !== JSON.stringify(record)) throw failure("uncertain", "Cold archive retirement binding differs.");
+  return { record, existing, upload, uploaded };
 }
 
 function prefixKey(prefix: string, key: string): boolean {
@@ -136,9 +134,10 @@ export function deleteColdArchive(options: ColdDeleteOptions): Promise<ColdArchi
     const prefix = archivePrefix(binding);
     const { manifestSha256 } = parseColdArchivePin(options.pin, true);
     const journal = new ArchiveJournal(options.journalDirectory, signal);
-    const intent = retire(journal, options, manifestSha256);
+    const { record, existing } = retirement(journal, options, manifestSha256);
+    if (!existing) journal.write("retired.json", record);
     if (!journal.read("deleted.json")) {
-      await erase(store, intent.binding, prefix, journal, signal);
+      await erase(store, record.binding, prefix, journal, signal);
       journal.write("deleted.json", { archiveDeleted: true });
     }
     return { archiveDeleted: true, manifestSha256 };
@@ -152,27 +151,29 @@ export function abortColdUpload(options: ColdUploadAbortOptions): Promise<ColdUp
     const prefix = archivePrefix(binding);
     const manifestSha256 = options.pin === null ? null : parseColdArchivePin(options.pin, true).manifestSha256;
     const journal = new ArchiveJournal(options.journalDirectory, signal);
-    const intent = retire(journal, options, manifestSha256, options.abortId);
+    const { record, existing, upload, uploaded } = retirement(journal, options, manifestSha256, options.abortId);
     const saved = journal.read<ColdUploadDisposition>("aborted.json");
     if (saved) return saved;
     let uploadDisposition: ColdUploadDisposition["uploadDisposition"] = "tombstoned";
-    if (store && options.writesSettled) {
+    let canDelete = store !== null && options.writesSettled && (upload !== undefined || uploaded === undefined);
+    if (canDelete && upload) {
+      if (!Array.isArray(upload.sources) || !upload.sources.length) throw failure("uncertain", "Cold upload source pins are missing.");
       try {
-        const upload = journal.read<{ sources: ColdPinnedSource[] }>("upload.json", 64 * 1024 ** 2);
-        const completed = journal.read("uploaded.json");
-        if (upload) {
-          if (!Array.isArray(upload.sources) || !upload.sources.length) throw failure("uncertain", "Cold upload source pins are missing.");
-          await verifyColdSources(upload.sources, signal);
-        }
-        if (upload || !completed) {
-          await erase(store, intent.binding, prefix, journal, signal);
-          uploadDisposition = "deleted";
-        }
+        await verifyColdSources(upload.sources, signal);
       } catch (error) {
         signal?.throwIfAborted();
-        if (!(error instanceof ServiceError) || ![coldStorageErrors.unavailable.code, coldStorageErrors.sourceLayout.code].some(
-          code => code === error.code,
-        )) throw error;
+        if (!(error instanceof ServiceError) || error.code !== coldStorageErrors.sourceLayout.code) throw error;
+        canDelete = false;
+      }
+    }
+    if (!existing) journal.write("retired.json", record);
+    if (store && canDelete) {
+      try {
+        await erase(store, record.binding, prefix, journal, signal);
+        uploadDisposition = "deleted";
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!(error instanceof ServiceError) || error.code !== coldStorageErrors.unavailable.code) throw error;
       }
     }
     const result = { uploadDisposition, prefix };

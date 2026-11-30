@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile, link, symlink } from "node:fs/promises";
+import fsPromises, { chmod, mkdtemp, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile, link, symlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -647,4 +648,50 @@ test("abort stops further store effects and keeps journaled work replayable", as
   delete f.store.afterEffect;
   const { archive } = await writeColdArchive(f.upload);
   await verifyColdArchive(f.store, binding, archive);
+});
+
+test("a PUT that ignores cancellation cannot keep a park abort from tombstoning", { timeout: 5000 }, async t => {
+  const f = await setup(t);
+  const controller = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  f.store.afterEffect = async () => { entered.resolve(); await pending.promise; };
+  const writing = writeColdArchive({ ...f.upload, signal: controller.signal });
+  await entered.promise;
+  const reason = new Error("Upload authority withdrawn");
+  controller.abort(reason);
+  await assert.rejects(writing, reason);
+  assert.deepEqual(await abortColdUpload({
+    store: null, binding: work(uuid("3")), abortId: uuid("8"), writesSettled: false,
+    pin: null, journalDirectory: f.upload.journalDirectory,
+  }), { prefix, uploadDisposition: "tombstoned" });
+  pending.reject(new Error("Late store failure"));
+  assert.equal(f.store.calls.length, 1);
+});
+
+test("a transient source-check error leaves abort retryable", async t => {
+  const f = await setup(t);
+  const { archive: pin } = await writeColdArchive(f.upload);
+  const options = {
+    store: f.store, binding: work(uuid("3")), abortId: uuid("8"), writesSettled: true,
+    pin, journalDirectory: f.upload.journalDirectory,
+  };
+  const lstat = fsPromises.lstat;
+  const patched = t.mock.method(fsPromises, "lstat", async (...args: Parameters<typeof lstat>) => {
+    if (args[0] === f.diskPath) throw Object.assign(new Error("Too many open files"), { code: "EMFILE" });
+    return lstat(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(abortColdUpload(options), unavailable);
+    for (const name of ["retired.json", "aborted.json"]) {
+      await assert.rejects(stat(join(f.upload.journalDirectory, name)), { code: "ENOENT" });
+    }
+    assert.equal(f.store.objects.size, 5);
+  } finally {
+    patched.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(await abortColdUpload(options), { prefix, uploadDisposition: "deleted" });
+  assert.equal(f.store.objects.size, 0);
 });
