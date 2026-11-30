@@ -1,3 +1,4 @@
+import { parseColdDiscovery } from "./cold-storage/contracts.ts";
 import { kubernetesDeployment } from "./host-deployment.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants, promises as fs, realpathSync } from "node:fs";
@@ -44,6 +45,10 @@ logout | account password | users [list|create|update|invite|reset-password|revo
 tokens [list|create|revoke] | admin create|setup-link|recover
 hosts | machines | templates | models | jobs | images | image-tasks
 machine ID | job ID | cancel-job ID | start ID | stop ID | drain ID | accept ID
+park ID | restore ID | delete-parked ID          --request-id UUID
+park-abort ID | restore-abort ID                --request-id UUID --operation-id UUID
+abandon-parked ID --request-id UUID --confirm-machine-id ID --loss host|store
+cold-storage-request ID --request-id UUID
 capture-recovery clear HOST RECOVERY_ID
 maintenance begin HOST [--id UUID] [--reason TEXT]
 maintenance status HOST | maintenance resume HOST DRAIN_ID [--request-id UUID]
@@ -147,6 +152,13 @@ const schemas: Record<string, Schema> = {
   hosts: {}, machines: {}, templates: {}, models: {}, jobs: {}, images: {}, "image-tasks": {}, baselines: {},
   "warm-pool": { actions: ["list", "show", "set"], defaultAction: "list" },
   baseline: { actions: ["show", "save", "remove"] },
+  park: { positional: 1, values: ["request-id"], required: ["request-id"] },
+  restore: { positional: 1, values: ["request-id"], required: ["request-id"] },
+  "delete-parked": { positional: 1, values: ["request-id"], required: ["request-id"] },
+  "park-abort": { positional: 1, values: ["request-id", "operation-id"], required: ["request-id", "operation-id"] },
+  "restore-abort": { positional: 1, values: ["request-id", "operation-id"], required: ["request-id", "operation-id"] },
+  "abandon-parked": { positional: 1, values: ["request-id", "confirm-machine-id", "loss"], required: ["request-id", "confirm-machine-id", "loss"] },
+  "cold-storage-request": { positional: 1, values: ["request-id"], required: ["request-id"] },
   machine: { positional: 1 }, job: { positional: 1 }, "cancel-job": { positional: 1 },
   generate: { values: ["model", "prompt-file", "max-tokens", "digest", "host-id", "request-id"], required: ["model", "prompt-file", "request-id"] },
   create: { positional: 1, values: ["template", "cpu", "memory-mib", "disk-gib", "template-revision", "arch", "host-id", "request-id"], required: ["template", "request-id"] },
@@ -245,7 +257,7 @@ export function parseCli(argv: string[], env: NodeJS.ProcessEnv = process.env): 
   const expected = command === "lease" && action === "device" && result.values["request-file"] !== undefined ? 1 : schema.positional ?? 0;
   if (result.positionals.length !== expected) throw new CliError(`Invalid arguments for ${command}${action ? " " + action : ""}.`);
   for (const key of schema.required ?? []) if (!result.values[key]) throw new CliError(`Supply --${key}.`);
-  for (const [key, choices] of Object.entries({ role: ["admin", "user"], status: ["active", "pending", "disabled"], arch: ["amd64", "arm64"], platform: ["android", "ios"] })) {
+  for (const [key, choices] of Object.entries({ role: ["admin", "user"], status: ["active", "pending", "disabled"], arch: ["amd64", "arm64"], platform: ["android", "ios"], loss: ["host", "store"] })) {
     const value = result.values[key]; if (typeof value === "string" && !choices.includes(value)) throw new CliError(`Invalid --${key}.`);
   }
   if (Array.isArray(result.values.scope) && result.values.scope.some(scope => typeof scope !== "string" || !["machines:read", "machines:write", "machines:access", "admin"].includes(scope))) throw new CliError("Invalid --scope.");
@@ -482,11 +494,40 @@ async function credentialRequest(destination: string, client: RequestClient, rou
     throw error;
   }
 }
+const coldCommands = {
+  park: "park", restore: "restore", "delete-parked": "delete", "park-abort": "park-abort",
+  "restore-abort": "restore-abort", "abandon-parked": "abandon", "cold-storage-request": "requests",
+} as const;
+
+async function coldStorageCommand(client: RequestClient, args: CliArguments): Promise<Record<string, unknown>> {
+  const action = coldCommands[args.command as keyof typeof coldCommands];
+  const machine = uuid(positional(args)), id = uuid(option(args, "request-id"));
+  const body: Record<string, unknown> = { id };
+  if (action === "park-abort" || action === "restore-abort") body.operationId = uuid(option(args, "operation-id"));
+  if (action === "abandon") {
+    const confirmation = uuid(option(args, "confirm-machine-id"));
+    if (confirmation !== machine) throw new CliError("--confirm-machine-id must match the target machine.");
+    body.confirmMachineId = confirmation;
+    body.loss = option(args, "loss");
+  }
+  const unsupported = () => new CliError("Cold storage is unavailable on this controller (capability_unsupported).", 409);
+  let discovery: Record<string, unknown>;
+  try { discovery = await client.request("GET", "/v1/cold-storage"); }
+  catch (error) {
+    if ((error instanceof CliError || error instanceof ServiceError) && error.status === 404) throw unsupported();
+    throw error;
+  }
+  try { parseColdDiscovery(discovery); } catch { throw unsupported(); }
+  const route = `/v1/machines/${machine}/cold-storage/${action}`;
+  return action === "requests" ? client.request("GET", `${route}/${id}`) : client.request("POST", route, body);
+}
+
 const deviceActions = ["screenshot", "hierarchy", "apps", "logs", "tap", "swipe", "text", "key", "install", "install-uploaded", "inspect-install", "uninstall", "launch", "terminate", "open-url", "location", "push", "pull", "shell", "permission", "rotate", "accessibility", "accessibility-action", "list-files", "shell-open", "shell-read", "shell-write", "shell-resize", "shell-close"];
 async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
   const client = io.client(args.url, await credential(args), args.allowHttp);
   let result: Record<string, unknown>;
   if (["hosts", "machines", "templates", "models", "jobs", "images", "image-tasks", "baselines"].includes(args.command)) result = await client.request("GET", "/v1/" + args.command);
+  else if (Object.hasOwn(coldCommands, args.command)) result = await coldStorageCommand(client, args);
   else if (args.command === "connection-setups") {
     const route = "/v1/connection-setups";
     if (args.action === "list") result = await client.request("GET", route);
