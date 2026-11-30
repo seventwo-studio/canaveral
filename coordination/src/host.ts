@@ -1452,8 +1452,8 @@ export class HostRunner {
   /** Retain unproven captures even when a heartbeat omits them. */
   private unprovenCapture(kind: 'live' | 'video', machineId: string, except?: string): boolean {
     try {
-      return this.captureJournals.forDevice(kind, machineId).some(({ id, saved }) =>
-        id !== except && saved.state !== 'attaching' && !this.captureClean(kind, saved));
+      return this.captureJournals.forDevice(kind, machineId).some(({ id, saved, restored }) =>
+        id !== except && (restored || saved.state !== 'attaching') && !this.captureClean(kind, saved));
     } catch { return true; }
   }
   private liveAdmissionRefusal(machineId: string, captureId: string): ServiceError | undefined {
@@ -1515,6 +1515,7 @@ export class HostRunner {
         if (!authorized()) return;
         if (!ownerAuthorized()) throw new ServiceError('Live view rejected.', 404);
         const saved = this.liveHub.options.load(capture.id, capture.machineId, capture.generation);
+        if (this.captureJournals.restoredAttachment(capture.id)) return;
         if (job.captureHostAttached === true && !saved) return;
         source = this.liveSource(machine, capture);
         // The hub checks its live reservation synchronously even if this queue snapshot

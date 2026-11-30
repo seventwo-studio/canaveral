@@ -27,7 +27,7 @@ export type VideoSessionCommand =
   | { type: 'video-sessions.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
   | { type: 'video-sessions.authorized'; sessionId: string; generation: string; ready?: boolean; finish?: boolean }
   | { type: 'video-sessions.disconnect'; sessionId: string; generation: string };
-type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; finish_accepted: number; dispatch_required: number; journal_state: string | null; journal_host_cleaned: number;
+type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; finish_accepted: number; dispatch_required: number; dispatch_granted: number; journal_state: string | null; journal_host_cleaned: number;
   /** Lease sessions only: the lease and member, and the runner's own encoder-exit receipt. */
   lease: string | null; member: string | null; host_cleaned: number;
   /** `record`: one bounded recording. `live`: the capture shared by a device's live views. */
@@ -77,6 +77,7 @@ export class MobileVideoSessions implements ControlModule {
       if (!columns.includes('journal_host_cleaned')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN journal_host_cleaned INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('recovery_held')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN recovery_held INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('dispatch_required')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN dispatch_required INTEGER NOT NULL DEFAULT 0');
+      if (!columns.includes('dispatch_granted')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN dispatch_granted INTEGER NOT NULL DEFAULT 0');
       initializeVideoResolutions(db);
       db.exec(`UPDATE mobile_video_sessions SET state='disconnected',
         cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END
@@ -100,11 +101,21 @@ export class MobileVideoSessions implements ControlModule {
           db.prepare("UPDATE mobile_video_sessions SET recovery_held=0,cleaned=CASE WHEN host_attached=0 AND state='disconnected' THEN 1 ELSE cleaned END WHERE host=? AND recovery_held=1").run(host);
         }
         if (result.captureRecovery?.blocked !== false) return result;
-        const cleaned = new Map(expected.filter(r => r.cleaned === 1).map(r => [r.id, r]));
+        const assignments = new Map(expected.map(r => [r.id, r]));
+        const settle = db.prepare("UPDATE mobile_video_sessions SET state='disconnected',cleaned=1 WHERE id=?");
         const captureJournalAcknowledged = reported.filter(entry => {
-          const r = cleaned.get(entry.id);
-          return r && r.generation === entry.generation && r.machine === entry.machineId && r.kind === entry.kind &&
-            (entry.state === 'finished' || entry.state === 'unknown');
+          const r = assignments.get(entry.id);
+          if (!r || r.generation !== entry.generation || r.machine !== entry.machineId || r.kind !== entry.kind) return false;
+          if (entry.restored && entry.state === 'attaching') {
+            // End the stale attempt in this transaction, so an attachment cannot race retirement.
+            if (!r.cleaned) {
+              this.disconnect(db, r);
+              if (r.host_attached && (!r.dispatch_required || r.dispatch_granted)) return false;
+              settle.run(r.id);
+            }
+            return true;
+          }
+          return r.cleaned === 1 && (entry.state === 'finished' || entry.state === 'unknown');
         }).slice(0, 256).map(entry => entry.id as string);
         return { ...result, captureJournalAcknowledged };
       },
@@ -230,7 +241,7 @@ export class MobileVideoSessions implements ControlModule {
         if (r.host !== host || r.generation !== uuid(req.body.generation)) return fail(403);
         this.requireCaptureHost(db, host);
         if (r.state !== 'ready' || !this.current(db, r) || r.cleaned) return fail(410);
-        db.prepare("UPDATE mobile_video_sessions SET journal_state='started' WHERE id=? AND (journal_state IS NULL OR journal_state='attaching')").run(r.id);
+        db.prepare("UPDATE mobile_video_sessions SET dispatch_granted=1,journal_state=CASE WHEN journal_state IS NULL OR journal_state='attaching' THEN 'started' ELSE journal_state END WHERE id=?").run(r.id);
         return { body: { authorized: true } };
       });
     }

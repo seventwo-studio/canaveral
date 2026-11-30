@@ -228,7 +228,7 @@ export class MobileLiveViews implements ControlModule {
         if (r.consumer_attached) this.started(db, r);
         // The runner starts native capture only after a view's host peer was accepted here, so a
         // capture whose host never attached has nothing to clean up.
-        db.prepare("UPDATE mobile_video_sessions SET host_attached=1,host_credential=COALESCE(host_credential,?),state='ready' WHERE id=?").run(machineDigest(command.token), r.capture);
+        db.prepare("UPDATE mobile_video_sessions SET host_attached=1,host_credential=COALESCE(host_credential,?),dispatch_required=CASE WHEN host_attached=0 THEN EXISTS (SELECT 1 FROM host_capture_reporters WHERE host=?) ELSE dispatch_required END,state='ready' WHERE id=?").run(machineDigest(command.token), r.host, r.capture);
       } else {
         if (r.consumer_attached) return fail(403);
         db.prepare('UPDATE mobile_live_views SET consumer_attached=1,state=? WHERE id=?').run(r.host_attached ? 'ready' : 'attaching', r.id);

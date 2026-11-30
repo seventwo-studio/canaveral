@@ -340,7 +340,7 @@ test('a broker close during recording stops the started source and proves cleanu
   } finally { consumer.close(); }
 });
 
-for (const scenario of ['finished', 'attaching', 'rolled_back', 'disappeared'] as const) {
+for (const scenario of ['finished', 'rolled_back', 'disappeared'] as const) {
   test(`recording journal replay with state or fault: ${scenario}`, { timeout: 15000 }, async t => {
     const f = await fixture(t), baseline = await f.reservedCpu();
     const recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
@@ -371,6 +371,47 @@ for (const scenario of ['finished', 'attaching', 'rolled_back', 'disappeared'] a
       await assert.rejects(create(), refused);
       assert.equal(await cleaned(), false);
       assert.equal(await f.reservedCpu(), baseline + 1);
+    }
+    assert.equal(f.captures, 0);
+  });
+}
+
+for (const phase of ['unattached', 'attached', 'dispatch-granted'] as const) {
+  test(`reconcile a restored attaching journal with controller evidence: ${phase}`, { timeout: 15000 }, async t => {
+    const f = await fixture(t), baseline = await f.reservedCpu(), identity = f.runner.identity!;
+    const capture = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+    const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${capture.id}.json`);
+    if (phase !== 'unattached') {
+      const host = await SessionConnection.connect(f.url, `/v1/hosts/${identity.id}/video-sessions/${capture.id}/${capture.generation}`, identity.credential);
+      t.after(() => host.close());
+      if (phase === 'dispatch-granted') {
+        const consumer = await SessionConnection.connect(f.url, `/v1/machines/${f.machineId}/video-sessions/${capture.id}/${capture.generation}`, f.admin);
+        t.after(() => consumer.close());
+        assert.equal(object(await host.receive()).type, 'ready');
+        assert.deepEqual(await f.runner.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${capture.id}/dispatch`,
+          { generation: capture.generation }, identity.credential), { authorized: true });
+      }
+    }
+    const other = randomUUID();
+    if (phase === 'dispatch-granted') {
+      await f.client.request('POST', '/v1/machines', {
+        id: other, name: 'unaffected-phone', templateId: 'android-video-fixture', resources: { cpu: 1, memoryMiB: 1024, diskGiB: 4 },
+      });
+      using db = new DatabaseSync(f.controllerConfig.statePath);
+      db.prepare("UPDATE machines SET observed='running' WHERE id=?").run(other);
+    }
+    await f.restart(() => saveRecord(path, { generation: capture.generation, machineId: f.machineId, state: 'attaching' }));
+    assert.equal((await f.status()).captureRecovery, null);
+    const current = await f.videoApi.inspect(f.machineId, capture.id);
+    const uncertain = phase === 'dispatch-granted';
+    assert.deepEqual([current.state, current.cleaned, existsSync(path)], ['disconnected', !uncertain, uncertain]);
+    assert.equal(await f.reservedCpu(), baseline + (uncertain ? 2 : 0));
+    const makeRecording = (machine: string) => f.videoApi.create(machine, { ...f.request, id: randomUUID() });
+    if (uncertain) {
+      await assert.rejects(makeRecording(f.machineId), { status: 409 });
+      assert.equal((await makeRecording(other)).state, 'pending');
+    } else {
+      assert.equal((await makeRecording(f.machineId)).state, 'pending');
     }
     assert.equal(f.captures, 0);
   });

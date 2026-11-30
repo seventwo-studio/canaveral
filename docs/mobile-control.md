@@ -1690,7 +1690,12 @@ by the recording path's rules. A wedged encoder never frees capacity.
   state. The controller acknowledges up to 256 reported terminal journals per
   heartbeat after positive cleanup. The runner removes them once their work
   has drained. With v0.7.1, a successful cleanup receipt confirms retirement.
-  Unresolved journals stay on disk. An unattached offer can legitimately have no journal. A runner that
+  Unresolved journals stay on disk. An unattached offer can legitimately have no journal.
+  On runner restart, an attaching journal is recoverable if the controller never
+  accepted a host peer, or if the attachment required a dispatch check and the
+  controller never granted it. If dispatch was granted or the attached runner
+  could dispatch without a check, the journal and reservation remain held for
+  that device. A runner that
   discovers a fault after receiving work reports it in a heartbeat without
   attaching the queued captures. The mark blocks recordings and live views across the host
   with non-retryable `capture_journal_uncertain`, even when the runner or

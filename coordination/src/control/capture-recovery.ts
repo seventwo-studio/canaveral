@@ -119,8 +119,12 @@ export function observeCaptureRecovery(db: DatabaseSync, host: string, body: Rec
     let reason: string | undefined;
     if (entry.generation !== capture.generation || entry.machineId !== capture.machine || entry.kind !== capture.kind) {
       reason = 'Capture journal disagrees with the controller assignment.';
+    } else if (entry.restored && entry.state === 'attaching') {
+      // Admission reconciles this device's interrupted attachment from its own history.
+      // Do not let the restored file replace the controller's stronger dispatch evidence.
+      continue;
     } else if (
-      (entry.restored && (entry.state === 'attaching' || entry.state === 'started')) ||
+      (entry.restored && entry.state === 'started') ||
       (entry.state === 'attaching' && capture.journal_state !== null && capture.journal_state !== 'attaching') ||
       ((capture.state === 'finished' || capture.finish_prepared === 1 || capture.journal_state === 'finished') && entry.state !== 'finished') ||
       (capture.state !== 'finished' && capture.journal_state === 'unknown' && entry.state !== 'unknown') ||

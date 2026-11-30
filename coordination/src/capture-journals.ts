@@ -119,10 +119,6 @@ export class CaptureJournals {
             this.fault(path, 'Capture journal changed outside a runner transition.');
             continue;
           }
-        } else if (saved.state === 'attaching') {
-          // A restored attaching journal is indistinguishable from one rolled back after dispatch.
-          this.fault(path, 'An attaching journal from outside this runner cannot prove capture never started.');
-          continue;
         }
         this.entries.set(id, { kind, id, path, machineId, generation, saved, restored: previous?.restored ?? true });
         this.stamps.set(path, stamp);
@@ -208,7 +204,8 @@ export class CaptureJournals {
   retire(report: ReturnType<CaptureJournals['report']>, acknowledged: Set<unknown>, busy: (id: string) => boolean, legacy: boolean): void {
     if (this.blocked) return;
     for (const observed of report.entries) {
-      if (busy(observed.id) || !['finished', 'unknown'].includes(String(observed.state))) continue;
+      if (busy(observed.id) || !(['finished', 'unknown'].includes(String(observed.state)) ||
+          observed.restored && observed.state === 'attaching')) continue;
       const entry = this.entries.get(observed.id);
       if (!entry || entry.saved.state !== observed.state || entry.generation !== observed.generation ||
           !(acknowledged.has(entry.id) || legacy && entry.saved.cleanupAcknowledged === true)) continue;
@@ -219,11 +216,16 @@ export class CaptureJournals {
     }
   }
 
-  forDevice(kind: Kind, machineId: string): { id: string; saved: Saved }[] {
+  restoredAttachment(id: string): boolean {
+    const entry = this.entries.get(id);
+    return entry?.restored === true && entry.saved.state === 'attaching';
+  }
+
+  forDevice(kind: Kind, machineId: string): { id: string; saved: Saved; restored: boolean }[] {
     this.scan();
     this.requireReady();
     return [...this.entries.values()]
       .filter(entry => entry.kind === kind && entry.machineId === machineId)
-      .map(entry => ({ id: entry.id, saved: this.read(entry) }));
+      .map(entry => ({ id: entry.id, saved: this.read(entry), restored: entry.restored }));
   }
 }
