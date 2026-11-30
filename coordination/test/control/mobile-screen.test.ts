@@ -134,14 +134,18 @@ test("five established devices take turns under four permits", async t => {
   holdFrames = true;
   for (const viewer of viewers) await viewer.write(refresh);
   await flush(); t.mock.timers.tick(250); await flush();
-  assert.deepEqual(started, ["0", "1", "2", "3"]);
+  assert.equal(started.length, 4);
+  assert.equal(new Set(started).size, 4);
+  const waiting = viewers.findIndex((_, id) => !started.includes(String(id)));
+  assert.notEqual(waiting, -1);
   const key = Buffer.alloc(8); key[0] = 4; key[1] = 1; key.writeUInt32BE(97, 4);
-  await viewers[4]!.write(key);
+  await viewers[waiting]!.write(key);
   await flush();
   assert.equal(input, 1, "input reaches the provider even when every screenshot slot is occupied");
-  holds[1]!.resolve();
+  holds[Number(started[0])]!.resolve();
   await flush();
-  assert.deepEqual(started, ["0", "1", "2", "3", "4"]);
+  assert.equal(started.length, 5);
+  assert.equal(started.at(-1), String(waiting));
   for (const hold of holds) hold.resolve();
   const frames = await Promise.all(viewers.map(viewer => viewer.read(65536, 1)));
   for (const frame of frames) assert.deepEqual(Buffer.from(frame!).subarray(-24), png());
@@ -162,6 +166,21 @@ test("persistent failure ends the frame after three attempts with a stable reaso
   t.mock.timers.tick(250);
   await failure;
   assert.equal(attempts, 3);
+});
+
+test("a finite burst of waiting devices is drained in order", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays = new SimulatorDisplays(), release = Promise.withResolvers<void>();
+  const devices = Array.from({ length: 68 }, (_, id) => String(id));
+  const started: string[] = [];
+  const provider = { async control(machine: RecordValue) { started.push(String(machine.id)); await release.promise; return shot(); } };
+  const viewers = devices.map(id => displays.connect(provider, { id }, { os: "android" }, "/fixture", boot, () => true));
+  await flush();
+  assert.deepEqual(started, devices.slice(0, MOBILE_DISPLAY_CAPTURES_PER_HOST));
+  release.resolve();
+  await Promise.all(viewers.map(async viewer => assert.ok((await viewer.read(12, 1))?.length)));
+  assert.deepEqual(started, devices);
+  await Promise.all(viewers.map(viewer => viewer.close()));
 });
 
 test("a frame deadline reports failure while native work keeps its permit until exit", async t => {

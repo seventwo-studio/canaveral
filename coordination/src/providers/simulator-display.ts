@@ -40,7 +40,7 @@ interface Capture {
 }
 export const MOBILE_DISPLAY_CAPTURES_PER_HOST = 4;
 export const MOBILE_DISPLAY_FRAME_DEADLINE_MS = 180_000;
-const MAX_PENDING_DEVICES = 64;
+const MAX_RECENT_FRAMES = 16;
 const RETRY_DELAYS_MS = [100, 250];
 const captureUnavailable = () => new ServiceError("The device screen could not be captured.", 409, { code: "display_capture_unavailable" });
 const authorizationEnded = () => new ServiceError("Simulator display authorization ended.", 410);
@@ -49,6 +49,7 @@ const authorizationEnded = () => new ServiceError("Simulator display authorizati
 export class SimulatorDisplays {
   private readonly captures = new Map<string, Capture>();
   private readonly ready = new Set<Capture>();
+  private readonly recent = new Set<Capture>();
   private readonly active = new Map<string, Promise<void>>();
   private readonly inputExits = new Map<string, Promise<void>>();
   private stopping = false;
@@ -56,6 +57,7 @@ export class SimulatorDisplays {
   private finish(capture: Capture, error: unknown): void {
     if (this.captures.get(capture.machine) === capture) this.captures.delete(capture.machine);
     this.ready.delete(capture);
+    this.recent.delete(capture);
     clearTimeout(capture.timer);
     clearTimeout(capture.deadline);
     for (const viewer of capture.viewers.values()) viewer.reject(error);
@@ -86,6 +88,9 @@ export class SimulatorDisplays {
         if (!authorized()) { this.finish(capture, authorizationEnded()); return; }
         clearTimeout(capture.deadline);
         capture.frame = frame;
+        const oldest = this.recent.size === MAX_RECENT_FRAMES ? this.recent.values().next().value : undefined;
+        if (oldest) this.finish(oldest, authorizationEnded());
+        this.recent.add(capture);
         for (const viewer of capture.viewers.values()) viewer.resolve(frame);
         capture.viewers.clear();
         capture.timer = setTimeout(() => this.finish(capture, authorizationEnded()), Math.max(0, 250 - (performance.now() - started)));
@@ -121,12 +126,6 @@ export class SimulatorDisplays {
     }
     if (capture?.frame) return capture.frame;
     if (!capture) {
-      // Keep recently served frames opportunistically, with priority for pending demand.
-      if (this.captures.size >= MAX_PENDING_DEVICES) {
-        const completed = [...this.captures.values()].find(entry => entry.frame);
-        if (!completed) throw captureUnavailable();
-        this.finish(completed, authorizationEnded());
-      }
       const current: Capture = { machine, binding, work, viewers: new Map(), failures: 0 };
       capture = current;
       this.captures.set(machine, current);

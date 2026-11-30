@@ -353,9 +353,10 @@ per viewer. Ready devices take turns in arrival order across four host screensho
 slots. Pending frames can wait up to three minutes, and a failed screenshot is
 retried twice with 100 ms and 250 ms backoff. Backoff and waiting use no slot.
 A native command keeps its slot until exit, even after all its viewers leave.
-If the queue fills, the deadline expires or the retries fail, the viewer reports
-`display_capture_unavailable` and offers Reconnect. Revocation and private
-output queue overflow disconnect immediately. Adapter fixtures cover retries,
+If the deadline expires or the retries fail, the session ends with
+`display_capture_unavailable`. The dashboard gives the reason and offers
+Reconnect. Revocation and private output queue overflow disconnect
+immediately. Adapter fixtures cover retries,
 contention, cancellation and overflow. Slow-reader behavior across the full
 network relay remains unverified.
 
