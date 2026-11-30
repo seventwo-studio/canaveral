@@ -70,7 +70,10 @@ names that set. Leasing is an operator opt-in under the `shared-host` isolation 
 iOS CPU, memory and disk values are scheduling reservations. CoreSimulator manages
 actual resources; Canaveral cannot impose VM-style CPU/RAM/disk limits on it. Allow
 headroom for Xcode services and runtimes. Android memory/cores/data size also exclude
-SDK binaries, system images and emulator overhead. Shared runtimes are owner-managed;
+SDK binaries, system images and emulator overhead. In the
+[30 November trial](../coordination/native-acceptance/apple-host-0.8.0.md#android-emulator),
+an API 36 Play Store arm64 emulator on a Pixel 9 profile used about 5.8 GB
+of resident memory with a 3 GiB reservation. Shared runtimes are owner-managed;
 an administrator can [list, install and remove](mobile-host-upkeep.md#runtimes-and-system-images)
 them through the controller, and a runtime that a template, device or lease uses
 cannot be removed.
@@ -206,6 +209,12 @@ delivery returns the saved result. A crash, timeout or uncertain command failure
 reports `unknown` and never silently replays that UUID. Inspect device state before
 submitting a new operation ID. The first controller receipt is durable; a later
 stale result cannot replace it. No automatic retry claims exactly-once effects.
+
+During the first boot of a new Android device in the
+[30 November trial](../coordination/native-acceptance/apple-host-0.8.0.md#android-emulator),
+the daemon logged an offline-or-unauthorized serial reconciliation refusal on
+every poll. The controller briefly showed `unknown` before `starting`, and
+the device subsequently reached `ready`.
 
 Device creation also preserves uncertain outcomes. For Android, inspect the owned
 `launch.json`, `endpoint.json`, private AVD and `emulator.log`; an unresolved launch

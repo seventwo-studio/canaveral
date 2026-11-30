@@ -252,8 +252,11 @@ portable fixture coverage for Linux and Android. Native acceptance and macOS
 relay integration coverage are open. iOS simulators have no shell.
 
 The controller advertises `remoteTerminal` in machine capabilities when the
-runner advertises a compatible adapter and the machine is eligible. The
-gateway uses the browser's same-origin session cookie to reserve and attach
+runner advertises a compatible adapter and the machine is eligible. Remote
+terminal and mobile display capabilities require an account-owned machine.
+In the [0.8.0 Apple host trial](../coordination/native-acceptance/apple-host-0.8.0.md#controller-upgrade-and-relay-capabilities),
+the runner advertised the adapters and both machine capabilities remained
+false on operator-created machines without an account owner. The gateway uses the browser's same-origin session cookie to reserve and attach
 the viewer. The runner attaches outbound under its host credential. The
 controller binds the session and its attachment generation to the creator's
 credential, exact assignment and host credential. The machine owner, account

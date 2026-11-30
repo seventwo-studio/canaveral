@@ -935,3 +935,9 @@ preview can be cancelled, that waiting survives a dashboard restart, and that
 the preview is admitted and serves its page once capacity is free. On
 2026-11-19 it passed on the ARM64 homelab with the same bundle and helper; see
 the [queued preview record](dashboard-queued-previews.md).
+
+## Canaveral 0.8.0 Apple host trial (2026-11-30)
+
+The [trial record](apple-host-0.8.0.md) covers operator-created Linux desktop,
+Android emulator and iOS simulator workloads on one Apple silicon host, a
+controller upgrade with two workloads running, and relay capability observation.
