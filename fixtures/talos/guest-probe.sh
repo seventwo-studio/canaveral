@@ -25,6 +25,21 @@ fi
 printf '%s\n' "$denied" | grep -F 'Permission denied'
 echo 'Verified writable socket access for group 10003 and denial without it'
 
+# Talos creates /var/lib as root:root 0700. Grant only path traversal
+# to the two lab identities and preserve the original ACL for cleanup.
+apt-get -qq update
+apt-get -qq install --no-install-recommends -y acl
+parent_acl="$(mktemp)"
+getfacl --absolute-names /host/var/lib >"$parent_acl"
+cleanup() {
+  as_daemon destroy "$name" >/dev/null 2>&1 || true
+  rm -rf -- "/host$workspace"
+  setfacl --restore="$parent_acl"
+  rm -f -- "$parent_acl"
+}
+trap cleanup EXIT
+setfacl -m u:10001:--x,u:10004:--x /host/var/lib
+
 hypervisor=kvm
 if [[ ! -c /host/dev/kvm ]]; then
   echo 'Talos has no nested KVM device. Testing QEMU identity and boot using software emulation.'
@@ -37,7 +52,6 @@ if ! as_daemon domcapabilities --virttype "$hypervisor" > /dev/null; then
 fi
 
 install -d -o 10001 -g 10002 -m 2750 "/host$workspace"
-trap 'as_daemon destroy "$name" >/dev/null 2>&1 || true; rm -rf -- "/host$workspace"' EXIT
 
 # Disposable BIOS disk. Its boot sector writes K to the first serial port and halts.
 truncate -s 1M "/host$workspace/boot.raw"
