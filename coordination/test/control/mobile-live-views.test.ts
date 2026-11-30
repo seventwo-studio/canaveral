@@ -6,6 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { tokenHash } from "../../src/accounts.ts";
+import { AdminSystem } from "../../src/control/admin-system.ts";
+import { LegacyLeases } from "../../src/control/leases.ts";
 import { MachineStore } from "../../src/control/machines.ts";
 import { MobileVideoSessions } from "../../src/control/mobile-video-sessions.ts";
 import { LIVE_VIEWS_PER_CREDENTIAL, LIVE_VIEWS_PER_MACHINE, MobileLiveViews } from "../../src/control/live-views.ts";
@@ -59,6 +61,7 @@ function fixture(t: TestContext, devices = 1) {
     desired: (machine: string, state: string) => machines.handle(req("POST", `/v1/machines/${machine}/desired`, { state })),
     // Time passes with the host still reporting in, so only the lifetime under test lapses.
     advance: (seconds: number) => { for (let left = seconds; left > 0;) { const step = Math.min(10, left); now += step; left -= step; heartbeat(); } }, now: () => now,
+    adminClose: (id: string) => new AdminSystem(new LegacyLeases(store, options)).handle(req("POST", `/v1/admin/sessions/${id}/close`, { id: randomUUID() }, adminToken)),
     restart: () => { store = new SqliteStore(file, () => now); machines = new MachineStore(store, options); video = new MobileVideoSessions(store, machines, principalHash); views = new MobileLiveViews(store, machines, principalHash, video); },
   };
 }
@@ -236,6 +239,21 @@ test("beside a live capture that ended without cleanup proof, both paths remain 
   f.video.handle(f.req("POST", `/v1/hosts/${f.host}/video-sessions/${view.captureId}/finish`, { generation: String(f.capture(view).generation), cleaned: true }, f.hostToken));
   assert.equal(record().state, "pending");
 });
+
+for (const end of ["controller restart", "administrative close"] as const) {
+  test(`the ${end} caps live cleanup at one minute`, t => {
+    const f = fixture(t), view = f.create({ ttlSeconds: 120 });
+    f.attach(view, "consumer"); f.attach(view, "host");
+    assert.ok(at(String(f.capture(view).authorizationDeadline)) > f.now() + 60);
+    if (end === "controller restart") f.restart();
+    else f.adminClose(view.captureId);
+    assert.equal(at(String(f.capture(view).authorizationDeadline)), f.now() + 60);
+    f.advance(59);
+    assert.throws(() => f.create(), { code: "capture_cleanup_pending", retryable: true });
+    f.advance(1);
+    assert.throws(() => f.create(), { code: "capture_cleanup_unproven", retryable: false });
+  });
+}
 
 test("a controller restart ends every view, and runners are told of views and held captures separately from recordings", t => {
   const f = fixture(t), view = f.create();

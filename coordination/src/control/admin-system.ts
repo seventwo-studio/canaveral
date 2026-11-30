@@ -9,6 +9,7 @@ import { jobView } from "./inference.ts";
 import { requireAdmin } from "./contracts.ts";
 import { endLegacyLease, legacyTable, legacyLeaseView, refreshLegacyLeases } from "./leases.ts";
 import type { LegacyLeases, LegacyLeaseRow } from "./leases.ts";
+import { disconnectVideoSessions } from "./video-cleanup.ts";
 import { waitingRequests } from "../requests.ts";
 
 /** Rows per list in the queue view. Each list reports its full count, so a bounded reply says what it left out. */
@@ -101,7 +102,7 @@ export class AdminSystem implements ControlModule {
     }
     if (video) {
       // Same transition as video disconnect; retain reservations until host cleanup.
-      db.prepare("UPDATE mobile_video_sessions SET state='disconnected',cleaned=CASE WHEN host_attached=0 THEN 1 ELSE cleaned END WHERE id=? AND state IN ('pending','attaching','ready')").run(id);
+      disconnectVideoSessions(db, this.leases.store.clock(), id);
       return String(db.prepare("SELECT state FROM mobile_video_sessions WHERE id=?").get(id)!.state);
     }
     throw new ServiceError("Unknown session.", 404);

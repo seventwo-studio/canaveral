@@ -19,6 +19,15 @@ export function initializeVideoResolutions(db: DatabaseSync): void {
     decision TEXT NOT NULL,reason TEXT NOT NULL,decided_by TEXT NOT NULL,created REAL NOT NULL)`);
 }
 
+/** Startup, administrative close and broker or owner close share the same cleanup window. */
+export function disconnectVideoSessions(db: DatabaseSync, now: number, id?: string): void {
+  db.prepare(`UPDATE mobile_video_sessions SET state='disconnected',
+    cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END,
+    deadline=CASE WHEN kind='live' THEN MIN(deadline,?) ELSE deadline END
+    WHERE state IN ('pending','attaching','ready')${id === undefined ? '' : ' AND id=?'}`)
+    .run(now + 60, ...(id === undefined ? [] : [id]));
+}
+
 /** Predicate over alias `v`: an administrator abandoned the session. */
 export const ABANDONED_VIDEO_SESSION = 'EXISTS (SELECT 1 FROM mobile_video_session_resolutions r WHERE r.session=v.id)';
 const abandoned = ABANDONED_VIDEO_SESSION;

@@ -19,8 +19,8 @@ import { MachineStore, machineDigest, registerMachineHooks } from './machines.ts
 import { uuid } from './transfers.ts';
 import { requireNotPooled } from './pool-ledger.ts';
 import type { SessionSide } from './session-protocol.ts';
-import { ABANDONED_VIDEO_SESSION, COUNTED_VIDEO_SESSION, HELD_VIDEO_SESSION, UNRESOLVED_VIDEO_RESERVATION, VIDEO_SESSION_RESERVATION, initializeVideoResolutions, settleLeaseVideoSessions, settleStoppedLiveCaptures } from './video-cleanup.ts';
-import { captureRecoveryBlocked, captureRecoveryBlockedSql, clearCaptureRecovery, initializeCaptureRecovery, observeCaptureRecovery, requireCaptureAllowed } from './capture-recovery.ts';
+import { ABANDONED_VIDEO_SESSION, COUNTED_VIDEO_SESSION, HELD_VIDEO_SESSION, UNRESOLVED_VIDEO_RESERVATION, VIDEO_SESSION_RESERVATION, disconnectVideoSessions, initializeVideoResolutions, settleLeaseVideoSessions, settleStoppedLiveCaptures } from './video-cleanup.ts';
+import { captureRecoveryBlocked, clearCaptureRecovery, initializeCaptureRecovery, observeCaptureRecovery, requireCaptureAllowed } from './capture-recovery.ts';
 import { captureConflict } from '../mobile-live.ts';
 import { legacyMachineReady, leaseScopedMember, legacySessionLease, requireApplicationCapacity } from './leases.ts';
 export type VideoSessionCommand =
@@ -79,9 +79,7 @@ export class MobileVideoSessions implements ControlModule {
       if (!columns.includes('dispatch_required')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN dispatch_required INTEGER NOT NULL DEFAULT 0');
       if (!columns.includes('dispatch_granted')) db.exec('ALTER TABLE mobile_video_sessions ADD COLUMN dispatch_granted INTEGER NOT NULL DEFAULT 0');
       initializeVideoResolutions(db);
-      db.exec(`UPDATE mobile_video_sessions SET state='disconnected',
-        cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END
-        WHERE state IN ('pending','attaching','ready');`);
+      disconnectVideoSessions(db, this.store.clock());
     });
     registerMachineHooks(store, {
       heartbeatFields: ['captureJournals'],
@@ -158,7 +156,7 @@ export class MobileVideoSessions implements ControlModule {
   }
   /** A live capture has no fixed length, so its deadline is bounded when it ends: the runner
    * gets a minute to report cleanup before an administrator may abandon it. */
-  private disconnect(db: DatabaseSync, r: Row): void { db.prepare(`UPDATE mobile_video_sessions SET state='disconnected',cleaned=CASE WHEN host_attached=0 AND NOT ${captureRecoveryBlockedSql('mobile_video_sessions.host')} THEN 1 ELSE cleaned END,deadline=CASE WHEN kind='live' THEN MIN(deadline,?) ELSE deadline END WHERE id=?`).run(this.store.clock() + 60, r.id); }
+  private disconnect(db: DatabaseSync, r: Row): void { disconnectVideoSessions(db, this.store.clock(), r.id); }
   /** Administrator decision for a disconnected session whose native cleanup is unknown.
    * It records no cleanup and is not retried by the runner. It permits machine deletion
    * only; the reservation is released when that deletion completes. The same reason
