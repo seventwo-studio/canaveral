@@ -13,9 +13,9 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { abortColdUpload, archivePrefix } from "../src/cold-storage/archive.ts";
+import { abortColdUpload, archivePrefix, writeColdArchive } from "../src/cold-storage/archive.ts";
 import { COLD_MANIFEST_BYTES, coldStorageErrors } from "../src/cold-storage/contracts.ts";
-import type { ColdObjectPut, ColdObjectRead, ColdStore, ColdStoreConfig } from "../src/cold-storage/contracts.ts";
+import type { ColdMachineIdentity, ColdObjectPut, ColdObjectRead, ColdStore, ColdStoreConfig } from "../src/cold-storage/contracts.ts";
 import { s3RequestTarget, signS3Request } from "../src/cold-storage/sigv4.ts";
 import { openColdStore } from "../src/cold-storage/store.ts";
 
@@ -750,6 +750,74 @@ for (const outcome of ["incomplete body", "late response", "lost response"] as c
     assert.equal(objects.size, writesSettled ? 1 : 3);
   });
 }
+
+test("S3 verifies a retried PUT before clearing only its marker", { timeout: 5000 }, async t => {
+  const { store, controls, context, config } = await s3Fixture(t);
+  const prefix = archivePrefix({ hostId, storeId, machineId: randomUUID(), archiveId: randomUUID() });
+  controls.onPublished = response => response.destroy();
+  await assert.rejects(store.put(prefix + "first", objectBody("stored first")), uncertain);
+  await assert.rejects(store.put(prefix + "second", objectBody("stored second")), uncertain);
+  const reopened = await openColdStore(config, context);
+  await assert.rejects(reopened.put(prefix + "first", objectBody("wrong bytes!")), integrity);
+  assert.equal((await readdir(context.stateDirectory)).length, 2);
+  await reopened.put(prefix + "first", objectBody("stored first"));
+  assert.equal((await readdir(context.stateDirectory)).length, 1);
+  await assert.rejects(reopened.settleWrites!(t.signal, prefix), uncertain);
+  await reopened.put(prefix + "second", objectBody("stored second"));
+  await reopened.settleWrites!(t.signal, prefix);
+  assert.deepEqual(await readdir(context.stateDirectory), []);
+  assert.equal(controls.putCount, 2);
+});
+
+test("S3 resumes an archive after lost chunk and manifest replies and can delete it on park abort", { timeout: 5000 }, async t => {
+  const { store, controls, context, config } = await s3Fixture(t);
+  const state = await realpath(context.stateDirectory);
+  const binding = { hostId, storeId, machineId: randomUUID(), archiveId: randomUUID(), requestId: randomUUID(),
+    generation: 1, assignmentSha256: hash("assignment") };
+  const prefix = archivePrefix(binding);
+  const machine: ColdMachineIdentity = { ...binding, ownerId: null, name: "Fixture", diskGiB: 1,
+    template: { id: "fixture", revision: "1", arch: "arm64" } };
+  const sourcePath = join(await realpath(context.workingStorage), "disk.img");
+  await writeFile(sourcePath, "disk bytes", { mode: 0o600 });
+  const upload = { binding, machine, journalDirectory: join(state, "archive"), producerVersion: "0.8.0",
+    sources: [{ path: "storage/native/disk.img", sourcePath }], signal: t.signal };
+  controls.onPublished = response => response.destroy();
+  await assert.rejects(writeColdArchive({ ...upload, store }), uncertain);
+  await assert.rejects(store.settleWrites!(t.signal, prefix), uncertain);
+  const reopened = await openColdStore(config, context);
+  await assert.rejects(writeColdArchive({ ...upload, store: reopened }), uncertain);
+  await assert.rejects(reopened.settleWrites!(t.signal, prefix), uncertain);
+  const { archive } = await writeColdArchive({ ...upload, store: reopened });
+  assert.equal(controls.putCount, 2);
+  await reopened.settleWrites!(t.signal, prefix);
+  assert.deepEqual(await abortColdUpload({ ...upload, store: reopened, pin: archive, abortId: randomUUID(), writesSettled: true }),
+    { prefix, uploadDisposition: "deleted" });
+  assert.deepEqual((await reopened.list(prefix)).keys, []);
+});
+
+test("S3 park abort ignores an in-flight PUT in another archive", { timeout: 5000 }, async t => {
+  const { store, controls, context } = await s3Fixture(t);
+  const binding = { hostId, storeId, machineId: randomUUID(), archiveId: randomUUID(), requestId: randomUUID(),
+    generation: 1, assignmentSha256: hash("assignment") };
+  const prefix = archivePrefix(binding);
+  const otherPrefix = archivePrefix({ ...binding, archiveId: randomUUID() });
+  await store.put(prefix + "first", objectBody("stored"));
+  const otherResponse = Promise.withResolvers<ServerResponse>();
+  controls.onPublished = otherResponse.resolve;
+  const otherWrite = assert.rejects(store.put(otherPrefix + "first", objectBody("other archive")), uncertain);
+  const pendingResponse = await otherResponse.promise;
+  try {
+    // Keep the other PUT open until the target archive has been erased.
+    await store.settleWrites!(t.signal, prefix);
+    assert.deepEqual(await abortColdUpload({ store, binding, writesSettled: true, pin: null, abortId: randomUUID(),
+      journalDirectory: join(await realpath(context.stateDirectory), "archive"), signal: t.signal }),
+    { prefix, uploadDisposition: "deleted" });
+    assert.deepEqual((await store.list(prefix)).keys, []);
+  } finally { pendingResponse.destroy(); }
+  await otherWrite;
+  await assert.rejects(store.settleWrites!(t.signal, otherPrefix), uncertain);
+  assert.deepEqual((await store.list(otherPrefix)).keys, [otherPrefix + "first"]);
+});
 
 test("directory preflight leaves a journal on failure and cleans probes on rerun", async t => {
   const { store, root, context } = await directoryFixture(t);

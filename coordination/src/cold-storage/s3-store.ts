@@ -20,6 +20,7 @@ const idleTimeoutMs = 30_000;
 const overallTimeoutMs = 30 * 60_000;
 const identityTtlMs = 30_000;
 const archiveKey = /^canaveral-cold\/v1\/hosts\/[^/]+\/machines\/[^/]+\/archives\/[^/]+\//;
+type ObjectIdentity = Pick<ColdObjectPut, "bytes" | "sha256">;
 
 function lengthHeader(response: IncomingMessage): number {
   const raw = response.headers["content-length"];
@@ -47,6 +48,11 @@ function writeChunk(req: ClientRequest, chunk: Uint8Array): Promise<void> {
   return new Promise((resolve, reject) => {
     req.write(chunk, error => error ? reject(error) : resolve());
   });
+}
+
+async function removePutMarker(path: string): Promise<void> {
+  try { await unlink(path); }
+  catch (error) { if (!codeIs(error, "ENOENT")) throw error; }
 }
 
 async function upload(req: ClientRequest, value: ColdObjectPut, signal: AbortSignal,
@@ -92,6 +98,16 @@ export class S3ColdStore implements ColdStore {
 
   private putMarkerPrefix(prefix: string): string {
     return `cold-s3-put-${this.storeId}-${createHash("sha256").update(prefix).digest("hex")}-`;
+  }
+
+  private objectMarkerPrefix(key: string, sha256: string): string | undefined {
+    const prefix = archiveKey.exec(key)?.[0];
+    if (prefix) return this.putMarkerPrefix(prefix) + createHash("sha256").update(`${key}\0${sha256}`).digest("hex") + "-";
+  }
+
+  private async putMarkers(key: string, sha256: string): Promise<string[]> {
+    const prefix = this.objectMarkerPrefix(key, sha256);
+    return prefix ? (await readdir(this.stateDirectory)).filter(name => name.startsWith(prefix)) : [];
   }
 
   async settleWrites(signal: AbortSignal, prefix: string): Promise<void> {
@@ -190,11 +206,11 @@ export class S3ColdStore implements ColdStore {
         req.end();
         return await received;
       }
+      const markerPrefix = this.objectMarkerPrefix(key, options.put.sha256);
       transmitted = upload(req, options.put, sendSignal, async last => {
-        const prefix = archiveKey.exec(key)?.[0];
-        if (prefix) {
+        if (markerPrefix) {
           // A restarted host must still know about a final byte sent without a reply.
-          const path = join(this.stateDirectory, this.putMarkerPrefix(prefix) + randomUUID());
+          const path = join(this.stateDirectory, markerPrefix + randomUUID());
           await writeFile(path, "", { flag: "wx", mode: 0o600 });
           marker = path;
           await syncColdDirectory(this.stateDirectory);
@@ -212,7 +228,7 @@ export class S3ColdStore implements ColdStore {
       if (options.put) await Promise.allSettled([closed, transmitted]);
       throw error;
     } finally {
-      if (marker && (!released || response)) await unlink(marker);
+      if (marker && (!released || response)) await removePutMarker(marker);
     }
   }
 
@@ -318,14 +334,37 @@ export class S3ColdStore implements ColdStore {
     });
   }
 
-  private async compare(key: string, value: ColdObjectPut, signal?: AbortSignal): Promise<boolean> {
+  private async compare(key: string, value: ObjectIdentity, signal?: AbortSignal, markers?: string[]): Promise<boolean> {
+    // Only reconcile attempts already recorded before this read-back.
+    markers ??= await this.putMarkers(key, value.sha256);
     const existing = await this.read(key, undefined, signal);
     if (!existing) return false;
     const hash = await digest(existing.body);
     if (existing.bytes !== value.bytes || hash !== value.sha256) {
       throw storeError("integrity", "Cold storage key already contains a different object.");
     }
+    signal?.throwIfAborted();
+    if (markers.length) {
+      for (const name of markers) {
+        await removePutMarker(join(this.stateDirectory, name));
+      }
+      await syncColdDirectory(this.stateDirectory);
+    }
     return true;
+  }
+
+  async reconcileWrite(key: string, value: ObjectIdentity, signal?: AbortSignal): Promise<void> {
+    checkKey(key);
+    this.checkLength(key);
+    await this.run(async () => {
+      signal?.throwIfAborted();
+      const markers = await this.putMarkers(key, value.sha256);
+      if (!markers.length) return;
+      await this.verifyIdentity(signal);
+      if (!await this.compare(key, value, signal, markers)) {
+        throw storeError("uncertain", "Cold storage object disappeared before PUT reconciliation.");
+      }
+    }, true);
   }
 
   async put(key: string, value: ColdObjectPut, signal?: AbortSignal): Promise<void> {

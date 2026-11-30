@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { open, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { parseColdStoreConfig } from "./contracts.ts";
-import type { ColdStore, ColdStoreConfig } from "./contracts.ts";
+import type { ColdObjectPut, ColdStore, ColdStoreConfig } from "./contracts.ts";
 import { DirectoryColdStore } from "./directory-store.ts";
 import type { ProbeStore } from "./directory-store.ts";
 import { S3ColdStore } from "./s3-store.ts";
@@ -55,6 +55,7 @@ async function probe(store: ProbeStore, context: ColdStoreContext, signal?: Abor
 
 export type OpenedColdStore = ColdStore & {
   close?: () => Promise<void>;
+  reconcileWrite?: (key: string, value: Pick<ColdObjectPut, "bytes" | "sha256">, signal?: AbortSignal) => Promise<void>;
   settleWrites?: (signal: AbortSignal, prefix: string) => Promise<void>;
 };
 
