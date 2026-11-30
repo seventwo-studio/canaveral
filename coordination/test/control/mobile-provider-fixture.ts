@@ -38,12 +38,15 @@ export function androidFixture(t: { after(fn: () => void): void }) {
 
 export function iosFixture(t: { after(fn: () => void): void }) {
   const f = fixture(t, "ios"), calls: { argv: string[]; options: RunOptions }[] = [], udid = randomUUID(); let inventory: RecordValue[] = [], loseCreate = false;
-  const device = { udid, name: "cvm-" + f.machine.id, state: "Shutdown", isAvailable: true, deviceTypeIdentifier: (f.image.device as RecordValue).deviceType };
+  const device = { udid: udid.toUpperCase(), name: "cvm-" + f.machine.id, state: "Shutdown", isAvailable: true, deviceTypeIdentifier: (f.image.device as RecordValue).deviceType };
   const transport: MobileTransport = { run: async (argv, options) => {
     calls.push({ argv: [...argv], options }); let stdout = "fixture";
+    // The real idb client matches --udid case-sensitively against CoreSimulator's upper-case UDIDs.
+    const target = argv[0] === "idb" ? argv[argv.indexOf("--udid") + 1] : undefined;
+    if (target !== undefined && argv.includes("--udid") && target !== target.toUpperCase()) throw new Error(`Cannot spawn companion for ${target}, no matching target`);
     if (argv.includes("devices")) stdout = JSON.stringify({ devices: { [(f.image.device as RecordValue).runtime as string]: inventory } });
-    else if (argv.includes("create")) { inventory = [device]; if (loseCreate) throw new Error("lost create"); stdout = udid; }
-    else if (argv.includes("delete")) inventory = inventory.filter(entry => entry.udid !== argv.at(-1));
+    else if (argv.includes("create")) { inventory = [device]; if (loseCreate) throw new Error("lost create"); stdout = udid.toUpperCase(); }
+    else if (argv.includes("delete")) inventory = inventory.filter(entry => String(entry.udid).toLowerCase() !== argv.at(-1)!.toLowerCase());
     else if (argv.includes("boot")) device.state = "Booted";
     else if (argv.includes("shutdown")) device.state = "Shutdown";
     else if (argv.includes("get_app_container")) stdout = f.root;

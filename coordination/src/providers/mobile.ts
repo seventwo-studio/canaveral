@@ -105,6 +105,9 @@ export function uuid(value: unknown): string {
   if (typeof value !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) throw new ServiceError("Expected a UUID.", 400);
   return value.toLowerCase();
 }
+/** The idb client matches `--udid` case-sensitively against CoreSimulator's upper-case UDIDs,
+ * while receipts keep the canonical lower-case form. */
+export const idbUdid = (udid: string): string => uuid(udid).toUpperCase();
 export function canonical(value: unknown): string {
   if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
   if (typeof value === "number" && Number.isFinite(value)) return JSON.stringify(value);
