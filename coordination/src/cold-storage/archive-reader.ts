@@ -7,7 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import { noLinks, present, privateDirectory, syncDirectory } from "../runtime-process.ts";
 import { COLD_CHUNK_BYTES } from "./contracts.ts";
 import type { ColdArchiveFile, ColdArchiveManifest, ColdArchivePin, ColdStore } from "./contracts.ts";
-import { ArchiveJournal, archivePrefix, checkedBinding, failure, fileIdentity, localOperation, readChunk, readColdArchiveManifest } from "./archive-io.ts";
+import { ArchiveJournal, archivePrefix, checkedBinding, failure, fileIdentity, journalOperation, readChunk, readColdArchiveManifest } from "./archive-io.ts";
 import type { ColdArchiveBinding, ColdFileIdentity } from "./archive-io.ts";
 
 async function verifyFile(store: ColdStore, binding: ColdArchiveBinding, prefix: string, file: ColdArchiveFile, zero: Buffer,
@@ -306,5 +306,5 @@ async function stage(options: ColdStageOptions): Promise<ColdStagingResult> {
 
 /** Verify and stage only. The host separately validates provider custody and journals publication. */
 export function stageColdArchive(options: ColdStageOptions): Promise<ColdStagingResult> {
-  return localOperation(options.signal, true, () => stage(options));
+  return journalOperation(options.journalDirectory, options.signal, true, () => stage(options));
 }

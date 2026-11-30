@@ -16,13 +16,14 @@ export interface ColdFileIdentity {
   device: string;
   inode: string;
   bytes: string;
+  mode: number;
   mtimeNs: string;
   ctimeNs: string;
 }
 
 export function fileIdentity(stat: BigIntStats): ColdFileIdentity {
   return {
-    device: String(stat.dev), inode: String(stat.ino), bytes: String(stat.size),
+    device: String(stat.dev), inode: String(stat.ino), bytes: String(stat.size), mode: Number(stat.mode & 0o777n),
     mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs),
   };
 }
@@ -290,8 +291,14 @@ export class ArchiveJournal {
   }
 }
 
-export async function localOperation<T>(signal: AbortSignal | undefined, restore: boolean, work: () => Promise<T>): Promise<T> {
+const activeJournals = new Set<string>();
+
+export async function journalOperation<T>(directory: string, signal: AbortSignal | undefined, restore: boolean,
+  work: () => Promise<T>): Promise<T> {
   signal?.throwIfAborted();
+  const key = resolve(directory);
+  if (activeJournals.has(key)) throw failure("uncertain", "Cold archive journal already has active work.");
+  activeJournals.add(key);
   try {
     return await work();
   } catch (error) {
@@ -302,5 +309,7 @@ export async function localOperation<T>(signal: AbortSignal | undefined, restore
       throw failure("capacity", "Working filesystem has insufficient restore headroom.");
     }
     throw failure("uncertain", "Cold operation could not establish local state.");
+  } finally {
+    activeJournals.delete(key);
   }
 }

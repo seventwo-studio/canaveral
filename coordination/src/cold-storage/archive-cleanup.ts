@@ -1,8 +1,10 @@
-import { coldStorageErrors, parseColdArchivePin } from "./contracts.ts";
+import { coldStorageErrors, parseColdArchivePin, parseColdStoreKey } from "./contracts.ts";
 import type { ColdArchivePin, ColdStore, ColdWorkBinding } from "./contracts.ts";
 import { ServiceError } from "../errors.ts";
-import { ArchiveJournal, archivePrefix, checkedBinding, deleteKey, failure, inStore, localOperation } from "./archive-io.ts";
+import { ArchiveJournal, archivePrefix, checkedBinding, deleteKey, failure, inStore, journalOperation } from "./archive-io.ts";
 import type { ColdArchiveBinding } from "./archive-io.ts";
+import { verifyColdSources } from "./archive-writer.ts";
+import type { ColdPinnedSource } from "./archive-writer.ts";
 
 interface CleanupOptions {
   binding: ColdWorkBinding;
@@ -60,10 +62,8 @@ function retire(journal: ArchiveJournal, options: CleanupOptions, manifestSha256
 }
 
 function prefixKey(prefix: string, key: string): boolean {
-  if (typeof key !== "string" || !key.startsWith(prefix)) return false;
-  const suffix = key.slice(prefix.length);
-  return suffix.length > 0 && suffix.split("/").every(part =>
-    part.length > 0 && part !== "." && part !== ".." && !/[\\\x00-\x1f\x7f]/.test(part));
+  try { return parseColdStoreKey(key).startsWith(prefix); }
+  catch { return false; }
 }
 
 async function walkKeys(store: ColdStore, binding: ColdWorkBinding, prefix: string, signal: AbortSignal | undefined,
@@ -84,10 +84,12 @@ async function walkKeys(store: ColdStore, binding: ColdWorkBinding, prefix: stri
 }
 
 async function sealKeys(store: ColdStore, binding: ColdWorkBinding, prefix: string, journal: ArchiveJournal,
-  signal?: AbortSignal): Promise<SealedKeys> {
+  signal: AbortSignal | undefined, previous?: SealedKeys): Promise<SealedKeys | undefined> {
   const manifestKey = prefix + "manifest.json";
-  const seal = { pages: 0, manifestPresent: false };
+  const seal = { pages: previous?.pages ?? 0, manifestPresent: false };
+  let found = false;
   await walkKeys(store, binding, prefix, signal, keys => {
+    if (keys.length) found = true;
     if (keys.includes(manifestKey)) seal.manifestPresent = true;
     const data = keys.filter(key => key !== manifestKey);
     if (!data.length) return;
@@ -97,33 +99,39 @@ async function sealKeys(store: ColdStore, binding: ColdWorkBinding, prefix: stri
     }
     journal.write(`delete-page-${seal.pages++}.json`, value);
   });
+  if (previous && !found) return undefined;
   journal.write("delete-keys.json", seal);
   return seal;
 }
 
 async function erase(store: ColdStore, binding: ColdWorkBinding, prefix: string, journal: ArchiveJournal,
   signal?: AbortSignal): Promise<void> {
-  const seal = journal.read<SealedKeys>("delete-keys.json") ?? await sealKeys(store, binding, prefix, journal, signal);
+  let seal = journal.read<SealedKeys>("delete-keys.json") ?? await sealKeys(store, binding, prefix, journal, signal);
   const manifestKey = prefix + "manifest.json";
-  if (!Number.isSafeInteger(seal.pages) || seal.pages < 0 || typeof seal.manifestPresent !== "boolean") {
+  if (!seal || !Number.isSafeInteger(seal.pages) || seal.pages < 0 || typeof seal.manifestPresent !== "boolean") {
     throw failure("uncertain", "Invalid cold archive deletion seal.");
   }
-  for (let index = 0; index < seal.pages; index++) {
-    const page = journal.read<{ keys: string[] }>(`delete-page-${index}.json`, MAX_PAGE_BYTES);
-    if (!page || !Array.isArray(page.keys) || page.keys.some(key => key === manifestKey || !prefixKey(prefix, key))) {
-      throw failure("uncertain", "Invalid page in cold archive deletion journal.");
+  // On replay, start from the first sealed page. Confirmed absences make old
+  // pages safe to replay. New rounds append pages before deleting their keys.
+  let index = 0;
+  for (let round = 0; round < 3; round++) {
+    for (; index < seal.pages; index++) {
+      const page = journal.read<{ keys: string[] }>(`delete-page-${index}.json`, MAX_PAGE_BYTES);
+      if (!page || !Array.isArray(page.keys) || page.keys.some(key => key === manifestKey || !prefixKey(prefix, key))) {
+        throw failure("uncertain", "Invalid page in cold archive deletion journal.");
+      }
+      for (const key of page.keys) await deleteKey(store, binding, key, signal);
     }
-    for (const key of page.keys) await deleteKey(store, binding, key, signal);
+    if (seal.manifestPresent) await deleteKey(store, binding, manifestKey, signal);
+    seal = await sealKeys(store, binding, prefix, journal, signal, seal);
+    if (!seal) return;
   }
-  if (seal.manifestPresent) await deleteKey(store, binding, manifestKey, signal);
-  let empty = true;
-  await walkKeys(store, binding, prefix, signal, keys => { if (keys.length) empty = false; });
-  if (!empty) throw failure("uncertain", "Cold archive namespace is not empty after sealed deletion.");
+  throw failure("uncertain", "Cold archive namespace is not empty after sealed deletion.");
 }
 
 /** Run only under an exclusive archive fence and a controller deletion directive. */
 export function deleteColdArchive(options: ColdDeleteOptions): Promise<ColdArchiveDeletion> {
-  return localOperation(options.signal, false, async () => {
+  return journalOperation(options.journalDirectory, options.signal, false, async () => {
     const { store, binding, signal } = options;
     const prefix = archivePrefix(binding);
     const { manifestSha256 } = parseColdArchivePin(options.pin, true);
@@ -139,7 +147,7 @@ export function deleteColdArchive(options: ColdDeleteOptions): Promise<ColdArchi
 
 /** Run after excluding the writer and verifying intact local custody. The host records fence release separately. */
 export function abortColdUpload(options: ColdUploadAbortOptions): Promise<ColdUploadDisposition> {
-  return localOperation(options.signal, false, async () => {
+  return journalOperation(options.journalDirectory, options.signal, false, async () => {
     const { store, binding, signal } = options;
     const prefix = archivePrefix(binding);
     const manifestSha256 = options.pin === null ? null : parseColdArchivePin(options.pin, true).manifestSha256;
@@ -150,11 +158,21 @@ export function abortColdUpload(options: ColdUploadAbortOptions): Promise<ColdUp
     let uploadDisposition: ColdUploadDisposition["uploadDisposition"] = "tombstoned";
     if (store && options.writesSettled) {
       try {
-        await erase(store, intent.binding, prefix, journal, signal);
-        uploadDisposition = "deleted";
+        const upload = journal.read<{ sources: ColdPinnedSource[] }>("upload.json", 64 * 1024 ** 2);
+        const completed = journal.read("uploaded.json");
+        if (upload) {
+          if (!Array.isArray(upload.sources) || !upload.sources.length) throw failure("uncertain", "Cold upload source pins are missing.");
+          await verifyColdSources(upload.sources, signal);
+        }
+        if (upload || !completed) {
+          await erase(store, intent.binding, prefix, journal, signal);
+          uploadDisposition = "deleted";
+        }
       } catch (error) {
         signal?.throwIfAborted();
-        if (!(error instanceof ServiceError) || error.code !== coldStorageErrors.unavailable.code) throw error;
+        if (!(error instanceof ServiceError) || ![coldStorageErrors.unavailable.code, coldStorageErrors.sourceLayout.code].some(
+          code => code === error.code,
+        )) throw error;
       }
     }
     const result = { uploadDisposition, prefix };
