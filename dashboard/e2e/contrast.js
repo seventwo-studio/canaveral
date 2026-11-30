@@ -1,9 +1,16 @@
-/** WCAG 2.2 AA text contrast for every visible text run on the page, measured against the
- * composited background behind it. Colours are resolved by the browser's own canvas, so any CSS
- * colour syntax (hex, oklch, color-mix) is measured as rendered. Text over images, terminal output
- * and inactive controls are outside the criterion and skipped. */
-export async function contrastFailures(page) {
-  return page.evaluate(measure, null);
+/** WCAG 2.2 AA contrast for the page as rendered. Colours are resolved by the browser's own canvas,
+ * so any CSS colour syntax (hex, oklch, color-mix) is measured as painted.
+ *
+ * Always checked: every visible text run (4.5:1, or 3:1 when large) and every placeholder (4.5:1)
+ * against the composited background behind it. With `nonText`, also the boundary of each input,
+ * select and textarea against the surface around it, and the indicator of each selected segment or
+ * radio option against its track (3:1, WCAG 1.4.11).
+ *
+ * Outside the criterion and skipped: text over images, inactive (disabled) controls, which WCAG
+ * exempts, and terminal output, whose colours the remote program chooses. Native checkboxes are
+ * drawn by the browser and are measured from pixels in the spec instead. */
+export async function contrastFailures(page, { nonText = false } = {}) {
+  return page.evaluate(measure, { nonText });
 }
 
 /** Contrast of a focused element's outline against the surface around it. */
@@ -11,7 +18,9 @@ export async function outlineContrast(locator) {
   return locator.evaluate(measure);
 }
 
-function measure(outlined) {
+function measure(target) {
+  const outlined = target instanceof Element ? target : null;
+  const nonText = !outlined && Boolean(target?.nonText);
   const context = document
     .createElement("canvas")
     .getContext("2d", { willReadFrequently: true });
@@ -103,6 +112,88 @@ function measure(outlined) {
         needed,
         colour: style.color,
         background: `rgb(${behind.slice(0, 3).map(Math.round).join(" ")})`,
+      });
+  }
+  const inactive = "[disabled], [aria-disabled=true], :disabled, [inert]";
+  const shown = (element) =>
+    element.checkVisibility({
+      visibilityProperty: true,
+      opacityProperty: true,
+    }) && !element.closest(inactive);
+  const label = (element) =>
+    element.getAttribute("aria-label") ||
+    element.getAttribute("placeholder") ||
+    element.textContent.trim().slice(0, 40) ||
+    element.outerHTML.slice(0, 60);
+  const fields =
+    "input:not([type=checkbox], [type=radio], [type=hidden], [type=file], [type=range]), textarea";
+  for (const element of document.querySelectorAll(fields)) {
+    if (!shown(element) || !element.placeholder || element.value) continue;
+    const behind = background(element);
+    if (!behind) continue;
+    const colour = rgba(getComputedStyle(element, "::placeholder").color);
+    const value = ratio(over(colour, behind), behind);
+    if (value + 0.005 < 4.5)
+      failures.push({
+        placeholder: element.placeholder,
+        ratio: Math.round(value * 100) / 100,
+        needed: 4.5,
+      });
+  }
+  if (!nonText) return failures;
+  // The visible edge of a control: its border where it has one, otherwise its fill, and any inset
+  // or outer box-shadow edge, whichever stands out most from the surface around it.
+  function edge(element, around) {
+    const style = getComputedStyle(element);
+    const candidates = [rgba(style.backgroundColor)];
+    if (parseFloat(style.borderTopWidth) > 0)
+      candidates.push(rgba(style.borderTopColor));
+    for (const match of style.boxShadow.matchAll(
+      /(rgba?|oklch|oklab|color|hsla?|lab|lch)\([^)]*\)/g,
+    ))
+      candidates.push(rgba(match[0]));
+    return Math.max(
+      ...candidates.map((colour) => ratio(over(colour, around), around)),
+    );
+  }
+  const controls = [
+    ...document.querySelectorAll(
+      fields + ", select, [data-slot=select-trigger], [data-slot=input-group]",
+    ),
+  ].filter((element) => !element.matches("[data-slot=input-group-control]"));
+  for (const element of controls) {
+    if (!shown(element)) continue;
+    // Radix keeps a visually hidden native select for form submission; it is not a control anyone sees.
+    const box = element.getBoundingClientRect();
+    if (
+      box.width < 8 ||
+      box.height < 8 ||
+      element.closest("[aria-hidden=true]")
+    )
+      continue;
+    const around = background(element.parentElement);
+    if (!around) continue;
+    const value = edge(element, around);
+    if (value + 0.005 < 3)
+      failures.push({
+        control: label(element),
+        ratio: Math.round(value * 100) / 100,
+        needed: 3,
+      });
+  }
+  const selected = document.querySelectorAll(
+    "[role=radiogroup] [role=radio][aria-checked=true], [data-slot=toggle-group] [data-state=on], [role=group] > [aria-pressed=true]",
+  );
+  for (const element of selected) {
+    if (!shown(element)) continue;
+    const track = background(element.parentElement);
+    if (!track) continue;
+    const value = edge(element, track);
+    if (value + 0.005 < 3)
+      failures.push({
+        selected: label(element),
+        ratio: Math.round(value * 100) / 100,
+        needed: 3,
       });
   }
   return failures;

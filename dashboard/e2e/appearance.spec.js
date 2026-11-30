@@ -59,20 +59,94 @@ const machines = [
   machine(5, "Apollo", "unrecognised"),
 ];
 
+const application = "9415f91b-569d-4d93-a09d-8f7f903a8463";
+const lease = "b7682a27-b32e-472a-8a4d-f54a98a6d962";
+const at = (seconds) => new Date(Date.now() + seconds * 1000).toISOString();
+const responses = {
+  hosts: () => ({ hosts }),
+  machines: () => ({ machines }),
+  templates: () => ({ templates: [template] }),
+  users: () => ({ users: [adminUser] }),
+  "auth/claim/info": () => ({
+    kind: "invite",
+    username: "casey",
+    expiresAt: Date.now() / 1000 + 3600,
+  }),
+  "admin/queue": () => ({
+    observedAt: at(0),
+    limit: 500,
+    waitingTotal: 1,
+    activeTotal: 1,
+    requests: [
+      {
+        id: "3d0c0a0e-6d3b-4d8a-9a51-0e6a3f0f6f11",
+        applicationId: application,
+        applicationName: "Build agent",
+        kind: "linux-lease",
+        position: 1,
+        reason: "capacity_unavailable",
+        priority: 0,
+        createdAt: at(-90),
+        deadline: null,
+        template: { id: "workspace", revision: "2", arch: "arm64" },
+        platform: "linux",
+      },
+    ],
+    leases: [],
+  }),
+  "admin/system": () => ({
+    applications: [],
+    requests: [],
+    jobs: [],
+    operations: [],
+    sessions: [],
+    leases: [
+      {
+        id: lease,
+        family: "linux",
+        applicationId: application,
+        state: "ready",
+        runtimeState: "running",
+        cleanup: "notRequested",
+        reservationHeld: true,
+      },
+    ],
+  }),
+  "admin/events/kinds": () => ({
+    kinds: [
+      {
+        kind: "lease.failed",
+        summary: "A lease failed.",
+        routine: false,
+        attention: true,
+      },
+    ],
+  }),
+  "admin/events": () => ({
+    events: [
+      {
+        sequence: 7,
+        at: at(-5),
+        kind: "lease.failed",
+        applicationId: application,
+        leaseId: lease,
+        data: { reason: "runtime_error" },
+      },
+    ],
+    cursor: 7,
+    more: false,
+    truncated: false,
+    oldestSequence: 1,
+    latestSequence: 7,
+  }),
+};
+
 async function fixtures(page, { signedIn = true } = {}) {
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.split("/api/v1/")[1];
     const json = ["auth/status", "auth/session"].includes(path)
       ? { setupRequired: false, ...(signedIn ? { user: adminUser } : {}) }
-      : path === "hosts"
-        ? { hosts }
-        : path === "machines"
-          ? { machines }
-          : path === "templates"
-            ? { templates: [template] }
-            : path === "users"
-              ? { users: [adminUser] }
-              : {};
+      : (responses[path]?.() ?? {});
     await route.fulfill({ json });
   });
 }
@@ -204,46 +278,64 @@ test("the sign-in and claim pages open in the stored appearance", async ({
   expect(await canvas(page)).toBe(DARK_CANVAS);
   await page.goto("/#claim=fixture-token");
   await page.reload();
+  await expect(
+    page.getByRole("heading", { name: "Choose your Canaveral password" }),
+  ).toBeVisible();
+  await expect(page.getByText("Account: casey")).toBeVisible();
+  await expect(page.getByLabel("New password")).toBeEnabled();
   expect(await isDark(page)).toBe(true);
   expect(await canvas(page)).toBe(DARK_CANVAS);
+  expect(await contrastFailures(page, { nonText: true })).toEqual([]);
 });
 
+/** Each page is measured only once its fixture content has rendered, never in a loading state. */
+const audited = [
+  ["admin", (page) => page.getByText("Mariner").first()],
+  ["machines", (page) => page.getByText("Voyager").first()],
+  ["account", (page) => page.getByRole("radiogroup", { name: "Appearance" })],
+  ["queue", (page) => page.getByText("Build agent").first()],
+  [
+    "system",
+    (page) => page.getByRole("button", { name: "Release lease" }).first(),
+  ],
+  ["activity", (page) => page.getByLabel("Needs attention only")],
+];
+
 for (const scheme of ["light", "dark"])
-  test(`text meets WCAG AA contrast and focus stays visible in ${scheme}`, async ({
+  test(`text, placeholders and focus meet WCAG AA in ${scheme}${scheme === "dark" ? ", with control boundaries and selection at 3:1" : ""}`, async ({
     page,
   }) => {
     test.setTimeout(60_000);
+    // Light keeps its original control boundaries (about 1.6:1) and tonal selected segment; they
+    // predate the dark appearance and are documented in the design guide, so non-text contrast is
+    // enforced for dark only.
+    const nonText = scheme === "dark";
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.emulateMedia({ colorScheme: scheme });
     await fixtures(page, { signedIn: false });
     await page.goto("/");
-    await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
-    const report = { login: await contrastFailures(page) };
+    await expect(page.getByLabel("Username")).toBeEditable();
+    const report = { login: await contrastFailures(page, { nonText }) };
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await fixtures(page);
-    for (const [hash, heading] of [
-      ["admin", "Overview"],
-      ["machines", "Machines"],
-      ["account", "Account"],
-      ["queue", "Queue"],
-      ["system", "System"],
-    ]) {
+    for (const [hash, loaded] of audited) {
       await page.goto("/#" + hash);
       await page.reload();
-      await expect(
-        page.getByRole("heading", { name: heading }).first(),
-      ).toBeVisible();
-      await page.waitForTimeout(300);
-      report[hash] = await contrastFailures(page);
+      await expect(loaded(page)).toBeVisible();
+      report[hash] = await contrastFailures(page, { nonText });
     }
+    await page.goto("/#machines");
+    await page.reload();
+    await page.getByRole("button", { name: "Create machine" }).first().click();
+    await expect(page.getByLabel("Machine name")).toBeVisible();
+    report.create = await contrastFailures(page, { nonText });
     expect(
       Object.fromEntries(
         Object.entries(report).filter(([, failures]) => failures.length),
       ),
     ).toEqual({});
+    await page.keyboard.press("Escape");
     // A keyboard-focused control's outline reaches 3:1 against the surface around it.
-    await page.goto("/#machines");
-    await page.reload();
     const create = page.getByRole("button", { name: "Create machine" }).first();
     await create.focus();
     await page.keyboard.press("Shift+Tab");
@@ -251,3 +343,62 @@ for (const scheme of ["light", "dark"])
     await expect(create).toHaveCSS("outline-width", "2px");
     expect(await outlineContrast(create)).toBeGreaterThanOrEqual(3);
   });
+
+test("the non-text audit fails dark controls drawn with the earlier, too quiet values", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await fixtures(page);
+  await page.goto("/#account");
+  await expect(
+    page.getByRole("radiogroup", { name: "Appearance" }),
+  ).toBeVisible();
+  expect(await contrastFailures(page, { nonText: true })).toEqual([]);
+  // Restore the values from before this fix, with transitions off so the probe reads them at once.
+  await page.evaluate(() => {
+    document.documentElement.setAttribute("data-appearance-switching", "");
+    document.documentElement.style.setProperty("--input", "#504d49");
+    document.documentElement.style.setProperty(
+      "--selected-edge",
+      "transparent",
+    );
+  });
+  const failures = await contrastFailures(page, { nonText: true });
+  expect(failures.some((failure) => failure.control)).toBe(true);
+  expect(failures.some((failure) => failure.selected === "System")).toBe(true);
+});
+
+test("a native checkbox stays distinguishable in dark", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await fixtures(page);
+  await page.goto("/#activity");
+  const box = page.getByLabel("Needs attention only");
+  await expect(box).toBeEnabled();
+  // The browser draws the checkbox, so measure its rendered pixels against the canvas.
+  const image = await box.screenshot({ animations: "disabled" });
+  const ratio = await page.evaluate(async (bytes) => {
+    const bitmap = await createImageBitmap(
+      new Blob([new Uint8Array(bytes)], { type: "image/png" }),
+    );
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext("2d");
+    context.drawImage(bitmap, 0, 0);
+    const { data } = context.getImageData(0, 0, bitmap.width, bitmap.height);
+    const luminance = (r, g, b) =>
+      [r, g, b]
+        .map((v) => {
+          v /= 255;
+          return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+        })
+        .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+    const page = luminance(21, 20, 19);
+    let best = 1;
+    for (let i = 0; i < data.length; i += 4) {
+      const value = luminance(data[i], data[i + 1], data[i + 2]);
+      const [high, low] = [value, page].sort((a, b) => b - a);
+      best = Math.max(best, (high + 0.05) / (low + 0.05));
+    }
+    return best;
+  }, Array.from(image));
+  expect(ratio).toBeGreaterThanOrEqual(3);
+});
