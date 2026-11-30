@@ -1115,3 +1115,49 @@ test("startup compacts fully acknowledged journals from before compaction was in
   assert.deepEqual(readRecord(join(dir, "state.json")).reports, []);
   assert.equal((readRecord(join(dir, "final-1.json")).tombstone as RecordValue).prefix, archivePrefix(f.base));
 });
+
+for (const deferred of [false, true]) {
+  test(deferred ? "release compaction preserves a deferred cleanup plan" : "release acknowledgement survives failed compaction", timeout, async t => {
+    const f = await fixture(t);
+    const dir = join(f.state, "cold-storage", f.base.machineId);
+    const priorDir = join(dir, "generation-1");
+    await mkdir(priorDir, { mode: 0o700, recursive: true });
+    const binding = { ...f.base, phase: "park-abort" as const, generation: 2, abortId: randomUUID() };
+    const receipt = { ...binding, state: "complete" as const, localStorageVerified: true, fenceReleased: true, uploadDisposition: "deleted" as const };
+    const released = { ...binding, state: "released" as const };
+    saveRecord(join(dir, "state.json"), { generation: 2, fenced: false, task: { ...binding, archive: null }, assignment: f.machine,
+      reports: [{ delivery: "accepted", report: receipt }, { report: released }],
+      ...(deferred ? { prune: { generations: [1] } } : {}) });
+    await f.restart();
+    await f.ready();
+
+    const write = ArchiveJournal.prototype.write;
+    if (!deferred) ArchiveJournal.prototype.write = function (name, value) {
+      if (name === "final-2.json") throw Object.assign(new Error("Fixture receipt write failed."), { code: "ENOSPC" });
+      return write.call(this, name, value);
+    };
+    try {
+      f.ack(released, [f.machine]);
+      await f.runner.poll();
+      const state = readRecord(join(dir, "state.json"));
+      assert.deepEqual((state.reports as RecordValue[]).at(-1), { delivery: "accepted", report: released });
+      assert.equal(f.runner.context(f.machine).folder, f.assignment);
+      assert.ok(!existsSync(join(dir, "final-2.json")));
+      if (deferred) assert.deepEqual(state.prune, { generations: [1] });
+      f.reply([f.machine]);
+      await f.runner.poll();
+      assert.deepEqual(f.sent?.reports, []);
+    } finally { ArchiveJournal.prototype.write = write; }
+
+    if (deferred) {
+      saveRecord(join(dir, "final-1.json"), { ...receipt, generation: 1 });
+      await f.runner.step();
+      assert.ok(!existsSync(priorDir));
+    } else {
+      await f.restart();
+      await f.ready();
+    }
+    assert.ok(existsSync(join(dir, "final-2.json")));
+    assert.deepEqual(readRecord(join(dir, "state.json")).reports, []);
+  });
+}

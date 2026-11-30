@@ -292,7 +292,7 @@ export class ColdHost {
     return records;
   }
 
-  private save(id: string, record: MachineJournal): boolean {
+  private save(id: string, record: MachineJournal, onFailure: "quarantine" | "defer" = "quarantine"): boolean {
     const records = this.journals();
     if (this.invalidRoot || this.invalidJournals.has(id)) return false;
     try {
@@ -301,7 +301,7 @@ export class ColdHost {
       records.set(id, record);
       return true;
     } catch {
-      this.quarantine(id);
+      if (onFailure === "quarantine") this.quarantine(id);
       return false;
     }
   }
@@ -316,7 +316,8 @@ export class ColdHost {
       try {
         const next = structuredClone(current);
         this.compact(id, next, release);
-        if (!next.prune || !this.save(id, next)) return;
+        if (!next.prune) return;
+        if (!this.save(id, next, "defer")) throw failure("uncertain", "Cold journal cleanup plan could not be saved.");
         this.pruneSettled(id, next);
         current = this.records?.get(id) ?? next;
       } catch {
@@ -350,7 +351,7 @@ export class ColdHost {
       for (const generation of plan.generations) rmSync(join(directory, `generation-${generation}`), { recursive: true, force: true });
       if (plan.archiveId) rmSync(join(directory, `archive-${plan.archiveId}`), { recursive: true, force: true });
       const { prune: _, ...next } = record;
-      this.save(id, next);
+      if (!this.save(id, next, "defer")) throw failure("uncertain", "Cold journal cleanup result could not be saved.");
     } catch { this.options.log("Cold storage journal cleanup was deferred."); }
   }
 
@@ -568,10 +569,9 @@ export class ColdHost {
               prior.report.state !== "complete" && prior.report.state !== "released") prior.delivery = "superseded";
         }
       }
-      try {
-        if (ack.status === "accepted" && evidence.report.state === "released") this.compact(item.machineId, record, evidence.report);
-        if (this.save(item.machineId, record)) this.pruneSettled(item.machineId, record);
-      } catch { this.options.log("Cold storage final receipt could not be compacted."); }
+      if (this.save(item.machineId, record) && ack.status === "accepted" && evidence.report.state === "released") {
+        this.recoverSettled(item.machineId, record);
+      }
     }
 
     if (extension?.tasks.rejected.length) {
@@ -623,7 +623,7 @@ export class ColdHost {
 
   step(limit: number): void {
     this.tick();
-    for (const [id, record] of this.journals()) if (record.prune) this.pruneSettled(id, record);
+    for (const [id, record] of this.journals()) if (record.prune) this.recoverSettled(id, record);
     for (const [id, directive] of this.directives) {
       if (this.active.size >= limit) break;
       if (this.active.has(id) || this.options.busy(id) || !this.authorized(id, directive)) continue;
