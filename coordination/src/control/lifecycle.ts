@@ -98,12 +98,12 @@ function requestIntent(store: SqliteStore, req: ControlRequest, action: "power-o
     const oldDeletion = db.prepare("SELECT * FROM machine_deletions WHERE id=?").get(requestId) as unknown as IntentRow | undefined;
     for (const old of [oldPower, oldDeletion]) if (old) visibleMachine(db, principal, old.machine);
     const machine = visibleMachine(db, principal, machineId);
-    requireNotCold(db, machineId);
     requireUnusedColdRequest(db, principal, requestId);
     const old = action === "power-off" ? oldPower : oldDeletion;
     const other = action === "power-off" ? oldDeletion : oldPower;
     if (other || (old && old.machine !== machineId)) throw new ServiceError("Request UUID already belongs to another lifecycle operation.", 409);
     if (old) return { id: old.id, machineId, state: old.state };
+    requireNotCold(db, machineId);
     if (deletion(db, machineId)) throw new ServiceError("A deletion intent already exists. Reuse its request ID.", 409);
     if (leaseOwned(db, machineId)) throw new ServiceError("Lease-owned machines use lease cleanup.", 409);
     requireNotPooled(db, machineId);

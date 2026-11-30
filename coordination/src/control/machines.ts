@@ -657,7 +657,7 @@ export class MachineStore implements ControlModule {
       if (table(db, "inference_jobs") && !this.hooks.some(h => h.heartbeatFields?.includes("inferenceReports"))) reportInferenceJobs(db, id, value.inferenceReports ?? {}, this.store.clock());
       db.prepare("UPDATE hosts SET offer=?,seen=? WHERE id=?").run(JSON.stringify(proposed), this.store.clock(), id);
       for (const hook of this.hooks) hook.afterHeartbeat?.(db, id, value);
-      const coldStorage = coldHeartbeat(db, id, !!host.enabled, value.coldStorage, this.store.clock());
+      const coldStorage = coldHeartbeat(db, id, value.coldStorage, this.store.clock());
       const machines = db.prepare("SELECT * FROM machines WHERE host=?").all(id).flatMap(row => {
         if (isDeleted(db, String(row.id))) return [];
         const fence = coldAssignment(db, id, String(row.id));

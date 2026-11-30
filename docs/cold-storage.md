@@ -618,7 +618,9 @@ controller transaction only. Abandonment accepts data loss and possible leaked
 storage. It proves no erasure and never authorizes purging or reusing the
 original storage if the host or store reappears. The host stops initiating
 effects when authority ends and retains its local fence for operator inspection.
-This machine-ending transaction applies to `loss:"host"` in any cold state.
+This machine-ending transaction applies to `loss:"host"` in any cold state,
+including while a release receipt is outstanding. The host must be offline.
+A fresh host lease refuses host-loss abandon with `conflict`.
 With `loss:"store"` it applies only in idle parked after removal completes
 or in deleting, where the archive was the only copy.
 
@@ -632,7 +634,9 @@ Accept that proof only for a matching `restore-delete` task carrying
 the request can still settle cleanup without a leak. On a matching receipt,
 clear the pin and archive charge and complete the abandon operation. Record
 the possibly leaked prefix for tombstoning. The host reports `released` as
-usual and the restored disk reservation stays held.
+usual and the restored disk reservation stays held. A later host-loss abandon
+supersedes a pending archive-only abandon, ending it as
+`{action:"abandon", phase:"abandon", state:"abandoned"}`.
 
 In parking, parked with removal pending, and restoring, refuse
 `loss:"store"` with `conflict`. Use the respective park or restore abort
@@ -643,7 +647,9 @@ first. Both aborts can run without the store.
 All retries use the original generation, IDs and namespace. Automatic retry
 uses bounded exponential backoff from 1 to 60 seconds for availability
 failures. A blocked phase requires operator remediation and positive
-reconciliation evidence before the same phase can resume. Retrying a POST
+reconciliation evidence before the same phase can resume. The host re-evaluates
+a blocked phase on restart, when its directive changes, and otherwise on a
+backoff from 1 to 60 minutes. Retrying a POST
 reads its accepted operation, with no reset or second intent. Abort and
 administrative abandonment are separate requests. An uncertain effect never
 authorizes erasure of the last verified copy.
@@ -828,15 +834,26 @@ responses, consistently with the error catalogue.
 The protocol and archive versions are separate gates, both initially 1.
 An updated controller returns `capability_unsupported` for an older host
 without negotiation. An older controller has no discovery route and returns
-its ordinary `not_found`. Updated CLI and SDK clients map that discovery
-response, or an unsupported discovery version, to `capability_unsupported`.
+its ordinary `not_found`. The updated CLI maps that discovery response, or an
+unsupported discovery version, to `capability_unsupported`. The application and
+lease consumer SDK is out of scope for version 1.
 The host never acts without controller negotiation and retains its local
 fence if the extension disappears. Do not downgrade either component while
 it has retained cold state. A legacy daemon cannot interpret cold generation
 journals and a legacy controller cannot protect their state or accounting.
-Restore or delete retained archives and settle every cold receipt before
-downgrading. A version upgrade must preserve unresolved state, journals and
-pins.
+Restore or delete every parked machine and settle every cold receipt before
+downgrading. On a controller database with the cold ledger, this query must
+return no rows:
+
+```sql
+SELECT machine, state, phase FROM cold_machines
+WHERE (state IS NOT NULL AND state <> 'retired')
+   OR phase IS NOT NULL OR awaiting_release <> 0 OR parked IS NOT NULL;
+```
+
+Permanent cold deletions and machine-ending abandonments also retain ordinary
+deletion tombstones for older controllers. A version upgrade must preserve
+unresolved state, journals and pins.
 
 Once a format ships, later readers must read every shipped version and test
 against a committed complete fixture archive for each version. The current

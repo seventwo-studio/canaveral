@@ -246,8 +246,8 @@ export class ImagesController {
         const owner = db.prepare("SELECT owner FROM machines WHERE id=?").get(mid);
         if (!owner || (principal && !owns(principal, owner.owner))) throw new ServiceError("Unknown machine.", 404);
       }
-      requireNotCold(db, machineId);
       if (old) { if (!same(JSON.parse(old.request), intent)) throw new ServiceError("Capture ID belongs to another specification."); return taskView(old); }
+      requireNotCold(db, machineId);
       const machine = db.prepare("SELECT * FROM machines WHERE id=?").get(machineId)!;
       requireHostAdmission(db, String(machine.host));
       this.online(db, String(machine.host));

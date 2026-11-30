@@ -425,7 +425,7 @@ function triggerDefinitions(has: (table: string) => boolean): TriggerDefinition[
       emit({ kind: "'machine.power_off_requested'", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine", data: { requestId: "NEW.id", state: "NEW.state" } })] },
     { name: "machine_power_off_changed", table: "machine_power_offs", requires: ["machines"], timing: "AFTER UPDATE OF state", when: "OLD.state IS NOT NEW.state", body: [
       emit({ kind: "'machine.power_off'", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine", data: { requestId: "NEW.id", state: "NEW.state", previous: "OLD.state" } })] },
-    { name: "machine_deletion_requested", table: "machine_deletions", requires: ["machines"], timing: "AFTER INSERT", body: [
+    { name: "machine_deletion_requested", table: "machine_deletions", requires: ["machines"], timing: "AFTER INSERT", when: "NEW.state <> 'complete'", body: [
       emit({ kind: "'machine.deletion_requested'", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine", data: { requestId: "NEW.id", state: "NEW.state" } })] },
     { name: "machine_deletion_changed", table: "machine_deletions", requires: ["machines"], timing: "AFTER UPDATE OF state", when: "OLD.state IS NOT NEW.state AND NEW.state IN ('blocked','complete')", body: [
       emit({ kind: "CASE NEW.state WHEN 'complete' THEN 'machine.deleted' ELSE 'machine.deletion_blocked' END", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine",

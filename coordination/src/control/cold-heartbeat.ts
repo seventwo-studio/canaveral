@@ -6,7 +6,7 @@ import { applyColdReport, blockRejectedColdReport, coldBindingMatches, coldWorkB
 import { coldMachine, coldIdentity, coldParked } from "./cold-ledger.ts";
 import type { ColdMachineRow } from "./cold-ledger.ts";
 
-export function coldHeartbeat(db: DatabaseSync, host: string, enabled: boolean, raw: unknown, now: number): ColdControllerHeartbeat | undefined {
+export function coldHeartbeat(db: DatabaseSync, host: string, raw: unknown, now: number): ColdControllerHeartbeat | undefined {
   const reply: ColdControllerHeartbeat = { protocolVersion: COLD_STORAGE_VERSION, tasks: [], acknowledged: [] };
   const previous = db.prepare("SELECT cursor FROM cold_host_protocol WHERE host=?").get(host);
   let extension;
@@ -42,8 +42,8 @@ export function coldHeartbeat(db: DatabaseSync, host: string, enabled: boolean, 
   reply.acknowledged.sort((a, b) => a.reportIndex - b.reportIndex);
   const rows = db.prepare(`SELECT * FROM cold_machines WHERE host=? AND phase IS NOT NULL AND awaiting_release=0 AND state!='retired'
     AND (phase IN ('park-abort','restore-abort') OR abandon IS NOT NULL OR (?=1 AND store=?))
-    ORDER BY machine<=?,machine LIMIT ?`).all(host, Number(enabled && !!cap?.ready), cap?.storeId ?? null, previous!.cursor!, COLD_HEARTBEAT_BATCH) as unknown as ColdMachineRow[];
-  for (const row of enabled ? rows : []) {
+    ORDER BY machine<=?,machine LIMIT ?`).all(host, Number(!!cap?.ready), cap?.storeId ?? null, previous!.cursor!, COLD_HEARTBEAT_BATCH) as unknown as ColdMachineRow[];
+  for (const row of rows) {
     const phase = row.phase!, base = { ...coldWorkBinding(row), phase };
     const archive = coldParked(row)?.archive ?? null;
     const task = parseColdWorkTask(phase === "park-upload" ? { ...base, formatVersion: 1, machine: coldIdentity(row) }

@@ -29,7 +29,7 @@ const phases = {
 const unsupported = () => new ServiceError("Cold storage is unsupported for this machine or host.", 409, { code: "capability_unsupported" });
 const conflict = () => new ServiceError("Cold storage operation conflicts with current state.", 409);
 const hostLimitReached = (db: DatabaseSync, host: string) => Number(db.prepare(
-  "SELECT COUNT(*) AS n FROM cold_machines WHERE host=? AND phase IS NOT NULL",
+  "SELECT COUNT(*) AS n FROM cold_machines WHERE host=? AND phase IS NOT NULL AND state!='retired'",
 ).get(host)!.n) >= COLD_HEARTBEAT_BATCH;
 const missing = () => new ServiceError("Unknown cold storage request.", 404);
 function coldError(detail: string, error: typeof coldStorageErrors.unavailable | typeof coldStorageErrors.capacity | typeof coldStorageErrors.abortTooLate | typeof coldStorageErrors.assignment): never {
@@ -160,7 +160,7 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
   }
   if (isDeleted(db, machineId)) throw missing();
   const hostId = String(machine.host), phase = phases[action], cold = coldMachine(db, machineId);
-  if (cold?.awaiting_release) throw conflict();
+  if (cold?.awaiting_release && abandon?.loss !== "host") throw conflict();
   const currentPin = cold && coldParked(cold);
   const original = abort && coldOperation(db, abort.operationId);
   if (abort) {
@@ -172,6 +172,10 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
 
   if (abandon) {
     if (!cold?.state) throw conflict();
+    if (abandon.loss === "host") {
+      const host = db.prepare("SELECT seen FROM hosts WHERE id=?").get(hostId);
+      if (host && store.store.clock() - Number(host.seen) < store.leaseSeconds) throw conflict();
+    }
     if (abandon.loss === "store") {
       if (cold.abandon) throw conflict();
       if (cold.phase === "restore-delete" && cold.state === "stopped" && currentPin) {
@@ -186,6 +190,7 @@ function admit(store: MachineStore, db: DatabaseSync, req: ControlRequest, machi
     const active = db.prepare("SELECT id,phase FROM cold_operations WHERE machine=? AND state IN ('pending','retrying','blocked')").all(machineId);
     for (const op of active) updateOperation(db, String(op.id), op.phase as ColdWorkPhase, "abandoned");
     db.prepare("UPDATE cold_machines SET state='retired',phase=NULL,awaiting_release=0,parked=NULL WHERE machine=?").run(machineId);
+    recordPermanentDeletion(db, input.id, machineId, store.store.clock());
     insertOperation("complete", { ...details, loss: abandon.loss, hostReceipt: false, possibleLocalStorage });
   } else if (abort) {
     const cutoff = action === "park-abort" ? original?.phase === "park-remove" && original.state === "complete" : original?.phase === "restore-delete";
@@ -278,6 +283,11 @@ function knownProof(report: ColdWorkReport): string {
   ]);
 }
 
+/** Older controllers recognize only the ordinary permanent deletion tombstone. */
+function recordPermanentDeletion(db: DatabaseSync, id: string, machine: string, now: number): void {
+  db.prepare("INSERT INTO machine_deletions (id,machine,state,created) VALUES (?,?,'complete',?)").run(id, machine, now);
+}
+
 export function applyColdReport(db: DatabaseSync, host: string, report: ColdWorkReport, now: number): boolean {
   if (report.hostId !== host) return false;
   const proof = knownProof(report);
@@ -301,8 +311,10 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
     row.phase === "park-abort" && report.phase === "park-remove" && row.remove_delivered ||
     row.phase === "restore-abort" && report.phase === "restore-publish" && row.publish_issued
   );
-  const cleanupRace = row.abandon && row.cleanup_delivered && report.phase === "restore-delete" &&
-    report.state === "complete" && report.archiveDeleted === true;
+  const cleanupReissue = row.abandon && row.cleanup_delivered && report.phase === "restore-delete" &&
+    row.phase === report.phase && !row.issued;
+  if (cleanupReissue && (report.state === "retrying" || report.state === "blocked")) return true;
+  const cleanupRace = cleanupReissue && report.state === "complete" && report.archiveDeleted === true;
   if (!raced && (row.phase !== report.phase || (!row.issued && !cleanupRace))) return false;
   if (report.state !== "complete") {
     if ((report.phase === "park-abort" || report.phase === "restore-abort") && report.code === coldStorageErrors.abortTooLate.code) {
@@ -313,7 +325,9 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
       db.prepare("UPDATE cold_machines SET phase=?,issued=?,abort=NULL WHERE machine=?")
         .run(resume, report.phase === "park-abort" ? row.remove_delivered : row.publish_issued, row.machine);
       updateOperation(db, row.request, resume, "pending");
-    } else updateOperation(db, operation, report.phase, report.state, report.code);
+    } else if (report.state !== "retrying" || coldOperation(db, operation)?.state !== "blocked") {
+      updateOperation(db, operation, report.phase, report.state, report.code);
+    }
     return true;
   }
   const parked = coldParked(row);
@@ -362,6 +376,7 @@ export function applyColdReport(db: DatabaseSync, host: string, report: ColdWork
       updateOperation(db, row.request, report.phase, "complete");
       break;
     case "parked-delete":
+      recordPermanentDeletion(db, row.request, row.machine, now);
       advance("retired", report.phase, null, true);
       updateOperation(db, operation, report.phase, "complete");
       break;

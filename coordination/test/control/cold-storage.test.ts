@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import type { TestContext } from "node:test";
 import { CapacityLedger } from "../../src/capacity.ts";
 import type { ColdArchivePin, ColdControllerHeartbeat, ColdWorkTask } from "../../src/cold-storage/contracts.ts";
@@ -13,10 +14,12 @@ import { MachineStore } from "../../src/control/machines.ts";
 import { createModule as lifecycle } from "../../src/control/lifecycle.ts";
 import { createModule as images } from "../../src/control/images.ts";
 import { createModule as inference } from "../../src/control/inference.ts";
-import { InfrastructureStore } from "../../src/control/infrastructure.ts";
+import { createModule as devices } from "../../src/control/devices.ts";
+import { createModule as upkeep } from "../../src/control/upkeep.ts";
+import { InfrastructureStore, consolidateLocalRuntimes } from "../../src/control/infrastructure.ts";
 import { Observability } from "../../src/control/observability.ts";
 import { OwnerDisplaySessions } from "../../src/control/display-sessions.ts";
-import { normalizeTemplate } from "../../src/control/templates.ts";
+import { legacyDigest, normalizeTemplate } from "../../src/control/templates.ts";
 import type { ControlRequest, Principal } from "../../src/control/contracts.ts";
 import { ServiceError } from "../../src/errors.ts";
 import { assignmentFingerprint } from "../../src/providers/apple.ts";
@@ -39,26 +42,37 @@ const removed = { ...digest, storageRemoved: true };
 const published = { ...digest, storagePublished: true, executionStopped: true };
 const erased = { ...digest, archiveDeleted: true };
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, legacy = false) {
   const dir = mkdtempSync(join(tmpdir(), "canaveral-cold-controller-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   let now = 1000;
   const store = new SqliteStore(join(dir, "controller.sqlite"), () => now);
   const options = { adminToken: "a".repeat(43), enrollmentToken: "e".repeat(43), controllerId: randomUUID() };
   const host = randomUUID(), storeId = randomUUID(), credential = "h".repeat(43), owner = user(), stranger = user();
-  let machines = new MachineStore(store, options);
+  const legacyId = randomUUID();
   const capacity = { cpu: 8, memoryMiB: 8192, diskGiB: 25 };
   const template = normalizeTemplate({ id: "linux", revision: "1", os: "linux", arch: "arm64", mode: "headless", minimum: size });
   const offer = { provider: "apple", name: "Fixture", capacity, templates: [template] };
+  if (legacy) store.transaction(db => {
+    db.exec(`
+    CREATE TABLE hosts (id TEXT PRIMARY KEY,credential TEXT NOT NULL,offer TEXT NOT NULL,seen REAL NOT NULL,enabled INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE machines (id TEXT PRIMARY KEY,request TEXT NOT NULL,host TEXT NOT NULL,template TEXT NOT NULL,desired TEXT NOT NULL,observed TEXT NOT NULL,detail TEXT NOT NULL,updated REAL NOT NULL);
+    CREATE TABLE machine_deletions (id TEXT PRIMARY KEY,machine TEXT NOT NULL UNIQUE,state TEXT NOT NULL,created REAL NOT NULL);
+    `);
+    db.prepare("INSERT INTO hosts VALUES (?,?,?,?,1)").run(host, legacyDigest(credential), JSON.stringify(offer), now);
+    db.prepare("INSERT INTO machines VALUES (?,?,?,?,'stopped','stopped','',?)").run(
+      legacyId, JSON.stringify({ id: legacyId, name: "Legacy VM", resources: size }), host, JSON.stringify(template), now);
+  });
+  let machines = new MachineStore(store, options);
   machines.enroll({ id: host, credential, offer }, options.enrollmentToken);
   const infrastructure = new InfrastructureStore(store), ledger = new CapacityLedger(store);
-  const modules = [lifecycle(store, options), images(store, options), inference(store, options),
+  const modules = [lifecycle(store, options), images(store, options), inference(store, options), devices(store, options), upkeep(store, options),
     new OwnerDisplaySessions(store, machines, () => owner), new OwnerDisplaySessions(store, machines, () => owner, true),
     new Observability(store, options, new ConsumerIdentities(store))];
-  function route(path: string, method: "GET" | "POST" = "GET", body = {}, principal = owner) {
+  function route(path: string, method: "GET" | "POST" = "GET", body = {}, principal = owner, token = "fixture") {
     const [pathname, query] = path.split("?");
     const req: ControlRequest = { method, path: pathname!, parts: pathname!.split("/").filter(Boolean),
-      body, query: new URLSearchParams(query), token: "fixture", principal: () => principal };
+      body, query: new URLSearchParams(query), token, principal: () => principal };
     for (const module of [machines, ...modules]) {
       const result = module.handle(req);
       if (result) { assert.ok(!("then" in result)); return result.body; }
@@ -71,8 +85,9 @@ function fixture(t: TestContext) {
       VALUES (?,?,?,?,'stopped','stopped','',?,?,?)`).run(id, JSON.stringify(request), host, JSON.stringify(template), now, ownerId, JSON.stringify(request)));
     return id;
   }
-  function beat(reports: unknown[] = [], cap: "ready" | "down" | "legacy" | "malformed" = "ready", ordinary = {}) {
-    const reply = machines.heartbeat(host, credential, {
+  function beat(reports: unknown[] = [], cap: "ready" | "down" | "legacy" | "malformed" = "ready", ordinary = {}, hostId = host, extras = {}) {
+    const reply = machines.heartbeat(hostId, credential, {
+      ...extras,
       offer, reports: ordinary, ...(cap === "legacy" ? {} : { coldStorage: cap === "malformed" ? {} : {
         protocolVersion: 1, capability: { protocolVersion: 1, storeId, ready: cap === "ready" }, reports,
       } }),
@@ -108,7 +123,8 @@ function fixture(t: TestContext) {
     return intent;
   }
   beat([], "legacy");
-  return { store, host, owner, stranger, route, beat, task, add, post, status, detail, events, park, reserved, archiveBytes,
+  return { store, legacyId, host, owner, stranger, route, beat, task, add, post, status, detail, events, park, reserved, archiveBytes, options, offer, credential,
+    addHost: (id: string) => machines.enroll({ id, credential, offer }, options.enrollmentToken),
     tick: (seconds: number) => { now += seconds; },
     restart: () => { machines = new MachineStore(new SqliteStore(store.path, () => now), options); },
   };
@@ -269,7 +285,6 @@ for (const disposition of ["deleted", "tombstoned"] as const) test(`park abort w
   assert.equal(f.status(machine, abort.id).state, "complete");
   assert.equal(f.archiveBytes(), 0);
   refusal(() => f.post(machine, "park"), "conflict");
-  refusal(() => f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "host" }, operator), "conflict");
   assert.equal(f.store.read(db => db.prepare("SELECT count(*) AS n FROM cold_leaks").get()?.n), disposition === "tombstoned" ? 1 : 0);
   assert.deepEqual(f.beat([receipt(task, {}, "released")], "down").coldStorage.acknowledged, accepted);
   assert.equal(f.detail(machine).coldStorage, undefined);
@@ -440,9 +455,322 @@ test("host loss supersedes an archive-only abandon without claiming a host recei
   f.post(machine, "restore");
   f.beat([receipt(f.task(f.beat(), "restore-publish"), published)], "down");
   const pending = f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "store" }, operator);
+  f.tick(31);
   const ended = f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss: "host" }, operator);
   assert.equal(f.status(machine, pending.id).state, "abandoned");
   assert.equal(ended.state, "complete");
   assert.equal(f.events().find(event => event.requestId === ended.id).data.hostReceipt, false);
   assert.equal(f.reserved().diskGiB, 0);
+});
+
+const stale = [{ reportIndex: 0, status: "rejected", code: "cold_report_stale" }];
+const abandon = (f: ReturnType<typeof fixture>, machine: string, loss: "host" | "store") =>
+  f.post(machine, "abandon", { id: randomUUID(), confirmMachineId: machine, loss }, operator);
+
+function legacyTombstone(f: ReturnType<typeof fixture>, machine: string, id: string) {
+  // This is the permanent-delete predicate read by the previous controller.
+  assert.equal(f.store.read(db => db.prepare("SELECT id FROM machine_deletions WHERE machine=? AND state='complete'").get(machine)?.id), id);
+}
+
+for (const phase of ["park-abort", "restore-abort", "restore-delete"] as const) test(`offline host loss while awaiting ${phase} release`, t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  let ending: ColdWorkTask;
+  if (phase === "park-abort") {
+    const park = f.post(machine, "park");
+    f.task(f.beat(), "park-upload");
+    f.post(machine, "park-abort", { id: randomUUID(), operationId: park.id });
+    ending = f.task(f.beat(), phase);
+    f.beat([receipt(ending, { localStorageVerified: true, fenceReleased: true, uploadDisposition: "deleted" })]);
+  } else {
+    f.park(machine);
+    const restore = f.post(machine, "restore"), publish = f.task(f.beat(), "restore-publish");
+    if (phase === "restore-abort") {
+      f.post(machine, phase, { id: randomUUID(), operationId: restore.id });
+      ending = f.task(f.beat(), phase);
+      f.beat([receipt(ending, { ...digest, stagingRemoved: true, nothingPublished: true })]);
+    } else {
+      ending = f.task(f.beat([receipt(publish, published)]), phase);
+      f.beat([receipt(ending, erased)]);
+    }
+  }
+  refusal(() => abandon(f, machine, "host"), "conflict");
+  refusal(() => abandon(f, machine, "store"), "conflict");
+  refusal(() => f.route(`/v1/machines/${machine}/desired`, "POST", { state: "running" }), "conflict");
+  f.tick(31);
+  const op = abandon(f, machine, "host");
+  assert.equal(op.state, "complete");
+  legacyTombstone(f, machine, op.id);
+  assert.equal(f.reserved().diskGiB, 0);
+  assert.deepEqual(f.beat([receipt(ending, {}, "released")]).coldStorage.acknowledged, stale);
+});
+
+for (const [phase, loss] of [["parking", "host"], ["deleting", "host"], ["deleting", "store"]] as const) test(`abandon ${phase} after ${loss} loss`, t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  if (phase === "deleting") f.park(machine);
+  const op = f.post(machine, phase === "parking" ? "park" : "delete");
+  if (loss === "host") {
+    f.route(`/v1/hosts/${f.host}/accepting`, "POST", { enabled: false }, operator);
+    refusal(() => abandon(f, machine, "host"), "conflict");
+    f.tick(31);
+  }
+  const ended = abandon(f, machine, loss);
+  assert.equal(f.status(machine, op.id).state, "abandoned");
+  legacyTombstone(f, machine, ended.id);
+  assert.equal(f.archiveBytes(), 0);
+});
+
+test("disabled hosts keep receiving admitted cold work", t => {
+  const f = fixture(t), machine = f.add(), idle = f.add();
+  f.beat();
+  const op = f.post(machine, "park");
+  f.route(`/v1/hosts/${f.host}/accepting`, "POST", { enabled: false }, operator);
+  assert.equal(f.detail(idle).capabilities.park, false);
+  refusal(() => f.post(idle, "park"), "host_draining");
+  f.task(f.beat(), "park-upload");
+  f.post(machine, "park-abort", { id: randomUUID(), operationId: op.id });
+  f.task(f.beat([], "down"), "park-abort");
+});
+
+test("blocked progress resists retry replays and acknowledges old cleanup progress during abandonment", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  const park = f.post(machine, "park"), upload = f.task(f.beat(), "park-upload");
+  const retry = receipt(upload, { code: "cold_storage_unavailable" }, "retrying");
+  const blocked = receipt(upload, { code: "cold_archive_integrity" }, "blocked");
+  f.beat([retry]); f.beat([blocked]);
+  const events = f.events();
+  assert.deepEqual(f.beat([retry]).coldStorage.acknowledged, accepted);
+  assert.equal(f.status(machine, park.id).code, "cold_archive_integrity");
+  assert.deepEqual(f.events(), events);
+  f.beat([receipt(upload, { code: "cold_assignment_mismatch" }, "blocked")]);
+  assert.equal(f.status(machine, park.id).code, "cold_assignment_mismatch");
+  f.beat([receipt(f.task(f.beat([receipt(upload, uploaded)]), "park-remove"), removed)]);
+  const restore = f.post(machine, "restore"), publish = f.task(f.beat(), "restore-publish");
+  const cleanup = f.task(f.beat([receipt(publish, published)]), "restore-delete");
+  abandon(f, machine, "store");
+  const before = f.events();
+  assert.deepEqual(f.beat([receipt(cleanup, { code: "cold_archive_integrity" }, "blocked")]).coldStorage.acknowledged, accepted);
+  assert.equal(f.status(machine, restore.id).state, "pending");
+  assert.deepEqual(f.events(), before);
+});
+
+test("receipt bindings protect disk, pins, and the active phase", t => {
+  const f = fixture(t), machine = f.add(), foreign = randomUUID();
+  f.addHost(foreign);
+  f.beat(); f.beat([], "legacy", {}, foreign);
+  const park = f.post(machine, "park"), upload = f.task(f.beat(), "park-upload");
+  assert.deepEqual(f.beat([receipt(upload, uploaded)], "ready", {}, foreign).coldStorage.acknowledged, stale);
+  assert.equal(f.status(machine, park.id).state, "pending");
+  for (const binding of [{ storeId: randomUUID() }]) {
+    const reply = f.beat([receipt(upload, { ...uploaded, ...binding })]);
+    assert.equal(reply.coldStorage.acknowledged[0]?.status, "rejected");
+    assert.equal(f.archiveBytes(), 0);
+  }
+  const remove = f.task(f.beat([receipt(upload, uploaded)]), "park-remove");
+  assert.deepEqual(f.beat([receipt(upload, { ...uploaded, archive: { ...archive, archiveBytes: 301 } })]).coldStorage.acknowledged, stale);
+  assert.equal(f.status(machine, park.id).state, "pending");
+  f.beat([receipt(remove, removed)]);
+  const restore = f.post(machine, "restore"), publish = f.task(f.beat(), "restore-publish");
+  assert.deepEqual(f.beat([receipt(publish, { ...published, archiveId: randomUUID() })]).coldStorage.acknowledged, stale);
+  const wrongDigest = { manifestSha256: "b".repeat(64) };
+  assert.deepEqual(f.beat([receipt(publish, { ...published, ...wrongDigest })]).coldStorage.acknowledged, stale);
+  assert.equal(f.detail(machine).coldStorage.state, "restoring");
+  f.post(machine, "restore-abort", { id: randomUUID(), operationId: restore.id });
+  const abort = f.task(f.beat(), "restore-abort");
+  const proof = { ...digest, stagingRemoved: true, nothingPublished: true };
+  assert.deepEqual(f.beat([receipt(abort, { ...proof, abortId: randomUUID() })]).coldStorage.acknowledged, stale);
+  assert.equal(f.reserved().diskGiB, 10);
+  f.beat([receipt(abort, proof)]);
+  f.beat([receipt(abort, {}, "released")]);
+  const deletion = f.post(machine, "delete"), work = f.task(f.beat(), "parked-delete");
+  assert.deepEqual(f.beat([receipt(work, { ...erased, ...wrongDigest })]).coldStorage.acknowledged, stale);
+  assert.equal(f.detail(machine).coldStorage.state, "deleting");
+  assert.equal(f.archiveBytes(), archive.archiveBytes);
+  f.beat([receipt(work, erased)]);
+  legacyTombstone(f, machine, deletion.id);
+});
+
+test("cleanup proof must match a delivered ordinary or abandoned archive directive", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat(); f.park(machine);
+  f.post(machine, "restore");
+  const publish = f.task(f.beat(), "restore-publish");
+  f.beat([receipt(publish, published)], "down");
+  const madeUpCleanup = { ...receipt(publish, erased), phase: "restore-delete" };
+  assert.deepEqual(f.beat([madeUpCleanup], "down").coldStorage.acknowledged, stale);
+  const cleanup = f.task(f.beat(), "restore-delete");
+  assert.deepEqual(f.beat([receipt(cleanup, { ...digest, archiveTombstoned: true })]).coldStorage.acknowledged, stale);
+  assert.equal(f.archiveBytes(), archive.archiveBytes);
+  assert.deepEqual(f.beat([receipt(cleanup, erased)]).coldStorage.acknowledged, accepted);
+  assert.equal(f.store.read(db => db.prepare("SELECT id FROM machine_deletions WHERE machine=?").get(machine)), undefined);
+});
+
+test("two controllers racing restore admission reserve one disk and one request", async t => {
+  const f = fixture(t), machine = f.add();
+  f.beat(); f.park(machine);
+  const ids = [randomUUID(), randomUUID()];
+  const workerSource = `
+    const { parentPort, workerData: d } = require("node:worker_threads");
+    async function run() {
+      const { MachineStore } = await import(d.machines);
+      const { SqliteStore } = await import(d.sqlite);
+      const machines = new MachineStore(new SqliteStore(d.path, () => 1000), d.options);
+      const path = "/v1/machines/" + d.machine + "/cold-storage/restore";
+      parentPort.postMessage("ready");
+      parentPort.once("message", () => {
+        try {
+          const result = machines.handle({ method: "POST", path, parts: path.split("/").filter(Boolean),
+            body: { id: d.id }, query: new URLSearchParams(), token: "fixture", principal: () => d.owner });
+          parentPort.postMessage(result.body);
+        } catch (error) { parentPort.postMessage({ code: error.code }); }
+      });
+    }
+    run().catch(error => { throw error; });
+  `;
+  const workers = ids.map(id => new Worker(workerSource, { eval: true, workerData: {
+    id, machine, path: f.store.path, options: f.options, owner: f.owner,
+    machines: new URL("../../src/control/machines.js", import.meta.url).href,
+    sqlite: new URL("../../src/sqlite.js", import.meta.url).href,
+  } }));
+  t.after(() => Promise.all(workers.map(worker => worker.terminate())).then(() => undefined));
+  const results = await new Promise<Array<{ id?: string; state?: string; code?: string }>>((resolve, reject) => {
+    let ready = 0;
+    const replies: Array<{ id?: string; state?: string; code?: string }> = [];
+    for (const worker of workers) {
+      worker.on("error", reject);
+      worker.on("message", value => {
+        if (value === "ready") {
+          if (++ready === workers.length) for (const peer of workers) peer.postMessage("restore");
+        } else {
+          replies.push(value);
+          if (replies.length === workers.length) resolve(replies);
+        }
+      });
+    }
+  });
+  assert.equal(results.filter(result => result.code === "conflict").length, 1);
+  const id = results.find(result => result.state === "pending")?.id;
+  assert.ok(id);
+  assert.equal(f.post(machine, "restore", { id }).id, id);
+  assert.equal(f.events().filter(event => event.data.action === "restore").length, 1);
+  assert.equal(f.reserved().diskGiB, size.diskGiB);
+  assert.equal(f.beat().coldStorage.tasks.filter(task => task.phase === "restore-publish").length, 1);
+});
+
+test("cold request scopes and identities follow machine ownership and share lifecycle UUIDs", t => {
+  const f = fixture(t), first = f.add(), second = f.add(), foreign = f.add(f.stranger.user!.id);
+  f.beat();
+  const readOnly = { ...f.owner, scopes: ["machines:read"] };
+  refusal(() => f.post(first, "park", { id: randomUUID() }, readOnly), "forbidden", 403);
+  const power = { id: randomUUID() }, deletion = { id: randomUUID() };
+  f.route(`/v1/machines/${second}/power-off`, "POST", power);
+  f.route(`/v1/machines/${foreign}/delete`, "POST", deletion, f.stranger);
+  refusal(() => f.post(first, "park", power), "conflict");
+  refusal(() => f.post(first, "park", deletion), "not_found", 404);
+  const park = f.post(first, "park");
+  assert.equal(f.status(first, park.id, readOnly).state, "pending");
+  refusal(() => f.post(second, "park-abort", { id: randomUUID(), operationId: park.id }), "conflict");
+  refusal(() => f.post(foreign, "park-abort", { id: randomUUID(), operationId: park.id }, f.stranger), "not_found", 404);
+});
+
+test("older ordinary receipts replay while parked and new device or preparation work is fenced", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  const power = { id: randomUUID() }, powerPath = `/v1/machines/${machine}/power-off`;
+  f.route(powerPath, "POST", power);
+  f.beat([], "ready", { [machine]: { state: "stopped", powerOffId: power.id } });
+  const powerReceipt = f.route(powerPath, "POST", power);
+  const capture = { id: randomUUID(), machineId: machine, name: "Before park" };
+  f.route("/v1/images/captures", "POST", capture, operator);
+  const preparationKey = "p".repeat(43);
+  f.store.transaction(db => {
+    db.prepare("UPDATE image_tasks SET state='failed',reserved_disk=0 WHERE id=?").run(capture.id);
+    db.prepare("UPDATE machines SET preparation_hash=? WHERE id=?").run(legacyDigest(preparationKey), machine);
+  });
+  const captureReceipt = f.route("/v1/images/captures", "POST", capture, operator);
+  f.park(machine);
+  assert.deepEqual(f.route(powerPath, "POST", power), powerReceipt);
+  assert.deepEqual(f.route("/v1/images/captures", "POST", capture, operator), captureReceipt);
+  refusal(() => f.route(`/v1/machines/${machine}/operations`, "POST", { id: randomUUID(), action: "screenshot", arguments: {} }), "conflict");
+  refusal(() => f.route(`/v1/machines/${machine}/prepared`, "POST", { state: "ready" }, f.owner, preparationKey), "conflict");
+});
+
+test("legacy machine migration preserves ordinary delivery and accounting before any cold operation", t => {
+  const f = fixture(t, true);
+  const inventory = f.route(`/v1/machines/${f.legacyId}`, "GET", {}, operator) as Record<string, unknown>;
+  assert.equal(inventory.name, "Legacy VM");
+  assert.equal(inventory.coldStorage, undefined);
+  const entry = f.beat([], "legacy").machines.find(machine => machine.id === f.legacyId);
+  assert.equal(entry?.desired, "stopped");
+  assert.equal(entry?.coldStorageFence, undefined);
+  assert.deepEqual(f.reserved(), { cpu: 0, memoryMiB: 0, diskGiB: size.diskGiB });
+});
+
+test("cold pins prevent physical consolidation and legacy promotion", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat(); f.park(machine);
+  const proposed = { ...f.offer, provider: "macos", runtimes: ["apple", "android"] };
+  assert.throws(() => consolidateLocalRuntimes(f.store, f.host, [], proposed, () => undefined), /fenced for cold storage/);
+  // Set up the preconditions of the legacy migration route without changing the existing cold pin.
+  f.store.transaction(db => db.prepare("UPDATE hosts SET offer=?,enabled=0,seen=0 WHERE id=?")
+    .run(JSON.stringify({ ...f.offer, provider: "android", templates: [] }), f.host));
+  assert.throws(() => f.route(`/v1/hosts/${f.host}/promote-macos`, "POST",
+    { credential: f.credential, replacementCredential: "r".repeat(43), offer: proposed }, operator, f.options.adminToken), /fenced for cold storage/);
+});
+
+test("park excludes lease members, warm devices, open sessions and pending power-off", t => {
+  const f = fixture(t);
+  const [leased, warm, open, powering] = Array.from({ length: 4 }, () => f.add()) as [string, string, string, string];
+  f.beat();
+  f.store.transaction(db => {
+    db.exec("CREATE TABLE lease_members (machine TEXT); CREATE TABLE warm_devices (machine TEXT,hold TEXT,host TEXT,state TEXT,lease TEXT,origin TEXT);");
+    db.prepare("INSERT INTO lease_members VALUES (?)").run(leased);
+    db.prepare("INSERT INTO warm_devices VALUES (?,?,?,'ready',NULL,NULL)").run(warm, randomUUID(), f.host);
+    db.prepare("INSERT INTO owner_display_sessions VALUES (?,?,?,?,?,?,?,'ready',1000,0,0,1000)")
+      .run(randomUUID(), open, f.host, "binding", randomUUID(), "fixture-digest", "fixture-host-digest");
+    db.prepare("INSERT INTO machine_power_offs VALUES (?,?,'queued',1000)").run(randomUUID(), powering);
+  });
+  for (const machine of [leased, warm, open, powering]) {
+    assert.equal(f.detail(machine).capabilities.park, false);
+    refusal(() => f.post(machine, "park"), [leased, warm].includes(machine) ? "capability_unsupported" : "conflict");
+  }
+});
+
+test("cold custody prevents purge even when a host inspection lists it removable", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat(); f.park(machine);
+  const extras = { upkeep: { version: 1, platforms: [], idleStop: { defaultSeconds: null, templates: {} }, busy: [] } };
+  const operations = `/v1/hosts/${f.host}/operations`, inspection = randomUUID();
+  f.beat([], "ready", {}, f.host, extras);
+  f.route(operations, "POST", { id: inspection, kind: "storage-inspect" }, operator);
+  f.beat([], "ready", {}, f.host, { ...extras, hostOperationReports: {
+    [inspection]: { state: "succeeded", result: { complete: true, entries: [{ name: machine, machineId: machine, removable: true }] } },
+  } });
+  refusal(() => f.route(operations, "POST", { id: randomUUID(), kind: "storage-purge", arguments: { inspection, entries: [machine] } }, operator), "storage_owner_exists");
+});
+
+test("cold events contain bounded metadata without credentials, object keys or local files", t => {
+  const f = fixture(t), machine = f.add();
+  f.beat();
+  f.post(machine, "park");
+  const upload = f.task(f.beat(), "park-upload");
+  const remove = f.task(f.beat([receipt(upload, { ...uploaded, credential: "private-fixture-secret", objectKey: "objects/00000000", path: "/tmp/private-vm" })]), "park-remove");
+  f.beat([receipt(remove, removed)]);
+  abandon(f, machine, "store");
+  const json = JSON.stringify(f.events());
+  for (const secret of [f.credential, "private-fixture-secret", "objects/00000000", "/tmp/private-vm"]) assert.ok(!json.includes(secret));
+  assert.ok(json.includes("possibleObjectPrefix"));
+});
+
+test("permanently deleted machines awaiting release do not hold host admission slots", t => {
+  const f = fixture(t), deleted = f.add();
+  f.beat(); f.park(deleted);
+  f.post(deleted, "delete");
+  const work = f.task(f.beat(), "parked-delete");
+  f.beat([receipt(work, erased)]);
+  for (let n = 0; n < 64; n++) assert.equal(f.post(f.add(), "park").state, "pending");
+  refusal(() => f.post(f.add(), "park"), "cold_storage_unavailable", 503);
+  assert.deepEqual(f.beat([receipt(work, {}, "released")]).coldStorage.acknowledged, accepted);
 });
