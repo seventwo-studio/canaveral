@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { open, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { parseColdStoreConfig } from "./contracts.ts";
-import type { ColdStore, ColdStoreConfig } from "./contracts.ts";
+import type { ColdObjectPut, ColdStore, ColdStoreConfig } from "./contracts.ts";
 import { DirectoryColdStore } from "./directory-store.ts";
 import type { ProbeStore } from "./directory-store.ts";
 import { S3ColdStore } from "./s3-store.ts";
@@ -53,7 +53,13 @@ async function probe(store: ProbeStore, context: ColdStoreContext, signal?: Abor
   await cleanup(id);
 }
 
-export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<ColdStore & { close?: () => Promise<void> }> {
+export type OpenedColdStore = ColdStore & {
+  close?: () => Promise<void>;
+  reconcileWrite?: (key: string, value: Pick<ColdObjectPut, "bytes" | "sha256">, signal?: AbortSignal) => Promise<void>;
+  settleWrites?: (signal: AbortSignal, prefix: string) => Promise<void>;
+};
+
+export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<OpenedColdStore> {
   try {
     config = parseColdStoreConfig(config);
     context = { ...context };
@@ -68,7 +74,7 @@ export async function openColdStore(config: ColdStoreConfig, context: ColdStoreC
       pending = next.catch(() => {});
       return next;
     };
-    const store = new S3ColdStore(config, preflight);
+    const store = new S3ColdStore(config, context.stateDirectory, preflight);
     return store;
   } catch (error) { throw mapStoreError(error); }
 }

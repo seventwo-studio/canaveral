@@ -98,6 +98,11 @@ export class DirectoryColdStore implements ColdStore {
     });
   }
 
+  /** The queue keeps an aborted filesystem job in its slot until the actual effect settles. */
+  async settleWrites(signal: AbortSignal): Promise<void> {
+    await directoryQueue.run(signal, async () => {});
+  }
+
   async close(): Promise<void> {
     await directoryQueue.run(undefined, async () => {
       if (this.closed) return;

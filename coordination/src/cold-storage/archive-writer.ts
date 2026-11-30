@@ -10,13 +10,14 @@ import {
   COLD_CHUNK_BYTES, COLD_DATA_EXTENT_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_LOGICAL_BYTES, COLD_MANIFEST_BYTES,
   COLD_MAX_FILES, COLD_MAX_OBJECTS, COLD_STORAGE_VERSION, coldStorageErrors, parseColdArchiveObject, parseColdArchivePin,
 } from "./contracts.ts";
-import type { ColdArchiveFile, ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdMachineIdentity, ColdStore } from "./contracts.ts";
+import type { ColdArchiveFile, ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdMachineIdentity } from "./contracts.ts";
 import {
   ArchiveJournal, archivePrefix, checkedBinding, checkedManifest, deleteKey, digest, encodeChunk, failure,
-  fileIdentity, getBytes, journalOperation, manifestPin, putBytes, verifyChunk,
+  fileIdentity, getBytes, inStore, journalOperation, manifestPin, putBytes, verifyChunk,
 } from "./archive-io.ts";
 import type { ColdArchiveBinding, ColdFileIdentity } from "./archive-io.ts";
 import { verifyColdArchive } from "./archive-reader.ts";
+import type { OpenedColdStore } from "./store.ts";
 
 export interface ColdSourceFile {
   path: string;
@@ -29,7 +30,7 @@ export interface ColdPinnedSource extends ColdSourceFile { mode: number; identit
 interface OpenSource extends ColdPinnedSource { handle: FileHandle }
 
 export interface ColdUploadOptions {
-  store: ColdStore;
+  store: OpenedColdStore;
   binding: ColdArchiveBinding;
   machine: ColdMachineIdentity;
   sources: readonly ColdSourceFile[];
@@ -211,11 +212,18 @@ async function uploadChunk(options: ColdUploadOptions, journal: ArchiveJournal, 
         extent.logicalBytes !== data.length || extent.logicalSha256 !== logicalSha256) {
       throw failure("uncertain", "Cold source extent differs from the upload journal.");
     }
+    let verified = false;
     try {
       await verifyChunk(await getBytes(store, binding, key, COLD_ENCODED_CHUNK_BYTES, signal), extent, signal);
-      return extent;
+      verified = true;
     } catch (error) {
       if (!(error instanceof ServiceError) || error.code !== coldStorageErrors.integrity.code) throw error;
+    }
+    if (verified) {
+      if (store.reconcileWrite) {
+        await inStore(store, binding, signal, () => store.reconcileWrite!(key, { bytes: extent.storedBytes, sha256: extent.sha256 }, signal));
+      }
+      return extent;
     }
   }
 
@@ -337,6 +345,8 @@ async function upload(options: ColdUploadOptions): Promise<ColdUploadResult> {
       if (!existing?.equals(bytes)) {
         await deleteKey(store, binding, key, signal);
         await putBytes(store, binding, key, bytes, pin.manifestSha256, signal);
+      } else if (store.reconcileWrite) {
+        await inStore(store, binding, signal, () => store.reconcileWrite!(key, { bytes: bytes.length, sha256: pin.manifestSha256 }, signal));
       }
     } else {
       await putBytes(store, binding, key, bytes, pin.manifestSha256, signal);

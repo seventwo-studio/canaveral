@@ -519,7 +519,11 @@ acknowledgement causes replay, never premature normal delivery.
    Verify encoded digests, logical chunk and file digests and provider
    ownership bindings independently. Recreate sparse files and check actual
    disk headroom before and during staging. Sync completed files and
-   directories. No guest starts.
+   directories. No guest starts. Restored files are sparse at chunk granularity
+   only, so a restored disk image can occupy more working disk than before it
+   was parked (3.19 GiB became 3.75 GiB in the native trial).
+   Finer hole recovery would require native hole punching beyond version 1,
+   and logical disk reservations keep accounting independent of physical allocation.
 3. Journal staged identities, destinations and publication intent. Confirm
    each destination is absent. Any existing entry, including an empty
    directory, blocks for inspection. Publish each root with one same-filesystem

@@ -6,8 +6,12 @@ import { buildLaunchTLS, validateLaunchTLS, verifyLaunchTLSClock, type LaunchTLS
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { appleColdFileSha256, appleColdSources, coldDirectory, requireAppleCold, validateAppleColdPayload } from "./apple-cold.ts";
+import type { AppleColdPaths, AppleColdRoot } from "./apple-cold.ts";
+import type { ColdSourceFile } from "../cold-storage/archive.ts";
+import { failure } from "../cold-storage/archive-io.ts";
 import { GuestUnavailableError, ServiceError, object } from "../errors.ts";
 
 export type Data = Record<string, unknown>;
@@ -89,6 +93,12 @@ export function localTemplates(config: Data, systems: string[]): Data[] {
 async function appleISO(config: Data, label: string, output: string, content: string): Promise<void> {
   await command(config, ["hdiutil", "makehybrid", "-iso", "-joliet", "-default-volume-name", label, "-o", output, content], { env: { ...process.env, LC_ALL: "C", LANG: "C", TMPDIR: dirname(output), TMP: dirname(output), TEMP: dirname(output) } });
 }
+export function appleSeedNetwork(image: Data, id: string): Data | null {
+  return image.cloneIdentity === "linux-cloud-init" ? { version: 2, ethernets: { canaveral: {
+    match: { macaddress: guestMAC(id) }, dhcp4: true, "dhcp-identifier": "mac",
+  } } } : null;
+}
+
 export async function ensureSeed(config: Data, image: Data, machine: Data, storage: string): Promise<string | null> {
   if (!image._userData) return null;
   if (typeof config.ensureSeed === "function") {
@@ -97,8 +107,7 @@ export async function ensureSeed(config: Data, image: Data, machine: Data, stora
     return path;
   }
   const id = uuid(machine.id); const target = safePath(join(storage, "cloud-init.iso")); const receipt = join(storage, "seed.json");
-  const identity = id.replaceAll("-", "").slice(0, 10);
-  const network = image.cloneIdentity === "linux-cloud-init" ? { version: 2, ethernets: { canaveral: { match: { macaddress: `02:${identity.match(/../g)!.join(":")}` }, dhcp4: true, "dhcp-identifier": "mac" } } } : null;
+  const network = appleSeedNetwork(image, id);
   const fingerprint = legacyDigest({ userData: image._userData, id, ...(network ? { network } : {}) });
   if (present(target)) {
     if (!present(receipt) || readRecord(receipt).fingerprint !== fingerprint || !lstatSync(target).isFile() || lstatSync(target).size < 32768) throw new ServiceError("Existing preparation seed differs; it was not overwritten.");
@@ -116,7 +125,11 @@ export async function ensureSeed(config: Data, image: Data, machine: Data, stora
     else await command(config, [typeof config.isoTool === "string" ? config.isoTool : "genisoimage", "-quiet", "-V", label, "-J", "-r", "-o", output, content]);
     safePath(output); if (!lstatSync(output).isFile() || lstatSync(output).size < 32768) throw new ServiceError("Seed generation did not produce an ISO image.");
     const fd = openSync(output, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }
-    chmodSync(output, 0o600); saveRecord(receipt, { fingerprint }); renameSync(output, target); syncDirectory(storage); return target;
+    chmodSync(output, 0o600);
+    const custody = image.os === "linux" ? { isoSha256: await appleColdFileSha256(output), macAddress: guestMAC(id),
+      ...(typeof image._preparationTokenHash === "string" ? { preparationTokenHash: image._preparationTokenHash } : {}) } : {};
+    saveRecord(receipt, { fingerprint, ...custody });
+    renameSync(output, target); syncDirectory(storage); return target;
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }
 
@@ -535,6 +548,10 @@ export class AppleProvider {
     return this.withFileLock(join(safePath(folder), "provider.lock"), () => this.reconcileLocked(machine, image, folder));
   }
   private async reconcileLocked(machine: Data, image: Data, folder: string): Promise<Data> {
+    const authorize = (): void => {
+      if (typeof image._coldAuthorized === "function" && image._coldAuthorized() !== true) throw new ServiceError("Cold storage fenced ordinary Apple work.", 409);
+    };
+    authorize();
     safePath(folder); if (present(join(folder, "deletion.json"))) throw new ServiceError("Assignment deletion intent blocks preparation and restart.");
     if (!["running", "stopped"].includes(string(machine.desired))) throw new ServiceError("Invalid desired state.", 400);
     verifyAssignment(machine, folder);
@@ -547,6 +564,7 @@ export class AppleProvider {
     const fresh = age >= -5 && age < 8;
     const inspect = present(path) ? object(JSON.parse(await this.run(["inspect", path]))) : { locked: false };
     if (typeof inspect.locked !== "boolean") throw new ServiceError("Native runtime lock state is unavailable.");
+    authorize();
     const locked = inspect.locked; const active = locked && fresh && !["Stopped", "Unavailable"].includes(String(status?.phase)); const launch = join(path, "runner-launch.json");
     if (machine.lease && present(launch)) {
       if (await this.stopProof(machine, path) && this.confirmedStopped(path)) return { state: "stopped", leaseFenced: true };
@@ -593,6 +611,7 @@ export class AppleProvider {
       if (image.os === "macos" && image.macOSRestoreImage) Object.assign(request, { image: image.macOSRestoreImage, baseDisk: image.image, auxiliaryStorage: image.macOSAuxiliaryStorage, hardwareModel: image.macOSHardwareModel });
       if (machine.lease) { if (typeof image._leaseAuthorization !== "function") throw new ServiceError("Leased boot requires a local deadline guard."); request.leaseID = uuid(object(machine.lease).id); }
       const seed = image.os === "linux" ? await ensureSeed(this.config, image, machine, storage) : null; if (seed) request.seedISO = seed;
+      authorize();
       saveRecord(join(storage, "apple-prepare.json"), { fingerprint: assignmentFingerprint(machine), request }, true);
       await this.run(["prepare"], request);
     }
@@ -602,6 +621,7 @@ export class AppleProvider {
     if (locked || present(launch) && (!this.confirmedStopped(path) || !await this.stopProof(machine, path))) return { state: "unknown", detail: "Runner outcome uncertain; automatic relaunch is blocked." };
     for (const name of ["shutdown.request", "power-off.request"]) if (present(join(path, name))) { safePath(join(path, name)); unlinkSync(join(path, name)); }
     if (guestLaunch) { verifyLaunchPin(object(guestLaunch.pin), storage); const target = join(path, "guest-launch-pin.json"); if (present(target)) { if (legacyDigest(readRecord(target)) !== legacyDigest(guestLaunch.pin)) throw new ServiceError("Native launch pin differs."); } else saveRecord(target, object(guestLaunch.pin), true); }
+    authorize();
     const attemptedAt = now;
     if (machine.lease) {
       const binding = { version: 1, machineId: uuid(machine.id), leaseId: uuid(object(machine.lease).id), fingerprint: assignmentFingerprint(machine) };
@@ -612,6 +632,7 @@ export class AppleProvider {
     saveRecord(join(folder, "apple-boot-request.json"), { machineId: uuid(machine.id), fingerprint: assignmentFingerprint(machine), attemptedAt });
     saveRecord(launch, { attemptedAt, ...(guestLaunch ? { launchId: object(guestLaunch.assignment).launchId } : {}) });
     if (machine.lease) await this.publishAuthorization(machine, image, path);
+    authorize();
     if (typeof this.config.launch === "function") await this.config.launch([string(this.config.runner), "run", path], { log: join(path, "runner.log") });
     else {
       const log = openSync(safePath(join(path, "runner.log")), "a", 0o600);
@@ -619,6 +640,82 @@ export class AppleProvider {
     }
     return { state: "starting" };
   }
+  coldPaths(machineId: string, assignment: string): AppleColdPaths {
+    return { storage: join(safePath(string(this.config.storage)), uuid(machineId)), assignment };
+  }
+
+  async withColdLocks<T>(paths: AppleColdPaths, machineId: string, signal: AbortSignal, consume: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    return this.withFileLock(join(paths.assignment, "provider.lock"), async () => {
+      signal.throwIfAborted();
+      return this.withRuntimeLock(join(paths.storage, uuid(machineId).toUpperCase()), async () => {
+        signal.throwIfAborted();
+        return consume();
+      });
+    });
+  }
+
+  async withColdStop<T>(machine: Data, image: Data, paths: AppleColdPaths, signal: AbortSignal,
+    consume: (sources: ColdSourceFile[]) => Promise<T>, abort = false, restored = false): Promise<T> {
+    requireAppleCold(machine, image);
+    const id = uuid(machine.id), native = join(paths.storage, id.toUpperCase());
+    // Refuse unsafe lock files before opening them. Repeat the inventory under both locks.
+    appleColdSources(paths, id, abort);
+    return this.withColdLocks(paths, id, signal, async () => {
+      const sources = appleColdSources(paths, id, abort);
+      const fingerprint = await validateAppleColdPayload(machine, image, paths, paths.storage, signal, abort);
+      const launch = present(join(native, "runner-launch.json")) ? readRecord(join(native, "runner-launch.json")) : undefined;
+      const boot = join(paths.assignment, "apple-boot-request.json");
+      if (present(boot)) {
+        const intent = readRecord(boot);
+        if (!launch || intent.machineId !== id || intent.fingerprint !== fingerprint || intent.attemptedAt !== launch.attemptedAt) {
+          throw failure("uncertain", "Apple boot dispatch has not been settled.");
+        }
+      }
+      const stopped = (): never => { throw failure("uncertain", "Native stop or closed-handle proof is missing."); };
+      if ((restored && (launch || present(boot) || present(join(native, "status.json")))) ||
+          !this.confirmedStopped(native) || !await this.stopProof(machine, native, true, true)) stopped();
+      if (!launch && ["status.json", "shutdown.request", "power-off.request", "fenced-stop.json"].some(name => present(join(native, name)))) stopped();
+      const bootTime = Number(launch?.attemptedAt);
+      const power = join(native, "power-off.request");
+      if (present(power)) {
+        const request = readRecord(power);
+        if (typeof request.boot !== "number" || request.boot <= 0 || request.boot > bootTime) stopped();
+      }
+      const fenced = join(native, "fenced-stop.json");
+      const stop = present(fenced) ? readRecord(fenced) : undefined;
+      for (const name of readdirSync(native).filter(name => name.startsWith("legacy-power-off-"))) {
+        const intent = readRecord(join(native, name));
+        if (typeof intent.boot !== "number" || intent.boot <= 0 ||
+            (intent.boot >= bootTime && (intent.boot !== bootTime || stop?.boot !== bootTime ||
+              stop?.requestId !== intent.requestId || stop?.pid !== intent.pid))) stopped();
+      }
+      // Exclude the two locks held by this proof from the handle query.
+      const handles = [paths.storage, native, paths.assignment, ...[paths.storage, native, paths.assignment].flatMap(folder =>
+        readdirSync(folder).filter(name => name !== "runtime.lock" && name !== "provider.lock" &&
+          lstatSync(join(folder, name)).isFile()).map(name => join(folder, name)))];
+      if (!await this.diskClosed(paths.storage, false, handles)) stopped();
+      signal.throwIfAborted();
+      return consume(sources);
+    });
+  }
+
+  async coldRemove(path: string, pinned: AppleColdRoot, signal: AbortSignal, quarantine?: string, assignment = false): Promise<void> {
+    const parent = safePath(dirname(path));
+    const args = [parent, pinned.parent.dev, pinned.parent.ino, basename(path), pinned.directory.dev, pinned.directory.ino, pinned.marker];
+    // The Rust helper verifies both pinned directory identities with descriptor-relative
+    // traversal, and uses an exclusive rename for the quarantine.
+    signal.throwIfAborted();
+    if (quarantine && dirname(quarantine) !== parent) throw failure("uncertain", "Cold quarantine is outside its pinned parent.");
+    await command(this.config, [this.helper(), quarantine ? assignment ? "quarantine-assignment" : "quarantine" : "erase",
+      ...args, ...(quarantine ? [basename(quarantine)] : [])]);
+    signal.throwIfAborted();
+    const current = coldDirectory(parent);
+    if (current.dev !== pinned.parent.dev || current.ino !== pinned.parent.ino || present(path)) {
+      throw failure("uncertain", "Owned cold removal did not prove absence.");
+    }
+  }
+
   async captureSource<T>(machine: Data, image: Data, folder: string, consume: (path: string, format: string) => Promise<T>): Promise<T> {
     if (present(join(folder, "deletion.json"))) throw new ServiceError("Deletion intent blocks capture.");
     if (image.os !== "linux") throw new ServiceError("macOS capture requires platform artifact handling.");

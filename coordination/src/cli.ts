@@ -301,7 +301,7 @@ async function jsonFile(path: string, maximum = 1_048_576): Promise<Record<strin
 }
 export interface CliService { close(): Promise<void> | void }
 export interface HostOptions {
-  config: Record<string, unknown>; configDirectory: string; stateDirectory: string;
+  config: Record<string, unknown>; configDirectory: string; stateDirectory: string; configFile?: string;
   controllerUrl: string; enrollmentToken?: string; allowHttp: boolean; caFile?: string;
   signal: AbortSignal; inventory?: boolean;
 }
@@ -335,6 +335,7 @@ const defaults: CliRuntime = {
     const { loadHost } = await import("./control/templates.ts");
     const { startHost } = await import("./host.ts");
     const config = { ...loadHost(options.config, options.configDirectory), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp,
+      ...(options.configFile ? { coldStorageConfigFile: options.configFile } : {}),
       ...(options.enrollmentToken ? { enrollmentToken: options.enrollmentToken } : {}), ...(options.caFile ? { caFile: options.caFile } : {}) };
     if (process.env.CANAVERAL_UPDATE_CANDIDATE === "1") {
       const { startManagedHost } = await import("./updates/runtime.ts");
@@ -433,6 +434,7 @@ async function hostOptions(args: CliArguments, signal: AbortSignal): Promise<Hos
     }
   }
   return { config, configDirectory: dirname(file), stateDirectory: resolve(expandPath(option(args, "state"))), controllerUrl: url, allowHttp: managed ? (args.allowHttp || config.allowHTTP === true) : args.allowHttp, signal,
+    ...(!args.options["setup-file"] ? { configFile: file } : {}),
     ...(args.options.inventory ? { inventory: true } : {}),
     ...(enrollment ? { enrollmentToken: enrollment } : {}), ...(args.options["ca-file"] ? { caFile: resolve(expandPath(option(args, "ca-file"))) } : managed && typeof config.caFile === "string" ? { caFile: config.caFile } : {}) };
 }
