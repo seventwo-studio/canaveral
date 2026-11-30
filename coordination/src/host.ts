@@ -25,6 +25,11 @@ import { credential, sshPreparation, userData } from "./control/preparation.ts";
 import { libvirtLeaseTemplate, localLibvirtUri } from "./providers/libvirt.ts";
 import { checkLibvirtLeaseHelper, libvirtLeaseHelper, libvirtLeaseKernelSupported } from "./providers/libvirt-native.ts";
 import { createProvider } from "./providers/index.ts";
+import { RemoteTerminals } from "./guest/remote-terminals.ts";
+import type { TerminalJob, TerminalTarget } from "./guest/remote-terminals.ts";
+import { terminalAttachments } from "./guest/terminal-attachments.ts";
+import { offersTerminal } from "./control/terminal-capability.ts";
+import { AndroidProvider } from "./providers/android.ts";
 import type { NativeProvider } from "./providers/index.ts";
 import { mobileDisplayBoot, sameMobileDisplayBoot, SimulatorDisplays } from "./providers/simulator-display.ts";
 import type { SimulatorDisplayProvider } from "./providers/simulator-display.ts";
@@ -43,7 +48,7 @@ import { availableParallelism, cpus, freemem, hostname, release, totalmem } from
 import { statfsSync } from "node:fs";
 import { ProcessUsageCollector, validateSample } from "./control/infrastructure.ts";
 import type { ProcessObservation, UsageCategory } from "./control/infrastructure.ts";
-import { createGuestAccess, guestReady, guestRecipe, loadHelperArtifacts } from "./guest/access.ts";
+import { GuestAccess as LinuxGuestAccess, createGuestAccess, guestReady, guestRecipe, loadHelperArtifacts } from "./guest/access.ts";
 import { createInferenceExecutor } from "./inference-runtime.ts";
 import { assignmentAccess, assignmentFingerprint, cleanupLease, contactFresh, executionClock, helpersClosed, LeaseGuard, machineBookkeeping, noLinks, present, privateDirectory, ProcessSupervisor, readRecord, recordPreparation, saveRecord, StateLock, unknownOutcome } from "./runtime-process.ts";
 import type { ExecutionClock, LeaseAuthorization, RecordValue } from "./runtime-process.ts";
@@ -518,6 +523,7 @@ export class HostRunner {
     this.videoReceipts.set(journal.path, report);
     try { await report; } finally { this.videoReceipts.delete(journal.path); }
   }
+  private remoteTerminals?: RemoteTerminals;
   /** Owner display attachments are attempted once per identity; a refused attach is not retried. */
   private readonly displayAttempts = new Set<string>();
   private active = new Map<string, { controller: AbortController; promise: Promise<void>; authorized: () => boolean }>();
@@ -706,6 +712,17 @@ export class HostRunner {
       const mobile = [...this.runtimes].filter(([name, runtime]) => ["android", "ios"].includes(name) && runtime.kind === name &&
         runtime.control && runtime.displayDensity && runtime.displayEpoch && runtime.withDisplayAuthorization && runtime.executionAllowed).map(([name]) => name).sort();
       if (mobile.length) this.offer.mobileDisplay = mobile;
+      const terminalPlatforms = new Set<string>();
+      for (const [kind, runtime] of this.runtimes) {
+        if (kind === "android" && runtime instanceof AndroidProvider && runtime.transport?.shells) terminalPlatforms.add("android");
+        if (kind === "apple" && (this.guest || this.dependencies.guest)) terminalPlatforms.add("linux");
+        if (kind === "apple" && runtime.guestHelperBinding) terminalPlatforms.add("macos");
+      }
+      if (terminalPlatforms.size) {
+        this.offer.remoteTerminal = [...terminalPlatforms].sort();
+        this.remoteTerminals = new RemoteTerminals(() => this.clock.now(), () => this.clock.wall(), terminalAttachments(this),
+          new SqliteStore(join(this.state, "remote-terminals.sqlite")));
+      }
       this.outboundSessions = new RunnerSessions({
         authorized: job => this.sessionAuthorized(job),
         beginExecution: job => {
@@ -933,7 +950,7 @@ export class HostRunner {
     const machines = records(response.machines, "machines");
     if (new Set(machines.map(m => identifier(m.id))).size !== machines.length) throw new ServiceError("Duplicate host assignments.", 409);
     // Validate the complete response before replacing current authorization.
-    const queues = { device: records(response.deviceOperations ?? [], "device operations"), inference: records(response.inferenceJobs ?? [], "inference jobs"), images: records(response.imageTasks ?? [], "image tasks"), sessions: records(response.accessSessions ?? [], "access sessions"), video: records(response.videoSessions ?? [], 'video sessions'), display: records(response.displaySessions ?? [], 'display sessions'), baselines: records(response.baselineTasks ?? [], "baseline tasks"), hostOperations: records(response.hostOperations ?? [], "host operations"), tunnels: records(response.leaseTunnels ?? [], "lease tunnels") ,
+    const queues = { device: records(response.deviceOperations ?? [], "device operations"), inference: records(response.inferenceJobs ?? [], "inference jobs"), images: records(response.imageTasks ?? [], "image tasks"), sessions: records(response.accessSessions ?? [], "access sessions"), video: records(response.videoSessions ?? [], 'video sessions'), display: records(response.displaySessions ?? [], 'display sessions'), terminal: records(response.terminalSessions ?? [], 'terminal sessions'), baselines: records(response.baselineTasks ?? [], "baseline tasks"), hostOperations: records(response.hostOperations ?? [], "host operations"), tunnels: records(response.leaseTunnels ?? [], "lease tunnels") ,
       live: records(response.liveViews ?? [], 'live views'), liveCaptures: records(response.liveCaptures ?? [], 'live captures') };
     const maintenance = Object.hasOwn(response, "maintenance") ? maintenanceResponse(response.maintenance) : undefined;
     const received = this.heartbeatClock();
@@ -1301,6 +1318,7 @@ export class HostRunner {
   }
   async step(): Promise<void> {
     this.cancelUnauthorized();
+    this.stepTerminals();
     // Before machine reconciliation, so a pending save can take its stopped device's turn.
     this.stepBaselines();
     const machines = this.guard.assignments(this.assignments);
@@ -1756,6 +1774,59 @@ export class HostRunner {
     const machine = this.assignments.find(m => m.id === machineId);
     if (!machine?.lease) return true;
     return machine.ready === true && object(machine.lease).state === "ready" && this.offer.leaseProtocol === 1 && this.leaseEligible(machine);
+  }
+  private stepTerminals(): void {
+    const identity = this.identity;
+    if (!identity || !this.remoteTerminals) return;
+    this.remoteTerminals.step((this.queues.terminal ?? []) as unknown as TerminalJob[], job => this.terminalTarget(job),
+      (job, authorized) => SessionConnection.connect(this.config.url,
+        `/v1/hosts/${identity.id}/terminal-sessions/${job.id}/${job.generation}`, identity.credential,
+        { authorized, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }),
+      receipt => this.fresh() ? this.terminalTarget({ machineId: receipt.machine, ownerId: receipt.owner }, receipt.fingerprint) : undefined);
+  }
+  private terminalTarget(job: Pick<TerminalJob, "machineId" | "ownerId">, recovery?: string): TerminalTarget | undefined {
+    const assigned = this.assignments.find(m => m.id === job.machineId);
+    const machine = assigned ?? (recovery ? this.updateAssignments.get(job.machineId) : undefined);
+    if (!machine || !this.identity || this.updateAdmissionBlocked && !recovery) return;
+    const fingerprint = assignmentFingerprint(machine), host = this.identity.id;
+    const authorized = () => {
+      const current = this.assignments.find(m => m.id === job.machineId);
+      return !this.closed && this.identity?.id === host && current?.hostId === host &&
+        typeof job.ownerId === "string" && current.ownerId === job.ownerId && !current.lease && !current.warm &&
+        current.observed === "running" && assignmentFingerprint(current) === fingerprint && this.machineAuthorized(job.machineId);
+    };
+    if (recovery ? recovery !== fingerprint || machine.hostId !== host || machine.lease != null || machine.warm != null : !authorized()) return;
+    if (!assigned && machine.observed !== 'stopped') return;
+    const { runtime, image, folder } = this.context(machine), backend = this.accessBackend(machine);
+    if (!offersTerminal(this.offer.remoteTerminal, image) || !backend.control ||
+        (image.os !== 'android' && runtime.kind !== 'apple')) return;
+    let boot: ReturnType<typeof mobileDisplayBoot> | null = null;
+    if (!recovery && runtime instanceof AndroidProvider) {
+      try { boot = mobileDisplayBoot(runtime, machine, image, folder); } catch { return; }
+    }
+    const release = this.beginLocalWork(!!recovery);
+    return {
+      fingerprint,
+      canRetryClose: !(runtime instanceof AndroidProvider),
+      authorized: () => authorized() && (!boot || sameMobileDisplayBoot(runtime, machine, image, folder, boot)), release,
+      stopped: () => {
+        const current = this.assignments.find(m => m.id === job.machineId) ?? this.updateAssignments.get(job.machineId);
+        if (current?.hostId !== host || assignmentFingerprint(current) !== fingerprint) return false;
+        return current.observed === 'stopped' || current.desired === 'stopped' && this.reports.get(job.machineId)?.state === 'stopped';
+      },
+      control: (request, live) => assignmentAccess(machine, folder, async () => {
+        if (live && !live()) throw new ServiceError('Terminal assignment ended.', 410);
+        runtime.executionAllowed?.(machine);
+        if (readRecord(join(folder, "assignment.json")).fingerprint !== fingerprint) throw new ServiceError('Terminal assignment changed.', 410);
+        if (runtime instanceof AndroidProvider && backend === runtime) {
+          const operate = () => runtime.ownerShellControl(machine, image, folder, request);
+          return live ? runtime.withDisplayAuthorization(live, operate) : operate();
+        }
+        if (backend instanceof LinuxGuestAccess || backend instanceof GuestHelperAccess)
+          return backend.control(machine, image, folder, { ...request }, live ?? (() => true));
+        return backend.control!(machine, image, folder, { ...request });
+      }),
+    };
   }
   /** Account display viewers relayed by a standalone dashboard through the controller. */
   private stepDisplay(): void {
@@ -2477,6 +2548,7 @@ export class HostRunner {
     if (this.liveCaptures) await cleanup(() => this.liveCaptures!.close(), 20_000);
     this.stopController.abort();
     for (const work of this.active.values()) work.controller.abort();
+    if (this.remoteTerminals) await cleanup(() => this.remoteTerminals!.close());
     await cleanup(() => this.processes.close());
     await cleanup(() => this.sweepAccess(new Set()));
     for (const machine of this.leaseGuard?.assignments(this.assignments) ?? []) await cleanup(() => this.closeAccessShells(machine));

@@ -13,7 +13,7 @@ import { createConnection, createServer as createTCPServer } from "node:net";
 import { constants, closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { noLinks, present, privateDirectory, ProcessSupervisor, readRecord, saveRecord } from "../runtime-process.ts";
-import { ServiceError, object } from "../errors.ts";
+import { GuestOperationError, ServiceError, object } from "../errors.ts";
 import { SqliteStore } from "../sqlite.ts";
 import { copyUpload, guestPath, jsonBytes, transferSize, uuid } from "../control/transfers.ts";
 import type { ByteReader, VerifiedDownload } from "../control/transfers.ts";
@@ -130,7 +130,7 @@ export class GuestAccess {
     void response.catch(() => {});
     return { request, response };
   }
-  private async json(b: GuestBinding, method: string, route: string, body: Buffer, headers: Record<string, string | number> = {}): Promise<Record<string, unknown>> {
+  private async json(b: GuestBinding, method: string, route: string, body: Buffer, headers: Record<string, string | number> = {}, terminalLookup = false): Promise<Record<string, unknown>> {
     const { request, response } = this.open(b, method, route, { "Content-Type": "application/json", "Content-Length": body.length, ...headers });
     const timer = setTimeout(() => request.destroy(), 12000);
     try {
@@ -144,11 +144,12 @@ export class GuestAccess {
       if (!authorized(b.authorized) || !r.complete) throw transportError(method === "POST");
       const value = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)))); jsonBytes(value, 6 * 1048576);
       if (r.statusCode !== 200) {
+        if (terminalLookup && r.statusCode === 404 && value.code === "not_found") throw new GuestOperationError("Owned guest terminal is absent.", 404);
         if (r.statusCode === 409 && ["input_rejected", "capability_unsupported"].includes(value.code as string)) throw new InputDenied("Guest input was refused before dispatch.", 409, { code: value.code as string, retryable: false });
         throw transportError(method === "POST");
       }
       return value;
-    } catch (error) { if (error instanceof InputDenied) throw error; throw transportError(method === "POST"); }
+    } catch (error) { if (error instanceof InputDenied || error instanceof GuestOperationError) throw error; throw transportError(method === "POST"); }
     finally { clearTimeout(timer); request.destroy(); }
   }
   /** Fixed adoption protocol over the current assignment-owned authenticated SSH tunnel. */
@@ -162,11 +163,13 @@ export class GuestAccess {
     if (receipt.state === "intent" || componentTargetKey(receipt.target) !== componentTargetKey(request.target) || (["jobId", "attemptId", "installationId", "releaseId", "fileSetDigest"] as const).some(k => receipt[k] !== request[k])) throw transportError(true);
     return receipt as ComponentAdoptionReceipt;
   }
-  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean): Promise<Record<string, unknown>> {
     if (image.mode === "headless" && ["screenshot", "hierarchy", "accessibility", "accessibility-action", "tap", "swipe", "text", "key"].includes(request.action as string)) throw new InputDenied("This headless guest has no graphical control or accessibility service.", 409, { code: "capability_unsupported" });
-    const b = await this.binding(machine, image, folder);
-    try { const value = await this.json(b, "POST", "/control", jsonBytes(request, 1048576)); this.connectionSucceeded(uuid(machine.id)); return value; }
-    catch (error) { if (!(error instanceof InputDenied)) this.connectionFailed(uuid(machine.id)); throw error; }
+    const binding = await this.binding(machine, image, folder);
+    if (terminalAuthority && !terminalAuthority()) throw new ServiceError("Terminal authorization ended before guest dispatch.", 410);
+    const terminalLookup = terminalAuthority !== undefined && ["shell-read", "shell-close"].includes(String(request.action));
+    try { const value = await this.json(binding, "POST", "/control", jsonBytes(request, 1048576), {}, terminalLookup); this.connectionSucceeded(uuid(machine.id)); return value; }
+    catch (error) { if (!(error instanceof InputDenied || error instanceof GuestOperationError)) this.connectionFailed(uuid(machine.id)); throw error; }
   }
   async shutdown(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, boot: string): Promise<void> {
     if (!this.store) throw new ServiceError("Durable shutdown receipts require a host store.", 409, { code: "capability_unsupported" });

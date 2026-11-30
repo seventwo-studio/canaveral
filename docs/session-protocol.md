@@ -43,6 +43,17 @@ direction rules; it does not validate every capability-specific schema. Workers
 and clients retain their own validators. This artifact introduces no runtime
 dependency or new relay behavior.
 
+## Owner terminals
+
+`terminal-sessions` is the owner PTY route family. It uses the existing
+`pty` capability and directions. A browser attaches through the same-origin
+dashboard and the runner attaches outbound. Each side claims the generation
+once. After a disconnect, the same creator can request a new generation while
+the logical PTY remains live. The runner retains the PTY and starts reading
+its output at offset zero, so a reconnect can report truncation. Input is
+never replayed. Lease PTYs retain their own admission and lifetimes.
+[Remote terminal relay](guest-access.md#remote-terminal-relay)
+
 ## Completion and input semantics
 
 A file transfer starts with begin metadata and ends with the exact byte count and

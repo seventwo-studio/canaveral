@@ -334,7 +334,8 @@ export async function acceptDashboardSocket(attachment: StreamAttachment, check:
     return channel;
   } catch (error) { attachment.socket.destroy(); throw error; }
 }
-export async function serveTerminal(channel: SessionChannel, session: string, control: (request: Record<string, unknown>) => Promise<Record<string, unknown>>, check: () => boolean | Promise<boolean>): Promise<void> {
+export async function serveTerminal(channel: SessionChannel, session: string, control: (request: Record<string, unknown>) => Promise<Record<string, unknown>>, check: () => boolean | Promise<boolean>,
+  relay?: { onExit(): Promise<void> }): Promise<void> {
   session = uuid(session); let offset = 0, lastRead = -Infinity;
   const live = async () => { if (!await check()) throw new ServiceError("Terminal authorization ended.", 410); };
   try {
@@ -350,14 +351,19 @@ export async function serveTerminal(channel: SessionChannel, session: string, co
         await live(); const result = await control({ id: randomUUID(), action: "shell-read", arguments: { session, offset } }); await live(); lastRead = performance.now();
         const data = decodeData(result.data, 65536), end = result.offset;
         if (typeof end !== "number" || !Number.isSafeInteger(end) || end < offset || typeof result.truncated !== "boolean" || typeof result.exited !== "boolean" || (!result.truncated && end - offset !== data.length) || (result.truncated && end - data.length <= offset)) throw new ServiceError("Terminal output cursor differs.", 409);
-        if (result.truncated) await channel.sendControl({ truncated: true });
+        if (result.truncated) await channel.sendControl(relay ? { type: "truncated" } : { truncated: true });
         if (data.length) { await live(); await channel.sendBytes(data); }
         offset = end;
-        if (result.exited) { if (result.exitCode !== null && !Number.isSafeInteger(result.exitCode)) throw new ServiceError("Invalid terminal exit metadata.", 409); await channel.sendControl({ exited: true, exitCode: result.exitCode }); return; }
+        if (result.exited) { if (result.exitCode !== null && !Number.isSafeInteger(result.exitCode)) throw new ServiceError("Invalid terminal exit metadata.", 409); await channel.sendControl({ ...(relay ? { type: "exited" } : { exited: true }), exitCode: result.exitCode }); await relay?.onExit(); return; }
       }
     }
   } catch {
-    try { await live(); await channel.sendControl({ error: "Terminal connection ended. Input may have been delivered; inspect before retrying." }); } catch { /* Revoked streams cannot send further data. */ }
+    const message = "Terminal connection ended. Input may have been delivered; inspect before retrying.";
+    try {
+      await live();
+      await channel.sendControl(relay ? { type: "error", code: "session_incomplete", message, outcome: "unknown" } : { error: message });
+      if (relay) await channel.receive(2);
+    } catch { /* Revoked streams cannot send further data. */ }
   } finally { channel.close(); }
 }
 export async function attachShell(attachment: StreamAttachment, control: (request: Record<string, unknown>) => Promise<Record<string, unknown>>, check: () => boolean = () => true): Promise<void> {

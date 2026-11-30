@@ -85,6 +85,19 @@ from machine inventory, and its PNG frames hold no MP4 reservation. The remote
 mobile viewer has fixture coverage and no native acceptance.
 [Display relay](guest-access.md#remote-desktop-relay)
 
+For remote terminals, `POST /api/v1/machines/{machine}/terminal-sessions`
+with `{id}` reserves the PTY.
+`POST /api/v1/machines/{machine}/terminal-sessions/{id}/reconnect` opens a fresh
+attachment generation for a detached PTY. The browser connects to
+`/api/v1/machines/{machine}/shells/{id}/stream` with
+`canaveral-session-v1`, the account cookie and a matching Origin. The
+gateway forwards the creator credential to the controller, which binds and
+revalidates the attachment. `POST /api/v1/machines/{machine}/terminal-sessions/{id}/close`
+retires the session. Unavailable controller or runner support is reported as
+`capability_unsupported`. The dashboard adds `attachedFiles` and
+`attachedShell` flags to distinguish local connectors from provider support.
+[Remote terminal relay](guest-access.md#remote-terminal-relay)
+
 Frontend/controller fixture checks do not establish native stream disconnection,
 provider cleanup, mobile capture, model execution or deployment acceptance. No
 native experiment, enrollment, update rollout or deployment is performed by

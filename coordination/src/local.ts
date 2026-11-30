@@ -217,6 +217,7 @@ import { enabledRuntimes, legacyDigest, loadHost, normalizeOperatorTemplate as n
 import { DashboardError } from "./dashboard.ts";
 import type { DashboardConnectors, DownloadSource, StreamAttachment } from "./dashboard.ts";
 import type { ByteReader } from "./control/transfers.ts";
+import { terminalAttachments } from "./guest/terminal-attachments.ts";
 import type { DisplayConnection, BootEpoch } from "./guest/display.ts";
 import type { DeviceRequest } from "./providers/mobile.ts";
 import { mobileDisplayBoot, sameMobileDisplayBoot, SimulatorDisplays } from "./providers/simulator-display.ts";
@@ -417,8 +418,11 @@ export function createLocalConnectors(options: LocalConnectorOptions): Dashboard
         return withSession(context, async () => {
           const release = await holdAssignment(context.machine, context.folder);
           try {
-            if (options.attachShell) await options.attachShell(request, action, check);
-            else { const { attachShell } = await import("./guest/server.ts"); await attachShell(request, action, check); }
+            const detach = terminalAttachments(context.host).claim(request.machineId, uuid(request.sessionId ?? ""));
+            try {
+              if (options.attachShell) await options.attachShell(request, action, check);
+              else { const { attachShell } = await import("./guest/server.ts"); await attachShell(request, action, check); }
+            } finally { detach(); }
           } finally { await release(); }
         });
       },

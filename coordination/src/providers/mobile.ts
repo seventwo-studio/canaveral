@@ -466,7 +466,11 @@ export class MobileProvider {
       if ([...this.sessions.keys()].filter(k => k.startsWith(uuid(machine.id) + ":")).length >= 8) throw new ServiceError("Too many device shells.", 429);
       const connection = await this.transport.shells.open(argv, this.environment());
       try { if (check) await authorized(check); }
-      catch (error) { await connection.close().catch(() => {}); throw error; }
+      catch (error) {
+        // A lost close acknowledgement must leave the owned PTY reachable for cleanup.
+        try { await connection.close(); } catch { this.sessions.set(key, connection); }
+        throw error;
+      }
       this.sessions.set(key, connection);
       return { session: args.session, state: "open" };
     }

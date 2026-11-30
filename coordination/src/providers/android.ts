@@ -872,6 +872,22 @@ export class AndroidProvider extends MobileProvider {
   openVideo(machine: RecordValue, image: RecordValue, folder: string, options: AndroidVideoOptions, check: Authorized, cleanupCheck?: Authorized, beforeDispatch?: () => Promise<void>): Promise<NativePipe> {
     return openAndroidVideo(this, machine, image, folder, options, check, cleanupCheck, beforeDispatch);
   }
+  /** Only opening a PTY needs ADB endpoint discovery. I/O and owned cleanup
+   * address the already opened native process, under the runner's boot fence. */
+  async ownerShellControl(machine: RecordValue, image: RecordValue, folder: string, request: DeviceRequest): Promise<RecordValue> {
+    if (typeof machine.ownerId !== "string" || machine.lease != null || machine.warm != null)
+      throw new ServiceError("Account terminal authority ended.", 410);
+    this.executionAllowed(machine);
+    if (request.action === "shell-open") return this.control(machine, image, folder, request);
+    const result = await this.shellControl(machine, request, []);
+    if (request.action === "shell-resize" && result.rows === request.arguments.rows && result.cols === request.arguments.cols)
+      return { resized: true };
+    if (request.action === "shell-read") {
+      const data = decodeData(result.data, 1_048_576);
+      if (data.length > 65_536) return { ...result, data: data.subarray(-65_536).toString("base64"), truncated: true };
+    }
+    return result;
+  }
   override async control(machine: RecordValue, image: RecordValue, folder: string, input: DeviceRequest): Promise<RecordValue> {
     this.executionAllowed(machine);
     const request = operationRequest(input), args = request.arguments, action = request.action;

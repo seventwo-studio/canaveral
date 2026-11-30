@@ -10,6 +10,7 @@ import { owns, requireAdmin, requireScope } from "./contracts.ts";
 import type { ControlModule, ControlOptions, ControlRequest } from "./contracts.ts";
 
 import { initializeLifecycle, isDeleted, computeReserved, deletion, hasPendingPowerOff, leaseOwned, lifecycleAssignment, reportLifecycle } from "./lifecycle.ts";
+import { TERMINAL_PLATFORMS, terminalSelectors, offersTerminal } from "./terminal-capability.ts";
 
 import { hostProvider, legacyJson, legacyDigest, normalizeTemplate } from "./templates.ts";
 import { initializeInfrastructure, claimSetup, healthReady, recordInfrastructure, recordHostImages } from "./infrastructure.ts";
@@ -115,6 +116,12 @@ export function validateOffer(value: unknown): Json {
   } else for (const image of result.templates) {
     const mobile = ["android", "ios"].includes(image.os);
     if ((mobile && image.os !== result.provider) || (["android", "ios"].includes(result.provider) && !mobile)) failure("Mobile templates require their matching device provider.");
+  }
+  if ("remoteTerminal" in input) {
+    const selectors = input.remoteTerminal;
+    if (!Array.isArray(selectors) || new Set(selectors).size !== selectors.length ||
+        !selectors.every(platform => TERMINAL_PLATFORMS.includes(platform))) return failure("Invalid remote terminal offer.", 400);
+    result.remoteTerminal = [...selectors].sort();
   }
   if ("mobileDisplay" in input) {
     const runtimes = result.runtimes ?? [result.provider];
@@ -408,10 +415,12 @@ export class MachineStore implements ControlModule {
     result.capabilities = { desktopStream: graphical, screenshot: graphical, files: mobile || guest, shell: image.os === "android" || guest, accessibility: graphical };
     result = lifecycleAssignment(db, { ...result, id: String(row.id) });
     for (const hook of this.hooks) result = hook.assignment?.(db, result, forHost) ?? result;
-    if (!forHost && mobile) {
-      const host = db.prepare(`SELECT enabled,${mobileDisplaySelectors} AS mobileDisplay FROM hosts h WHERE id=?`).get(row.host!);
-      result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+    if (!forHost) {
+      const host = db.prepare(`SELECT enabled,${mobileDisplaySelectors} AS mobileDisplay,${terminalSelectors} AS remoteTerminal FROM hosts h WHERE id=?`).get(row.host!);
+      if (mobile) result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
         !result.deletion && !leaseOwned(db, String(row.id)) && offersMobileDisplay(host.mobileDisplay, image);
+      result.capabilities.remoteTerminal = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+        !result.deletion && !leaseOwned(db, String(row.id)) && offersTerminal(host.remoteTerminal, image);
     }
     return result;
   }

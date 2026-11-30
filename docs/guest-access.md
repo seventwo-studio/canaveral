@@ -2,8 +2,7 @@
 
 The local workspace supports Linux desktop VMs alongside Android emulators and
 configured iOS simulators. It uses the existing authenticated operation API for
-files, shells and native accessibility data. Displays use one authenticated dashboard WebSocket/RFB contract and viewer. These are local delivery capabilities,
-not completion of consumer leases or every platform/backend combination.
+files, shells and native accessibility data. Displays use one authenticated dashboard WebSocket/RFB contract and viewer. Files and live accessibility inspection use locally attached connectors. Remote desktop and terminal sessions have separate controller relays.
 
 ## Linux desktop setup
 
@@ -220,17 +219,14 @@ permissions apply.
 
 **Terminals** opens independent persistent PTYs. Each retains its own working
 directory, environment and processes; output uses byte offsets and a bounded
-64 KiB tail. There is no application-defined shell count cap; users and agents decide how
-many sessions to open.
+64 KiB tail. Local shell limits depend on the provider.
 The local terminal uses an authenticated WebSocket for direct input/output,
 independent of the durable machine-operation queue. Reads poll the attached PTY
 at roughly 50 ms; keystrokes are sent immediately, with no 80 ms input debounce
 or one-second browser output poll. Writes are ordered per connection, never
 automatically replayed after disconnect. Resize messages share that connection.
-Established terminal streams do not occupy the short HTTP request pool or impose
-a shell count cap. They require a locally attached runner; remote interactive
-shell routing still needs the outbound broker. Shell creation/closure retain
-durable operation receipts.
+Established local terminal streams release the short HTTP request slot.
+Local shell creation and closure retain durable operation receipts.
 Closing the workspace requests closure. Browser reload/sign-out can leave a PTY
 until its ten-minute activity timeout. Linux PTYs live inside the guest; losing
 the host transport does not promise to terminate detached guest processes.
@@ -242,12 +238,56 @@ same-origin upgrade requests and a valid administrator account session
 before opening a guest channel. It rechecks session validity, owned machine state
 and attached host freshness while connected. Logout, stopping the guest or losing
 contact closes the channel. A standalone dashboard reaches remote hosts through
-the [remote desktop relay](#remote-desktop-relay). Remote shells and files still
-need the separate [outbound transport](access-transport.md), whose consumer-lease
-and cross-network acceptance remain open.
+the [remote desktop relay](#remote-desktop-relay). Remote terminals use the relay below. Files require a locally attached runner.
 Provider connections close even if the WebSocket upgrade or stream fails.
 Disposable gateway fixtures keep 40 screen streams open while ordinary inventory
 requests still succeed; they do not establish native provider scale or throughput.
+
+## Remote terminal relay
+
+A standalone dashboard can open PTYs on a running, account-owned Android
+emulator or an Apple-hosted Linux desktop or headless guest with guest access.
+The Apple macOS guest-helper adapter also supports the relay. These paths have
+portable fixture coverage for Linux and Android. Native acceptance and macOS
+relay integration coverage are open. iOS simulators have no shell.
+
+The controller advertises `remoteTerminal` in machine capabilities when the
+runner advertises a compatible adapter and the machine is eligible. The
+gateway uses the browser's same-origin session cookie to reserve and attach
+the viewer. The runner attaches outbound under its host credential. The
+controller binds the session and its attachment generation to the creator's
+credential, exact assignment and host credential. The machine owner, account
+administrators and controller operator follow desktop access rules. Personal
+tokens require `machines:access`. Lease members cannot use this route,
+including through an administrator credential.
+
+The broker rechecks access on every message and while idle. Logout, credential
+revocation or scope loss, account disable, owner change, lease membership, stop
+and deletion end access. The runner also checks its assignment and provider
+execution authority. A PTY's private identity stays on the runner. Local and
+relayed attachments share a single viewer lock per PTY. Terminal contents
+are carried as stream data and are never written into relay logs or receipts.
+
+Each host can hold 16 remote PTYs, with four per machine and eight per owner
+on that host. The controller also limits each credential to eight live
+sessions and each machine to 64 new session IDs per five minutes. Attaching
+takes at most 30 seconds. A terminal ends after five minutes without input,
+resize or output, or one hour after admission. Permits include pending opens,
+detached PTYs and unconfirmed cleanup. A runner restart can recover cleanup
+from private receipts. It cannot resume the old viewer or assume that an
+uncertain PTY has ended.
+
+A viewer that disconnects can reconnect to its still-running PTY for 30
+seconds using the same credential and a new attachment generation. Reconnect
+replays the available output tail. It never retransmits input. Explicit close
+retires the session and requests provider cleanup. Terminal cleanup covers
+the owned PTY. Guest background jobs can outlive it.
+
+Text controls fit 16 KiB and terminal output uses binary messages up to 64 KiB.
+The broker reads one message per direction at a time, binds socket writes to a
+small queue and closes a stalled relay write after five seconds. A busy
+controller may delay message delivery with bounded retries. Lost input
+acknowledgements are never replayed.
 
 ## Native accessibility for machines and simulators
 
