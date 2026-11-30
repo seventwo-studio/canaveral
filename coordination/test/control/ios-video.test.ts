@@ -29,7 +29,7 @@ function fixture(t: { after(fn: () => void): void }) {
 test("iOS video uses one continuous native H264 source with exact UDID and isolated unbuffered environment", async t => {
   const f = fixture(t), source = await f.provider.openVideo({}, {}, f.root, options, f.check);
   assert.equal(f.opened, 1); assert.equal(f.observed, 2);
-  assert.deepEqual(f.calls[0]!.argv, ["/fixture/idb", "video-stream", "--format", "h264", "--fps", "30", "--scale-factor", "1", "--udid", f.id]);
+  assert.deepEqual(f.calls[0]!.argv, ["/fixture/idb", "video-stream", "--format", "h264", "--fps", "30", "--scale-factor", "1", "--udid", f.id.toUpperCase()]);
   assert.deepEqual(f.calls[0]!.options.env, { DEVELOPER_DIR: "/fixture/xcode", PATH: "/fixture/bin", PYTHONUNBUFFERED: "1" });
   assert.deepEqual(await source.read(65536, 1000), Buffer.from([0, 0, 0, 1, 0x65]));
   assert.deepEqual(await source.read(2, 1000), Buffer.from([0, 0])); assert.equal(f.opened, 1);

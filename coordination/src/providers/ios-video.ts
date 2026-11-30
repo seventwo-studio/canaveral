@@ -1,6 +1,6 @@
 /** Continuous native H.264 capture; frame acquisition never uses screenshots or input locks. */
 import { ServiceError } from "../errors.ts";
-import { authorized, markCaptureNotRunning, unsupported } from "./mobile.ts";
+import { authorized, idbUdid, markCaptureNotRunning, unsupported } from "./mobile.ts";
 import { MAX_VIDEO_READ_MS } from "../mobile-video.ts";
 import type { Authorized, NativePipe, RecordValue } from "./mobile.ts";
 import type { IosProvider } from "./ios.ts";
@@ -26,7 +26,7 @@ export async function openIosVideo(provider: IosProvider, machine: RecordValue, 
     return ready;
   };
   const udid = await preflight().catch(error => { throw markCaptureNotRunning(error); });
-  const pipe = await provider.transport!.pipe!([String(provider.config.idb ?? "idb"), "video-stream", "--format", "h264", "--fps", "30", "--scale-factor", "1", "--udid", udid], { env: { ...provider.idbEnvironment(), PYTHONUNBUFFERED: "1" }, timeoutMs: 30000, maxBytes: 65536 });
+  const pipe = await provider.transport!.pipe!([String(provider.config.idb ?? "idb"), "video-stream", "--format", "h264", "--fps", "30", "--scale-factor", "1", "--udid", idbUdid(udid)], { env: { ...provider.idbEnvironment(), PYTHONUNBUFFERED: "1" }, timeoutMs: 30000, maxBytes: 65536 });
   let stopped: Promise<void> | undefined, reason: "duration" | "cancelled" | "failed" | undefined, timer: ReturnType<typeof setTimeout> | undefined;
   let reading = false, checkedAt = Number.NEGATIVE_INFINITY;
   let nativeRead: Promise<Uint8Array> | undefined;

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { ServiceError, object } from "../errors.ts";
 import { assignmentFingerprint, noLinks, present, StateLock } from "../runtime-process.ts";
 import type { LeaseAuthorization } from "../runtime-process.ts";
-import { MobileProvider, MAX_OUTPUT, SUPERVISOR_REFUSED, SupervisorLaunchError, atomicUpload, authorized, canonical, confined, containerParts, decodeData, digest, encoded, integer, locked, operationRequest, privateDirectory, readJson, readRegular, saveJson, text, unsupported, uuid } from "./mobile.ts";
+import { MobileProvider, MAX_OUTPUT, idbUdid, SUPERVISOR_REFUSED, SupervisorLaunchError, atomicUpload, authorized, canonical, confined, containerParts, decodeData, digest, encoded, integer, locked, operationRequest, privateDirectory, readJson, readRegular, saveJson, text, unsupported, uuid } from "./mobile.ts";
 import type { Authorized, ByteReader, DeviceRequest, Download, LeaseSupervisorStatus, NativePipe, RecordValue, RunOptions, SupervisedChild } from "./mobile.ts";
 import { leasedApps, redactHost, tail } from "./ios-apps.ts";
 import { fenceLeaseAuthorization, publishLeaseAuthorization, requireLeaseAccess } from "./lease-supervision.ts";
@@ -70,7 +70,7 @@ export class IosProvider extends MobileProvider {
    * is outside that set; it is reached only through its own companion's private socket. */
   idbCommand(udid: string, args: readonly string[], tail: readonly string[] = []): string[] {
     const scope = this.scope.getStore(), idb = String(this.config.idb ?? "idb");
-    return scope ? [idb, "--companion", scope.companion, ...args, ...tail] : [idb, ...args, "--udid", uuid(udid), ...tail];
+    return scope ? [idb, "--companion", scope.companion, ...args, ...tail] : [idb, ...args, "--udid", idbUdid(udid), ...tail];
   }
   async idb(udid: string, args: readonly string[]): Promise<string> {
     return this.runText(this.idbCommand(udid, args), { env: this.idbEnvironment() });
