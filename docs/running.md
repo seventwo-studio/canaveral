@@ -165,6 +165,27 @@ the unit, a guardian included, stops the service and so fences every lease.
 Kubernetes pods never receive `CAP_KILL`; see
 [libvirt supervision](libvirt-supervision.md#kubernetes) for that gap.
 
+### Cold storage on Apple hosts
+
+For persistent Apple Linux VMs, add one `coldStorage` store to the private
+host configuration. Use a directory store on a filesystem separate from VM
+storage, or an operator-controlled S3-compatible HTTPS namespace. Create the
+store marker before starting the daemon. The configuration examples and
+namespace requirements are in [Cold storage](cold-storage.md#host-configuration-and-capability).
+
+The daemon probes the store on startup and every 30 seconds. When started with
+`--config`, it reloads the cold storage section after file changes. Rotate S3
+credentials in place. A failed probe withdraws readiness. The daemon logs
+probe failures, refused directives and bounded operation codes without
+printing credentials or archive contents.
+
+Keep `<state>/cold-storage/` with the host's persistent state. Its private
+per-machine journals hold fences, archive custody and pending receipts across
+restarts. Use the same state directory when restarting the daemon. Parked
+archives and interrupted operations retain their original host and store
+bindings. Portable fixtures exercise recovery. Live VM and S3 acceptance
+remain open.
+
 ## Docker
 
 Container and deployment files must select the Node.js runtime and the same CLI
