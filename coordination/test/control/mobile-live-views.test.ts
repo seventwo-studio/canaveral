@@ -37,8 +37,9 @@ function fixture(t: TestContext, devices = 1) {
     principal: () => token === options.adminToken ? { kind: "operator", user: null, scopes: ["admin"] } : principalHash(undefined, tokenHash(token)) });
   const ids = Array.from({ length: devices }, () => String(machines.create({ id: randomUUID(), name: "phone", templateId: phone.id, resources: {} }, req("POST", "/v1/machines")).id));
   const states = new Map(ids.map(id => [id, "running"]));
-  const heartbeat = (captureJournalsReady?: boolean) => object(machines.heartbeat(host, hostToken, {
+  const heartbeat = (captureJournalsReady?: boolean, captureJournals?: unknown) => object(machines.heartbeat(host, hostToken, {
     offer, reports: Object.fromEntries([...states].map(([id, state]) => [id, { state }])),
+    ...(captureJournals === undefined ? {} : { captureJournals }),
     ...(captureJournalsReady === undefined ? {} : { health: { status: "passed", checkedAt: now, capabilities: { captureJournalsReady } } }),
   }));
   heartbeat();
@@ -299,3 +300,21 @@ test("recording admission counts disconnected live captures until positive clean
   assert.equal(admitted.status, 201);
   assert.deepEqual(f.reserved(), held);
 });
+
+for (const phase of ["unattached", "attached", "legacy-attached"] as const) {
+  test(`an interrupted live attachment is reconciled from controller evidence: ${phase}`, t => {
+    const f = fixture(t), base = f.reserved(), view = f.create();
+    const capture = f.capture(view), report = { version: 1, entries: [], issues: [] };
+    if (phase === "attached") f.heartbeat(undefined, report);
+    if (phase !== "unattached") f.attach(view, "host");
+    const observed = f.heartbeat(undefined, { ...report, entries: [{
+      id: view.captureId, machineId: view.machineId, generation: capture.generation,
+      kind: "live", state: "attaching", restored: true, hostCleaned: false,
+    }] });
+    const uncertain = phase === "legacy-attached";
+    assert.deepEqual(observed.captureRecovery, { blocked: false });
+    assert.deepEqual(observed.captureJournalAcknowledged, uncertain ? [] : [view.captureId]);
+    assert.deepEqual([f.read(view).state, f.capture(view).cleaned], ["ended", !uncertain]);
+    assert.equal(f.reserved().cpu, base.cpu + Number(uncertain));
+  });
+}

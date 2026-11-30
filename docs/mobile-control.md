@@ -1581,7 +1581,9 @@ v0.7.1. A new runner uses the legacy readiness and finish protocol when the
 controller heartbeat does not advertise dispatch checks. A new controller
 allows the v0.7.1 finish sequence for recording sessions attached by a runner
 that has never reported capture journals. The new peer still enforces its
-per-device capture guard.
+per-device capture guard. If a runner that previously reported capture journals
+is downgraded to v0.7.1, the new controller refuses capture with
+`capture_journal_uncertain` until recovery completes.
 
 A recording or new live capture receives 429 while all four host slots are
 held. An ended capture still holds its slot while cleanup is unproven. If all

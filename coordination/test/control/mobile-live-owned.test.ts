@@ -316,7 +316,12 @@ test("a view ends when its credential is revoked, and an unprovable capture stop
   assert.equal((await session()).body.cleaned, false);
   // The owner cannot abandon it; an administrator can, once its deadline has passed.
   assert.equal((await f.api("POST", `/v1/machines/${machineId}/video-sessions/${capture}/abandon`, { reason: "idb stop unconfirmed" }, owner.session)).status, 403);
-  await until(async () => (await f.api("POST", `/v1/machines/${machineId}/video-sessions/${capture}/abandon`, { reason: "idb stop unconfirmed; host inspected" }, f.admin)).status === 200, "abandonment after the deadline", 90000);
+  const abandon = () => f.api("POST", `/v1/machines/${machineId}/video-sessions/${capture}/abandon`, { reason: "idb stop unconfirmed; host inspected" }, f.admin);
+  assert.equal((await abandon()).status, 409);
+  using db = new DatabaseSync(join(f.root, "controller.sqlite"));
+  db.exec("PRAGMA busy_timeout=5000");
+  db.prepare("UPDATE mobile_video_sessions SET deadline=0 WHERE id=?").run(capture);
+  assert.equal((await abandon()).status, 200);
   assert.equal((await session()).body.cleaned, false, "abandonment claims no cleanup");
 });
 
@@ -465,6 +470,14 @@ test("a runner that stops proves its running capture clean first, and a view tha
   const viewer = await f.watch(owner.session, watched);
   await until(() => media(viewer.got).length >= 3, "live segments");
   const capture = viewer.stream.view.captureId;
+  const send = f.runner.transport.request.bind(f.runner.transport);
+  let saved: RecordValue | undefined;
+  t.mock.method(f.runner.transport, "request", (...args: Parameters<typeof send>) => {
+    if (args[1].endsWith(`/video-sessions/${capture}/finish`) && !saved) {
+      saved = JSON.parse(readFileSync(captureJournal(f.root, watched, capture), "utf8")) as RecordValue;
+    }
+    return send(...args);
+  });
   const id = randomUUID();
   const dispatched = Promise.withResolvers<void>(), hubClosing = Promise.withResolvers<void>(), lateDone = Promise.withResolvers<void>();
   const runner = f.runner as unknown as { launch(key: string, authorized: () => boolean, work: (context: HostWorkContext) => Promise<void>): void };
@@ -509,8 +522,7 @@ test("a runner that stops proves its running capture clean first, and a view tha
   // Its viewer is told by the host, in-band, that the capture is ending.
   assert.deepEqual(viewer.stream.ended, { reason: "capture_ended", source: "host" });
   // The running capture was stopped and proven while the runner still could, and reported.
-  const saved = JSON.parse(readFileSync(captureJournal(f.root, watched, capture), "utf8"));
-  assert.deepEqual([saved.state, saved.cleaned], ["finished", true]);
+  assert.deepEqual([saved?.state, saved?.cleaned], ["finished", true]);
   assert.deepEqual([f.stats.open, f.stats.encodersOpen], [0, 0]);
   assert.equal((await session(watched, capture)).cleaned, true, "the receipt reached the controller before the runner let go");
   // The late view was taken by no one: no journal, no attachment, nothing native.

@@ -1,13 +1,13 @@
 import test from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { CaptureJournals } from "../../src/capture-journals.ts";
 import { LeaseClient } from "../../src/sdk.ts";
 import { MachineLiveClient } from "../../src/video-sdk.ts";
 import type { LiveStream } from "../../src/video-sdk.ts";
 import { acquire, alive, arch, emulators, harness, skip, sleep, slowEmulatorStop, until } from "./android-fixture.ts";
-import type { Harness, HarnessOptions } from "./android-fixture.ts";
+import type { HarnessOptions } from "./android-fixture.ts";
 import { collect, ordered, stoppedWithin } from "./live-fixture.ts";
 
 /** Live captures through the real Android provider at the points where a capture's cleanup is
@@ -19,9 +19,17 @@ import { collect, ordered, stoppedWithin } from "./live-fixture.ts";
 const LEASE = { cpu: 2, memoryMiB: 2048, diskGiB: 8 };
 type Viewer = { id: string; stream: LiveStream; got: ReturnType<typeof collect> };
 const media = (viewer: Viewer) => viewer.got.segments.filter(s => s.kind === "media");
-const journal = (h: Harness, machine: string, capture: string) => JSON.parse(readFileSync(join(h.root, "runner", "work", "live", `${machine}.${capture}.json`), "utf8")) as { state: string; cleaned?: boolean; hostCleaned?: boolean; deviceStopped?: boolean };
+function savedJournals(t: TestContext): Map<string, Record<string, unknown>> {
+  const saved = new Map<string, Record<string, unknown>>(), save = CaptureJournals.prototype.save;
+  t.mock.method(CaptureJournals.prototype, "save", function (this: CaptureJournals, ...args: Parameters<typeof save>) {
+    save.apply(this, args);
+    saved.set(args[1], structuredClone(args[2]));
+  });
+  return saved;
+}
 
 test("a view closed during preflight, recorder spawn, streaming or rollover leaves the capture proven clean", { skip, timeout: 240000 }, async t => {
+  const saved = savedJournals(t);
   // Three-second capture runs, so a rollover is reached quickly (natively a run lasts 180 seconds).
   const options: HarnessOptions = { extra: { cpu: 1, memoryMiB: 256 }, encoder: "fragments", liveEpochSeconds: 3 };
   const h = await harness(t, 1, options), app = await h.application();
@@ -54,7 +62,7 @@ test("a view closed during preflight, recorder spawn, streaming or rollover leav
     // Positive cleanup, reported by the runner itself: nothing was left for an administrator.
     await until(async () => (await lease.video.inspect(capture)).cleaned === true, `positive cleanup of a capture left ${label}`, 20000);
     t.diagnostic(`left ${label}: ${segments} segment(s) received, clean ${Date.now() - left} ms later, ${recorders().length} recorder(s) started so far`);
-    assert.deepEqual([journal(h, a.machineId, capture).state, journal(h, a.machineId, capture).cleaned], ["finished", true], label);
+    assert.deepEqual([saved.get(capture)?.state, saved.get(capture)?.cleaned], ["finished", true], label);
     assert.equal(recorders().some(recorder => recorder.running), false, `no recorder runs after a capture left ${label}`);
     assert.equal(h.media.encodersOpen, 0);
     assert.deepEqual(await h.reserved(), LEASE, `the capture's reservation is released after it was left ${label}`);
@@ -95,6 +103,7 @@ test("a view closed during preflight, recorder spawn, streaming or rollover leav
 });
 
 test("the live capture of an owned Android device that its runner cannot prove stopped settles only when the provider reports the emulator process gone", { skip, timeout: 240000 }, async t => {
+  const saved = savedJournals(t);
   const options: HarnessOptions = { extra: { cpu: 1, memoryMiB: 256 }, encoder: "fragments" };
   const h = await harness(t, 1, options), machine = randomUUID();
   const account = await h.api("POST", "/v1/auth/setup", { username: "admin", password: "correct-horse-battery-staple-fixture" });
@@ -138,8 +147,8 @@ test("the live capture of an owned Android device that its runner cannot prove s
   // The runner reported only its own encoder's exit; the device's observed stop completes the proof.
   await until(async () => (await session()).cleaned === true, "cleanup settled by the device's observed stop");
   assert.equal((await session()).hostCleaned, true);
-  await until(() => journal(h, machine, capture).deviceStopped === true, "the runner to retain the proven emulator stop");
-  assert.deepEqual([journal(h, machine, capture).state, journal(h, machine, capture).cleaned, journal(h, machine, capture).hostCleaned], ["unknown", false, true]);
+  await until(() => saved.get(capture)?.deviceStopped === true, "the runner to retain the proven emulator stop");
+  assert.deepEqual([saved.get(capture)?.state, saved.get(capture)?.cleaned, saved.get(capture)?.hostCleaned], ["unknown", false, true]);
   await until(() => recorder.running === false, "the recorder to end with its emulator");
   assert.equal(h.media.encodersOpen, 0);
   await until(async () => { const reserved = await h.reserved(); return reserved.cpu === base.cpu - 2 && reserved.memoryMiB === base.memoryMiB - 2048; }, "neither the stopped device nor its capture reserved");
@@ -153,5 +162,5 @@ test("the live capture of an owned Android device that its runner cannot prove s
   assert.notEqual(next, capture);
   again.stream.close(); await again.got.done;
   await until(async () => (await h.api("GET", `/v1/machines/${machine}/video-sessions/${next}`)).body.cleaned === true, "the runner's own recorder proof");
-  assert.deepEqual([journal(h, machine, next).state, journal(h, machine, next).cleaned], ["finished", true]);
+  assert.deepEqual([saved.get(next)?.state, saved.get(next)?.cleaned], ["finished", true]);
 });
