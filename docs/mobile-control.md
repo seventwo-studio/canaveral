@@ -379,8 +379,14 @@ Recover in this order:
 4. **Delete** the machine. Abandonment unblocks only this deletion. It still
    blocks another capture on that machine, and the session keeps its 1 CPU and
    256 MiB reservation, and its host slot, until the deletion completes. The
-   operator owns any residue, which the device's deletion removes. A confirmed
-   device stop permits this recovery even if the capture journal is unreadable.
+   operator owns any residue. A confirmed device stop permits this recovery
+   even if the capture journal is unreadable.
+
+On iOS, the source runs as a host process. Completing an abandoned simulator's
+deletion releases the capture reservation without checking that the host-side
+source or encoder exited. Before abandoning an iOS capture, independently
+verify both exits on the host. This remains an operator gate for iOS live
+view, which is off by default.
 
 A positive cleanup receipt that arrives after abandonment is still recorded and
 releases the reservation as usual. Sessions left uncleaned on machines deleted
@@ -1711,10 +1717,8 @@ by the recording path's rules. A wedged encoder never frees capacity.
   reservation by itself. It records the runner's proof that capture never
   started or that it stopped. A saved `hostCleaned: true` receipt can repeat
   proof of encoder exit, and still needs separate proof that the recorder
-  stopped. An `attaching` journal found on restart could be an older copy from
-  before native dispatch. It triggers host-wide refusal and keeps the
-  reservation held. A restored `started` journal for a held capture also
-  triggers recovery. A valid journal that records unproven native stop
+  stopped. A restored `started` journal for a held capture still triggers
+  host-wide recovery. A valid journal that records unproven native stop
   keeps the device reserved under the ordinary cleanup rules. A valid encoder-only receipt is still eligible for
   independent stop proof when the host is clear. An orphaned live capture
   journal that still holds a device causes `capture_cleanup_unproven` when
