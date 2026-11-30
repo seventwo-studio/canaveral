@@ -4,14 +4,37 @@ import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
+import { getCACertificates } from 'node:tls';
 import { parseArgs } from 'node:util';
 
 const usage = 'node script/smoke.mjs --url <controller URL> --token-file <path> --template <id> [--ca-file <path>] [--name <prefix>] [--timeout-seconds N] [--keep-on-failure] [--json]';
 const protocol = 'canaveral-session-v1';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 class SmokeError extends Error {}
+class SmokeTimeout extends SmokeError {
+  code = 'timeout';
+  constructor(operation, outcome) {
+    super('Timed out waiting for ' + operation + '.');
+    this.operation = operation;
+    this.outcome = outcome;
+  }
+}
+
+function rejectDiagnostics() {
+  const network = ['http', 'http2', 'https', 'tls', 'net'];
+  const debug = (process.env.NODE_DEBUG ?? '').split(',').some(selector => {
+    const pattern = selector.trim().replace(/[|\\{}()[\]^$+?.]/g, '\\$&').replaceAll('*', '.*');
+    return network.some(category => new RegExp('^' + pattern + '$', 'i').test(category));
+  });
+  const flags = [process.env.NODE_OPTIONS, ...process.execArgv].join(' ');
+  if (debug || process.env.NODE_DEBUG_NATIVE || process.env.SSLKEYLOGFILE ||
+      /(?:^|[\s"'])--(?:trace[-_]tls|tls[-_]keylog)(?=$|[\s"'=])/.test(flags)) {
+    throw new SmokeError('Disable Node HTTP or TLS diagnostics before running the smoke check.');
+  }
+}
 
 function options() {
+  rejectDiagnostics();
   const { values } = parseArgs({ options: {
     url: { type: 'string' }, 'token-file': { type: 'string' }, template: { type: 'string' },
     'ca-file': { type: 'string' }, name: { type: 'string', default: 'smoke' },
@@ -28,11 +51,15 @@ function options() {
   if (url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
     throw new SmokeError('Use the controller origin.');
   }
-  let token, ca;
+  let token, extraCa;
   try {
     token = readFileSync(values['token-file'], 'utf8').trim();
-    ca = values['ca-file'] ? readFileSync(values['ca-file']) : undefined;
+    extraCa = values['ca-file'] ? readFileSync(values['ca-file'], 'utf8') : undefined;
   } catch { throw new SmokeError('Could not read the token or CA file.'); }
+  if (extraCa !== undefined && !/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/.test(extraCa)) {
+    throw new SmokeError('The CA file must contain a PEM certificate.');
+  }
+  const ca = extraCa === undefined ? undefined : [...getCACertificates('default'), extraCa].join('\n');
   return { url, token, ca, template: values.template, prefix: values.name, timeout: seconds * 1000,
     keep: values['keep-on-failure'], json: values.json };
 }
@@ -43,7 +70,7 @@ function context(timeout, signal) {
   return label => {
     if (active.aborted) throw new SmokeError('Interrupted by ' + active.reason + '.');
     const ms = Math.ceil(deadline - performance.now());
-    if (ms < 1) throw new SmokeError('Timed out waiting for ' + label + '.');
+    if (ms < 1) throw new SmokeTimeout(label);
     return { timeoutMs: ms, signal: active };
   };
 }
@@ -76,7 +103,7 @@ function phaseOf(machine) {
   return machine.ready === true ? 'ready' : 'running without readiness';
 }
 
-function pngInfo(bytes, decodePng, requireNonBlank = false) {
+function pngInfo(bytes, decodePng) {
   const width = bytes.length >= 24 ? bytes.readUInt32BE(16) : 0;
   const height = bytes.length >= 24 ? bytes.readUInt32BE(20) : 0;
   if (width < 64 || height < 64 || width > 8192 || height > 8192 || width * height > 16_777_216) {
@@ -84,9 +111,7 @@ function pngInfo(bytes, decodePng, requireNonBlank = false) {
   }
   let image;
   try { image = decodePng(bytes, width, height); } catch { throw new SmokeError('Screenshot is not a supported, decodable PNG.'); }
-  if (requireNonBlank && !image.rgb.some((value, index, rgb) => value !== rgb[index % 3])) {
-    throw new SmokeError('Screenshot contains only one color.');
-  }
+  if (!image.rgb.some((value, index, rgb) => value !== rgb[index % 3])) return null;
   return { width, height, bytes: bytes.length };
 }
 
@@ -97,7 +122,9 @@ function openOwnerDisplay(config, path, signal) {
   const key = randomBytes(16).toString('base64');
   const expected = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   return new Promise((resolve, reject) => {
-    const fail = () => reject(new SmokeError('Owner display attachment failed.'));
+    const fail = () => reject(signal.reason?.name === 'TimeoutError'
+      ? new SmokeTimeout('owner display attachment')
+      : new SmokeError('Owner display attachment failed.'));
     const request = (secure ? httpsRequest : httpRequest)(new URL(path, config.url), {
       agent: false, signal,
       ...(secure ? { ca: config.ca, minVersion: 'TLSv1.2', rejectUnauthorized: true } : {}),
@@ -135,19 +162,33 @@ async function probeDesktop(config, sdk, visual, api, machinePath, remaining, pr
   }, path, id);
   const disconnect = () => connection.close();
   signal.addEventListener('abort', disconnect, { once: true });
-  const budget = label => Math.min(30_000, remaining(label).timeoutMs);
+  const step = async (operation, work) => {
+    const budget = Math.min(30_000, remaining(operation).timeoutMs);
+    try { return await work(budget); }
+    catch (error) {
+      if (signal.reason?.name === 'TimeoutError' ||
+          (error.code === 'session_incomplete' && error.message.startsWith('Display response timed out'))) {
+        throw new SmokeTimeout(operation);
+      }
+      throw error;
+    }
+  };
   try {
+    if (signal.reason?.name === 'TimeoutError') throw new SmokeTimeout('owner display attachment');
     if (signal.aborted) throw new SmokeError('Owner display attachment was interrupted.');
-    const ready = await connection.receive(budget('owner display broker'));
+    const ready = await step('owner display broker', ms => connection.receive(ms));
+    if (ready === null) throw new SmokeTimeout('owner display broker');
     if (ready?.type !== 'ready' || ready.capability !== 'display' || ready.sessionId !== id ||
         ready.generation !== session.generation) throw new SmokeError('Owner display broker did not confirm readiness.');
-    const display = await visual.DisplayClient.connect(connection, { timeoutMs: budget('desktop handshake'), decodeImage: visual.decodePng });
-    probe.frame = pngInfo(await display.screenshot(budget('desktop frame')), visual.decodePng);
-    if (await display.takeControl(budget('desktop input ownership')) !== 'owned') {
+    const display = await step('desktop handshake', timeoutMs => visual.DisplayClient.connect(connection, { timeoutMs, decodeImage: visual.decodePng }));
+    const frame = 'non-blank desktop frame';
+    probe.frame = await poll(remaining, () => frame,
+      async () => pngInfo(await step(frame, ms => display.screenshot(ms)), visual.decodePng));
+    if (await step('desktop input ownership', ms => display.takeControl(ms)) !== 'owned') {
       throw new SmokeError('Owner display did not grant input control.');
     }
-    await display.pressKey(0xffe1); // Tap Shift without typing into the guest.
-    if (await display.releaseControl(budget('desktop input release')) !== 'view-only') {
+    await step('desktop key', () => display.pressKey(0xffe1)); // Tap Shift without typing into the guest.
+    if (await step('desktop input release', ms => display.releaseControl(ms)) !== 'view-only') {
       throw new SmokeError('Owner display did not confirm input release.');
     }
     probe.key = 'Shift';
@@ -187,7 +228,9 @@ async function probeDevice(visual, api, path, remaining, probe, os) {
     if (bytes.length > 4 * 1024 * 1024 || bytes.toString('base64') !== screenshot.data) {
       throw new SmokeError('Device screenshot receipt contains invalid PNG data.');
     }
-    return pngInfo(bytes, visual.decodePng, true);
+    const image = pngInfo(bytes, visual.decodePng);
+    if (!image) throw new SmokeError('Screenshot contains only one color.');
+    return image;
   }
   probe.before = await capture();
   const key = os === 'android' ? 'KEYCODE_HOME' : 'HOME';
@@ -206,6 +249,11 @@ function describe(error) {
   }
   if (error.code === 'tls_verification_failed') return 'Controller TLS verification failed.';
   return 'Request or session could not be confirmed.';
+}
+
+function failureDetails(phase, error) {
+  return { phase, ...(error instanceof SmokeTimeout ? { operation: error.operation, code: error.code } : {}),
+    message: describe(error) };
 }
 
 async function smoke(config, sdk, visual, transport) {
@@ -231,14 +279,14 @@ async function smoke(config, sdk, visual, transport) {
       const { json } = await transport.call(method, path, body, [200, 201], method === 'POST', body?.id, limits);
       return record(json);
     } catch (error) {
-      if (error.code === 'timeout' && method === 'GET') remaining(label);
+      if (error.code === 'timeout') throw new SmokeTimeout(label, error.outcome);
       throw error;
     }
   };
   const adopt = machine => {
     if (machine.id !== requestId || machine.name !== create.name || machine.template?.id !== config.template ||
-        !uuid.test(machine.ownerId) || !uuid.test(machine.hostId)) {
-      throw new SmokeError('Controller returned a mismatched or unowned machine. Inspect the original request ID.');
+        !uuid.test(machine.hostId)) {
+      throw new SmokeError('Controller returned a mismatched machine. Inspect the original request ID.');
     }
     evidence.machineId = machine.id;
     evidence.host = machine.hostId;
@@ -247,12 +295,6 @@ async function smoke(config, sdk, visual, transport) {
   const remaining = context(config.timeout, abort.signal);
   try {
     await timed('preflight', async () => {
-      // This route admits the operator and admin-scoped credentials. Require
-      // an authenticated machine-scoped credential before any mutation.
-      if (await api(remaining, 'credential check', 'GET', '/v1/users')
-        .then(() => true, error => { if (error.status === 403) return false; throw error; })) {
-        throw new SmokeError('Use an account credential without administrator access.');
-      }
       const health = await api(remaining, 'controller health', 'GET', '/healthz');
       if (typeof health.version === 'string') evidence.controllerVersion = health.version;
       const templates = list(await api(remaining, 'template catalogue', 'GET', '/v1/templates'), 'templates');
@@ -265,7 +307,11 @@ async function smoke(config, sdk, visual, transport) {
     let machine = await timed('create', async () => {
       remaining('machine creation');
       attemptedCreate = true;
-      try { return adopt(await api(remaining, 'machine creation', 'POST', '/v1/machines', create)); }
+      try {
+        const created = adopt(await api(remaining, 'machine creation', 'POST', '/v1/machines', create));
+        if (!uuid.test(created.ownerId)) throw new SmokeError('The created machine has no account owner. Use an account credential.');
+        return created;
+      }
       catch (error) { if (definiteRefusal(error)) attemptedCreate = false; throw error; }
     });
     const path = '/v1/machines/' + evidence.machineId;
@@ -292,7 +338,7 @@ async function smoke(config, sdk, visual, transport) {
       remaining('probe completion');
     });
   } catch (error) {
-    evidence.failure = { phase, message: abort.signal.aborted ? 'Interrupted by ' + abort.signal.reason + '.' : describe(error) };
+    evidence.failure = failureDetails(phase, abort.signal.aborted ? new SmokeError('Interrupted by ' + abort.signal.reason + '.') : error);
   }
 
   try {
@@ -341,7 +387,7 @@ async function smoke(config, sdk, visual, transport) {
     }
   } catch (error) {
     evidence.cleanup.state = 'unproven';
-    evidence.cleanup.failure = { phase, message: describe(error) };
+    evidence.cleanup.failure = failureDetails(phase, error);
   } finally {
     for (const [signal, handler] of Object.entries(interrupt)) process.off(signal, handler);
   }

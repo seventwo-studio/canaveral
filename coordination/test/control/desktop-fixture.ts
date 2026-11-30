@@ -7,6 +7,7 @@ import type { RecordValue } from '../../src/runtime-process.ts';
 class FixtureDisplay implements DisplayConnection {
   private output: Buffer[] = [Buffer.from('RFB 003.008\n')];
   private stage = 0;
+  frames = 0;
   closed = false;
   readonly input: Buffer[] = [];
   constructor(displays: FixtureDisplay[], private readonly width: number, private readonly height: number) { displays.push(this); }
@@ -30,7 +31,10 @@ class FixtureDisplay implements DisplayConnection {
         frame.writeUInt16BE(1, 2);
         frame.writeUInt16BE(this.width, 8);
         frame.writeUInt16BE(this.height, 10);
-        for (let i = 16; i < frame.length; i += 4) frame[i] = (i / 4) % 256;
+        // A newly attached viewer sees one uniform frame before the desktop paints.
+        if (this.frames++ > 0) {
+          for (let i = 16; i < frame.length; i += 4) frame[i] = (i / 4) % 256;
+        }
         this.output.push(frame);
       }
     }
@@ -49,12 +53,11 @@ export async function desktopFixture(origin: string, root: string, enrollment: s
   const image: RecordValue = { id: 'desktop-fixture', revision: '1', os: apple ? 'macos' : 'linux',
     arch: apple ? 'arm64' : 'amd64', mode: 'desktop', ...(apple ? { guestAccess: true } : {}),
     minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 }, image: '/fixture/desktop.img' };
-  const stalled = { ...image, id: 'desktop-stalled' };
   const headless = { id: 'headless-fixture', revision: '1', os: 'linux', arch: 'arm64', mode: 'headless',
     minimum: image.minimum, image: '/fixture/headless.img' };
   const kind = apple ? 'apple' : 'libvirt';
   const config: HostConfig = { url: origin, stateDir: join(root, 'desktop-runner'), enrollmentToken: enrollment, name: 'desktop-runner',
-    provider: kind, storage: join(root, 'desktop-disks'), templates: apple ? [image, stalled, headless] : [image],
+    provider: kind, storage: join(root, 'desktop-disks'), templates: apple ? [image, headless] : [image],
     capacity: { cpu: 4, memoryMiB: 8192, diskGiB: 64 }, pollIntervalSeconds: .25 };
   const clock = { suspendAware: true, now: () => performance.now() / 1000, wall: () => Date.now() / 1000 };
   const stopped = new Set<unknown>(), removed = new Set<unknown>();
@@ -65,7 +68,7 @@ export async function desktopFixture(origin: string, root: string, enrollment: s
         if (machine.desired === 'stopped') stopped.add(machine.id);
         return { state: machine.desired };
       },
-      async ready(machine: RecordValue) { return machine.templateId !== stalled.id; },
+      async ready() { return true; },
       async removeOwnedStorage(machine: RecordValue, _image: RecordValue, _folder: string, id: string) {
         if (!stopped.has(machine.id)) throw new Error('Fixture must first confirm stop.');
         removed.add(machine.id);
@@ -89,6 +92,6 @@ export async function desktopFixture(origin: string, root: string, enrollment: s
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   })();
-  return { image, stalled, headless, displays, removed,
+  return { image, headless, displays, removed,
     async close() { pumping = false; await pump; await runner.close(); } };
 }
