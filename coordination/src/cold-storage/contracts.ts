@@ -383,10 +383,11 @@ export function parseColdMachineStorage(value: unknown): ColdMachineStorage {
 
 export function parseColdDiscovery(value: unknown): ColdDiscovery {
   const v = object(value);
-  fields(v, "discovery fields", ["protocolVersion"]);
+  if (!Object.hasOwn(v, "protocolVersion")) invalid("discovery version");
   if (v.protocolVersion !== COLD_STORAGE_VERSION) {
     throw new ServiceError("Unsupported cold storage protocol.", 409, { code: "capability_unsupported" });
   }
+  fields(v, "discovery fields", ["protocolVersion"]);
   return v as unknown as ColdDiscovery;
 }
 

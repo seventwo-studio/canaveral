@@ -217,7 +217,7 @@ test("capability, negotiation, acknowledgement and heartbeat batches are strict"
   assert.deepEqual(parseColdHostHeartbeat(host), host);
   assert.deepEqual(parseColdHostHeartbeat({ capability: null, reports: [] }), { capability: null, reports: [] });
   rejects(parseColdDiscovery, [{ ...discovered, extra: true }, {}]);
-  rejects(parseColdDiscovery, [{ protocolVersion: 2 }], "capability_unsupported");
+  rejects(parseColdDiscovery, [{ protocolVersion: 2 }, { protocolVersion: 2, futureField: true }], "capability_unsupported");
   rejects(parseColdCapability, [
     { ...capability, protocolVersion: 2 }, { ...capability, storeId: null }, { ...capability, ready: "yes" }, { ...capability, extra: true },
   ]);
