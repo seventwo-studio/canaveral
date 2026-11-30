@@ -5,6 +5,7 @@
  * never queues one. Uncertain outcomes become `unknown` and are never replayed.
  * Idle stop is a controller pass over account-owned devices that only requests `stopped`.
  * Everything here has portable fixture coverage only; no native SDK or Xcode run is recorded. */
+import { coldDiskReserved, coldFenced, coldMachine } from "./cold-ledger.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { identifier } from "../consumers.ts";
 import { object, ServiceError } from "../errors.ts";
@@ -120,7 +121,11 @@ function templateRuntime(template: Record<string, unknown>, platform: MobilePlat
   const value = platform === "android" ? device.systemImage : device.runtime;
   return typeof value === "string" ? value : undefined;
 }
-function machineIdOf(entry: string): string { return entry.startsWith(".removing-") ? entry.slice(10, 46) : entry; }
+function machineIdOf(entry: string): string {
+  if (entry.startsWith(".removing-")) return entry.slice(10, 46).toLowerCase();
+  if (entry.startsWith(".cold-restore-")) return entry.slice(14, 50).toLowerCase();
+  return entry.toLowerCase();
+}
 function reasonText(value: unknown): string {
   if (typeof value !== "string" || !value.trim() || value.length > 1000 || /[\u0000-\u0008\u000b-\u001f\u007f]/.test(value)) invalid("Resolution requires a reason of at most 1000 characters.");
   return value as string;
@@ -186,7 +191,9 @@ export class HostUpkeep implements ControlModule {
     // Nothing is handed to a runner whose heartbeat advertised no upkeep; it could not run it,
     // and the operation then fails as never collected instead of ending unknown.
     if (!this.capability(db, host)) return [];
-    const rows = db.prepare("SELECT * FROM host_operations WHERE host=? AND state IN ('queued','running') ORDER BY rowid LIMIT 8").all(host) as unknown as OperationRow[];
+    const rows = (db.prepare("SELECT * FROM host_operations WHERE host=? AND state IN ('queued','running') ORDER BY rowid LIMIT 8").all(host) as unknown as OperationRow[])
+      .filter(row => row.kind !== "storage-purge" || !(JSON.parse(row.request).entries as string[]).some(name =>
+        name.startsWith(".cold-") || coldFenced(db, machineIdOf(name))));
     // Only what this response delivers counts as collected.
     const collected = db.prepare("UPDATE host_operations SET dispatched=? WHERE id=? AND state='queued' AND dispatched IS NULL");
     for (const row of rows) collected.run(this.store.clock(), row.id);
@@ -339,10 +346,15 @@ export class HostUpkeep implements ControlModule {
     const result = object(JSON.parse(inspection!.result ?? "{}")), listed = new Map<string, Record<string, unknown>>();
     for (const entry of Array.isArray(result.entries) ? result.entries : []) { const e = object(entry); if (typeof e.name === "string") listed.set(e.name, e); }
     for (const name of args.entries as string[]) {
-      if (result.complete !== true || listed.get(name)?.removable !== true || this.owner(db, machineIdOf(name)) === "live") refuse("Named storage has a live owner or was not proven removable by that inspection.", "storage_owner_exists");
+      const entry = listed.get(name), namedOwner = this.owner(db, machineIdOf(name));
+      const reportedOwner = typeof entry?.machineId === "string" ? this.owner(db, entry.machineId) : "unknown";
+      if (name.startsWith(".cold-") || result.complete !== true || entry?.removable !== true ||
+          [namedOwner, reportedOwner].some(owner => owner === "live" || owner === "cold_custody" || owner === "cold_archive")) refuse("Named storage has a live owner or was not proven removable by that inspection.", "storage_owner_exists");
     }
   }
-  private owner(db: DatabaseSync, machine: string): "live" | "deleted" | "absent" {
+  private owner(db: DatabaseSync, machine: string): "live" | "deleted" | "absent" | "cold_custody" | "cold_archive" {
+    const cold = coldMachine(db, machine);
+    if (cold?.state != null) return cold.phase === null && cold.state === "parked" && !coldDiskReserved(db, machine) ? "cold_archive" : "cold_custody";
     if (!db.prepare("SELECT 1 FROM machines WHERE id=?").get(machine)) return "absent";
     return isDeleted(db, machine) ? "deleted" : "live";
   }
@@ -370,7 +382,7 @@ export class HostUpkeep implements ControlModule {
     const latest = (query: string, machine: string): number | null => { const value = db.prepare(query).get(machine)?.at; return typeof value === "number" ? value : null; };
     for (const row of db.prepare("SELECT * FROM machines WHERE host=? ORDER BY id").all(host) as unknown as MachineRow[]) {
       const template = object(JSON.parse(row.template));
-      if (isDeleted(db, row.id) || template.mode !== "device") continue;
+      if (isDeleted(db, row.id) || coldFenced(db, row.id) || template.mode !== "device") continue;
       const leased = has("lease_members") && !!db.prepare("SELECT 1 FROM lease_members WHERE machine=?").get(row.id);
       const configured = Object.hasOwn(policy.templates, String(template.id)) ? policy.templates[String(template.id)]! : policy.defaultSeconds;
       const candidate: IdleCandidate = { machineId: row.id, name: object(JSON.parse(row.request)).name, templateId: template.id, desired: row.desired, observed: row.observed, leased,
@@ -443,15 +455,20 @@ export class HostUpkeep implements ControlModule {
     const current = !!inspection && now - inspection.updated < STORAGE_INSPECTION_SECONDS;
     const entries = (Array.isArray(result.entries) ? result.entries : []).map(value => {
       // The controller's own ledger decides whether an owner is live; a name it cannot map is unknown.
-      const { removes, ...entry } = object(value), owner = typeof entry.machineId === "string" && machineUuid.test(entry.machineId) ? this.owner(db, entry.machineId) : "unknown";
+      const { removes, ...entry } = object(value);
+      const namedOwner = typeof entry.name === "string" ? this.owner(db, machineIdOf(entry.name)) : "unknown";
+      const coldEntry = typeof entry.name === "string" && entry.name.startsWith(".cold-");
+      const owner = coldEntry || namedOwner === "cold_custody" ? "cold_custody" : namedOwner === "cold_archive" ? namedOwner
+        : typeof entry.machineId === "string" && machineUuid.test(entry.machineId) ? this.owner(db, entry.machineId) : "unknown";
       const wouldRemove = current && result.complete === true && entry.removable === true && (owner === "absent" || owner === "deleted");
       // What a purge removes is listed only for an entry this purge would remove.
       return { ...entry, ...(wouldRemove && removes !== undefined ? { removes } : {}), controllerOwner: owner, wouldRemove,
-        reason: wouldRemove ? entry.reason : !current ? "inspection_expired" : result.complete !== true ? "inventory_incomplete" : owner === "live" ? "live_owner" : entry.reason };
+        reason: wouldRemove ? entry.reason : !current ? "inspection_expired" : result.complete !== true ? "inventory_incomplete" : owner === "live" ? "live_owner" : owner === "cold_custody" || owner === "cold_archive" ? owner : entry.reason };
     });
     // A journal has no entry of its own in a purge: it is removed with the storage it belongs to.
     const removed = new Set(entries.filter(entry => entry.wouldRemove).map(entry => (entry as Record<string, unknown>).name));
-    for (const entry of entries as Record<string, unknown>[]) if (typeof entry.removedWith === "string") entry.wouldRemove = removed.has(entry.removedWith);
+    for (const entry of entries as Record<string, unknown>[]) if (typeof entry.removedWith === "string" && entry.controllerOwner !== "cold_custody" && entry.controllerOwner !== "cold_archive")
+      entry.wouldRemove = removed.has(entry.removedWith);
     return { hostId: host.id, supported: !!capability, evaluatedAt: now,
       idleStop: { policy: configured, ...(preview === undefined ? {} : { previewSeconds: preview }),
         devices: devices.map(device => ({ ...device, ...(stops.has(device.machineId) ? { lastIdleStop: stops.get(device.machineId) } : {}) })) },

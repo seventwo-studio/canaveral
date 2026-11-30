@@ -732,7 +732,7 @@ export function parseColdActionStatus(value: unknown): ColdActionStatus {
       if (v.code !== null || (action !== "park" && v.phase !== "restore-publish")) invalid("action abort");
       break;
     case "abandoned":
-      if (v.code !== null || action === "abandon") invalid("action abandonment");
+      if (v.code !== null) invalid("action abandonment");
       break;
     case "refused":
       if ((action !== "park-abort" && action !== "restore-abort") || v.code !== coldStorageErrors.abortTooLate.code) invalid("abort refusal");

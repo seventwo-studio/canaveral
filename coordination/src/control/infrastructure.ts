@@ -1,3 +1,5 @@
+import { coldDiskReserved, coldFenced, coldTable, requireNotCold } from "./cold-ledger.ts";
+import { computeReserved, isDeleted } from "./lifecycle.ts";
 import { persistedOffer } from "./machines.ts";
 import { physicalMapping } from "../physical-domains.ts";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -141,12 +143,6 @@ export function recordHostImages(db: DatabaseSync, hostId: string, value: unknow
   }
   db.prepare("INSERT OR REPLACE INTO host_image_inventory VALUES (?,?,?)").run(hostId, JSON.stringify(definitions), now);
 }
-function deleted(db: DatabaseSync, id: string): boolean {
-  return !!db.prepare("SELECT 1 FROM machine_deletions WHERE machine=? AND state='complete'").get(id) || !!db.prepare("SELECT 1 FROM lease_cleanup_members WHERE machine=? AND state='complete'").get(id);
-}
-function computeReserved(db: DatabaseSync, row: Record<string, unknown>): boolean {
-  return !!db.prepare("SELECT 1 FROM lease_members WHERE machine=?").get(String(row.id)) || row.desired === "running" || row.observed !== "stopped" || !!db.prepare("SELECT 1 FROM machine_power_offs WHERE machine=? AND state!='succeeded'").get(String(row.id));
-}
 export class InfrastructureStore {
   readonly capacity: CapacityLedger;
   constructor(readonly store: SqliteStore) {
@@ -207,11 +203,13 @@ export class InfrastructureStore {
       for (const [key, label] of [["virtualMachines", "Virtual machines"], ["simulators", "Simulators"], ["retainedDisks", "Stopped machine disks"], ["images", "Images"], ["imageTasks", "Image imports and captures"], ["inference", "Inference"]]) categories.set(key!, { id: key!, label: label!, ...zero() });
       const allocations: Record<string, unknown>[] = [];
       for (const row of db.prepare("SELECT * FROM machines WHERE host=? ORDER BY id").all(id)) {
-        if (deleted(db, String(row.id))) continue;
-        const request = parse(row.request), size = resources(request.resources), active = computeReserved(db, row);
+        if (isDeleted(db, String(row.id))) continue;
+        const request = parse(row.request), size = resources(request.resources), active = computeReserved(db, { id: String(row.id), desired: String(row.desired), observed: String(row.observed) });
         const category = active ? ["android", "ios", "tvos", "watchos"].includes(String(parse(row.template).os)) ? "simulators" : "virtualMachines" : "retainedDisks", group = categories.get(category)!;
-        group.diskGiB += size.diskGiB; if (active) { group.cpu += size.cpu; group.memoryMiB += size.memoryMiB; }
-        allocations.push({ id: row.id, name: request.name, resources: size, desired: row.desired, observed: offer ? row.observed : "unknown", computeReserved: active });
+        const diskReserved = coldDiskReserved(db, String(row.id));
+        if (diskReserved) group.diskGiB += size.diskGiB;
+        if (active) { group.cpu += size.cpu; group.memoryMiB += size.memoryMiB; }
+        allocations.push({ id: row.id, name: request.name, resources: size, desired: row.desired, observed: offer ? row.observed : "unknown", computeReserved: active, diskReserved });
       }
       for (const row of db.prepare("SELECT reserved_disk FROM image_tasks WHERE host=? AND state IN ('queued','running','unknown')").all(id)) categories.get("imageTasks")!.diskGiB += Number(row.reserved_disk);
       const artifacts = new Map<string, number>(), records = new Map<string, Record<string, unknown>>();
@@ -242,7 +240,9 @@ export class InfrastructureStore {
         categories.set(shared.id, shared);
       }
       for (const resource of keys) if ([...categories.values()].reduce((n, g) => n + g[resource], 0) !== reserved[resource]) throw new ServiceError("Reservation category accounting is unavailable.", 503);
-      return { hostId: id, ...(mapping ? { physicalDomainId: mapping.domainId } : {}), capacity: offer?.capacity ?? zero(), limits: offer ? this.capacity.hostLimits(db, id) : zero(), reserved, images, categories: [...categories.values()], available: offer ? this.capacity.remaining(db, id) : zero(), pressure: pressureView(db, id, this.store.clock()), samples: offer ? db.prepare("SELECT * FROM resource_samples WHERE host=? ORDER BY captured DESC LIMIT 360").all(id).map(r => ({ receivedAt: r.captured, ...parse(r.report) })) : [], allocations };
+      const archiveBytes = coldTable(db, "cold_machines") ? Number(db.prepare(`SELECT COALESCE(SUM(json_extract(parked,'$.archive.archiveBytes')),0) AS bytes
+        FROM cold_machines WHERE host=? AND state!='retired'`).get(id)!.bytes) : 0;
+      return { hostId: id, archiveBytes, ...(mapping ? { physicalDomainId: mapping.domainId } : {}), capacity: offer?.capacity ?? zero(), limits: offer ? this.capacity.hostLimits(db, id) : zero(), reserved, images, categories: [...categories.values()], available: offer ? this.capacity.remaining(db, id) : zero(), pressure: pressureView(db, id, this.store.clock()), samples: offer ? db.prepare("SELECT * FROM resource_samples WHERE host=? ORDER BY captured DESC LIMIT 360").all(id).map(r => ({ receivedAt: r.captured, ...parse(r.report) })) : [], allocations };
     });
   }
 }
@@ -291,7 +291,11 @@ export function consolidateLocalRuntimes(store: SqliteStore, targetId: string, s
       if (!runtimes.includes(String(old.provider)) && !(id === target && old.provider === proposed.provider)) throw new ServiceError("Runtime does not belong to this physical host configuration.", 409);
       if (old.inference || old.leaseProtocol) throw new ServiceError("Retain inference and lease execution contracts through a separate migration.", 409);
       if (db.prepare("SELECT 1 FROM inference_jobs WHERE host=? AND state NOT IN ('succeeded','failed','cancelled')").get(id)) throw new ServiceError("Active historical inference work requires separate migration.", 409);
-      for (const machine of db.prepare("SELECT template FROM machines WHERE host=?").all(id)) if (!templates.some(t => same(t, parse(machine.template)))) throw new ServiceError("Retain every assigned immutable image definition during consolidation.", 409);
+      for (const machine of db.prepare("SELECT id,template FROM machines WHERE host=?").all(id)) {
+        const machineId = String(machine.id);
+        if (coldFenced(db, machineId) && !isDeleted(db, machineId)) requireNotCold(db, machineId);
+        if (!templates.some(t => same(t, parse(machine.template)))) throw new ServiceError("Retain every assigned immutable image definition during consolidation.", 409);
+      }
       if (id !== target && (db.prepare("SELECT 1 FROM images WHERE host=?").get(id) || db.prepare("SELECT 1 FROM image_tasks WHERE host=?").get(id))) throw new ServiceError("Historical image storage requires explicit ownership migration.", 409);
     }
     for (const image of templates) {

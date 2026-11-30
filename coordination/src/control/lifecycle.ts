@@ -1,3 +1,5 @@
+import { coldFenced, coldMachine, requireNotCold } from "./cold-ledger.ts";
+import { requireUnusedColdRequest } from "./cold-storage.ts";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { identifier } from "../consumers.ts";
@@ -59,16 +61,16 @@ export function leaseCleanup(db: DatabaseSync, machineId: string): CleanupRow | 
 }
 
 export function isDeleted(db: DatabaseSync, machineId: string): boolean {
-  return deletion(db, machineId)?.state === "complete" || leaseCleanup(db, machineId)?.state === "complete";
+  return coldMachine(db, machineId)?.state === "retired" || deletion(db, machineId)?.state === "complete" || leaseCleanup(db, machineId)?.state === "complete";
 }
 
 export function hasPendingPowerOff(db: DatabaseSync, machineId: string): boolean {
   return !!db.prepare("SELECT 1 FROM machine_power_offs WHERE machine=? AND state!='succeeded'").get(machineId);
 }
 
-/** Storage is reserved for every non-deleted machine; use this for CPU/memory only. */
+/** CPU and memory reservation; working disk has its own receipt-backed predicate. */
 export function computeReserved(db: DatabaseSync, row: MachineReservation): boolean {
-  if (isDeleted(db, row.id)) return false;
+  if (coldFenced(db, row.id) || isDeleted(db, row.id)) return false;
   return leaseOwned(db, row.id) || row.desired === "running" || row.observed !== "stopped" || hasPendingPowerOff(db, row.id);
 }
 
@@ -96,10 +98,12 @@ function requestIntent(store: SqliteStore, req: ControlRequest, action: "power-o
     const oldDeletion = db.prepare("SELECT * FROM machine_deletions WHERE id=?").get(requestId) as unknown as IntentRow | undefined;
     for (const old of [oldPower, oldDeletion]) if (old) visibleMachine(db, principal, old.machine);
     const machine = visibleMachine(db, principal, machineId);
+    requireUnusedColdRequest(db, principal, requestId);
     const old = action === "power-off" ? oldPower : oldDeletion;
     const other = action === "power-off" ? oldDeletion : oldPower;
     if (other || (old && old.machine !== machineId)) throw new ServiceError("Request UUID already belongs to another lifecycle operation.", 409);
     if (old) return { id: old.id, machineId, state: old.state };
+    requireNotCold(db, machineId);
     if (deletion(db, machineId)) throw new ServiceError("A deletion intent already exists. Reuse its request ID.", 409);
     if (leaseOwned(db, machineId)) throw new ServiceError("Lease-owned machines use lease cleanup.", 409);
     requireNotPooled(db, machineId);

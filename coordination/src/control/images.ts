@@ -1,3 +1,4 @@
+import { requireNotCold } from "./cold-ledger.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, fsyncSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
@@ -246,6 +247,7 @@ export class ImagesController {
         if (!owner || (principal && !owns(principal, owner.owner))) throw new ServiceError("Unknown machine.", 404);
       }
       if (old) { if (!same(JSON.parse(old.request), intent)) throw new ServiceError("Capture ID belongs to another specification."); return taskView(old); }
+      requireNotCold(db, machineId);
       const machine = db.prepare("SELECT * FROM machines WHERE id=?").get(machineId)!;
       requireHostAdmission(db, String(machine.host));
       this.online(db, String(machine.host));

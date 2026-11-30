@@ -1,3 +1,6 @@
+import { coldDiskReserved, coldFenced, coldInventory, coldMachine, coldOperation, initializeColdStorage, requireNotCold } from "./cold-ledger.ts";
+import { coldAssignment, coldHeartbeat } from "./cold-heartbeat.ts";
+import { canPark, handleColdStorage, requireUnusedColdRequest } from "./cold-storage.ts";
 import { captureRecoveryStatus } from './capture-recovery.ts';
 import { timingSafeEqual } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
@@ -215,6 +218,7 @@ export function offersMobileDisplay(selectors: unknown, image: Json): boolean {
  */
 export function initializeMachines(db: DatabaseSync): void {
   initializeBlueprints(db);
+  initializeColdStorage(db);
   db.exec(`CREATE TABLE IF NOT EXISTS hosts (id TEXT PRIMARY KEY,credential TEXT NOT NULL,offer TEXT NOT NULL,seen REAL NOT NULL,enabled INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY,request TEXT NOT NULL,host TEXT NOT NULL,template TEXT NOT NULL,desired TEXT NOT NULL,observed TEXT NOT NULL,detail TEXT NOT NULL,updated REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS templates (id TEXT NOT NULL,revision TEXT NOT NULL,arch TEXT NOT NULL,definition TEXT NOT NULL,PRIMARY KEY(id,revision,arch));`);
@@ -331,6 +335,7 @@ export class MachineStore implements ControlModule {
       }
       for (const row of db.prepare("SELECT * FROM machines WHERE host=?").all(id)) {
         if (isDeleted(db, String(row.id))) continue;
+        requireNotCold(db, String(row.id));
         if (computeReserved(db, { id: String(row.id), desired: String(row.desired), observed: String(row.observed) })) failure("Confirm all assigned machines stopped before migration.", 409);
         if (!proposed.templates.some((template: Json) => equal(template, JSON.parse(String(row.template))))) failure("Retain all assigned template definitions before migration.", 409);
       }
@@ -377,7 +382,7 @@ export class MachineStore implements ControlModule {
     for (const row of db.prepare("SELECT * FROM machines WHERE host=?").all(hostId)) {
       if (row.id === exclude || isDeleted(db, String(row.id))) continue;
       const size = machineResources(JSON.parse(String(row.request)).resources);
-      used.diskGiB += size.diskGiB;
+      if (coldDiskReserved(db, String(row.id))) used.diskGiB += size.diskGiB;
       if (computeReserved(db, { id: String(row.id), desired: String(row.desired), observed: String(row.observed) })) { used.cpu += size.cpu; used.memoryMiB += size.memoryMiB; }
     }
     if (table(db, "inference_jobs")) for (const row of db.prepare("SELECT definition FROM inference_jobs WHERE host=? AND state NOT IN ('succeeded','failed','cancelled')").all(hostId)) {
@@ -416,10 +421,18 @@ export class MachineStore implements ControlModule {
     result = lifecycleAssignment(db, { ...result, id: String(row.id) });
     for (const hook of this.hooks) result = hook.assignment?.(db, result, forHost) ?? result;
     if (!forHost) {
+      const cold = coldInventory(coldMachine(db, String(row.id)));
+      result.capabilities.park = !cold && canPark(this, db, row);
+      if (cold) {
+        result.coldStorage = cold;
+        result.ready = false;
+        result.guestConnectionReady = false;
+        for (const name of Object.keys(result.capabilities)) result.capabilities[name] = false;
+      }
       const host = db.prepare(`SELECT enabled,${mobileDisplaySelectors} AS mobileDisplay,${terminalSelectors} AS remoteTerminal FROM hosts h WHERE id=?`).get(row.host!);
-      if (mobile) result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+      if (mobile && !cold) result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
         !result.deletion && !leaseOwned(db, String(row.id)) && offersMobileDisplay(host.mobileDisplay, image);
-      result.capabilities.remoteTerminal = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+      result.capabilities.remoteTerminal = !cold && !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
         !result.deletion && !leaseOwned(db, String(row.id)) && offersTerminal(host.remoteTerminal, image);
     }
     return result;
@@ -476,6 +489,7 @@ export class MachineStore implements ControlModule {
       // Check ownership before comparing an existing receipt or parsing its specification.
       const id = machineIdentifier(value.id), old = db.prepare("SELECT * FROM machines WHERE id=?").get(id);
       if (old && !owns(principal, old.owner)) failure("Unknown machine.", 404);
+      requireUnusedColdRequest(db, principal, id);
       const request = validateMachineRequest(value);
       if (old) {
         if (!equal(JSON.parse(String(old.intent)), request)) failure("Request identity is already used for another specification.", 409);
@@ -491,6 +505,7 @@ export class MachineStore implements ControlModule {
   createMachine(db: DatabaseSync, value: Json, leased = false, ownerId: string | null = null, baselines = leased): Json {
     if (!db.isTransaction) throw new TypeError("Machine admission requires the caller transaction.");
     const request = validateMachineRequest(value), id = request.id;
+    if (coldOperation(db, id)) failure("Machine identity already belongs to a lifecycle intent.", 409);
     if (leased && ownerId !== null) failure("Leased machines cannot acquire human ownership.", 409);
     const old = db.prepare("SELECT * FROM machines WHERE id=?").get(id);
     if (old) {
@@ -562,6 +577,7 @@ export class MachineStore implements ControlModule {
   desired(id: string, state: unknown, req: ControlRequest): Json {
     return this.transaction(db => {
       requireScope(req, "write"); const row = visibleMachine(db, req, id); id = String(row.id);
+      requireNotCold(db, id);
       if (state !== "running" && state !== "stopped") failure("Desired state must be running or stopped.");
       if (deletion(db, id)) failure("A machine with a deletion intent cannot change desired state.", 409);
       if (record(db, "lease_members", id)) failure("Lease-owned machines use lease lifecycle actions.", 409);
@@ -590,6 +606,7 @@ export class MachineStore implements ControlModule {
     return this.transaction(db => {
       const row = db.prepare("SELECT preparation_hash,prepared_at FROM machines WHERE id=?").get(id);
       if (!row?.preparation_hash || !secureEqual(String(row.preparation_hash), machineDigest(credential))) failure("Preparation credential rejected.", 401);
+      requireNotCold(db, id);
       db.prepare("UPDATE machines SET preparation_state='ready',prepared_at=? WHERE id=?").run(Number(row!.prepared_at) || this.store.clock(), id);
       return { prepared: true };
     });
@@ -623,7 +640,7 @@ export class MachineStore implements ControlModule {
         if (typeof detail !== "string" || [...detail].length > 2000) failure("Invalid status detail.");
         const row = db.prepare("SELECT * FROM machines WHERE id=?").get(machineId);
         if (!row || row.host !== id) failure("Cannot report a machine assigned to another host.", 403);
-        if (isDeleted(db, machineId)) continue;
+        if (isDeleted(db, machineId) || coldFenced(db, machineId)) continue;
         const knownReportFields = new Set(["powerOffId", "deletion", "leaseCleanup", ...this.hooks.flatMap(h => h.reportFields ?? [])]);
         for (const field of ["powerOffId", "deletion", "leaseCleanup", "leaseFenced"]) if (report[field] != null && !knownReportFields.has(field)) failure(`Machine receipt ${field} has no registered controller handler.`, 503);
         if (!reportLifecycle(db, id, machineId, report, this.store.clock())) continue;
@@ -640,15 +657,24 @@ export class MachineStore implements ControlModule {
       if (table(db, "inference_jobs") && !this.hooks.some(h => h.heartbeatFields?.includes("inferenceReports"))) reportInferenceJobs(db, id, value.inferenceReports ?? {}, this.store.clock());
       db.prepare("UPDATE hosts SET offer=?,seen=? WHERE id=?").run(JSON.stringify(proposed), this.store.clock(), id);
       for (const hook of this.hooks) hook.afterHeartbeat?.(db, id, value);
-      const machines = db.prepare("SELECT * FROM machines WHERE host=?").all(id).filter(row => !isDeleted(db, String(row.id))).map(row => this.machine(db, row, true, true));
+      const coldStorage = coldHeartbeat(db, id, value.coldStorage, this.store.clock());
+      const machines = db.prepare("SELECT * FROM machines WHERE host=?").all(id).flatMap(row => {
+        if (isDeleted(db, String(row.id))) return [];
+        const fence = coldAssignment(db, id, String(row.id));
+        if (fence === null) return [];
+        const assignment = this.machine(db, row, true, true);
+        return [fence ? { ...assignment, desired: "stopped", coldStorageFence: fence } : assignment];
+      });
       if (table(db, "image_tasks")) extra = { ...extra, imageTasks: assignedImageTasks(db, id, row => this.machine(db, row as MachineRow, true, true)), imageAcknowledged: acknowledgedImages(db, id) };
       if (table(db, "inference_jobs")) extra.inferenceJobs = assignedInferenceJobs(db, id, this.store.clock());
       for (const hook of this.hooks) extra = { ...extra, ...hook.heartbeatResponse?.(db, id, value) };
-      return { checksRequestedAt: 0, inferenceJobs: [], deviceOperations: [], accessSessions: [], imageTasks: [], imageAcknowledged: {}, ...extra, machines };
+      return { checksRequestedAt: 0, inferenceJobs: [], deviceOperations: [], accessSessions: [], imageTasks: [], imageAcknowledged: {}, ...extra, machines, ...(coldStorage ? { coldStorage } : {}) };
     });
   }
   handle(req: ControlRequest) {
     const { method, parts, body, token } = req;
+    const cold = handleColdStorage(this, req, operation => this.transaction(operation));
+    if (cold) return cold;
     const maintenance = this.maintenance.handle(req, operation => this.transaction(operation));
     if (maintenance) return maintenance;
     if (method === "POST" && req.path === "/v1/hosts/enroll") return { body: this.enroll(body, token) };
@@ -682,6 +708,7 @@ export class MachineStore implements ControlModule {
         fields(body, ["action"]);
         if (body.action !== "read" && body.action !== "write" && body.action !== "access") failure("Invalid authorization action.");
         requireScope(req, body.action as "read" | "write" | "access"); const row = visibleMachine(db, req, id);
+        if (body.action !== "read") requireNotCold(db, String(row.id));
         return { authorized: true, machineId: row.id, action: body.action };
       }) };
     }

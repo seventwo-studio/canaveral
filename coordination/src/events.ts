@@ -65,6 +65,7 @@ export const EVENT_KINDS: Record<string, EventKind> = {
   "machine.deletion_requested": { summary: "Owned storage deletion was requested." },
   "machine.deletion_blocked": { summary: "Owned storage deletion is blocked.", attention: true },
   "machine.deleted": { summary: "Owned storage deletion completed." },
+  "machine.cold_storage": { summary: "A machine cold storage action changed state." },
   "operation.succeeded": { summary: "A device or command operation succeeded.", routine: true },
   "operation.failed": { summary: "A device or command operation failed." },
   "operation.unknown": { summary: "A device or command operation has an unknown outcome; do not replay it.", attention: true },
@@ -158,7 +159,7 @@ export function projectEvents(db: DatabaseSync, now: number, projections: readon
   }
   return total;
 }
-export function eventView(row: EventRow, scope: "admin" | "application" = "admin"): EventView {
+export function eventView(row: EventRow, scope: "admin" | "application" | "account" = "admin"): EventView {
   let data: Record<string, unknown> = {};
   try { const parsed: unknown = JSON.parse(row.data); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, unknown>; } catch { /* A foreign row keeps an empty payload. */ }
   return {
@@ -166,13 +167,14 @@ export function eventView(row: EventRow, scope: "admin" | "application" = "admin
     ...(row.application ? { applicationId: row.application } : {}), ...(row.lease ? { leaseId: row.lease } : {}),
     ...(row.request ? { requestId: row.request } : {}),
     // Host identity and placement are operator inventory; an application sees its lease, request and member only.
-    ...(scope === "admin" && row.host ? { hostId: row.host } : {}), ...(row.machine ? { machineId: row.machine } : {}),
+    ...(scope !== "application" && row.host ? { hostId: row.host } : {}), ...(row.machine ? { machineId: row.machine } : {}),
     ...(scope === "admin" && row.subject ? { subject: row.subject } : {}),
-    data: Object.fromEntries(Object.entries(data).filter(([, value]) => value !== null)),
+    data: row.kind === "machine.cold_storage" ? data : Object.fromEntries(Object.entries(data).filter(([, value]) => value !== null)),
   };
 }
 
 export interface EventQuery {
+  coldOwner?: string;
   after?: number; tail?: number; since?: number; kinds: string[]; limit: number;
   application?: string; lease?: string; request?: string; host?: string; machine?: string;
 }
@@ -240,7 +242,7 @@ function firstSequenceSince(db: DatabaseSync, since: number, oldest: number, lat
  * Any other filter walks the primary key over at most EVENT_SCAN_WINDOW sequences: a page can then come
  * back short, or empty, with `more: true` and a cursor at the end of the window, and the caller continues
  * from there. `tail` with such a filter looks at the newest window only. */
-export function listEvents(db: DatabaseSync, query: EventQuery, scope: "admin" | "application" = "admin", window = EVENT_SCAN_WINDOW): EventPage {
+export function listEvents(db: DatabaseSync, query: EventQuery, scope: "admin" | "application" | "account" = "admin", window = EVENT_SCAN_WINDOW): EventPage {
   const where: string[] = [], args: Array<string | number> = [];
   if (query.kinds.length) {
     where.push("(" + query.kinds.map(kind => kind.endsWith(".*") ? "(kind>=? AND kind<?)" : "kind=?").join(" OR ") + ")");
@@ -251,6 +253,10 @@ export function listEvents(db: DatabaseSync, query: EventQuery, scope: "admin" |
   }
   const subjects = (["application", "lease", "request", "host", "machine"] as const).filter(key => query[key] !== undefined);
   for (const key of subjects) { where.push(`${key}=?`); args.push(query[key]!); }
+  if (query.coldOwner !== undefined) {
+    where.push("kind='machine.cold_storage' AND EXISTS (SELECT 1 FROM machines m WHERE m.id=events.machine AND m.owner=?)");
+    args.push(query.coldOwner);
+  }
   if (query.since !== undefined) { where.push("at>=?"); args.push(query.since); }
   const bounds = db.prepare("SELECT min(seq) AS oldest FROM events WHERE at IS NOT NULL").get() as { oldest: number | null };
   // AUTOINCREMENT never reuses a sequence, so the high-water mark survives pruning of the newest row.
@@ -260,7 +266,7 @@ export function listEvents(db: DatabaseSync, query: EventQuery, scope: "admin" |
   const latest = unstamped === null ? written : Math.min(written, unstamped - 1);
   const range = scope === "admin" ? { oldestSequence: bounds.oldest, latestSequence: latest } : {};
   // (application, seq) and (kind, seq) give sequence order directly; SQLite chooses them for these two shapes.
-  const indexed = (subjects.length === 1 && subjects[0] === "application" && !query.kinds.length) || (!subjects.length && query.kinds.length === 1 && !query.kinds[0]!.endsWith(".*"));
+  const indexed = query.coldOwner === undefined && ((subjects.length === 1 && subjects[0] === "application" && !query.kinds.length) || (!subjects.length && query.kinds.length === 1 && !query.kinds[0]!.endsWith(".*")));
   const source = indexed ? "events" : "events NOT INDEXED", filter = where.length ? " AND " + where.join(" AND ") : "";
   const floor = query.since === undefined || bounds.oldest === null ? 0 : firstSequenceSince(db, query.since, bounds.oldest, latest) - 1;
   if (query.tail !== undefined) {
@@ -419,7 +425,7 @@ function triggerDefinitions(has: (table: string) => boolean): TriggerDefinition[
       emit({ kind: "'machine.power_off_requested'", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine", data: { requestId: "NEW.id", state: "NEW.state" } })] },
     { name: "machine_power_off_changed", table: "machine_power_offs", requires: ["machines"], timing: "AFTER UPDATE OF state", when: "OLD.state IS NOT NEW.state", body: [
       emit({ kind: "'machine.power_off'", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine", data: { requestId: "NEW.id", state: "NEW.state", previous: "OLD.state" } })] },
-    { name: "machine_deletion_requested", table: "machine_deletions", requires: ["machines"], timing: "AFTER INSERT", body: [
+    { name: "machine_deletion_requested", table: "machine_deletions", requires: ["machines"], timing: "AFTER INSERT", when: "NEW.state <> 'complete'", body: [
       emit({ kind: "'machine.deletion_requested'", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine", data: { requestId: "NEW.id", state: "NEW.state" } })] },
     { name: "machine_deletion_changed", table: "machine_deletions", requires: ["machines"], timing: "AFTER UPDATE OF state", when: "OLD.state IS NOT NEW.state AND NEW.state IN ('blocked','complete')", body: [
       emit({ kind: "CASE NEW.state WHEN 'complete' THEN 'machine.deleted' ELSE 'machine.deletion_blocked' END", host: "(SELECT host FROM machines WHERE id=NEW.machine)", machine: "NEW.machine", subject: "NEW.machine",
