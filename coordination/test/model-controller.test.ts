@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { openLiveStateDb } from "./live-state-db.ts";
 import { parseControllerConfig } from "../src/main.ts";
 import { ConsumerClient } from "../src/consumer-client.ts";
 
@@ -141,12 +142,12 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }) {
     post("/v1/runners/model-jobs/report", { binding: runner.binding, assignmentId, sequence, receipt: value }, runner.credential, via);
   const inspectDomain = async (id: string) => (await get(`/v1/resource-domains/${id}`, admin)).body as { reserved: { cpu: number }; reservations: number };
   function rows(sql: string): Body[] {
-    const db = new DatabaseSync(statePath);
+    const db = openLiveStateDb(statePath);
     try { return db.prepare(sql).all().map(row => ({ ...row })) as Body[]; } finally { db.close(); }
   }
   /** Seeds rows directly in one transaction; used where the HTTP path would take minutes. */
   function seed(work: (db: DatabaseSync) => void): void {
-    const db = new DatabaseSync(statePath, { timeout: 15000 });
+    const db = openLiveStateDb(statePath);
     try { db.exec("BEGIN IMMEDIATE"); work(db); db.exec("COMMIT"); } finally { db.close(); }
   }
   assert.equal((await post("/v1/model-catalog", { model: MODEL, digest: DIGEST, adapter: "ollama", resources: JOB_RESOURCES }, admin)).status, 200);

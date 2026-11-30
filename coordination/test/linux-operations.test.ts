@@ -14,6 +14,7 @@ import test from "node:test";
 import { ConsumerClient, ConsumerServiceError, LeaseClient } from "../src/consumer-client.ts";
 import { DashboardPreviews } from "../src/dashboard-previews.ts";
 import { setTimeout as delay } from "node:timers/promises";
+import { openLiveStateDb } from "./live-state-db.ts";
 import type { AcquireRequest, Lease } from "../src/consumer-client.ts";
 
 type Body = Record<string, unknown>;
@@ -160,7 +161,7 @@ async function fixture(t: { after: (fn: () => Promise<void>) => void }, workspac
   const inspectDomain = async (id: string) => (await ok(get(`/v1/resource-domains/${id}`, admin))) as { reserved: { cpu: number }; reservations: number };
   const acquire = (extra: Partial<AcquireRequest> = {}): AcquireRequest => ({ id: randomUUID(), templateId: IMAGE.id, templateRevision: IMAGE.revision, arch: "amd64", ...extra });
   function rows(sql: string): Body[] {
-    const db = new DatabaseSync(statePath);
+    const db = openLiveStateDb(statePath);
     try { return db.prepare(sql).all().map(row => ({ ...row })) as Body[]; } finally { db.close(); }
   }
   await ok(post("/v1/linux-lease-images", {...IMAGE,...(workspace ? {workspaceIOVersion:1} : {})}, admin));
@@ -473,9 +474,12 @@ test('transfer role, foreign lease, strict path and oversized chunk checks',asyn
 
 test('additive workspace migration preserves legacy leases, assignments, credentials and operations',async t=>{
   const {f,client,lease,credential,a}=await ready(t);const op=intent();await client.createOperation(op);
-  const db=new DatabaseSync(f.statePath);
-  for(const [table,columns] of Object.entries({linux_lease_images:['workspace_version'],linux_lease_runner_approvals:['workspace_version'],linux_leases:['workspace_version','workspace','egress'],linux_lease_assignments:['workspace_version','workspace','egress','workspace_removed','data_plane_closed','files_lost'],linux_operations:['timeout_ms','execution_deadline']})) for(const column of columns) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
-  db.prepare('UPDATE linux_operations SET request=? WHERE id=?').run(JSON.stringify(op),op.id);db.close();await f.restart();
+  const db=openLiveStateDb(f.statePath);
+  try {
+    for(const [table,columns] of Object.entries({linux_lease_images:['workspace_version'],linux_lease_runner_approvals:['workspace_version'],linux_leases:['workspace_version','workspace','egress'],linux_lease_assignments:['workspace_version','workspace','egress','workspace_removed','data_plane_closed','files_lost'],linux_operations:['timeout_ms','execution_deadline']})) for(const column of columns) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+    db.prepare('UPDATE linux_operations SET request=? WHERE id=?').run(JSON.stringify(op),op.id);
+  } finally { db.close(); }
+  await f.restart();
   const reconnected=f.leaseClient(lease.id,credential);assert.equal((await reconnected.inspect()).id,lease.id);
   assert.equal((await reconnected.createOperation(op)).created,false);
   assert.equal(f.rows(`SELECT workspace_version FROM linux_leases WHERE id='${lease.id}'`)[0]!.workspace_version,null);
@@ -596,9 +600,12 @@ test('workspace queue retains ended boxes until both cleanup proofs, snapshots a
     assert.equal((await f.report(runner,a.id,2,f.receipt(a,{observedRevision:3,...f.stoppedClean,workspaceRemoved,dataPlaneClosed}))).status,409);
     assert.equal((await f.ok(f.get(`/v1/requests/${waiting.id}`,app.credential))).state,'waiting');
   }
-  const db=new DatabaseSync(f.statePath),row=db.prepare('SELECT specification FROM consumers WHERE id=?').get(app.id)!;
-  const spec=JSON.parse(row.specification as string);spec.linuxEgress.enabled=false;
-  db.prepare('UPDATE consumers SET specification=? WHERE id=?').run(JSON.stringify(spec),app.id);db.close();
+  const db=openLiveStateDb(f.statePath);
+  try {
+    const row=db.prepare('SELECT specification FROM consumers WHERE id=?').get(app.id)!;
+    const spec=JSON.parse(row.specification as string);spec.linuxEgress.enabled=false;
+    db.prepare('UPDATE consumers SET specification=? WHERE id=?').run(JSON.stringify(spec),app.id);
+  } finally { db.close(); }
   await f.ok(f.report(runner,a.id,2,f.receipt(a,{observedRevision:3,...f.stoppedClean,workspaceRemoved:true,dataPlaneClosed:true})));
   assert.equal((await f.ok(f.get(`/v1/requests/${waiting.id}`,app.credential))).state,'admitted');
   assert.deepEqual(JSON.parse(f.rows(`SELECT egress FROM linux_leases WHERE id='${waiting.id}'`)[0]!.egress as string),{enabled:false,policy:'public-https-v1'});
