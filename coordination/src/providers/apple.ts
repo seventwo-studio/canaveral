@@ -8,7 +8,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { appleColdSources, coldDirectory, requireAppleCold, validateAppleColdPayload } from "./apple-cold.ts";
+import { appleColdFileSha256, appleColdSources, coldDirectory, requireAppleCold, validateAppleColdPayload } from "./apple-cold.ts";
 import type { AppleColdPaths, AppleColdRoot } from "./apple-cold.ts";
 import type { ColdSourceFile } from "../cold-storage/archive.ts";
 import { failure } from "../cold-storage/archive-io.ts";
@@ -125,7 +125,11 @@ export async function ensureSeed(config: Data, image: Data, machine: Data, stora
     else await command(config, [typeof config.isoTool === "string" ? config.isoTool : "genisoimage", "-quiet", "-V", label, "-J", "-r", "-o", output, content]);
     safePath(output); if (!lstatSync(output).isFile() || lstatSync(output).size < 32768) throw new ServiceError("Seed generation did not produce an ISO image.");
     const fd = openSync(output, "r"); try { fsyncSync(fd); } finally { closeSync(fd); }
-    chmodSync(output, 0o600); saveRecord(receipt, { fingerprint }); renameSync(output, target); syncDirectory(storage); return target;
+    chmodSync(output, 0o600);
+    const custody = image.os === "linux" ? { isoSha256: await appleColdFileSha256(output), macAddress: guestMAC(id),
+      ...(typeof image._preparationTokenHash === "string" ? { preparationTokenHash: image._preparationTokenHash } : {}) } : {};
+    saveRecord(receipt, { fingerprint, ...custody });
+    renameSync(output, target); syncDirectory(storage); return target;
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }
 
@@ -640,53 +644,59 @@ export class AppleProvider {
     return { storage: join(safePath(string(this.config.storage)), uuid(machineId)), assignment };
   }
 
+  async withColdLocks<T>(paths: AppleColdPaths, machineId: string, signal: AbortSignal, consume: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    return this.withFileLock(join(paths.assignment, "provider.lock"), async () => {
+      signal.throwIfAborted();
+      return this.withRuntimeLock(join(paths.storage, uuid(machineId).toUpperCase()), async () => {
+        signal.throwIfAborted();
+        return consume();
+      });
+    });
+  }
+
   async withColdStop<T>(machine: Data, image: Data, paths: AppleColdPaths, signal: AbortSignal,
     consume: (sources: ColdSourceFile[]) => Promise<T>, abort = false, restored = false): Promise<T> {
     requireAppleCold(machine, image);
     const id = uuid(machine.id), native = join(paths.storage, id.toUpperCase());
     // Refuse unsafe lock files before opening them. Repeat the inventory under both locks.
     appleColdSources(paths, id, abort);
-    signal.throwIfAborted();
-    return this.withFileLock(join(paths.assignment, "provider.lock"), async () => {
+    return this.withColdLocks(paths, id, signal, async () => {
+      const sources = appleColdSources(paths, id, abort);
+      const fingerprint = await validateAppleColdPayload(machine, image, paths, paths.storage, signal, abort);
+      const launch = present(join(native, "runner-launch.json")) ? readRecord(join(native, "runner-launch.json")) : undefined;
+      const boot = join(paths.assignment, "apple-boot-request.json");
+      if (present(boot)) {
+        const intent = readRecord(boot);
+        if (!launch || intent.machineId !== id || intent.fingerprint !== fingerprint || intent.attemptedAt !== launch.attemptedAt) {
+          throw failure("uncertain", "Apple boot dispatch has not been settled.");
+        }
+      }
+      const stopped = (): never => { throw failure("uncertain", "Native stop or closed-handle proof is missing."); };
+      if ((restored && (launch || present(boot) || present(join(native, "status.json")))) ||
+          !this.confirmedStopped(native) || !await this.stopProof(machine, native, true, true)) stopped();
+      if (!launch && ["status.json", "shutdown.request", "power-off.request", "fenced-stop.json"].some(name => present(join(native, name)))) stopped();
+      const bootTime = Number(launch?.attemptedAt);
+      const power = join(native, "power-off.request");
+      if (present(power)) {
+        const request = readRecord(power);
+        if (typeof request.boot !== "number" || request.boot <= 0 || request.boot > bootTime) stopped();
+      }
+      const fenced = join(native, "fenced-stop.json");
+      const stop = present(fenced) ? readRecord(fenced) : undefined;
+      for (const name of readdirSync(native).filter(name => name.startsWith("legacy-power-off-"))) {
+        const intent = readRecord(join(native, name));
+        if (typeof intent.boot !== "number" || intent.boot <= 0 ||
+            (intent.boot >= bootTime && (intent.boot !== bootTime || stop?.boot !== bootTime ||
+              stop?.requestId !== intent.requestId || stop?.pid !== intent.pid))) stopped();
+      }
+      // Exclude the two locks held by this proof from the handle query.
+      const handles = [paths.storage, native, paths.assignment, ...[paths.storage, native, paths.assignment].flatMap(folder =>
+        readdirSync(folder).filter(name => name !== "runtime.lock" && name !== "provider.lock" &&
+          lstatSync(join(folder, name)).isFile()).map(name => join(folder, name)))];
+      if (!await this.diskClosed(paths.storage, false, handles)) stopped();
       signal.throwIfAborted();
-      return this.withRuntimeLock(native, async () => {
-        signal.throwIfAborted();
-        const sources = appleColdSources(paths, id, abort);
-        const fingerprint = await validateAppleColdPayload(machine, image, paths, paths.storage, signal, abort);
-        const launch = present(join(native, "runner-launch.json")) ? readRecord(join(native, "runner-launch.json")) : undefined;
-        const boot = join(paths.assignment, "apple-boot-request.json");
-        if (present(boot)) {
-          const intent = readRecord(boot);
-          if (!launch || intent.machineId !== id || intent.fingerprint !== fingerprint || intent.attemptedAt !== launch.attemptedAt) {
-            throw failure("uncertain", "Apple boot dispatch has not been settled.");
-          }
-        }
-        const stopped = (): never => { throw failure("uncertain", "Native stop or closed-handle proof is missing."); };
-        if ((restored && (launch || present(boot) || present(join(native, "status.json")))) ||
-            !this.confirmedStopped(native) || !await this.stopProof(machine, native, true, true)) stopped();
-        if (!launch && ["status.json", "shutdown.request", "power-off.request", "fenced-stop.json"].some(name => present(join(native, name)))) stopped();
-        const bootTime = Number(launch?.attemptedAt);
-        const power = join(native, "power-off.request");
-        if (present(power)) {
-          const request = readRecord(power);
-          if (typeof request.boot !== "number" || request.boot <= 0 || request.boot > bootTime) stopped();
-        }
-        const fenced = join(native, "fenced-stop.json");
-        const stop = present(fenced) ? readRecord(fenced) : undefined;
-        for (const name of readdirSync(native).filter(name => name.startsWith("legacy-power-off-"))) {
-          const intent = readRecord(join(native, name));
-          if (typeof intent.boot !== "number" || intent.boot <= 0 ||
-              (intent.boot >= bootTime && (intent.boot !== bootTime || stop?.boot !== bootTime ||
-                stop?.requestId !== intent.requestId || stop?.pid !== intent.pid))) stopped();
-        }
-        // Exclude the two locks held by this proof from the handle query.
-        const handles = [paths.storage, native, paths.assignment, ...[paths.storage, native, paths.assignment].flatMap(folder =>
-          readdirSync(folder).filter(name => name !== "runtime.lock" && name !== "provider.lock" &&
-            lstatSync(join(folder, name)).isFile()).map(name => join(folder, name)))];
-        if (!await this.diskClosed(paths.storage, false, handles)) stopped();
-        signal.throwIfAborted();
-        return consume(sources);
-      });
+      return consume(sources);
     });
   }
 

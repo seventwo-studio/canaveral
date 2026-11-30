@@ -181,7 +181,10 @@ printing credentials or archive contents.
 
 Keep `<state>/cold-storage/` with the host's persistent state. Its private
 per-machine journals hold fences, archive custody and pending receipts across
-restarts. Use the same state directory when restarting the daemon. Parked
+restarts. A malformed fence marker or unreadable journal leaves that machine
+fenced until an operator repairs the journal and restarts the daemon. The
+daemon lists affected machine IDs in its health checks.
+Use the same state directory when restarting the daemon. Parked
 archives and interrupted operations retain their original host and store
 bindings. Portable fixtures exercise recovery. Live VM and S3 acceptance
 remain open.

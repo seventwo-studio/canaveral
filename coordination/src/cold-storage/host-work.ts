@@ -58,7 +58,8 @@ function quarantinePath(path: string, task: ColdWorkTask): string {
 
 export class ColdHostWork {
   constructor(readonly task: ColdWorkTask, readonly target: ColdHostTarget, readonly journal: ArchiveJournal,
-    readonly store: ColdStore | undefined, readonly signal: AbortSignal, readonly version: string) {}
+    readonly store: ColdStore | undefined, readonly signal: AbortSignal, readonly version: string,
+    private readonly archiveVerification?: { current(): boolean; verified(): void }) {}
 
   private get archiveDirectory(): string { return join(dirname(this.journal.directory), `archive-${this.task.archiveId}`); }
   private needStore(): ColdStore {
@@ -112,7 +113,14 @@ export class ColdHostWork {
 
   private async remove(task: Extract<ColdWorkTask, { phase: "park-remove" }>): Promise<RecordValue> {
     const { target: { provider, machine, image, paths }, signal, journal } = this;
-    await verifyColdArchive(this.needStore(), task, task.archive, signal);
+    const store = this.needStore();
+    if (this.archiveVerification?.current()) {
+      // Recheck the store identity and exact manifest without rereading every chunk.
+      await readColdArchiveManifest(store, task, task.archive, signal);
+    } else {
+      await verifyColdArchive(store, task, task.archive, signal);
+      this.archiveVerification?.verified();
+    }
     const proof = { manifestSha256: task.archive.manifestSha256, storageRemoved: true };
     const source = journal.read<{ sources: ColdPinnedSource[]; parents: Record<RootKey, AppleColdIdentity> }>("source.json");
     if (!source) throw failure("uncertain", "Cold removal lacks pinned source evidence.");
@@ -156,10 +164,16 @@ export class ColdHostWork {
         await this.quarantine(task, pending);
       });
     } else {
+      const pending = removal;
       if (present(paths.assignment)) {
-        await verifyColdSources(source.sources.filter(file => file.path.startsWith("assignment/")), signal);
-      }
-      await this.quarantine(task, removal);
+        equalIdentity(paths.assignment, pending.assignment.directory);
+        const quarantined = quarantinePath(paths.storage, task);
+        equalIdentity(quarantined, pending.storage.directory);
+        await provider.withColdLocks({ storage: quarantined, assignment: paths.assignment }, task.machineId, signal, async () => {
+          await verifyColdSources(source.sources.filter(file => file.path.startsWith("assignment/")), signal);
+          await this.quarantine(task, pending);
+        });
+      } else await this.quarantine(task, pending);
     }
     if (!removal) throw failure("uncertain", "Cold removal lacks a quarantine journal.");
     for (const key of roots) {
@@ -270,10 +284,6 @@ export class ColdHostWork {
 
   private async publish(task: Extract<ColdWorkTask, { phase: "restore-publish" }>): Promise<RecordValue> {
     const { journal, signal, target: { provider, machine, image, paths } } = this;
-    const store = this.needStore();
-    const manifest = await readColdArchiveManifest(store, task, task.archive, signal);
-    try { validateAppleColdManifest(manifest); }
-    catch { throw failure("integrity", "Apple archive contains an unsupported file layout."); }
     const staging = journal.read<Staging>("staging.json") ?? {};
     const published = roots.map(key => this.publication(task, staging, key));
     for (const [index, key] of roots.entries()) {
@@ -283,6 +293,10 @@ export class ColdHostWork {
     let verified = journal.read<Pick<ColdStagingResult, "files">>("verified-staging.json")?.files;
     if (!verified) {
       if (published.some(Boolean)) throw failure("uncertain", "Published restore lacks verified staging evidence.");
+      const store = this.needStore();
+      const manifest = await readColdArchiveManifest(store, task, task.archive, signal);
+      try { validateAppleColdManifest(manifest); }
+      catch { throw failure("integrity", "Apple archive contains an unsupported file layout."); }
       const stages = this.stageRoots(task, staging);
       const nativeStage = join(stages.storage, task.machineId.toUpperCase());
       if (!present(nativeStage)) {

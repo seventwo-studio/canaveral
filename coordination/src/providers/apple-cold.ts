@@ -6,10 +6,7 @@ import type { ColdAppleSourceDirectory, ColdArchiveManifest } from "../cold-stor
 import type { ColdSourceFile } from "../cold-storage/archive.ts";
 import { failure } from "../cold-storage/archive-io.ts";
 import { ServiceError, object } from "../errors.ts";
-import { userData } from "../control/preparation.ts";
-import { loadHelperArtifacts, prepareRecipe } from "../guest/access.ts";
-import type { GuestRecipe } from "../guest/access.ts";
-import { appleSeedNetwork, assignmentFingerprint, legacyDigest, present, readRecord, safePath } from "./apple.ts";
+import { assignmentFingerprint, legacyDigest, present, readRecord, safePath } from "./apple.ts";
 import type { Data } from "./apple.ts";
 import { guestMAC } from "./guest-tls.ts";
 
@@ -44,7 +41,7 @@ function readSmall(path: string, maximum = 65_536): Buffer {
   return readFileSync(path, { flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK });
 }
 
-async function sha256(path: string, signal: AbortSignal): Promise<string> {
+export async function appleColdFileSha256(path: string, signal?: AbortSignal): Promise<string> {
   file(path);
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path, { flags: (constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) as unknown as string, signal })) {
@@ -145,7 +142,7 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
       if (installers.length || installer !== image.image || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) {
         throw failure("integrity", "Apple installer is outside the pinned storage.");
       }
-      if (await sha256(installer, signal) !== digest) throw failure("integrity", "Pinned external Apple installer differs.");
+      if (await appleColdFileSha256(installer, signal) !== digest) throw failure("integrity", "Pinned external Apple installer differs.");
     }
   } else if (installers.length && !abort) throw failure("integrity", "Unexpected owned Apple installer.");
 
@@ -162,21 +159,24 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
     }
     if (request.seedISO && !present(sourceSeed)) throw failure("integrity", "Apple preparation seed is missing.");
   }
+  const receipt = present(seedPath) ? readRecord(seedPath) : {};
   if (present(seedPath) || present(sourceSeed) || present(nativeSeed)) {
-    if (!present(sourceSeed) || !present(nativeSeed) || !/^[a-f0-9]{64}$/.test(String(readRecord(seedPath).fingerprint)) ||
-        file(sourceSeed).size < 32768 || await sha256(sourceSeed, signal) !== await sha256(nativeSeed, signal)) {
+    const digest = await appleColdFileSha256(sourceSeed, signal);
+    if (!/^[a-f0-9]{64}$/.test(String(receipt.fingerprint)) ||
+        file(sourceSeed).size < 32768 || digest !== await appleColdFileSha256(nativeSeed, signal) ||
+        (receipt.isoSha256 !== undefined && receipt.isoSha256 !== digest) ||
+        (receipt.macAddress !== undefined && receipt.macAddress !== definition.macAddress)) {
       throw failure("integrity", "Apple seed media differs from preparation.");
     }
   }
   const prepare = object(image.prepare ?? {}), preparation = object(machine.preparation ?? {});
   const preparationPath = join(paths.assignment, "preparation.json");
-  let preparationToken: string | undefined;
   if (image.prepare || preparation.tokenHash || present(preparationPath)) {
     const token = readRecord(preparationPath).token;
-    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token) || preparation.tokenHash && legacyDigest(token) !== preparation.tokenHash) {
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token) || (preparation.tokenHash !== undefined && legacyDigest(token) !== preparation.tokenHash) ||
+        (receipt.preparationTokenHash !== undefined && legacyDigest(token) !== receipt.preparationTokenHash)) {
       throw failure("integrity", "Apple preparation token binding differs.");
     }
-    preparationToken = token;
     if (!abort && prepare.driver !== "ssh" && image.prepare && !present(sourceSeed)) throw failure("integrity", "Apple cloud-init media is missing.");
   }
   const sshPrepared = join(paths.assignment, "ssh-prepared.json");
@@ -185,7 +185,6 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
   }
   const key = join(paths.assignment, "ssh_host_ed25519_key");
   const accessToken = join(paths.assignment, "access-token.json");
-  let recipeImage = image;
   const settings = object(image._coldPreparation ?? {});
   if (image.guestAccess || present(key) || present(key + ".pub") || present(accessToken)) {
     const token = readRecord(accessToken).token;
@@ -196,7 +195,7 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
       throw failure("integrity", "Apple guest credential material is incomplete.");
     }
     if (!abort && image.guestAccess) {
-      if (typeof settings.identityFile !== "string" || typeof settings.helperManifest !== "string" ||
+      if (typeof settings.identityFile !== "string" ||
           (image.mode !== "headless" && image.mode !== "desktop")) throw failure("integrity", "Apple guest access configuration is missing.");
       file(settings.identityFile);
       const clientKey = readSmall(settings.identityFile + ".pub").toString("utf8").trim().split(/\s+/).slice(0, 2).join(" ");
@@ -204,16 +203,6 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
         typeof value === "string" && value.trim().split(/\s+/).slice(0, 2).join(" ") === clientKey)) {
         throw failure("integrity", "Host SSH client identity differs from preparation.");
       }
-      recipeImage = { ...image, prepare: prepareRecipe(prepare as unknown as GuestRecipe, id, token, privateKey, publicKey,
-        loadHelperArtifacts(settings.helperManifest), image.mode) };
-    }
-  }
-  if (!abort && image.prepare && prepare.driver !== "ssh") {
-    if (!preparationToken || typeof settings.url !== "string") throw failure("integrity", "Apple seed binding is unavailable.");
-    const data = userData(recipeImage, { id }, settings.url, preparationToken, settings.allowHTTP === true, image.guestAccess !== true);
-    const network = appleSeedNetwork(image, id);
-    if (!data || readRecord(seedPath).fingerprint !== legacyDigest({ userData: data, id, ...(network ? { network } : {}) })) {
-      throw failure("integrity", "Apple seed fingerprint differs from the assignment and credentials.");
     }
   }
   signal.throwIfAborted();

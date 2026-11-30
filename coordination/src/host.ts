@@ -643,27 +643,27 @@ export class HostRunner {
     this.cold = new ColdHost({
       state: this.state, now: () => this.heartbeatClock() ?? NaN, hostId: () => this.identity?.id,
       config: this.config.coldStorageConfigFile ?
-        coldConfigFromFile(this.config.coldStorageConfigFile) : () => this.config.coldStorage,
+        coldConfigFromFile(this.config.coldStorageConfigFile, () => this.heartbeatClock() ?? NaN) : () => this.config.coldStorage,
       storage: () => {
         const apple = this.runtimes.get("apple");
-        return apple instanceof AppleProvider && typeof apple.config.storage === "string" &&
-          (this.config.templates as RecordValue[]).some(image => image.os === "linux" &&
-            (Object.hasOwn(HOST_RUNTIMES, String(this.config.provider)) ? runtimeFor(this.config, image) === "apple" : this.config.provider === "apple")) ? apple.config.storage : undefined;
+        return apple instanceof AppleProvider && typeof apple.config.storage === "string" ? apple.config.storage : undefined;
       },
       admission: () => !this.closed && !this.stopController.signal.aborted && !this.updateAdmissionBlocked,
       busy: id => [...this.upkeepLanes.values()].includes("storage") || this.active.has(`machine:${id}`) || this.stopInspections.has(id) || this.updateExternalWork > 0 ||
         Object.values(this.queues).some(queue => queue.some(job => job.machineId === id || object(job.machine ?? {}).id === id)),
       closeAccess: async id => { this.outboundSessions?.closeMachine(id); await this.closeMachineAccess(id); },
-      target: (id, machine) => {
+      target: (id, machine, task) => {
         if (!machine || machine.id !== id) throw new ServiceError("Cold assignment is unavailable.", 409, { code: "cold_assignment_mismatch" });
         if (object(machine.template).os !== "linux") throw new ServiceError("Cold storage requires Apple Linux.", 409, { code: "capability_unsupported" });
+        if (task.phase === "parked-delete") {
+          const provider = this.runtimes.get("apple");
+          if (!(provider instanceof AppleProvider)) throw new ServiceError("Cold storage requires Apple Linux.", 409, { code: "capability_unsupported" });
+          return { provider, machine, image: object(machine.template), paths: provider.coldPaths(id, join(provider.state, "machines", id)) };
+        }
         const { runtime, image, folder } = this.runtimeContext(machine);
         if (!(runtime instanceof AppleProvider)) throw new ServiceError("Cold storage requires Apple Linux.", 409, { code: "capability_unsupported" });
         const guest = object(this.config.guestAccess ?? runtime.config.guestAccess ?? {});
-        const preparation = { identityFile: guest.identityFile,
-          helperManifest: guest.helperManifest ?? this.config.guestHelperManifest ?? process.env.CANAVERAL_GUEST_BUNDLE,
-          url: runtime.config.guestOrchestratorURL ?? this.config.guestOrchestratorURL, allowHTTP: this.config.allowHTTP };
-        return { provider: runtime, machine, image: { ...image, _coldPreparation: preparation }, paths: runtime.coldPaths(id, folder) };
+        return { provider: runtime, machine, image: { ...image, _coldPreparation: { identityFile: guest.identityFile } }, paths: runtime.coldPaths(id, folder) };
       },
       log: message => this.log(message),
       ...(dependencies.openColdStore ? { openStore: dependencies.openColdStore } : {}),
@@ -1246,6 +1246,7 @@ export class HostRunner {
         preparation = { state: current.preparation && object(current.preparation).state === "ready" ? "ready" : "pending", tokenHash: legacyDigest(token) };
         if (prepared.driver !== "ssh") {
           const endpoint = text(runtime.config?.guestOrchestratorURL ?? this.config.guestOrchestratorURL, "guest controller URL", 8000);
+          image._preparationTokenHash = preparation.tokenHash;
           image._userData = userData(image, { id }, endpoint, token, this.config.allowHTTP === true, !image.guestAccess);
         }
       }
@@ -2072,14 +2073,18 @@ export class HostRunner {
     }
   }
   captureHealth(): RecordValue {
-    if (!this.captureJournals.blocked) return this.health;
-    const issues = [...this.captureJournals.issues];
-    const detail = issues.slice(0, 8).map(([path, reason]) => `${JSON.stringify(path)}: ${reason}`).join(' ');
-    const checks = this.health.checks as RecordValue[];
-    return { ...this.health, status: this.health.status === 'passed' ? 'warning' : this.health.status,
-      checks: [...checks.slice(0, 49), { id: 'capture-journals', label: 'Capture admission', status: 'warning',
-        detail: `${detail.slice(0, 930)} See runner logs for the full list.` }],
-      capabilities: { captureJournalsReady: false } };
+    const cold = this.cold.journalIssues();
+    if (!this.captureJournals.blocked && !cold.length) return this.health;
+    const checks = [...(this.health.checks as RecordValue[])].slice(0, 48);
+    if (this.captureJournals.blocked) {
+      const detail = [...this.captureJournals.issues].slice(0, 8).map(([path, reason]) => `${JSON.stringify(path)}: ${reason}`).join(' ');
+      checks.push({ id: 'capture-journals', label: 'Capture admission', status: 'warning',
+        detail: `${detail.slice(0, 930)} See runner logs for the full list.` });
+    }
+    if (cold.length) checks.push({ id: "cold-journals", label: "Cold storage custody", status: "warning",
+      detail: `Fenced by invalid cold state: ${cold.slice(0, 20).join(", ")}.` });
+    return { ...this.health, status: this.health.status === 'passed' ? 'warning' : this.health.status, checks,
+      ...(this.captureJournals.blocked ? { capabilities: { captureJournalsReady: false } } : {}) };
   }
   async checkEnvironment(): Promise<void> {
     this.captureJournals.scan();

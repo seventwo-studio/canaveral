@@ -469,6 +469,10 @@ fn run() -> io::Result<()> {
     if args.len() >= 3 && (args[1] == "process" || args[1] == "terminate") {
         return process_command(&args);
     }
+    storage_command(&args)
+}
+
+fn storage_command(args: &[std::ffi::OsString]) -> io::Result<()> {
     // MODE ROOT ROOT_DEV ROOT_INO SOURCE SOURCE_DEV SOURCE_INO OWNER_HEX [DEST]
     if args.len() != 9 && args.len() != 10 {
         return Err(refused());
@@ -570,6 +574,41 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn assignment_quarantine_requires_its_own_receipt_and_never_replaces_destination() {
+        let fixture = Fixture::new();
+        let assignment = fixture.0.join("assignment");
+        let quarantine = fixture.0.join("quarantine");
+        fs::create_dir(&assignment).unwrap();
+        let parent = fs::metadata(&fixture.0).unwrap();
+        let payload = fs::metadata(&assignment).unwrap();
+        let args = [
+            "fixture".into(),
+            "quarantine-assignment".into(),
+            fixture.0.clone().into_os_string(),
+            parent.dev().to_string().into(),
+            parent.ino().to_string().into(),
+            "assignment".into(),
+            payload.dev().to_string().into(),
+            payload.ino().to_string().into(),
+            "616263".into(),
+            "quarantine".into(),
+        ];
+        fs::write(assignment.join("canaveral-owner.json"), b"abc").unwrap();
+        assert!(storage_command(&args).is_err());
+        fs::write(assignment.join("assignment.json"), b"abc").unwrap();
+        fs::create_dir(&quarantine).unwrap();
+        assert!(storage_command(&args).is_err());
+        assert!(assignment.exists());
+        fs::remove_dir(&quarantine).unwrap();
+        storage_command(&args).unwrap();
+        assert!(!assignment.exists());
+        assert_eq!(
+            fs::read(quarantine.join("assignment.json")).unwrap(),
+            b"abc"
+        );
+    }
+
     #[test]
     fn erasure_is_descriptor_relative_and_does_not_follow_external_symlinks() {
         let fixture = Fixture::new();
