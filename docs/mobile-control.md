@@ -235,8 +235,13 @@ backpressure and does not buffer an entire recording. APNG is an animated image,
 not MP4. Abort, rotation, disconnection or sink failure leaves incomplete output.
 
 The screenshot adapter captures at no more than four frames per second; a
-continuous view of a device uses the [live screen](#live-screen) instead. A separate
-native H.264 path now supports a 30 fps encoded output target and fragmented MP4
+smooth video view of a device uses the [live screen](#live-screen). On a
+standalone dashboard, the [display relay](guest-access.md#remote-desktop-relay)
+exposes the screenshot adapter for running account-owned Android and iOS
+devices on supporting hosts. Owners and administrators can take exclusive
+input control. This remote path is fixture-covered and has no native acceptance.
+
+A separate native H.264 path supports a 30 fps encoded output target and fragmented MP4
 over administrative WebSocket sessions. It uses Android screenrecord or iOS idb
 native video capture, with an operator-configured FFmpeg encoder. No SDK, encoder
 or runtime is downloaded automatically. Configure an absolute `videoEncoder` path
@@ -1559,6 +1564,12 @@ renew only while its picture is visible.
   ends by itself. The picture pauses for as long as the native recorder takes to
   restart. Three epochs in a row that each end by themselves within five seconds
   end the capture as failed.
+
+The interactive dashboard viewer uses one-shot PNG screenshots and device input
+through the display adapter. It can stay open during either a live view or a
+recording, including while one ends and the other opens. It starts no recorder,
+joins no video stream and holds no video capture reservation. Fixture tests
+cover coexistence. Native acceptance of concurrent operation remains open.
 
 ### Live views and recording on the same device
 

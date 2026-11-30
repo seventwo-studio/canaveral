@@ -9,7 +9,7 @@ import type { PlacementScore } from '../placement.ts';
 import { owns, requireAdmin, requireScope } from "./contracts.ts";
 import type { ControlModule, ControlOptions, ControlRequest } from "./contracts.ts";
 
-import { initializeLifecycle, isDeleted, computeReserved, deletion, hasPendingPowerOff, lifecycleAssignment, reportLifecycle } from "./lifecycle.ts";
+import { initializeLifecycle, isDeleted, computeReserved, deletion, hasPendingPowerOff, leaseOwned, lifecycleAssignment, reportLifecycle } from "./lifecycle.ts";
 
 import { hostProvider, legacyJson, legacyDigest, normalizeTemplate } from "./templates.ts";
 import { initializeInfrastructure, claimSetup, healthReady, recordInfrastructure, recordHostImages } from "./infrastructure.ts";
@@ -116,6 +116,13 @@ export function validateOffer(value: unknown): Json {
     const mobile = ["android", "ios"].includes(image.os);
     if ((mobile && image.os !== result.provider) || (["android", "ios"].includes(result.provider) && !mobile)) failure("Mobile templates require their matching device provider.");
   }
+  if ("mobileDisplay" in input) {
+    const runtimes = result.runtimes ?? [result.provider];
+    const mobile = input.mobileDisplay;
+    if (!Array.isArray(mobile) || !mobile.length || mobile.length > 2 || new Set(mobile).size !== mobile.length ||
+        mobile.some(name => !["android", "ios"].includes(name) || !runtimes.includes(name))) return failure("Invalid mobile display adapters.");
+    result.mobileDisplay = [...mobile].sort();
+  }
   if ("leaseImages" in input || "leaseProtocol" in result) {
     const images = input.leaseImages === undefined ? [] : input.leaseImages;
     if (!Array.isArray(images) || images.length > 100) failure("Lease images must explicitly list at most 100 installed image/runtime identities.");
@@ -182,6 +189,14 @@ export function validateMachineRequest(value: unknown): Json {
 export function persistedOffer(value: unknown): Json | undefined {
   try { return validateOffer(JSON.parse(String(value))); }
   catch (error) { if (error instanceof ServiceError || error instanceof SyntaxError) return undefined; throw error; }
+}
+
+/** Read only the validated selectors from a persisted offer. Legacy offers have no field. */
+export const mobileDisplaySelectors = "CASE WHEN json_valid(h.offer) THEN CASE WHEN json_type(h.offer,'$.mobileDisplay')='array' THEN json_extract(h.offer,'$.mobileDisplay') END END";
+export function offersMobileDisplay(selectors: unknown, image: Json): boolean {
+  if (image.mode !== "device" || !["android", "ios"].includes(image.os) || (image.runtime ?? image.os) !== image.os ||
+      typeof selectors !== "string") return false;
+  return (JSON.parse(selectors) as unknown[]).includes(image.os);
 }
 
 /** Shared legacy schema: hosts(id,credential,offer,seen,enabled), templates(id,
@@ -393,6 +408,11 @@ export class MachineStore implements ControlModule {
     result.capabilities = { desktopStream: graphical, screenshot: graphical, files: mobile || guest, shell: image.os === "android" || guest, accessibility: graphical };
     result = lifecycleAssignment(db, { ...result, id: String(row.id) });
     for (const hook of this.hooks) result = hook.assignment?.(db, result, forHost) ?? result;
+    if (!forHost && mobile) {
+      const host = db.prepare(`SELECT enabled,${mobileDisplaySelectors} AS mobileDisplay FROM hosts h WHERE id=?`).get(row.host!);
+      result.capabilities.deviceDisplay = !!row.owner && online && host?.enabled === 1 && row.desired === "running" && row.observed === "running" &&
+        !result.deletion && !leaseOwned(db, String(row.id)) && offersMobileDisplay(host.mobileDisplay, image);
+    }
     return result;
   }
   hosts(req: Pick<ControlRequest, "principal">): Json[] {

@@ -48,6 +48,7 @@ export function DesktopView({
     );
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     let connection: RFB | undefined;
+    let reportedFailure = false;
     const pending = new Map<
       string,
       {
@@ -82,6 +83,19 @@ export function DesktopView({
         try {
           const value = displayMessage(event.data);
           if (!value || !connection) return;
+          if (value.type === "error") {
+            reportedFailure = true;
+            connection.viewOnly = true;
+            setControl(false);
+            setStatus("disconnected");
+            setError(
+              value.code === "display_capture_unavailable"
+                ? "The device screen could not be captured. Select Reconnect to try again."
+                : "The assigned host does not support interactive display.",
+            );
+            connection.disconnect();
+            return;
+          }
           if (value.type === "action-result") {
             const request = pending.get(value.id);
             if (!request) return;
@@ -212,7 +226,7 @@ export function DesktopView({
         rejectPending();
         setStatus("disconnected");
         setControl(false);
-        if (!event.detail.clean)
+        if (!event.detail.clean && !reportedFailure)
           setError(
             "Desktop connection ended. Check guest readiness, then reconnect.",
           );

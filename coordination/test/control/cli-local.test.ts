@@ -21,6 +21,7 @@ async function fixture() {
     async streamUpload(_m, _i, _f, _p, _app, reader, size, check) { const data = await reader.read(size); if (!check()) throw new Error("ended"); return { uploaded: data.length, durable: true }; },
     async streamDownload() { return { size: 3, async read() { return Buffer.from("abc"); }, async verify() { return verified; }, close() { sourceClosed = true; } }; },
     async displayDensity() { return 1; },
+    displayEpoch() { return { startedAt: 1, identity: "fixture-boot" }; },
   };
   const host: LocalAttachedHost = {
     state: root, config: { templates: [] }, offer: { templates: [] }, identity: { id: hostId, credential: "private", orchestrator: "http://127.0.0.1" }, assignments: [], lastContact: 100,

@@ -57,7 +57,11 @@ export class DisplayControls {
     }
     // Missing boot evidence may never erase a known boot's held-input fence.
     if (previous && boot === null) return "stale";
-    if (record.phase === "blocked") return "reset-uncertain";
+    if (record.phase === "blocked") {
+      // An older journal without boot evidence cannot clear on first observation.
+      if (!previous && boot) { record.epoch = boot; this.save(machine, record); }
+      return "reset-uncertain";
+    }
     if (record.phase === "active") return record.owner === viewer && isDeepStrictEqual(record.epoch, boot) ? "owned" : "busy";
     record.phase = "active"; record.owner = viewer; record.epoch = boot; this.save(machine, record);
     return "owned";
@@ -237,6 +241,8 @@ export interface DisplayConnection {
   write(data: Uint8Array): Promise<void>;
   close(): void | Promise<void>;
   cancelInput?(): Promise<boolean>;
+  inputResetIndependent?: true;
+  initialDisplayTimeoutMs?: number;
   takeInput?(): Promise<"owned" | "busy" | "reset-uncertain">;
   controlAction?(request: OperationRequest): Promise<Record<string, unknown>>;
 }
@@ -354,7 +360,7 @@ export class DisplayEndpoint {
     try { await this.remote!.write(data); } catch (error) { this.streamOK = false; throw error; }
   }
   async resetInput(): Promise<boolean> {
-    if (!this.streamOK || !this.remote) return false;
+    if (!this.remote || (!this.streamOK && !this.remote.inputResetIndependent)) return false;
     try {
       if (this.remote.cancelInput) { if (await this.remote.cancelInput() !== true) return false; }
       else {
@@ -365,8 +371,8 @@ export class DisplayEndpoint {
     } catch { return false; }
   }
   private async handshake(): Promise<Buffer> {
-    const readSource = async (n: number) => {
-      let b: Buffer = Buffer.alloc(0); const deadline = performance.now() + 10000;
+    const readSource = async (n: number, timeout = 10000) => {
+      let b: Buffer = Buffer.alloc(0); const deadline = performance.now() + timeout;
       while (b.length < n) {
         if (!this.authorized() || !this.current() || performance.now() >= deadline) throw new ServiceError("Provider display handshake ended.", 410);
         const part = await this.remote!.read(n - b.length, 0.1);
@@ -376,7 +382,7 @@ export class DisplayEndpoint {
       }
       return b;
     };
-    if ((await readSource(12)).toString() !== "RFB 003.008\n") throw new ServiceError("Provider requires RFB 3.8.", 409, { code: "capability_unsupported" });
+    if ((await readSource(12, this.remote!.initialDisplayTimeoutMs)).toString() !== "RFB 003.008\n") throw new ServiceError("Provider requires RFB 3.8.", 409, { code: "capability_unsupported" });
     await this.write(Buffer.from("RFB 003.008\n")); const count = (await readSource(1))[0]!;
     if (!count || count > 64 || !(await readSource(count)).includes(1)) throw new ServiceError("Provider display authentication is not configured.", 409);
     await this.write(Buffer.from([1])); if (!(await readSource(4)).equals(Buffer.alloc(4))) throw new ServiceError("Provider refused initialization.", 409);
@@ -462,6 +468,7 @@ export class DisplayEndpoint {
   }
   async runDisplay(channel: SessionChannel): Promise<void> {
     this.channel = channel; this.controls.endpoints.add(this); let outgoing: Promise<void> | undefined;
+    let readFailure: ServiceError | undefined;
     try {
       if (this.controls.stopping || !this.authorized()) throw new ServiceError("Display authorization ended.", 410);
       this.epoch = epoch(this.options.epoch?.() ?? null); this.remote = await this.factory();
@@ -476,17 +483,28 @@ export class DisplayEndpoint {
             if (data.length > 65536) throw new ServiceError("Oversized display output.", 409);
             await channel.sendBytes(data);
           }
-        } catch { /* The reader closes the input loop on any transport failure. */ }
-        finally { this.close(); }
+        } catch (error) {
+          if (error instanceof ServiceError && error.code === "display_capture_unavailable") readFailure = error;
+        } finally { if (!readFailure) this.close(); }
       })();
-      while (this.authorized() && this.current()) {
+      while (!readFailure && this.authorized() && this.current()) {
         const value = pending.length ? pending : await channel.receive(0.1); pending = Buffer.alloc(0);
+        if (readFailure) break;
         if (value instanceof Uint8Array) {
           let denied = false; const frames = parser.feed(value);
           if (frames.length > MAX_RFB_MESSAGES_PER_FRAME) throw new ServiceError("Display input message carries too many RFB messages.", 400);
           for (const [kind, frame] of frames) denied = !(await this.input(kind, frame)) || denied;
           if (denied) await channel.sendControl({ type: "control", state: "view-only" });
         } else if (value !== null) await this.command(value);
+      }
+      if (readFailure) throw readFailure;
+    } catch (error) {
+      error = readFailure ?? error;
+      if (!(error instanceof ServiceError) || error.code !== "display_capture_unavailable") throw error;
+      if (this.authorized() && this.current()) {
+        await channel.sendControl({ type: "error", code: error.code, message: error.message, outcome: "unknown" });
+        // The broker validates the final control before forwarding it. Let it write before closing.
+        await channel.receive(2).catch(() => {});
       }
     } finally {
       try { if (this.remote && this.controls.owns(this.machine, this.viewer, this.epoch)) this.controls.release(this.machine, this.viewer, this.epoch, await this.resetInput()); }

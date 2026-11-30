@@ -159,6 +159,38 @@ share one Mac/Linux host identity and capacity ledger. Inference uses explicitly
 installed pinned local models; it is optional and needs neither a VM backend nor
 a separate inference service. See [inference.md](inference.md).
 
+## Smoke-test a deployment
+
+From a source checkout with the coordination SDK built, use the controller
+origin and a private file containing a personal API token with `machines:read`,
+`machines:write` and `machines:access`. An administrator's personal token works.
+The `admin` scope is unnecessary.
+
+The controller's operator credential is not intended for this command. It
+creates an unowned, administrator-only machine. With `--keep-on-failure`, the
+command leaves that machine for an administrator to remove.
+
+```sh
+npm run --silent smoke -- --url https://controller.example.com --token-file ./secrets/smoke.token --template my-template --json
+```
+
+Choose an offered template with owned deletion support (Android, iOS or an
+Apple-hosted VM). The command creates one machine and checks readiness. It
+captures two screenshots and sends Home on mobile devices, or reads a non-blank
+desktop frame and taps Shift on a VM with guest access. Headless VMs get a
+readiness check.
+The command then confirms stop, owned removal and absence from the account's
+machine list. Host reservation totals require administrator access.
+
+Use `--ca-file` to add a private CA to Node's default trust, `--name` to change
+the name prefix, and `--timeout-seconds` to change the 120-second workload
+deadline. Disable HTTP and TLS diagnostics before running. Cleanup has
+its own deadline of at least 30 seconds. `--keep-on-failure` retains a machine
+when the workload check fails. Exit codes are 0 for success, 1 for workload or
+preflight failure, 2 for invalid invocation, and 3 when cleanup is unproven.
+A fixture pass exercises the API and runner workflow. Native acceptance requires
+a run on the target deployment.
+
 ## Operate and recover
 
 The current controller is a single SQLite writer, not an HA control plane.

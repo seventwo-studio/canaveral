@@ -147,6 +147,7 @@ status.
 | `maintenance_blocked` | 409 | A maintenance drain cannot be resumed; the reply lists the blockers | After resolving the listed resume blockers |
 | `session_disconnected` | 410, client | The session's stream ended; unconfirmed input was not applied on reconnect | Open a new session with a new UUID; do not replay input |
 | `session_incomplete` | receipt, client | A session reply did not arrive or native capture ended early; the result is incomplete | Inspect the original receipt before another action |
+| `display_capture_unavailable` | 409, client | A device frame could not be captured within the queue and retry budget | Reconnect the viewer to open a new display session |
 | `session_protocol_error` | client | The peer sent a frame outside the session protocol | No. Close the session and report the mismatch |
 | `chunk_too_large` | 413 | A transfer body exceeds 128 KiB, or one decoded chunk exceeds 64 KiB | No. Send smaller chunks |
 | `download_destination_exists` | 409 | The download destination exists and replacement was not requested | Only with an explicit replace policy |

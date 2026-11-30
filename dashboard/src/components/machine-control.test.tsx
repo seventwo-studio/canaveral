@@ -18,6 +18,9 @@ vi.mock("@/lib/machine-operations", () => ({
 vi.mock("./machine-terminal", () => ({
   MachineTerminal: () => <div aria-label="Fixture terminal" />,
 }));
+vi.mock("./desktop-view", () => ({
+  DesktopView: () => <div aria-label="Fixture display" />,
+}));
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -68,6 +71,33 @@ test("iOS never exposes a shell even if a malformed capability report claims one
     vi.mocked(operate).mock.calls.some(([, action]) => action === "shell-open"),
   ).toBe(false);
 });
+
+test.each(["android", "ios"])(
+  "%s opens the viewer only when device display is advertised",
+  (os) => {
+    const device = machine();
+    device.template = { os, arch: "arm64", mode: "device" };
+    device.capabilities = { desktopStream: true, files: true };
+    const rendered = render(
+      <MachineControl machine={device} onClose={() => {}} />,
+    );
+    expect(screen.queryByRole("button", { name: "Desktop" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Inspect" })).toBeTruthy();
+    rendered.rerender(
+      <MachineControl
+        machine={{
+          ...device,
+          capabilities: { ...device.capabilities, deviceDisplay: true },
+        }}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Desktop" }));
+    expect(screen.getByLabelText("Fixture display")).toBeTruthy();
+    rendered.rerender(<MachineControl machine={device} onClose={() => {}} />);
+    expect(screen.queryByLabelText("Fixture display")).toBeNull();
+  },
+);
 
 test("capability changes select a supported view instead of retaining a hidden file screen", async () => {
   const initial = machine();

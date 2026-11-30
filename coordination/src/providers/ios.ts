@@ -113,11 +113,12 @@ export class IosProvider extends MobileProvider {
     }
     return { ready: true, nativeAcceptance: false, resourceLimits: "scheduling-reservations-only", ...(leased ? { leaseIsolation: IOS_LEASE_ISOLATION } : {}) };
   }
-  async owned(machine: RecordValue, image: RecordValue, storage: string): Promise<RecordValue | undefined> {
+  async owned(machine: RecordValue, image: RecordValue, storage: string, onMissing?: () => never): Promise<RecordValue | undefined> {
     const record = readJson(path.join(storage, "simulator.json"));
     if (!record) return undefined;
     if (record.fingerprint !== digest(this.binding(machine, image))) throw new ServiceError("Simulator receipt belongs to another immutable assignment.");
     const id = uuid(record.udid), found = (await this.inventory()).filter(({ device }) => typeof device.udid === "string" && device.udid.toLowerCase() === id);
+    if (found.length === 0) onMissing?.();
     if (found.length !== 1) throw new ServiceError("Owned simulator is missing; it was not recreated.");
     const { runtime, device } = found[0]!, definition = object(image.device);
     if (device.name !== this.name(machine) || runtime !== definition.runtime || device.deviceTypeIdentifier !== definition.deviceType || device.isAvailable !== true) throw new ServiceError("Simulator identity/runtime differs from its assignment; refusing control.");
@@ -247,11 +248,29 @@ export class IosProvider extends MobileProvider {
         if (state === "Booted") await this.simctl(["shutdown", id]);
         return { state: "stopping" };
       }
+      if (state !== "Shutdown" && state !== "Booted" && state !== "Booting") return { state: "unknown", detail: "Unsupported simulator state: " + String(state) };
+      const bootPath = path.join(storage, "display-boot.json");
+      const fingerprint = digest(this.binding(machine, image));
+      let boot = readJson(bootPath);
+      if (boot && (boot.udid !== id || boot.fingerprint !== fingerprint || typeof boot.startedAt !== "number" || !Number.isFinite(boot.startedAt)))
+        throw new ServiceError("Simulator display boot receipt belongs to another assignment.", 409);
+      // Only a positively observed shutdown can replace an existing boot identity.
+      if (!boot || state === "Shutdown") {
+        boot = { udid: id, fingerprint, identity: randomUUID(), startedAt: Math.max(this.now(), Number(boot?.startedAt ?? 0) + 0.001), confirmed: false };
+        saveJson(bootPath, boot);
+      }
       if (state === "Shutdown") await this.simctl(["boot", id]);
-      else if (state !== "Booted" && state !== "Booting") return { state: "unknown", detail: "Unsupported simulator state: " + String(state) };
       await this.simctl(["bootstatus", id, "-b"], { timeoutMs: 120000 });
+      if (boot.confirmed !== true) saveJson(bootPath, { ...boot, confirmed: true });
       return { state: "running" };
     });
+  }
+  displayEpoch(machine: RecordValue, image: RecordValue): RecordValue | undefined {
+    const storage = this.storage(machine, image);
+    const boot = readJson(path.join(storage, "display-boot.json")), device = readJson(path.join(storage, "simulator.json"));
+    const fingerprint = digest(this.binding(machine, image));
+    if (boot?.confirmed !== true || !device || boot.udid !== device.udid || boot.fingerprint !== fingerprint || device.fingerprint !== fingerprint) return;
+    return this.liveDisplayEpoch(storage, { identity: boot.identity, startedAt: boot.startedAt });
   }
   /** The device identity every command targets. For a leased machine this is also the access
    * gate: its supervisor must be alive and its authorization current, and the simulator must be
@@ -265,7 +284,10 @@ export class IosProvider extends MobileProvider {
       if (!device || device.state !== "Booted") throw new ServiceError("iOS simulator is not booted.");
       return String(device.udid);
     });
-    const device = await this.owned(machine, image, this.storage(machine, image));
+    const storage = this.storage(machine, image);
+    const stopped = this.displayStopWitness(storage, () => this.displayEpoch(machine, image));
+    const device = await this.owned(machine, image, storage, stopped);
+    if (device?.state === "Shutdown") stopped?.();
     if (!device || device.state !== "Booted") throw new ServiceError("iOS simulator is not booted.");
     return uuid(device.udid);
   }
@@ -402,7 +424,7 @@ export class IosProvider extends MobileProvider {
     if (action === "tap" || action === "swipe") {
       argv = ["ui", action, ...(action === "tap" ? ["x", "y"] : ["x", "y", "toX", "toY"]).map(k => String(args[k]))];
       if (action === "swipe") argv.push("--duration", String(Number(args.durationMs) / 1000));
-    } else if (action === "text") return { output: await this.runText(this.idbCommand(id, ["ui", "text"], ["--", args.text as string]), { env: this.idbEnvironment() }) };
+    } else if (action === "text") return { output: await this.runText(this.idbCommand(id, ["ui", "text"], ["--", args.text as string]), { env: this.idbEnvironment(), displayInput: true }) };
     else if (action === "key") argv = ["ui", /^[0-9]+$/.test(args.key as string) ? "key" : "button", String(args.key)];
     else if (action === "hierarchy") argv = ["ui", "describe-all", "--json"];
     else if (action === "rotate") argv = ["ui", "rotate", String(args.orientation)];
@@ -426,6 +448,8 @@ export class IosProvider extends MobileProvider {
       return scope ? tail(this.redact(log, scope), LEASE_LOG_LINES, LEASE_LOG_BYTES) : { output: log };
     }
     else return unsupported("iOS supports app, file and UI actions; shell/accessibility require a supported shared adapter.");
+    if (["tap", "swipe", "key"].includes(action))
+      return { output: await this.runText(this.idbCommand(id, argv), { env: this.idbEnvironment(), displayInput: true }) };
     return { output: await this.idb(id, argv) };
   }
   async streamUpload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized): Promise<RecordValue> {

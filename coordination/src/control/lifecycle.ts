@@ -46,7 +46,7 @@ function tableExists(db: DatabaseSync, table: string): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
 }
 
-function leaseOwned(db: DatabaseSync, machineId: string): boolean {
+export function leaseOwned(db: DatabaseSync, machineId: string): boolean {
   return tableExists(db, "lease_members") && !!db.prepare("SELECT 1 FROM lease_members WHERE machine=?").get(machineId);
 }
 

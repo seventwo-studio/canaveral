@@ -162,8 +162,8 @@ async function apple(config: HostConfigData, env: Environment): Promise<BackendR
   if (!absolute(runner) || !hasPath(env, runner)) {
     return record(id, true, "absent", blocker("apple_runner_missing", "Configure the signed Swift runner."));
   }
-  await probe(env, ["/usr/bin/test", "-f", runner]);
-  await probe(env, ["/usr/bin/test", "-x", runner]);
+  await probe(env, ["/bin/test", "-f", runner]);
+  await probe(env, ["/bin/test", "-x", runner]);
   await probe(env, ["/usr/bin/codesign", "--verify", "--strict", runner]);
   const entitlements = await probe(env, ["/usr/bin/codesign", "-d", "--entitlements", ":-", runner]);
   if (!/<key>com\.apple\.security\.virtualization<\/key>\s*<true\s*\/>/.test(entitlements)) {

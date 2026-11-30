@@ -45,14 +45,17 @@ export function MachineControl({
   const capabilities = machine.capabilities || {};
   const legacyGuest = Boolean(machine.template.guestAccess);
   const legacyDevice = machine.template.mode === "device";
-  const displaySupported =
+  const desktopStream =
     machine.template.mode !== "headless" &&
     (capabilities.desktopStream ?? (legacyGuest || legacyDevice));
+  const displaySupported = legacyDevice
+    ? capabilities.deviceDisplay === true
+    : desktopStream;
   const shellSupported =
     machine.template.os !== "ios" &&
     (capabilities.shell ?? (legacyGuest || machine.template.os === "android"));
   const filesSupported = capabilities.files ?? (legacyGuest || legacyDevice);
-  const accessibilitySupported = capabilities.accessibility ?? displaySupported;
+  const accessibilitySupported = capabilities.accessibility ?? desktopStream;
   const supported = displaySupported || shellSupported || filesSupported;
   const views: Array<[WorkspaceView, string, LucideIcon]> = [];
   if (displaySupported) views.push(["desktop", "Desktop", Monitor]);
