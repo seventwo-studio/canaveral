@@ -69,7 +69,9 @@ async function fixture(t: TestContext, preflight?: () => Promise<void>, peer?: '
         async end() { end(); }, async wait() { return 0; }, async close() { if (!closed) { closed = true; encoderClosed++; } end(); } };
     }
   }
-  const clock = { suspendAware: true, now: () => performance.now() / 1000, wall: () => Date.now() / 1000 };
+  const legacyClock = peer === 'legacy-controller';
+  let wall = Date.now() / 1000;
+  const clock = { suspendAware: true, now: () => performance.now() / 1000, wall: () => legacyClock ? wall : Date.now() / 1000 };
   const makeRunner = () => {
     const configured = new HostRunner(config, { clock, providerFactory: (settings, state) => new FixtureMobile({ ...settings,
       transport: { run: async () => { throw new Error('Native SDK execution is forbidden in this fixture.'); }, elapsed: clock.now } }, state) });
@@ -120,6 +122,8 @@ async function fixture(t: TestContext, preflight?: () => Promise<void>, peer?: '
   };
   const request = { fps: 30, durationSeconds: 1, bitRate: 4_000_000 };
   return { url, admin, controllerConfig, hostId, config, client, videoApi, machineId, status, clear, mark, request, eventually, reservedCpu, encoderInput, release, raw, opened: opened.promise,
+    advanceWall(seconds: number) { wall += seconds; },
+    useCurrentController() { peer = undefined; },
     get runner() { return runner!; }, get captures() { return captures; }, get taps() { return taps; },
     get sourceClosed() { return sourceClosed; }, get encoderClosed() { return encoderClosed; },
     async restartController() {
@@ -353,6 +357,7 @@ test('a v0.7.1 cleanup receipt is replayed after a committed response is lost an
   assert.equal(readRecord(path).cleanupAcknowledged, undefined);
   assert.equal((await f.videoApi.inspect(f.machineId, capture.id)).cleaned, true);
   assert.equal(await f.reservedCpu(), baseline);
+  f.advanceWall(1);
   await f.restart();
   await drainCaptureWork(f.runner, 'legacy-capture-receipts');
   assert.equal(receipts, 2);
@@ -378,11 +383,91 @@ test('off-queue legacy receipt replay is bounded per heartbeat and retains refus
   assert.equal(attempted.length, 4);
   await f.runner.step();
   assert.equal(attempted.length, 4, 'another step without a heartbeat cannot retry');
+  f.advanceWall(1);
   await f.runner.poll(); await f.runner.step();
   await drainCaptureWork(f.runner, 'legacy-capture-receipts');
   assert.equal(attempted.length, 8);
   assert.deepEqual(new Set(attempted), new Set(ids));
   for (const id of ids) assert.equal(readRecord(join(f.config.stateDir, 'work', 'video', `${id}.json`)).cleanupAcknowledged, undefined);
+});
+
+test('a closed v0.7.1 offer exhausts its durable cleanup budget and retires after upgrade', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-controller'), baseline = await f.reservedCpu();
+  const session = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${session.id}.json`);
+  const request = ControlClient.prototype.request, refusals: number[] = [];
+  t.mock.method(ControlClient.prototype, 'request', async function (this: ControlClient, command: ControlCommand) {
+    try { return await Reflect.apply(request, this, [command]); }
+    catch (error) {
+      if (error instanceof ServiceError && (
+        command.type === 'video-sessions.attach' && command.sessionId === session.id ||
+        command.type === 'http' && command.path.endsWith(`/${session.id}/finish`))) refusals.push(error.status);
+      throw error;
+    }
+  });
+  await f.runner.poll();
+  assert.equal((await f.videoApi.close(f.machineId, session.id)).cleaned, true);
+  await f.runner.step();
+  await drainCaptureWork(f.runner, `video:${session.id}`);
+  assert.deepEqual(refusals, [410, 403]);
+  assert.equal(readRecord(path).unclaimed, undefined);
+  const poll = async () => { await f.runner.poll(); await f.runner.step(); await drainCaptureWork(f.runner, 'legacy-capture-receipts'); };
+  await poll();
+  assert.equal(refusals.length, 2);
+  f.advanceWall(1); await poll();
+  assert.equal(refusals.length, 3);
+  f.advanceWall(1); await poll();
+  assert.equal(refusals.length, 3);
+  f.advanceWall(1); await poll();
+  assert.deepEqual(refusals, [410, 403, 403, 403]);
+  await f.restart();
+  f.advanceWall(10); await poll();
+  assert.equal(refusals.length, 4);
+  assert.equal(readRecord(path).legacyCleanupAttempts, 3);
+  assert.equal(await f.reservedCpu(), baseline);
+  const next = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const connected = f.videoApi.connect(next, { timeoutMs: 5000 });
+  await poll();
+  const video = await connected;
+  f.release();
+  await video.record({ write: bytes => bytes.length });
+  await drainCaptureWork(f.runner, `video:${next.id}`);
+  assert.equal(f.captures, 1, 'the retained journal does not block this device');
+  f.useCurrentController();
+  await f.restartController();
+  await f.restart();
+  assert.equal(existsSync(path), false);
+  assert.equal((await f.status()).captureRecovery, null);
+  assert.equal(refusals.length, 4);
+});
+
+test('an older capture heartbeat cannot overtake a reconciliation snapshot', { timeout: 15000 }, async t => {
+  const f = await fixture(t), recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const sent = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
+  const send = f.runner.transport.request.bind(f.runner.transport);
+  let heartbeats = 0;
+  t.mock.method(f.runner.transport, 'request', async (...args: Parameters<typeof send>) => {
+    if (args[1].endsWith('/heartbeat') && ++heartbeats === 1) {
+      sent.resolve();
+      await proceed.promise;
+    }
+    return send(...args);
+  });
+  const older = f.runner.poll();
+  await sent.promise;
+  try {
+    await f.videoApi.close(f.machineId, recording.id);
+    const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${recording.id}.json`);
+    saveRecord(path, { state: 'finished', cleaned: true, machineId: f.machineId, generation: recording.generation });
+    const newer = f.runner.poll();
+    await Promise.resolve();
+    assert.equal(heartbeats, 1);
+    proceed.resolve();
+    await Promise.all([older, newer]);
+    assert.equal(heartbeats, 2);
+    assert.equal(existsSync(path), false);
+    assert.equal((await f.status()).captureRecovery, null);
+  } finally { proceed.resolve(); }
 });
 
 test('a broker close observed after ready prevents recording dispatch despite cached runner authority', { timeout: 15000 }, async t => {
@@ -553,6 +638,7 @@ for (const kind of ['video', 'live'] as const) {
             { generation: capture.generation }, identity.credential), { authorized: true });
         }
       }
+      if (state === 'started') await f.restartController();
       await f.restart(() => saveRecord(path, { generation: capture.generation, machineId: f.machineId, state }));
       assert.equal((await f.status()).captureRecovery, null);
       const current = await f.videoApi.inspect(f.machineId, capture.id);

@@ -628,8 +628,12 @@ test("an older controller receives live cleanup without fence attribution, inclu
   await repeat();
   assert.equal(readRecord(path).legacyReceipt, true);
   assert.deepEqual(readRecord(path).stop, stop);
-  await repeat();
   const cleanup = { generation: capture.generation, hostCleaned: true };
+  assert.deepEqual(reports, [{ ...cleanup, stop }]);
+  clock.wallTime += 1;
+  await repeat();
+  clock.wallTime += 2;
+  await repeat();
   assert.deepEqual(reports, [{ ...cleanup, stop }, cleanup, cleanup]);
 });
 

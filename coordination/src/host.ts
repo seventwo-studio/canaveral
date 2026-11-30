@@ -7,7 +7,7 @@ import { serveMobileVideo } from './mobile-video.ts';
 import { LiveCaptureHub, LiveCaptureRefused } from './live-capture.ts';
 import type { LiveCaptureSource } from './live-capture.ts';
 import { LIVE_FPS, captureConflict, captureJournalRefusal, captureCleanupUnproven } from './mobile-live.ts';
-import { CaptureJournals } from './capture-journals.ts';
+import { CaptureJournals, LEGACY_CLEANUP_ATTEMPTS, legacyCleanupDue } from './capture-journals.ts';
 import type { GuestHelperBinding } from "./control/session-protocol.ts";
 import type { OwnedGuestAuthority } from "./providers/apple-binding.ts";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -473,13 +473,23 @@ export class HostRunner {
     const identity = this.identity;
     if (!identity) throw unknownOutcome('Host identity is unavailable.');
     const path = `/v1/hosts/${identity.id}/video-sessions/${identifier(id)}/finish`;
+    const legacy = !this.captureDispatch;
     const send = (body: RecordValue) => {
       this.captureJournals.requireReady();
+      if (legacy) {
+        const saved = this.captureJournals.load(kind, machineId, id, generation)?.saved, now = this.clock.wall();
+        if (!saved || !legacyCleanupDue(saved, now)) return;
+        const attempts = Number(saved.legacyCleanupAttempts ?? 0) + 1;
+        // Spend the attempt before sending. An uncertain reply or runner restart cannot reset it.
+        this.captureJournals.save(kind, id, { ...saved, legacyCleanupAttempts: attempts,
+          legacyCleanupRetryAt: now + 2 ** (attempts - 1) });
+        if (attempts === LEGACY_CLEANUP_ATTEMPTS) this.log('Final legacy capture cleanup attempt; unacknowledged cleanup awaits a current controller.');
+      }
       return this.transport.request('POST', path, { generation, ...body }, identity.credential, this.stopController.signal);
     };
     const acknowledge = async (body: RecordValue) => {
       const reply = await send(body);
-      if (!this.captureDispatch && reply.cleaned === true) {
+      if (legacy && reply?.cleaned === true) {
         const saved = this.captureJournals.load(kind, machineId, id, generation)?.saved;
         if (saved) this.captureJournals.save(kind, id, { ...saved, cleanupAcknowledged: true });
       }
@@ -1367,7 +1377,7 @@ export class HostRunner {
     this.captureJournals.scan();
     if (this.captureJournals.blocked) return;
     const held = new Set([...(this.queues.video ?? []), ...(this.queues.liveCaptures ?? [])].map(job => job.id));
-    const detached = this.captureJournals.unacknowledgedReceipts().filter(({ id }) =>
+    const detached = this.captureJournals.unacknowledgedReceipts(this.clock.wall()).filter(({ id }) =>
       !held.has(id) && !this.active.has(`video:${id}`) && !this.active.has(`live-capture:${id}`) && !this.liveCaptures?.active(id));
     if (!detached.length) return;
     const count = Math.min(4, detached.length), first = this.legacyCaptureReceiptCursor % detached.length;
@@ -1392,7 +1402,7 @@ export class HostRunner {
       if (saved) {
         // A lease session may repeat its host-only receipt: the encoder exited, and the lease's own
         // proven emulator removal settles the guest recorder on the controller.
-        if (savedCaptureReceipt(saved) && this.identity) {
+        if (savedCaptureReceipt(saved) && this.identity && (this.captureDispatch || legacyCleanupDue(saved, this.clock.wall()))) {
           this.launch(key, () => this.fresh(), () => this.reportVideoReceipt('video', machineId, id, generation));
         }
         continue; // Only positive cleanup reports repeat; native capture never does.
@@ -1423,7 +1433,7 @@ export class HostRunner {
       try { saved = this.captureJournals.load('live', machineId, id, generation)?.saved; }
       catch { void this.reportCaptureFault(); return; }
       if (!saved) continue;
-      if (!savedCaptureReceipt(saved)) continue;
+      if (!savedCaptureReceipt(saved) || !this.captureDispatch && !legacyCleanupDue(saved, this.clock.wall())) continue;
       this.launch(key, () => this.fresh(), () => this.reportVideoReceipt('live', machineId, id, generation));
     }
     const queued = new Set((this.queues.live ?? []).map(job => `${String(job.id)}:${String(job.generation)}`));

@@ -10,6 +10,13 @@ type Kind = 'live' | 'video';
 type Saved = Record<string, unknown>;
 type Journal = { kind: Kind; id: string; path: string; machineId: string; generation: string };
 type ObservedJournal = Journal & { saved: Saved; restored: boolean };
+export const LEGACY_CLEANUP_ATTEMPTS = 3;
+
+export function legacyCleanupDue(saved: Saved, now: number): boolean {
+  return saved.cleanupAcknowledged !== true && Number(saved.legacyCleanupAttempts ?? 0) < LEGACY_CLEANUP_ATTEMPTS &&
+    now >= Number(saved.legacyCleanupRetryAt ?? 0);
+}
+
 const kinds = ['live', 'video'] as const;
 const uuid = (value: unknown): string => {
   if (identifier(value) !== value) throw new Error('Expected a canonical UUID.');
@@ -17,7 +24,7 @@ const uuid = (value: unknown): string => {
 };
 
 function validate(kind: Kind, saved: Saved): void {
-  const { state, cleaned, hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, unclaimed, stop } = saved;
+  const { state, cleaned, hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, unclaimed, legacyCleanupAttempts, legacyCleanupRetryAt, stop } = saved;
   const unfinished = state === 'attaching' || state === 'started';
   const finished = state === 'finished' && cleaned === true;
   const unknown = state === 'unknown' && cleaned === false;
@@ -27,6 +34,13 @@ function validate(kind: Kind, saved: Saved): void {
       (cleanupAcknowledged && !finished && !hostCleaned) || (unclaimed && (!finished || ackReceived || hostCleaned || stop)) ||
       (ackReceived && (kind !== 'video' || !finished)) ||
       (deviceStopped && (kind !== 'live' || hostCleaned !== true))) throw new Error('Invalid capture cleanup evidence.');
+  if (legacyCleanupAttempts !== undefined || legacyCleanupRetryAt !== undefined) {
+    if (!(finished || hostCleaned) || unclaimed || typeof legacyCleanupAttempts !== 'number' ||
+        !Number.isInteger(legacyCleanupAttempts) || legacyCleanupAttempts < 1 || legacyCleanupAttempts > LEGACY_CLEANUP_ATTEMPTS ||
+        typeof legacyCleanupRetryAt !== 'number' || !Number.isFinite(legacyCleanupRetryAt) || legacyCleanupRetryAt < 0) {
+      throw new Error('Invalid legacy cleanup retry state.');
+    }
+  }
   if (stop !== undefined) {
     if (kind !== 'live' || stop === null || typeof stop !== 'object' ||
         Object.keys(stop).sort().join(',') !== 'cause,leaseId,leaseRevision') throw new Error('Invalid capture stop evidence.');
@@ -170,10 +184,12 @@ export class CaptureJournals {
     }
     if (previous) {
       const current = this.read(previous);
-      // Once capture ends, only receipt compatibility and independent device stop proof can be added.
+      // Keep settled capture evidence immutable while recording receipt progress.
       if ((current.state === 'finished' || current.state === 'unknown') &&
           !isDeepStrictEqual({ ...current, ...(saved.legacyReceipt ? { legacyReceipt: true } : {}),
             ...(saved.cleanupAcknowledged ? { cleanupAcknowledged: true } : {}),
+            ...(saved.legacyCleanupAttempts === Number(current.legacyCleanupAttempts ?? 0) + 1 ?
+              { legacyCleanupAttempts: saved.legacyCleanupAttempts, legacyCleanupRetryAt: saved.legacyCleanupRetryAt } : {}),
             ...(saved.deviceStopped ? { deviceStopped: true } : {}), ...(saved.ackReceived ? { ackReceived: true } : {}) }, saved)) {
         throw unknownOutcome('Capture journal cannot change settled capture evidence.');
       }
@@ -231,9 +247,9 @@ export class CaptureJournals {
     this.stamps.delete(entry.path);
   }
 
-  unacknowledgedReceipts(): Journal[] {
+  unacknowledgedReceipts(now: number): Journal[] {
     return [...this.entries.values()].filter(({ saved }) => (saved.state === 'finished' || saved.hostCleaned === true) &&
-      saved.unclaimed !== true && saved.cleanupAcknowledged !== true);
+      saved.unclaimed !== true && legacyCleanupDue(saved, now));
   }
 
   restoredInFlight(id: string): boolean {

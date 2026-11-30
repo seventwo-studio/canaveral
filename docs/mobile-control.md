@@ -1589,6 +1589,12 @@ exclusion at admission. If a runner that previously reported capture journals
 is downgraded to v0.7.1, the new controller refuses capture with
 `capture_journal_uncertain` until recovery completes.
 
+A recording closed before attachment can leave a journal when a new runner is
+paired with a v0.7.1 controller. A v0.7.1 runner also retains completed journals,
+even with a new controller. Upgrade both sides so the current runner can report
+them and the current controller can acknowledge matching, settled captures. If
+the inventory already exceeds the report limits, follow operator recovery below.
+
 The four slots are shared across the host and assigned first-come. There is no
 per-principal share. One principal can watch four devices and hold all four slots
 by renewing those views. A current controller never ends an existing live view
@@ -1718,9 +1724,15 @@ by the recording path's rules. A wedged encoder never frees capacity.
   heartbeat after positive cleanup. The runner removes them once their work
   has drained. With v0.7.1, a successful cleanup receipt or durable proof of a
   pre-claim refusal allows retirement once the work leaves the queue. The runner
-  retries saved, unacknowledged positive cleanup receipts for up to four
-  off-queue captures per heartbeat. A lost reply or an ambiguous attach failure
-  does not prove non-attachment.
+  retries saved cleanup receipts for up to four off-queue captures per heartbeat.
+  Each journal gets at most three legacy finish requests in total, including the
+  first request, with minimum delays of one and then two seconds between sends.
+  The attempt count survives runner restart. Once exhausted, the journal waits
+  for a current controller. A late 410 on a closed recording offer gives no proof
+  that the host never attached, and v0.7.1 rejects the finish if no host attached.
+  The retained journal records that no native capture started and does not block
+  that device by itself. The current controller can acknowledge it from the
+  original assignment history.
   Unresolved journals stay on disk. An unattached offer can have no journal.
   On runner restart, an attaching or started journal is recoverable if the
   controller never accepted a host peer, or if the attachment required a
@@ -1730,7 +1742,13 @@ by the recording path's rules. A wedged encoder never frees capacity.
   discovers a fault after receiving work reports it in a heartbeat without
   attaching the queued captures. The mark blocks recordings and live views across the host
   with non-retryable `capture_journal_uncertain`, even when the runner or
-  controller restarts. The controller checks the mark before native dispatch
+  controller restarts. An inventory above 32,768 entries or too large for the
+  heartbeat is reported as uncertain. A v0.7.1 controller ignores that inventory
+  report. A current controller returns the host-wide refusal for every device on
+  the affected host. An upgrade can retire acknowledged journals when the
+  inventory fits. If it is already oversized, operator recovery must restore a
+  reportable inventory and clear the mark before capture resumes. The controller
+  checks the mark before native dispatch
   and before accepting cleanup, including encoder-only receipts and independent
   stop settlement. It holds affected reservations during recovery. The runner
   still refuses locally if its scan finds uncertainty. A recording's clean
