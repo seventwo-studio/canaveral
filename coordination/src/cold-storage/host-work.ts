@@ -280,7 +280,7 @@ export class ColdHostWork {
       if (!published[index] && present(paths[key])) throw failure("uncertain", "Restore publication destination is occupied.");
     }
 
-    let verified = journal.read<ColdStagingResult["files"]>("verified-staging.json");
+    let verified = journal.read<Pick<ColdStagingResult, "files">>("verified-staging.json")?.files;
     if (!verified) {
       if (published.some(Boolean)) throw failure("uncertain", "Published restore lacks verified staging evidence.");
       const stages = this.stageRoots(task, staging);
@@ -295,7 +295,7 @@ export class ColdHostWork {
         stagingDirectories: { storage: stages.storage, "storage/native": nativeStage, assignment: stages.assignment } });
       await validateAppleColdPayload(machine, image, stages, paths.storage, signal);
       verified = archive.files;
-      journal.write("verified-staging.json", verified);
+      journal.write("verified-staging.json", { files: verified });
     }
     await this.verifyRestoredFiles(task, verified, published);
     for (const [index, key] of roots.entries()) {
@@ -374,7 +374,7 @@ export class ColdHostWork {
     }
 
     const staging = journal.read<Staging>("staging.json");
-    const verified = journal.read<ColdStagingResult["files"]>("verified-staging.json");
+    const verified = journal.read<Pick<ColdStagingResult, "files">>("verified-staging.json")?.files;
     if (!staging || !verified || !roots.every(key => this.publication(task, staging, key))) {
       throw failure("uncertain", "Archive cleanup requires both verified restored payloads.");
     }

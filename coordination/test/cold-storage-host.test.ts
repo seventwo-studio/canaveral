@@ -260,6 +260,9 @@ test("park, replay, remove through quarantine, restore sparse files and release"
   assert.deepEqual((await f.store.list(archivePrefix(f.base))).keys, []);
   f.ack(deleted, [f.stopped(2)]);
   const released = await f.nextReport(report => report.state === "released");
+  await f.restart();
+  await f.ready();
+  assert.deepEqual(f.sent?.reports, [released]);
   assert.throws(() => f.runner.context(f.machine), /fence/);
   f.ack(released, [f.machine]);
   await f.runner.poll();
