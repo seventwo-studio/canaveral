@@ -29,7 +29,7 @@ export type ControlCommand = BrowserAuthorizeCommand | BrowserLaunchCommand | Br
 export function mutatesControlCommand(command: ControlCommand): boolean {
   if (command.type === "http") return !["GET", "HEAD", "OPTIONS"].includes(command.method);
   return command.type === "browsers.launch" || command.type === "browsers.receipt" || command.type === "sessions.attach" || command.type === "sessions.disconnect" || command.type === 'video-sessions.attach' || command.type === 'video-sessions.disconnect' || command.type === 'video-sessions.authorized' && command.finish === true ||
-    command.type === 'display-sessions.attach' || command.type === 'display-sessions.disconnect' || command.type === 'live-views.attach' || command.type === 'live-views.disconnect' || command.type === 'live-views.renew' || command.type === 'tunnels.attach' || command.type === 'tunnels.disconnect';
+    command.type === 'terminal-sessions.attach' || command.type === 'terminal-sessions.disconnect' || command.type === 'display-sessions.attach' || command.type === 'display-sessions.disconnect' || command.type === 'live-views.attach' || command.type === 'live-views.disconnect' || command.type === 'live-views.renew' || command.type === 'tunnels.attach' || command.type === 'tunnels.disconnect';
 }
 export type ControlReply =
   | { kind: "ready" }

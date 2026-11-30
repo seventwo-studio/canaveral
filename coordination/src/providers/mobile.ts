@@ -273,6 +273,7 @@ export class MobileProvider {
   private readonly elapsed: () => number;
   private readonly authorization = new AsyncLocalStorage<{ check: Authorized; display?: true; input?: DisplayInput }>();
   private readonly sessions = new Map<string, ShellConnection>();
+  private readonly closingShells = new WeakMap<ShellConnection, Promise<void>>();
   constructor(config: RecordValue, state: string) {
     this.transport = config.transport as MobileTransport | undefined ?? createNodeMobileTransport(config);
     const { transport: _transport, ...settings } = config;
@@ -462,16 +463,22 @@ export class MobileProvider {
   operationReceipt(machine: RecordValue, image: RecordValue, operationId: string): OperationReport {
     return (readJson(path.join(this.storage(machine, image), "operations", uuid(operationId) + ".json"))?.report as OperationReport | undefined) ?? { state: "unknown", result: { detail: "No completed local receipt is available. Inspect before retrying." } };
   }
-  async shellControl(machine: RecordValue, request: DeviceRequest, argv: readonly string[]): Promise<RecordValue> {
+  async shellControl(machine: RecordValue, request: DeviceRequest, argv: readonly string[], dispatch?: () => void): Promise<RecordValue> {
     const check = this.authorization.getStore()?.check; if (check) await authorized(check);
     const args = request.arguments, key = uuid(machine.id) + ":" + uuid(args.session);
     if (request.action === "shell-open") {
       if (this.sessions.has(key)) return { session: args.session, state: "open" };
       if (!this.transport?.shells) unsupported("Native PTY adapter is not configured.");
       if ([...this.sessions.keys()].filter(k => k.startsWith(uuid(machine.id) + ":")).length >= 8) throw new ServiceError("Too many device shells.", 429);
-      const connection = await this.transport.shells.open(argv, this.environment());
+      const env = this.environment();
+      dispatch?.();
+      const connection = await this.transport.shells.open(argv, env);
       try { if (check) await authorized(check); }
-      catch (error) { await connection.close().catch(() => {}); throw error; }
+      catch (error) {
+        // A lost close acknowledgement must leave the owned PTY reachable for cleanup.
+        try { await this.closeShell(connection); } catch { this.sessions.set(key, connection); }
+        throw error;
+      }
       this.sessions.set(key, connection);
       return { session: args.session, state: "open" };
     }
@@ -481,12 +488,30 @@ export class MobileProvider {
       case "shell-read": return session.read(args.offset as number);
       case "shell-write": return session.write(args.text as string);
       case "shell-resize": return session.resize(args.rows as number, args.cols as number);
-      case "shell-close": await session.close(); this.sessions.delete(key); return { session: args.session, state: "closed" };
+      case "shell-close":
+        await this.closeShell(session);
+        if (this.sessions.get(key) === session) this.sessions.delete(key);
+        return { session: args.session, state: "closed" };
       default: throw new ServiceError("Unsupported shell operation.", 400);
     }
   }
+  private closeShell(session: ShellConnection): Promise<void> {
+    let close = this.closingShells.get(session);
+    if (!close) { close = Promise.resolve().then(() => session.close()); this.closingShells.set(session, close); }
+    return close;
+  }
   async closeShells(machine: RecordValue): Promise<void> {
-    for (const [key, session] of this.sessions) if (key.startsWith(uuid(machine.id) + ":")) { await session.close(); this.sessions.delete(key); }
+    const prefix = uuid(machine.id) + ":";
+    const results = await Promise.allSettled([...this.sessions].filter(([key]) => key.startsWith(prefix)).map(async ([key, session]) => {
+      await this.closeShell(session);
+      if (this.sessions.get(key) === session) this.sessions.delete(key);
+    }));
+    const failure = results.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
+  }
+  protected forgetStoppedShells(machine: RecordValue): void {
+    const prefix = uuid(machine.id) + ":";
+    for (const key of this.sessions.keys()) if (key.startsWith(prefix)) this.sessions.delete(key);
   }
   async mobileAccessibility(machine: RecordValue, image: RecordValue, folder: string, request: DeviceRequest): Promise<RecordValue> {
     if (image.os !== "android" && image.os !== "ios") return unsupported("Native mobile accessibility requires Android or iOS.");

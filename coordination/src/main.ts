@@ -100,6 +100,7 @@ export async function startController(config: ControllerConfig) {
   let server: ReturnType<typeof createHttpServer> | ReturnType<typeof createHttpsServer> | undefined;
   let broker: ReturnType<typeof createSessionUpgradeHandler> | undefined;
   let videoBroker: ReturnType<typeof createSessionUpgradeHandler> | undefined;
+  let terminalBroker: ReturnType<typeof createSessionUpgradeHandler> | undefined;
   let displayBroker: ReturnType<typeof createSessionUpgradeHandler> | undefined;
   let liveBroker: ReturnType<typeof createSessionUpgradeHandler> | undefined;
   let tunnelBroker: ReturnType<typeof createSessionUpgradeHandler> | undefined;
@@ -131,11 +132,13 @@ export async function startController(config: ControllerConfig) {
     server.on("checkExpectation", handler);
     broker = createSessionUpgradeHandler(control);
     videoBroker = createSessionUpgradeHandler(control, { video: true });
+    terminalBroker = createSessionUpgradeHandler(control, { terminal: true });
     displayBroker = createSessionUpgradeHandler(control, { display: true });
     liveBroker = createSessionUpgradeHandler(control, { live: true });
     tunnelBroker = createSessionUpgradeHandler(control, { tunnel: true });
     const sessions = createControllerUpgradeHandler((req, socket, head) => req.url?.includes('/video-sessions/') ? videoBroker!.handle(req, socket, head)
       : req.url?.includes('/live-views/') ? liveBroker!.handle(req, socket, head)
+      : req.url?.includes('/terminal-sessions/') ? terminalBroker!.handle(req, socket, head)
       : req.url?.includes('/display-sessions/') ? displayBroker!.handle(req, socket, head) : req.url?.includes('/tunnels/') ? tunnelBroker!.handle(req, socket, head) : broker!.handle(req, socket, head));
     server.on("upgrade", (req, socket, head) => {
       if (browsers?.matches(req)) browsers.upgrade(req, socket, head);
@@ -150,6 +153,7 @@ export async function startController(config: ControllerConfig) {
     broker?.close();
     videoBroker?.close();
     displayBroker?.close();
+    terminalBroker?.close();
     liveBroker?.close();
     tunnelBroker?.close();
     streams?.close?.();
@@ -172,6 +176,7 @@ export async function startController(config: ControllerConfig) {
         broker?.close();
         videoBroker?.close();
         displayBroker?.close();
+        terminalBroker?.close();
         liveBroker?.close();
         tunnelBroker?.close();
         browsers?.close();

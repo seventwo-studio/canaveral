@@ -65,7 +65,11 @@ test("iOS never exposes a shell even if a malformed capability report claims one
   const ios = machine();
   ios.template = { os: "ios", arch: "arm64", mode: "device" };
   render(<MachineControl machine={ios} onClose={() => {}} />);
-  expect(screen.queryByRole("button", { name: "Terminals" })).toBeNull();
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Terminals" })
+      .disabled,
+  ).toBe(true);
+  expect(screen.getByText("iOS simulators have no shell.")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Files" })).toBeTruthy();
   expect(
     vi.mocked(operate).mock.calls.some(([, action]) => action === "shell-open"),
@@ -122,3 +126,34 @@ test("capability changes select a supported view instead of retaining a hidden f
     ),
   ).toBeTruthy();
 });
+
+test.each([undefined, false, true])(
+  "standalone workspace honors remote terminal capability %s",
+  (remoteTerminal) => {
+    const standalone = machine();
+    standalone.attachedFiles = false;
+    standalone.attachedShell = false;
+    standalone.capabilities = {
+      ...standalone.capabilities,
+      ...(remoteTerminal === undefined ? {} : { remoteTerminal }),
+    };
+    render(<MachineControl machine={standalone} onClose={() => {}} />);
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Files" }).disabled,
+    ).toBe(true);
+    expect(
+      screen.getByText(/Files require a locally attached runner/),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Terminals" })
+        .disabled,
+    ).toBe(remoteTerminal !== true);
+    expect(
+      screen.queryByText(/Remote terminals are unavailable/) !== null,
+    ).toBe(remoteTerminal !== true);
+    expect(
+      screen.queryAllByRole("button", { name: "New shell" }).length > 0,
+    ).toBe(remoteTerminal === true);
+    expect(operate).not.toHaveBeenCalled();
+  },
+);

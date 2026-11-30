@@ -289,13 +289,13 @@ class NativeRpc {
     });
     this.queue = work.catch(() => {}); return work;
   }
-  async release(): Promise<void> {
+  async release(requireCleanExit = false): Promise<void> {
     if (--this.references > 0) return;
     try {
-      if (this.failed) { if (this.onClosed) throw new Error("Native helper stop is uncertain"); return; }
+      if (this.failed) { if (this.onClosed || requireCleanExit) throw new Error("Native helper stop is uncertain"); return; }
       await this.call("shutdown"); await this.pipe.end();
       const code = await this.pipe.wait(3000);
-      if (this.onClosed && code !== 0) throw new Error("Native helper stop is unconfirmed");
+      if ((this.onClosed || requireCleanExit) && code !== 0) throw new Error("Native helper stop is unconfirmed");
       this.onClosed?.();
     }
     finally { await this.pipe.close(); }
@@ -362,7 +362,7 @@ export function nativeContainerFiles(helper: string | NodeNativeHelperSelection)
     catch (error) { await rpc.release().catch(() => {}); throw error; }
   } };
 }
-export function nativeShells(helper: string | NodeNativeHelperSelection): ShellAdapter {
+export function nativeShells(helper: string | NodeNativeHelperSelection, requireCleanExit = false): ShellAdapter {
   return { async open(argv, env) {
     const rpc = helper instanceof NodeNativeHelperSelection ? helper.open(["pty"], env) : new NativeRpc(helper, ["pty"], env);
     try { await rpc.call("ptyOpen", { argv: [...argv] }); } catch (error) { await rpc.release().catch(() => {}); throw error; }
@@ -376,20 +376,25 @@ export function nativeShells(helper: string | NodeNativeHelperSelection): ShellA
       })();
       try { await polling; } finally { polling = undefined; }
     };
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined, closing: Promise<void> | undefined;
     const pump = async () => { try { await poll(); if (!closed && !exited) { timer = setTimeout(() => { void pump(); }, 50); timer.unref(); } } catch (error) { failure = error; } };
     void pump();
     return {
       read: async offset => { if (!Number.isSafeInteger(offset) || offset < 0) throw new ServiceError("Invalid shell offset.", 400); if (failure) throw failure; await poll(); if (offset > cursor) throw new ServiceError("Shell cursor exceeds output.", 400); return { data: buffer.subarray(Math.max(0, offset - base)).toString("base64"), offset: cursor, truncated: offset < base, exited, exitCode }; },
       write: async value => { if (closed) throw new ServiceError("Shell is closed."); const data = Buffer.from(value); for (let at = 0; at < data.length; at += 65536) await rpc.call("ptyWrite", { data: data.subarray(at, at + 65536).toString("base64") }); return { written: data.length }; },
       resize: async (rows, cols) => { if (closed) throw new ServiceError("Shell is closed."); await rpc.call("ptyResize", { rows, cols }); return { rows, cols }; },
-      close: async () => { if (!closed) { closed = true; if (timer) clearTimeout(timer); await polling?.catch(() => {}); await rpc.release(); } },
+      close: () => closing ??= (async () => {
+        closed = true;
+        if (timer) clearTimeout(timer);
+        await polling?.catch(() => {});
+        await rpc.release(requireCleanExit);
+      })(),
     };
   } };
 }
 function nativeAdapters(config: RecordValue, selection?: NodeNativeHelperSelection): Pick<MobileTransport, "files" | "shells"> {
   const helper = selection ?? mobileNativeHelper(config);
-  return { files: nativeContainerFiles(helper), shells: nativeShells(helper) };
+  return { files: nativeContainerFiles(helper), shells: nativeShells(helper, config.provider === "android") };
 }
 
 /** One host-owned selection shared by every scoped files/PTY adapter using this helper.

@@ -155,6 +155,14 @@ screen pixels to points. The owner and administrators use the same access and
 input rules as desktops. This remote mobile path has fixture coverage and no
 native acceptance yet. [Display relay](guest-access.md#remote-desktop-relay)
 
+A standalone dashboard offers **Terminals** when the controller and runner
+advertise remote PTY support for that machine. Open **New shell** for an
+independent session. **Reconnect terminal** can resume a live PTY after a
+brief connection loss. The workspace gives a reason when the machine lacks
+remote terminal support, when iOS has no shell, or when **Files** requires a
+locally attached runner. Remote terminals have fixture coverage and no native
+acceptance. [Remote terminals](guest-access.md#remote-terminal-relay)
+
 ## Local create and control
 
 From the checkout, with an already installed Android SDK and a compatible system
