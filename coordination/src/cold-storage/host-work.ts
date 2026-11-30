@@ -58,7 +58,7 @@ function quarantinePath(path: string, task: ColdWorkTask): string {
 
 export class ColdHostWork {
   constructor(readonly task: ColdWorkTask, readonly target: ColdHostTarget, readonly journal: ArchiveJournal,
-    readonly store: ColdStore | undefined, readonly signal: AbortSignal, readonly version: string,
+    readonly store: (ColdStore & { settleWrites?: (signal: AbortSignal) => Promise<void> }) | undefined, readonly signal: AbortSignal, readonly version: string,
     private readonly archiveVerification?: { current(): boolean; verified(): void }) {}
 
   private get archiveDirectory(): string { return join(dirname(this.journal.directory), `archive-${this.task.archiveId}`); }
@@ -224,17 +224,24 @@ export class ColdHostWork {
     if (journal.read("removal.json")) throw failure("abortTooLate", "Cold quarantine intent already exists.");
     return provider.withColdStop(machine, image, paths, signal, async sources => {
       const saved = journal.read<{ sources: ColdPinnedSource[] }>("source.json");
-      // A partially uploaded prefix may have uncertain in-flight effects (including
-      // an aborted directory I/O thread). Only the proven completed writer can be erased.
       const untouched = !present(this.archiveDirectory);
-      let unchanged = !!saved && saved.sources.length === sources.length;
-      if (unchanged) {
-        try { await verifyColdSources(saved!.sources, signal); }
+      let unchanged = !saved || saved.sources.length === sources.length;
+      if (saved && unchanged) {
+        try { await verifyColdSources(saved.sources, signal); }
         catch { signal.throwIfAborted(); unchanged = false; }
       }
-      const result = await abortColdUpload({ store: (untouched || unchanged) ? this.store ?? null : null,
-        writesSettled: untouched || unchanged, binding: task, journalDirectory: this.archiveDirectory,
-        pin: task.archive, abortId: task.abortId, signal });
+      // Host work is serialized per machine. The directory queue additionally proves
+      // any filesystem call abandoned when the writer was cancelled has left its slot.
+      let writesSettled = untouched || !!saved;
+      const store = unchanged ? this.store : undefined;
+      if (!writesSettled && store?.settleWrites) {
+        try {
+          await store.settleWrites(AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
+          writesSettled = true;
+        } catch { signal.throwIfAborted(); }
+      }
+      const result = await abortColdUpload({ store: store ?? null, writesSettled, binding: task,
+        journalDirectory: this.archiveDirectory, pin: task.archive, abortId: task.abortId, signal });
       return { localStorageVerified: true, fenceReleased: true, uploadDisposition: result.uploadDisposition };
     }, true);
   }

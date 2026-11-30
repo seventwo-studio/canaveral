@@ -159,6 +159,7 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
     }
     if (request.seedISO && !present(sourceSeed)) throw failure("integrity", "Apple preparation seed is missing.");
   }
+  // Legacy seed receipts get the reduced check of fingerprint format, matching ISO copies, and the native MAC.
   const receipt = present(seedPath) ? readRecord(seedPath) : {};
   if (present(seedPath) || present(sourceSeed) || present(nativeSeed)) {
     const digest = await appleColdFileSha256(sourceSeed, signal);
@@ -171,7 +172,7 @@ export async function validateAppleColdPayload(machine: Data, image: Data, paths
   }
   const prepare = object(image.prepare ?? {}), preparation = object(machine.preparation ?? {});
   const preparationPath = join(paths.assignment, "preparation.json");
-  if (image.prepare || preparation.tokenHash || present(preparationPath)) {
+  if (image.prepare || preparation.tokenHash !== undefined || receipt.preparationTokenHash !== undefined || present(preparationPath)) {
     const token = readRecord(preparationPath).token;
     if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token) || (preparation.tokenHash !== undefined && legacyDigest(token) !== preparation.tokenHash) ||
         (receipt.preparationTokenHash !== undefined && legacyDigest(token) !== receipt.preparationTokenHash)) {

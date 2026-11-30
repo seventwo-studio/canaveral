@@ -53,7 +53,7 @@ async function probe(store: ProbeStore, context: ColdStoreContext, signal?: Abor
   await cleanup(id);
 }
 
-export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<ColdStore & { close?: () => Promise<void> }> {
+export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<ColdStore & { close?: () => Promise<void>; settleWrites?: (signal: AbortSignal) => Promise<void> }> {
   try {
     config = parseColdStoreConfig(config);
     context = { ...context };

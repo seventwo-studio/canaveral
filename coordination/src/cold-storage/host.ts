@@ -1,16 +1,16 @@
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ServiceError, object } from "../errors.ts";
 import { contactFresh, noLinks, present, privateDirectory, readRecord } from "../runtime-process.ts";
 import type { RecordValue } from "../runtime-process.ts";
-import { ArchiveJournal, failure } from "./archive-io.ts";
+import { ArchiveJournal, archivePrefix, failure } from "./archive-io.ts";
 import { ColdHostWork, coldWorkJournal, workBinding } from "./host-work.ts";
 import type { ColdHostTarget } from "./host-work.ts";
 import { COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseColdArchivePin,
   parseColdAssignmentFence, parseColdControllerHeartbeat, parseColdMachineIdentity, parseColdStoreConfig, parseColdWorkReport, parseColdWorkTask } from "./contracts.ts";
-import type { ColdArchivePin, ColdHostHeartbeat, ColdStore, ColdStoreConfig, ColdWorkReport, ColdWorkTask } from "./contracts.ts";
+import type { ColdArchivePin, ColdHostHeartbeat, ColdStore, ColdStoreConfig, ColdWorkReceipt, ColdWorkReport, ColdWorkTask } from "./contracts.ts";
 import { openColdStore } from "./store.ts";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -29,6 +29,8 @@ interface MachineJournal {
   reports: Evidence[];
   tooLate?: ColdWorkTask;
   invalidMarker?: true;
+  settled?: ColdWorkReceipt;
+  prune?: { generations: number[]; archiveId?: string };
 }
 interface Snapshot {
   machineId: string;
@@ -40,6 +42,7 @@ interface Directive {
   sent: number;
   rejected: Set<string>;
   verifiedStore?: ColdStore;
+  contention?: { since: number; delay: number; at: number };
 }
 interface Active {
   directive: Directive;
@@ -102,12 +105,14 @@ function resumeAfterAbort(task: ColdWorkTask): ColdWorkTask | undefined {
 }
 
 function acceptedProof(record: MachineJournal, task: ColdWorkTask): boolean {
+  if (record.settled && matchesReport(task, record.settled)) return true;
   return record.reports.some(e => e.delivery === "accepted" && e.report.state === "complete" && e.report.phase === task.phase &&
     e.report.generation === task.generation && e.report.requestId === task.requestId &&
     ("abortId" in task ? "abortId" in e.report && e.report.abortId === task.abortId : true));
 }
 
 function released(record: MachineJournal, task: ColdWorkTask): boolean {
+  if (record.settled && matchesReport(task, record.settled)) return true;
   return record.reports.some(e => e.delivery === "accepted" && e.report.state === "released" &&
     e.report.generation === task.generation && e.report.phase === task.phase && e.report.requestId === task.requestId);
 }
@@ -238,7 +243,14 @@ export class ColdHost {
           noLinks(dir);
           if (!lstatSync(dir).isDirectory()) throw failure("uncertain", "Invalid cold journal directory.");
           if (!present(path)) {
-            if (readdirSync(dir).length) this.quarantine(id);
+            const entries = readdirSync(dir, { withFileTypes: true });
+            if (entries.some(entry => !entry.isFile() || !entry.name.startsWith(".") ||
+                !entry.name.endsWith(".tmp") || !uuid.test(entry.name.slice(1, -4)))) {
+              this.quarantine(id);
+            } else {
+              // No work can have started until the first state record was published.
+              for (const entry of entries) unlinkSync(join(dir, entry.name));
+            }
             continue;
           }
           const value = readRecord(path, 64 * 1024 ** 2) as unknown as MachineJournal;
@@ -265,7 +277,12 @@ export class ColdHost {
               throw failure("uncertain", "Cold journal report is invalid.");
             }
           }
+          if (value.settled && (parseColdWorkReport(value.settled).machineId !== id ||
+              value.settled.state !== "complete" || !releasePhases.includes(value.settled.phase))) {
+            throw failure("uncertain", "Cold final receipt is invalid.");
+          }
           records.set(id, value);
+          this.recoverSettled(id, value);
         } catch { this.quarantine(id); }
       }
     } catch {
@@ -287,6 +304,82 @@ export class ColdHost {
       this.quarantine(id);
       return false;
     }
+  }
+
+  private recoverSettled(id: string, record: MachineJournal): void {
+    this.pruneSettled(id, record);
+    let current = this.records?.get(id) ?? record;
+    const releases = current.reports.filter(entry => entry.delivery === "accepted" && entry.report.state === "released")
+      .map(entry => entry.report).sort((a, b) => a.generation - b.generation);
+    for (const release of releases) {
+      if (current.prune) return;
+      try {
+        const next = structuredClone(current);
+        this.compact(id, next, release);
+        if (!next.prune || !this.save(id, next)) return;
+        this.pruneSettled(id, next);
+        current = this.records?.get(id) ?? next;
+      } catch {
+        this.options.log("Cold storage final receipt could not be compacted.");
+        return;
+      }
+    }
+  }
+
+  private pruneSettled(id: string, record: MachineJournal): void {
+    const plan = record.prune;
+    if (!plan) return;
+    try {
+      if (!Array.isArray(plan.generations) || plan.generations.some(g => !Number.isSafeInteger(g) || g <= 0 || g > record.generation) ||
+          plan.archiveId !== undefined && !uuid.test(plan.archiveId)) throw failure("uncertain", "Invalid cold journal cleanup plan.");
+      if (this.active.has(id)) return;
+      const directory = join(this.directory, id);
+      noLinks(directory);
+      const journal = new ArchiveJournal(directory);
+      for (const generation of plan.generations) {
+        const receipt = parseColdWorkReport(journal.read(`final-${generation}.json`));
+        if (receipt.machineId !== id || receipt.generation !== generation || receipt.state !== "complete") {
+          throw failure("uncertain", "Cold journal cleanup lacks its final receipt.");
+        }
+      }
+      if (plan.archiveId && !plan.generations.some(generation => {
+        const receipt = parseColdWorkReport(journal.read(`final-${generation}.json`));
+        return receipt.archiveId === plan.archiveId &&
+          (receipt.phase === "restore-delete" || receipt.phase === "parked-delete" || receipt.phase === "park-abort");
+      })) throw failure("uncertain", "Cold archive cleanup differs from its final receipt.");
+      for (const generation of plan.generations) rmSync(join(directory, `generation-${generation}`), { recursive: true, force: true });
+      if (plan.archiveId) rmSync(join(directory, `archive-${plan.archiveId}`), { recursive: true, force: true });
+      const { prune: _, ...next } = record;
+      this.save(id, next);
+    } catch { this.options.log("Cold storage journal cleanup was deferred."); }
+  }
+
+  private compact(id: string, record: MachineJournal, release: ColdWorkReport): void {
+    const receipt = record.reports.find(e => e.delivery === "accepted" && e.report.state === "complete" &&
+      e.report.generation === release.generation && e.report.phase === release.phase &&
+      same(workBinding(e.report), workBinding(release)))?.report as ColdWorkReceipt | undefined;
+    if (!receipt) return;
+    const generations = new Set([receipt.generation]);
+    const journal = new ArchiveJournal(join(this.directory, id));
+    // Keep a permanent tombstone (including any abandon approval) with the final receipt.
+    const tombstoneFile = receipt.phase === "park-abort" && receipt.uploadDisposition === "tombstoned"
+      ? join(journal.directory, `archive-${receipt.archiveId}`, "aborted.json")
+      : receipt.phase === "restore-delete" && receipt.archiveTombstoned
+        ? join(journal.directory, `generation-${receipt.generation}`, "archive-tombstone.json") : undefined;
+    const tombstone = tombstoneFile ? (present(tombstoneFile) ? readRecord(tombstoneFile) : { prefix: archivePrefix(receipt) }) : undefined;
+    journal.write(`final-${receipt.generation}.json`, { ...receipt, ...(tombstone ? { tombstone } : {}) });
+    if (receipt.phase === "restore-delete" || receipt.phase === "parked-delete") {
+      const parked = record.reports.find(e => e.delivery === "accepted" && e.report.state === "complete" &&
+        e.report.phase === "park-remove" && e.report.archiveId === receipt.archiveId)?.report;
+      if (parked) {
+        journal.write(`final-${parked.generation}.json`, parked);
+        generations.add(parked.generation);
+      }
+    }
+    if (!record.settled || record.settled.generation <= receipt.generation) record.settled = receipt;
+    record.reports = record.reports.filter(e => !generations.has(e.report.generation) || !e.delivery);
+    record.prune = { generations: [...generations],
+      ...(receipt.phase !== "restore-abort" ? { archiveId: receipt.archiveId } : {}) };
   }
 
   journalIssues(): string[] {
@@ -475,7 +568,10 @@ export class ColdHost {
               prior.report.state !== "complete" && prior.report.state !== "released") prior.delivery = "superseded";
         }
       }
-      this.save(item.machineId, record);
+      try {
+        if (ack.status === "accepted" && evidence.report.state === "released") this.compact(item.machineId, record, evidence.report);
+        if (this.save(item.machineId, record)) this.pruneSettled(item.machineId, record);
+      } catch { this.options.log("Cold storage final receipt could not be compacted."); }
     }
 
     if (extension?.tasks.rejected.length) {
@@ -507,7 +603,8 @@ export class ColdHost {
           next.set(id, previous);
         } else {
           if (!unchanged) this.retries.delete(id);
-          next.set(id, { task, assignment, sent: at, rejected: unchanged ? previous.rejected : new Set() });
+          next.set(id, { task, assignment, sent: at, rejected: unchanged ? previous.rejected : new Set(),
+            ...(unchanged && previous.contention ? { contention: previous.contention } : {}) });
         }
       }
     }
@@ -526,6 +623,7 @@ export class ColdHost {
 
   step(limit: number): void {
     this.tick();
+    for (const [id, record] of this.journals()) if (record.prune) this.pruneSettled(id, record);
     for (const [id, directive] of this.directives) {
       if (this.active.size >= limit) break;
       if (this.active.has(id) || this.options.busy(id) || !this.authorized(id, directive)) continue;
@@ -533,6 +631,7 @@ export class ColdHost {
       const record = structuredClone(this.journals().get(id) ?? { generation: task.generation, fenced: true, reports: [] });
       if (this.invalidRoot || this.invalidJournals.has(id) || record.invalidMarker ||
           task.generation < record.generation || !advance(record, task)) continue;
+      if (record.settled && matchesReport(task, record.settled)) continue;
       const completion = record.reports.findLast(e => e.report.state === "complete" && matchesReport(task, e.report));
       if (completion) {
         const replay = completion.delivery === "rejected" && !directive.rejected.has(JSON.stringify(completion.report));
@@ -544,6 +643,7 @@ export class ColdHost {
         continue;
       }
       if (task.phase === "park-abort" && this.settings && !this.firstProbeFinished && this.options.now() < this.firstProbeUntil) continue;
+      if (directive.contention && this.options.now() < directive.contention.at) continue;
       const retry = this.retries.get(id);
       if (retry && same(retry.task, task) && this.options.now() < retry.at) continue;
 
@@ -570,7 +670,7 @@ export class ColdHost {
   }
 
   private async execute(id: string, record: MachineJournal, task: ColdWorkTask, assignment: RecordValue | undefined,
-    store: ColdStore | undefined, signal: AbortSignal, directive: Directive): Promise<void> {
+    store: OpenedStore | undefined, signal: AbortSignal, directive: Directive): Promise<void> {
     let report: ColdWorkReport;
     try {
       await this.options.closeAccess(id);
@@ -586,10 +686,14 @@ export class ColdHost {
     } catch (error) {
       if (signal.aborted) return;
       const errno = (error as NodeJS.ErrnoException | undefined)?.code;
-      if (errno === "EAGAIN" || errno === "EWOULDBLOCK" || errno === "assignment_busy") {
-        this.retries.set(id, { task, at: this.options.now() + 1, delay: 1, state: "lock" });
-        return;
-      }
+      const locked = errno === "EAGAIN" || errno === "EWOULDBLOCK" || errno === "assignment_busy";
+      if (locked) {
+        const now = this.options.now(), previous = directive.contention;
+        const since = previous?.since ?? now;
+        const delay = Math.min(60, previous ? previous.delay * 2 : 1);
+        directive.contention = { since, delay, at: now - since < 600 ? Math.min(now + delay, since + 600) : now + delay };
+        if (now - since < 600) return;
+      } else delete directive.contention;
       const code = error instanceof ServiceError ? error.code :
         task.phase === "restore-publish" && (errno === "ENOSPC" || errno === "EDQUOT") ? coldStorageErrors.capacity.code : "";
       if (code === coldStorageErrors.unavailable.code && store) {
@@ -603,7 +707,7 @@ export class ColdHost {
       const last = this.retries.get(id);
       const minimum = state === "retrying" ? 1 : 60;
       const delay = Math.min(minimum * 60, last?.state === state && same(last.task, task) ? last.delay * 2 : minimum);
-      this.retries.set(id, { task, at: this.options.now() + delay, delay, state });
+      if (!locked) this.retries.set(id, { task, at: this.options.now() + delay, delay, state });
     }
     // An acknowledgement may have updated the same record during the effect.
     const current = this.journals().get(id);
