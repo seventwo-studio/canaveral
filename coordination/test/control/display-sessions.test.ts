@@ -19,32 +19,42 @@ const status = (code: number) => (error: unknown) => error instanceof ServiceErr
 const desktop = { id: 'desktop', revision: '1', os: 'linux', arch: 'arm64', mode: 'desktop', minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 }, image: '/private/desktop.img' };
 const headless = { ...desktop, id: 'headless', mode: 'headless' };
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, device?: 'android' | 'ios') {
   const directory = mkdtempSync(join(tmpdir(), 'display-sessions-')); t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, 'state.sqlite'), options = { adminToken: key(), enrollmentToken: key(), controllerId: randomUUID() };
   let now = 1000;
   const user = (id = randomUUID()): Principal => ({ kind: 'session', user: { id, username: 'owner', role: 'user', status: 'active' }, scopes: ['machines:read', 'machines:write', 'machines:access'] });
   const credentials = new Map<string, Principal>();
   const ownerToken = key(), secondToken = key(), otherToken = key();
+  const adminToken = key();
   let owner = user(); const other = user();
   credentials.set(tokenHash(ownerToken), owner); credentials.set(tokenHash(secondToken), owner); credentials.set(tokenHash(otherToken), other);
+  credentials.set(tokenHash(adminToken), { kind: 'session', user: { id: randomUUID(), username: 'admin', role: 'admin', status: 'active' }, scopes: ['admin'] });
   const principalHash = (_db: unknown, hash: string) => { const p = credentials.get(hash); if (!p) throw new ServiceError('Credential revoked.', 401); return p; };
   let store = new SqliteStore(file, () => now), machines = new MachineStore(store, options), sessions = new OwnerDisplaySessions(store, machines, principalHash);
   const host = randomUUID(), hostToken = key();
-  const offer = { name: 'display-fixture', provider: 'libvirt', capacity: { cpu: 8, memoryMiB: 8192, diskGiB: 64 }, templates: [desktop, headless] };
+  const mobile = { id: 'phone', revision: '1', os: device, arch: 'arm64', mode: 'device', minimum: desktop.minimum,
+    device: device === 'android' ? { systemImage: 'system-images;android-35;google_apis;arm64-v8a', profile: 'pixel_8' }
+      : { runtime: 'com.apple.CoreSimulator.SimRuntime.iOS-27-0', deviceType: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17' } };
+  const offer = { name: 'display-fixture', provider: device ?? 'libvirt', capacity: { cpu: 8, memoryMiB: 8192, diskGiB: 64 },
+    templates: device ? [mobile] : [desktop, headless] };
   machines.enroll({ id: host, credential: hostToken, offer }, options.enrollmentToken);
   const req = (method: string, path: string, body: Record<string, unknown> = {}, token = ownerToken): ControlRequest => ({ method, path, parts: path.split('/').filter(Boolean), body, token,
     query: new URLSearchParams(), principal: () => principalHash(undefined, tokenHash(token)) });
   const make = (templateId: string) => machines.create({ id: randomUUID(), name: templateId, templateId, resources: {} }, req('POST', '/v1/machines'));
-  const machine = make('desktop'), plain = make('headless');
-  const heartbeat = (state = 'running') => machines.heartbeat(host, hostToken, { offer, reports: { [machine.id]: { state }, [plain.id]: { state: 'running' } } });
+  const machine = make(device ? 'phone' : 'desktop'), plain = make(device ? 'phone' : 'headless'), second = make(device ? 'phone' : 'desktop');
+  const heartbeat = (state = 'running', advertised = true) => machines.heartbeat(host, hostToken, {
+    offer: { ...offer, ...(device && advertised ? { mobileDisplay: [device] } : {}) },
+    reports: { [machine.id]: { state }, [plain.id]: { state: 'running' }, [second.id]: { state: 'running' } },
+  });
   heartbeat();
   const call = (method: string, path: string, body: Record<string, unknown> = {}, token = ownerToken) => { const response = sessions.handle(req(method, path, body, token)); assert.ok(response); return object(response.body) as unknown as View; };
   const create = (id = randomUUID(), token = ownerToken, target = machine.id) => call('POST', `/v1/machines/${target}/display-sessions`, { id }, token);
   const attach = (session: View, side: 'host' | 'consumer', patch = {}) => sessions.command({ type: 'display-sessions.attach', sessionId: session.id, generation: session.generation,
     side, ownerId: side === 'host' ? host : session.machineId, token: side === 'host' ? hostToken : ownerToken, ...patch }) as View;
   const authorized = (session: View) => (sessions.command({ type: 'display-sessions.authorized', sessionId: session.id, generation: session.generation, ready: true }) as { authorized: boolean }).authorized;
-  return { get store() { return store; }, host, hostToken, machine, plain, ownerToken, secondToken, otherToken, call, create, attach, authorized, heartbeat,
+  return { get store() { return store; }, host, hostToken, machine, plain, second, ownerToken, secondToken, otherToken, adminToken, call, create, attach, authorized, heartbeat,
+    capability: () => machines.machines(req('GET', '/v1/machines')).find(entry => entry.id === machine.id)?.capabilities.deviceDisplay,
     revoke: (token: string) => credentials.delete(tokenHash(token)),
     restrict: () => { owner = { ...owner, scopes: ['machines:read'] }; credentials.set(tokenHash(ownerToken), owner); },
     advance: (seconds: number) => { now += seconds; },
@@ -142,7 +152,7 @@ test('one owner cannot hold more than eight live viewers on a shared host, acros
   const f = fixture(t);
   // Eight live viewers held under the owner's second credential on their other machine.
   f.store.transaction(db => {
-    const m = db.prepare('SELECT * FROM machines WHERE id=?').get(f.plain.id) as Record<string, unknown>;
+    const m = db.prepare('SELECT * FROM machines WHERE id=?').get(f.second.id) as Record<string, unknown>;
     const bound = machineDigest([m.id, m.host, m.owner, m.template, m.request]);
     for (let i = 0; i < 8; i++)
       db.prepare("INSERT INTO owner_display_sessions (id,machine,host,binding,generation,credential,host_credential,state,created,host_attached,consumer_attached,seen) VALUES (?,?,?,?,?,?,NULL,'ready',?,1,1,?)")
@@ -150,3 +160,59 @@ test('one owner cannot hold more than eight live viewers on a shared host, acros
   });
   assert.throws(() => f.create(), status(429), 'the per-owner host limit applies before the shared host limit');
 });
+
+for (const platform of ['android', 'ios'] as const) {
+  test(`${platform} display admission requires account ownership, machine access and an advertised adapter`, t => {
+    const f = fixture(t, platform);
+    const { machine, ownerToken, otherToken, adminToken } = f;
+    const make = (token = ownerToken) => f.create(randomUUID(), token);
+    const ready = (token = ownerToken) => {
+      const session = make(token);
+      f.attach(session, 'host'); f.attach(session, 'consumer', { token });
+      assert.equal(f.authorized(session), true);
+      return session;
+    };
+    assert.equal(f.capability(), true);
+    assert.throws(() => make(otherToken), status(404));
+    const legacy = ready();
+    f.heartbeat('running', false);
+    assert.equal(f.capability(), false);
+    assert.equal(f.authorized(legacy), false);
+    assert.throws(() => make(), { status: 409, code: 'capability_unsupported' });
+    f.heartbeat('stopped');
+    assert.throws(() => make(), status(409));
+    f.heartbeat();
+    const viewer = ready(), admin = ready(adminToken);
+    f.store.transaction(db => db.prepare('UPDATE machines SET owner=? WHERE id=?').run(randomUUID(), machine.id));
+    assert.equal(f.authorized(viewer), false);
+    assert.equal(f.authorized(admin), false, 'even an administrator must attach again after an ownership change');
+    const adminViewer = ready(adminToken);
+    f.store.transaction(db => db.prepare("UPDATE machines SET desired='stopped' WHERE id=?").run(machine.id));
+    assert.equal(f.authorized(adminViewer), false);
+    assert.throws(() => make(adminToken), status(409));
+    f.store.transaction(db => db.prepare("UPDATE machines SET desired='running',owner=NULL WHERE id=?").run(machine.id));
+    assert.throws(() => make(adminToken), status(409), 'ownerless device');
+
+    // Retain the owner on this synthetic row to verify lease membership is an independent fence.
+    const owner = f.store.transaction(db => db.prepare('SELECT owner FROM machines WHERE id=?').get(f.plain.id)!.owner);
+    f.store.transaction(db => db.prepare('UPDATE machines SET owner=? WHERE id=?').run(String(owner), machine.id));
+    const leased = ready();
+    f.store.transaction(db => {
+      db.exec('CREATE TABLE lease_members (lease TEXT, name TEXT, machine TEXT)');
+      db.prepare('INSERT INTO lease_members VALUES (?,?,?)').run(randomUUID(), 'phone', machine.id);
+    });
+    assert.equal(f.authorized(leased), false);
+    assert.equal(f.capability(), false);
+    assert.throws(() => make(), status(409));
+    assert.throws(() => make(adminToken), status(409));
+    f.store.transaction(db => db.prepare('DELETE FROM lease_members WHERE machine=?').run(machine.id));
+    const removed = ready();
+    f.store.transaction(db => db.prepare('INSERT INTO machine_deletions VALUES (?,?,?,?)').run(randomUUID(), machine.id, 'complete', 1000));
+    assert.equal(f.authorized(removed), false);
+    assert.throws(() => make(), status(409));
+    f.store.transaction(db => db.prepare('DELETE FROM machine_deletions WHERE machine=?').run(machine.id));
+    const revoked = ready(); f.restrict();
+    assert.equal(f.authorized(revoked), false);
+    assert.throws(() => make(), status(403));
+  });
+}

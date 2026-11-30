@@ -74,13 +74,16 @@ own credential: the owner's mobile video attachment,
 `/api/v1/machines/{machine}/video-sessions/{id}/{generation}` (see
 [owner mobile capture](dashboard.md#owner-mobile-capture)), the owner's live view,
 `/api/v1/machines/{machine}/live-views/{id}/{generation}` (see
-[owner live screen](dashboard.md#owner-live-screen)), and the desktop viewer,
+[owner live screen](dashboard.md#owner-live-screen)), and the interactive viewer,
 `/api/v1/machines/{machine}/desktop`, on a dashboard without an attached local
 display. All require the session cookie and a matching Origin, recheck machine
 access before the upgrade and every second after it, and relay frames unchanged.
-For the desktop, the gateway first opens an owner display session,
+For a desktop, Android emulator or iOS simulator, the gateway first opens an owner display session,
 `POST /v1/machines/{machine}/display-sessions` with `{id}`, and closes it when
-the viewer leaves; see [remote desktop relay](guest-access.md#remote-desktop-relay).
+the viewer leaves. The device viewer requires `capabilities.deviceDisplay: true`
+from machine inventory, and its PNG frames hold no MP4 reservation. The remote
+mobile viewer has fixture coverage and no native acceptance.
+[Display relay](guest-access.md#remote-desktop-relay)
 
 Frontend/controller fixture checks do not establish native stream disconnection,
 provider cleanup, mobile capture, model execution or deployment acceptance. No

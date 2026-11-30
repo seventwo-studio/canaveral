@@ -138,9 +138,9 @@ controller to the machine's host:
    `POST /v1/machines/{id}/display-sessions` with `{id}`, under the browser's own
    credential, and attaches as its consumer.
 3. The host learns of the session from its heartbeat and attaches outbound. It
-   serves only unleased `desktop` assignments; leased machines keep their lease
-   sessions. The host runs the same display endpoint and input arbiter as lease
-   display sessions.
+   serves unleased `desktop` assignments and account-owned Android and iOS
+   `device` assignments whose runner advertises a matching mobile display adapter.
+   The host uses the same display endpoint and exclusive input arbiter for both.
 4. The controller relays each message only after checking, in process, that the
    creating credential still has `machines:access` to that exact running,
    unleased assignment on a fresh host whose credential has not rotated. A
@@ -150,8 +150,9 @@ controller to the machine's host:
    gateway also rechecks machine access every second. A lost check closes both
    sockets.
 
-The session is bound to the credential that created it: another account cannot
-open it, and another credential of the same owner cannot read or close it. Both
+Machine owners and administrators with desktop access can open a session. Lease
+membership refuses the account viewer even for an administrator. The creating
+credential binds the session, so a different credential cannot read or close it. Both
 peers must attach within 30 seconds; a ready session lasts as long as the viewer
 and the checks above, and releases its slot if the broker stops re-checking it
 for 10 seconds, for example after a lost disconnect. Every check is evaluated,
@@ -163,8 +164,8 @@ of their credentials, and one credential eight. At most 64 sessions per machine 
 within five minutes. Closing the viewer closes the session. A controller restart
 disconnects every live session; the viewer reconnects with a new one.
 
-Input stops when access is lost. Logout, a scope change, stopping the machine
-or losing the host refuses the next relayed message and closes the pair. The
+Input stops when access is lost. Logout, a scope change, stopping or deleting
+the machine, changing its owner or losing the host closes the pair. The
 host checks its socket before writing each event to the guest. Messages the
 controller forwarded before the loss can still be applied while they drain from
 the connection's buffers; nothing sent after it is.
@@ -173,9 +174,13 @@ the connection before any of its events is applied, on both the relayed and
 local paths. The local viewer also stops applying input once its socket closes.
 
 The relayed viewer does not support accessibility actions over its stream; use
-the guarded operation queue. The in-process `canaveral local` viewer and a
-relayed viewer of the same host use separate input arbiters, so attach a
-standalone dashboard to a deployed controller, not to `canaveral local`.
+the guarded operation queue. For Android and iOS, the runner shares one input
+arbiter and boot identity across local and relayed viewers. A pending PNG
+request does not delay input release. Unconfirmed native input blocks the next
+claim until the runner verifies a new device boot.
+
+Local VM viewers and relayed VM viewers use separate input arbiters. Attach
+a standalone dashboard for VM viewing to a deployed controller.
 
 ## Headless Linux setup
 
@@ -326,12 +331,35 @@ and [target describe](https://github.com/facebook/idb/blob/main/idb/cli/commands
 | Headless Linux without guest access | No graphical display claimed | Access-service provisioning remains open |
 | TV and paired Watch | Runtime/schema and live acceptance remain open | Do not infer support from the phone adapters |
 
-Machine `capabilities.desktopStream` describes configured provider support, not
-proof that every dashboard has an attached connector or that preparation is
-complete. The workspace uses declared capabilities to select supported services.
-Existing compatibility responses without capability flags retain a fallback.
-Remote providers still need an outbound broker before this local display route
-can reach them. The unified contract does not mark those platforms delivered.
+For a device, the workspace requires `capabilities.deviceDisplay: true`. The
+controller derives it from the running account-owned assignment and the host's
+`mobileDisplay` runtime selectors. An older controller omits the capability. A
+runner without a matching selector gets no attach request and direct admission
+returns 409 `capability_unsupported`. An attached local dashboard also exposes
+the capability for its local device adapter.
+
+With an older controller, a new standalone dashboard hides the device viewer
+because inventory lacks the capability. A direct WebSocket attempt or a tab
+holding stale inventory sees a disconnected viewer. The browser's WebSocket
+API does not expose the HTTP conflict from the rejected upgrade. A fixture
+covers the missing capability and refused upgrade.
+
+The remote Android and iOS relay has fixture coverage for frames, input and
+authorization. Native acceptance is open. Its one-shot PNG captures can coexist
+with either a live video view or an MP4 recording.
+
+Viewers share on-demand PNG capture per device, with one pending frame request
+per viewer. Ready devices take turns in arrival order across four host screenshot
+slots. Pending frames can wait up to three minutes. A transient screenshot
+failure is retried twice with 100 ms and 250 ms backoff. Backoff and waiting use no slot.
+A native command keeps its slot until exit, even after all its viewers leave.
+If the deadline expires or the retries fail, the session ends with
+`display_capture_unavailable`. The dashboard gives the reason and offers
+Reconnect. A provider-confirmed stop or deletion ends the display for that boot
+immediately. Revocation and private output queue overflow also disconnect
+immediately. Adapter fixtures cover retries, confirmed stops, contention,
+cancellation and overflow. Slow-reader behavior across the full
+network relay remains unverified.
 
 Local display connections and outbound broker workers now use the same
 runner-owned input arbiter. New viewers start view-only; Take control waits for

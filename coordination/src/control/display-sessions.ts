@@ -1,6 +1,6 @@
-/** Owner desktop display sessions for unleased machines: the controller half of the
+/** Owner display sessions for unleased machines: the controller half of the
  * dashboard's remote display relay. The dashboard opens one per viewer under the
- * owner's own credential; the machine's host attaches outbound. Every relayed message
+ * viewer's own credential; the machine's host attaches outbound. Every relayed message
  * and a 250 ms monitor re-check this same ownership, scope and assignment state. */
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -9,7 +9,8 @@ import { ServiceError, object } from '../errors.ts';
 import type { SqliteStore } from '../sqlite.ts';
 import { owns, requireScope } from './contracts.ts';
 import type { ControlModule, ControlRequest, Principal } from './contracts.ts';
-import { MachineStore, machineDigest, registerMachineHooks } from './machines.ts';
+import { MachineStore, machineDigest, mobileDisplaySelectors, offersMobileDisplay, registerMachineHooks } from './machines.ts';
+import { deletion, leaseOwned } from './lifecycle.ts';
 import { uuid } from './transfers.ts';
 import type { SessionSide } from './session-protocol.ts';
 
@@ -32,7 +33,7 @@ const READY_LIVENESS_SECONDS = 10;
 /** A successful re-check refreshes the liveness timestamp at most this often, so a session
  * that is still being re-checked never comes within READY_LIVENESS_SECONDS of lapsing. */
 const LIVENESS_WRITE_SECONDS = 1;
-const fail = (status = 409): never => { throw new ServiceError('Desktop display session rejected.', status); };
+const fail = (status = 409): never => { throw new ServiceError('Display session rejected.', status); };
 function binding(m: Record<string, unknown>): string { return machineDigest([m.id, m.host, m.owner, m.template, m.request]); }
 function row(db: DatabaseSync, id: string): Row { return db.prepare('SELECT * FROM owner_display_sessions WHERE id=?').get(uuid(id)) as unknown as Row ?? fail(404); }
 function view(r: Row) {
@@ -61,12 +62,13 @@ export class OwnerDisplaySessions implements ControlModule {
     });
   }
   private target(db: DatabaseSync, id: string, principal?: Principal): Record<string, unknown> {
-    const m = db.prepare('SELECT m.*,h.enabled,h.seen,h.credential AS hostCredential FROM machines m JOIN hosts h ON h.id=m.host WHERE m.id=?').get(uuid(id));
+    const m = db.prepare(`SELECT m.*,h.enabled,h.seen,CASE WHEN json_extract(m.template,'$.mode')='device' THEN ${mobileDisplaySelectors} END AS mobileDisplay,
+      h.credential AS hostCredential FROM machines m JOIN hosts h ON h.id=m.host WHERE m.id=?`).get(uuid(id));
     if (!m || principal && !owns(principal, m.owner)) return fail(404);
     return m;
   }
-  private leased(db: DatabaseSync, machine: string): boolean {
-    return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lease_members'").get() && !!db.prepare('SELECT 1 FROM lease_members WHERE machine=?').get(machine);
+  private supported(m: Record<string, unknown>, template = object(JSON.parse(String(m.template)))): boolean {
+    return template.mode === 'desktop' || typeof m.owner === 'string' && offersMobileDisplay(m.mobileDisplay, template);
   }
   /** The creating credential must still hold machine access to this exact, running,
    * unleased assignment on a fresh host whose credential has not rotated since attach. */
@@ -76,7 +78,8 @@ export class OwnerDisplaySessions implements ControlModule {
       if (!(principal.kind === 'operator' || principal.user?.role === 'admin' && principal.scopes.includes('admin') || principal.scopes.includes('machines:access'))) return false;
       const now = this.store.clock();
       return binding(m) === r.binding && m.host === r.host && m.enabled === 1 && m.desired === 'running' && m.observed === 'running' && now - Number(m.seen) < 30 &&
-        !this.leased(db, r.machine) && (r.state === 'ready' ? now - Number(r.seen ?? r.created) < READY_LIVENESS_SECONDS : now < r.created + DISPLAY_ATTACH_SECONDS) && (!r.host_credential || r.host_credential === m.hostCredential);
+        !deletion(db, r.machine) && !leaseOwned(db, r.machine) && this.supported(m) &&
+        (r.state === 'ready' ? now - Number(r.seen ?? r.created) < READY_LIVENESS_SECONDS : now < r.created + DISPLAY_ATTACH_SECONDS) && (!r.host_credential || r.host_credential === m.hostCredential);
     } catch { return false; }
   }
   private refresh(db: DatabaseSync): void {
@@ -135,7 +138,11 @@ export class OwnerDisplaySessions implements ControlModule {
       const old = db.prepare('SELECT * FROM owner_display_sessions WHERE id=?').get(id) as unknown as Row | undefined;
       if (old) { if (old.machine !== m.id || old.binding !== binding(m) || old.credential !== hash) return fail(409); return { body: view(old) }; }
       const template = object(JSON.parse(String(m.template)));
-      if (template.mode !== 'desktop' || m.enabled !== 1 || m.desired !== 'running' || m.observed !== 'running' || this.store.clock() - Number(m.seen) >= 30 || this.leased(db, String(m.id))) return fail(409);
+      if (m.enabled !== 1 || m.desired !== 'running' || m.observed !== 'running' || this.store.clock() - Number(m.seen) >= 30 || deletion(db, String(m.id)) || leaseOwned(db, String(m.id))) return fail(409);
+      if (!this.supported(m, template)) {
+        if (template.mode === 'device' && typeof m.owner === 'string') throw new ServiceError('This host has no interactive display adapter for this device.', 409, { code: 'capability_unsupported' });
+        return fail(409);
+      }
       const live = (column: string, value: unknown) => Number(db.prepare(`SELECT COUNT(*) AS n FROM owner_display_sessions WHERE ${column}=? AND state IN ('pending','attaching','ready')`).get(value as string)!.n);
       const recent = Number(db.prepare('SELECT COUNT(*) AS n FROM owner_display_sessions WHERE machine=? AND created>=?').get(String(m.id), this.store.clock() - RETAIN_SECONDS)!.n);
       const ownerOnHost = Number(db.prepare("SELECT COUNT(*) AS n FROM owner_display_sessions s JOIN machines o ON o.id=s.machine WHERE s.host=? AND o.owner IS ? AND s.state IN ('pending','attaching','ready')").get(String(m.host), m.owner as string)!.n);

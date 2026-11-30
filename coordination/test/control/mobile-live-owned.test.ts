@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { startController } from "../../src/main.ts";
 import { startDashboard } from "../../src/dashboard.ts";
 import { HostRunner } from "../../src/host.ts";
+import { SessionConnection } from "../../src/control/sessions.ts";
 import type { HostConfig } from "../../src/host.ts";
 import { MobileProvider } from "../../src/providers/mobile.ts";
 import type { Authorized, NativePipe, RecordValue } from "../../src/providers/mobile.ts";
@@ -16,6 +17,8 @@ import type { LiveStream } from "../../src/video-sdk.ts";
 import { ConsumerServiceError } from "../../src/consumer-client.ts";
 import { FragmentEncoder, collect, ordered } from "./live-fixture.ts";
 import { liveSegmentValid } from "../../src/mobile-live.ts";
+import { decodePng, DisplayClient } from "../../src/visual-sdk.ts";
+import { displayFrame } from "./mobile-provider-fixture.ts";
 
 /** Live views of account-owned devices: a real controller, broker, dashboard gateway, HostRunner
  * and SDK around a device-free provider whose capture source and encoder are in-process
@@ -29,13 +32,14 @@ async function until(check: () => boolean | Promise<boolean>, label: string, ms 
   while (Date.now() < deadline) { if (await check()) return; await sleep(50); }
   assert.fail(`Timed out waiting for ${label}`);
 }
-interface Stats { captures: number; open: number; peak: number; encoders: number; encodersOpen: number }
+interface Stats { captures: number; open: number; peak: number; encoders: number; encodersOpen: number; screenshotsDuringRecording: number }
 interface Options {
   os?: "android" | "ios";
   /** Host configuration beyond the defaults, for example the iOS live view opt-in. */
   config?: RecordValue;
   /** The native source cannot be proven stopped after an early end. */
   stop?: "unprovable";
+  recordingCanFinish?: () => boolean;
 }
 interface Fixture {
   url: string; admin: string; hostId: string; stats: Stats; runner: HostRunner; image: RecordValue; root: string;
@@ -49,26 +53,38 @@ async function fixture(t: TestContext, options: Options = {}): Promise<Fixture> 
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mobile-live-"))), admin = key(), enrollment = key(), os = options.os ?? "android";
   writeFileSync(join(root, "admin"), admin, { mode: 0o600 }); writeFileSync(join(root, "enroll"), enrollment, { mode: 0o600 });
   const controller = await startController({ statePath: join(root, "controller.sqlite"), adminTokenFile: join(root, "admin"), enrollmentTokenFile: join(root, "enroll"), controllerId: randomUUID(), listen: { host: "127.0.0.1", port: 0 } });
-  const url = `http://127.0.0.1:${controller.address.port}`, stats: Stats = { captures: 0, open: 0, peak: 0, encoders: 0, encodersOpen: 0 };
+  const url = `http://127.0.0.1:${controller.address.port}`, stats: Stats = { captures: 0, open: 0, peak: 0, encoders: 0, encodersOpen: 0, screenshotsDuringRecording: 0 };
+  let recordingOpen = false;
   const image: RecordValue = os === "android"
     ? { id: "live-phone", revision: "1", os, arch: "arm64", mode: "device", minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 4 }, device: { systemImage: "system-images;android-35;google_apis;arm64-v8a", profile: "pixel_8" } }
     : { id: "live-iphone", revision: "1", os, arch: "arm64", mode: "device", minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 4 }, device: { runtime: "com.apple.CoreSimulator.SimRuntime.iOS-18-0", deviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-16" } };
   class Device extends MobileProvider {
     override readonly kind = os;
     async check() { return { ready: true, nativeAcceptance: false }; }
+    displayEpoch() { return { identity: "fixture-boot", startedAt: 1 }; }
+    override async control(_machine: RecordValue, _image: RecordValue, _folder: string, request: Parameters<MobileProvider["control"]>[3]) {
+      assert.equal(request.action, "screenshot");
+      if (recordingOpen) stats.screenshotsDuringRecording++;
+      return { data: displayFrame.toString("base64") };
+    }
     async reconcile(machine: RecordValue) { return { state: machine.desired }; }
     /** A frame every 40 ms until the run's time limit, then a clean end, as a native source does. */
     async openVideo(_machine: RecordValue, _image: RecordValue, _folder: string, video: { fps: number; durationSeconds: number; bitRate: number }, check: Authorized, cleanupCheck?: Authorized): Promise<NativePipe> {
       assert.equal(video.fps, 30); assert.ok(await check());
       stats.captures++; stats.open++; stats.peak = Math.max(stats.peak, stats.open);
+      const heldRecording = options.recordingCanFinish !== undefined && video.bitRate === 2_000_000;
+      if (heldRecording) recordingOpen = true;
       const started = Date.now(); let completed = false, frame = 0, closing: Promise<void> | undefined;
-      const stopped = () => { if (stats.open > 0) stats.open--; };
+      const stopped = () => { if (stats.open > 0) stats.open--; if (heldRecording) recordingOpen = false; };
       return {
         async read() {
           for (;;) {
             if (closing) throw new Error("capture closed");
             if (!await check()) throw new Error("capture authorization ended");
-            if (Date.now() - started >= video.durationSeconds * 1000) { if (!completed) { completed = true; stopped(); } return Buffer.alloc(0); }
+            if ((!heldRecording || options.recordingCanFinish!()) && Date.now() - started >= video.durationSeconds * 1000) {
+              if (!completed) { completed = true; stopped(); }
+              return Buffer.alloc(0);
+            }
             await sleep(40);
             if (!closing) return Buffer.from([0, 0, 0, 1, 0x65, frame++ & 0xff]);
           }
@@ -267,17 +283,48 @@ test("iOS live view is off unless the host opts in, and a host without an encode
   assert.deepEqual(await f.reserved(), base);
 });
 
-test("an opted-in iOS host streams an owned simulator, and a recording shares the device's one capture with its viewers", { timeout: 120000 }, async t => {
-  const f = await fixture(t, { os: "ios", config: { liveView: true } }), owner = await f.account("owner");
+test("interactive PNG display stays independent during live video and recording handover", { timeout: 120000 }, async t => {
+  let allowRecordingEnd = false;
+  const f = await fixture(t, { os: "ios", config: { liveView: true }, recordingCanFinish: () => allowRecordingEnd }), owner = await f.account("owner");
   const machineId = await f.device(owner.session), base = await f.reserved();
+  const path = `/v1/machines/${machineId}/display-sessions`;
+  const display = await f.api("POST", path, { id: randomUUID() }, owner.session);
+  assert.equal(display.status, 201);
+  const peer = await SessionConnection.connect(f.url, `${path}/${display.body.id}/${display.body.generation}`, owner.session);
+  t.after(() => peer.close());
+  assert.deepEqual(await peer.receive(10), { type: "ready", sessionId: display.body.id, generation: display.body.generation, capability: "display" });
+  const screen = await DisplayClient.connect({
+    sessionId: display.body.id,
+    sendBytes: value => peer.sendBytes(value),
+    sendControl: value => peer.sendControl(value),
+    async receive(timeoutMs = 30000) {
+      const message = await peer.receive(timeoutMs / 1000);
+      return message instanceof Uint8Array ? Buffer.from(message) : message;
+    },
+    close: () => peer.close(),
+  }, { decodeImage: (bytes, _format, width, height) => decodePng(bytes, width, height) });
+  assert.deepEqual(await f.reserved(), base, "interactive PNG display holds no capture slot");
   const viewer = await f.watch(owner.session, machineId);
   await until(() => media(viewer.got).length >= 3, "live segments");
-  // The owner records while watching: the recording takes the capture and the viewer follows it.
+  const reserved = { ...base, cpu: Number(base.cpu) + 1, memoryMiB: Number(base.memoryMiB) + 256 };
+  assert.deepEqual(await f.reserved(), reserved);
+  assert.deepEqual(await screen.screenshot(), displayFrame);
+  // The owner records while watching: the recording takes the capture and the video viewer follows it.
   const video = new MobileVideoClient({ baseUrl: f.url, credential: owner.session, allowLoopbackHttp: true });
-  const session = await video.create(machineId, { id: randomUUID(), fps: 30, durationSeconds: 2, bitRate: 2_000_000 });
-  const chunks: Buffer[] = [], finish = await (await video.connect(session, { timeoutMs: 20000 })).record({ write(bytes) { chunks.push(Buffer.from(bytes)); return bytes.length; } });
-  assert.equal(finish.bytes, Buffer.concat(chunks).length); assert.equal(finish.cleaned, true);
+  const session = await video.create(machineId, { id: randomUUID(), fps: 30, durationSeconds: 5, bitRate: 2_000_000 });
+  const chunks: Buffer[] = [];
+  const recording = (await video.connect(session, { timeoutMs: 20000 })).record({ write(bytes) { chunks.push(Buffer.from(bytes)); return bytes.length; } });
+  void recording.catch(() => {});
   const inits = () => viewer.got.segments.filter(s => s.kind === "init").map(s => s.epoch);
+  try {
+    await until(() => inits().length >= 2 && media(viewer.got).some(s => s.epoch === inits()[1]), "video viewers receive recording bytes");
+    assert.deepEqual(await screen.screenshot(), displayFrame);
+    assert.equal(f.stats.screenshotsDuringRecording, 1);
+    screen.close();
+    assert.deepEqual(await f.reserved(), reserved, "closing interactive display leaves the capture reservation intact");
+  } finally { allowRecordingEnd = true; }
+  const finish = await recording;
+  assert.equal(finish.bytes, Buffer.concat(chunks).length); assert.equal(finish.cleaned, true);
   await until(() => inits().length >= 3 && media(viewer.got).some(s => s.epoch === inits()[2]), "the viewer's own capture resumed");
   const during = media(viewer.got).filter(s => s.epoch === inits()[1]);
   assert.ok(during.length >= 2); for (const segment of during) assert.ok(Buffer.concat(chunks).includes(segment.data));

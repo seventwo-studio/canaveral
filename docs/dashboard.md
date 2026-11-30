@@ -145,7 +145,15 @@ gateway. Browser fixtures use temporary state and a private fixture server;
 live-machine scenarios need their separate explicit authorization. Frontend fixtures do not establish gateway/provider interoperability or native
 platform acceptance.
 
-The dashboard is a separate, stateless service. The orchestrator, CLI and host agents work without it. It displays machines, preparation readiness, host capacity and available images. It can request machine creation, graceful start/stop, deletion of a stopped machine and host drain/accept. A deletion is reported only after the controller confirms the host's owned removal. Android devices have a control workspace with screenshots/input, file browsing and multiple persistent shells. iOS supports app-container browsing and discrete controls through a configured simulator host; screenshot tapping is currently Android-only because iOS point scaling is not yet negotiated. Configured local Linux desktops now have a live desktop connection, files, terminals and an accessibility inspector. **Launch desktop** on Machines starts one from a Linux or operator-supplied macOS desktop image; see [guest access](guest-access.md#launch-use-and-delete-a-desktop-from-the-dashboard). Per-platform guest control, cold capture and clone acceptance retain their separate runtime requirements. Running-memory snapshots are not implemented.
+The dashboard is a separate, stateless service. The orchestrator, CLI and host agents work without it. It displays machines, preparation readiness, host capacity and available images. It can request machine creation, graceful start/stop, deletion of a stopped machine and host drain/accept. A deletion is reported only after the controller confirms the host's owned removal. Configured local Linux desktops have a live desktop connection, files, terminals and an accessibility inspector. **Launch desktop** on Machines starts a Linux or operator-supplied macOS desktop image. Per-platform guest control, cold capture and clone acceptance retain their separate runtime requirements. [Guest access](guest-access.md#launch-use-and-delete-a-desktop-from-the-dashboard)
+
+On a standalone dashboard, open **Machines → Control → Desktop** for a
+running, account-owned Android emulator or iOS simulator with the advertised
+device display capability. The view updates from PNG captures. Select **Take
+control** to tap, swipe, type ASCII or use navigation keys. iOS translates
+screen pixels to points. The owner and administrators use the same access and
+input rules as desktops. This remote mobile path has fixture coverage and no
+native acceptance yet. [Display relay](guest-access.md#remote-desktop-relay)
 
 ## Local create and control
 
@@ -824,9 +832,8 @@ Viewers of one device share one capture and one reservation (one CPU and 256 MiB
 on its host); a device accepts four viewers. A page showing several devices holds
 one capture per device and so at most four per host, together with any recordings.
 While a recording of the device runs, its viewers are fed the recording's stream
-as an epoch of its own. Input stays on the existing device operations (`tap`,
-`swipe`, `text`, `key`, `rotate` through POST `/api/v1/machines/{machine}/operations`);
-the live view carries none.
+as an epoch of its own. **Screens → Watch** remains view-only. Open
+**Control → Desktop** for the separate interactive PNG viewer.
 
 ## Screen wall
 
