@@ -148,26 +148,26 @@ test("real noVNC client accepts separate runner control acknowledgements", async
   await expect(take).toBeEnabled();
 });
 
-test("relayed viewer ignores the controller broker's ready control before RFB", async ({
+test("relayed device viewer ignores broker readiness and can reconnect after capture failure", async ({
   page,
 }) => {
   const machine = {
     id: "relay-fixture",
-    name: "Relayed desktop",
+    name: "Relayed device",
     hostId: "host",
     observed: "running",
     desired: "running",
     ready: true,
     updatedAt: Date.now() / 1000,
     preparation: { state: "ready" },
-    templateId: "linux",
+    templateId: "android",
+    capabilities: { deviceDisplay: true },
     template: {
-      id: "linux",
-      name: "Linux",
-      os: "linux",
+      id: "android",
+      name: "Android",
+      os: "android",
       arch: "arm64",
-      mode: "desktop",
-      guestAccess: true,
+      mode: "device",
     },
     resources: { cpu: 2, memoryMiB: 2048, diskGiB: 16 },
   };
@@ -186,10 +186,9 @@ test("relayed viewer ignores the controller broker's ready control before RFB", 
                 : {},
     });
   });
-  let controlRequest,
-    peer,
-    stage = 0;
+  let controlRequest, peer;
   await page.routeWebSocket("**/desktop", (ws) => {
+    let stage = 0;
     peer = ws;
     ws.onMessage((data) => {
       if (typeof data === "string") {
@@ -232,4 +231,14 @@ test("relayed viewer ignores the controller broker's ready control before RFB", 
   await expect(
     page.getByText("Mouse and keyboard connected", { exact: true }),
   ).toBeVisible();
+  peer.send(
+    JSON.stringify({ type: "error", code: "display_capture_unavailable" }),
+  );
+  await expect(page.getByRole("alert")).toContainText(
+    "The device screen could not be captured",
+  );
+  await expect(take).toBeDisabled();
+  await page.getByRole("button", { name: "Reconnect desktop" }).click();
+  await expect(take).toBeEnabled();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });

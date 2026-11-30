@@ -242,6 +242,7 @@ test('standalone dashboard relays Android and iOS frames and owned input through
   async function frame(viewer: Viewer) { requestFrame(viewer); await receiveFrame(viewer); }
   for (const os of ['android', 'ios'] as const) {
     let failTap = false;
+    let failScreenshot = false;
     let holdScreenshot: Promise<void> | undefined, screenshotPending = false;
     const owner = await account(`owner-${os}`), client = new CliClient(origin, owner);
     const machineId = randomUUID();
@@ -255,6 +256,7 @@ test('standalone dashboard relays Android and iOS frames and owned input through
     { platform: 'darwin', providerFactory: (config, state) => {
       const transport = { ...fixture.transport, async run(argv: readonly string[], options: Parameters<typeof fixture.transport.run>[1]) {
         if (argv.includes('screenshot') || argv.includes('screencap')) assert.equal(options.waitForExit, true);
+        if (failScreenshot && argv.includes('screenshot')) return { stdout: '', exitCode: 1 };
         if (failTap && argv.includes('tap')) return { stdout: '', exitCode: 1 };
         if (holdScreenshot && argv.includes('screenshot')) {
           screenshotPending = true;
@@ -379,6 +381,13 @@ test('standalone dashboard relays Android and iOS frames and owned input through
       await eventually(async () => (await client.request('GET', machinePath)).observed === 'stopped', 'confirmed simulator shutdown');
       await client.request('POST', machinePath + '/desired', { state: 'running' });
       await eventually(capability, 'the restarted simulator is ready');
+      failScreenshot = true;
+      const failed = browser(socketPath, cookie(owner));
+      assert.equal(await failed.opened, true);
+      assert.equal((await failed.control()).type, 'ready');
+      assert.equal((await failed.control()).code, 'display_capture_unavailable');
+      failed.socket.close();
+      failScreenshot = false;
       const restarted = localViewer();
       assert.equal(await restarted.opened, true);
       await handshake(restarted, 32, false);

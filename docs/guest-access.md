@@ -348,12 +348,16 @@ The remote Android and iOS relay has fixture coverage for frames, input and
 authorization. Native acceptance is open. Its one-shot PNG captures can coexist
 with either a live video view or an MP4 recording.
 
-Viewers share on-demand PNG capture per device. A runner can run up to four
-native screenshot commands at once across its devices, and it keeps a command
-slot until native exit even if every viewer disconnects. A slow viewer gets a
-bounded private output queue. Adapter fixtures cover viewer churn and overflow
-without delaying another viewer. Slow-reader behavior across the full network
-relay remains unverified.
+Viewers share on-demand PNG capture per device, with one pending frame request
+per viewer. Ready devices take turns in arrival order across four host screenshot
+slots. Pending frames can wait up to three minutes, and a failed screenshot is
+retried twice with 100 ms and 250 ms backoff. Backoff and waiting use no slot.
+A native command keeps its slot until exit, even after all its viewers leave.
+If the queue fills, the deadline expires or the retries fail, the viewer reports
+`display_capture_unavailable` and offers Reconnect. Revocation and private
+output queue overflow disconnect immediately. Adapter fixtures cover retries,
+contention, cancellation and overflow. Slow-reader behavior across the full
+network relay remains unverified.
 
 Local display connections and outbound broker workers now use the same
 runner-owned input arbiter. New viewers start view-only; Take control waits for

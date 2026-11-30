@@ -3,11 +3,23 @@ import assert from "node:assert/strict";
 import { MobileProvider, SimulatorScreen, compactLength, dimensions } from "../../src/providers/mobile.ts";
 import type { DeviceRequest, NativePipe, RecordValue } from "../../src/providers/mobile.ts";
 import { ServiceError } from "../../src/errors.ts";
-import { MOBILE_DISPLAY_CAPTURES_PER_HOST, SimulatorDisplays } from "../../src/providers/simulator-display.ts";
+import { MOBILE_DISPLAY_CAPTURES_PER_HOST, MOBILE_DISPLAY_FRAME_DEADLINE_MS, SimulatorDisplays } from "../../src/providers/simulator-display.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DisplayConnection } from "../../src/guest/display.ts";
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+const refresh = Buffer.from([3, 0, 0, 0, 0, 0, 0, 32, 0, 24]);
+const boot = { identity: "boot", startedAt: 1 };
+const shot = () => ({ data: png().toString("base64") });
+async function initialize(viewer: DisplayConnection) {
+  assert.equal(Buffer.from((await viewer.read(12, 1))!).toString(), "RFB 003.008\n");
+  await viewer.write(Buffer.from("RFB 003.008\n")); assert.deepEqual(await viewer.read(2, 1), Buffer.from([1, 1]));
+  await viewer.write(Buffer.from([1])); assert.deepEqual(await viewer.read(4, 1), Buffer.alloc(4));
+  await viewer.write(Buffer.from([1])); assert.equal((await viewer.read(65536, 1))?.length, 24 + "Canaveral display".length);
+  await viewer.write(Buffer.from([2, 0, 0, 1, 255, 255, 254, 252]));
+}
 function png(width = 1080, height = 2400): Buffer { const value = Buffer.alloc(24); Buffer.from("89504e470d0a1a0a", "hex").copy(value); value.writeUInt32BE(13, 8); value.write("IHDR", 12); value.writeUInt32BE(width, 16); value.writeUInt32BE(height, 20); return value; }
 function screen(system = "android") {
   const calls: DeviceRequest[] = []; let density = 3, observations = 0, allowed = true, frame = png();
@@ -64,7 +76,8 @@ test("shared screenshot commands keep the per-device and host permits through vi
     for (let i = 0; i < 20; i++) {
       const replacement = open("0");
       const excess = open("another");
-      await assert.rejects(excess.read(12, 1), /authorization ended/);
+      await flush();
+      await excess.close();
       await replacement.close();
     }
     assert.deepEqual(starts, ["0", "1", "2", "3"]);
@@ -72,13 +85,134 @@ test("shared screenshot commands keep the per-device and host permits through vi
     release.resolve();
     assert.equal(Buffer.from((await first.read(12, 1))!).toString(), "RFB 003.008\n");
     assert.equal(Buffer.from((await second.read(12, 1))!).toString(), "RFB 003.008\n");
-    assert.equal(starts.length, 4);
+    assert.equal(starts.length, 5, "one new command serves both replacements");
     await first.close(); await second.close();
     const available = open("another");
     assert.equal(Buffer.from((await available.read(12, 1))!).toString(), "RFB 003.008\n");
-    assert.equal(starts.length, 5);
+    assert.equal(starts.length, 6);
     await available.close();
   } finally { release.resolve(); }
+});
+
+test("a transient frame failure is retried once for every waiting viewer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays = new SimulatorDisplays();
+  let attempts = 0, fail = false;
+  const provider = { async control() { if (fail && ++attempts === 1) throw new Error("temporary SDK failure"); return shot(); } };
+  const open = () => displays.connect(provider, { id: "one" }, { os: "android" }, "/fixture", boot, () => true);
+  const viewers = [open(), open()];
+  await Promise.all(viewers.map(initialize));
+  t.mock.timers.tick(250);
+  fail = true;
+  await Promise.all(viewers.map(viewer => viewer.write(Buffer.concat([refresh, refresh]))));
+  await flush();
+  if (!attempts) { t.mock.timers.tick(250); await flush(); }
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(100); await flush();
+  assert.equal(attempts, 2);
+  const frames = await Promise.all(viewers.map(viewer => viewer.read(65536, 0)));
+  assert.deepEqual(frames[0], frames[1]);
+  assert.deepEqual(Buffer.from(frames[0]!).subarray(-24), png());
+  await Promise.all(viewers.map(viewer => viewer.close()));
+});
+
+test("five established devices take turns under four permits", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays = new SimulatorDisplays(), started: string[] = [];
+  const holds = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+  let holdFrames = false, input = 0;
+  const provider = {
+    async control(machine: RecordValue, _image: RecordValue, _folder: string, request: RecordValue) {
+      if (request.action === "text") { input++; return {}; }
+      if (holdFrames) { started.push(String(machine.id)); await holds[Number(machine.id)]!.promise; }
+      return shot();
+    },
+  };
+  const viewers = holds.map((_, id) => displays.connect(provider, { id: String(id) }, { os: "android" }, "/fixture", boot, () => true));
+  await Promise.all(viewers.map(initialize));
+  t.mock.timers.tick(250);
+  holdFrames = true;
+  for (const viewer of viewers) await viewer.write(refresh);
+  await flush(); t.mock.timers.tick(250); await flush();
+  assert.deepEqual(started, ["0", "1", "2", "3"]);
+  const key = Buffer.alloc(8); key[0] = 4; key[1] = 1; key.writeUInt32BE(97, 4);
+  await viewers[4]!.write(key);
+  await flush();
+  assert.equal(input, 1, "input reaches the provider even when every screenshot slot is occupied");
+  holds[1]!.resolve();
+  await flush();
+  assert.deepEqual(started, ["0", "1", "2", "3", "4"]);
+  for (const hold of holds) hold.resolve();
+  const frames = await Promise.all(viewers.map(viewer => viewer.read(65536, 1)));
+  for (const frame of frames) assert.deepEqual(Buffer.from(frame!).subarray(-24), png());
+  await Promise.all(viewers.map(viewer => viewer.close()));
+});
+
+test("persistent failure ends the frame after three attempts with a stable reason", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays = new SimulatorDisplays();
+  let attempts = 0;
+  const provider = { async control() { attempts++; throw new Error("SDK unavailable"); } };
+  const viewer = displays.connect(provider, { id: "one" }, { os: "android" }, "/fixture", boot, () => true);
+  const failure = assert.rejects(viewer.read(12, 1), { code: "display_capture_unavailable" });
+  await flush();
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(100); await flush();
+  assert.equal(attempts, 2);
+  t.mock.timers.tick(250);
+  await failure;
+  assert.equal(attempts, 3);
+});
+
+test("a frame deadline reports failure while native work keeps its permit until exit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays = new SimulatorDisplays(), hold = Promise.withResolvers<void>();
+  const started: string[] = [];
+  const provider = { async control(machine: RecordValue) { started.push(String(machine.id)); await hold.promise; return shot(); } };
+  const open = (id: string) => displays.connect(provider, { id }, { os: "android" }, "/fixture", boot, () => true);
+  const active = Array.from({ length: MOBILE_DISPLAY_CAPTURES_PER_HOST }, (_, id) => open(String(id)));
+  await flush();
+  t.mock.timers.tick(MOBILE_DISPLAY_FRAME_DEADLINE_MS);
+  await flush();
+  await Promise.all(active.map(viewer => assert.rejects(viewer.read(12, 1), { code: "display_capture_unavailable" })));
+  const next = open("next");
+  await flush();
+  assert.equal(started.length, MOBILE_DISPLAY_CAPTURES_PER_HOST);
+  hold.resolve();
+  assert.equal(Buffer.from((await next.read(12, 1))!).toString(), "RFB 003.008\n");
+  assert.equal(started.at(-1), "next");
+  await next.close();
+});
+
+test("revoked queued and retrying viewers leave promptly without releasing another command's permit", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const displays = new SimulatorDisplays(), starts: string[] = [];
+  const holds = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+  const provider = {
+    async control(machine: RecordValue) {
+      starts.push(String(machine.id));
+      if (machine.id === "retry") throw new Error("temporary failure");
+      await holds[Number(machine.id)]?.promise;
+      return shot();
+    },
+  };
+  const open = (id: string, check = () => true) => displays.connect(provider, { id }, { os: "android" }, "/fixture", boot, check);
+  let retryAuthorized = true, queueAuthorized = true;
+  const retry = open("retry", () => retryAuthorized);
+  await flush();
+  const active = holds.map((_, id) => open(String(id)));
+  const queued = open("queued", () => queueAuthorized), next = open("next");
+  await flush();
+  assert.deepEqual(starts, ["retry", "0", "1", "2", "3"]);
+  retryAuthorized = queueAuthorized = false;
+  await assert.rejects(retry.read(12, 1), /authorization ended/);
+  await assert.rejects(queued.read(12, 1), /authorization ended/);
+  t.mock.timers.tick(400); await flush();
+  assert.deepEqual(starts, ["retry", "0", "1", "2", "3"]);
+  for (const hold of holds) hold.resolve();
+  assert.equal(Buffer.from((await next.read(12, 1))!).toString(), "RFB 003.008\n");
+  assert.deepEqual(starts, ["retry", "0", "1", "2", "3", "next"]);
+  await Promise.all([...active, next].map(viewer => viewer.close()));
 });
 
 test("a slow reader hits the private output bound without delaying another viewer", async () => {

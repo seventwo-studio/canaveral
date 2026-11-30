@@ -112,7 +112,10 @@ export function accessibilitySnapshot(value: unknown): AccessibilitySnapshot {
 }
 
 export type DisplayMessage =
-  | { type: "error"; code: "capability_unsupported" }
+  | {
+      type: "error";
+      code: "capability_unsupported" | "display_capture_unavailable";
+    }
   | {
       type: "control";
       state: "owned" | "busy" | "view-only" | "reset-uncertain" | "not-ready";
@@ -128,8 +131,9 @@ export function displayMessage(text: string): DisplayMessage | null {
     throw new Error("Display control envelope exceeded.");
   const value = record(JSON.parse(text));
   if (value.type === "error") {
-    return value.code === "capability_unsupported"
-      ? { type: "error", code: "capability_unsupported" }
+    return value.code === "capability_unsupported" ||
+      value.code === "display_capture_unavailable"
+      ? { type: "error", code: value.code }
       : null;
   } else if (value.type === "control") {
     if (

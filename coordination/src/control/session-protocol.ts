@@ -135,6 +135,7 @@ function tunnelControl(value: Record<string, unknown>, side: SessionSide): void 
 }
 export const WORKER_MESSAGES: Readonly<Record<string, string>> = {
   capability_unsupported: "This worker does not support the requested access capability. Inspect the session before choosing another environment.",
+  display_capture_unavailable: "The device screen could not be captured.",
   session_incomplete: "Access ended without confirmed completion. Inspect before retrying.",
   upload_publication_uncertain: "Upload publication may have occurred. Inspect the destination before retrying.",
   tunnel_mapping_failed: "The device port mapping could not be created; the device port may be in use. Inspect the tunnel before opening another.",

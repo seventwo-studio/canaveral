@@ -538,13 +538,20 @@ export class SimulatorScreen {
   pressed: [number, number, number] | undefined;
   private lastFrame = 0;
   private readonly barriers = new Map<string, () => void>();
-  constructor(readonly provider: ScreenProvider, readonly machine: RecordValue, readonly image: RecordValue, readonly folder: string, readonly check: Authorized) {}
+  constructor(readonly provider: ScreenProvider, readonly machine: RecordValue, readonly image: RecordValue, readonly folder: string,
+    readonly check: Authorized, private readonly captureShared?: () => Promise<Buffer>) {}
   async action(action: string, args: RecordValue): Promise<RecordValue> {
     await authorized(this.check);
     const result = await this.provider.control(this.machine, this.image, this.folder, operationRequest({ id: randomUUID(), action, arguments: args }));
     await authorized(this.check); return result;
   }
-  async capture(): Promise<Buffer> { const png = decodeData((await this.action("screenshot", {})).data, MAX_OUTPUT); dimensions(png); return png; }
+  async capture(): Promise<Buffer> {
+    await authorized(this.check);
+    const png = this.captureShared ? await this.captureShared() : decodeData((await this.action("screenshot", {})).data, MAX_OUTPUT);
+    await authorized(this.check);
+    dimensions(png);
+    return png;
+  }
   async points(...coords: [number, number][]): Promise<{ x: number; y: number }[]> {
     if (!this.size) throw new ServiceError("Simulator display dimensions are unknown.");
     await authorized(this.check);
