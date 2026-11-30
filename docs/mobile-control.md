@@ -2212,6 +2212,10 @@ When the receipt was written, on this host and among the processes this macOS ac
 
 #### What it does not establish
 
+- **Supervisor loss during a checkpoint.** A supervisor that dies with `lease-tree.dirty`
+  present leaves cleanup blocked until operator recovery. The marker covers each inventory
+  and its save, from before collection until the checkpoint is committed.
+
 - **Descendants missed between inventories.** Later inventories cannot identify a descendant
   created and reparented between samples if its executable is outside the device directory and
   it no longer descends from a known member. The target intervals are 250 ms before first
