@@ -156,6 +156,23 @@ status.
 | `upload_temporary_cleanup_failed` | 409 | An owned temporary file of an upload could not be cleaned up before anything was published | No. Inspect and remove the temporary file |
 | `operation_incomplete` | 409 | A guest request ended without a confirmed result and without a more specific code | No. Inspect the guest; the request is never replayed |
 
+## Cold storage
+
+| Code | Status | Meaning | Retry |
+| --- | --- | --- | --- |
+| `cold_storage_unavailable` | 503, receipt | The host or verified store is unavailable, an I/O deadline elapsed, or the host's cold-operation limit is full | Retry the same request ID when the host, store and operation slot are available |
+| `cold_storage_full` | 409, receipt | Cold-store capacity or quota is exhausted | Free space or raise quota before resuming the same operation |
+| `cold_restore_capacity` | 409, receipt | Restore disk exceeds host or shared-domain capacity or actual filesystem headroom | Retry the same request ID when capacity is available, or abort before publication |
+| `cold_archive_integrity` | 409, receipt | The archive, its objects or their binding failed verification | Recover the exact pinned bytes, request an eligible abort, or delete an idle parked archive |
+| `cold_archive_version_unsupported` | 409, receipt | The reader does not support this archive format version | Use a compatible reader |
+| `cold_operation_uncertain` | 409, receipt | A cold-storage effect has no confirmed outcome | Retain capacity, inspect the durable journal and recover the same request |
+| `cold_assignment_mismatch` | 409, receipt | The host's recomputed fingerprint differs from the controller assignment binding | Verify the assignment and ownership evidence before resuming |
+| `cold_source_layout_unsupported` | 409, receipt | A source directory contains an unrecognized entry or an unsafe file type | Inspect the original layout or abort parking without modifying the entry |
+| `cold_abort_too_late` | 409, receipt | Park quarantine intent was journaled or restore publication began | Finish the original work before requesting another operation |
+| `cold_item_invalid` | receipt | The heartbeat item has invalid known fields, an unsupported archive format or a duplicate identity | Drop the rejected item and inspect the sender's batch |
+| `cold_report_stale` | receipt | The report does not match an active binding or a settled replay | Drop the rejected report and retain its journal evidence |
+
+
 ## Linux workspace transfers
 
 | Code | Status | Meaning | Retry |

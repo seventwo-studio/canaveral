@@ -941,3 +941,9 @@ the [queued preview record](dashboard-queued-previews.md).
 The [trial record](apple-host-0.8.0.md) covers operator-created Linux desktop,
 Android emulator and iOS simulator workloads on one Apple silicon host, a
 controller upgrade with two workloads running, and relay capability observation.
+
+## Cold storage trial with an Apple Linux machine (2026-11-30)
+
+The [trial record](cold-storage-apple-linux.md) covers park, restore, park
+abort and parked delete of one Linux desktop on one Apple silicon host with a
+directory store, and the limits of that trial. No S3 server was involved.

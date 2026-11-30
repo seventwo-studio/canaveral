@@ -120,8 +120,8 @@ fn pinned(file: &File, dev: u64, ino: u64) -> io::Result<()> {
     }
     Ok(())
 }
-fn owner(file: &File, expected: &[u8]) -> io::Result<()> {
-    let mut marker = child(file, c"canaveral-owner.json", false)?;
+fn owner_named(file: &File, marker: &CStr, expected: &[u8]) -> io::Result<()> {
+    let mut marker = child(file, marker, false)?;
     let m = marker.metadata()?;
     if !m.is_file() || m.nlink() != 1 || m.size() > 65536 || m.uid() != unsafe { geteuid() } {
         return Err(refused());
@@ -469,11 +469,19 @@ fn run() -> io::Result<()> {
     if args.len() >= 3 && (args[1] == "process" || args[1] == "terminate") {
         return process_command(&args);
     }
+    storage_command(&args)
+}
+
+fn storage_command(args: &[std::ffi::OsString]) -> io::Result<()> {
     // MODE ROOT ROOT_DEV ROOT_INO SOURCE SOURCE_DEV SOURCE_INO OWNER_HEX [DEST]
     if args.len() != 9 && args.len() != 10 {
         return Err(refused());
     }
     let mode = args[1].to_str().ok_or_else(refused)?;
+    let (mode, owner_file) = match mode {
+        "quarantine-assignment" => ("quarantine", c"assignment.json"),
+        _ => (mode, c"canaveral-owner.json"),
+    };
     if (mode == "erase" && args.len() != 9)
         || (mode == "quarantine" && args.len() != 10)
         || !["erase", "quarantine"].contains(&mode)
@@ -491,7 +499,7 @@ fn run() -> io::Result<()> {
     // On resumed erasure the marker may already have been removed. The controller
     // must supply the pinned quarantine inode from its durable 'removing' intent.
     if !marker.is_empty() {
-        owner(&dir, &marker)?;
+        owner_named(&dir, owner_file, &marker)?;
     }
     if mode == "quarantine" {
         if marker.is_empty() {
@@ -567,6 +575,41 @@ mod tests {
         }
     }
     #[test]
+    fn assignment_quarantine_requires_its_own_receipt_and_never_replaces_destination() {
+        let fixture = Fixture::new();
+        let assignment = fixture.0.join("assignment");
+        let quarantine = fixture.0.join("quarantine");
+        fs::create_dir(&assignment).unwrap();
+        let parent = fs::metadata(&fixture.0).unwrap();
+        let payload = fs::metadata(&assignment).unwrap();
+        let args = [
+            "fixture".into(),
+            "quarantine-assignment".into(),
+            fixture.0.clone().into_os_string(),
+            parent.dev().to_string().into(),
+            parent.ino().to_string().into(),
+            "assignment".into(),
+            payload.dev().to_string().into(),
+            payload.ino().to_string().into(),
+            "616263".into(),
+            "quarantine".into(),
+        ];
+        fs::write(assignment.join("canaveral-owner.json"), b"abc").unwrap();
+        assert!(storage_command(&args).is_err());
+        fs::write(assignment.join("assignment.json"), b"abc").unwrap();
+        fs::create_dir(&quarantine).unwrap();
+        assert!(storage_command(&args).is_err());
+        assert!(assignment.exists());
+        fs::remove_dir(&quarantine).unwrap();
+        storage_command(&args).unwrap();
+        assert!(!assignment.exists());
+        assert_eq!(
+            fs::read(quarantine.join("assignment.json")).unwrap(),
+            b"abc"
+        );
+    }
+
+    #[test]
     fn erasure_is_descriptor_relative_and_does_not_follow_external_symlinks() {
         let fixture = Fixture::new();
         let outside = Fixture::new();
@@ -601,8 +644,8 @@ mod tests {
         let expected = b"{\"fingerprint\":\"owned\"}";
         fs::write(fixture.0.join("canaveral-owner.json"), expected).unwrap();
         let dir = directory(&fixture.0).unwrap();
-        owner(&dir, expected).unwrap();
-        assert!(owner(&dir, b"foreign").is_err());
+        owner_named(&dir, c"canaveral-owner.json", expected).unwrap();
+        assert!(owner_named(&dir, c"canaveral-owner.json", b"foreign").is_err());
         fs::rename(
             fixture.0.join("canaveral-owner.json"),
             fixture.0.join("saved.json"),
@@ -613,6 +656,6 @@ mod tests {
             fixture.0.join("canaveral-owner.json"),
         )
         .unwrap();
-        assert!(owner(&dir, expected).is_err());
+        assert!(owner_named(&dir, c"canaveral-owner.json", expected).is_err());
     }
 }

@@ -1,3 +1,4 @@
+import { coldDiskReserved } from "./cold-ledger.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { identifier } from "../consumers.ts";
@@ -66,7 +67,7 @@ function ledger(db: DatabaseSync, host: string, browserHosts: readonly string[],
   const assignments = db.prepare(`SELECT m.id,m.desired,m.observed FROM machines m WHERE m.host=?
     AND NOT EXISTS (SELECT 1 FROM machine_deletions d WHERE d.machine=m.id AND d.state='complete')
     AND NOT EXISTS (SELECT 1 FROM lease_cleanup_members l WHERE l.machine=m.id AND l.state='complete')
-    ORDER BY m.id`).all(host).map(m => ({ id: String(m.id), desired: String(m.desired), observed: String(m.observed), reported: reportIds.has(String(m.id)) }));
+    ORDER BY m.id`).all(host).filter(m => coldDiskReserved(db, String(m.id))).map(m => ({ id: String(m.id), desired: String(m.desired), observed: String(m.observed), reported: reportIds.has(String(m.id)) }));
   const entries: { kind: string; id: string; state: string; detail: string; extra?: Row }[] = [];
   const runnerBindings = !!domain && table(db, "runner_bindings");
   function add(tables: string[], kind: string, detail: string, query: string, target = host, ...args: SQLInputValue[]) {
@@ -83,6 +84,11 @@ function ledger(db: DatabaseSync, host: string, browserHosts: readonly string[],
 
   add(["machine_power_offs"], "operation", "Machine power-off", `SELECT o.id,o.state,o.state='succeeded' AS terminal
     FROM machine_power_offs o JOIN machines m ON m.id=o.machine WHERE m.host=? AND (o.state!='succeeded' OR o.created>=?)`, host, drainStartedAt);
+  add(["cold_machines", "cold_operations"], "operation", "Machine cold storage", `SELECT c.machine AS id,
+      CASE WHEN c.awaiting_release=1 THEN 'awaitingRelease' WHEN o.state='blocked' THEN 'unknown' ELSE c.phase END AS state,
+      c.generation,c.phase,c.issued,c.awaiting_release
+    FROM cold_machines c JOIN cold_operations o ON o.id=COALESCE(c.abort,c.request)
+    WHERE c.host=? AND c.phase IS NOT NULL`);
   add(["machine_deletions"], "operation", "Machine deletion", `SELECT o.id,o.state FROM machine_deletions o
     JOIN machines m ON m.id=o.machine WHERE m.host=? AND o.state!='complete'`);
   add(["image_tasks"], "operation", "Image task", "SELECT id,state FROM image_tasks WHERE host=? AND state IN ('queued','running','unknown')");
@@ -110,6 +116,10 @@ function ledger(db: DatabaseSync, host: string, browserHosts: readonly string[],
   add(["control_access_sessions"], "session", "Access session", `SELECT id,state,host_attached,consumer_attached FROM control_access_sessions
     WHERE host=? AND ledger='legacy' AND state IN ('pending','attaching','ready')`);
   add(["mobile_video_sessions"], "session", "Mobile video session", "SELECT id,state,host_attached,consumer_attached FROM mobile_video_sessions WHERE host=? AND cleaned=0");
+  add(["owner_display_sessions"], "session", "Owner display session",
+    "SELECT id,state FROM owner_display_sessions WHERE host=? AND state IN ('pending','attaching','ready')");
+  add(["owner_terminal_sessions"], "session", "Owner terminal session",
+    "SELECT id,state FROM owner_terminal_sessions WHERE host=? AND state IN ('pending','attaching','ready','detached')");
   add(["attached_sessions"], "session", "Attached session", "SELECT id,'active' AS state FROM attached_sessions WHERE host=?");
   add(["browser_launches"], "session", "Browser launch", "SELECT id,state FROM browser_launches WHERE host=? AND state IN ('launching','active')");
   if (browserHosts.includes(host)) entries.push({ kind: "unsupportedProof", id: host, state: "browser", detail: "Configured browser worker has no maintenance proof." });

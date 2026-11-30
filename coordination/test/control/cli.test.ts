@@ -368,3 +368,50 @@ test("canaverald accepts the DaemonSet URL flag after config and state", async (
   assert.equal(result, 1);
   assert.match(output, /kubernetes_bootstrap_token_invalid/);
 }));
+
+test("cold storage CLI requires replay identities and prints operation and inventory sizes", async () => withFixture(async f => {
+  const machine = randomUUID(), id = randomUUID(), operationId = randomUUID();
+  const parked = { machine: { diskGiB: 10 }, archive: { logicalBytes: 1200, archiveBytes: 300 }, localRemoval: "complete" };
+  const coldStorage = { state: "parked", parked };
+  const route = `/v1/machines/${machine}`;
+  f.setReply(async ({ path, method }) => {
+    if (path === "/v1/cold-storage") return { protocolVersion: 1 };
+    if (path === "/v1/machines") return { machines: [{ id: machine, coldStorage }] };
+    if (path === route) return { id: machine, coldStorage };
+    const action = path === `${route}/cold-storage/requests/${id}` ? "park" : path.split("/").at(-1);
+    assert.ok(method === "GET" || action);
+    return { id, machineId: machine, action, phase: "park-upload", state: "pending", code: null };
+  });
+  for (const [command, action, args, rest] of [
+    ["park", "park", [], {}], ["restore", "restore", [], {}], ["delete-parked", "delete", [], {}],
+    ["park-abort", "park-abort", ["--operation-id", operationId], { operationId }],
+    ["restore-abort", "restore-abort", ["--operation-id", operationId], { operationId }],
+    ["abandon-parked", "abandon", ["--confirm-machine-id", machine, "--loss", "store"], { confirmMachineId: machine, loss: "store" }],
+  ] as const) {
+    const result = await f.invoke([command, machine, "--request-id", id, ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).id, id);
+    assert.deepEqual(f.calls.at(-2)?.path, "/v1/cold-storage");
+    assert.deepEqual(f.calls.at(-1)?.body, { id, ...rest });
+    assert.equal(f.calls.at(-1)?.path, `${route}/cold-storage/${action}`);
+  }
+  assert.equal((await f.invoke(["cold-storage-request", machine, "--request-id", id])).status, 0);
+  assert.equal(f.calls.at(-1)?.method, "GET");
+  assert.equal(f.calls.at(-1)?.path, `${route}/cold-storage/requests/${id}`);
+  assert.deepEqual(JSON.parse((await f.invoke(["machines"])).stdout).machines[0].coldStorage, coldStorage);
+  assert.deepEqual(JSON.parse((await f.invoke(["machine", machine])).stdout).coldStorage, coldStorage);
+  const calls = f.calls.length;
+  assert.equal((await f.invoke(["park", machine])).status, 1);
+  assert.equal((await f.invoke(["restore-abort", machine, "--request-id", id])).status, 1);
+  assert.equal((await f.invoke(["abandon-parked", machine, "--request-id", id, "--confirm-machine-id", machine, "--loss", "other"])).status, 1);
+  assert.equal(f.calls.length, calls);
+}));
+
+test("cold storage CLI maps absent or unsupported discovery without attempting a mutation", async () => withFixture(async f => {
+  const args = ["park", randomUUID(), "--request-id", randomUUID()];
+  f.setReply(async () => { throw new CliError("Not found", 404); });
+  assert.match((await f.invoke(args)).stderr, /capability_unsupported/);
+  f.setReply(async () => ({ protocolVersion: 2 }));
+  assert.match((await f.invoke(args)).stderr, /capability_unsupported/);
+  assert.deepEqual(f.calls.map(call => call.path), ["/v1/cold-storage", "/v1/cold-storage"]);
+}));

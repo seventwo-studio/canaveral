@@ -88,7 +88,7 @@ Administrator account sessions can also authorize inventory and lifecycle paths.
 | `POST /v1/auth/login` | Verify username/password and issue an expiring session |
 | `POST /v1/auth/logout` | Revoke the presented session |
 | `POST /v1/hosts/enroll` | Register UUID, credential and capacity/template offer |
-| `POST /v1/hosts/{id}/heartbeat` | Update offer and owned machine reports; receive assignments and capture recovery challenge |
+| `POST /v1/hosts/{id}/heartbeat` | Update offer and owned machine reports; receive assignments, cold storage work and the capture recovery challenge |
 | `POST /v1/hosts/{id}/capture-recovery/clear` | Administrator action to clear a capture recovery mark, pending a clean runner report |
 | `POST /v1/hosts/{id}/video-sessions/{id}/dispatch` | Authorize native capture after preflight with the assigned host credential and capture generation |
 | `POST /v1/hosts/{id}/video-sessions/{id}/finish` | Accept assigned host cleanup proof or stage a journaled recording finish for broker acceptance |
@@ -98,7 +98,10 @@ Administrator account sessions can also authorize inventory and lifecycle paths.
 | `GET /v1/hosts` | List offers, accepting state, freshness and reserved resources |
 | `POST /v1/hosts/{id}/accepting` | Set `enabled` to true/false |
 | `POST /v1/machines` | Reserve and place a computer |
-| `GET /v1/machines` | List desired/observed state and placement |
+| `GET /v1/machines`, `GET /v1/machines/{id}` | Read desired and observed state, placement, and cold storage state |
+| `GET /v1/cold-storage` | Discover the controller's cold storage protocol |
+| `POST /v1/machines/{id}/cold-storage/{action}` | Park, restore, delete, abort or abandon. See [request bodies and scopes](consumer-api.md#account-machine-cold-storage) |
+| `GET /v1/machines/{id}/cold-storage/requests/{requestId}` | Inspect an accepted cold storage operation |
 | `GET /v1/templates` | List offered template contracts and defaults |
 | `POST /v1/machines/{id}/prepared` | Receive a ready receipt using that machine's preparation credential |
 | `POST /v1/machines/{id}/desired` | Request `running` or `stopped` |

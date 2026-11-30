@@ -1,3 +1,4 @@
+import { coldFenced, requireNotCold } from "./cold-ledger.ts";
 import { requireHostAdmission } from "./maintenance.ts";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -229,6 +230,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
         return { body: receipt(old) };
       }
       const row = machine(db, mid, principal);
+      requireNotCold(db, mid);
       requireNotPooled(db, mid);
       if (pendingBaselineSave(db, mid)) throw new ServiceError("This device's disk state is being saved as a baseline.", 409);
       requireHostAdmission(db, row.host);
@@ -292,7 +294,7 @@ export function assignedDeviceOperations(db: DatabaseSync, hostId: string, now: 
       }
     }
     const target = db.prepare("SELECT host,desired,observed FROM machines WHERE id=?").get(row.machine);
-    if (now >= expiresAt || !target || target.host !== hostId || target.desired !== "running" || target.observed !== "running" || scopedInvalid) {
+    if (now >= expiresAt || coldFenced(db, row.machine) || !target || target.host !== hostId || target.desired !== "running" || target.observed !== "running" || scopedInvalid) {
       const undispatched = !scopedDispatched && (leaseId !== undefined || !!db.prepare("SELECT 1 FROM control_device_pending WHERE id=?").get(row.id));
       const dispatched = !undispatched || !!db.prepare("SELECT 1 FROM control_device_dispatch WHERE id=?").get(row.id);
       db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=?").run(dispatched ? "unknown" : "failed", JSON.stringify({ detail: "Device operation expired or authorization ended; inspect before issuing another effect." }), now, row.id);

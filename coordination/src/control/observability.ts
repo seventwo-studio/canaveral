@@ -9,14 +9,15 @@ import { installObservability, OBSERVABILITY_PROJECTIONS, observabilitySettings 
 import type { ObservabilitySettings } from "../observability.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import { backfillActiveLeases, parseUsageQuery, pruneUsage, usageCsv, usageIndexes, usageReport } from "../usage.ts";
-import { requireAdmin } from "./contracts.ts";
+import { requireAdmin, requireScope } from "./contracts.ts";
 import type { ControlModule, ControlOptions, ControlRequest, ControlResponse } from "./contracts.ts";
 import { diagnose, diagnosisIndexes, LIVENESS_GRACE_SECONDS } from "./diagnosis.ts";
 
 /** Events, usage, alerts and diagnosis routes, plus the observer for conditions no row change expresses.
  *
  * Administrator routes authenticate before any lookup. Application routes accept only the application
- * credential and are filtered to that application's rows in SQL; a lease, host or operator key is refused.
+ * credential and filter to that application in SQL. The shared event route also accepts an account
+ * read credential for cold events of machines that account owns.
  * The observer, the delivery loop and retention run on a timer outside request handling. None holds a
  * transaction across I/O. Each probes on a read-only connection first and opens a write connection only
  * when the probe found work, so an idle controller takes no write lock and never creates or touches its
@@ -188,12 +189,25 @@ export class Observability implements ControlModule {
 
   private events(req: ControlRequest, scope: "admin" | "application"): ControlResponse {
     return this.store.transaction(db => {
-      const application = scope === "admin" ? (requireAdmin(req), undefined) : this.applications.verify(db, req.token).id;
-      const query = parseEventQuery(req.query, scope === "admin" ? undefined : APPLICATION_EVENT_KEYS);
+      let application: string | undefined, coldOwner: string | undefined;
+      if (scope === "admin") requireAdmin(req);
+      else {
+        try { application = this.applications.verify(db, req.token).id; }
+        catch (error) {
+          const kinds = req.query.getAll("kind");
+          if (!(error instanceof ServiceError) || error.status !== 401 || kinds.length !== 1 || kinds[0] !== "machine.cold_storage") throw error;
+          const principal = requireScope(req, "read");
+          if (!principal.user) throw error;
+          coldOwner = principal.user.id;
+        }
+      }
+      const query = parseEventQuery(req.query, scope === "admin" ? undefined
+        : coldOwner ? ["after", "tail", "since", "kind", "limit", "machine", "request"] : APPLICATION_EVENT_KEYS);
       if (application !== undefined) query.application = application;
+      if (coldOwner !== undefined) query.coldOwner = coldOwner;
       // Rows written by another connection since its last commit are stamped before they are read.
       projectEvents(db, this.store.clock(), OBSERVABILITY_PROJECTIONS);
-      return { body: listEvents(db, query, scope) };
+      return { body: listEvents(db, query, coldOwner ? "account" : scope) };
     });
   }
   private usage(req: ControlRequest, scope: "admin" | "application"): ControlResponse {
