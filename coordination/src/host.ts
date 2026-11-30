@@ -1324,11 +1324,8 @@ export class HostRunner {
       });
     }
     this.outboundSessions?.step((this.queues.sessions ?? []) as unknown as RunnerSessionJob[]);
-    if (this.queues.video?.length || this.queues.live?.length || this.queues.liveCaptures?.length) {
-      this.captureJournals.scan();
-      if (this.captureJournals.blocked) void this.reportCaptureFault();
-      else { this.stepVideo(); this.stepLive(); }
-    }
+    this.stepVideo();
+    this.stepLive();
     this.stepDisplay();
     this.stepTunnels();
     this.stepHostOperations();
@@ -1343,7 +1340,10 @@ export class HostRunner {
     }
   }
   private stepVideo(): void {
-    for (const job of this.queues.video ?? []) {
+    if (!this.queues.video?.length) return;
+    this.captureJournals.scan();
+    if (this.captureJournals.blocked) { void this.reportCaptureFault(); return; }
+    for (const job of this.queues.video) {
       const id = identifier(job.id), key = `video:${id}`, machineId = identifier(job.machineId), generation = identifier(job.generation);
       if (this.active.has(key) || !this.fresh() || this.updateAdmissionBlocked) continue;
       let saved: RecordValue | undefined;
@@ -1369,6 +1369,10 @@ export class HostRunner {
     // A stopping runner takes no new view: it could no longer journal and prove its capture.
     if (this.closed) return;
     const identity = this.identity;
+    if (this.queues.live?.length || this.queues.liveCaptures?.length) {
+      this.captureJournals.scan();
+      if (this.captureJournals.blocked) { void this.reportCaptureFault(); return; }
+    }
     // Repeat a saved cleanup receipt the controller has not acknowledged.
     // A capture this process no longer holds is never resumed.
     for (const job of this.queues.liveCaptures ?? []) {
@@ -1420,6 +1424,9 @@ export class HostRunner {
     // only encoder exit, so the controller settles it when it observes the stop.
     return saved.cleaned === true || kind === 'live' && saved.hostCleaned === true && saved.deviceStopped === true;
   }
+  private capturePending(kind: 'live' | 'video', machineId: string): boolean {
+    return this.queuedCapture(kind, machineId) || this.unprovenCapture(kind, machineId);
+  }
   private queuedCapture(kind: 'live' | 'video', machineId: string): boolean {
     let journals: ReturnType<CaptureJournals['forDevice']>;
     try { journals = this.captureJournals.forDevice(kind, machineId); } catch { return true; }
@@ -1435,7 +1442,7 @@ export class HostRunner {
     } catch { return true; }
   }
   private liveAdmissionRefusal(machineId: string, captureId: string): ServiceError | undefined {
-    const recordingPending = this.queuedCapture('video', machineId) || this.unprovenCapture('video', machineId);
+    const recordingPending = this.capturePending('video', machineId);
     const livePending = this.unprovenCapture('live', machineId, captureId);
     if (this.captureJournals.blocked) return captureJournalRefusal();
     if (recordingPending) return captureConflict('record');
