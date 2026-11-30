@@ -17,6 +17,7 @@ type SameDevice = (root: bigint, working: bigint) => boolean;
 export type ProbeStore = Pick<ColdStore, "storeId" | "get" | "put" | "delete">;
 interface Publication { id: string; key: string; inode?: string }
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const publicationCleanupMs = 5_000;
 
 function sameFile(a: BigIntStats, b: BigIntStats): boolean {
   return a.dev === b.dev && a.ino === b.ino;
@@ -142,19 +143,30 @@ export class DirectoryColdStore implements ColdStore {
         created = true;
         await file.close();
         await this.verifyIdentity(signal);
-        await link(source, twin);
+        try { await link(source, twin); }
+        catch (error) {
+          const mapped = mapStoreError(error);
+          if (mapped.code === "cold_storage_full") throw mapped;
+          if (signal.aborted) throw mapStoreError(signal.reason);
+          if (codeIs(error, "ABORT_ERR", "ETIMEDOUT") ||
+              (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))) throw mapped;
+          throw storeError("unavailable", "Cold storage directory requires working hard links.");
+        }
         linked = true;
+        signal.throwIfAborted();
         const first = await entry(source);
         const second = await entry(twin);
         if (!first?.isFile() || !second?.isFile() || first.nlink !== 2n || second.nlink !== 2n ||
-            first.dev !== this.rootIdentity.dev || !sameFile(first, second)) throw new Error();
+            first.dev !== this.rootIdentity.dev || !sameFile(first, second)) {
+          throw storeError("unavailable", "Cold storage directory requires working hard links.");
+        }
       }, async () => {
         if (!created) return;
         await this.checkRoot();
         await withCleanup(async () => { if (linked) await unlink(twin); }, () => unlink(source));
         await syncColdDirectory(this.root);
       });
-    } catch { throw storeError("unavailable", "Cold storage directory requires working hard links."); }
+    } catch (error) { throw mapStoreError(error); }
   }
 
   preflight(signal?: AbortSignal): Promise<void> {
@@ -273,6 +285,7 @@ export class DirectoryColdStore implements ColdStore {
       if (!currentTemp || !sameFile(staged, currentTemp) || staged.nlink !== currentTemp.nlink) {
         throw storeError("uncertain", "Cold storage temporary file changed before cleanup.");
       }
+      signal.throwIfAborted();
       await unlink(this.temp(publication.id));
     } else if (requireLinked) {
       throw storeError("uncertain", "Cold storage temporary file disappeared before cleanup.");
@@ -398,7 +411,7 @@ export class DirectoryColdStore implements ColdStore {
       }
     }, async () => {
       const recorded = this.publications.get(key);
-      if (recorded) await this.removePublication(recorded, signal, linked);
+      if (recorded) await this.removePublication(recorded, AbortSignal.timeout(publicationCleanupMs), linked);
     });
     // Reopen and verify the bytes because Node cannot guarantee that F_FULLFSYNC succeeded.
     const identity = await this.objectIdentity(key, signal);

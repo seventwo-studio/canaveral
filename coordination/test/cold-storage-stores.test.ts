@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import fsPromises from "node:fs/promises";
 import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { ClientRequest } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import https, { createServer } from "node:https";
 import type { RequestOptions } from "node:https";
@@ -339,31 +340,92 @@ test("directory rejects same filesystem, symlink components, multi-link files an
   await assert.rejects(store.put("new", objectBody("x")), unavailable);
 });
 
-test("directory lists a proven publication pair and recovers it lazily", async t => {
-  const { root, config, context, store } = await directoryFixture(t);
+async function seedPublication(root: string, stateDirectory: string) {
   const id = "40dec844-54fb-4751-b199-a764d9dfbd63";
   const temp = join(root, ".canaveral-cold-tmp-" + id);
+  const parent = join(root, "objects");
+  const final = join(parent, "final");
+  await mkdir(parent);
   await writeFile(temp, "published");
-  await link(temp, join(root, "final"));
-  const journal = join(context.stateDirectory, `cold-publish-${storeId}-${id}`);
+  await link(temp, final);
+  const journal = join(stateDirectory, `cold-publish-${storeId}-${id}`);
   const inode = (await lstat(temp, { bigint: true })).ino.toString();
-  await writeFile(journal, JSON.stringify({ key: "final", inode }), { mode: 0o600 });
-  assert.deepEqual(await store.list("final"), { keys: ["final"], cursor: null });
+  const key = "objects/final";
+  await writeFile(journal, JSON.stringify({ key, inode }), { mode: 0o600 });
+  return { temp, parent, final, key };
+}
+
+test("directory reloads an untracked two-link publication on head", async t => {
+  const { root, context, store } = await directoryFixture(t);
+  const { key, temp } = await seedPublication(root, context.stateDirectory);
+  assert.deepEqual(await store.head(key), { bytes: 9 });
+  await assert.rejects(lstat(temp), { code: "ENOENT" });
+  assert.deepEqual(await readdir(context.stateDirectory), []);
+});
+
+test("directory lists a proven publication pair and recovers it lazily", async t => {
+  const { root, config, context, store } = await directoryFixture(t);
+  const { key, temp } = await seedPublication(root, context.stateDirectory);
+  assert.deepEqual(await store.list("objects/"), { keys: [key], cursor: null });
   assert.equal((await lstat(temp)).nlink, 2);
   await store.close?.();
   const reopened = await openColdStore(config, { ...context, sameDevice: () => false });
   t.after(() => reopened.close?.());
   assert.equal((await lstat(temp)).nlink, 2);
-  assert.deepEqual(await reopened.head("final"), { bytes: 9 });
-  assert.equal(await bodyText(await reopened.get("final")), "published");
+  assert.deepEqual(await reopened.head(key), { bytes: 9 });
+  assert.equal(await bodyText(await reopened.get(key)), "published");
   await assert.rejects(lstat(temp), { code: "ENOENT" });
   assert.deepEqual(await readdir(context.stateDirectory), []);
 });
 
+test("directory flushes the final parent and rechecks the publication inode before unlink", async t => {
+  const { root, context, store } = await directoryFixture(t);
+  const { temp, parent, final, key } = await seedPublication(root, context.stateDirectory);
+  const calls: string[] = [];
+  let changed = true;
+  const { open: realOpen, lstat: realLstat, unlink: realUnlink } = fsPromises;
+  const opened = t.mock.method(fsPromises, "open", async (...args: Parameters<typeof realOpen>) => {
+    const file = await realOpen(...args);
+    if (args[0] === parent) {
+      const sync = file.sync.bind(file);
+      file.sync = async () => { await sync(); calls.push("sync parent"); };
+    }
+    return file;
+  });
+  const inspected = t.mock.method(fsPromises, "lstat", async (...args: Parameters<typeof realLstat>) => {
+    const identity = await realLstat(...args);
+    if (calls.includes("sync parent")) {
+      if (args[0] === parent) calls.push("walk parent");
+      if (args[0] === final) {
+        calls.push("check final inode");
+        assert.equal(typeof identity.ino, "bigint");
+        if (changed) identity.ino = (identity.ino as bigint) + 1n;
+      }
+    }
+    return identity;
+  });
+  const removed = t.mock.method(fsPromises, "unlink", async (path: Parameters<typeof realUnlink>[0]) => {
+    if (path === temp) calls.push("unlink temporary");
+    await realUnlink(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(store.head(key), { ...unavailable, retryable: true, message: "Cold storage publication is pending." });
+    assert.deepEqual(calls, ["sync parent", "walk parent", "check final inode"]);
+    assert.equal((await realLstat(temp)).nlink, 2);
+    assert.equal((await readdir(context.stateDirectory)).length, 1);
+    calls.length = 0;
+    changed = false;
+    assert.deepEqual(await store.head(key), { bytes: 9 });
+    assert.deepEqual(calls.slice(0, 4), ["sync parent", "walk parent", "check final inode", "unlink temporary"]);
+  } finally { opened.mock.restore(); inspected.mock.restore(); removed.mock.restore(); syncBuiltinESMExports(); }
+});
+
 test("directory refuses filesystems without working hard links at open and preflight", async t => {
   const { store, config, context, root } = await directoryFixture(t);
+  let linkError = "ENOTSUP";
   const unsupported = t.mock.method(fsPromises, "link", async () => {
-    throw Object.assign(new Error("Fixture filesystem cannot hard-link."), { code: "ENOTSUP" });
+    throw Object.assign(new Error("Fixture filesystem cannot hard-link."), { code: linkError });
   });
   syncBuiltinESMExports();
   try {
@@ -371,9 +433,36 @@ test("directory refuses filesystems without working hard links at open and prefl
     await assert.rejects(store.preflight(), unavailable);
     await assert.rejects(store.put("fallback", objectBody("existing")), unavailable);
     assert.equal(await store.head("fallback"), null);
+    for (const code of ["ENOSPC", "EDQUOT"]) {
+      linkError = code;
+      await assert.rejects(store.preflight(), { code: coldStorageErrors.full.code });
+    }
+    linkError = "ETIMEDOUT";
+    await assert.rejects(store.preflight(), { ...unavailable, message: "Cold storage is unavailable." });
     assert.deepEqual(await readdir(root), [marker]);
     assert.deepEqual(await readdir(context.stateDirectory), []);
   } finally { unsupported.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("directory cleans staging after caller abort while retaining the queue slot", async t => {
+  const { store, root, context } = await directoryFixture(t);
+  const controller = new AbortController();
+  const staged = Promise.withResolvers<void>();
+  const continueBody = Promise.withResolvers<void>();
+  const body = (async function* () {
+    staged.resolve();
+    await continueBody.promise;
+    yield Buffer.from("data");
+  })();
+  const put = assert.rejects(store.put("aborted", { ...objectBody("data"), body }, controller.signal), unavailable);
+  await staged.promise;
+  assert.equal((await readdir(context.stateDirectory)).length, 1);
+  controller.abort();
+  continueBody.resolve();
+  await put;
+  assert.equal(await store.head("unrelated"), null);
+  assert.deepEqual(await readdir(context.stateDirectory), []);
+  assert.deepEqual(await readdir(root), [marker]);
 });
 
 test("directory records staging before writing and keeps the primary error if cleanup fails", async t => {
@@ -556,7 +645,7 @@ test("S3 virtual hosting verifies the bucket hostname and signs its non-default 
   finally { resolved.mock.restore(); syncBuiltinESMExports(); }
 });
 
-test("S3 closes an abandoned GET body after the idle deadline", async t => {
+test("S3 closes an abandoned GET body with the socket idle timer disabled", { timeout: 5000 }, async t => {
   const { store, objects, controls } = await s3Fixture(t);
   objects.set(namespace + "paused", Buffer.from("data"));
   const closed = Promise.withResolvers<void>();
@@ -565,6 +654,7 @@ test("S3 closes an abandoned GET body after the idle deadline", async t => {
     response.writeHead(200, { "Content-Length": 4 });
     response.write("d");
   };
+  const idle = t.mock.method(ClientRequest.prototype, "setTimeout", function (this: ClientRequest) { return this; });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const read = await store.get("paused");
@@ -572,7 +662,7 @@ test("S3 closes an abandoned GET body after the idle deadline", async t => {
     t.mock.timers.tick(30_000);
     await closed.promise;
     await assert.rejects(bodyText(read), unavailable);
-  } finally { t.mock.timers.reset(); }
+  } finally { idle.mock.restore(); t.mock.timers.reset(); }
 });
 
 test("S3 aborts a streaming PUT and reconciles a mismatched declared digest", async t => {
