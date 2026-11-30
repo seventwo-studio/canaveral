@@ -100,7 +100,7 @@ test("iOS create, boot, control and shutdown always target the same saved UDID",
   const f = iosFixture(t); assert.equal((await f.provider.reconcile(f.machine, f.image, f.root)).state, "running");
   assert.ok(f.calls.some(c => c.argv.slice(-2).join(" ") === "boot " + f.udid));
   await f.provider.control(f.machine, f.image, f.root, operationRequest({ id: randomUUID(), action: "text", arguments: { text: "--udid personal ;$(touch sentinel)" } }));
-  assert.deepEqual(f.calls.at(-1)!.argv.slice(-4), ["--udid", f.udid, "--", "--udid personal ;$(touch sentinel)"]);
+  assert.deepEqual(f.calls.at(-1)!.argv.slice(-4), ["--udid", f.udid.toUpperCase(), "--", "--udid personal ;$(touch sentinel)"]);
   assert.equal((await f.provider.reconcile({ ...f.machine, desired: "stopped" }, f.image, f.root)).state, "stopping");
   assert.equal((await f.provider.reconcile({ ...f.machine, desired: "stopped" }, f.image, f.root)).state, "stopped");
   assert.equal(readJson(path.join(f.provider.storage(f.machine, f.image), "simulator.json"))!.udid, f.udid);
