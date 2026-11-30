@@ -1,14 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MobileProvider, SimulatorScreen, compactLength, dimensions } from "../../src/providers/mobile.ts";
+import { MobileProvider, SimulatorScreen, compactLength, dimensions, operationRequest } from "../../src/providers/mobile.ts";
 import type { DeviceRequest, NativePipe, RecordValue } from "../../src/providers/mobile.ts";
 import { ServiceError } from "../../src/errors.ts";
-import { MOBILE_DISPLAY_CAPTURES_PER_HOST, MOBILE_DISPLAY_FRAME_DEADLINE_MS, SimulatorDisplays } from "../../src/providers/simulator-display.ts";
+import { MOBILE_DISPLAY_CAPTURES_PER_HOST, MOBILE_DISPLAY_FRAME_DEADLINE_MS, SimulatorDisplays, mobileDisplayBoot, sameMobileDisplayBoot } from "../../src/providers/simulator-display.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DisplayConnection } from "../../src/guest/display.ts";
+import { androidFixture, displayFrame, iosFixture } from "./mobile-provider-fixture.ts";
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 const refresh = Buffer.from([3, 0, 0, 0, 0, 0, 0, 32, 0, 24]);
 const boot = { identity: "boot", startedAt: 1 };
@@ -115,6 +116,67 @@ test("a transient frame failure is retried once for every waiting viewer", async
   assert.deepEqual(Buffer.from(frames[0]!).subarray(-24), png());
   await Promise.all(viewers.map(viewer => viewer.close()));
 });
+
+for (const platform of ["Android", "iOS", "deleted iOS"] as const) {
+  test(`confirmed ${platform === "deleted iOS" ? "iOS deletion" : `${platform} stop`} ends display without taking another screenshot permit`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const android = platform === "Android" ? androidFixture(t) : undefined;
+    const ios = android ? undefined : iosFixture(t);
+    const { provider, machine, image, root } = (android ?? ios)!;
+    await provider.reconcile(machine, image, root);
+    android?.setDevices({ "emulator-5554": "device" });
+    const control = t.mock.method(provider, "control");
+    const runtime = {
+      control: (m: RecordValue, i: RecordValue, folder: string, request: RecordValue) => provider.control(m, i, folder, operationRequest(request)),
+      displayEpoch: provider.displayEpoch.bind(provider),
+      withDisplayAuthorization: provider.withDisplayAuthorization.bind(provider),
+    };
+    const displays = new SimulatorDisplays(), epoch = mobileDisplayBoot(runtime, machine, image, root);
+    const current = () => sameMobileDisplayBoot(runtime, machine, image, root, epoch);
+    const open = () => displays.connect(runtime, machine, image, root, epoch, current);
+    const viewer = open(), idle = open();
+    await Promise.all([initialize(viewer), initialize(idle)]);
+    assert.equal(control.mock.callCount(), 1);
+    t.mock.timers.tick(250);
+
+    // ADB alone can lose the serial while its emulator is still running.
+    if (android) android.setDevices({});
+    else ios!.device.state = "Booting";
+    await viewer.write(refresh);
+    await flush();
+    assert.equal(control.mock.callCount(), 2);
+    assert.equal(current(), true);
+    if (android) android.setDevices({ "emulator-5554": "device" });
+    else ios!.device.state = "Booted";
+    t.mock.timers.tick(100);
+    await flush();
+    const frame = await viewer.read(65536, 0);
+    assert.deepEqual(Buffer.from(frame!).subarray(-displayFrame.length), displayFrame);
+    assert.equal(control.mock.callCount(), 3);
+    t.mock.timers.tick(250);
+
+    if (android) { android.setDevices({}); android.setStopped(); }
+    else if (platform === "deleted iOS") ios!.setInventory([]);
+    else ios!.device.state = "Shutdown";
+    await viewer.write(refresh);
+    await flush();
+    t.mock.timers.tick(250); // Per-viewer frame interval, measured with performance.now().
+    await flush();
+    assert.equal(control.mock.callCount(), 4);
+    assert.equal(current(), false);
+    await assert.rejects(viewer.read(65536, 0), { code: "lease_ended" });
+    await assert.rejects(idle.read(65536, 0), { code: "lease_ended" });
+    assert.throws(() => mobileDisplayBoot(runtime, machine, image, root));
+    t.mock.timers.tick(100); await flush();
+    t.mock.timers.tick(250); await flush();
+    assert.equal(control.mock.callCount(), 4);
+    await displays.close();
+    if (platform === "iOS") {
+      assert.equal((await provider.reconcile(machine, image, root)).state, "running");
+      assert.notEqual(mobileDisplayBoot(runtime, machine, image, root).identity, epoch.identity);
+    }
+  });
+}
 
 test("five established devices take turns under four permits", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

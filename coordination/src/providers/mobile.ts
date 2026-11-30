@@ -381,6 +381,20 @@ export class MobileProvider {
   withDisplayAuthorization<T>(check: () => boolean, work: () => Promise<T>, input?: DisplayInput): Promise<T> {
     return this.authorization.run({ check, display: true, ...(input ? { input } : {}) }, work);
   }
+  protected liveDisplayEpoch(storage: string, boot: RecordValue): RecordValue | undefined {
+    if (readJson(path.join(storage, "display-ended.json"))?.identity === boot.identity) return undefined;
+    return boot;
+  }
+  /** Capture the boot before consulting native state so a late stop cannot fence its successor. */
+  protected displayStopWitness(storage: string, epoch: () => RecordValue | undefined): (() => never) | undefined {
+    if (!this.authorization.getStore()?.display) return;
+    const boot = epoch();
+    if (!boot) throw new ServiceError("Simulator display authorization ended.", 410);
+    return () => {
+      if (epoch()?.identity === boot.identity) saveJson(path.join(storage, "display-ended.json"), boot);
+      throw new ServiceError("Simulator display authorization ended.", 410);
+    };
+  }
   async operate(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue, check: Authorized = () => true, handler?: (request: DeviceRequest) => Promise<RecordValue>): Promise<OperationReport> {
     this.executionAllowed(machine);
     const request = operationRequest({ id: operation.id, action: operation.action, arguments: operation.arguments });

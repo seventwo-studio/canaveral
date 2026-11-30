@@ -350,14 +350,15 @@ with either a live video view or an MP4 recording.
 
 Viewers share on-demand PNG capture per device, with one pending frame request
 per viewer. Ready devices take turns in arrival order across four host screenshot
-slots. Pending frames can wait up to three minutes, and a failed screenshot is
-retried twice with 100 ms and 250 ms backoff. Backoff and waiting use no slot.
+slots. Pending frames can wait up to three minutes. A transient screenshot
+failure is retried twice with 100 ms and 250 ms backoff. Backoff and waiting use no slot.
 A native command keeps its slot until exit, even after all its viewers leave.
 If the deadline expires or the retries fail, the session ends with
 `display_capture_unavailable`. The dashboard gives the reason and offers
-Reconnect. Revocation and private output queue overflow disconnect
-immediately. Adapter fixtures cover retries,
-contention, cancellation and overflow. Slow-reader behavior across the full
+Reconnect. A provider-confirmed stop or deletion ends the display for that boot
+immediately. Revocation and private output queue overflow also disconnect
+immediately. Adapter fixtures cover retries, confirmed stops, contention,
+cancellation and overflow. Slow-reader behavior across the full
 network relay remains unverified.
 
 Local display connections and outbound broker workers now use the same

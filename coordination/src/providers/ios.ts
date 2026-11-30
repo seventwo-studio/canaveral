@@ -113,11 +113,12 @@ export class IosProvider extends MobileProvider {
     }
     return { ready: true, nativeAcceptance: false, resourceLimits: "scheduling-reservations-only", ...(leased ? { leaseIsolation: IOS_LEASE_ISOLATION } : {}) };
   }
-  async owned(machine: RecordValue, image: RecordValue, storage: string): Promise<RecordValue | undefined> {
+  async owned(machine: RecordValue, image: RecordValue, storage: string, onMissing?: () => never): Promise<RecordValue | undefined> {
     const record = readJson(path.join(storage, "simulator.json"));
     if (!record) return undefined;
     if (record.fingerprint !== digest(this.binding(machine, image))) throw new ServiceError("Simulator receipt belongs to another immutable assignment.");
     const id = uuid(record.udid), found = (await this.inventory()).filter(({ device }) => typeof device.udid === "string" && device.udid.toLowerCase() === id);
+    if (found.length === 0) onMissing?.();
     if (found.length !== 1) throw new ServiceError("Owned simulator is missing; it was not recreated.");
     const { runtime, device } = found[0]!, definition = object(image.device);
     if (device.name !== this.name(machine) || runtime !== definition.runtime || device.deviceTypeIdentifier !== definition.deviceType || device.isAvailable !== true) throw new ServiceError("Simulator identity/runtime differs from its assignment; refusing control.");
@@ -269,7 +270,7 @@ export class IosProvider extends MobileProvider {
     const boot = readJson(path.join(storage, "display-boot.json")), device = readJson(path.join(storage, "simulator.json"));
     const fingerprint = digest(this.binding(machine, image));
     if (boot?.confirmed !== true || !device || boot.udid !== device.udid || boot.fingerprint !== fingerprint || device.fingerprint !== fingerprint) return;
-    return { identity: boot.identity, startedAt: boot.startedAt };
+    return this.liveDisplayEpoch(storage, { identity: boot.identity, startedAt: boot.startedAt });
   }
   /** The device identity every command targets. For a leased machine this is also the access
    * gate: its supervisor must be alive and its authorization current, and the simulator must be
@@ -283,7 +284,10 @@ export class IosProvider extends MobileProvider {
       if (!device || device.state !== "Booted") throw new ServiceError("iOS simulator is not booted.");
       return String(device.udid);
     });
-    const device = await this.owned(machine, image, this.storage(machine, image));
+    const storage = this.storage(machine, image);
+    const stopped = this.displayStopWitness(storage, () => this.displayEpoch(machine, image));
+    const device = await this.owned(machine, image, storage, stopped);
+    if (device?.state === "Shutdown") stopped?.();
     if (!device || device.state !== "Booted") throw new ServiceError("iOS simulator is not booted.");
     return uuid(device.udid);
   }

@@ -866,7 +866,7 @@ export class AndroidProvider extends MobileProvider {
   displayEpoch(machine: RecordValue, image: RecordValue): RecordValue | undefined {
     const storage = this.storage(machine, image), launch = readJson(path.join(storage, "launch.json"));
     if (!launch || launch.version !== 2 || launch.machineId !== machine.id || launch.fingerprint !== digest(this.binding(machine, image)) || readJson(path.join(storage, "stop.json"))) return undefined;
-    return { startedAt: launch.startedAt, identity: digest(launch) };
+    return this.liveDisplayEpoch(storage, { startedAt: launch.startedAt, identity: digest(launch) });
   }
   /** cleanupCheck is the assignment authority under which an early-cancelled recorder may be stopped. */
   openVideo(machine: RecordValue, image: RecordValue, folder: string, options: AndroidVideoOptions, check: Authorized, cleanupCheck?: Authorized): Promise<NativePipe> {
@@ -876,7 +876,10 @@ export class AndroidProvider extends MobileProvider {
     this.executionAllowed(machine);
     const request = operationRequest(input), args = request.arguments, action = request.action;
     if (action === "accessibility" || action === "accessibility-action") return this.mobileAccessibility(machine, image, folder, request);
-    const storage = this.storage(machine, image), serial = await this.endpoint(machine, storage);
+    const storage = this.storage(machine, image);
+    const stopped = this.displayStopWitness(storage, () => this.displayEpoch(machine, image));
+    const serial = await this.endpoint(machine, storage);
+    if (!serial && stopped && await this.processStopped(machine, storage)) stopped();
     if (!serial || await this.adb(serial, ["shell", "getprop", "sys.boot_completed"]) !== "1") throw new ServiceError("Android device is not ready.");
     if (action.startsWith("shell-")) return this.shellControl(machine, request, [this.tool("adb"), "-s", serial, "shell", "-tt"]);
     if (action === "list-files") {
