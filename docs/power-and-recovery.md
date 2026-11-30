@@ -56,6 +56,12 @@ restart, including recovery of pinned SSH access. Source/clone preservation and
 owned deletion remain separate acceptance gates; this does not establish cleanup
 of every provider or release storage merely because a VM stopped.
 
+In the [0.8.0 Apple host trial](../coordination/native-acceptance/apple-host-0.8.0.md#apple-virtualization-and-linux-desktop),
+a Linux desktop remained running while the runner reported `Stopping`
+after a graceful shutdown request, including across a daemon restart.
+Explicit power off confirmed stop in 5 seconds and the VM then started
+normally.
+
 Apple documents that a [shutdown request](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/requeststop())
 does not prove the guest has exited. Its native [stop operation](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/stop(completionhandler:))
 is used only for explicit power off here.

@@ -97,6 +97,13 @@ Hosted ARM Ubuntu lacks KVM. Hosted macOS lacks nested virtualization, so the
 Apple detection cells assert blockers only. Containerd crash recovery has
 fixture coverage only.
 
+The [0.8.0 Apple host trial](../coordination/native-acceptance/apple-host-0.8.0.md#apple-virtualization-and-linux-desktop)
+recorded a signed runner initially reporting `unknown` with
+`runtime_probe_missing` because the probe ran `/usr/bin/test`. After
+fix #127 switched the probe to `/bin/test`, the runtime reported `verified`.
+The Linux desktop reached ready with a verified guest connection. Runtime
+qualification still requires evidence bound to the exact components.
+
 Artifacts expire after 90 days. Copy evidence from trusted runs into the
 committed records described in [runtime qualification](runtime-qualification.md).
 A backend reports `qualified` only for an exact pin and scope that a reviewed

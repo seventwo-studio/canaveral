@@ -161,7 +161,11 @@ independent session. **Reconnect terminal** can resume a live PTY after a
 brief connection loss. The workspace gives a reason when the machine lacks
 remote terminal support, when iOS has no shell, or when **Files** requires a
 locally attached runner. Remote terminals have fixture coverage and no native
-acceptance. [Remote terminals](guest-access.md#remote-terminal-relay)
+acceptance. On a standalone dashboard, machines created by the operator
+without an account owner lack remote terminal and mobile display
+capabilities even when the host advertises both adapters.
+[Remote terminals](guest-access.md#remote-terminal-relay) ·
+[0.8.0 trial](../coordination/native-acceptance/apple-host-0.8.0.md#controller-upgrade-and-relay-capabilities)
 
 ## Local create and control
 

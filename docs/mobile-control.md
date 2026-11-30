@@ -2508,5 +2508,9 @@ Host choice is deferred. Before production use, verify each selected host's SDK,
 acceleration, Xcode selection, installed runtime and input/accessibility support;
 then test real CI build delivery, installation, launch, frames/recordings, concurrent
 input, reconnect, cancellation, expiry and positively owned cleanup. Keep resource
-overhead, iOS scheduling-only limits and unsupported capabilities explicit. No
-native simulator trial, service enrollment or deployment is recorded as completed.
+overhead, iOS scheduling-only limits and unsupported capabilities explicit.
+On 30 November 2026 an operator used the device operation API to take a
+screenshot, open Settings with a tap after the idb UDID fix, and submit text
+on an unleased iOS simulator. The host also confirmed stop and deletion.
+Lease-key input, CI delivery and the remaining lease tests have separate
+acceptance gates. See the [Apple host trial](../coordination/native-acceptance/apple-host-0.8.0.md#ios-simulator).
