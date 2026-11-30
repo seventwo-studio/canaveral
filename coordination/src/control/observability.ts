@@ -194,7 +194,8 @@ export class Observability implements ControlModule {
       else {
         try { application = this.applications.verify(db, req.token).id; }
         catch (error) {
-          if (!(error instanceof ServiceError) || error.status !== 401) throw error;
+          const kinds = req.query.getAll("kind");
+          if (!(error instanceof ServiceError) || error.status !== 401 || kinds.length !== 1 || kinds[0] !== "machine.cold_storage") throw error;
           const principal = requireScope(req, "read");
           if (!principal.user) throw error;
           coldOwner = principal.user.id;

@@ -202,8 +202,9 @@ SQL from the authenticated application. `hostId` and the administrator filters a
 not part of the application view. Sequences are positions in the controller-wide
 log, so an application's events are not consecutive.
 
-The account view contains `machine.cold_storage` events for machines owned by
-the authenticated account, including tombstoned machines. A request or machine
+Select the account view with `kind=machine.cold_storage`. It contains cold
+storage events for machines owned by the authenticated account, including
+tombstoned machines. A request or machine
 filter applies inside that ownership scope.
 
 ## Kinds
