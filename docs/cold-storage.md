@@ -203,21 +203,66 @@ blocks or store billing.
 
 The host adapter maps `storage/` to the owned machine directory under Apple
 working storage, `storage/native/` to its uppercase machine UUID subdirectory,
-and `assignment/` to the private assignment directory. The v1 file set uses the
-following paths and no others. Optional files are included when present or
-required by that machine's pinned configuration.
+and `assignment/` to the private assignment directory. Keep cold journals
+and new fence locks outside all three source directories. Use
+`APPLE_LINUX_COLD_FILES` and `classifyColdAppleSourceEntry` in the
+[shared contract](../coordination/src/cold-storage/contracts.ts) to inventory
+all three directories under the assignment and native stop fences before the
+first PUT. Include optional files when present and require those needed by
+the machine's pinned configuration.
 
-| Archive directory | Files |
-| --- | --- |
-| `storage/` | Required `canaveral-owner.json`. Optional `apple-prepare.json`, `seed.json`, `cloud-init.iso`. |
-| `storage/native/` | Required `disk.img`, `machine.json`, `native-prepared`, `efi.bin`, `identity.bin`. Optional `cloud-init.iso` and the owned `installer.iso` when used by the native definition. |
-| `assignment/` | Required `assignment.json`. Include existing `preparation.json`, `ssh-prepared.json`, `access-token.json`, `ssh_host_ed25519_key` and `ssh_host_ed25519_key.pub` when present. Guest access requires the token and complete host key pair. |
+| Archive directory | Required files | Optional files | Excluded local files |
+| --- | --- | --- | --- |
+| `storage/` | `canaveral-owner.json` | `apple-prepare.json`, `seed.json`, `cloud-init.iso` | None |
+| `storage/native/` | `disk.img`, `machine.json`, `native-prepared`, `efi.bin`, `identity.bin` | `cloud-init.iso`, owned `installer.iso` when used by the native definition | `runner.log`, `console.log`, `status.json`, `runner-launch.json`, `runtime.lock`, `shutdown.request`, `power-off.request`, `fenced-stop.json` and `legacy-power-off-<request UUID>.json` |
+| `assignment/` | `assignment.json` | `preparation.json`, `ssh-prepared.json`, `access-token.json`, `ssh_host_ed25519_key`, `ssh_host_ed25519_key.pub` | `provider.lock`, `apple-boot-request.json`, `preparation-timing.json`, `known_hosts` |
+
+Use `lstat` without following links. Every listed file, including an excluded
+file, must be a single-link regular file. The sole admitted child directory
+is the exact uppercase machine UUID under `storage/`. It must be a real,
+owned directory. Any other name or type, including an unexpected directory,
+symlink, hard-linked file, socket or device, blocks park with
+`cold_source_layout_unsupported` before upload. This includes abandoned
+`seed-*` scratch directories, deletion journals or locks, lease authorization
+and provisioning files, and macOS launch custody. Do not ignore unmatched
+entries or recurse into them. Recheck the inventory just before quarantine
+and retain the local copy if an unsupported entry has appeared.
+On restore the host validates the manifest against the required and optional
+lists. Excluded files cannot appear in the archive.
+
+Keep excluded files in place until journaled removal of the local copy. The
+runner redirects its output to `runner.log` and keeps a bounded guest serial
+tail in `console.log`. Native `status.json` records PID and runtime state.
+`runner-launch.json` records the dispatch attempt and `fenced-stop.json`
+can prove a legacy stop. Use the records and local locks to establish
+exclusion, stopped execution and closed handles before discarding them.
+`shutdown.request` and `power-off.request` can remain after a stop. Discard
+them only after proving no request is pending and the latest launch is
+stopped. A legacy power-off intent can be excluded only if it belongs to a
+proven earlier boot or has matching settled `fenced-stop.json` evidence.
+Pending or unproven stop operations block parking.
+
+`apple-boot-request.json` is written **before** `runner-launch.json` and native
+dispatch. Its presence alone does not mean a boot remains pending. Check its
+machine ID and fingerprint and match its `attemptedAt` to the native launch
+record. Exclude it only after confirming positive stopped evidence for that
+launch. A missing or mismatched launch record or unproven stop leaves a
+durable boot intent and blocks park with `cold_operation_uncertain`. Check
+`provider.lock` and `runtime.lock` for exclusion through the provider's
+locking paths. `preparation-timing.json` is timeout bookkeeping and supplies
+no preparation or shutdown proof. `known_hosts` is rebuilt from the retained
+SSH host key pin. See [Apple provider custody](../coordination/src/providers/apple.ts),
+[native runner files](../VirtualMachines/Apps/VMRunner/Runner.swift),
+[native status and lock](../VirtualMachines/Sources/CanaveralMachines/Runtime.swift),
+[host preparation](../coordination/src/host.ts) and
+[guest SSH pinning](../coordination/src/guest/access.ts).
 
 Validate the file set in the host adapter in addition to generic format
 validation. Reuse assignment and storage fingerprints and verify native UUID,
 Linux EFI layout, VM resources, guest MAC, disk logical size, template identity,
-and credential/seed bindings against the same assignment. A required file,
-unsupported layout or unproven dependency blocks parking before upload. The
+and credential/seed bindings against the same assignment. Guest access requires
+the token and complete host key pair. A missing required file, unsupported
+layout or unproven dependency blocks parking before upload. The
 owned native installer path must resolve to the archived installer at the same
 destination. For a template-supplied installer outside the owned directory,
 retain its original pinned same-host artifact and verify the binding before
@@ -228,12 +273,9 @@ Preserve [Linux guest access](guest-access.md), including the pinned SSH host
 key, guest-side authorized keys and service token. The host's external SSH
 client identity stays in host configuration and must still match existing key
 access. Never archive it or regenerate credentials to mask a mismatch. Preserve
-the preparation token binding when the assignment has one. Recreate
-`known_hosts` from the saved pin at reconnect. Exclude runtime lock files,
-runner PID/launch and stop observations, pending power requests, daemon
-credentials, journals and logs. A restored VM has no active boot. Its stopped
-proof comes from the restore journal, ownership and closed-handle checks on
-the newly published storage.
+the preparation token binding when the assignment has one. A restored VM has
+no active boot. Its stopped proof comes from the restore journal, ownership
+and closed-handle checks on the newly published storage.
 
 ### Store interface
 
@@ -469,7 +511,8 @@ abort with `cold_abort_too_late`. The host may never initiate an abort.
 The directive supersedes upload and prevents acceptance of a late upload
 completion report. Serialize it against the writer and close source handles.
 Under the assignment fence and native stop lock, prove the original local
-payloads are complete, owned, stopped and unchanged. Delete the exclusive
+payloads are complete, owned, stopped and unchanged. If an unsupported entry
+blocked upload, leave it untouched. Delete the exclusive
 upload prefix with proof of absence, or persist a tombstone that permanently
 retires the exact prefix and prevents resuming or adopting any object there.
 Confirm that an in-flight write settled before claiming deletion. Tombstoning
@@ -688,6 +731,7 @@ when refusing admission and the reason codes for accepted operation status.
 | `cold_archive_version_unsupported` | 409, receipt | Use a reader that supports that archive version. |
 | `cold_operation_uncertain` | 409, receipt | An effect may have occurred. Inspect the retained journal and recover against the same ID. |
 | `cold_assignment_mismatch` | 409, receipt | Verify the current assignment and pinned provider binding before resuming. |
+| `cold_source_layout_unsupported` | 409, receipt | Inspect the unrecognized or unsafe source entry. Park abort leaves it in place. |
 | `cold_abort_too_late` | 409, receipt | Park removal was issued or restore publication began. Finish original work before another operation. |
 | `cold_item_invalid` | receipt | Drop the rejected item and inspect its known fields or batch identity. |
 | `cold_report_stale` | receipt | Drop the rejected report and retain its durable evidence for inspection. |

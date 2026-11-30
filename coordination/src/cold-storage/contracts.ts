@@ -20,6 +20,7 @@ export const coldStorageErrors = {
   version: { code: "cold_archive_version_unsupported", status: 409, retryable: false },
   uncertain: { code: "cold_operation_uncertain", status: 409, retryable: false, outcome: "unknown" },
   assignment: { code: "cold_assignment_mismatch", status: 409, retryable: false },
+  sourceLayout: { code: "cold_source_layout_unsupported", status: 409, retryable: false },
   abortTooLate: { code: "cold_abort_too_late", status: 409, retryable: false },
   invalidItem: { code: "cold_item_invalid", status: "receipt", retryable: false },
   staleReport: { code: "cold_report_stale", status: "receipt", retryable: false },
@@ -86,6 +87,47 @@ export interface ColdArchiveFile {
   logicalBytes: number;
   sha256: string;
   objects: ColdArchiveObject[];
+}
+
+/** Apple persistent EFI Linux source allowlist, keyed by archive directory. */
+export const APPLE_LINUX_COLD_FILES = {
+  storage: {
+    required: ["canaveral-owner.json"],
+    optional: ["apple-prepare.json", "seed.json", "cloud-init.iso"],
+    excluded: [],
+  },
+  "storage/native": {
+    required: ["disk.img", "machine.json", "native-prepared", "efi.bin", "identity.bin"],
+    optional: ["cloud-init.iso", "installer.iso"],
+    excluded: ["runner.log", "console.log", "status.json", "runner-launch.json", "runtime.lock",
+      "shutdown.request", "power-off.request", "fenced-stop.json"],
+  },
+  assignment: {
+    required: ["assignment.json"],
+    optional: ["preparation.json", "ssh-prepared.json", "access-token.json", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"],
+    excluded: ["provider.lock", "apple-boot-request.json", "preparation-timing.json", "known_hosts"],
+  },
+} as const;
+export type ColdAppleSourceDirectory = keyof typeof APPLE_LINUX_COLD_FILES;
+const legacyPowerOffFile = /^legacy-power-off-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.json$/;
+
+/** Classify from lstat, without following links. The caller must settle excluded runtime evidence. */
+export function classifyColdAppleSourceEntry(
+  directory: ColdAppleSourceDirectory,
+  machineId: string,
+  name: string,
+  stat: { isDirectory(): boolean; isFile(): boolean; nlink: number },
+): "required" | "optional" | "excluded" | "native-directory" {
+  const nativeChild = directory === "storage" && match(machineId, uuid) && name === machineId.toUpperCase();
+  if (nativeChild && stat.isDirectory()) return "native-directory";
+  if (stat.isFile() && stat.nlink === 1) {
+    const files = APPLE_LINUX_COLD_FILES[directory];
+    if (files.required.some(file => file === name)) return "required";
+    if (files.optional.some(file => file === name)) return "optional";
+    if (files.excluded.some(file => file === name) ||
+        (directory === "storage/native" && match(name, legacyPowerOffFile))) return "excluded";
+  }
+  throw new ServiceError("Unsupported entry in owned Apple Linux storage.", coldStorageErrors.sourceLayout.status, coldStorageErrors.sourceLayout);
 }
 
 export interface ColdArchiveManifest {
@@ -492,6 +534,7 @@ function validFailure(phase: unknown, state: unknown, failure: unknown): boolean
   return state === "blocked" && (failure === coldStorageErrors.full.code ||
     failure === coldStorageErrors.integrity.code || failure === coldStorageErrors.version.code ||
     failure === coldStorageErrors.uncertain.code || failure === coldStorageErrors.assignment.code ||
+    ((phase === "park-upload" || phase === "park-remove") && failure === coldStorageErrors.sourceLayout.code) ||
     (phase === "restore-abort" && failure === coldStorageErrors.abortTooLate.code) || failure === "capability_unsupported");
 }
 

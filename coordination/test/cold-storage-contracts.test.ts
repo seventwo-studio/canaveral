@@ -5,6 +5,7 @@ import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { ServiceError } from "../src/errors.ts";
 import {
+  APPLE_LINUX_COLD_FILES, classifyColdAppleSourceEntry, type ColdAppleSourceDirectory,
   COLD_CHUNK_BYTES, COLD_DATA_EXTENT_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_HEARTBEAT_BATCH, COLD_LOGICAL_BYTES,
   COLD_MANIFEST_BYTES, COLD_MAX_ARCHIVE_BYTES, COLD_MAX_FILES, COLD_MAX_OBJECTS, coldStorageErrors,
   parseColdAbandonRequest, parseColdAbortRequest, parseColdActionRequest, parseColdActionStatus,
@@ -123,6 +124,38 @@ test("archive files reject traversal, invalid permissions and impossible sparse 
     { ...file, objects: [entry, { ...entry, offset: entry.offset + entry.logicalBytes }] },
     { ...file, objects: Array(COLD_MAX_OBJECTS + 1).fill(entry) }, { ...file, flags: [] },
   ]);
+});
+
+test("Apple Linux source mapping classifies known files and fails closed before upload", () => {
+  const regular = { isFile: () => true, isDirectory: () => false, nlink: 1 };
+  const directory = { isFile: () => false, isDirectory: () => true, nlink: 2 };
+  const special = { isFile: () => false, isDirectory: () => false, nlink: 1 };
+  const nativeName = machineId.toUpperCase();
+  const error = { code: coldStorageErrors.sourceLayout.code };
+  assert.equal(classifyColdAppleSourceEntry("storage", machineId, nativeName, directory), "native-directory");
+  assert.equal(classifyColdAppleSourceEntry("storage/native", machineId, `legacy-power-off-${requestId}.json`, regular), "excluded");
+  for (const root of Object.keys(APPLE_LINUX_COLD_FILES) as ColdAppleSourceDirectory[]) {
+    const rules = APPLE_LINUX_COLD_FILES[root];
+    for (const kind of ["required", "optional", "excluded"] as const) {
+      for (const name of rules[kind]) {
+        assert.equal(classifyColdAppleSourceEntry(root, machineId, name, regular), kind);
+        for (const stat of [directory, special, { ...regular, nlink: 2 }]) {
+          assert.throws(() => classifyColdAppleSourceEntry(root, machineId, name, stat), error);
+        }
+      }
+    }
+    assert.throws(() => classifyColdAppleSourceEntry(root, machineId, "unexpected-file", regular), error);
+    assert.throws(() => classifyColdAppleSourceEntry(root, machineId, "unexpected-directory", directory), error);
+  }
+  assert.throws(() => classifyColdAppleSourceEntry("storage", machineId, nativeName, special), error);
+  assert.throws(() => classifyColdAppleSourceEntry("storage", machineId, machineId, directory), error);
+  assert.throws(() => classifyColdAppleSourceEntry("storage/native", machineId, "legacy-power-off-other.json", regular), error);
+  assert.throws(() => classifyColdAppleSourceEntry("assignment", machineId, "deletion.json", regular), error);
+  assert.throws(() => classifyColdAppleSourceEntry("storage/native", machineId, "lease-fenced.json", regular), error);
+  const layoutFailure = { ...park, phase: "park-upload", state: "blocked", code: coldStorageErrors.sourceLayout.code };
+  assert.deepEqual(parseColdWorkReport(layoutFailure), layoutFailure);
+  assert.equal(parseColdWorkReport({ ...layoutFailure, phase: "park-remove" }).phase, "park-remove");
+  rejects(parseColdWorkReport, [{ ...layoutFailure, ...restore, phase: "restore-publish" }]);
 });
 
 test("manifest fixture describes a gzip object, leading and trailing holes, and byte digests", () => {

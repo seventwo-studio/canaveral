@@ -167,6 +167,7 @@ status.
 | `cold_archive_version_unsupported` | 409, receipt | The reader does not support this archive format version | Use a compatible reader |
 | `cold_operation_uncertain` | 409, receipt | A cold-storage effect has no confirmed outcome | Retain capacity, inspect the durable journal and recover the same request |
 | `cold_assignment_mismatch` | 409, receipt | The host's recomputed fingerprint differs from the controller assignment binding | Verify the assignment and ownership evidence before resuming |
+| `cold_source_layout_unsupported` | 409, receipt | A source directory contains an unrecognized entry or an unsafe file type | Inspect the original layout or abort parking without modifying the entry |
 | `cold_abort_too_late` | 409, receipt | Removal was issued for park or local publication began for restore | Finish the original work before requesting another operation |
 | `cold_item_invalid` | receipt | The heartbeat item has invalid known fields or a duplicate identity | Drop the rejected item and inspect the sender's batch |
 | `cold_report_stale` | receipt | The report does not match an active binding or a settled replay | Drop the rejected report and retain its journal evidence |
