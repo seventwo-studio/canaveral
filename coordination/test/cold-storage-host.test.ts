@@ -190,9 +190,9 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   const dependencies: HostDependencies = { clock, platform: "darwin",
     providerFactory: () => supported ? apple : { kind: "libvirt", check: async () => ({}), reconcile: apple.reconcile },
     openColdStore: async () => ({ ...store, close: async () => { closureCount++; },
-      ...(options.settlesWrites ? { settleWrites: (signal: AbortSignal) => {
+      ...(options.settlesWrites ? { settleWrites: (signal: AbortSignal, prefix: string) => {
         onSettle?.();
-        return fixtureStore.settleWrites!(signal);
+        return fixtureStore.settleWrites!(signal, prefix);
       } } : {}) }), log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
     transport: { request: async (_method, _path, body) => {
       sent = body.coldStorage as ColdHostHeartbeat | undefined;

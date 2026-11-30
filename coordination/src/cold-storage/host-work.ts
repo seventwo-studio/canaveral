@@ -10,6 +10,7 @@ import { abortColdUpload, archivePrefix, deleteColdArchive, readColdArchiveManif
 import type { ColdPinnedSource, ColdStagingResult } from "./archive.ts";
 import { ArchiveJournal, failure } from "./archive-io.ts";
 import type { ColdStore, ColdWorkBinding, ColdWorkTask } from "./contracts.ts";
+import type { OpenedColdStore } from "./store.ts";
 
 export interface ColdHostTarget {
   provider: AppleProvider;
@@ -58,7 +59,7 @@ function quarantinePath(path: string, task: ColdWorkTask): string {
 
 export class ColdHostWork {
   constructor(readonly task: ColdWorkTask, readonly target: ColdHostTarget, readonly journal: ArchiveJournal,
-    readonly store: (ColdStore & { settleWrites?: (signal: AbortSignal) => Promise<void> }) | undefined, readonly signal: AbortSignal, readonly version: string,
+    readonly store: OpenedColdStore | undefined, readonly signal: AbortSignal, readonly version: string,
     private readonly archiveVerification?: { current(): boolean; verified(): void }) {}
 
   private get archiveDirectory(): string { return join(dirname(this.journal.directory), `archive-${this.task.archiveId}`); }
@@ -230,13 +231,13 @@ export class ColdHostWork {
         try { await verifyColdSources(saved.sources, signal); }
         catch { signal.throwIfAborted(); unchanged = false; }
       }
-      // Host work is serialized per machine. The directory queue additionally proves
-      // any filesystem call abandoned when the writer was cancelled has left its slot.
+      // The writer has exited, but a cancelled store call may still be able to publish.
       let writesSettled = untouched || !!saved;
       const store = unchanged ? this.store : undefined;
-      if (!writesSettled && store?.settleWrites) {
+      if (!untouched && store?.settleWrites) {
+        writesSettled = false;
         try {
-          await store.settleWrites(AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
+          await store.settleWrites(AbortSignal.any([signal, AbortSignal.timeout(60_000)]), archivePrefix(task));
           writesSettled = true;
         } catch { signal.throwIfAborted(); }
       }

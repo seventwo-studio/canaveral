@@ -53,7 +53,12 @@ async function probe(store: ProbeStore, context: ColdStoreContext, signal?: Abor
   await cleanup(id);
 }
 
-export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<ColdStore & { close?: () => Promise<void>; settleWrites?: (signal: AbortSignal) => Promise<void> }> {
+export type OpenedColdStore = ColdStore & {
+  close?: () => Promise<void>;
+  settleWrites?: (signal: AbortSignal, prefix: string) => Promise<void>;
+};
+
+export async function openColdStore(config: ColdStoreConfig, context: ColdStoreContext): Promise<OpenedColdStore> {
   try {
     config = parseColdStoreConfig(config);
     context = { ...context };
@@ -68,7 +73,7 @@ export async function openColdStore(config: ColdStoreConfig, context: ColdStoreC
       pending = next.catch(() => {});
       return next;
     };
-    const store = new S3ColdStore(config, preflight);
+    const store = new S3ColdStore(config, context.stateDirectory, preflight);
     return store;
   } catch (error) { throw mapStoreError(error); }
 }

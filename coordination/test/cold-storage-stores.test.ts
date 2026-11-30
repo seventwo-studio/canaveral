@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import fsPromises from "node:fs/promises";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { ClientRequest } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import https, { createServer } from "node:https";
@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
+import { abortColdUpload, archivePrefix } from "../src/cold-storage/archive.ts";
 import { COLD_MANIFEST_BYTES, coldStorageErrors } from "../src/cold-storage/contracts.ts";
 import type { ColdObjectPut, ColdObjectRead, ColdStore, ColdStoreConfig } from "../src/cold-storage/contracts.ts";
 import { s3RequestTarget, signS3Request } from "../src/cold-storage/sigv4.ts";
@@ -160,6 +161,8 @@ async function s3Fixture(t: TestContext, virtual = false) {
     listResponse: (body: string) => body, corruptProbe: false, truncate: "", wrongRange: "", ignoreRange: "",
     lastPut: "", putCount: 0, missingDelete: false, onRead: undefined as ((res: ServerResponse) => void) | undefined,
     onUpload: undefined as ((req: IncomingMessage) => void) | undefined,
+    onPublished: undefined as ((res: ServerResponse) => void) | undefined,
+    deleteCount: 0,
   };
 
   function sendError(res: ServerResponse, status: number, code: string) {
@@ -218,11 +221,13 @@ async function s3Fixture(t: TestContext, virtual = false) {
       assert.equal(req.headers["x-amz-content-sha256"], hash(bytes));
       if (objects.has(key)) return sendError(res, 412, "PreconditionFailed");
       objects.set(key, bytes);
+      if (controls.onPublished) return controls.onPublished(res);
       res.setHeader("Content-Length", "0");
       res.end();
       return;
     }
     if (req.method === "DELETE") {
+      controls.deleteCount++;
       if (controls.missingDelete && !objects.has(key)) return sendError(res, 404, "NoSuchKey");
       objects.delete(key);
       res.writeHead(204).end();
@@ -699,6 +704,52 @@ test("S3 aborts a streaming PUT and reconciles a mismatched declared digest", as
   await assert.rejects(store.put("partial", { ...wrong, body: corrupt }), uncertain);
   assert.equal(objects.get(namespace + "partial")?.toString(), "incorrect");
 });
+
+for (const outcome of ["incomplete body", "late response", "lost response"] as const) {
+  test(`S3 park abort with ${outcome}`, { timeout: 5000 }, async t => {
+    const { store, controls, objects, context, config } = await s3Fixture(t);
+    const binding = { hostId, storeId, machineId: randomUUID(), archiveId: randomUUID(), requestId: randomUUID(),
+      generation: 1, assignmentSha256: hash("assignment") };
+    const prefix = archivePrefix(binding);
+    await store.put(prefix + "first", objectBody("stored"));
+    const writer = new AbortController();
+    const reading = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<ServerResponse>();
+    const continueBody = Promise.withResolvers<void>();
+    const object = objectBody("second");
+    if (outcome === "incomplete body") {
+      controls.onUpload = req => req.once("data", reading.resolve);
+      object.body = (async function* () {
+        yield Buffer.from("second");
+        await continueBody.promise;
+      })();
+    } else controls.onPublished = response.resolve;
+
+    const writing = assert.rejects(store.put(prefix + "second", object, writer.signal), uncertain);
+    let incoming: ServerResponse | undefined;
+    if (outcome === "incomplete body") await reading.promise;
+    else incoming = await response.promise;
+    writer.abort();
+    continueBody.resolve();
+    const settling = store.settleWrites!(t.signal, prefix).then(() => true, () => false);
+    if (outcome === "late response") incoming!.writeHead(200, { "Content-Length": 0 }).end();
+    if (outcome === "lost response") incoming!.destroy();
+    const writesSettled = await settling;
+    await writing;
+    assert.equal(writesSettled, outcome !== "lost response");
+    if (!writesSettled) {
+      const reopened = await openColdStore(config, context);
+      await assert.rejects(reopened.settleWrites!(t.signal, prefix), uncertain);
+      await reopened.settleWrites!(t.signal, archivePrefix({ ...binding, archiveId: randomUUID() }));
+    }
+    const result = await abortColdUpload({ store, binding, writesSettled, pin: null, abortId: randomUUID(),
+      journalDirectory: join(await realpath(context.stateDirectory), "archive"), signal: t.signal });
+    assert.equal(result.uploadDisposition, writesSettled ? "deleted" : "tombstoned");
+    assert.deepEqual((await store.list(prefix)).keys, writesSettled ? [] : [prefix + "first", prefix + "second"]);
+    assert.equal(controls.deleteCount, outcome === "lost response" ? 0 : outcome === "late response" ? 2 : 1);
+    assert.equal(objects.size, writesSettled ? 1 : 3);
+  });
+}
 
 test("directory preflight leaves a journal on failure and cleans probes on rerun", async t => {
   const { store, root, context } = await directoryFixture(t);
