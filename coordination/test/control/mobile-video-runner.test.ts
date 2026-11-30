@@ -277,6 +277,7 @@ test('a queued recording refused after queue delivery never attaches and release
   assert.equal((await f.videoApi.inspect(f.machineId, recording.id)).cleaned, false);
   assert.equal(await f.reservedCpu(), baseline + 1);
   using db = new DatabaseSync(f.controllerConfig.statePath);
+  db.exec('PRAGMA busy_timeout=5000');
   const session = db.prepare('SELECT state,host_attached,journal_state FROM mobile_video_sessions WHERE id=?');
   assert.deepEqual({ ...session.get(recording.id) }, { state: 'disconnected', host_attached: 0, journal_state: null });
   const recovery = object((await f.status()).captureRecovery);
@@ -335,6 +336,7 @@ test('a conflicting journal report cannot advance capture history', { timeout: 1
     assert.equal(recovery.state, 'needs_recovery');
     assert.ok((recovery.issues as RecordValue[]).some(issue => issue.reason === 'Duplicate capture journal entry.'));
     using db = new DatabaseSync(f.controllerConfig.statePath);
+    db.exec('PRAGMA busy_timeout=5000');
     const state = db.prepare('SELECT journal_state FROM mobile_video_sessions WHERE id=?');
     assert.equal(state.get(recording.id)?.journal_state, null);
     duplicate = false;
