@@ -1,8 +1,10 @@
 import test from "node:test";
 import type { TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { watch } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startController } from "../../src/main.ts";
@@ -331,6 +333,42 @@ function watchReceipt(t: TestContext, file: string): () => any {
 async function cleaned(h: Harness, app: string, lease: string): Promise<void> {
   await until(async () => (await h.api("GET", `/v1/leases/${lease}`, undefined, app)).body.cleanup?.state === "complete", "positive cleanup", 90000);
 }
+
+/** Freeze the supervisor and confirm the checkpoint while no sampler thread can change it. */
+async function killAtCheckpoint(pid: number, storage: string, phase: "clean" | "dirty"): Promise<void> {
+  const dirty = join(storage, "lease-tree.dirty"), tree = join(storage, "lease-tree.json");
+  const matches = () => existsSync(tree) && existsSync(dirty) === (phase === "dirty");
+  const psArgs = [...(process.platform === "linux" ? ["-L"] : []), "-o", "stat=", "-p", String(pid)];
+  const stopWatching = new AbortController();
+  const changes = watch(storage, { signal: AbortSignal.any([stopWatching.signal, AbortSignal.timeout(20000)]) });
+  // Subscribe before checking the phase so marker transitions can wake another attempt.
+  const next = () => changes.next().catch(error => ({ done: true, error }));
+  let change = next();
+  try {
+    for (;;) {
+      if (matches()) {
+        process.kill(pid, "SIGSTOP");
+        let killed = false;
+        try {
+          await until(() => execFileSync("/bin/ps", psArgs, { encoding: "utf8" }).trim().split("\n")
+            .every(state => /^T/.test(state.trim())), "kernel acknowledgment of the stopped supervisor");
+          if (matches() && JSON.parse(readFileSync(tree, "utf8")).observed === true) {
+            process.kill(pid, "SIGKILL");
+            killed = true;
+            return;
+          }
+        } finally {
+          if (!killed && alive(pid)) process.kill(pid, "SIGCONT");
+        }
+      }
+      assert.equal((await change).done, false, "checkpoint watch ended");
+      change = next();
+    }
+  } finally {
+    stopWatching.abort();
+    await change;
+  }
+}
 /** No command ever reached the account's default device set, and its simulator is untouched. */
 function defaultSetUntouched(h: Harness): void {
   const outside = h.calls.filter(argv => argv[1] === "simctl" && argv[2] !== "--set" && !["list runtimes --json", "list devicetypes --json"].includes(argv.slice(2).join(" ")));
@@ -634,7 +672,7 @@ test("supervisor loss ends device access at once, fails the lease and holds the 
   assert.equal((await operate(h, a, "tap", { x: 4, y: 4 })).state, "succeeded");
   const taps = h.calls.filter(argv => argv.join(" ").includes("ui tap 4 4")).length;
   // The supervisor is lost abruptly. The simulator and the companion keep running, unsupervised.
-  process.kill(group.supervisorPid, "SIGKILL");
+  await killAtCheckpoint(group.supervisorPid, storage, "clean");
   await until(() => !alive(group.supervisorPid), "supervisor loss");
   assert.ok(booted(device) && groupAlive(group.childPid));
   // Its lifetime lock is free, so the provider refuses device access immediately, whatever the runner believes.
@@ -661,6 +699,42 @@ test("supervisor loss ends device access at once, fails the lease and holds the 
   await cleaned(h, app, a.id);
   assert.equal(existsSync(storage), false);
   assert.deepEqual(await h.reserved(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });
+  defaultSetUntouched(h);
+});
+
+test("supervisor loss during a dirty checkpoint keeps cleanup blocked after the simulator and companion exit", { skip, timeout: 120000 }, async t => {
+  let trackRecovery = false;
+  const probes: number[] = [];
+  const leases: LeaseSupervisorTransport = {
+    ...nativeLeaseSupervisor,
+    async simulatorTree(helperPath, storage, set, udid, recovery) {
+      const result = await nativeLeaseSupervisor.simulatorTree(helperPath, storage, set, udid, recovery);
+      if (trackRecovery && recovery === "probe") {
+        assert.equal(result.tree, "unknown");
+        probes.push(performance.now());
+      }
+      return result;
+    },
+  };
+  const h = await harness(t, 1, { leases }), app = await h.application();
+  const a = await acquire(h, app, 120), group = supervised(h, a.machineId), device = h.simulator(a.machineId)!, storage = h.storage(a.machineId);
+  await killAtCheckpoint(group.supervisorPid, storage, "dirty");
+  await until(() => !alive(group.supervisorPid), "supervisor loss");
+  const blocked = async () => {
+    const lease = (await h.api("GET", `/v1/leases/${a.id}`, undefined, app)).body;
+    return lease.state === "failed" && lease.cleanup.state === "blocked" && lease.members[0].cleanup.reason === "execution_pending";
+  };
+  await until(blocked, "dirty checkpoint blocks cleanup");
+  process.kill(-group.childPid, "SIGKILL");
+  process.kill(device.pid!, "SIGTERM");
+  await until(() => !groupAlive(group.childPid) && !booted(device) && !alive(device.child!), "companion and simulator exit");
+  trackRecovery = true;
+  await until(() => probes.length >= 2 && probes.at(-1)! - probes[0]! >= 5000, "recovery remains unknown across the settling period");
+  assert.ok(await blocked());
+  assert.deepEqual(await h.reserved(), { cpu: 2, memoryMiB: 2048, diskGiB: 8 });
+  assert.ok(existsSync(join(storage, "lease-tree.dirty")) && existsSync(join(storage, "lease-tree.pending")));
+  assert.ok(!existsSync(join(storage, "lease-tree-recovery.json")));
+  assert.ok(!h.calls.some(argv => argv.includes("delete")));
   defaultSetUntouched(h);
 });
 

@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Recorded members beyond this bound make the proof incomplete instead of unbounded.
 pub const MEMBER_LIMIT: usize = 1024;
 const INVENTORY_BYTES: u64 = 64 << 20;
-/// One inventory, however it stalls, returns within this bound.
+/// Process runtime allowed for an inventory, followed by up to 2 s to drain output.
 pub const INVENTORY_LIMIT: Duration = Duration::from_secs(10);
 /// Re-reading one process's start time before a signal returns within this bound.
 const IDENTITY_LIMIT: Duration = Duration::from_secs(2);
@@ -300,7 +300,7 @@ pub fn members<'a>(
 
 /// Members seen while their parents were alive, so a process that outlives the
 /// simulator's `launchd_sim` is still found after it has been reparented.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tree {
     /// The lease's own device directory, `<device set>/<UDID>`.
     pub device: String,
@@ -323,25 +323,53 @@ impl Tree {
     /// started since the last one, and forgets recorded ones that are positively gone.
     /// Returns whether any member is present, and whether the record changed.
     pub fn observe(&mut self, processes: &[Process], excluded: Option<i32>) -> (bool, bool) {
-        let (before, was_observed) = (self.seen.clone(), self.observed);
+        let (before, was_observed, was_truncated) =
+            (self.seen.clone(), self.observed, self.truncated);
         let current = members(processes, &self.device, &self.seen, excluded);
         self.seen.retain(|pid, started| {
             current
                 .iter()
                 .any(|p| p.pid == *pid && &p.started == started)
         });
-        for p in &current {
+        // A stop may have temporarily retained members from overlapping inventories.
+        // Apply the cap only after this fresh inventory has removed departed members.
+        if let Some(&first_excess) = self.seen.keys().nth(MEMBER_LIMIT) {
+            self.seen.split_off(&first_excess);
+            self.truncated = true;
+        }
+        self.remember_members(&current, MEMBER_LIMIT);
+        (
+            !current.is_empty(),
+            before != self.seen || was_observed != self.observed || was_truncated != self.truncated,
+        )
+    }
+
+    /// Merge a possibly overlapping snapshot, keeping members already identified by
+    /// the sampler until a fresh inventory can account for them.
+    /// Returns whether the record changed and whether the identities agree.
+    pub fn remember(&mut self, processes: &[Process], earlier: &Tree) -> (bool, bool) {
+        let before = (self.seen.len(), self.observed, self.truncated);
+        let mut current = members(processes, &self.device, &self.seen, None);
+        current.extend(members(processes, &self.device, &earlier.seen, None));
+        let complete = self.remember_members(&current, usize::MAX);
+        let changed = before != (self.seen.len(), self.observed, self.truncated);
+        (changed, complete)
+    }
+
+    fn remember_members(&mut self, current: &[&Process], limit: usize) -> bool {
+        let mut complete = true;
+        for p in current {
             self.observed |= is_root(&p.command, &self.device);
-            if self.seen.len() >= MEMBER_LIMIT && !self.seen.contains_key(&p.pid) {
+            if let Some(started) = self.seen.get(&p.pid) {
+                // Overlapping snapshots do not establish which identity came last.
+                complete &= started == &p.started;
+            } else if self.seen.len() >= limit {
                 self.truncated = true;
             } else {
                 self.seen.insert(p.pid, p.started.clone());
             }
         }
-        (
-            !current.is_empty(),
-            before != self.seen || was_observed != self.observed,
-        )
+        complete
     }
     /// Every member present in this inventory, with the start time that identifies it.
     pub fn alive(&self, processes: &[Process], excluded: Option<i32>) -> Vec<(i32, String)> {
@@ -560,6 +588,59 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_stop_inventory_keeps_both_sets_of_members() {
+        let root = process(
+            100,
+            1,
+            100,
+            "launchd_sim /s/1/device-set/AB/data/boot.plist",
+        );
+        let parent = process(101, 100, 100, "parent");
+        let mut earlier = Tree::new(DEVICE);
+        earlier.observe(&[root.clone(), parent], None);
+
+        let mut handed_over = earlier.clone();
+        let late = process(103, 100, 100, "late");
+        handed_over.observe(&[root, late.clone()], None);
+        // Only the earlier record can identify this already reparented parent.
+        let orphaned_parent = process(101, 1, 100, "parent");
+        let child = process(102, 101, 100, "child");
+        assert_eq!(
+            handed_over.remember(&[orphaned_parent, child], &earlier),
+            (true, true)
+        );
+        let survivors = [process(102, 1, 100, "child"), Process { ppid: 1, ..late }];
+        assert_eq!(pids(handed_over.alive(&survivors, None)), vec![102, 103]);
+    }
+
+    #[test]
+    fn churn_at_capacity_does_not_truncate_overlapping_inventories() {
+        let mut handed_over = Tree::new(DEVICE);
+        let mut current = vec![process(
+            2,
+            1,
+            2,
+            "launchd_sim /s/1/device-set/AB/data/boot.plist",
+        )];
+        for pid in 10..(10 + (MEMBER_LIMIT - 1) as i32) {
+            current.push(process(pid, 2, 2, "child"));
+        }
+        handed_over.observe(&current, None);
+        let earlier = handed_over.clone();
+
+        // The new member replaces a departing child and is then reparented.
+        let replacement = 10_000;
+        *current.last_mut().unwrap() = process(replacement, 2, 2, "replacement");
+        handed_over.remember(&current, &earlier);
+        current.last_mut().unwrap().ppid = 1;
+        handed_over.observe(&current, None);
+
+        assert!(!handed_over.truncated);
+        assert_eq!(handed_over.seen.len(), MEMBER_LIMIT);
+        assert!(handed_over.seen.contains_key(&replacement));
+    }
+
+    #[test]
     fn more_members_than_the_bound_make_the_record_incomplete() {
         let mut tree = Tree::new(DEVICE);
         let mut processes = vec![process(
@@ -568,10 +649,14 @@ mod tests {
             2,
             "launchd_sim /s/1/device-set/AB/data/boot.plist",
         )];
-        for pid in 0..MEMBER_LIMIT as i32 + 5 {
+        for pid in 0..MEMBER_LIMIT as i32 - 1 {
             processes.push(process(10 + pid, 2, 2, "child"));
         }
-        tree.observe(&processes, None);
+        assert_eq!(tree.observe(&processes, None), (true, true));
+        assert!(!tree.truncated);
+        // Crossing the limit changes the record even when the stored PIDs stay the same.
+        processes.push(process(10 + MEMBER_LIMIT as i32, 2, 2, "child"));
+        assert_eq!(tree.observe(&processes, None), (true, true));
         assert!(tree.truncated);
         assert_eq!(tree.seen.len(), MEMBER_LIMIT);
     }

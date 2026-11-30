@@ -584,10 +584,11 @@ travels on stdin. Its owner is a lease (`leaseId`), or a warm hold (`warmId`) fo
 both, and a record never names both. The supervisor:
 
 - takes an exclusive `flock` on `<storage>/lease-supervisor.lock` before anything else
-  and holds it for its whole life. The descriptor is close-on-exec, so the emulator
-  never inherits it. The kernel releases the lock however the supervisor ends,
-  including SIGKILL. The runner tests it with a non-blocking try-lock
-  (`canaveral-mobile-native lease-status <storage>`), so supervisor liveness never
+  and holds it through shutdown and receipt publication. Close-on-exec closes the
+  descriptor when a helper execs. Normal supervisor teardown unlocks explicitly, so a
+  helper still between fork and exec cannot delay release. After SIGKILL, the lock stays
+  held until the last inherited reference closes. The runner tests it with a non-blocking
+  try-lock (`canaveral-mobile-native lease-status <storage>`), so supervisor liveness never
   depends on a PID that could be reused;
 - validates the request, reads the authorization and samples the clock, all before
   spawning. If anything fails before spawn it exits with the dedicated status 75 and
@@ -613,7 +614,7 @@ both, and a record never names both. The supervisor:
   stop, which cannot return early: an error while waiting counts as "not yet exited"
   and the SIGKILL loop continues;
 - writes `lease-stopped.json` (`groupAbsent: true`) only after the leader is reaped
-  and the whole group is gone, then releases the lock by exiting. It never exits while
+  and the whole group is gone, then releases the lock and exits. It never exits while
   a group member may survive. It refuses a second launch in the same storage, and a
   second supervisor while the first holds the lock.
 
@@ -2103,14 +2104,23 @@ signal cannot be closed, only kept that narrow.
 #### What the supervisor does
 
 - It refuses to start (status 75) unless CoreSimulator reports the device `Shutdown` and no
-  member exists. That also refuses a host whose CoreSimulator does not answer.
+  member exists. Before spawning the companion, it creates and syncs `lease-tree.pending`.
+  If CoreSimulator does not answer or the recovery marker cannot be saved, it refuses to start.
+  If syncing the new marker or starting the companion fails, the supervisor removes the
+  marker it created for that attempt. No boot was issued. If storage prevents that rollback
+  and the marker survives, recovery stays blocked.
 - It records `lease-supervisor.json`, which names the device set and the UDID, and starts a
   sampling thread. That thread takes the inventories: every 250 ms until the device's
   `launchd_sim` has been seen, then every 2 s. It saves the members (PID and start time) in
   `lease-tree.json`, so that a process which outlives `launchd_sim` is still found after it
   has been reparented.
-- The supervision loop only reads what the sampling thread last recorded. An inventory is
-  bounded at 10 s, and even a stalled one cannot delay the deadline, fence and signal check.
+- The sampler detects and publishes the first sighting of `launchd_sim` under the snapshot
+  lock. If a sighting is being processed at the end of the startup window, the watch defers
+  that decision and continues checking the deadline, fence and signals. Inventory and tree
+  saves run outside the snapshot lock. The inventory command has a 10 s runtime budget and
+  up to 2 s more for output to drain after it exits.
+  A later inventory can trigger teardown because `launchd_sim` disappeared only after its
+  tree changes are saved.
 - Only then does it boot the simulator, with `simctl --set <device set> boot <udid>`. The boot
   may take up to 120 s and the deadline is checked throughout. `simctl` output goes to
   `simulator.log`. The runner never boots a leased simulator and never uses `bootstatus -b`.
@@ -2118,16 +2128,29 @@ signal cannot be closed, only kept that narrow.
   elsewhere, the clock fails, it receives SIGTERM, the companion exits, the boot is refused or
   times out, or the device's `launchd_sim` disappears on its own. It also stops, with reason
   `unobserved`, when CoreSimulator accepted the boot but the device's `launchd_sim` never
-  appeared in the process table within 30 s: a simulator whose stop could not be proven does
-  not keep running.
+  appeared in the process table within 30 s. Failure to start the sampler ends the lease
+  immediately with reason `inventory`. A failed inventory makes no progress and sampling
+  continues. After 15 s without a completed sample, the supervisor stops with reason
+  `inventory-stale`. The 15 s budget is an unmeasured fail-closed threshold. A tree save
+  failure ends the lease with reason `record`.
 
 #### The stop
 
-1. It writes `lease-fenced.json`. Device commands are refused from here on.
+1. It tells the sampler to finish its current inventory and attempts to write
+   `lease-fenced.json` in the background. Once the fence file appears, the runner refuses
+   device commands. The supervisor can publish the stop receipt while that write is pending.
 2. It stops the companion's process group (SIGTERM, 5 s, SIGKILL) and waits until the group is gone.
-3. It then repeats the following, every 500 ms, and **does not return on absence of evidence**:
-   - it takes an inventory and records every member in it, including any that a member started
-     during the stop;
+   That stop proceeds even if the fence write or sampler is blocked.
+3. It allows up to 500 ms to acquire the in-memory tree snapshot lock and continues teardown
+   if that budget expires. It takes an inventory and checks CoreSimulator. Unless the device
+   is already `Shutdown` or absent, it takes another inventory and requests shutdown before
+   waiting for the sampler.
+   It then waits up to 10 s for the handoff and adds members from those inventories to the handed-over
+   record. If the evidence is incomplete, it uses the available members for cleanup and keeps
+   the stop unproven.
+4. It then repeats the following, every 500 ms, and waits for positive shutdown evidence:
+   - it takes an inventory and tracks every member in memory, including any that a member
+     started during the stop;
    - it reads the device's state from CoreSimulator;
    - while that state is anything but `Shutdown` or absent, it asks for
      `simctl --set <device set> shutdown <udid>` (at most 30 s), and asks again every 5 s;
@@ -2138,7 +2161,8 @@ signal cannot be closed, only kept that narrow.
    - the stop is proven only when CoreSimulator reports the device `Shutdown` (or absent) and
      no member is present, in every sample of a 5 s settling period of at least five
      consecutive samples. Any other sample starts the period again.
-4. It writes `lease-stopped.json`, then releases the lock by exiting. Beside `groupAbsent` the
+5. It saves the final tree record before clearing the recovery marker if the stop is proven.
+   It writes `lease-stopped.json`, then releases the lock and exits. Beside `groupAbsent` the
    receipt carries `deviceState`, `settledSeconds`, `treeAbsent`, `treeObserved`, `treeForced`,
    `bootStatus` and `shutdownStatus`.
 
@@ -2148,14 +2172,28 @@ and that completes later is therefore shut down by the same supervisor. The sett
 covers the moment after its `simctl` client was killed in which CoreSimulator may already hold
 the boot request while still reporting `Shutdown`.
 
-`treeAbsent` is true only when the settling period completed, the tree record lost no member
-(more than 1,024 alive at once marks it `truncated`), and one of these holds:
+The read-only status command reports the tree as unknown while `lease-tree.pending` exists.
+The marker stays in place from before boot until teardown establishes and commits a positive
+stop proof.
+If a teardown inventory fails, the snapshot lock times out, the sampler's handoff fails or
+the final tree cannot be saved, the marker remains and the receipt reports `treeAbsent: false`.
+The sampler syncs a separate `lease-tree.dirty` marker before inventory and removes it
+after committing the sample. Recovery cannot use a checkpoint with a surviving dirty marker.
+
+`treeAbsent` is true only when the sampler accounted for any in-flight inventory, the settling
+period completed, the tree was saved, the record lost no member, and one of these holds:
 
 - the device's `launchd_sim` was observed at some point (`treeObserved`), so its absence means
   something; or
 - the boot command was never sent or returned a definite failure, and CoreSimulator
   gave no indication that the device left `Shutdown`. If the boot was interrupted,
   timed out or lost its exit status, cleanup requires an observed tree.
+
+The retained tree is limited to 1,024 members. The supervisor can temporarily hold more while
+combining the sampler handoff with the teardown inventories. It reconciles that overlap against
+a fresh inventory before applying the limit. Departed members do not count toward the limit.
+If a reconciled inventory still exceeds 1,024 live members, the record is marked `truncated`
+and the stop remains unproven.
 
 A simulator that CoreSimulator booted but whose `launchd_sim` was never seen gets
 `treeAbsent: false` and `treeObserved: false`. The premise that the tree is visible in the
@@ -2174,12 +2212,23 @@ When the receipt was written, on this host and among the processes this macOS ac
 
 #### What it does not establish
 
-- **A process that a member started and that outlived it unrecorded.** A member can start a
-  child and exit, or the child's parent can exit, between two samples. The child then names
-  nothing, descends from nothing and is not found. The target sampling intervals are 250 ms before the tree is first observed, 2 s
-  during the lease and 500 ms between graceful stop passes. Process inventory
-  and CoreSimulator calls can extend the gap between stop samples. It exists for the whole lease, not only at its end. The forced path closes it
-  by stopping members before killing them; the graceful path cannot.
+- **Supervisor loss during a checkpoint.** A supervisor that dies with `lease-tree.dirty`
+  present leaves cleanup blocked until operator recovery. The marker covers each inventory
+  and its save, from before collection until the checkpoint is committed.
+
+- **Descendants missed between inventories.** Later inventories cannot identify a descendant
+  created and reparented between samples if its executable is outside the device directory and
+  it no longer descends from a known member. The target intervals are 250 ms before first
+  observing the tree, 2 s during the lease and 500 ms between graceful stop passes. Inventory
+  and CoreSimulator calls can extend those gaps. Freezing known members before killing them
+  prevents further forks from those processes.
+- **Deadline enforcement during a storage stall.** The companion starts before the supervisor
+  synchronously saves its launch record. The watch also reads authorization synchronously.
+  A storage stall at either point can delay deadline enforcement.
+- **Runner admission after an early stop.** If the fence write fails or stalls while the lease
+  authorization is still valid, the runner can continue to admit direct `simctl` operations
+  until the authorization expires or the stop receipt appears. The companion is stopped and
+  simulator shutdown proceeds during that window.
 - **Work handed to the host outside the tree**: a launchd job the simulated code registered, a
   host service that launchd started on its behalf, a file it wrote outside the device set, or
   anything it did to another process of the same account.
@@ -2206,6 +2255,16 @@ Positive evidence only. An unanswered question is a negative answer.
   record or by the runner since, unless no supervisor record exists, in which case no boot was
   ever issued. And the device must be `Shutdown` or gone with no member present in every
   check of a 5 s settling period (at least three checks, at most one a second).
+  When `lease-tree.pending` survives, the runner first fences authorization. The helper takes
+  the free supervisor lock and checks the saved tree against the launch identity and boot session.
+  It must see both the original scoped companion and the simulator root live to establish
+  that the supervisor was lost before destructive teardown. It commits newly found members
+  and records that observation. Later checks use the saved members and fresh inventories.
+  After the runner records the settling proof, the helper checks it, verifies companion-group
+  absence and takes one more inventory before clearing the pending marker.
+  A dirty, missing, truncated or mismatched tree, or a lost supervisor whose companion or
+  root disappeared before recovery observed them, leaves cleanup blocked. Recovery shares
+  the ordinary limits on descendants that escape between inventories.
 - **A launch that never reached a supervisor.** CoreSimulator must report every simulator in
   the lease's device set `Shutdown`.
 
@@ -2334,26 +2393,29 @@ Recovery after supervisor loss:
    `"supervisor": "free"`, so no supervisor is running.
 2. Read `<storage>/<machine>/lease-supervisor.json`. It names the device set and UDID
    (`simulator`) and the companion's `childPid`, which is also its process group ID.
-3. Shut the lease's own simulator down in its own device set:
-   `xcrun simctl --set <device set> shutdown <udid>`. Never run this without `--set`.
+3. If `lease-tree.pending` exists, allow the runner to record `lease-tree-recovery.json`
+   while the companion and root are still present. The marker alone cannot identify which
+   process evidence may have been lost.
 4. Confirm that the companion's command line names `--device-set-path <device set>`, then stop
    that process group.
-5. Check `canaveral-mobile-native lease-simulator-status <storage>/<machine> <device set> <udid>`.
-   Once it answers `"tree": "absent"` with `"observed": true`, and CoreSimulator lists the
-   simulator as `Shutdown`, the runner's settling period starts. After it, the next retry
-   deletes the simulator, removes storage, erases credentials and reports completion.
+5. Shut the lease's own simulator down in its own device set:
+   `xcrun simctl --set <device set> shutdown <udid>`. The runner verifies process absence
+   and CoreSimulator state across the settling period. After positive proof it clears the
+   pending marker, deletes the simulator, removes storage, erases credentials and reports
+   completion.
 
-**A supervisor that does not exit.** While its lock is held after a fence, the supervisor is
-still enforcing: it is waiting for CoreSimulator to report the device `Shutdown`. Check
-`simulator.log` and `xcrun simctl --set <device set> list devices`. Do not kill the supervisor
-to unblock cleanup; shut the simulator down in its own device set and it finishes by itself.
+**A supervisor that does not exit.** While its lock is held after a fence, the supervisor can
+still be stopping the device or saving the result. Check `simulator.log` and
+`xcrun simctl --set <device set> list devices`. If the device is still running, shut it down
+in its own device set and let the supervisor finish. Keep the supervisor running so it can
+complete the stop proof.
 
 **A tree that was never observed.** A receipt with `treeObserved: false` and `treeAbsent: false`,
-or a lost supervisor whose `lease-simulator-status` shows `"observed": false`, has no automatic
-recovery. It means that the device's `launchd_sim` never appeared in the process table in the
-assumed form, so the runner cannot tell a stopped simulator from an invisible one. The
-reservations stay held. This is the outcome to expect if the process-table premise does not
-hold on a real host, and it is the first thing a native trial has to settle.
+or an absent tree with `"observed": false` after a lost supervisor and a possible boot, blocks
+automatic recovery. The runner cannot tell a stopped simulator from an invisible one, so the
+reservations stay held. A status of `"tree": "unknown"` also blocks automatic recovery. That
+can mean the pending marker remained after a crash or incomplete teardown, even when the
+supervisor saw the root while it ran.
 
 A reused PID that still shows as present keeps cleanup blocked. Wait for it to disappear;
 never signal an unidentified process to unblock cleanup.
@@ -2397,7 +2459,9 @@ real supervisor loop. They cover a graceful shutdown with its settling period, a
 that outlives its parent, a shutdown command that fails (with a bystander that only mentions
 the device left alone), a simulator that stops by itself, a refused boot, an interrupted boot
 that completes late, a device that stays `Booting` longer than the settling period, a booted
-simulator whose tree is never observed, a stalled inventory that does not delay the fence,
+simulator whose tree is never observed, an inventory or tree save stalled across a fence,
+a first tree save stalled across the startup cutoff after the watch read an empty snapshot,
+a root disappearance whose tree save stalls before a supervisor crash,
 a foreign, occupied or unreported device refused before anything spawns, a command killed at
 its limit with its pipe still open, and a signal refused for a PID with another start time.
 
