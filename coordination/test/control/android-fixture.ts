@@ -223,7 +223,7 @@ export function transport(paths: { sdk: string; registry: string; events: string
       if (args.join(" ") === "shell getprop sys.boot_completed") return ok(Date.now() >= device.bootedAt ? "1" : "");
       if (args.join(" ") === "shell pm path android") return ok("package:/system/framework/framework-res.apk");
       if (args.join(" ") === "shell getprop ro.debuggable") return ok(fixture.guest === "debuggable" ? "1" : "0");
-      if (args.join(" ") === "exec-out screencap -p") return ok(PNG);
+      if (args.join(" ") === "exec-out screencap -p") return ok(fixture.screenshot ?? PNG);
       if (media && args[0] === "shell" && args[1] === "pm" && args[2] === "install-create") return ok("Success: created install session [77]");
       if (media && args[0] === "shell" && args[1] === "pm" && args[2] === "install-commit") { media.commits++; return ok("Success"); }
       if (media && args[0] === "shell" && args[1] === "pm" && args[2] === "install-abandon") return ok("Success");
@@ -261,6 +261,7 @@ export function transport(paths: { sdk: string; registry: string; events: string
   };
 }
 export interface HarnessOptions {
+  screenshot?: Buffer;
   guest?: "isolated" | "leaky" | "debuggable"; leases?: LeaseSupervisorTransport;
   /** Host capacity beyond the emulators, for recording and upload reservations. */
   extra?: { cpu?: number; memoryMiB?: number; diskGiB?: number };

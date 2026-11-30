@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -88,9 +88,11 @@ test("receipt read refuses symlinked directories, linked files and unsafe modes"
 test("Apple probes OS, signature, entitlement and the existing runner check", async () => {
   const runner = "/opt/canaveral/CanaveralVMRunner";
   const config = { runtimes: { apple: { runner } } };
+  const tools = new Set<string>();
   const env: Partial<Environment> = {
     platform: "darwin", arch: "arm64", lstat: () => ({ isCharacterDevice: () => false }),
     run: async argv => {
+      if (argv[0] !== runner) tools.add(argv[0]!);
       if (argv[0] === "/usr/bin/sw_vers") return { stdout: "26.1", exit: 0 };
       if (argv.includes("--entitlements")) return { stdout: "<key>com.apple.security.virtualization</key><true/>", exit: 0 };
       if (argv[0] === runner) assert.deepEqual(argv, [runner, "check"]);
@@ -98,6 +100,9 @@ test("Apple probes OS, signature, entitlement and the existing runner check", as
     },
   };
   assert.equal((await runtimeInventory(config, env))[0]?.state, "verified");
+  // macOS ships test(1) in /bin only; a probe of /usr/bin/test reports the runner as unknown.
+  assert.deepEqual([...tools].sort(), ["/bin/test", "/usr/bin/codesign", "/usr/bin/sw_vers"]);
+  if (process.platform === "darwin") for (const tool of tools) assert.ok(existsSync(tool), `${tool} is missing on this Mac`);
   const failed = await runtimeInventory(config, { ...env, run: async () => ({ stdout: "26.0", exit: 0 }) });
   assert.equal(failed[0]?.state, "failed");
   assert.equal(failed[0]?.blocker?.code, "apple_entitlement_missing");

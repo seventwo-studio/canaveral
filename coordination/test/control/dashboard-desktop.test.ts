@@ -8,9 +8,8 @@ import { CliClient } from '../../src/account-cli.ts';
 import { startController } from '../../src/main.ts';
 import { startDashboard } from '../../src/dashboard.ts';
 import { HostRunner } from '../../src/host.ts';
-import type { HostConfig } from '../../src/host.ts';
+import { desktopFixture } from './desktop-fixture.ts';
 import { MAX_RFB_MESSAGES_PER_FRAME } from '../../src/guest/display.ts';
-import type { DisplayConnection } from '../../src/guest/display.ts';
 import type { RecordValue } from '../../src/runtime-process.ts';
 import { AndroidProvider } from '../../src/providers/android.ts';
 import { IosProvider } from '../../src/providers/ios.ts';
@@ -56,34 +55,6 @@ async function eventually(predicate: () => boolean | Promise<boolean>, what: str
   assert.ok(await predicate(), what);
 }
 
-/** A private RFB 3.8 peer standing in for the guest's VNC server; it records applied input. */
-class FixtureDisplay implements DisplayConnection {
-  private output: Buffer[] = [Buffer.from('RFB 003.008\n')];
-  private stage = 0;
-  closed = false;
-  readonly input: Buffer[] = [];
-  constructor(readonly displays: FixtureDisplay[]) { displays.push(this); }
-  async read(maximum: number): Promise<Uint8Array | null> {
-    if (this.closed) return Buffer.alloc(0);
-    const next = this.output.shift();
-    if (!next) { await new Promise(resolve => setTimeout(resolve, 10)); return null; }
-    if (next.length > maximum) { this.output.unshift(next.subarray(maximum)); return next.subarray(0, maximum); }
-    return next;
-  }
-  async write(data: Uint8Array): Promise<void> {
-    if (this.closed) throw new Error('fixture display closed');
-    if (this.stage === 0) this.output.push(Buffer.from([1, 1]));
-    else if (this.stage === 1) this.output.push(Buffer.alloc(4));
-    else if (this.stage === 2) { const header = Buffer.alloc(24); header.writeUInt16BE(1440, 0); header.writeUInt16BE(900, 2); this.output.push(header); }
-    else this.input.push(Buffer.from(data));
-    this.stage++;
-  }
-  close(): void { this.closed = true; }
-  keys(): number { return this.input.filter(frame => frame[0] === 4).length; }
-  /** Key events whose keysym falls in [low, high]; reset frames for held keys use other keysyms. */
-  keysIn(low: number, high: number): number { return this.input.filter(frame => frame[0] === 4 && frame.readUInt32BE(4) >= low && frame.readUInt32BE(4) <= high).length; }
-}
-
 /** Browser side of the RFB handshake through the relay, ending view-only. */
 async function handshake(viewer: Viewer, width = 1440, relayed = true): Promise<void> {
   if (relayed) {
@@ -110,17 +81,10 @@ test('a standalone dashboard relays an owner desktop through the controller to i
   // No connectors: the deployed shape, separate from the controller and every host.
   const dashboard = await startDashboard({ orchestratorUrl: origin, listen: { host: '127.0.0.1', port: 0 }, reauthorizeMs: 100 });
   const home = `http://127.0.0.1:${dashboard.address.port}`, ws = home.replace('http:', 'ws:');
-  const displays: FixtureDisplay[] = [];
-  const image: RecordValue = { id: 'desktop-fixture', revision: '1', os: 'linux', arch: 'amd64', mode: 'desktop', minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 }, image: '/private/local/desktop.img' };
-  const config: HostConfig = { url: origin, stateDir: join(root, 'runner'), enrollmentToken: enrollment, name: 'desktop-runner', provider: 'libvirt',
-    storage: join(root, 'disks'), templates: [image], capacity: { cpu: 4, memoryMiB: 8192, diskGiB: 64 }, pollIntervalSeconds: .25 };
-  const clock = { suspendAware: true, now: () => performance.now() / 1000, wall: () => Date.now() / 1000 };
-  const runner = new HostRunner(config, { clock, providerFactory: () => ({ kind: 'libvirt', check: async () => ({}), reconcile: async (m: RecordValue) => ({ state: m.desired }),
-    desktop: async () => new FixtureDisplay(displays) }) });
-  let pumping = true;
-  const pump = (async () => { while (pumping) { try { await runner.poll(); await runner.step(); } catch { /* the next round retries */ } await new Promise(resolve => setTimeout(resolve, 50)); } })();
-  t.after(async () => { pumping = false; await pump; await runner.close(); await dashboard.close(); await controller.close(); rmSync(root, { recursive: true, force: true }); });
-  await runner.initializeProviders(); await runner.connect(); await runner.checkEnvironment();
+  let closeDesktop: (() => Promise<void>) | undefined;
+  t.after(async () => { await closeDesktop?.(); await dashboard.close(); await controller.close(); rmSync(root, { recursive: true, force: true }); });
+  const { displays, image, close } = await desktopFixture(origin, root, enrollment);
+  closeDesktop = close;
 
   const password = randomBytes(24).toString('hex');
   const manager = new CliClient(origin, String((await new CliClient(origin, admin).request('POST', '/v1/auth/setup', { username: 'admin', password })).token));

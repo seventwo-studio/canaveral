@@ -1,5 +1,7 @@
 # Operator-only Apple Linux acceptance
 
+Attach the [deployment smoke check](../../docs/self-hosting.md#smoke-test-a-deployment) JSON record from a native run as evidence.
+
 ST-534's native harness is `run.ts`. It is outside the build/test globs and refuses CI or a missing explicit authorization environment variable. It uses the production controller, runner identity client, Rust satellite and signed helper. It never uses a fixture clock, fake helper or simulated filesystem builder. No service is installed.
 
 Build coordination and the Rust binaries first. Build/sign the production helper using `script/build_apple_runner.sh` with the operator's full Xcode environment and stable Apple Development identity. Install it privately without write bits, as required by satellite preflight. Do not put signing identities or local account details in a committed configuration.
