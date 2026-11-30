@@ -87,6 +87,9 @@ const FAST_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 /// Allow one full inventory, its interval, and time to publish the result.
 const SAMPLE_STALE: Duration = Duration::from_secs(15);
+/// Teardown can briefly wait for an in-memory publication before proceeding unproven.
+const TREE_SNAPSHOT_LIMIT: Duration = Duration::from_millis(500);
+const TREE_SNAPSHOT_POLL: Duration = Duration::from_millis(10);
 /// Inventories taken to stop every member before the kill, in one forced pass.
 const FREEZE_PASSES: usize = 8;
 /// Exit status that proves no emulator was spawned. Any other status is not that proof.
@@ -540,7 +543,7 @@ struct Sampled {
     root_disappeared: bool,
     /// The device's own `launchd_sim` was observed, even if that first save is pending.
     observed: bool,
-    /// A sampler error ends the lease.
+    /// A tree persistence error ends the lease.
     failure: Option<&'static str>,
 }
 
@@ -775,39 +778,36 @@ impl Simulator {
         std::thread::Builder::new().spawn(move || {
             let mut complete = true;
             while !halted.load(Ordering::SeqCst) {
-                let Ok(processes) = inventory() else {
-                    sampled
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .failure = Some("inventory");
-                    complete = false;
-                    break;
-                };
-                let observed = if record.tree.observed {
-                    record.observe(&processes);
-                    true
-                } else {
-                    let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                    sampled.observed = record.detect_first_sighting(&processes, &dir);
-                    sampled.observed
-                };
-                let latest = record.clone();
-                *tree.lock().unwrap_or_else(PoisonError::into_inner) = latest;
-                let rooted = processes
-                    .iter()
-                    .any(|p| !p.zombie && is_root(&p.command, &record.tree.device));
-                let saved = record.persist(&dir, &identity);
-                tree.lock().unwrap_or_else(PoisonError::into_inner).dirty = record.dirty;
-                {
-                    let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !saved {
-                        sampled.failure = Some("record");
-                        break;
+                if let Ok(processes) = inventory() {
+                    complete = true;
+                    let observed = if record.tree.observed {
+                        record.observe(&processes);
+                        true
+                    } else {
+                        let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
+                        sampled.observed = record.detect_first_sighting(&processes, &dir);
+                        sampled.observed
+                    };
+                    let latest = record.clone();
+                    *tree.lock().unwrap_or_else(PoisonError::into_inner) = latest;
+                    let rooted = processes
+                        .iter()
+                        .any(|p| !p.zombie && is_root(&p.command, &record.tree.device));
+                    let saved = record.persist(&dir, &identity);
+                    tree.lock().unwrap_or_else(PoisonError::into_inner).dirty = record.dirty;
+                    {
+                        let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
+                        if !saved {
+                            sampled.failure = Some("record");
+                            break;
+                        }
+                        sampled.progress = Some(Instant::now());
+                        sampled.root_disappeared = observed && !rooted;
                     }
-                    sampled.progress = Some(Instant::now());
-                    sampled.root_disappeared = observed && !rooted;
+                } else {
+                    complete = false;
                 }
-                let pause = if observed {
+                let pause = if record.tree.observed {
                     SAMPLE_INTERVAL
                 } else {
                     FAST_SAMPLE_INTERVAL
@@ -836,7 +836,7 @@ impl Simulator {
             }
         }
         if last_progress.elapsed() >= SAMPLE_STALE {
-            return Err("inventory");
+            return Err("inventory-stale");
         }
         Ok(sampled)
     }
@@ -854,19 +854,27 @@ impl Simulator {
     }
 
     fn tree_snapshot(&self) -> (RecordedTree, bool) {
-        let locked = match self.tree.try_lock() {
-            Ok(tree) => Ok(tree),
-            Err(TryLockError::Poisoned(tree)) => Err(tree),
-            Err(TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                tests::snapshot_contended(&self.cwd);
-                // Publication holds this lock only for an in-memory update.
-                self.tree.lock()
+        let deadline = Instant::now() + TREE_SNAPSHOT_LIMIT;
+        loop {
+            match self.tree.try_lock() {
+                Ok(tree) => return (tree.clone(), true),
+                Err(TryLockError::Poisoned(tree)) => return (tree.into_inner().clone(), false),
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    tests::snapshot_contended(&self.cwd);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return (
+                            RecordedTree {
+                                tree: Tree::new(&format!("{}/{}", self.set, self.udid)),
+                                dirty: false,
+                            },
+                            false,
+                        );
+                    }
+                    std::thread::sleep(remaining.min(TREE_SNAPSHOT_POLL));
+                }
             }
-        };
-        match locked {
-            Ok(tree) => (tree.clone(), true),
-            Err(tree) => (tree.into_inner().clone(), false),
         }
     }
 
@@ -906,10 +914,11 @@ impl Simulator {
     /// inventory and its signal: a stopped process cannot fork. It repeats until an inventory
     /// shows no member that is not already stopped, then kills them. Every signal is sent
     /// only after that PID's start time was re-read immediately before it.
-    fn force(&self, tree: &mut RecordedTree) {
+    fn force(&self, tree: &mut RecordedTree, complete: &mut bool) {
         let mut frozen: BTreeMap<i32, String> = BTreeMap::new();
         for _ in 0..FREEZE_PASSES {
             let Ok(processes) = (self.inventory)() else {
+                *complete = false;
                 break;
             };
             tree.observe(&processes);
@@ -966,7 +975,8 @@ impl Simulator {
             retried = asked;
         }
         let (mut recorded, mut complete) = self.stop_record(handoff);
-        complete &= snapshot_available && (down || before_shutdown.is_some());
+        complete &=
+            snapshot_available && before_state.is_some() && (down || before_shutdown.is_some());
         for processes in [before_state, before_shutdown].into_iter().flatten() {
             let (changed, identities_agree) = recorded.tree.remember(&processes, &earlier.tree);
             complete &= identities_agree;
@@ -979,6 +989,7 @@ impl Simulator {
                 recorded.observe(&processes);
                 recorded.tree.alive(&processes, None)
             });
+            complete &= alive.is_some();
             let state = self.state();
             let down = matches!(state.as_deref(), Some("Shutdown" | "absent"));
             self.expected |= state.is_some() && !down;
@@ -987,6 +998,8 @@ impl Simulator {
                 // Record its tree before shutdown can remove the parent.
                 if let Ok(processes) = (self.inventory)() {
                     recorded.observe(&processes);
+                } else {
+                    complete = false;
                 }
                 let result = self.run(&["shutdown", &udid], SHUTDOWN_LIMIT, 0, || None);
                 shutdown = result.ok().and_then(|(status, _)| status);
@@ -996,7 +1009,7 @@ impl Simulator {
             let quiet = alive.as_ref().is_some_and(Vec::is_empty);
             if alive.is_some() && !quiet && asked.unwrap_or(began).elapsed() >= TREE_GRACE {
                 forced = true;
-                self.force(&mut recorded);
+                self.force(&mut recorded, &mut complete);
             }
             // `down` and `quiet` were read before any shutdown or kill of this pass, so a
             // pass that had to act never counts towards the settling period.
@@ -2613,6 +2626,39 @@ esac
     }
 
     #[test]
+    fn a_stalled_teardown_snapshot_allows_shutdown_but_leaves_the_receipt_unproven() {
+        let stand = simulated(
+            "stalled-teardown",
+            IOS_BOOT,
+            &format!("touch shutdown-requested; {GRACEFUL}"),
+        );
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let tree = Arc::clone(&sim.tree);
+        sim.handoff_limit = Duration::ZERO;
+        let group_gone = pause_after_group_stop(sim);
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        wait_for_recorded_tree(&stand);
+        request(&stand.dir, 5000.0, true);
+        let resume = await_group_stop(&stand, group_gone);
+        let publishing = tree.lock().unwrap();
+        resume.send(()).unwrap();
+        until("shutdown during the stalled tree snapshot", 10, || {
+            stand.dir.join("shutdown-requested").exists()
+        });
+        until("the receipt while the snapshot remains stalled", 10, || {
+            stand.dir.join(STOPPED).exists()
+        });
+        let stopped = stand.stopped();
+        assert_eq!(stopped["deviceState"], "Shutdown");
+        assert_eq!(stopped["treeAbsent"], false);
+        assert_eq!(stand.status()["tree"], "unknown");
+        drop(publishing);
+        assert_eq!(worker.join().unwrap(), 0);
+        stand.remove();
+    }
+
+    #[test]
     fn a_failed_recovery_hold_refuses_launch_before_spawn() {
         let stand = simulated("marker-preflight", "touch boot-ran", GRACEFUL);
         let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
@@ -2689,18 +2735,21 @@ esac
     }
 
     #[test]
-    fn a_failed_inventory_revokes_access_even_when_fence_and_marker_writes_fail() {
+    fn repeated_inventory_errors_revoke_access_when_progress_expires() {
         let stand = simulated("failed-inventory", ":", GRACEFUL);
         let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
         let sim = prepared.simulator.as_mut().unwrap();
         let group_gone = pause_after_group_stop(sim);
         let fail = Arc::new(AtomicBool::new(false));
+        let sampled = Arc::clone(&sim.sampled);
+        let (failed, errors) = mpsc::channel();
         sim.inventory = {
             let fail = Arc::clone(&fail);
             let supervisor = OnceLock::new();
             Arc::new(move || {
                 let current = std::thread::current().id();
                 if supervisor.get_or_init(|| current) != &current && fail.load(Ordering::SeqCst) {
+                    let _ = failed.send(());
                     return Err("Fixture inventory failed".into());
                 }
                 Ok(Vec::new())
@@ -2712,6 +2761,9 @@ esac
         }));
         let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
         watching.recv_timeout(WATCHDOG).unwrap();
+        until("the sampler's initial progress", 10, || {
+            sampled.lock().unwrap().progress.is_some()
+        });
         MARKER_WRITES_BLOCKED
             .lock()
             .unwrap()
@@ -2723,12 +2775,91 @@ esac
         )
         .unwrap();
         fail.store(true, Ordering::SeqCst);
+        errors.recv_timeout(WATCHDOG).unwrap();
+        errors.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(status(&stand.path).unwrap(), "held");
+        assert!(!stand.dir.join(STOPPED).exists());
+        let mut snapshot = sampled.lock().unwrap();
+        assert!(snapshot.failure.is_none());
+        assert!(snapshot
+            .progress
+            .is_some_and(|progress| progress.elapsed() < SAMPLE_STALE));
+        snapshot.progress = Some(Instant::now() - SAMPLE_STALE);
+        drop(snapshot);
         await_group_stop(&stand, group_gone).send(()).unwrap();
         assert_eq!(worker.join().unwrap(), 0);
         MARKER_WRITES_BLOCKED.lock().unwrap().remove(&stand.dir);
         assert!(!stand.dir.join(FENCED).exists());
-        assert_eq!(stand.stopped()["reason"], "inventory");
+        assert_eq!(stand.stopped()["reason"], "inventory-stale");
         assert_eq!(stand.stopped()["treeAbsent"], false);
+        assert_eq!(stand.status()["tree"], "unknown");
+        stand.remove();
+    }
+
+    #[test]
+    fn a_single_inventory_error_allows_the_next_sample_to_keep_the_lease_live() {
+        let stand = simulated("transient-inventory", ":", GRACEFUL);
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let group_gone = pause_after_group_stop(sim);
+        let sample_count = Arc::new(AtomicUsize::new(0));
+        sim.inventory = {
+            let supervisor = OnceLock::new();
+            let sample_count = Arc::clone(&sample_count);
+            let root = fixture_tree(&stand, 1);
+            Arc::new(move || {
+                let current = std::thread::current().id();
+                if supervisor.get_or_init(|| current) == &current {
+                    return Ok(Vec::new());
+                }
+                if sample_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err("Fixture transient inventory error".into());
+                }
+                Ok(root.clone())
+            })
+        };
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        wait_for_recorded_tree(&stand);
+        assert!(sample_count.load(Ordering::SeqCst) >= 2);
+        assert!(!stand.dir.join(FENCED).exists());
+        request(&stand.dir, 5000.0, true);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
+        assert_eq!(stand.stopped()["reason"], "fenced");
+        assert_eq!(stand.stopped()["treeAbsent"], true);
+        stand.remove();
+    }
+
+    #[test]
+    fn a_failed_teardown_inventory_leaves_the_receipt_unproven() {
+        let stand = simulated("failed-teardown-inventory", ":", GRACEFUL);
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let sim = prepared.simulator.as_mut().unwrap();
+        let group_gone = pause_after_group_stop(sim);
+        sim.inventory = {
+            let supervisor = OnceLock::new();
+            let supervisor_calls = AtomicUsize::new(0);
+            let root = fixture_tree(&stand, 1);
+            Arc::new(move || {
+                let current = std::thread::current().id();
+                if supervisor.get_or_init(|| current) != &current {
+                    return Ok(root.clone());
+                }
+                if supervisor_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Err("Fixture teardown inventory failed".into());
+                }
+                Ok(Vec::new())
+            })
+        };
+        let worker = std::thread::spawn(move || run(prepared, clock, |_| {}));
+        wait_for_recorded_tree(&stand);
+        request(&stand.dir, 5000.0, true);
+        await_group_stop(&stand, group_gone).send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), 0);
+        let stopped = stand.stopped();
+        assert_eq!(stopped["reason"], "fenced");
+        assert_eq!(stopped["treeObserved"], true);
+        assert_eq!(stopped["treeAbsent"], false);
         assert_eq!(stand.status()["tree"], "unknown");
         stand.remove();
     }
@@ -2783,7 +2914,7 @@ esac
         assert!(!stand.dir.join(STOPPED).exists());
         release.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), 0);
-        assert_eq!(stand.stopped()["reason"], "inventory");
+        assert_eq!(stand.stopped()["reason"], "inventory-stale");
         assert_eq!(stand.stopped()["treeAbsent"], true);
         stand.remove();
     }

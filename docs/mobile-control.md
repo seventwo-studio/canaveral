@@ -2127,9 +2127,11 @@ signal cannot be closed, only kept that narrow.
   elsewhere, the clock fails, it receives SIGTERM, the companion exits, the boot is refused or
   times out, or the device's `launchd_sim` disappears on its own. It also stops, with reason
   `unobserved`, when CoreSimulator accepted the boot but the device's `launchd_sim` never
-  appeared in the process table within 30 s. Sampler startup or inventory failure, or 15 s
-  without a completed sample, ends the lease with reason `inventory`. The 15 s budget is
-  an unmeasured fail-closed threshold. A tree save failure ends the lease with reason `record`.
+  appeared in the process table within 30 s. Failure to start the sampler ends the lease
+  immediately with reason `inventory`. A failed inventory makes no progress and sampling
+  continues. After 15 s without a completed sample, the supervisor stops with reason
+  `inventory-stale`. The 15 s budget is an unmeasured fail-closed threshold. A tree save
+  failure ends the lease with reason `record`.
 
 #### The stop
 
@@ -2138,8 +2140,10 @@ signal cannot be closed, only kept that narrow.
    device commands. The supervisor can publish the stop receipt while that write is pending.
 2. It stops the companion's process group (SIGTERM, 5 s, SIGKILL) and waits until the group is gone.
    That stop proceeds even if the fence write or sampler is blocked.
-3. It takes an inventory and checks CoreSimulator. Unless the device is already `Shutdown`
-   or absent, it takes another inventory and requests shutdown before waiting for the sampler.
+3. It allows up to 500 ms to acquire the in-memory tree snapshot lock and continues teardown
+   if that budget expires. It takes an inventory and checks CoreSimulator. Unless the device
+   is already `Shutdown` or absent, it takes another inventory and requests shutdown before
+   waiting for the sampler.
    It then waits up to 10 s for the handoff and adds members from those inventories to the handed-over
    record. If the evidence is incomplete, it uses the available members for cleanup and keeps
    the stop unproven.
@@ -2169,8 +2173,8 @@ the boot request while still reporting `Shutdown`.
 
 Recovery reports the tree as unknown while `lease-tree.pending` exists. The marker stays
 in place from before boot until teardown establishes and commits a positive stop proof.
-If the sampler's handoff failed or the final tree could not be saved, the marker remains and
-the receipt reports `treeAbsent: false`.
+If a teardown inventory fails, the snapshot lock times out, the sampler's handoff fails or
+the final tree cannot be saved, the marker remains and the receipt reports `treeAbsent: false`.
 
 `treeAbsent` is true only when the sampler accounted for any in-flight inventory, the settling
 period completed, the tree was saved, the record lost no member, and one of these holds:
