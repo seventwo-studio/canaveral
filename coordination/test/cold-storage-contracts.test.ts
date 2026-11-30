@@ -184,9 +184,19 @@ test("manifest fixture describes aligned chunks, a leading hole, and byte digest
   payload.copy(disk, entry.offset);
   assert.equal(digest(disk), file.sha256);
   assert.equal(entry.offset, COLD_CHUNK_BYTES);
-  rejects(parseColdArchiveFile, [
-    { ...file, objects: [{ ...entry, offset: entry.offset - 1 }] },
-    { ...file, logicalBytes: file.logicalBytes + 1 },
+});
+
+test("manifest accepts unaligned short extents and rejects overlap and descending offsets", () => {
+  const first = { ...entry, offset: 3, logicalBytes: 2 };
+  const second = { ...entry, objectId: "00000001", offset: 9, logicalBytes: 1 };
+  const withExtents = (objects: typeof file.objects) => ({
+    ...manifest, files: [{ ...file, logicalBytes: 20, objects }],
+  });
+  const valid = withExtents([first, second]);
+  assert.deepEqual(parseColdArchiveManifest(valid), valid);
+  rejects(parseColdArchiveManifest, [
+    withExtents([first, { ...second, offset: 4 }]),
+    withExtents([{ ...first, offset: 9 }, { ...second, offset: 3 }]),
   ]);
 });
 

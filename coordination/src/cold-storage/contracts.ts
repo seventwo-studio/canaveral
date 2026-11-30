@@ -386,8 +386,7 @@ export function parseColdArchiveFile(value: unknown): ColdArchiveFile {
   let previousId = "";
   for (const raw of v.objects) {
     const entry = parseColdArchiveObject(raw);
-    if (entry.objectId <= previousId || entry.offset < end || entry.offset % COLD_CHUNK_BYTES !== 0 ||
-        entry.logicalBytes !== Math.min(COLD_CHUNK_BYTES, v.logicalBytes - entry.offset)) invalid("sparse layout");
+    if (entry.objectId <= previousId || entry.offset < end || entry.offset + entry.logicalBytes > v.logicalBytes) invalid("sparse layout");
     previousId = entry.objectId;
     end = entry.offset + entry.logicalBytes;
   }
