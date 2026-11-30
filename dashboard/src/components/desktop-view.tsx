@@ -3,6 +3,7 @@ import RFB from "@novnc/novnc";
 import type { RFBChannel } from "@novnc/novnc";
 import type { RefObject } from "react";
 import { displayMessage } from "@/lib/workspace";
+import { consoleColor } from "@/lib/appearance";
 import type { DisplayActions } from "@/lib/workspace";
 import { errorMessage } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -179,7 +180,7 @@ export function DesktopView({
       connection.viewOnly = true;
       connection.scaleViewport = true;
       connection.resizeSession = false;
-      connection.background = "#090909";
+      connection.background = consoleColor();
       if (actionsRef)
         actionsRef.current = {
           owned: () =>
@@ -268,7 +269,7 @@ export function DesktopView({
   return (
     <div
       ref={panel}
-      className="flex h-full min-h-80 min-w-0 flex-col bg-neutral-950"
+      className="flex h-full min-h-80 min-w-0 flex-col bg-media"
     >
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-muted px-3 py-2">
         <div className="flex items-center gap-2 text-xs">
@@ -384,7 +385,7 @@ export function DesktopView({
       <div className="relative min-h-0 min-w-0 flex-1">
         <div ref={target} className="absolute inset-0 overflow-hidden" />
         {status !== "connected" && (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-neutral-950 p-6 text-center text-neutral-300">
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 bg-media p-6 text-center text-media-muted-foreground">
             <Monitor className="size-8" />
             <p className="text-sm">
               {status === "connecting"

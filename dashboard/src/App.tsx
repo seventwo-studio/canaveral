@@ -1173,7 +1173,7 @@ export function App() {
                   >
                     {filters.map(({ value, label }) => (
                       <ToggleGroupItem
-                        className="px-2 text-muted-foreground data-[state=on]:bg-card data-[state=on]:text-foreground data-[state=on]:shadow-xs"
+                        className="px-2 text-muted-foreground data-[state=on]:bg-raised data-[state=on]:text-foreground data-[state=on]:shadow-xs"
                         key={value}
                         value={value}
                       >

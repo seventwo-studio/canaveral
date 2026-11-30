@@ -334,6 +334,22 @@ the request ledger for its range.
 - Activity shows the administrator view only. Access sessions and model job state
   changes are not in the event log; see [event log limits](events.md#limits).
 
+## Appearance
+
+The dashboard has a light and a dark appearance. By default it follows the
+device's light or dark setting and changes with it while open. **Account menu →
+Account → Appearance** offers System, Light and Dark; a choice applies at once,
+is stored in that browser only (`localStorage` key `canaveral.appearance`) and
+outranks the device setting until System is chosen again. Other open tabs follow
+the change. The override exists for shared and wall-mounted displays whose device
+setting the operator does not control.
+
+The gateway's content security policy allows only same-origin scripts, so the
+stored choice is applied by the small render-blocking `/appearance.js` before the
+stylesheet paints. The sign-in, claim and workspace screens therefore open in the
+right appearance without a flash, even before the application bundle runs. Native
+controls and scrollbars follow through `color-scheme`.
+
 ## Frontend development
 
 The dashboard uses React, Tailwind CSS v4 and checked-in shadcn/ui components

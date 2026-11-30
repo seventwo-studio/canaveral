@@ -21,6 +21,8 @@
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-sheet: var(--sheet);
+  --color-sheet-foreground: var(--sheet-foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);
@@ -30,6 +32,22 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-surface: var(--destructive-surface);
+  --color-destructive-action: var(--destructive-action);
+  --color-destructive-action-foreground: var(--destructive-action-foreground);
+  --color-success: var(--success);
+  --color-success-surface: var(--success-surface);
+  --color-warning: var(--warning);
+  --color-warning-surface: var(--warning-surface);
+  --color-state-ready: var(--state-ready);
+  --color-state-pending: var(--state-pending);
+  --color-raised: var(--raised);
+  --color-media: var(--media);
+  --color-media-foreground: var(--media-foreground);
+  --color-media-muted-foreground: var(--media-muted-foreground);
+  --color-console: var(--console);
+  --color-poster: var(--poster);
+  --color-selected-edge: var(--selected-edge);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -46,15 +64,22 @@
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 2px);
 }
+/* Colour roles. Each role has one value per appearance; components use the role, never a
+   literal colour. The light values are the dashboard's original palette. */
 :root {
   color-scheme: light;
   --radius: 0.375rem;
+  /* Surfaces: canvas, grouped panels (card), selected controls on a track (raised), blocking
+     dialogs and sheets (sheet), and menus and tooltips that belong to an opener (popover). */
   --background: #ffffff;
   --foreground: #202020;
   --card: var(--background);
   --card-foreground: var(--foreground);
   --popover: var(--background);
   --popover-foreground: var(--foreground);
+  --sheet: var(--background);
+  --sheet-foreground: var(--foreground);
+  --raised: var(--background);
   --primary: #242424;
   --primary-foreground: #ffffff;
   --secondary: #f2f2f2;
@@ -63,32 +88,119 @@
   --muted-foreground: #666666;
   --accent: #eeeeee;
   --accent-foreground: var(--foreground);
+  /* States. Text roles meet 4.5:1 on their surface role. */
   --destructive: #b42318;
+  --destructive-surface: #fcecea;
+  --destructive-action: #b42318;
+  --destructive-action-foreground: #ffffff;
+  --success: #456b2f;
+  --success-surface: #edf6e6;
+  --warning: var(--state-pending);
+  --warning-surface: #fbf2db;
   --state-ready: #24734b;
   --state-pending: #815500;
+  /* The brand mark, and the darker brand fill behind small white action labels. */
+  --brand: #ea4b0b;
+  --brand-foreground: #ffffff;
+  --brand-action: #bd3900;
+  --brand-action-hover: #a43100;
+  --brand-action-foreground: #ffffff;
   --border: #e3e3e3;
   --input: #cccccc;
   --ring: #616161;
+  /* Edge of a selected segment, drawn in dark only. Light carries selection with tone and shadow. */
+  --selected-edge: transparent;
   --sidebar: #f8f8f8;
   --sidebar-foreground: #353535;
-  --sidebar-primary: #ea4b0b;
-  --sidebar-primary-foreground: #ffffff;
+  --sidebar-primary: var(--brand);
+  --sidebar-primary-foreground: var(--brand-foreground);
   --sidebar-accent: #eaeaea;
   --sidebar-accent-foreground: var(--foreground);
   --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
+  /* Remote displays, photographs and terminals keep their own dark field in both appearances;
+     --console is the field behind remote pixels and terminal text. */
+  --media: oklch(14.5% 0 0);
+  --media-foreground: oklch(92.2% 0 0);
+  --media-muted-foreground: oklch(87% 0 0);
+  --console: #090909;
+  /* Behind the launch photograph while it decodes. */
+  --poster: #000000;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+}
+/* Dark appearance: the same roles composed for a dark canvas. Depth comes from tone rather than
+   shadow, so grouped and raised surfaces step lighter than the canvas. Neutrals carry the faint
+   warmth of the brand orange and never reach pure black or white. The class is set before first
+   paint by /appearance.js and kept current by src/lib/appearance.ts. */
+:root.dark {
+  color-scheme: dark;
+  --background: #151413;
+  --foreground: #ebe9e5;
+  --card: #1c1b1a;
+  --sheet: #211f1e;
+  --popover: #2a2826;
+  --raised: #34322f;
+  --primary: #e9e7e3;
+  --primary-foreground: #1a1918;
+  --secondary: #2a2927;
+  --muted: #232220;
+  --muted-foreground: #a29e98;
+  --accent: #2c2b29;
+  --destructive: #f58471;
+  --destructive-surface: #38201c;
+  --destructive-action: #b42318;
+  --destructive-action-foreground: #fff8f6;
+  --success: #8fcf8f;
+  --success-surface: #1b2a1d;
+  --warning-surface: #2d2414;
+  --state-ready: #62c08b;
+  --state-pending: #e2a64c;
+  --brand-foreground: #fff8f3;
+  --brand-action-hover: #c9420a;
+  --brand-action-foreground: #fff8f3;
+  --border: #302e2b;
+  /* Control boundaries reach 3:1 on every surface a control sits on (canvas to popover). */
+  --input: #7f7a74;
+  --ring: #a9a59f;
+  --selected-edge: #8c877f;
+  --sidebar: #1a1918;
+  --sidebar-foreground: #d9d6d1;
+  --sidebar-accent: #302e2c;
+}
+/* Increased contrast lifts quiet text and boundaries in dark, where tonal steps compress most. */
+@media (prefers-contrast: more) {
+  :root.dark {
+    --muted-foreground: #c2beb8;
+    --border: #4d4a46;
+    --input: #9a958d;
+    --selected-edge: #b4afa7;
+  }
+}
+/* A selected segment carries an edge in dark, where its lighter tone alone stays under 3:1 against
+   the track. Light keeps its tone and shadow. Keyboard focus remains the 2px outline. */
+:root.dark
+  :is(
+    [data-slot="toggle-group-item"][data-spacing="0"][data-state="on"],
+    [role="group"] > [data-slot="button"][aria-pressed="true"]
+  ) {
+  box-shadow: inset 0 0 0 1px var(--selected-edge);
+}
+/* A change of appearance settles in one frame instead of animating every control. */
+:root[data-appearance-switching] *,
+:root[data-appearance-switching] *::before,
+:root[data-appearance-switching] *::after {
+  transition: none !important;
 }
 /* Primary destination actions and positive dialog submissions share the brand color. */
 [data-header-primary],
 [data-slot="dialog-content"] button[type="submit"][data-slot="button"]:is(:not([data-variant]), [data-variant="default"]) {
-  background-color: #bd3900;
-  color: white;
+  background-color: var(--brand-action);
+  color: var(--brand-action-foreground);
 }
 [data-header-primary]:hover:enabled,
 [data-slot="dialog-content"] button[type="submit"][data-slot="button"]:is(:not([data-variant]), [data-variant="default"]):hover:enabled {
-  background-color: #a43100;
+  background-color: var(--brand-action-hover);
 }
 [data-slot="dialog-footer"] > button[type="submit"][data-slot="button"] {
   flex-grow: 1;

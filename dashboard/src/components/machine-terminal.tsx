@@ -5,6 +5,7 @@ import "@xterm/xterm/css/xterm.css";
 import { api, errorMessage } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { cspNonce } from "@/lib/csp";
+import { consoleColor } from "@/lib/appearance";
 import { shellStatus } from "@/lib/workspace";
 export function MachineTerminal({
   machine,
@@ -61,7 +62,7 @@ export function MachineTerminal({
       fontFamily: '"Geist Mono", monospace',
       fontSize: 13,
       scrollback: 2000,
-      theme: { background: "#090909" },
+      theme: { background: consoleColor() },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -222,7 +223,7 @@ export function MachineTerminal({
       <div
         ref={element}
         className={
-          active ? "min-h-48 flex-1 min-w-0 bg-[#090909] p-2 sm:p-3" : "hidden"
+          active ? "min-h-48 flex-1 min-w-0 bg-console p-2 sm:p-3" : "hidden"
         }
         aria-label="Shell terminal"
       />

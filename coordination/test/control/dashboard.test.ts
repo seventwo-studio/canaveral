@@ -114,7 +114,7 @@ test("exact static assets use fresh CSP nonces and never contain bootstrap crede
       assert.ok(reply.headers["content-security-policy"]?.includes("media-src 'self' blob:;"), "verified recordings play from local blob URLs only");
     }
     assert.notEqual(nonces[0], nonces[1]);
-    for (const path of ["/", "/app.js", "/style.css", "/favicon.svg", "/launch.jpg", "/geist-mono.woff2", "/licenses.txt"]) {
+    for (const path of ["/", "/app.js", "/style.css", "/favicon.svg", "/launch.jpg", "/geist-mono.woff2", "/licenses.txt", "/appearance.js"]) {
       const reply = await fetch(f.url, path); assert.equal(reply.status, 200); assert.equal(reply.headers["cache-control"], "no-store");
       assert.equal(reply.headers["x-content-type-options"], "nosniff"); assert.equal(reply.headers["set-cookie"], undefined);
       assert.equal(reply.data.includes(operator), false); assert.ok(reply.headers["content-security-policy"]?.includes("frame-ancestors 'none'"));

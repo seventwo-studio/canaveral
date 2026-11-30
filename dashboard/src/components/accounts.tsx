@@ -1,5 +1,6 @@
 import { destinations } from "./workspace-sidebar";
 import { NativeSelect } from "./ui/native-select";
+import { AppearanceSetting } from "./appearance-setting";
 import {
   useEffect,
   useRef,
@@ -233,6 +234,7 @@ export function AccountPage({
         {user.username} · {user.role === "admin" ? "Administrator" : "User"} ·{" "}
         {user.status}
       </p>
+      <AppearanceSetting />
       <div className="space-y-1.5 border-t pt-4">
         <h2 className="text-sm font-semibold">Change password</h2>
         <p className="max-w-prose text-ui text-muted-foreground">

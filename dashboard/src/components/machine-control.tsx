@@ -184,7 +184,7 @@ export function MachineControl({
               <Button
                 size="sm"
                 variant="ghost"
-                className="aria-pressed:bg-card aria-pressed:shadow-xs"
+                className="aria-pressed:bg-raised aria-pressed:shadow-xs"
                 key={key}
                 disabled={!!reason}
                 aria-description={reason}
@@ -202,7 +202,7 @@ export function MachineControl({
               <Button
                 size="sm"
                 variant="ghost"
-                className="aria-pressed:bg-card aria-pressed:shadow-xs"
+                className="aria-pressed:bg-raised aria-pressed:shadow-xs"
                 aria-pressed={inspect}
                 onClick={() => setInspect(!inspect)}
               >
@@ -270,7 +270,7 @@ export function MachineControl({
                     {sessions.map((s) => (
                       <div
                         key={s.id}
-                        className={`flex items-center rounded-md border ${selected === s.id ? "border-input bg-background" : "border-transparent"}`}
+                        className={`flex items-center rounded-md border ${selected === s.id ? "border-input bg-raised" : "border-transparent"}`}
                       >
                         <Button
                           size="sm"

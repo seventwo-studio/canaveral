@@ -226,7 +226,7 @@ const staticFiles: Record<string, [string, string]> = {
   "/": ["index.html", "text/html; charset=utf-8"], "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/style.css": ["style.css", "text/css; charset=utf-8"], "/favicon.svg": ["favicon.svg", "image/svg+xml"],
   "/launch.jpg": ["launch.jpg", "image/jpeg"], "/geist-mono.woff2": ["geist-mono.woff2", "font/woff2"],
-  "/licenses.txt": ["licenses.txt", "text/plain; charset=utf-8"],
+  "/licenses.txt": ["licenses.txt", "text/plain; charset=utf-8"], "/appearance.js": ["appearance.js", "text/javascript; charset=utf-8"],
 };
 const browserCollection = new RegExp(`^/api/v1/hosts/${UUID}/browsers$`);
 const browserItem = new RegExp(`^/api/v1/hosts/${UUID}/browsers/${UUID}$`);
