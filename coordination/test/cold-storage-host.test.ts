@@ -109,12 +109,28 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   let beforeErase: ((path: string) => Promise<void>) | undefined;
   let afterCommand: ((mode: string, path: string) => void) | undefined;
   let afterPut: (() => void | Promise<void>) | undefined;
+  let duringPut: (() => Promise<void>) | undefined;
   let afterDelete: (() => void | Promise<void>) | undefined;
   const store: ColdStore = {
     storeId, head: fixtureStore.head.bind(fixtureStore), list: fixtureStore.list.bind(fixtureStore),
     async get(...args) { gets++; return fixtureStore.get(...args); },
     async delete(...args) { await fixtureStore.delete(...args); await afterDelete?.(); },
-    async put(...args) { puts++; await fixtureStore.put(...args); await afterPut?.(); },
+    async put(key, value, signal) {
+      puts++;
+      if (duringPut) {
+        const pause = duringPut, source = value.body;
+        value = { ...value, body: (async function* () {
+          for await (const bytes of source) {
+            const middle = Math.max(1, Math.floor(bytes.length / 2));
+            yield bytes.subarray(0, middle);
+            await pause();
+            yield bytes.subarray(middle);
+          }
+        })() };
+      }
+      await fixtureStore.put(key, value, signal);
+      await afterPut?.();
+    },
     async preflight(signal) { preflightCount++; await beforeProbe?.(); if (probeFails) throw new Error("Offline fixture"); if (options.probeIO !== false) await fixtureStore.preflight(signal); },
   };
   const nativeLocks = options.nativeLocks && process.platform === "darwin";
@@ -209,6 +225,7 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
     set beforeProbe(value: typeof beforeProbe) { beforeProbe = value; }, set beforeErase(value: typeof beforeErase) { beforeErase = value; },
     malformed: (machines: RecordValue[] = []) => { response = { machines, coldStorage: { protocolVersion: 1, tasks: null } }; }, get closures() { return closureCount; }, set probeFails(value: boolean) { probeFails = value; },
     set afterCommand(value: typeof afterCommand) { afterCommand = value; }, set afterPut(value: typeof afterPut) { afterPut = value; },
+    set duringPut(value: typeof duringPut) { duringPut = value; },
     set afterDelete(value: typeof afterDelete) { afterDelete = value; }, offline: () => { response = { machines: [] }; },
     restart: async () => { runner = await restart(); },
   };
@@ -609,7 +626,7 @@ test("a malformed extension revokes an upload and a fresh directive resumes its 
   await f.ready();
   const { promise: entered, resolve: enter } = Promise.withResolvers<void>();
   const { promise: released, resolve: resume } = Promise.withResolvers<void>();
-  f.afterPut = async () => { enter(); await released; };
+  f.duringPut = async () => { enter(); await released; };
   f.reply([f.stopped(1)], [f.upload]);
   await f.runner.poll();
   await f.runner.step();
@@ -617,7 +634,7 @@ test("a malformed extension revokes an upload and a fresh directive resumes its 
   f.malformed([f.stopped(1)]);
   await f.runner.poll();
   resume();
-  f.afterPut = undefined;
+  f.duringPut = undefined;
   await f.restart();
   await f.ready();
   assert.equal(f.sent?.reports.length, 0);
@@ -640,21 +657,26 @@ test("coalesced preflight holds park abort until the first probe settles", timeo
   }
   assert.equal(f.probes, 1);
   assert.deepEqual(f.sent?.reports, []);
-  if (process.platform === "darwin") {
-    const fd = openSync(join(f.assignment, "provider.lock"), constants.O_RDONLY | constants.O_NONBLOCK | 0x20);
-    try {
-      resolve();
-      while (!f.sent?.capability?.ready) {
-        await f.runner.poll();
-        await yieldToIO(10, undefined, { signal: t.signal });
-      }
-      await f.runner.step();
-      await f.runner.poll();
-      assert.deepEqual(f.sent?.reports, []);
-    } finally { closeSync(fd); }
-    f.clock.mono += 2;
-  }
   resolve();
+  while (!f.sent?.capability?.ready) {
+    await f.runner.poll();
+    await yieldToIO(10, undefined, { signal: t.signal });
+  }
+  if (process.platform === "darwin") {
+    const active = Reflect.get(Reflect.get(f.runner, "cold"), "active") as Map<string, { done: Promise<void> }>;
+    for (const path of [join(f.assignment, "provider.lock"), join(f.native, "runtime.lock")]) {
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | 0x20);
+      try {
+        await f.runner.step();
+        const waiting = active.get(f.base.machineId);
+        assert.ok(waiting, "the current directive attempts the native lock");
+        await waiting.done;
+        await f.runner.poll();
+        assert.deepEqual(f.sent?.reports, []);
+      } finally { closeSync(fd); }
+      f.clock.mono += 2;
+    }
+  }
   const done = await f.nextReport(complete("park-abort"));
   assert.ok(done.phase === "park-abort" && done.state === "complete" && done.uploadDisposition === "deleted");
   if (process.platform === "darwin") assert.ok(f.locksObserved >= 2);
