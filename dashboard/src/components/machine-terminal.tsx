@@ -3,6 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { cspNonce } from "@/lib/csp";
+import { roleColor } from "@/lib/appearance";
 import { shellStatus } from "@/lib/workspace";
 export function MachineTerminal({
   machine,
@@ -38,7 +39,7 @@ export function MachineTerminal({
       fontFamily: '"Geist Mono", monospace',
       fontSize: 13,
       scrollback: 2000,
-      theme: { background: "#090909" },
+      theme: { background: roleColor("--console", "#090909") },
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
@@ -144,7 +145,7 @@ export function MachineTerminal({
     <div
       ref={element}
       className={
-        active ? "h-full min-h-48 min-w-0 bg-[#090909] p-2 sm:p-3" : "hidden"
+        active ? "h-full min-h-48 min-w-0 bg-console p-2 sm:p-3" : "hidden"
       }
       aria-label="Shell terminal"
     />

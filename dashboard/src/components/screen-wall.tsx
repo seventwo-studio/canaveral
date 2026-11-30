@@ -405,7 +405,7 @@ function ScreenTile({
         </header>
         <div
           ref={frame}
-          className="relative mx-auto flex max-h-[70svh] w-full items-center justify-center overflow-hidden rounded-sm bg-neutral-950"
+          className="relative mx-auto flex max-h-[70svh] w-full items-center justify-center overflow-hidden rounded-sm bg-media"
           style={{
             aspectRatio: size ? `${size.width} / ${size.height}` : "9 / 19.5",
           }}
@@ -424,7 +424,7 @@ function ScreenTile({
           {phase !== "live" && (
             <p
               role={phase === "ended" && !calm ? "alert" : "status"}
-              className="absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-neutral-200"
+              className="absolute inset-0 flex items-center justify-center p-4 text-center text-sm text-media-foreground"
             >
               {detail}
             </p>

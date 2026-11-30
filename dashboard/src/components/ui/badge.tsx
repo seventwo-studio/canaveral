@@ -5,16 +5,16 @@ import { cn } from "@/lib/utils";
 import { Slot } from "radix-ui";
 
 const badgeVariants = cva(
-  "inline-flex min-h-5 w-fit max-w-full items-center justify-center gap-1 rounded-full border border-transparent px-1.5 py-px text-xs leading-4 font-normal [overflow-wrap:anywhere] transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>svg]:pointer-events-none [&>svg]:size-3",
+  "inline-flex min-h-5 w-fit max-w-full items-center justify-center gap-1 rounded-full border border-transparent px-1.5 py-px text-xs leading-4 font-normal [overflow-wrap:anywhere] transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 [&>svg]:pointer-events-none [&>svg]:size-3",
   {
     variants: {
       variant: {
         default: "bg-primary text-primary-foreground [a&]:hover:bg-primary/90",
         secondary: "bg-muted text-muted-foreground [a&]:hover:bg-accent",
-        success: "bg-[#edf6e6] text-[#456b2f]",
-        warning: "bg-[#fbf2db] text-[var(--state-pending)]",
+        success: "bg-success-surface text-success",
+        warning: "bg-warning-surface text-warning",
         destructive:
-          "bg-[#fcecea] text-destructive focus-visible:ring-destructive/20 dark:bg-destructive/15 dark:focus-visible:ring-destructive/40 [a&]:hover:bg-destructive/15",
+          "bg-destructive-surface text-destructive focus-visible:ring-destructive/20 [a&]:hover:bg-destructive/15",
         outline:
           "border-border text-foreground [a&]:hover:bg-accent [a&]:hover:text-accent-foreground",
         ghost: "[a&]:hover:bg-accent [a&]:hover:text-accent-foreground",

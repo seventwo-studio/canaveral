@@ -70,7 +70,7 @@ function ToggleGroupItem({
           size: context.size || size,
         }),
         "w-auto min-w-0 shrink-0 px-3 focus:z-10 focus-visible:z-10",
-        "data-[spacing=0]:rounded-sm data-[spacing=0]:border-transparent data-[spacing=0]:shadow-none data-[spacing=0]:data-[state=on]:bg-card data-[spacing=0]:data-[state=on]:shadow-xs",
+        "data-[spacing=0]:rounded-sm data-[spacing=0]:border-transparent data-[spacing=0]:shadow-none data-[spacing=0]:data-[state=on]:bg-raised data-[spacing=0]:data-[state=on]:shadow-xs",
         className,
       )}
       {...props}
