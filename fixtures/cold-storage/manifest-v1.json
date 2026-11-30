@@ -22,12 +22,12 @@
     {
       "path": "storage/native/disk.img",
       "mode": 384,
-      "logicalBytes": 64,
-      "sha256": "625584ca179e8d76ad2374a395b22894e7dea2a8856a7e793f3fdde0238fa3e8",
+      "logicalBytes": 16777233,
+      "sha256": "59ed0c3c527278e1ffb6d5afb34f64151baf3352012edfbeabcadfa5214f8bda",
       "objects": [
         {
           "objectId": "00000000",
-          "offset": 8,
+          "offset": 16777216,
           "logicalBytes": 17,
           "storedBytes": 37,
           "sha256": "53e7691a9682d3a55de6b53dc8775fcc77fa9619464f63c69b95804d8beb1132",
