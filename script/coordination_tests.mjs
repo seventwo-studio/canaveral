@@ -18,7 +18,9 @@ function discoverFiles() {
     .map(name => `${dir}/${name}`)).sort();
 }
 
-export function planShards(files, count, milliseconds = durations.milliseconds) {
+export const CI_SHARD_COUNT = 2;
+
+export function planShards(files, count = CI_SHARD_COUNT, milliseconds = durations.milliseconds) {
   for (const file of timedFiles) {
     if (!files.includes(file)) throw new Error(`Timed test file ${file} is missing. Build coordination or update the timed suite list.`);
   }

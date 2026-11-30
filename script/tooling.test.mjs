@@ -10,7 +10,7 @@ import { NAMESPACE,DEPLOYMENT,SOURCE,IMAGES,bundle,checkIdentity,draftRelease,Re
 import { inspectArtifact } from './build_android_transfer.mjs';
 import { violations,scan } from './check_no_python.mjs';
 import { uniqueJSON } from './json.mjs';
-import { planShards } from './coordination_tests.mjs';
+import { CI_SHARD_COUNT, planShards } from './coordination_tests.mjs';
 
 test('coordination shards cover each suite once, including suites without durations', () => {
  const sourceRoot = new URL('../coordination/', import.meta.url);
@@ -18,11 +18,11 @@ test('coordination shards cover each suite once, including suites without durati
   readdirSync(new URL(dir, sourceRoot)).filter(file => file.endsWith('.test.ts'))
    .map(file => `dist/${dir}/${file.replace(/\.ts$/, '.js')}`)).sort();
  const files = [...discovered, 'dist/test/control/new-unmeasured-suite.test.js'];
- const measured = planShards(files, 2);
- const unmeasured = planShards(files, 2, {});
+ const measured = planShards(files);
+ const unmeasured = planShards(files, CI_SHARD_COUNT, {});
  for (const plan of [measured, unmeasured]) {
   const shards = [...plan.parallel, ...plan.timed];
-  assert.equal(shards.length, 4);
+  assert.equal(shards.length, 2 * CI_SHARD_COUNT);
   assert.ok(shards.every(shard => shard.files.length > 0 && shard.milliseconds > 0));
   const assigned = shards.flatMap(shard => shard.files);
   assert.equal(new Set(assigned).size, assigned.length);
@@ -30,9 +30,51 @@ test('coordination shards cover each suite once, including suites without durati
  }
  const membership = plan => Object.values(plan).map(shards =>
   shards.map(shard => [...shard.files].sort()));
- assert.deepEqual(membership(measured), membership(planShards([...files].reverse(), 2)));
+ assert.deepEqual(membership(measured), membership(planShards([...files].reverse())));
  assert.ok([...unmeasured.parallel, ...unmeasured.timed]
   .every(shard => shard.milliseconds === 1000 * shard.files.length));
+});
+
+test('Validate requires a successful result and completion proof from each coordination shard', () => {
+ const workflow = readFileSync(new URL('../.github/workflows/validate.yaml', import.meta.url), 'utf8');
+ // Job IDs sit two spaces under jobs. Parse the fields used by this contract
+ // and decode the gate's inline arrays as JSON, which is also valid YAML.
+ const sections = workflow.split(/^jobs:\n/m)[1].split(/^  ([\w-]+):\n/m);
+ const jobs = new Map();
+ for (let index = 1; index < sections.length; index += 2) jobs.set(sections[index], sections[index + 1]);
+ const shardJobs = [...jobs].filter(([id, body]) =>
+  id.startsWith('typescript-') || /^    uses: \.\/\.github\/workflows\/coordination-shard\.yaml$/m.test(body));
+ const expected = ['parallel', 'timed'].flatMap(group =>
+  Array.from({ length: CI_SHARD_COUNT }, (_, index) => `typescript-${group}-${index + 1}`));
+ assert.deepEqual(shardJobs.map(([id]) => id).sort(), [...expected].sort());
+ for (const [id, body] of shardJobs) {
+  const [, group, index] = id.split('-');
+  assert.match(body, /^    uses: \.\/\.github\/workflows\/coordination-shard\.yaml$/m);
+  assert.match(body, new RegExp(`^      group: ${group}$`, 'm'));
+  assert.match(body, new RegExp(`^      shard: ${index}/${CI_SHARD_COUNT}$`, 'm'));
+  assert.doesNotMatch(body, /^    (strategy|continue-on-error|if):/m);
+ }
+ const gate = jobs.get('ci-required');
+ const needs = JSON.parse(gate.match(/^    needs: (.+)$/m)[1]);
+ const gateShards = JSON.parse(gate.match(/^          EXPECTED_SHARDS: '(.+)'$/m)[1]);
+ assert.deepEqual([...gateShards].sort(), [...expected].sort());
+ assert.deepEqual(needs.filter(id => id.startsWith('typescript-')).sort(), [...expected].sort());
+
+ const program = gate.match(/<<'JSCODE'\n([\s\S]+?)^          JSCODE$/m)[1];
+ const success = Object.fromEntries(needs.map(id => [id, { result: 'success', outputs: { completed: 'true' } }]));
+ const gateStatus = results => spawnSync(process.execPath, ['--input-type=module'], {
+  input: program,
+  env: { ...process.env, RESULTS: JSON.stringify(results), EXPECTED_SHARDS: JSON.stringify(gateShards) },
+ }).status;
+ assert.equal(gateStatus(success), 0);
+ const firstShard = expected[0];
+ for (const result of ['failure', 'cancelled', 'skipped']) {
+  assert.equal(gateStatus({ ...success, [firstShard]: { ...success[firstShard], result } }), 1, result);
+ }
+ assert.equal(gateStatus({ ...success, [firstShard]: { result: 'success' } }), 1, 'missing completion proof');
+ const missing = { ...success };
+ delete missing[firstShard];
+ assert.equal(gateStatus(missing), 1, 'missing shard');
 });
 
 function directory(t) {const root=mkdtempSync(join(tmpdir(),'canaveral-tools-'));t.after(()=>rmSync(root,{recursive:true,force:true}));return root;}
