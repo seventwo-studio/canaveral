@@ -723,6 +723,23 @@ mod unix {
             );
             return Ok(());
         }
+        if matches!(
+            mode,
+            "lease-simulator-recover" | "lease-simulator-recover-finish"
+        ) && args.len() == 4
+        {
+            println!(
+                "{}",
+                crate::lease_supervisor::simulator_recovery(
+                    &args[1],
+                    &args[2],
+                    &args[3],
+                    mode == "lease-simulator-recover-finish",
+                    elapsed,
+                )?
+            );
+            return Ok(());
+        }
         let mut server = Server::default();
         if mode == "files" && args.len() == 2 {
             server.dirs.insert(0, root(&args[1])?);

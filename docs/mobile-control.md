@@ -2172,10 +2172,13 @@ and that completes later is therefore shut down by the same supervisor. The sett
 covers the moment after its `simctl` client was killed in which CoreSimulator may already hold
 the boot request while still reporting `Shutdown`.
 
-Recovery reports the tree as unknown while `lease-tree.pending` exists. The marker stays
-in place from before boot until teardown establishes and commits a positive stop proof.
+The read-only status command reports the tree as unknown while `lease-tree.pending` exists.
+The marker stays in place from before boot until teardown establishes and commits a positive
+stop proof.
 If a teardown inventory fails, the snapshot lock times out, the sampler's handoff fails or
 the final tree cannot be saved, the marker remains and the receipt reports `treeAbsent: false`.
+The sampler syncs a separate `lease-tree.dirty` marker before inventory and removes it
+after committing the sample. Recovery cannot use a checkpoint with a surviving dirty marker.
 
 `treeAbsent` is true only when the sampler accounted for any in-flight inventory, the settling
 period completed, the tree was saved, the record lost no member, and one of these holds:
@@ -2247,8 +2250,17 @@ Positive evidence only. An unanswered question is a negative answer.
   positively absent. The device's `launchd_sim` must have been observed, by the supervisor's
   record or by the runner since, unless no supervisor record exists, in which case no boot was
   ever issued. And the device must be `Shutdown` or gone with no member present in every
-  check of a 5 s settling period (at least three checks, at most one a second). A surviving
-  `lease-tree.pending` blocks this automatic recovery even if the last saved tree was observed.
+  check of a 5 s settling period (at least three checks, at most one a second).
+  When `lease-tree.pending` survives, the runner first fences authorization. The helper takes
+  the free supervisor lock and checks the saved tree against the launch identity and boot session.
+  It must see both the original scoped companion and the simulator root live to establish
+  that the supervisor was lost before destructive teardown. It commits newly found members
+  and records that observation. Later checks use the saved members and fresh inventories.
+  After the runner records the settling proof, the helper checks it, verifies companion-group
+  absence and takes one more inventory before clearing the pending marker.
+  A dirty, missing, truncated or mismatched tree, or a lost supervisor whose companion or
+  root disappeared before recovery observed them, leaves cleanup blocked. Recovery shares
+  the ordinary limits on descendants that escape between inventories.
 - **A launch that never reached a supervisor.** CoreSimulator must report every simulator in
   the lease's device set `Shutdown`.
 
@@ -2377,14 +2389,16 @@ Recovery after supervisor loss:
    `"supervisor": "free"`, so no supervisor is running.
 2. Read `<storage>/<machine>/lease-supervisor.json`. It names the device set and UDID
    (`simulator`) and the companion's `childPid`, which is also its process group ID.
-3. Shut the lease's own simulator down in its own device set:
-   `xcrun simctl --set <device set> shutdown <udid>`. Never run this without `--set`.
+3. If `lease-tree.pending` exists, allow the runner to record `lease-tree-recovery.json`
+   while the companion and root are still present. The marker alone cannot identify which
+   process evidence may have been lost.
 4. Confirm that the companion's command line names `--device-set-path <device set>`, then stop
    that process group.
-5. Check `canaveral-mobile-native lease-simulator-status <storage>/<machine> <device set> <udid>`.
-   Once it answers `"tree": "absent"` with `"observed": true`, and CoreSimulator lists the
-   simulator as `Shutdown`, the runner's settling period starts. After it, the next retry
-   deletes the simulator, removes storage, erases credentials and reports completion.
+5. Shut the lease's own simulator down in its own device set:
+   `xcrun simctl --set <device set> shutdown <udid>`. The runner verifies process absence
+   and CoreSimulator state across the settling period. After positive proof it clears the
+   pending marker, deletes the simulator, removes storage, erases credentials and reports
+   completion.
 
 **A supervisor that does not exit.** While its lock is held after a fence, the supervisor can
 still be stopping the device or saving the result. Check `simulator.log` and

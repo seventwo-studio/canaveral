@@ -61,6 +61,9 @@ const LOCK: &str = "lease-supervisor.lock";
 const TREE: &str = "lease-tree.json";
 /// Until teardown proves absence, the last committed tree is incomplete for recovery.
 const TREE_PENDING: &str = "lease-tree.pending";
+const TREE_DIRTY: &str = "lease-tree.dirty";
+const TREE_RECOVERY: &str = "lease-tree-recovery.json";
+const STOP_OBSERVATION: &str = "lease-stop-observation.json";
 /// The private device set is always this directory of the assignment's storage.
 const DEVICE_SET: &str = "device-set";
 /// How long `simctl boot`, `simctl shutdown` and `simctl list` may run before their
@@ -642,6 +645,26 @@ fn rollback_tree_pending(dir: &Path) {
     }
 }
 
+fn begin_tree_update(dir: &Path) -> Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(TREE_DIRTY))?
+        .sync_all()?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn finish_tree_update(dir: &Path) -> Result<()> {
+    match std::fs::remove_file(dir.join(TREE_DIRTY)) {
+        Ok(()) => File::open(dir)?.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
 fn save_tree(dir: &Path, identity: &Value, tree: &Tree) -> Result<()> {
     let members: Vec<Value> = tree
         .seen
@@ -795,7 +818,15 @@ impl Simulator {
         let (finished, handoff) = mpsc::channel();
         std::thread::Builder::new().spawn(move || {
             let mut complete = true;
+            let mut updating = false;
             while !halted.load(Ordering::SeqCst) {
+                if !updating && begin_tree_update(&dir).is_err() {
+                    sampled
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .failure = Some("record");
+                    break;
+                }
                 if let Ok(processes) = inventory() {
                     complete = true;
                     let observed = if record.tree.observed {
@@ -813,17 +844,20 @@ impl Simulator {
                         .any(|p| !p.zombie && is_root(&p.command, &record.tree.device));
                     let saved = record.persist(&dir, &identity);
                     tree.lock().unwrap_or_else(PoisonError::into_inner).dirty = record.dirty;
+                    let saved = saved && finish_tree_update(&dir).is_ok();
                     {
                         let mut sampled = sampled.lock().unwrap_or_else(PoisonError::into_inner);
                         if !saved {
                             sampled.failure = Some("record");
                             break;
                         }
+                        updating = false;
                         sampled.progress = Some(Instant::now());
                         sampled.root_disappeared = observed && !rooted;
                     }
                 } else {
                     complete = false;
+                    updating = true;
                 }
                 let pause = if record.tree.observed {
                     SAMPLE_INTERVAL
@@ -1047,6 +1081,7 @@ impl Simulator {
         let absent = committed
             && !recorded.tree.truncated
             && (recorded.tree.observed || !self.expected)
+            && finish_tree_update(dir).is_ok()
             && std::fs::remove_file(dir.join(TREE_PENDING)).is_ok();
         TreeStop {
             absent,
@@ -1078,17 +1113,24 @@ pub fn simulator_status(path: &str, set: &str, udid: &str) -> Result<Value> {
         return Err("The device set must be this assignment's own".into());
     }
     let device = device_directory(set, udid)?;
-    match std::fs::symlink_metadata(dir.join(TREE_PENDING)) {
-        Ok(_) => return Ok(json!({"version": 1, "tree": "unknown", "observed": false})),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error.into()),
+    for marker in [TREE_PENDING, TREE_DIRTY] {
+        match std::fs::symlink_metadata(dir.join(marker)) {
+            Ok(_) => return Ok(json!({"version": 1, "tree": "unknown", "observed": false})),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
     }
-    let (mut tree, mut truncated) = (Tree::new(&device), false);
-    if let Some(record) = read_bounded(&dir, TREE)? {
+    let tree = parse_tree(&device, read_bounded(&dir, TREE)?.as_ref())?;
+    Ok(tree_status(&tree, &inventory()?, false))
+}
+
+fn parse_tree(device: &str, record: Option<&Value>) -> Result<Tree> {
+    let mut tree = Tree::new(device);
+    if let Some(record) = record {
         if record["version"] != 1 {
             return Err("Unsupported tree record".into());
         }
-        truncated = record["truncated"] != false;
+        tree.truncated = record["truncated"] != false;
         tree.observed = record["observed"] == true;
         for member in record["members"].as_array().ok_or("Invalid tree record")? {
             let pid = member[0]
@@ -1099,20 +1141,183 @@ pub fn simulator_status(path: &str, set: &str, udid: &str) -> Result<Value> {
             tree.seen.insert(pid as i32, started.to_owned());
         }
     }
-    let processes = inventory()?;
-    let alive = tree.alive(&processes, None);
+    Ok(tree)
+}
+
+fn tree_status(tree: &Tree, processes: &[Process], recovering: bool) -> Value {
+    let alive = tree.alive(processes, None);
     let observed = tree.observed
         || processes
             .iter()
-            .any(|p| !p.zombie && is_root(&p.command, &device));
-    let state = if truncated {
+            .any(|p| !p.zombie && is_root(&p.command, &tree.device));
+    let state = if tree.truncated {
         "unknown"
     } else if alive.is_empty() {
         "absent"
     } else {
         "present"
     };
-    Ok(json!({"version": 1, "tree": state, "observed": observed}))
+    let mut result = json!({"version": 1, "tree": state, "observed": observed});
+    if recovering {
+        result["recovering"] = json!(true);
+    }
+    result
+}
+
+/// The runner supplies CoreSimulator state and the settling period. This helper
+/// holds the supervisor lock across recovery observations and marker changes.
+pub fn simulator_recovery(
+    path: &str,
+    set: &str,
+    udid: &str,
+    finish: bool,
+    elapsed: fn() -> Result<f64>,
+) -> Result<Value> {
+    recover_tree(path, set, udid, finish, boot_session, inventory, elapsed)
+}
+
+fn recover_tree(
+    path: &str,
+    set: &str,
+    udid: &str,
+    finish: bool,
+    session: impl FnOnce() -> Result<String>,
+    inventory: impl FnOnce() -> Result<Vec<Process>>,
+    elapsed: impl FnOnce() -> Result<f64>,
+) -> Result<Value> {
+    let dir = private_directory(path)?;
+    if Path::new(set) != dir.join(DEVICE_SET) {
+        return Err("The device set must be this assignment's own".into());
+    }
+    let device = device_directory(set, udid)?;
+    let unknown = || json!({"version": 1, "tree": "unknown", "observed": false});
+    if !finish
+        && dir
+            .join(TREE_PENDING)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return simulator_status(path, set, udid);
+    }
+    let Some(supervisor) = read_bounded(&dir, SUPERVISOR)? else {
+        return Ok(unknown());
+    };
+    let identity = Identity::parse(&supervisor)?;
+    let session = session()?;
+    let Some(auth) = read_bounded(&dir, AUTHORIZATION)? else {
+        return Ok(unknown());
+    };
+    if !authorization(&auth, &identity, &session)?.fenced {
+        return Ok(unknown());
+    }
+    let file = lock_file(&dir, false)?;
+    if !try_lock(&file)? {
+        return Ok(unknown());
+    }
+    let _lock = LifetimeLock(file);
+    if dir
+        .join(TREE_PENDING)
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        if finish {
+            return Err("Recovery marker is missing".into());
+        }
+        let tree = parse_tree(&device, read_bounded(&dir, TREE)?.as_ref())?;
+        return Ok(tree_status(&tree, &inventory()?, false));
+    }
+    if !dir
+        .join(TREE_DIRTY)
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        || read_bounded(&dir, STOPPED)?.is_some()
+    {
+        return Ok(unknown());
+    }
+    if supervisor["bootSessionID"] != session
+        || supervisor["simulator"]["deviceSet"] != set
+        || supervisor["simulator"]["udid"] != udid
+    {
+        return Ok(unknown());
+    }
+    let Some(pgid) = supervisor["childPid"]
+        .as_i64()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+    else {
+        return Ok(unknown());
+    };
+    let Some(record) = read_bounded(&dir, TREE)? else {
+        return Ok(unknown());
+    };
+    if Identity::parse(&record)? != identity {
+        return Ok(unknown());
+    }
+    let mut tree = parse_tree(&device, Some(&record))?;
+    if tree.truncated || !tree.observed {
+        return Ok(unknown());
+    }
+    let witness = read_bounded(&dir, TREE_RECOVERY)?;
+    let identity = identity.record();
+    if let Some(witness) = &witness {
+        if witness != &identity {
+            return Ok(unknown());
+        }
+    }
+    // This observation may discover a descendant that will be unidentifiable
+    // if a later sample sees it reparented. Leave the guard on interruption.
+    begin_tree_update(&dir)?;
+    let processes = inventory()?;
+    if witness.is_none() {
+        // Teardown can discard an uncommitted snapshot after the companion stops.
+        // Establish that this supervisor was lost before that point while the
+        // companion and an identifiable root are still visible.
+        let binding =
+            format!(" --udid {udid} --device-set-path {set} --grpc-domain-sock {path}/idb.sock ");
+        let companion_live = processes.iter().any(|p| {
+            p.pid == pgid
+                && p.pgid == pgid
+                && !p.zombie
+                && format!("{} ", p.command).contains(&binding)
+        });
+        let root_live = processes
+            .iter()
+            .any(|p| !p.zombie && is_root(&p.command, &device));
+        if finish || !companion_live || !root_live {
+            finish_tree_update(&dir)?;
+            return Ok(unknown());
+        }
+    }
+    let (_, changed) = tree.observe(&processes, None);
+    if changed {
+        save_tree(&dir, &identity, &tree)?;
+    }
+    if witness.is_none() {
+        save(&dir, TREE_RECOVERY, &identity)?;
+    }
+    finish_tree_update(&dir)?;
+    let result = tree_status(&tree, &processes, !finish);
+    if finish {
+        let observation = read_bounded(&dir, STOP_OBSERVATION)?.unwrap_or(Value::Null);
+        let now = elapsed()?;
+        let settled = observation["version"] == 1
+            && observation["bootSessionID"] == supervisor["bootSessionID"]
+            && observation["bootId"] == supervisor["bootId"]
+            && observation["samples"]
+                .as_u64()
+                .is_some_and(|samples| samples >= 3)
+            && observation["since"]
+                .as_f64()
+                .is_some_and(|since| since >= 0.0 && now - since >= SETTLE.as_secs_f64());
+        let group_absent = (unsafe { libc::kill(-pgid, 0) }) < 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if !settled || result["tree"] != "absent" || !group_absent {
+            return Ok(unknown());
+        }
+        std::fs::remove_file(dir.join(TREE_PENDING))?;
+        File::open(&dir)?.sync_all()?;
+    }
+    Ok(result)
 }
 
 /// Everything validated before anything is spawned. Holding it holds the lifetime lock.
@@ -1146,7 +1351,15 @@ pub fn prepare(path: &str, request: &Value, elapsed: fn() -> Result<f64>) -> Res
         std::thread::sleep(Duration::from_millis(20));
     }
     let lock = LifetimeLock(lock);
-    for name in [SUPERVISOR, FENCED, STOPPED, TREE, TREE_PENDING] {
+    for name in [
+        SUPERVISOR,
+        FENCED,
+        STOPPED,
+        TREE,
+        TREE_PENDING,
+        TREE_DIRTY,
+        TREE_RECOVERY,
+    ] {
         if std::fs::symlink_metadata(dir.join(name)).is_ok() {
             return Err("A supervised launch already used this assignment".into());
         }
@@ -2980,6 +3193,74 @@ esac
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn lost_supervisor_recovery_clears_only_a_settled_marker_with_no_surviving_member() {
+        let stand = simulated("recover-marker", ":", GRACEFUL);
+        request(&stand.dir, 5000.0, true);
+        let identity = Identity::parse(&stand.launch).unwrap().record();
+        let session = boot_session().unwrap();
+        let pgid = i32::MAX;
+        let mut supervisor = identity.clone();
+        supervisor["bootSessionID"] = json!(session);
+        supervisor["childPid"] = json!(pgid);
+        supervisor["simulator"] = json!({"deviceSet": stand.set(), "udid": UDID});
+        let mut processes = fixture_tree(&stand, 2);
+        let mut tree = Tree::new(stand.device().to_str().unwrap());
+        tree.observe(&processes, None);
+        save_tree(&stand.dir, &identity, &tree).unwrap();
+        save(&stand.dir, SUPERVISOR, &supervisor).unwrap();
+        mark_tree_pending(&stand.dir).unwrap();
+        let lock = lock_file(&stand.dir, true).unwrap();
+        assert!(try_lock(&lock).unwrap());
+        let lock = LifetimeLock(lock);
+        processes.push(Process {
+            pid: pgid,
+            ppid: 1,
+            pgid,
+            zombie: false,
+            started: processes[0].started.clone(),
+            command: format!("companion --udid {UDID} --device-set-path {} --grpc-domain-sock {}/idb.sock --only simulator", stand.set(), stand.path),
+        });
+        let recover = |finish, processes: &[Process]| {
+            recover_tree(
+                &stand.path,
+                stand.set(),
+                UDID,
+                finish,
+                || Ok(session.clone()),
+                || Ok(processes.to_vec()),
+                || Ok(10.0),
+            )
+            .unwrap()
+        };
+        assert_eq!(recover(false, &processes)["tree"], "unknown");
+        drop(lock);
+        begin_tree_update(&stand.dir).unwrap();
+        assert_eq!(recover(false, &processes)["tree"], "unknown");
+        finish_tree_update(&stand.dir).unwrap();
+        assert_eq!(recover(false, &[])["tree"], "unknown");
+        assert_eq!(recover(false, &processes)["recovering"], true);
+        let observation = json!({
+                "version": 1, "bootSessionID": session, "bootId": BOOT, "since": 1, "samples": 3
+        });
+        save(&stand.dir, STOP_OBSERVATION, &observation).unwrap();
+
+        let mut orphan = processes[1].clone();
+        orphan.ppid = 1;
+        assert_eq!(
+            recover(false, std::slice::from_ref(&orphan))["tree"],
+            "present"
+        );
+        assert_eq!(recover(true, &[orphan])["tree"], "unknown");
+        assert!(stand.dir.join(TREE_PENDING).exists());
+        std::fs::remove_file(stand.dir.join(STOP_OBSERVATION)).unwrap();
+        assert_eq!(recover(true, &[])["tree"], "unknown");
+        save(&stand.dir, STOP_OBSERVATION, &observation).unwrap();
+        assert_eq!(recover(true, &[])["tree"], "absent");
+        assert!(!stand.dir.join(TREE_PENDING).exists());
+        stand.remove();
     }
 
     fn block_tree_save(dir: &Path) -> PathBuf {
