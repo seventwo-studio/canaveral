@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
-import { createReadStream, existsSync } from "node:fs";
+import { closeSync, constants, createReadStream, existsSync, openSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as yieldToIO } from "node:timers/promises";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
+import { ArchiveJournal } from "../src/cold-storage/archive-io.ts";
 import { HostRunner } from "../src/host.ts";
 import type { HostConfig, HostDependencies } from "../src/host.ts";
 import { normalizeOperatorTemplate } from "../src/control/templates.ts";
@@ -24,14 +25,17 @@ const leafs = ["canaveral-owner.json", "apple-prepare.json", "seed.json", "cloud
 const nativeLeafs = ["machine.json", "native-prepared", "efi.bin", "identity.bin", "cloud-init.iso"];
 const assignmentLeafs = ["assignment.json", "preparation.json", "access-token.json", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"];
 
-async function fixture(t: TestContext, options: { configured?: boolean; supported?: boolean; configFile?: boolean } = {}) {
+async function fixture(t: TestContext, options: { configured?: boolean; supported?: boolean; configFile?: boolean; guestAccess?: boolean; nativeLocks?: boolean; realReconcile?: boolean; probeIO?: boolean } = {}) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "canaveral-cold-host-"));
   const state = join(root, "state"), storageRoot = join(root, "storage"), storeRoot = join(root, "store");
   const machineId = randomUUID(), hostId = randomUUID(), storeId = randomUUID(), archiveId = randomUUID();
   const storage = join(storageRoot, machineId), native = join(storage, machineId.toUpperCase()), assignment = join(state, "machines", machineId);
   const supported = options.supported !== false;
-  const image = { id: "fixture", revision: "1", os: "linux", arch: "arm64", mode: "headless", minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 1 }, image: join(root, "base.raw") };
-  const machine = { id: machineId, templateId: image.id, template: normalizeOperatorTemplate(image), resources: image.minimum, name: "Fixture", desired: "stopped", observed: "stopped" };
+  const clientKey = "ssh-ed25519 YWJj";
+  const image = { ...(options.guestAccess ? { guestAccess: true, prepare: { driver: "cloud-init", user: "fixture",
+    sshAuthorizedKeys: [clientKey], files: [], packages: [], commands: [] } } : {}), id: "fixture", revision: "1", os: "linux", arch: "arm64", mode: "headless", minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 1 }, image: join(root, "base.raw") };
+  const machine = { id: machineId, templateId: image.id, template: normalizeOperatorTemplate(image), resources: image.minimum, name: "Fixture", desired: "stopped", observed: "stopped",
+    ...(options.guestAccess ? { preparation: { tokenHash: legacyDigest("p".repeat(43)) } } : {}) };
   const stopped = (generation: number) => ({ ...machine, coldStorageFence: { generation } });
   const fingerprint = assignmentFingerprint(machine);
   const base: ColdWorkBinding = { machineId, hostId, storeId, requestId: archiveId, archiveId, generation: 1, assignmentSha256: fingerprint };
@@ -72,12 +76,23 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   await writeFile(join(assignment, "ssh_host_ed25519_key.pub"), "ssh-ed25519 YWJj fixture\n");
   for (const name of ["provider.lock", "preparation-timing.json", "known_hosts"]) await writeFile(join(assignment, name), "", { mode: 0o600 });
 
+  const identityFile = join(root, "client-key");
+  if (options.guestAccess) {
+    await writeFile(identityFile, "fixture", { mode: 0o600 });
+    await writeFile(identityFile + ".pub", clientKey + "\n");
+    saveRecord(join(storage, "seed.json"), { fingerprint: legacyDigest("original helper bundle and callback URL"),
+      isoSha256: await digestFile(join(storage, "cloud-init.iso")), macAddress: guestMAC(machineId),
+      preparationTokenHash: legacyDigest("p".repeat(43)) });
+  }
   const config: HostConfig = { url: "http://127.0.0.1:1", stateDir: state, name: "fixture", provider: supported ? "apple" : "libvirt",
+    ...(options.guestAccess ? { guestAccess: { identityFile, helperManifest: join(root, "missing-new-helper.json") } } : {}),
     storage: storageRoot, templates: [image], capacity: { cpu: 4, memoryMiB: 4096, diskGiB: 16 },
     ...(options.configured !== false ? { coldStorage: { kind: "directory", root: storeRoot, storeId } } : {}) };
   const configFile = join(root, "host.json"), credentialsFile = join(root, "credentials.json");
   if (options.configFile) {
-    config.coldStorageConfigFile = configFile;
+    const alias = join(root, "config-alias");
+    await symlink(root, alias);
+    config.coldStorageConfigFile = join(alias, "host.json");
     saveRecord(configFile, { coldStorage: config.coldStorage });
   }
   const clock = { mono: 10, now() { return this.mono; }, wall() { return boot + this.mono; }, suspendAware: true };
@@ -89,42 +104,64 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
   const fixtureStore = await openColdStore({ kind: "directory", root: storeRoot, storeId },
     { hostId, stateDirectory: state, workingStorage: storageRoot, sameDevice: () => false });
   let response: RecordValue = { machines: [] }, sent: ColdHostHeartbeat | undefined, calls = 0, puts = 0, preflightCount = 0, closureCount = 0;
-  let probeFails = false;
+  let probeFails = false, locksObserved = 0, nativeBusy = false, gets = 0;
+  let beforeProbe: (() => Promise<void>) | undefined;
+  let beforeErase: ((path: string) => Promise<void>) | undefined;
   let afterCommand: ((mode: string, path: string) => void) | undefined;
   let afterPut: (() => void | Promise<void>) | undefined;
   let afterDelete: (() => void | Promise<void>) | undefined;
   const store: ColdStore = {
-    storeId, head: fixtureStore.head.bind(fixtureStore), list: fixtureStore.list.bind(fixtureStore), get: fixtureStore.get.bind(fixtureStore),
+    storeId, head: fixtureStore.head.bind(fixtureStore), list: fixtureStore.list.bind(fixtureStore),
+    async get(...args) { gets++; return fixtureStore.get(...args); },
     async delete(...args) { await fixtureStore.delete(...args); await afterDelete?.(); },
     async put(...args) { puts++; await fixtureStore.put(...args); await afterPut?.(); },
-    async preflight(signal) { preflightCount++; if (probeFails) throw new Error("Offline fixture"); await fixtureStore.preflight(signal); },
+    async preflight(signal) { preflightCount++; await beforeProbe?.(); if (probeFails) throw new Error("Offline fixture"); if (options.probeIO !== false) await fixtureStore.preflight(signal); },
   };
+  const nativeLocks = options.nativeLocks && process.platform === "darwin";
+  function assertLockHeld(path: string) {
+    assert.throws(() => { const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | 0x20); closeSync(fd); },
+      (error: NodeJS.ErrnoException) => ["EWOULDBLOCK", "EAGAIN"].includes(error.code ?? ""));
+    locksObserved++;
+  }
   const apple = new AppleProvider({
     storage: storageRoot, templates: [image], runner: join(root, "unused-runner"), nativeHelper: join(root, "fixture-removal-helper"),
-    withFileLock: async (_path: string, call: () => Promise<unknown>) => call(),
-    withRuntimeLock: async (_path: string, call: () => Promise<unknown>) => call(),
-    probeCommand: async () => ({ exitCode: 1, stdout: "", stderr: "" }),
+    ...(!nativeLocks ? { withFileLock: async (_path: string, call: () => Promise<unknown>) => call(),
+      withRuntimeLock: async (_path: string, call: () => Promise<unknown>) => call() } : {}),
+    probeCommand: async () => {
+      if (nativeLocks) {
+        assertLockHeld(join(assignment, "provider.lock"));
+        assertLockHeld(join(native, "runtime.lock"));
+      }
+      return { exitCode: nativeBusy ? 0 : 1, stdout: "", stderr: "" };
+    },
     processAbsent: (pid: number) => pid === 9876,
     command: async (argv: string[]) => {
+      if (argv[1] === "inspect") { calls++; return '{"locked":false}'; }
       const [, mode, parent, dev, ino, name, dirDev, dirIno, ownerHex, dest] = argv;
       const path = join(parent!, name!);
       assert.equal(dirname(path), parent);
       const parentStat = await lstat(parent!, { bigint: true }), dirStat = await lstat(path, { bigint: true });
       assert.deepEqual([String(parentStat.dev), String(parentStat.ino), String(dirStat.dev), String(dirStat.ino)], [dev, ino, dirDev, dirIno]);
       if (mode!.startsWith("quarantine")) {
+        if (nativeLocks) {
+          const nativeRoot = existsSync(storage) ? storage : join(storageRoot, `.removing-${machineId}-${archiveId}`);
+          assertLockHeld(join(assignment, "provider.lock"));
+          assertLockHeld(join(nativeRoot, machineId.toUpperCase(), "runtime.lock"));
+        }
         const marker = mode === "quarantine-assignment" ? "assignment.json" : "canaveral-owner.json";
         assert.equal((await readFile(join(path, marker))).toString("hex"), ownerHex);
         assert.equal(existsSync(join(parent!, dest!)), false);
         await rename(path, join(parent!, dest!));
       } else {
         assert.equal(mode, "erase");
+        await beforeErase?.(path);
         await rm(path, { recursive: true });
       }
       afterCommand?.(mode!, path);
       return "";
     },
   }, state);
-  apple.reconcile = async current => { calls++; return { state: current.desired }; };
+  if (!options.realReconcile) apple.reconcile = async current => { calls++; return { state: current.desired }; };
   const dependencies: HostDependencies = { clock, platform: "darwin",
     providerFactory: () => supported ? apple : { kind: "libvirt", check: async () => ({}), reconcile: apple.reconcile },
     openColdStore: async () => ({ ...store, close: async () => { closureCount++; } }), log: message => { if (process.env.COLD_FIXTURE_TRACE) console.error(message); },
@@ -166,9 +203,11 @@ async function fixture(t: TestContext, options: { configured?: boolean; supporte
     assert.ok(reportIndex !== undefined && reportIndex >= 0);
     reply(machines, tasks, [{ reportIndex, status, ...(status === "rejected" ? { code: "cold_report_stale" } : {}) }]);
   }
-  return { root, state, machine, archiveId, base, upload, configFile, credentialsFile, stopped, storage, native, assignment, store, clock, ready, nextReport, ack, reply,
+  return { root, state, machine, archiveId, base, upload, config, configFile, credentialsFile, stopped, storage, native, assignment, store, clock, ready, nextReport, ack, reply,
     get runner() { return runner; }, get sent() { return sent; }, get puts() { return puts; }, get calls() { return calls; },
-    get probes() { return preflightCount; }, get closures() { return closureCount; }, set probeFails(value: boolean) { probeFails = value; },
+    get probes() { return preflightCount; }, get gets() { return gets; }, set nativeBusy(value: boolean) { nativeBusy = value; }, get locksObserved() { return locksObserved; },
+    set beforeProbe(value: typeof beforeProbe) { beforeProbe = value; }, set beforeErase(value: typeof beforeErase) { beforeErase = value; },
+    malformed: (machines: RecordValue[] = []) => { response = { machines, coldStorage: { protocolVersion: 1, tasks: null } }; }, get closures() { return closureCount; }, set probeFails(value: boolean) { probeFails = value; },
     set afterCommand(value: typeof afterCommand) { afterCommand = value; }, set afterPut(value: typeof afterPut) { afterPut = value; },
     set afterDelete(value: typeof afterDelete) { afterDelete = value; }, offline: () => { response = { machines: [] }; },
     restart: async () => { runner = await restart(); },
@@ -192,10 +231,10 @@ async function uploadMachine(f: Awaited<ReturnType<typeof fixture>>) {
   return pin;
 }
 
-const timeout = { timeout: 90_000 };
+const timeout = { timeout: 150_000 };
 
 test("park, replay, remove through quarantine, restore sparse files and release", timeout, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { guestAccess: true, nativeLocks: true });
   const paths = [...leafs.map(name => join(f.storage, name)), ...nativeLeafs.map(name => join(f.native, name)), ...assignmentLeafs.map(name => join(f.assignment, name))];
   const before = await Promise.all(paths.map(async path => ({ bytes: await readFile(path), mode: (await lstat(path)).mode & 0o777 })));
   const diskPath = join(f.native, "disk.img"), diskPin = await digestFile(diskPath);
@@ -270,6 +309,12 @@ test("park, replay, remove through quarantine, restore sparse files and release"
   f.ack(released, [f.machine]);
   await f.runner.poll();
   assert.equal(f.runner.context(f.machine).folder, f.assignment);
+  if (process.platform === "darwin") {
+    assert.ok(f.locksObserved >= 8);
+    for (const lock of [join(f.assignment, "provider.lock"), join(f.native, "runtime.lock")]) {
+      closeSync(openSync(lock, constants.O_RDONLY | constants.O_NONBLOCK | 0x20));
+    }
+  }
 });
 
 for (const kind of ["unknown", "symbolic link", "hard link", "pending boot", "unsupported"] as const) {
@@ -318,10 +363,11 @@ test("configuration and credential rotation invalidate readiness within the coal
     bucket: "canaveral-fixture", prefix: "", pathStyle: true, credentialsFile: f.credentialsFile };
   saveRecord(f.credentialsFile, { accessKeyId: "fixture", secretAccessKey: "fixture" });
   saveRecord(f.configFile, { coldStorage: configuration });
+  f.clock.mono += 10;
   await f.runner.poll();
   assert.equal(f.sent?.capability?.ready, false);
   assert.equal(f.probes, 1);
-  f.clock.mono += 30;
+  f.clock.mono += 20;
   await f.ready();
   assert.equal(f.probes, 2);
   assert.equal(f.closures, 1);
@@ -336,7 +382,7 @@ test("configuration and credential rotation invalidate readiness within the coal
 });
 
 test("marker alone survives omission and restart; stale or duplicate directives do not escape it", timeout, async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, { realReconcile: true });
   f.reply([f.stopped(3)]);
   await f.runner.poll();
   await f.restart();
@@ -345,6 +391,10 @@ test("marker alone survives omission and restart; stale or duplicate directives 
   await f.runner.step();
   assert.throws(() => f.runner.context(f.machine), /fence/);
   await f.ready();
+  f.reply([{ ...f.machine, desired: "running" }, { ...f.machine, id: randomUUID(), desired: "stopped" }]);
+  await f.runner.poll();
+  await f.runner.step();
+  assert.equal(f.calls, 0);
   f.reply([], [f.upload]);
   await f.runner.poll();
   await f.runner.step();
@@ -412,7 +462,7 @@ test("park abort after quarantine intent is too late and removal resumes after a
   f.afterCommand = mode => { if (mode === "quarantine") throw new Error("Interrupted after quarantine"); };
   const failed = await f.nextReport(blocked("cold_operation_uncertain"));
   const abort = { ...f.base, phase: "park-abort", abortId: randomUUID(), archive: pin.archive };
-  f.ack(failed, [f.stopped(1)], [abort]);
+  f.ack(failed, [f.stopped(1)], [abort], "rejected");
   const tooLate = await f.nextReport(blocked("cold_abort_too_late"));
   assert.equal(tooLate.phase, "park-abort");
   f.afterCommand = undefined;
@@ -420,6 +470,13 @@ test("park abort after quarantine intent is too late and removal resumes after a
   const removed = await f.nextReport(complete("park-remove"));
   const deletion = { ...f.base, phase: "parked-delete", requestId: randomUUID(), generation: 2, archive: pin.archive };
   f.ack(removed, [], [deletion]);
+  f.afterDelete = () => { throw new Error("Lost parked deletion reply"); };
+  const lost = await f.nextReport(report => report.phase === "parked-delete" && report.state === "retrying");
+  f.afterDelete = undefined;
+  f.config.templates = [];
+  await f.restart();
+  await f.ready();
+  f.ack(lost, [], [deletion]);
   const deleted = await f.nextReport(complete("parked-delete"));
   f.ack(deleted, []);
   const release = await f.nextReport(report => report.phase === "parked-delete" && report.state === "released");
@@ -460,16 +517,28 @@ test("restore publish resumes after first rename and archive abandonment require
   const removed = await f.nextReport(complete("park-remove"));
   const restore = { ...f.base, requestId: randomUUID(), generation: 2, phase: "restore-publish", archive: pin.archive };
   f.ack(removed, [f.stopped(2)], [restore]);
+  await journalCrash(t, f, "publish intent", record => (record.storage as RecordValue)?.phase === "publishing", "staging.json");
+  assert.equal(existsSync(f.storage), false);
+  await f.restart();
+  await f.ready();
+  f.reply([f.stopped(2)], [restore]);
+  const { promise: storageMoved, resolve: sawStorageMove } = Promise.withResolvers<void>();
   // Fail after the storage publish rename and before recording its outcome.
   const { ArchiveJournal } = await import("../src/cold-storage/archive-io.ts");
   const write = ArchiveJournal.prototype.write;
   ArchiveJournal.prototype.write = function (name, value) {
     if (name === "staging.json" && (value as RecordValue).storage &&
         ((value as RecordValue).storage as RecordValue).phase === "published" &&
-        ((value as RecordValue).assignment as RecordValue).phase === "staged") throw new Error("Interrupted after publication");
+        ((value as RecordValue).assignment as RecordValue).phase === "staged") {
+      sawStorageMove();
+      throw new Error("Interrupted after publication");
+    }
     write.call(this, name, value);
   };
   t.after(() => { ArchiveJournal.prototype.write = write; });
+  await f.runner.poll();
+  await f.runner.step();
+  await storageMoved;
   const interrupted = await f.nextReport(report => report.phase === "restore-publish" && blocked("cold_operation_uncertain")(report));
   ArchiveJournal.prototype.write = write;
   assert.equal(existsSync(f.storage), true);
@@ -477,20 +546,323 @@ test("restore publish resumes after first rename and archive abandonment require
   await f.restart();
   await f.ready();
   const abort = { ...restore, phase: "restore-abort", abortId: randomUUID() };
-  f.ack(interrupted, [f.stopped(2)], [abort]);
+  f.ack(interrupted, [f.stopped(2)], [abort], "rejected");
   const tooLate = await f.nextReport(blocked("cold_abort_too_late"));
   assert.equal(tooLate.phase, "restore-abort");
   f.ack(tooLate, [f.stopped(2)], [restore]);
-  const published = await f.nextReport(complete("restore-publish"));
-  assert.equal(existsSync(f.assignment), true);
-
+  const { promise: renamed, resolve: sawRename } = Promise.withResolvers<void>();
+  ArchiveJournal.prototype.write = function (name, value) {
+    write.call(this, name, value);
+    if (name === "staging.json" && ((value as RecordValue).assignment as RecordValue)?.phase === "published") {
+      sawRename();
+      throw new Error("Interrupted after both roots reached their destinations");
+    }
+  };
+  await f.runner.poll();
+  await f.runner.step();
+  await renamed;
+  ArchiveJournal.prototype.write = write;
+  await f.restart();
   const keys = (await f.store.list(archivePrefix(f.base))).keys;
   f.probeFails = true;
-  f.clock.mono += 30;
+  f.reply([f.stopped(2)], [restore]);
+  const published = await f.nextReport(complete("restore-publish"));
+  assert.equal(existsSync(f.assignment), true);
+  assert.equal(f.sent?.capability?.ready, false);
   const cleanup = { ...restore, phase: "restore-delete", abandonId: randomUUID() };
   f.ack(published, [f.stopped(2)], [cleanup]);
   const tombstone = await f.nextReport(complete("restore-delete"));
   assert.ok(tombstone.phase === "restore-delete" && tombstone.state === "complete" && tombstone.archiveTombstoned);
   assert.deepEqual((await f.store.list(archivePrefix(f.base))).keys, keys);
   assert.equal(existsSync(f.storage), true);
+});
+
+test("one corrupt or malformed fence stays isolated from other assignments", timeout, async t => {
+  const f = await fixture(t);
+  const dir = join(f.state, "cold-storage", f.base.machineId);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, "state.json"), "{torn", { mode: 0o600 });
+  await f.restart();
+  await f.ready();
+  const second = { ...f.machine, id: randomUUID(), coldStorageFence: { generation: "bad" } };
+  const third = { ...f.machine, id: randomUUID() };
+  f.reply([f.stopped(1), second, third], [f.upload, { invalid: true }]);
+  await f.runner.poll();
+  await f.runner.step();
+  assert.throws(() => f.runner.context(f.machine), /fence/);
+  assert.throws(() => f.runner.context({ ...third, id: second.id }), /fence/);
+  assert.equal(f.runner.context(third).folder, join(f.state, "machines", third.id));
+  const warning = (f.runner.captureHealth().checks as RecordValue[]).find(check => check.id === "cold-journals");
+  assert.match(String(warning?.detail), new RegExp(f.base.machineId));
+  assert.match(String(warning?.detail), new RegExp(second.id));
+  assert.deepEqual(readRecord(join(f.state, "cold-storage", "invalid-tasks.json")).rejected,
+    [{ index: 1, code: "cold_item_invalid" }]);
+  await f.restart();
+  f.reply();
+  await f.runner.poll();
+  assert.throws(() => f.runner.context({ ...third, id: second.id }), /fence/);
+  assert.equal(f.puts, 0);
+});
+
+test("a malformed extension revokes an upload and a fresh directive resumes its interrupted chunk", timeout, async t => {
+  const f = await fixture(t);
+  await f.ready();
+  const { promise: entered, resolve: enter } = Promise.withResolvers<void>();
+  const { promise: released, resolve: resume } = Promise.withResolvers<void>();
+  f.afterPut = async () => { enter(); await released; };
+  f.reply([f.stopped(1)], [f.upload]);
+  await f.runner.poll();
+  await f.runner.step();
+  await entered;
+  f.malformed([f.stopped(1)]);
+  await f.runner.poll();
+  resume();
+  f.afterPut = undefined;
+  await f.restart();
+  await f.ready();
+  assert.equal(f.sent?.reports.length, 0);
+  f.reply([f.stopped(1)], [f.upload]);
+  const pin = await f.nextReport(complete("park-upload"));
+  assert.equal(pin.phase, "park-upload");
+});
+
+test("coalesced preflight holds park abort until the first probe settles", timeout, async t => {
+  const f = await fixture(t, { nativeLocks: true });
+  const { promise, resolve } = Promise.withResolvers<void>();
+  f.beforeProbe = () => promise;
+  const abort = { ...f.base, phase: "park-abort", abortId: randomUUID(), archive: null };
+  f.reply([f.stopped(1)], [abort]);
+  await f.runner.poll();
+  for (let i = 0; i < 4; i++) {
+    f.clock.mono += 10;
+    await f.runner.poll();
+    await f.runner.step();
+  }
+  assert.equal(f.probes, 1);
+  assert.deepEqual(f.sent?.reports, []);
+  if (process.platform === "darwin") {
+    const fd = openSync(join(f.assignment, "provider.lock"), constants.O_RDONLY | constants.O_NONBLOCK | 0x20);
+    try {
+      resolve();
+      while (!f.sent?.capability?.ready) {
+        await f.runner.poll();
+        await yieldToIO(10, undefined, { signal: t.signal });
+      }
+      await f.runner.step();
+      await f.runner.poll();
+      assert.deepEqual(f.sent?.reports, []);
+    } finally { closeSync(fd); }
+    f.clock.mono += 2;
+  }
+  resolve();
+  const done = await f.nextReport(complete("park-abort"));
+  assert.ok(done.phase === "park-abort" && done.state === "complete" && done.uploadDisposition === "deleted");
+  if (process.platform === "darwin") assert.ok(f.locksObserved >= 2);
+});
+
+test("blocked work waits a minute, then doubles its delay and suppresses only stint-local rejections", timeout, async t => {
+  const f = await fixture(t, { probeIO: false });
+  await f.ready();
+  const path = join(f.native, "invalid-layout");
+  await writeFile(path, "unexpected");
+  f.reply([f.stopped(1)], [f.upload]);
+  let attempts = 0;
+  const write = ArchiveJournal.prototype.write;
+  ArchiveJournal.prototype.write = function (name, value) {
+    if (name === "state.json" && ((value as RecordValue).task as RecordValue)?.phase === "park-upload" &&
+        (value as RecordValue).fenced && (value as RecordValue).generation === 1) attempts++;
+    write.call(this, name, value);
+  };
+  t.after(() => { ArchiveJournal.prototype.write = write; });
+  const first = await f.nextReport(blocked("cold_source_layout_unsupported"));
+  f.ack(first, [f.stopped(1)], [f.upload], "rejected");
+  await f.runner.poll();
+  const afterAck = attempts;
+  for (let i = 0; i < 5; i++) {
+    f.clock.mono += 10;
+    await f.runner.poll();
+    await f.runner.step();
+  }
+  assert.equal(attempts, afterAck);
+  f.clock.mono += 10;
+  await f.runner.poll();
+  await f.runner.step();
+  while (attempts === afterAck) await yieldToIO(10, undefined, { signal: t.signal });
+  // Let the synchronous layout refusal settle before advancing the monotonic clock.
+  await yieldToIO(0);
+  assert.equal(attempts, afterAck + 1);
+  for (let i = 0; i < 11; i++) {
+    f.clock.mono += 10;
+    await f.runner.poll();
+    await f.runner.step();
+  }
+  assert.equal(attempts, afterAck + 1);
+  await f.runner.poll();
+  assert.deepEqual(f.sent?.reports, []);
+  f.reply([f.stopped(1)]);
+  await f.runner.poll();
+  f.reply([f.stopped(1)], [f.upload]);
+  const replay = await f.nextReport(blocked("cold_source_layout_unsupported"));
+  assert.deepEqual(replay, first);
+});
+
+for (const phase of ["park-remove", "restore-publish"] as const) {
+  test(`an acknowledged ${phase} completion racing abort advances its journal`, timeout, async t => {
+    const f = await fixture(t);
+    const archive = { formatVersion: 1, manifestSha256: "1".repeat(64), manifestBytes: 2, logicalBytes: 0, archiveBytes: 2 };
+    const binding = phase === "park-remove" ? f.base : { ...f.base, requestId: randomUUID(), generation: 2 };
+    const abort = { ...binding, phase: phase === "park-remove" ? "park-abort" : "restore-abort", abortId: randomUUID(), archive };
+    const report = { ...binding, phase, state: "complete", manifestSha256: archive.manifestSha256,
+      ...(phase === "park-remove" ? { storageRemoved: true } : { storagePublished: true, executionStopped: true }) } as ColdWorkReport;
+    const dir = join(f.state, "cold-storage", f.base.machineId);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    saveRecord(join(dir, "state.json"), { generation: binding.generation, fenced: true, task: abort, assignment: f.machine,
+      reports: [{ report }], parked: { pin: archive, archiveId: binding.archiveId, storeId: binding.storeId, assignmentSha256: binding.assignmentSha256 } });
+    await f.restart();
+    await f.ready();
+    f.ack(report, [f.stopped(binding.generation)]);
+    await f.runner.poll();
+    assert.equal((readRecord(join(dir, "state.json")).task as RecordValue).phase, phase);
+  });
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function refusedOrphans(f: Fixture, prefix: string) {
+  const inventory = await f.runner.inspectStorage();
+  const entries = (inventory?.entries as RecordValue[]).filter(entry => String(entry.name).startsWith(prefix));
+  assert.ok(entries.length > 0);
+  assert.ok(entries.every(entry => entry.removable === false && entry.reason === "cold_storage_custody"));
+  const names = entries.map(entry => entry.name);
+  const purge = Reflect.get(f.runner, "purgeStorage") as (id: string, args: RecordValue, live: () => boolean) => Promise<RecordValue>;
+  const attempt = await purge.call(f.runner, randomUUID(), { entries: names }, () => true);
+  assert.ok(((attempt.result as RecordValue).entries as RecordValue[]).every(entry => entry.state === "refused"));
+}
+
+async function journalCrash(t: TestContext, f: Fixture, phase: string, match: (value: RecordValue) => boolean, journal: string) {
+  const write = ArchiveJournal.prototype.write;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  function interrupt(this: ArchiveJournal, name: string, value: unknown) {
+    write.call(this, name, value);
+    if (name === journal && match(value as RecordValue)) {
+      resolve();
+      throw new Error(`Interrupted at ${phase}`);
+    }
+  }
+  ArchiveJournal.prototype.write = interrupt;
+  try {
+    await f.runner.poll();
+    await f.runner.step();
+    await Promise.race([promise, new Promise<void>((_, reject) => {
+      t.signal.addEventListener("abort", () => reject(t.signal.reason), { once: true });
+    })]);
+  } finally { ArchiveJournal.prototype.write = write; }
+}
+
+test("removal recovers before rename, after assignment rename, during erase and before receipt", timeout, async t => {
+  const f = await fixture(t);
+  const pin = await uploadMachine(f);
+  const remove = { ...f.base, phase: "park-remove", archive: pin.archive };
+  const phases = (record: RecordValue, storage: string, assignment: string) =>
+    (record.storage as RecordValue)?.phase === storage && (record.assignment as RecordValue)?.phase === assignment;
+  f.ack(pin, [f.stopped(1)], [remove]);
+  await journalCrash(t, f, "removal intent", record => phases(record, "planned", "planned"), "removal.json");
+  assert.ok(existsSync(f.storage) && existsSync(f.assignment));
+  await f.restart();
+  await f.ready();
+
+  const { promise: renamed, resolve: sawRename } = Promise.withResolvers<void>();
+  f.afterCommand = mode => { if (mode === "quarantine-assignment") { sawRename(); throw new Error("Lost assignment rename reply"); } };
+  f.reply([f.stopped(1)], [remove]);
+  await f.runner.poll();
+  await f.runner.step();
+  await renamed;
+  f.afterCommand = undefined;
+  assert.ok(!existsSync(f.storage) && !existsSync(f.assignment));
+  await refusedOrphans(f, ".removing-");
+  await f.restart();
+  await f.ready();
+
+  const { promise: partial, resolve: sawPartial } = Promise.withResolvers<void>();
+  f.beforeErase = async path => {
+    await rm(join(path, f.base.machineId.toUpperCase(), "disk.img"));
+    sawPartial();
+    throw new Error("Lost reply during descriptor-relative erase");
+  };
+  f.reply([f.stopped(1)], [remove]);
+  await f.runner.poll();
+  await f.runner.step();
+  await partial;
+  f.beforeErase = undefined;
+  await f.restart();
+  await f.ready();
+
+  f.reply([f.stopped(1)], [remove]);
+  await journalCrash(t, f, "completed erase", record => phases(record, "absent", "absent"), "removal.json");
+  await f.restart();
+  await f.ready();
+  f.reply([f.stopped(1)], [remove]);
+  assert.equal((await f.nextReport(complete("park-remove"))).phase, "park-remove");
+});
+
+test("archive readback can settle removal when both payloads disappeared without a removal journal", timeout, async t => {
+  const f = await fixture(t);
+  const pin = await uploadMachine(f);
+  await rm(f.storage, { recursive: true });
+  await rm(f.assignment, { recursive: true });
+  f.ack(pin, [f.stopped(1)], [{ ...f.base, phase: "park-remove", archive: pin.archive }]);
+  assert.equal((await f.nextReport(complete("park-remove"))).phase, "park-remove");
+  assert.ok(!existsSync(join(f.state, "cold-storage", f.base.machineId, "generation-1", "removal.json")));
+});
+
+test("restore abort adopts and clears a staging directory created before its identity was saved", timeout, async t => {
+  const f = await fixture(t);
+  const pin = await uploadMachine(f);
+  const remove = { ...f.base, phase: "park-remove", archive: pin.archive };
+  f.ack(pin, [f.stopped(1)], [remove]);
+  const removed = await f.nextReport(complete("park-remove"));
+  const restore = { ...f.base, requestId: randomUUID(), generation: 2, phase: "restore-publish", archive: pin.archive };
+  const stage = join(dirname(f.storage), `.cold-restore-${f.base.machineId}-2`);
+  const write = ArchiveJournal.prototype.write;
+  ArchiveJournal.prototype.write = function (name, value) {
+    if (name === "staging.json" && ((value as RecordValue).storage as RecordValue)?.phase === "staged" && existsSync(stage)) {
+      throw new Error("Interrupted after mkdir, before recording the stage identity");
+    }
+    write.call(this, name, value);
+  };
+  t.after(() => { ArchiveJournal.prototype.write = write; });
+  f.ack(removed, [f.stopped(2)], [restore]);
+  const blockedRestore = await f.nextReport(report => report.phase === "restore-publish" && blocked("cold_operation_uncertain")(report));
+  ArchiveJournal.prototype.write = write;
+  await f.restart();
+  await f.ready();
+  await refusedOrphans(f, ".cold-restore-");
+  f.ack(blockedRestore, [f.stopped(2)], [{ ...restore, phase: "restore-abort", abortId: randomUUID() }]);
+  await f.nextReport(complete("restore-abort"));
+  assert.equal(existsSync(stage), false);
+  assert.equal(existsSync(f.storage), false);
+});
+
+test("blocked removal rechecks the manifest without rereading unchanged archive chunks", timeout, async t => {
+  const f = await fixture(t, { probeIO: false });
+  const pin = await uploadMachine(f);
+  const remove = { ...f.base, phase: "park-remove", archive: pin.archive };
+  f.nativeBusy = true;
+  f.ack(pin, [f.stopped(1)], [remove]);
+  const blockedRemoval = await f.nextReport(report => report.phase === "park-remove" && blocked("cold_operation_uncertain")(report));
+  assert.ok(existsSync(f.storage));
+  f.ack(blockedRemoval, [f.stopped(1)], [remove]);
+  await f.runner.poll();
+  const gets = f.gets;
+  for (let i = 0; i < 5; i++) {
+    f.clock.mono += 10;
+    await f.runner.poll();
+    await f.runner.step();
+  }
+  assert.equal(f.gets, gets);
+  f.nativeBusy = false;
+  f.clock.mono += 10;
+  await f.runner.poll();
+  await f.nextReport(complete("park-remove"));
+  assert.equal(f.gets, gets + 1);
 });
