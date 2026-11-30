@@ -120,17 +120,18 @@ export function observeCaptureRecovery(db: DatabaseSync, host: string, body: Rec
     if (entry.generation !== capture.generation || entry.machineId !== capture.machine || entry.kind !== capture.kind) {
       reason = 'Capture journal disagrees with the controller assignment.';
     } else if (entry.restored && entry.state === 'attaching') {
-      // Admission reconciles this device's interrupted attachment from its own history.
-      // Do not let the restored file replace the controller's stronger dispatch evidence.
       continue;
     } else if (
-      (entry.restored && entry.state === 'started') ||
       (entry.state === 'attaching' && capture.journal_state !== null && capture.journal_state !== 'attaching') ||
       ((capture.state === 'finished' || capture.finish_prepared === 1 || capture.journal_state === 'finished') && entry.state !== 'finished') ||
       (capture.state !== 'finished' && capture.journal_state === 'unknown' && entry.state !== 'unknown') ||
       (capture.journal_host_cleaned === 1 && entry.hostCleaned !== true)
     ) {
       reason = 'Capture journal regressed or was restored without stop proof.';
+    } else if (entry.restored && entry.state === 'started') {
+      // Missing dispatch proof is scoped to this assignment. Terminal history
+      // above still detects a journal that actually regressed.
+      continue;
     } else {
       // An attributable journal can accurately record an unproven native stop.
       // That reservation stays held under the ordinary device cleanup rules.

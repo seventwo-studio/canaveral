@@ -661,12 +661,12 @@ export class SessionConnection implements SessionChannel {
   /** False once the controller ends the pair (for example on revocation) or authority lapses. */
   get open(): boolean { return !this.failure && this.allowed(); }
   private check(): void { if (this.failure) throw this.failure; if (!this.allowed()) throw new ServiceError("Session authorization or connection ended.", 410, { code: "session_disconnected", retryable: false }); }
-  static async connect(origin: string, path: string, token: string, options: { authorized?: () => boolean; binding?: Binding; ca?: ConnectionOptions["ca"]; heartbeat?: SessionHeartbeat } = {}): Promise<SessionConnection> {
+  static async connect(origin: string, path: string, token: string, options: { authorized?: () => boolean; binding?: Binding; ca?: ConnectionOptions["ca"]; heartbeat?: SessionHeartbeat; onUnclaimed?: () => void } = {}): Promise<SessionConnection> {
     let url: URL; try { url = new URL(origin); } catch { throw new ServiceError("Invalid session origin.", 400); }
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash || !/^\/v1\/(?:(hosts|leases)\/[0-9a-f-]+\/(?:sessions|tunnels)|(hosts|machines)\/[0-9a-f-]+\/(?:video-sessions|display-sessions|live-views)|leases\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/.test(path)) throw new ServiceError("Invalid session origin or attachment path.", 400);
     secret(token);
     const allowed = options.authorized ?? (() => true), heartbeat = heartbeatOption(options.heartbeat);
-    if (!allowed()) throw new ServiceError("Session authorization ended.", 410);
+    if (!allowed()) { options.onUnclaimed?.(); throw new ServiceError("Session authorization ended.", 410); }
     const key = randomBytes(16).toString("base64"), expected = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
     const socket = await new Promise<Duplex>((resolve, reject) => {
       const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, { method: "GET", path, agent: false, timeout: 20_000,
@@ -681,8 +681,15 @@ export class SessionConnection implements SessionChannel {
         }
         stream.pause(); if (head.length) stream.unshift(head); resolve(stream);
       });
-      req.once("response", response => { clearTimeout(timer); response.destroy(); reject(response.statusCode === 409 && response.headers["x-canaveral-error"] === "capture_journal_uncertain"
-        ? captureJournalRefusal() : new ServiceError("Session upgrade rejected.", response.statusCode ?? 503)); });
+      req.once("response", response => {
+        clearTimeout(timer); response.destroy();
+        // Capture brokers return these authentication and identity refusals
+        // before claiming a peer, including in v0.7.1. EOF and other statuses
+        // can occur after a durable claim, so they cannot prove non-attachment.
+        if ([401, 403, 404].includes(response.statusCode ?? 0)) options.onUnclaimed?.();
+        reject(response.statusCode === 409 && response.headers["x-canaveral-error"] === "capture_journal_uncertain"
+          ? captureJournalRefusal() : new ServiceError("Session upgrade rejected.", response.statusCode ?? 503));
+      });
       req.once("error", () => { clearTimeout(timer); reject(new ServiceError("Session connection failed; no input is automatically replayed.", 503, { retryable: false })); });
       req.end();
     });

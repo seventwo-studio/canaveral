@@ -17,14 +17,14 @@ const uuid = (value: unknown): string => {
 };
 
 function validate(kind: Kind, saved: Saved): void {
-  const { state, cleaned, hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, stop } = saved;
+  const { state, cleaned, hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, unclaimed, stop } = saved;
   const unfinished = state === 'attaching' || state === 'started';
   const finished = state === 'finished' && cleaned === true;
   const unknown = state === 'unknown' && cleaned === false;
   if (unfinished ? cleaned !== undefined : !finished && !unknown) throw new Error('Invalid capture state or cleanup marker.');
-  if ([hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged].some(value => value !== undefined && value !== true) ||
+  if ([hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, unclaimed].some(value => value !== undefined && value !== true) ||
       (unfinished && [hostCleaned, deviceStopped, ackReceived, legacyReceipt, cleanupAcknowledged, stop].some(value => value !== undefined)) ||
-      (cleanupAcknowledged && !finished) ||
+      (cleanupAcknowledged && !finished && !hostCleaned) || (unclaimed && (!finished || ackReceived || hostCleaned || stop)) ||
       (ackReceived && (kind !== 'video' || !finished)) ||
       (deviceStopped && (kind !== 'live' || hostCleaned !== true))) throw new Error('Invalid capture cleanup evidence.');
   if (stop !== undefined) {
@@ -204,21 +204,41 @@ export class CaptureJournals {
   retire(report: ReturnType<CaptureJournals['report']>, acknowledged: Set<unknown>, busy: (id: string) => boolean, legacy: boolean): void {
     if (this.blocked) return;
     for (const observed of report.entries) {
-      if (busy(observed.id) || !(['finished', 'unknown'].includes(String(observed.state)) ||
-          observed.restored && observed.state === 'attaching')) continue;
+      if (busy(observed.id)) continue;
       const entry = this.entries.get(observed.id);
       if (!entry || entry.saved.state !== observed.state || entry.generation !== observed.generation ||
-          !(acknowledged.has(entry.id) || legacy && entry.saved.cleanupAcknowledged === true)) continue;
-      this.read(entry);
-      unlinkSync(entry.path);
-      this.entries.delete(entry.id);
-      this.stamps.delete(entry.path);
+          entry.machineId !== observed.machineId || entry.restored !== observed.restored ||
+          entry.kind !== (observed.kind === 'record' ? 'video' : 'live')) continue;
+      const controllerSettled = acknowledged.has(entry.id) && (entry.restored ||
+        entry.saved.state === 'finished' || entry.saved.state === 'unknown');
+      if (controllerSettled) this.remove(entry);
+    }
+    if (!legacy) return;
+    // These proofs are local. They remain usable when the inventory is too
+    // large to fit in a heartbeat sent to a controller that ignores it.
+    let retired = 0;
+    for (const entry of this.entries.values()) {
+      if (busy(entry.id) || (entry.saved.unclaimed !== true && entry.saved.cleanupAcknowledged !== true)) continue;
+      this.remove(entry);
+      if (++retired === 256) break;
     }
   }
 
-  restoredAttachment(id: string): boolean {
+  private remove(entry: ObservedJournal): void {
+    this.read(entry);
+    unlinkSync(entry.path);
+    this.entries.delete(entry.id);
+    this.stamps.delete(entry.path);
+  }
+
+  unacknowledgedReceipts(): Journal[] {
+    return [...this.entries.values()].filter(({ saved }) => (saved.state === 'finished' || saved.hostCleaned === true) &&
+      saved.unclaimed !== true && saved.cleanupAcknowledged !== true);
+  }
+
+  restoredInFlight(id: string): boolean {
     const entry = this.entries.get(id);
-    return entry?.restored === true && entry.saved.state === 'attaching';
+    return entry?.restored === true && (entry.saved.state === 'attaching' || entry.saved.state === 'started');
   }
 
   forDevice(kind: Kind, machineId: string): { id: string; saved: Saved; restored: boolean }[] {

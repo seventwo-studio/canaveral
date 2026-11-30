@@ -102,8 +102,8 @@ export class MobileVideoSessions implements ControlModule {
         const captureJournalAcknowledged = reported.filter(entry => {
           const r = assignments.get(entry.id);
           if (!r || r.generation !== entry.generation || r.machine !== entry.machineId || r.kind !== entry.kind) return false;
-          if (entry.restored && entry.state === 'attaching') {
-            // End the stale attempt in this transaction, so an attachment cannot race retirement.
+          if (entry.restored && (entry.state === 'attaching' || entry.state === 'started')) {
+            // End the stale attempt in this transaction, so attachment and dispatch cannot race retirement.
             if (!r.cleaned) {
               this.disconnect(db, r);
               if (r.host_attached && (!r.dispatch_required || r.dispatch_granted)) return false;

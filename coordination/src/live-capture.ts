@@ -58,7 +58,7 @@ export type LiveViewItem =
   | { type: 'segment'; epoch: number; sequence: number; keyframe: boolean; data: Buffer }
   | { type: 'end'; reason: LiveHostEndReason };
 export interface LiveSubscription { next(timeoutMs: number): Promise<LiveViewItem | null>; close(): void }
-export interface LiveCaptureHandle { subscribe(live: () => boolean): LiveSubscription; release(): void }
+export interface LiveCaptureHandle { subscribe(live: () => boolean): LiveSubscription; release(unclaimed?: boolean): void }
 /** Thrown by `acquire`. `journaled` tells whether this runner holds a journal for the capture:
  * only then may it attach as its host, because only then will a cleanup receipt follow. */
 export class LiveCaptureRefused extends ServiceError {
@@ -146,6 +146,7 @@ class Subscription implements LiveSubscription {
 
 class Capture {
   refs = 0;
+  private mayHaveAttached = false;
   closing = false;
   ended: LiveHostEndReason | undefined;
   /** A native epoch ended without positive cleanup proof. */
@@ -198,7 +199,10 @@ class Capture {
     }
     this.poke();
   }
-  release(): void { if (--this.refs <= 0) { this.closing = true; this.poke(); } }
+  release(unclaimed: boolean): void {
+    this.mayHaveAttached ||= !unclaimed;
+    if (--this.refs <= 0) { this.closing = true; this.poke(); }
+  }
   finish(reason: LiveHostEndReason): void {
     if (this.ended) return;
     this.ended = reason; this.detach();
@@ -285,9 +289,10 @@ class Capture {
     // confirmed encoder exit may be reported for a guest recorder; anything else stays unknown.
     const stop = this.fence ? { stop: this.fence } : {};
     const receipt: LiveReceipt | undefined = !this.nativeStarted || !this.unknown ? { cleaned: true, ...stop } : this.encodersExited && this.source?.guestSource ? { hostCleaned: true, ...stop } : undefined;
-    this.hub.journal(this.job, { state: receipt && 'cleaned' in receipt ? 'finished' : 'unknown', cleaned: !!receipt && 'cleaned' in receipt, ...(receipt && 'hostCleaned' in receipt ? { hostCleaned: true } : {}), ...stop });
+    const unclaimed = !this.nativeStarted && !this.mayHaveAttached && this.refs === 0;
+    this.hub.journal(this.job, { ...(unclaimed ? { unclaimed: true } : {}), state: receipt && 'cleaned' in receipt ? 'finished' : 'unknown', cleaned: !!receipt && 'cleaned' in receipt, ...(receipt && 'hostCleaned' in receipt ? { hostCleaned: true } : {}), ...stop });
     this.hub.forget(this);
-    if (receipt) await this.hub.options.report(this.job, receipt).catch(() => {});
+    if (receipt && !unclaimed) await this.hub.options.report(this.job, receipt).catch(() => {});
   }
 }
 
@@ -321,7 +326,7 @@ export class LiveCaptureHub {
     }
     const held = capture; held.refs++;
     let released = false;
-    return { subscribe: live => held.subscribe(live), release: () => { if (!released) { released = true; held.release(); } } };
+    return { subscribe: live => held.subscribe(live), release: (unclaimed = false) => { if (!released) { released = true; held.release(unclaimed); } } };
   }
   /** Reserve synchronously before a native source can open. Live-view acquisition uses the
    * same per-device state, including captures that are still proving their cleanup. */

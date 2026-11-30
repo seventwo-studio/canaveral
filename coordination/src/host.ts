@@ -182,6 +182,7 @@ function loopbackController(base: URL): boolean {
 }
 
 function savedCaptureReceipt(saved: RecordValue): RecordValue | undefined {
+  if (saved.unclaimed === true) return;
   // A host-only receipt confirms encoder exit and needs independent proof of the guest's stop.
   const cleanup = saved.state === 'finished' && saved.cleaned === true ? { cleaned: true }
     : saved.hostCleaned === true ? { hostCleaned: true } : undefined;
@@ -420,6 +421,8 @@ export class HostRunner {
   private captureTraffic: Promise<unknown> = Promise.resolve();
   private captureRecoveryChallenge: string | undefined;
   private captureDispatch = false;
+  private legacyCaptureReceiptScan = false;
+  private legacyCaptureReceiptCursor = 0;
 
   /** A heartbeat cannot describe a snapshot taken before an attachment or dispatch the
    * controller has already accepted. Serialize their bounded requests with capture reports. */
@@ -476,7 +479,7 @@ export class HostRunner {
     };
     const acknowledge = async (body: RecordValue) => {
       const reply = await send(body);
-      if (!this.captureDispatch && reply.cleaned === true && body.cleaned === true) {
+      if (!this.captureDispatch && reply.cleaned === true) {
         const saved = this.captureJournals.load(kind, machineId, id, generation)?.saved;
         if (saved) this.captureJournals.save(kind, id, { ...saved, cleanupAcknowledged: true });
       }
@@ -929,6 +932,7 @@ export class HostRunner {
     for (const [id, record] of this.guard.records) if (record.retired) this.updateAssignments.delete(id);
     saveRecord(join(this.state, "update-assignments.json"), { machines: [...this.updateAssignments.values()] });
     this.captureDispatch = response.captureDispatch === true;
+    this.legacyCaptureReceiptScan = !this.captureDispatch;
     this.assignments = machines; this.queues = queues; this.lastContact = timed ? sent : 0;
     const acknowledged = new Set(Array.isArray(response.captureJournalAcknowledged) ? response.captureJournalAcknowledged : []);
     const heldCaptures = new Set([...queues.video, ...queues.liveCaptures].map(job => job.id));
@@ -1341,6 +1345,7 @@ export class HostRunner {
     this.outboundSessions?.step((this.queues.sessions ?? []) as unknown as RunnerSessionJob[]);
     this.stepVideo();
     this.stepLive();
+    this.stepLegacyCaptureReceipts();
     this.stepDisplay();
     this.stepTunnels();
     this.stepHostOperations();
@@ -1353,6 +1358,26 @@ export class HostRunner {
       if (kind === "inference" && adapter) this.launch(`${kind}:${id}`, authorized, async context => this.publish(target, id, await adapter.execute(task, context)));
       else this.launch(`${kind}:${id}`, authorized, context => this.durableWork(kind, task, target, c => adapter ? adapter.execute(task, c) : Promise.resolve({ state: "failed", result: { code: "capability_unsupported", detail: `No ${kind} execution adapter is installed; no effect was started.` } }), context));
     }
+  }
+  private stepLegacyCaptureReceipts(): void {
+    if (!this.legacyCaptureReceiptScan || !this.identity || !this.fresh()) return;
+    this.legacyCaptureReceiptScan = false;
+    const key = 'legacy-capture-receipts';
+    if (this.active.has(key)) return;
+    this.captureJournals.scan();
+    if (this.captureJournals.blocked) return;
+    const held = new Set([...(this.queues.video ?? []), ...(this.queues.liveCaptures ?? [])].map(job => job.id));
+    const detached = this.captureJournals.unacknowledgedReceipts().filter(({ id }) =>
+      !held.has(id) && !this.active.has(`video:${id}`) && !this.active.has(`live-capture:${id}`) && !this.liveCaptures?.active(id));
+    if (!detached.length) return;
+    const count = Math.min(4, detached.length), first = this.legacyCaptureReceiptCursor % detached.length;
+    this.legacyCaptureReceiptCursor = first + count;
+    this.launch(key, () => this.fresh() && !this.captureDispatch, async context => {
+      for (let i = 0; i < count && context.authorized(); i++) {
+        const { kind, id, machineId, generation } = detached[(first + i) % detached.length]!;
+        await this.reportVideoReceipt(kind, machineId, id, generation).catch(() => {});
+      }
+    });
   }
   private stepVideo(): void {
     if (!this.queues.video?.length) return;
@@ -1492,12 +1517,16 @@ export class HostRunner {
     const identity = this.identity, machine = this.assignments.find(m => m.id === job.machineId);
     if (!identity || !machine || !context.authorized()) return;
     const id = identifier(job.id), generation = identifier(job.generation);
-    let refusal: ServiceError | undefined;
+    let refusal: ServiceError | undefined, unclaimed = false;
     let channel: SessionConnection | undefined, handle: ReturnType<LiveCaptureHub['acquire']> | undefined;
     const authorized = () => !context.signal.aborted && context.authorized();
     const ownerAuthorized = () => machine.lease != null || typeof machine.ownerId === 'string' &&
       this.assignments.some(current => current.id === machine.id && current.lease == null && current.ownerId === machine.ownerId);
     const capture = { id: identifier(job.captureId), generation: identifier(job.captureGeneration), machineId: String(machine.id) };
+    // v0.7.1 omits the attachment flag. Its capture row stays pending until
+    // the first host peer is claimed, even if a consumer has attached.
+    const noEarlierClaim = job.captureHostAttached === false || (this.queues.liveCaptures ?? []).some(queued =>
+      queued.id === capture.id && queued.generation === capture.generation && queued.state === 'pending');
     const recheckAdmission = () => {
       const conflict = handle ? this.liveAdmissionRefusal(capture.machineId, capture.id) : undefined;
       if (!handle) this.captureJournals.scan();
@@ -1515,7 +1544,7 @@ export class HostRunner {
         if (!authorized()) return;
         if (!ownerAuthorized()) throw new ServiceError('Live view rejected.', 404);
         const saved = this.liveHub.options.load(capture.id, capture.machineId, capture.generation);
-        if (this.captureJournals.restoredAttachment(capture.id)) return;
+        if (saved?.unclaimed === true || this.captureJournals.restoredInFlight(capture.id)) return;
         if (job.captureHostAttached === true && !saved) return;
         source = this.liveSource(machine, capture);
         // The hub checks its live reservation synchronously even if this queue snapshot
@@ -1537,7 +1566,7 @@ export class HostRunner {
         } else if (!(error instanceof LiveCaptureRefused) || !error.journaled) return;
       }
       channel = await this.orderCaptureTraffic(() => SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/live-views/${id}/${generation}`, identity.credential,
-        { authorized, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }));
+        { authorized, onUnclaimed: () => { unclaimed = true; }, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }));
       recheckAdmission();
       const ready = await channel.receive(30), stream = channel;
       recheckAdmission();
@@ -1566,7 +1595,7 @@ export class HostRunner {
       if (!channel && this.captureJournals.blocked) await this.reportCaptureFault();
       // A viewer holds no durable intent: a refused attach, a departed viewer or lost authority
       // ends it. The capture's own journal and receipt are the hub's.
-    } finally { channel?.close(); handle?.release(); }
+    } finally { channel?.close(); handle?.release(unclaimed && noEarlierClaim); }
   }
   /** Lease port tunnels. Each delivered tunnel is attempted once: its journal is written before
    * the broker attach and before any mapping, and a restart never installs it again. A tunnel
@@ -1766,7 +1795,7 @@ export class HostRunner {
     const { runtime, image, folder } = this.context(machine);
     // hostCleaned: this runner's own encoder is confirmed exited (or never started). For a leased
     // emulator that alone may be reported when the guest recorder's stop is unproven.
-    let channel: SessionConnection | undefined, captureStarted = false, cleaned = false, hostCleaned = true, ackReceived = false;
+    let channel: SessionConnection | undefined, unclaimed = false, captureStarted = false, cleaned = false, hostCleaned = true, ackReceived = false;
     let release: (() => void) | undefined;
     const leased = machine.lease != null;
     const recordingId = identifier(job.id), machineId = identifier(machine.id);
@@ -1778,7 +1807,8 @@ export class HostRunner {
     }
     try {
       channel = await this.orderCaptureTraffic(() => SessionConnection.connect(this.config.url, `/v1/hosts/${identity.id}/video-sessions/${identifier(job.id)}/${identifier(job.generation)}`, identity.credential,
-        { authorized: () => !context.signal.aborted && context.authorized(), ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }));
+        { authorized: () => !context.signal.aborted && context.authorized(), onUnclaimed: () => { unclaimed = true; },
+          ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) }));
       const ready = await channel.receive(30);
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== job.id || ready.generation !== job.generation || ready.capability !== 'video') throw unknownOutcome('Video peers did not attach.');
       this.captureJournals.scan();
@@ -1839,9 +1869,9 @@ export class HostRunner {
       const hostOnly = !cleaned && leased && hostCleaned, delivery = ackReceived ? { ackReceived: true } : {};
       try {
         if (!this.captureJournals.blocked) this.captureJournals.save('video', recordingId,
-          { generation, machineId, state: cleaned ? 'finished' : 'unknown', cleaned, ...(hostOnly ? { hostCleaned: true } : {}), ...delivery });
+          { generation, machineId, state: cleaned ? 'finished' : 'unknown', cleaned, ...(hostOnly ? { hostCleaned: true } : {}), ...(unclaimed ? { unclaimed: true } : {}), ...delivery });
       } finally { release?.(); }
-      if (!this.captureJournals.blocked && (cleaned || hostOnly)) {
+      if (!this.captureJournals.blocked && !unclaimed && (cleaned || hostOnly)) {
         try { await this.reportVideoReceipt('video', machineId, recordingId, generation); }
         catch { this.log('Video cleanup receipt was not acknowledged; its reservation is retained.'); }
       }

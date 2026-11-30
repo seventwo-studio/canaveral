@@ -12,11 +12,12 @@ import { HostRunner } from '../../src/host.ts';
 import type { HostConfig } from '../../src/host.ts';
 import { MobileProvider, markCaptureNotRunning } from '../../src/providers/mobile.ts';
 import type { Authorized, DeviceRequest, NativePipe, RecordValue } from '../../src/providers/mobile.ts';
-import { MobileVideoClient } from '../../src/video-sdk.ts';
+import { MachineLiveClient, MobileVideoClient } from '../../src/video-sdk.ts';
 import { object, ServiceError } from '../../src/errors.ts';
 import { ControlClient } from '../../src/control/client.ts';
 import type { ControlCommand } from '../../src/control/client.ts';
 import { SessionConnection } from '../../src/control/sessions.ts';
+import { CaptureJournals } from '../../src/capture-journals.ts';
 import { readRecord, saveRecord } from '../../src/runtime-process.ts';
 
 function box(type: string, body = Buffer.alloc(0)): Buffer { const header = Buffer.alloc(8); header.writeUInt32BE(8 + body.length); header.write(type, 4); return Buffer.concat([header, body]); }
@@ -69,30 +70,37 @@ async function fixture(t: TestContext, preflight?: () => Promise<void>, peer?: '
     }
   }
   const clock = { suspendAware: true, now: () => performance.now() / 1000, wall: () => Date.now() / 1000 };
-  const makeRunner = () => new HostRunner(config, { clock, providerFactory: (settings, state) => new FixtureMobile({ ...settings,
-    transport: { run: async () => { throw new Error('Native SDK execution is forbidden in this fixture.'); }, elapsed: clock.now } }, state) });
-  runner = makeRunner();
-  if (peer) {
-    const send = runner.transport.request.bind(runner.transport);
-    t.mock.method(runner.transport, 'request', async (...args: Parameters<typeof send>) => {
-      if (args[1].endsWith('/heartbeat')) {
-        // v0.7.1 host.ts sends no inventory; its controller ignores the new field
-        // and sends neither a recovery response nor a dispatch capability.
-        const { captureJournals: _inventory, ...legacyBody } = args[2];
-        const reply = await send(args[0], args[1], legacyBody, args[3], args[4]);
-        if (peer === 'legacy-runner') return reply;
-        const { captureDispatch: _dispatch, captureRecovery: _recovery, ...legacyReply } = reply;
-        return legacyReply;
-      }
-      if (peer === 'legacy-controller') {
-        if (args[1].endsWith('/dispatch')) throw new ServiceError('Unknown endpoint.', 404);
-        if (args[1].endsWith('/finish') && Object.hasOwn(args[2], 'prepareFinish')) {
-          throw new ServiceError('Mobile video session rejected.', 400);
+  const makeRunner = () => {
+    const configured = new HostRunner(config, { clock, providerFactory: (settings, state) => new FixtureMobile({ ...settings,
+      transport: { run: async () => { throw new Error('Native SDK execution is forbidden in this fixture.'); }, elapsed: clock.now } }, state) });
+    if (peer) {
+      const send = configured.transport.request.bind(configured.transport);
+      t.mock.method(configured.transport, 'request', async (...args: Parameters<typeof send>) => {
+        if (args[1].endsWith('/heartbeat')) {
+          // v0.7.1 host.ts sends no inventory; its controller ignores the new field
+          // and sends neither a recovery response nor a dispatch capability.
+          const { captureJournals: _inventory, ...legacyBody } = args[2];
+          const reply = await send(args[0], args[1], legacyBody, args[3], args[4]);
+          if (peer === 'legacy-runner') return reply;
+          const { captureDispatch: _dispatch, captureRecovery: _recovery, captureJournalAcknowledged: _acknowledged,
+            videoSessions, liveViews, ...legacyReply } = reply;
+          return { ...legacyReply,
+            videoSessions: (videoSessions as RecordValue[]).map(({ hostAttached: _attached, ...session }) => session),
+            liveViews: (liveViews as RecordValue[]).map(({ captureHostAttached: _attached, ...view }) => view),
+          };
         }
-      }
-      return send(...args);
-    });
-  }
+        if (peer === 'legacy-controller') {
+          if (args[1].endsWith('/dispatch')) throw new ServiceError('Unknown endpoint.', 404);
+          if (args[1].endsWith('/finish') && Object.hasOwn(args[2], 'prepareFinish')) {
+            throw new ServiceError('Mobile video session rejected.', 400);
+          }
+        }
+        return send(...args);
+      });
+    }
+    return configured;
+  };
+  runner = makeRunner();
   await runner.initializeProviders(); await runner.connect(); await runner.checkEnvironment(); await runner.poll();
   const hostId = runner.identity!.id, machineId = randomUUID();
   await client.request('POST', '/v1/machines', { id: machineId, name: 'video-phone', templateId: image.id, resources: image.minimum });
@@ -257,6 +265,126 @@ for (const peer of ['current', 'legacy-controller'] as const) {
   });
 }
 
+const drainCaptureWork = (runner: HostRunner, key: string) =>
+  (runner as unknown as { active: Map<string, { promise: Promise<void> }> }).active.get(key)?.promise;
+
+test('a v0.7.1 pre-claim refusal retires the journal without a finish receipt', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-controller'), baseline = await f.reservedCpu();
+  const capture = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${capture.id}.json`);
+  const request = ControlClient.prototype.request;
+  let attempts = 0, receipts = 0;
+  t.mock.method(ControlClient.prototype, 'request', async function (this: ControlClient, command: ControlCommand) {
+    if (command.type === 'video-sessions.attach' && command.side === 'host' && command.sessionId === capture.id) {
+      attempts++;
+      throw new ServiceError('Mobile video session rejected.', 403);
+    }
+    if (command.type === 'http' && command.path.endsWith(`/${capture.id}/finish`)) receipts++;
+    return Reflect.apply(request, this, [command]) as Promise<unknown>;
+  });
+  await f.runner.poll(); await f.runner.step();
+  await drainCaptureWork(f.runner, `video:${capture.id}`);
+  assert.equal(readRecord(path).unclaimed, true);
+  assert.equal(attempts, 1);
+  assert.equal(receipts, 0);
+  assert.equal(f.captures, 0);
+  await f.videoApi.close(f.machineId, capture.id);
+  await f.restart();
+  assert.equal(existsSync(path), false);
+  assert.equal(await f.reservedCpu(), baseline);
+});
+
+test('a v0.7.1 live pre-claim refusal retires its journal without a finish receipt', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-controller'), baseline = await f.reservedCpu();
+  using db = new DatabaseSync(f.controllerConfig.statePath);
+  db.exec('PRAGMA busy_timeout=5000');
+  db.prepare('UPDATE machines SET owner=? WHERE id=?').run(randomUUID(), f.machineId);
+  const live = new MachineLiveClient({ baseUrl: f.url, credential: f.admin, allowLoopbackHttp: true });
+  const view = await live.create(f.machineId, { id: randomUUID() });
+  const path = join(f.config.stateDir, 'work', 'live', `${f.machineId}.${view.captureId}.json`);
+  const request = ControlClient.prototype.request;
+  let attempts = 0, receipts = 0;
+  t.mock.method(ControlClient.prototype, 'request', async function (this: ControlClient, command: ControlCommand) {
+    if (command.type === 'live-views.attach' && command.side === 'host' && command.sessionId === view.id) {
+      attempts++;
+      throw new ServiceError('Live view rejected.', 403);
+    }
+    if (command.type === 'http' && command.path.endsWith(`/${view.captureId}/finish`)) receipts++;
+    return Reflect.apply(request, this, [command]) as Promise<unknown>;
+  });
+  const saved = Promise.withResolvers<void>(), save = CaptureJournals.prototype.save;
+  t.mock.method(CaptureJournals.prototype, 'save', function (this: CaptureJournals, ...args: Parameters<typeof save>) {
+    save.apply(this, args);
+    if (args[1] === view.captureId && args[2].state === 'finished') saved.resolve();
+  });
+  await f.runner.poll(); await f.runner.step();
+  await saved.promise;
+  assert.equal(readRecord(path).unclaimed, true);
+  assert.equal(attempts, 1);
+  assert.equal(receipts, 0);
+  await live.close(f.machineId, view.id);
+  await f.restart();
+  assert.equal(existsSync(path), false);
+  assert.equal(await f.reservedCpu(), baseline);
+  assert.equal(f.captures, 0);
+});
+
+test('a v0.7.1 cleanup receipt is replayed after a committed response is lost and the queue drops it', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-controller'), baseline = await f.reservedCpu();
+  const capture = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+  const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${capture.id}.json`);
+  const unresolved = join(f.config.stateDir, 'work', 'video', `${randomUUID()}.json`);
+  saveRecord(unresolved, { state: 'unknown', cleaned: false, machineId: randomUUID(), generation: randomUUID() });
+  const request = ControlClient.prototype.request;
+  let receipts = 0;
+  t.mock.method(ControlClient.prototype, 'request', async function (this: ControlClient, command: ControlCommand) {
+    const result: unknown = await Reflect.apply(request, this, [command]);
+    if (command.type === 'http' && command.path.endsWith(`/${capture.id}/finish`) && ++receipts === 1) {
+      throw new ServiceError('Controller response was lost.', 503, { outcome: 'unknown' });
+    }
+    return result;
+  });
+  const connected = f.videoApi.connect(capture, { timeoutMs: 5000 });
+  await f.runner.poll(); await f.runner.step();
+  const video = await connected;
+  f.release();
+  await video.record({ write: bytes => bytes.length });
+  await drainCaptureWork(f.runner, `video:${capture.id}`);
+  assert.equal(readRecord(path).cleanupAcknowledged, undefined);
+  assert.equal((await f.videoApi.inspect(f.machineId, capture.id)).cleaned, true);
+  assert.equal(await f.reservedCpu(), baseline);
+  await f.restart();
+  await drainCaptureWork(f.runner, 'legacy-capture-receipts');
+  assert.equal(receipts, 2);
+  assert.equal(readRecord(path).cleanupAcknowledged, true);
+  await f.runner.poll();
+  assert.equal(existsSync(path), false);
+  assert.equal(readRecord(unresolved).state, 'unknown');
+  assert.equal(f.captures, 1);
+});
+
+test('off-queue legacy receipt replay is bounded per heartbeat and retains refused receipts', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'legacy-controller');
+  const ids = Array.from({ length: 5 }, () => randomUUID()), attempted: string[] = [];
+  for (const id of ids) saveRecord(join(f.config.stateDir, 'work', 'video', `${id}.json`),
+    { state: 'finished', cleaned: true, machineId: f.machineId, generation: randomUUID() });
+  const request = ControlClient.prototype.request;
+  t.mock.method(ControlClient.prototype, 'request', async function (this: ControlClient, command: ControlCommand) {
+    if (command.type === 'http' && command.path.endsWith('/finish')) attempted.push(command.path.split('/').at(-2)!);
+    return Reflect.apply(request, this, [command]) as Promise<unknown>;
+  });
+  await f.runner.poll(); await f.runner.step();
+  await drainCaptureWork(f.runner, 'legacy-capture-receipts');
+  assert.equal(attempted.length, 4);
+  await f.runner.step();
+  assert.equal(attempted.length, 4, 'another step without a heartbeat cannot retry');
+  await f.runner.poll(); await f.runner.step();
+  await drainCaptureWork(f.runner, 'legacy-capture-receipts');
+  assert.equal(attempted.length, 8);
+  assert.deepEqual(new Set(attempted), new Set(ids));
+  for (const id of ids) assert.equal(readRecord(join(f.config.stateDir, 'work', 'video', `${id}.json`)).cleanupAcknowledged, undefined);
+});
+
 test('a broker close observed after ready prevents recording dispatch despite cached runner authority', { timeout: 15000 }, async t => {
   const f = await fixture(t), recording = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
   const connect = SessionConnection.connect.bind(SessionConnection);
@@ -376,45 +504,68 @@ for (const scenario of ['finished', 'rolled_back', 'disappeared'] as const) {
   });
 }
 
-for (const phase of ['unattached', 'attached', 'dispatch-granted'] as const) {
-  test(`reconcile a restored attaching journal with controller evidence: ${phase}`, { timeout: 15000 }, async t => {
-    const f = await fixture(t), baseline = await f.reservedCpu(), identity = f.runner.identity!;
-    const capture = await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
-    const path = join(f.config.stateDir, 'work', 'video', `${f.machineId}.${capture.id}.json`);
-    if (phase !== 'unattached') {
-      const host = await SessionConnection.connect(f.url, `/v1/hosts/${identity.id}/video-sessions/${capture.id}/${capture.generation}`, identity.credential);
-      t.after(() => host.close());
-      if (phase === 'dispatch-granted') {
-        const consumer = await SessionConnection.connect(f.url, `/v1/machines/${f.machineId}/video-sessions/${capture.id}/${capture.generation}`, f.admin);
-        t.after(() => consumer.close());
-        assert.equal(object(await host.receive()).type, 'ready');
-        assert.deepEqual(await f.runner.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${capture.id}/dispatch`,
-          { generation: capture.generation }, identity.credential), { authorized: true });
-      }
-    }
-    const other = randomUUID();
-    if (phase === 'dispatch-granted') {
+test('a restored attachment retires only on acknowledgement of its exact drained snapshot', t => {
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'capture-journal-proof-')));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const id = randomUUID(), machineId = randomUUID(), generation = randomUUID();
+  const path = join(state, 'work', 'video', `${machineId}.${id}.json`);
+  saveRecord(path, { machineId, generation, state: 'attaching' });
+  const journals = new CaptureJournals(state, () => {});
+  const report = journals.report(), acknowledged = new Set([id]);
+  journals.retire({ ...report, entries: [{ ...report.entries[0]!, machineId: randomUUID() }] }, acknowledged, () => false, false);
+  assert.equal(existsSync(path), true);
+  journals.retire(report, acknowledged, () => true, false);
+  assert.equal(existsSync(path), true);
+  journals.retire(report, acknowledged, () => false, false);
+  assert.equal(existsSync(path), false);
+});
+
+for (const kind of ['video', 'live'] as const) {
+  for (const [state, phase] of [
+    ['attaching', 'unattached'], ['attaching', 'attached'], ['started', 'attached'],
+    ['attaching', 'dispatch-granted'], ['started', 'dispatch-granted'],
+  ] as const) {
+    test(`reconcile a restored ${kind} ${state} journal: ${phase}`, { timeout: 15000 }, async t => {
+      const f = await fixture(t), baseline = await f.reservedCpu(), identity = f.runner.identity!;
+      const other = randomUUID();
       await f.client.request('POST', '/v1/machines', {
         id: other, name: 'unaffected-phone', templateId: 'android-video-fixture', resources: { cpu: 1, memoryMiB: 1024, diskGiB: 4 },
       });
       using db = new DatabaseSync(f.controllerConfig.statePath);
+      db.exec('PRAGMA busy_timeout=5000');
       db.prepare("UPDATE machines SET observed='running' WHERE id=?").run(other);
-    }
-    await f.restart(() => saveRecord(path, { generation: capture.generation, machineId: f.machineId, state: 'attaching' }));
-    assert.equal((await f.status()).captureRecovery, null);
-    const current = await f.videoApi.inspect(f.machineId, capture.id);
-    const uncertain = phase === 'dispatch-granted';
-    assert.deepEqual([current.state, current.cleaned, existsSync(path)], ['disconnected', !uncertain, uncertain]);
-    assert.equal(await f.reservedCpu(), baseline + (uncertain ? 2 : 0));
-    const makeRecording = (machine: string) => f.videoApi.create(machine, { ...f.request, id: randomUUID() });
-    if (uncertain) {
-      await assert.rejects(makeRecording(f.machineId), { status: 409 });
+      // Live views require an account-owned device even with the operator token.
+      db.prepare('UPDATE machines SET owner=? WHERE id=?').run(randomUUID(), f.machineId);
+      const live = new MachineLiveClient({ baseUrl: f.url, credential: f.admin, allowLoopbackHttp: true });
+      const session = kind === 'live' ? await live.create(f.machineId, { id: randomUUID() }) :
+        await f.videoApi.create(f.machineId, { ...f.request, id: randomUUID() });
+      const capture = 'captureId' in session ? await f.videoApi.inspect(f.machineId, session.captureId) : session;
+      const route = kind === 'live' ? 'live-views' : 'video-sessions';
+      const path = join(f.config.stateDir, 'work', kind, `${f.machineId}.${capture.id}.json`);
+      if (phase !== 'unattached') {
+        const host = await SessionConnection.connect(f.url, `/v1/hosts/${identity.id}/${route}/${session.id}/${session.generation}`, identity.credential);
+        t.after(() => host.close());
+        if (phase === 'dispatch-granted') {
+          const consumer = await SessionConnection.connect(f.url, `/v1/machines/${f.machineId}/${route}/${session.id}/${session.generation}`, f.admin);
+          t.after(() => consumer.close());
+          assert.equal(object(await host.receive()).type, 'ready');
+          assert.deepEqual(await f.runner.transport.request('POST', `/v1/hosts/${identity.id}/video-sessions/${capture.id}/dispatch`,
+            { generation: capture.generation }, identity.credential), { authorized: true });
+        }
+      }
+      await f.restart(() => saveRecord(path, { generation: capture.generation, machineId: f.machineId, state }));
+      assert.equal((await f.status()).captureRecovery, null);
+      const current = await f.videoApi.inspect(f.machineId, capture.id);
+      const uncertain = phase === 'dispatch-granted';
+      assert.deepEqual([current.state, current.cleaned, existsSync(path)], ['disconnected', !uncertain, uncertain]);
+      assert.equal(await f.reservedCpu(), baseline + 1 + Number(uncertain));
+      const makeRecording = (machine: string) => f.videoApi.create(machine, { ...f.request, id: randomUUID() });
       assert.equal((await makeRecording(other)).state, 'pending');
-    } else {
-      assert.equal((await makeRecording(f.machineId)).state, 'pending');
-    }
-    assert.equal(f.captures, 0);
-  });
+      if (uncertain) await assert.rejects(makeRecording(f.machineId), { status: 409 });
+      else assert.equal((await makeRecording(f.machineId)).state, 'pending');
+      assert.equal(f.captures, 0);
+    });
+  }
 }
 
 test('a restart without journals retains an already attached recording', { timeout: 15000 }, async t => {
