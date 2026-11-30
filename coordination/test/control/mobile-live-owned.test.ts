@@ -408,14 +408,11 @@ test("live captures and recordings share the host's four video session slots", {
   const joined = await f.watch(owner.session, devices[0]!);
   await until(() => media(joined.got).length >= 2, "segments for a joining viewer");
   assert.equal(f.stats.captures, 3);
-  // The next recording displaces the oldest live capture. Both pending recordings still
-  // need a viewer before opening a native source.
-  const priority = await video.create(devices[4]!, { id: randomUUID(), fps: 30, durationSeconds: 2, bitRate: 4_000_000 });
-  await viewers[0]!.got.done;
+  const denied = { id: randomUUID(), fps: 30, durationSeconds: 2, bitRate: 4_000_000 };
+  await assert.rejects(video.create(devices[4]!, denied), { status: 429 });
   const live = new MachineLiveClient({ baseUrl: f.url, credential: owner.session, allowLoopbackHttp: true });
-  assert.equal((await live.inspect(devices[0]!, viewers[0]!.id)).endReason, "preempted_by_recording");
-  await video.close(devices[4]!, priority.id);
-  await until(async () => (await video.inspect(devices[4]!, priority.id)).cleaned === true, "the priority recording's slot");
+  assert.equal((await live.inspect(devices[0]!, viewers[0]!.id)).state, "ready");
+  assert.equal((await f.reserved()).cpu, 9, "the rejected recording did not take a slot");
   // Closing the first recording also frees its slot after the runner confirms cleanup.
   await video.close(devices[3]!, session.id);
   await until(async () => (await video.inspect(devices[3]!, session.id)).cleaned === true, "the closed recording's slot");

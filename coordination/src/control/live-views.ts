@@ -88,9 +88,6 @@ export class MobileLiveViews implements ControlModule {
       UPDATE mobile_live_views SET state='ended',reason='controller_restarted',ended=created WHERE state IN ('pending','attaching','ready');`));
     // A capture is authorized exactly while one of its views is.
     video.liveAuthority = (db, capture) => { this.refreshViews(db, capture.id); return db.prepare("SELECT 1 FROM mobile_live_views WHERE capture=? AND state IN ('pending','attaching','ready')").get(capture.id) !== undefined; };
-    // A recording has priority for a host's capture slots: the views of a capture ended to make
-    // room for one are told so.
-    video.livePreempted = (db, capture) => { db.prepare("UPDATE mobile_live_views SET state='ended',reason='preempted_by_recording',ended=? WHERE capture=? AND state IN ('pending','attaching','ready')").run(this.store.clock(), capture.id); };
     registerMachineHooks(store, {
       heartbeatResponse: (db, host) => {
         this.refresh(db);

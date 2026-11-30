@@ -217,7 +217,7 @@ never renews, extends or releases a lease.
 | `source` | Meaning |
 | --- | --- |
 | `host` | The capturing host ended a stream it was still serving: `capture_failed`, `capture_unavailable` or `capture_ended` |
-| `controller` | The stream dropped and the SDK read the view's recorded `endReason`, such as `lease_expired`, `lease_released`, `lease_failed`, `key_rotated`, `device_stopped`, `access_revoked`, `view_expired`, `closed`, `capture_ended`, `preempted_by_recording` (a recording on the host took the capture's slot; open a new view later) or `disconnected`. `credential_rejected` means the credential that opened the view can no longer read it (rotated or revoked) |
+| `controller` | The stream dropped and the SDK read the view's recorded `endReason`, such as `lease_expired`, `lease_released`, `lease_failed`, `key_rotated`, `device_stopped`, `access_revoked`, `view_expired`, `closed`, `capture_ended`, `preempted_by_recording` (historical reason from a controller that displaced a view; open a new view later) or `disconnected`. `credential_rejected` means the credential that opened the view can no longer read it (rotated or revoked) |
 | `client` | This client ended it: `closed` (`stream.close()`), `cancelled` (the signal) or `connection_lost`: the controller could not be reached, or the connection dropped and the controller recorded no cause. `ended.error` then holds the connection failure |
 
 A stream drops when the broker closes its sockets. A connection reset counts as a

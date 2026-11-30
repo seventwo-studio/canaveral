@@ -278,3 +278,24 @@ test("a ready administrator view loses stream authority when its machine has no 
   assert.equal(f.authorized(view), false);
   assert.equal(f.read(view, f.adminToken).endReason, "access_revoked");
 });
+
+test("recording admission counts disconnected live captures until positive cleanup", t => {
+  const f = fixture(t, 5), device = f.ids[4]!;
+  const captures = f.ids.slice(0, 4).map(machine => f.create({}, f.ownerToken, machine));
+  const oldest = captures[0]!;
+  f.attach(oldest, "host"); f.attach(oldest, "consumer");
+  const record = () => f.video.handle(f.req("POST", `/v1/machines/${device}/video-sessions`,
+    { id: randomUUID(), fps: 30, durationSeconds: 30, bitRate: 4_000_000 }, f.adminToken));
+  const held = f.reserved();
+  assert.throws(record, refused(429));
+  assert.equal(f.read(oldest).state, "ready");
+  f.close(oldest);
+  assert.throws(record, refused(429));
+  assert.deepEqual(f.reserved(), held);
+  const generation = String(f.capture(oldest).generation);
+  f.video.handle(f.req("POST", `/v1/hosts/${f.host}/video-sessions/${oldest.captureId}/finish`, { generation, cleaned: true }, f.hostToken));
+  const admitted = record();
+  assert.ok(admitted && "status" in admitted);
+  assert.equal(admitted.status, 201);
+  assert.deepEqual(f.reserved(), held);
+});

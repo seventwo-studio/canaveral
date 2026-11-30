@@ -1577,9 +1577,10 @@ allows the v0.7.1 finish sequence for recording sessions attached by a runner
 that has never reported capture journals. The new peer still enforces its
 per-device capture guard.
 
-A recording short of host capacity can still end the oldest eligible live
-capture on a different device. That live capture keeps its reservation until
-positive cleanup. For a second live capture of the same device, the
+A recording or new live capture receives 429 while all four host slots are
+held. An ended capture still holds its slot while cleanup is unproven. If all
+slots are held, wait for one to clear before requesting a new capture. For a
+second live capture of the same device, the
 `capture_cleanup_pending` and `capture_cleanup_unproven` codes still distinguish
 whether waiting for a receipt may help. When positive cleanup stays
 unavailable, an administrator can abandon the session to allow the machine's
@@ -1623,7 +1624,7 @@ The controller records why a view ended in `endReason`:
 | `host_unavailable` | The host is disabled, stale or re-enrolled, or the assignment changed |
 | `capture_journal_uncertain` | The controller fenced capture on the host pending operator recovery |
 | `capture_ended` | The shared capture ended: closed as a video session, or the runner reported it finished |
-| `preempted_by_recording` | A recording on the same host needed a capture slot or capacity, and this view's capture was the oldest live capture there; see [live views and recording on the same device](#live-views-and-recording-on-the-same-device). Open a new view when a slot is free |
+| `preempted_by_recording` | Historical reason from controllers that displaced a live capture for a recording. Open a new view when a slot is free |
 | `disconnected` | A peer's socket dropped and the controller found no other cause. This includes a write to the viewer that stayed blocked for 30 seconds |
 | `controller_restarted` | The controller restarted; all sessions end |
 
@@ -1871,8 +1872,7 @@ The native trial covered one Android lease and one viewer. Open:
 - [mobile-live-owned.test.ts](../coordination/test/control/mobile-live-owned.test.ts)
   uses a device-free provider behind a real controller, broker, runner, dashboard
   gateway and SDK. It covers the owner, an administrator and a non-owner; viewer
-  and host slot limits shared with recordings, with a recording ending the oldest
-  live capture when no slot is free; a device stop and the Android settlement
+  and host slot limits shared with recordings, including refusal at capacity; a device stop and the Android settlement
   rule, on a stand-in device that reports `stopping` until its process has exited;
   token revocation; one of two viewers losing its authority, or being closed,
   while the other keeps the same run without a gap; a runner that stops while one

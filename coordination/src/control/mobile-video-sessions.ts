@@ -54,10 +54,8 @@ function leaseDigest(token: string): string | undefined { try { return machineDi
 function view(r: Row) { return { id: r.id, machineId: r.machine, ...(r.lease ? { leaseId: r.lease, member: r.member } : {}), ...(r.kind === 'live' ? { kind: 'live' as const } : {}), generation: r.generation, capability: 'video' as const, protocol: 'canaveral-session-v1' as const, state: r.state, ...object(JSON.parse(r.request)), attachBefore: new Date((r.created + 30) * 1000).toISOString(), authorizationDeadline: new Date(r.deadline * 1000).toISOString() }; }
 
 export class MobileVideoSessions implements ControlModule {
-  /** Set by the live-view module: whether a live capture still has an authorized view, and how
-   * its views are told that a recording took their capture's place on the host. */
+  /** Set by the live-view module: whether a live capture still has an authorized view. */
   liveAuthority: ((db: DatabaseSync, capture: Row) => boolean) | undefined;
-  livePreempted: ((db: DatabaseSync, capture: Row) => void) | undefined;
   constructor(readonly store: SqliteStore, readonly machines: MachineStore, readonly principalHash: (db: DatabaseSync, hash: string) => Principal) {
     store.transaction(db => { initializeCaptureRecovery(db, this.store.clock()); db.exec(`CREATE TABLE IF NOT EXISTS mobile_video_sessions (
       id TEXT PRIMARY KEY,machine TEXT NOT NULL,host TEXT NOT NULL,binding TEXT NOT NULL,generation TEXT NOT NULL,
@@ -326,23 +324,15 @@ export class MobileVideoSessions implements ControlModule {
     requireCaptureAllowed(db, host);
   }
   private slots(db: DatabaseSync, host: string): number { return Number(db.prepare(`SELECT COUNT(*) AS n FROM mobile_video_sessions v WHERE v.host=? AND ${COUNTED_VIDEO_SESSION}`).get(host)!.n); }
-  /** The check and the insert run in the same SQLite write transaction as live admission.
-   * A recording can preempt a live capture on a different device for host capacity. The
-   * preempted capture retains its own reservation until positive cleanup. */
+  /** The check and insert share a transaction with live admission. */
   private admit(db: DatabaseSync, m: Record<string, unknown>, application?: string): void {
     const machine = String(m.id), host = String(m.host);
     this.requireCaptureHost(db, host);
     this.requireExclusive(db, machine, 'live');
     if (this.conflict(db, machine, 'record')) fail(409);
+    if (this.slots(db, host) >= 4) fail(429);
     const available = this.machines.remainingCapacity(db, host);
-    const short = (freed: number): number => this.slots(db, host) - freed >= 4 ? 429
-      : available.cpu + freed * VIDEO_SESSION_RESERVATION.cpu < VIDEO_SESSION_RESERVATION.cpu || available.memoryMiB + freed * VIDEO_SESSION_RESERVATION.memoryMiB < VIDEO_SESSION_RESERVATION.memoryMiB ? 409 : 0;
-    if (short(0)) {
-      const oldest = db.prepare(`SELECT * FROM mobile_video_sessions v WHERE v.host=? AND v.machine<>? AND v.kind='live' AND v.state IN ('pending','attaching','ready') AND ${COUNTED_VIDEO_SESSION} ORDER BY v.created,v.id LIMIT 1`).get(host, machine) as unknown as Row | undefined;
-      const status = short(oldest ? 1 : 0);
-      if (status || !oldest) return fail(status || 409);
-      this.livePreempted?.(db, oldest); this.disconnect(db, oldest);
-    }
+    if (available.cpu < VIDEO_SESSION_RESERVATION.cpu || available.memoryMiB < VIDEO_SESSION_RESERVATION.memoryMiB) fail(409);
     if (application) requireApplicationCapacity(db, application, VIDEO_SESSION_RESERVATION);
   }
   /** The first view creates the live capture in its own transaction. */
