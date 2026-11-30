@@ -2109,12 +2109,12 @@ signal cannot be closed, only kept that narrow.
   `launchd_sim` has been seen, then every 2 s. It saves the members (PID and start time) in
   `lease-tree.json`, so that a process which outlives `launchd_sim` is still found after it
   has been reparented.
-- The sampling thread publishes the first sighting of `launchd_sim` immediately, so it counts
-  toward the startup window even if the save stalls. A later inventory can trigger teardown
-  because `launchd_sim` disappeared only after its tree changes are saved. That gives recovery
-  the identities of any newly discovered members if the supervisor crashes during teardown.
-  An inventory is bounded at 10 s. The snapshot lock stays available during inventory and
-  saving, so deadline, fence and signal checks continue.
+- The sampling thread detects and publishes the first sighting of `launchd_sim` under the same
+  lock. If a sighting is being published at the end of the startup window, the watch defers
+  that decision and continues checking the deadline, fence and signals. Inventory and tree
+  saves run outside the snapshot lock. Inventory collection is bounded at 10 s.
+  A later inventory can trigger teardown because `launchd_sim` disappeared only after its
+  tree changes are saved.
 - Only then does it boot the simulator, with `simctl --set <device set> boot <udid>`. The boot
   may take up to 120 s and the deadline is checked throughout. `simctl` output goes to
   `simulator.log`. The runner never boots a leased simulator and never uses `bootstatus -b`.
@@ -2128,7 +2128,10 @@ signal cannot be closed, only kept that narrow.
 #### The stop
 
 1. It writes `lease-fenced.json`. Device commands are refused from here on.
-2. It stops the companion's process group (SIGTERM, 5 s, SIGKILL) and waits until the group is gone.
+2. It stops sampling, waits for any in-progress tree save and marks the tree pending on disk.
+   It then stops the companion's process group (SIGTERM, 5 s, SIGKILL) and waits until the group
+   is gone. If the pending marker cannot be saved, the supervisor keeps the lifetime lock and
+   waits for storage to accept it.
 3. It then repeats the following, every 500 ms, and **does not return on absence of evidence**:
    - it takes an inventory and records every member in it, including any that a member started
      during the stop;
@@ -2152,8 +2155,14 @@ and that completes later is therefore shut down by the same supervisor. The sett
 covers the moment after its `simctl` client was killed in which CoreSimulator may already hold
 the boot request while still reporting `Shutdown`.
 
-`treeAbsent` is true only when the settling period completed, the tree record lost no member
-(more than 1,024 alive at once marks it `truncated`), and one of these holds:
+The supervisor creates `lease-tree.pending` before saving tree changes and keeps it through
+teardown. Recovery reports the tree as unknown while the marker exists. A failed save keeps
+the tree dirty so the next inventory retries it even when the observed members are identical.
+If the tree is still dirty when teardown settles, the marker remains and the receipt reports
+`treeAbsent: false`.
+
+`treeAbsent` is true only when the settling period completed, the tree was saved, the record lost
+no member (more than 1,024 alive at once marks it `truncated`), and one of these holds:
 
 - the device's `launchd_sim` was observed at some point (`treeObserved`), so its absence means
   something; or
