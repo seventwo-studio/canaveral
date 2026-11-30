@@ -13,7 +13,7 @@ import {
 import type { ColdArchiveFile, ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdMachineIdentity, ColdStore } from "./contracts.ts";
 import {
   ArchiveJournal, archivePrefix, checkedBinding, checkedManifest, deleteKey, digest, encodeChunk, failure,
-  fileIdentity, getBytes, localOperation, manifestPin, putBytes, verifyChunk,
+  fileIdentity, getBytes, journalOperation, manifestPin, putBytes, verifyChunk,
 } from "./archive-io.ts";
 import type { ColdArchiveBinding, ColdFileIdentity } from "./archive-io.ts";
 import { verifyColdArchive } from "./archive-reader.ts";
@@ -21,10 +21,11 @@ import { verifyColdArchive } from "./archive-reader.ts";
 export interface ColdSourceFile {
   path: string;
   sourcePath: string;
-  mode: number;
+  /** Optional expectation checked against the pinned descriptor. */
+  mode?: number;
 }
 
-export interface ColdPinnedSource extends ColdSourceFile { identity: ColdFileIdentity }
+export interface ColdPinnedSource extends ColdSourceFile { mode: number; identity: ColdFileIdentity }
 interface OpenSource extends ColdPinnedSource { handle: FileHandle }
 
 export interface ColdUploadOptions {
@@ -62,13 +63,23 @@ function unsupported(message: string): never {
 }
 
 function sameIdentity(left: ColdFileIdentity, right: ColdFileIdentity): boolean {
-  return left.device === right.device && left.inode === right.inode && left.bytes === right.bytes &&
+  return left.device === right.device && left.inode === right.inode && left.bytes === right.bytes && left.mode === right.mode &&
     left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
 }
 
 function safeSource(stat: BigIntStats): boolean {
   const uid = process.getuid?.();
-  return stat.isFile() && stat.nlink === 1n && (uid === undefined || stat.uid === BigInt(uid));
+  return stat.isFile() && stat.nlink === 1n && !(stat.mode & 0o022n) && (uid === undefined || stat.uid === BigInt(uid));
+}
+
+function sourceFailure(error: unknown): ServiceError {
+  if (error instanceof ServiceError && [coldStorageErrors.sourceLayout.code, coldStorageErrors.unavailable.code].some(
+    code => code === error.code,
+  )) return error;
+  if (["EMFILE", "ENFILE", "EAGAIN", "EINTR"].includes((error as NodeJS.ErrnoException)?.code ?? "")) {
+    return failure("unavailable", "Cold archive source could not be inspected temporarily.");
+  }
+  return failure("sourceLayout", "Cold archive source changed or could not be opened safely.");
 }
 
 async function verifySource(source: ColdPinnedSource, handle?: FileHandle): Promise<void> {
@@ -78,10 +89,10 @@ async function verifySource(source: ColdPinnedSource, handle?: FileHandle): Prom
     const descriptor = handle ? await handle.stat({ bigint: true }) : path;
     if (safeSource(path) && safeSource(descriptor) && sameIdentity(fileIdentity(path), source.identity) &&
         sameIdentity(fileIdentity(descriptor), source.identity)) return;
-  } catch {
-    // Missing or uninspectable custody is also a failed identity check.
+  } catch (error) {
+    throw sourceFailure(error);
   }
-  throw failure("integrity", "Cold archive source changed after it was pinned.");
+  throw failure("sourceLayout", "Cold archive source changed after it was pinned.");
 }
 
 /** Call under the original source fences just before quarantine. */
@@ -93,30 +104,31 @@ export async function verifyColdSources(sources: readonly ColdPinnedSource[], si
   signal?.throwIfAborted();
 }
 
-async function openSource(source: ColdSourceFile, existing: boolean): Promise<OpenSource> {
+async function openSource(source: ColdSourceFile): Promise<OpenSource> {
   let handle: FileHandle | undefined;
   try {
     noLinks(source.sourcePath);
     const before = await lstat(source.sourcePath, { bigint: true });
-    if (!safeSource(before)) throw failure("sourceLayout", "Cold archive source is not an owned single-link regular file.");
+    if (!safeSource(before)) throw failure("sourceLayout", "Cold archive source type, ownership or permissions are unsupported.");
     handle = await open(source.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = await handle.stat({ bigint: true });
-    if (!safeSource(stat) || !sameIdentity(fileIdentity(before), fileIdentity(stat))) {
-      throw failure("integrity", "Cold archive source changed while it was being opened.");
+    const identity = fileIdentity(stat);
+    if (!safeSource(stat) || !sameIdentity(fileIdentity(before), identity)) {
+      throw failure("sourceLayout", "Cold archive source changed while it was being opened.");
     }
-    const pinned = { ...source, identity: fileIdentity(stat), handle };
+    if (source.mode !== undefined && source.mode !== identity.mode) {
+      throw failure("sourceLayout", "Cold archive source permissions differ from the expected mode.");
+    }
+    const pinned = { path: source.path, sourcePath: source.sourcePath, mode: identity.mode, identity, handle };
     await verifySource(pinned, handle);
     return pinned;
   } catch (error) {
     await handle?.close();
-    if (existing || (error instanceof ServiceError && error.code === coldStorageErrors.integrity.code)) {
-      throw failure("integrity", "Cold archive source changed after it was pinned.");
-    }
-    throw failure("sourceLayout", "Cold archive source could not be opened safely.");
+    throw sourceFailure(error);
   }
 }
 
-function fileShapes(sources: readonly ColdSourceFile[]): ColdArchiveFile[] {
+function fileShapes(sources: readonly ColdPinnedSource[]): ColdArchiveFile[] {
   return sources.map(({ path, mode }) => ({ path, mode, logicalBytes: 0, sha256: EMPTY_DIGEST, objects: [] }));
 }
 
@@ -134,7 +146,7 @@ async function readSource(source: OpenSource, buffer: Buffer, offset: number, si
   while (end < buffer.length) {
     signal?.throwIfAborted();
     const { bytesRead } = await source.handle.read(buffer, end, buffer.length - end, offset + end);
-    if (!bytesRead) throw failure("integrity", "Cold archive source ended before its pinned length.");
+    if (!bytesRead) throw failure("sourceLayout", "Cold archive source ended before its pinned length.");
     end += bytesRead;
   }
 }
@@ -197,7 +209,7 @@ async function uploadChunk(options: ColdUploadOptions, journal: ArchiveJournal, 
     const extent = parseColdArchiveObject(recorded.extent);
     if (recorded.key !== key || recorded.path !== source.path || extent.objectId !== objectId || extent.offset !== offset ||
         extent.logicalBytes !== data.length || extent.logicalSha256 !== logicalSha256) {
-      throw failure("integrity", "Cold source extent differs from the upload journal.");
+      throw failure("uncertain", "Cold source extent differs from the upload journal.");
     }
     try {
       await verifyChunk(await getBytes(store, binding, key, COLD_ENCODED_CHUNK_BYTES, signal), extent, signal);
@@ -233,9 +245,7 @@ async function upload(options: ColdUploadOptions): Promise<ColdUploadResult> {
     throw failure("assignment", "Cold source machine differs from the archive binding.");
   }
   if (options.sources.length > COLD_MAX_FILES) unsupported("Cold archive exceeds the file limit.");
-  const sources = [...options.sources].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0).map(
-    ({ path, sourcePath, mode }) => ({ path, sourcePath, mode }),
-  );
+  const sources = [...options.sources].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   for (const source of sources) {
     if (!isAbsolute(source.sourcePath) || resolve(source.sourcePath) !== source.sourcePath ||
         contains(dirname(source.sourcePath), options.journalDirectory)) {
@@ -264,10 +274,8 @@ async function upload(options: ColdUploadOptions): Promise<ColdUploadResult> {
   const manifest: ColdArchiveManifest = {
     formatVersion: COLD_STORAGE_VERSION, machine, archiveId: binding.archiveId, storeId: binding.storeId,
     createdAt: saved?.manifest.createdAt ?? options.createdAt ?? new Date().toISOString(),
-    producerVersion: saved?.manifest.producerVersion ?? options.producerVersion, encryption: "none", files: fileShapes(sources),
+    producerVersion: saved?.manifest.producerVersion ?? options.producerVersion, encryption: "none", files: [],
   };
-  try { checkedManifest(manifest); }
-  catch { throw failure("sourceLayout", "Cold archive source paths, modes or metadata are invalid."); }
   const chunkBytes = saved?.chunkBytes ?? options.chunkBytes ?? COLD_CHUNK_BYTES;
   if (!Number.isSafeInteger(chunkBytes) || chunkBytes < 1 || chunkBytes > COLD_CHUNK_BYTES) unsupported("Invalid cold archive chunk size.");
 
@@ -275,12 +283,15 @@ async function upload(options: ColdUploadOptions): Promise<ColdUploadResult> {
   try {
     for (const source of sources) {
       signal?.throwIfAborted();
-      opened.push(await openSource(source, saved !== undefined));
+      opened.push(await openSource(source));
     }
+    manifest.files = fileShapes(opened);
+    try { checkedManifest(manifest); }
+    catch { throw failure("sourceLayout", "Cold archive source paths, modes or metadata are invalid."); }
     const { files, ...header } = manifest;
     const intent: UploadIntent = { binding, manifest: header, sources: pinSources(opened), chunkBytes };
     if (saved && JSON.stringify(saved) !== JSON.stringify(intent)) {
-      throw failure("integrity", "Cold upload intent or pinned sources changed.");
+      throw failure("sourceLayout", "Cold upload intent or pinned sources changed.");
     }
     const buffer = Buffer.allocUnsafe(chunkBytes);
     const zero = Buffer.alloc(chunkBytes);
@@ -298,7 +309,7 @@ async function upload(options: ColdUploadOptions): Promise<ColdUploadResult> {
         const hole = data.equals(zero.subarray(0, length));
         hash.update(hole ? zero.subarray(0, length) : data);
         if (hole) continue;
-        if (count === COLD_MAX_OBJECTS) throw failure("integrity", "Cold source changed after counting its extents.");
+        if (count === COLD_MAX_OBJECTS) throw failure("sourceLayout", "Cold source changed after counting its extents.");
         const objectId = (count++).toString(16).padStart(8, "0");
         file.objects.push(await uploadChunk(options, journal, prefix, source, objectId, offset, data));
       }
@@ -344,5 +355,5 @@ async function upload(options: ColdUploadOptions): Promise<ColdUploadResult> {
 
 /** Run under the source and archive fences. A successful replay returns the original immutable receipt. */
 export function writeColdArchive(options: ColdUploadOptions): Promise<ColdUploadResult> {
-  return localOperation(options.signal, false, () => upload(options));
+  return journalOperation(options.journalDirectory, options.signal, false, () => upload(options));
 }

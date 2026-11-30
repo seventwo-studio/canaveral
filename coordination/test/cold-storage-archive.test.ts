@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile, link, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, open, readFile, realpath, readdir, rm, stat, writeFile, link, symlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,6 +37,7 @@ const isCode = (code: string) => (error: unknown) => error instanceof ServiceErr
 const integrity = isCode("cold_archive_integrity");
 const unavailable = isCode("cold_storage_unavailable");
 const uncertain = isCode("cold_operation_uncertain");
+const sourceLayout = isCode("cold_source_layout_unsupported");
 
 class MemoryStore implements ColdStore {
   readonly storeId = binding.storeId;
@@ -108,13 +109,15 @@ async function setup(t: TestContext) {
   const metadataPath = join(source, "metadata");
   await writeFile(diskPath, disk);
   await writeFile(metadataPath, "owned");
+  await chmod(diskPath, 0o640);
+  await chmod(metadataPath, 0o600);
   const store = new MemoryStore();
   const upload: ColdUploadOptions = {
     store, binding, machine, journalDirectory: join(root, "upload"), producerVersion: "0.8.0",
     createdAt: "2026-11-30T00:00:00.000Z", chunkBytes: 4096,
     sources: [
       { path: "storage/native/disk.img", sourcePath: diskPath, mode: 0o640 },
-      { path: "assignment/identity", sourcePath: metadataPath, mode: 0o400 },
+      { path: "assignment/identity", sourcePath: metadataPath },
     ],
   };
   return {
@@ -179,6 +182,7 @@ test("archive round trip preserves holes, modes, byte pins and deterministic ord
   assert.equal(info.mode & 0o777, 0o640);
   assert.deepEqual(writes, [[chunk, chunk], [2 * chunk, chunk], [4 * chunk, chunk]]);
   assert.equal(await readFile(join(f.staging, "assignment/identity"), "utf8"), "owned");
+  assert.equal((await stat(join(f.staging, "assignment/identity"))).mode & 0o777, 0o600);
   assert.deepEqual(await stageColdArchive({ ...f.stage, pin: upload.archive }), result);
 
   f.store.failAt = f.store.calls.length + 1;
@@ -202,6 +206,19 @@ test("committed version 1 fixture remains readable using its original manifest p
   assert.deepEqual(await readFile(join(f.staging, "storage/disk.img")),
     Buffer.concat([Buffer.alloc(8), Buffer.from("abcdefghi"), Buffer.alloc(15)]));
   assert.equal(await readFile(join(f.staging, "assignment/assignment.json"), "utf8"), '{"fixture":"v1"}');
+  assert.equal((await stat(join(f.staging, "assignment/assignment.json"))).mode & 0o777, 0o600);
+  assert.equal((await stat(join(f.staging, "storage/disk.img"))).mode & 0o777, 0o640);
+});
+
+test("a zero-length source has no objects and stages at its pinned mode", async t => {
+  const f = await setup(t);
+  await writeFile(f.metadataPath, "");
+  const { archive: pin } = await writeColdArchive({ ...f.upload, sources: [f.upload.sources[1]!] });
+  assert.deepEqual([...f.store.objects.keys()], [manifestKey]);
+  const { files } = await stageColdArchive({ ...f.stage, pin });
+  const info = await stat(files[0]!.stagingPath);
+  assert.equal(info.size, 0);
+  assert.equal(info.mode & 0o777, 0o600);
 });
 
 test("upload resumes after a crash on either side of every durable upload record", async t => {
@@ -303,9 +320,42 @@ test("read-back mismatch and source changes prevent upload completion", async t 
   changed.store.afterEffect = async (method, key) => {
     if (method === "put" && key === manifestKey) await writeFile(changed.diskPath, "changed");
   };
-  await assert.rejects(writeColdArchive(changed.upload), integrity);
+  await assert.rejects(writeColdArchive(changed.upload), sourceLayout);
   await assert.rejects(readFile(join(changed.upload.journalDirectory, "uploaded.json")), { code: "ENOENT" });
-  await assert.rejects(writeColdArchive(changed.upload), integrity);
+  await rm(changed.diskPath);
+  await assert.rejects(writeColdArchive(changed.upload), sourceLayout);
+});
+
+test("upload refuses an expected mode mismatch or an actual group-writable mode before PUT", async t => {
+  const f = await setup(t);
+  await assert.rejects(writeColdArchive({
+    ...f.upload, sources: [{ ...f.upload.sources[0]!, mode: 0o400 }],
+  }), sourceLayout);
+  await chmod(f.metadataPath, 0o660);
+  await assert.rejects(writeColdArchive(f.upload), sourceLayout);
+  assert.deepEqual(f.store.calls, []);
+});
+
+test("chmod after pinning prevents upload completion and invalidates source pins", async t => {
+  const f = await setup(t);
+  f.store.afterEffect = async () => { await chmod(f.metadataPath, 0o400); };
+  await assert.rejects(writeColdArchive(f.upload), sourceLayout);
+  const { sources } = JSON.parse(await readFile(join(f.upload.journalDirectory, "upload.json"), "utf8"));
+  await assert.rejects(verifyColdSources(sources), sourceLayout);
+  await assert.rejects(readFile(join(f.upload.journalDirectory, "uploaded.json")), { code: "ENOENT" });
+});
+
+test("torn or misbound chunk journal entries block resume without store effects", async t => {
+  const f = await setup(t);
+  f.store.failAt = 1;
+  await assert.rejects(writeColdArchive(f.upload), unavailable);
+  const name = join(f.upload.journalDirectory, "chunk-00000000.json");
+  const original = JSON.parse(await readFile(name, "utf8"));
+  for (const bad of ['{"key":', JSON.stringify({ ...original, key: objectKey(1) })]) {
+    await writeFile(name, bad);
+    await assert.rejects(writeColdArchive(f.upload), uncertain);
+    assert.equal(f.store.calls.length, 1);
+  }
 });
 
 test("source links and unsafe path layouts fail before any archive write", async t => {
@@ -453,6 +503,41 @@ test("restore maps physical exhaustion during a write to its capacity code", asy
   assert.equal((await stageColdArchive({ ...f.stage, pin })).files.length, 2);
 });
 
+test("restore propagates abort and closes the staging handle on failure", async t => {
+  const f = await setup(t);
+  const { archive: pin } = await writeColdArchive(f.upload);
+  const sample = await open(f.diskPath, "r");
+  await sample.close();
+  // FileHandle.close is installed on each handle. Capture the handle when its
+  // first data extent is written and fail on the next extent.
+  const proto = Object.getPrototypeOf(sample) as { write: PositionalWrite };
+  const write = proto.write;
+  for (const aborted of [false, true]) {
+    let writing: FileHandle | undefined;
+    const patched = t.mock.method(proto, "write", async function (this: FileHandle, buffer: Buffer, offset: number, length: number, position: number) {
+      if (buffer.length === 4096) writing = this;
+      return write.call(this, buffer, offset, length, position);
+    });
+    const controller = new AbortController();
+    const reason = new Error("Restore authority withdrawn");
+    f.store.beforeGet = key => {
+      if (key !== objectKey(2)) return;
+      if (aborted) controller.abort(reason);
+      else throw new Error("Lost connection during staging");
+    };
+    try {
+      await assert.rejects(stageColdArchive({ ...f.stage, pin, signal: controller.signal }), aborted ? reason : unavailable);
+      assert.equal(writing?.fd, -1);
+      assert.equal(f.store.calls.at(-1)?.key, objectKey(2));
+      await assert.rejects(stat(join(f.stage.journalDirectory, "staged.json")), { code: "ENOENT" });
+    } finally {
+      patched.mock.restore();
+    }
+  }
+  delete f.store.beforeGet;
+  assert.equal((await stageColdArchive({ ...f.stage, pin })).files.length, 2);
+});
+
 test("deletion seals paginated keys and recovers a lost reply with a corrupt manifest", async t => {
   const f = await setup(t);
   const { archive: pin } = await writeColdArchive(f.upload);
@@ -484,6 +569,53 @@ test("deletion also works after the manifest has disappeared", async t => {
   f.store.objects.delete(manifestKey);
   await deleteColdArchive({ store: f.store, binding: work(uuid("5")), journalDirectory: f.upload.journalDirectory, pin });
   assert.equal(f.store.objects.size, 0);
+});
+
+test("deletion seals an object published after the first list before removing it", async t => {
+  const f = await setup(t);
+  const { archive: pin } = await writeColdArchive(f.upload);
+  const late = objectKey(20);
+  f.store.afterEffect = (method, key) => {
+    if (method === "delete" && key === manifestKey) f.store.objects.set(late, Buffer.from("late"));
+  };
+  await deleteColdArchive({ store: f.store, binding: work(uuid("5")), journalDirectory: f.upload.journalDirectory, pin });
+  assert.equal(f.store.objects.size, 0);
+  assert.deepEqual(JSON.parse(await readFile(join(f.upload.journalDirectory, "delete-page-4.json"), "utf8")).keys, [late]);
+});
+
+test("abort of a completed upload deletes only when the pinned sources are intact", async t => {
+  for (const changed of [false, true]) {
+    const f = await setup(t);
+    const { archive: pin } = await writeColdArchive(f.upload);
+    if (changed) await chmod(f.metadataPath, 0o400);
+    f.store.calls.length = 0;
+    const result = await abortColdUpload({
+      store: f.store, binding: work(uuid("3")), abortId: uuid("8"), writesSettled: true,
+      pin, journalDirectory: f.upload.journalDirectory,
+    });
+    assert.equal(result.uploadDisposition, changed ? "tombstoned" : "deleted");
+    if (changed) assert.deepEqual(f.store.calls, []);
+    assert.equal(f.store.objects.size, changed ? 5 : 0);
+  }
+});
+
+test("a journal excludes a second writer and abort until the first writer settles", async t => {
+  const f = await setup(t);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  f.store.afterEffect = async () => { entered.resolve(); await release.promise; };
+  const writing = writeColdArchive(f.upload);
+  try {
+    await entered.promise;
+    await assert.rejects(writeColdArchive(f.upload), uncertain);
+    await assert.rejects(abortColdUpload({
+      store: f.store, binding: work(uuid("3")), abortId: uuid("8"), writesSettled: false,
+      pin: null, journalDirectory: f.upload.journalDirectory,
+    }), uncertain);
+  } finally {
+    release.resolve();
+    await writing;
+  }
 });
 
 test("park abort deletes a settled upload or permanently tombstones the exclusive prefix", async t => {
