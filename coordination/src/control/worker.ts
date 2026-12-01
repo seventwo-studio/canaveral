@@ -137,6 +137,9 @@ async function dispatch(command: ControlCommand): Promise<unknown> {
   // The one-second timer above owns admission. Held reads only look, all of them in one transaction.
   if (command.type === "requests.read") return leases.requests.read(command.reads).map(item => "view" in item ? item : { error: described(item.error) });
   if (command.type === "events.latest") return observability.latestSequence();
+  if (command.type === "leases.usesStepTransfers") return store.transaction(db => !!db.prepare(
+    "SELECT 1 FROM linux_leases WHERE id=? AND NOT EXISTS (SELECT 1 FROM leases WHERE id=?)",
+  ).get(command.leaseId, command.leaseId));
   if (command.type === "hosts.authenticate") {
     authenticateHost(command.hostId, command.token);
     return { authenticated: true };
