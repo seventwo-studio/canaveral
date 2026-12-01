@@ -433,6 +433,18 @@ export class AppleProvider {
     }
     return status?.phase === "Stopped" && typeof status.updatedAt === "number" && status.updatedAt + 978307200 >= boot;
   }
+  async observeLocal(machine: Data, image: Data, folder: string, authorized: () => boolean): Promise<"running" | "stopped" | undefined> {
+    if (machine.lease || !authorized()) return;
+    verifyAssignment(machine, folder);
+    const native = this.native(machine), launch = readRecord(join(native, "runner-launch.json"));
+    const status = readRecord(join(native, "status.json"));
+    const now = typeof this.config.now === "function" ? Number(this.config.now()) : Date.now() / 1000;
+    const updated = Number(status.updatedAt) + 978307200;
+    if (status.phase === "Running" && updated >= Number(launch.attemptedAt) && now - updated >= -5 && now - updated < 8 &&
+        readRecord(join(native, "machine.json")).executionLeaseID == null &&
+        object(JSON.parse(await this.run(["inspect", native]))).locked === true && authorized()) return "running";
+    if (await this.updateStopped(machine, image, folder, true) && authorized()) return "stopped";
+  }
   /** Software activation needs current ownership, kernel lock and closed-disk proof. */
   async updateStopped(machine: Data, _image: Data, folder: string, readOnly = false): Promise<boolean> {
     try {

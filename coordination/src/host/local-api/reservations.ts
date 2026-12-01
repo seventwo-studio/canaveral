@@ -1,0 +1,39 @@
+import { join } from "node:path";
+import { object, ServiceError } from "../../errors.ts";
+import { resources } from "../../protocol/templates.ts";
+import { readRecord, saveRecord, StateLock, type RecordValue } from "../../runtime-process.ts";
+import { configuredModules, configuredRuntimeName } from "../modules/configuration.ts";
+import { LegacyProviderModule, legacyModuleFactories, type LegacyProviderFactory } from "../modules/legacy-providers.ts";
+import { HostModuleRegistry } from "../modules/registry.ts";
+import type { Runtime } from "../modules/runtime.ts";
+import { LocalAdmission } from "./admission.ts";
+
+/** Operator recovery never starts modules or contacts the controller. */
+export async function releaseControllerReservation(state: string, config: RecordValue, id: string, factory?: LegacyProviderFactory): Promise<void> {
+  const unknown = () => new ServiceError("Native absence cannot be verified; the reservation remains held.", 409, { outcome: "unknown" });
+  if (!LocalAdmission.exists(state)) throw new ServiceError("No host-local admission database exists.", 404);
+  const lock = new StateLock(join(state, "host-runner.sqlite"));
+  try {
+    const admission = new LocalAdmission(state, resources(config.capacity));
+    try {
+      if (!admission.missingControllerIds().includes(id)) throw new ServiceError("No missing controller reservation matches that ID.", 404);
+      const path = join(state, "update-assignments.json");
+      const stored = readRecord(path).machines;
+      if (!Array.isArray(stored)) throw unknown();
+      const machines = stored.map(object), machine = machines.find(entry => entry.id === id);
+      if (!machine || machine.lease || machine.coldStorageFence) throw unknown();
+      const name = configuredRuntimeName(config, object(machine.template));
+      const registration = configuredModules(config, state).registrations.find(entry => entry.config.provider === name);
+      if (!registration) throw unknown();
+      const registry = await HostModuleRegistry.create([registration], legacyModuleFactories(factory));
+      try {
+        const module = registry.get(name);
+        if (!(module instanceof LegacyProviderModule)) throw unknown();
+        const runtime = module.provider as Runtime;
+        if (await runtime.assignmentGone?.(id, machine, join(runtime.state ?? registration.state, "machines", id)) !== true) throw unknown();
+        if (!admission.releaseMissingController(id)) throw unknown();
+        saveRecord(path, { machines: machines.filter(entry => entry.id !== id) });
+      } finally { await registry.close(); }
+    } finally { admission.close(); }
+  } finally { lock.close(); }
+}

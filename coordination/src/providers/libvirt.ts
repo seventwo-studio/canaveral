@@ -194,8 +194,8 @@ export class LibvirtProvider {
     noSymlinks(root);const directory=fs.lstatSync(root),access=s.storageAccess;if(access)vmEntry(directory,access,"directory");else owned(directory);if(!directory.isDirectory()||!sameInode(directory,s.storageIdentity)||basename(dirname(b.disk))!==b.machine_id)refuse("Owned storage changed.");
     const disk=fs.lstatSync(join(root,basename(b.disk)));if(access)vmEntry(disk,access,"disk");else regular(disk,false);if(!sameInode(disk,s.diskIdentity)||readPrivate(join(root,"canaveral-owner.json"))?.fingerprint!==b.fingerprint)refuse("Owned disk or marker changed.");
   }
-  private inspect(machine:RecordValue,folder:string):Execution|null{
-    const j=this.journal(folder,"libvirt-binding");try{if(!j.read())return null;const{binding,spec}=this.readSpec(j,machine);const execution=j.readNamed("libvirt-execution.json"),launch=j.readNamed("libvirt-launch.json");if(!matches(execution,binding.identity())||(launch&&!matches(launch,binding.identity())))refuse("Execution history is missing or foreign.");return{binding,spec,execution,launch};}finally{j.close();}
+  private inspect(machine:RecordValue,folder:string,readOnly=false):Execution|null{
+    const j=new SupervisorJournal(folder,"libvirt-binding",{fixture:this.adapters.fixture===true,existingOnly:readOnly});try{if(!j.read())return null;const{binding,spec}=this.readSpec(j,machine);const execution=j.readNamed("libvirt-execution.json"),launch=j.readNamed("libvirt-launch.json");if(!matches(execution,binding.identity())||(launch&&!matches(launch,binding.identity())))refuse("Execution history is missing or foreign.");return{binding,spec,execution,launch};}finally{j.close();}
   }
   private authorization(image:RecordValue):()=>unknown{if(typeof image._leaseAuthorization!=="function")refuse("Leased execution requires its pinned local deadline.");return image._leaseAuthorization as ()=>unknown;}
   publish(machine:RecordValue,image:RecordValue,folder:string,stopping=false):RecordValue{
@@ -229,7 +229,7 @@ export class LibvirtProvider {
       if(!this.guardianAlive(b,folder,next))refuse("The lease guardian identity is unconfirmed.");
     }finally{j.close();}
   }
-  private async prepare(machine:RecordValue,image:RecordValue,folder:string,leased:boolean):Promise<void>{
+  private async prepare(machine:RecordValue,image:RecordValue,folder:string,leased:boolean,requireLocal:()=>void):Promise<void>{
     const native=leased?this.native():undefined;
     if(leased&&(!this.adapters.clock||!libvirtLeaseTemplate(image)))refuse("A libvirt lease needs the boot clock and a headless x64 BIOS Linux template.");
     const library=native?native.helper:{path:"/unavailable-administrative-deadline",sha256:"0".repeat(64)};
@@ -237,18 +237,20 @@ export class LibvirtProvider {
       if(j.read()||["libvirt-execution.json","libvirt-launch.json","libvirt-authorization.json"].some(n=>j.readNamed(n)!==null))refuse("Preparation cannot adopt prior or partial history.");
       const a=j.readNamed("assignment.json"),lease=leased?object(machine.lease):null;if(a?.fingerprint!==assignment||(lease&&a.leaseId!==lease.id))refuse("Preparation cannot adopt another assignment.");
       if((await this.virsh("list","--all","--name")).split(/\r?\n/).includes(`cvm-${machine.id}`)||(await this.virsh("list","--all","--uuid")).toLowerCase().split(/\r?\n/).includes(String(machine.id)))refuse("Cannot adopt an existing domain.");
+      requireLocal();
       const root=absolute(this.config.storage);noSymlinks(root);this.storageEntry(fs.lstatSync(root),"directory");const path=this.storagePath(machine);
       // QEMU reads VM storage through its group; daemon state and the owner marker stay private.
       const st=vmDirectory(path,access);const owner=join(path,"canaveral-owner.json");
       const prior=readPrivate(owner);if(prior){if(prior.fingerprint!==assignment)refuse("Storage belongs to another assignment.");}else{if(fs.readdirSync(path).length)refuse("Unmarked storage cannot be adopted.");const fd=fs.openSync(owner,"wx",0o600);try{fs.writeFileSync(fd,canonical({fingerprint:assignment}));fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
       if(fs.readdirSync(path).some(n=>n!=="canaveral-owner.json"))refuse("Partial native preparation cannot be replayed.");
       const base=absolute(image.image);noSymlinks(base);this.storageEntry(fs.lstatSync(base),"media");let seed:string|null=null;
-      if(image.guestAccess&&!this.adapters.seed)refuse("Guest seed construction is not bound.");if(this.adapters.seed)seed=await this.adapters.seed(image,machine,path);
+      if(image.guestAccess&&!this.adapters.seed)refuse("Guest seed construction is not bound.");if(this.adapters.seed){requireLocal();seed=await this.adapters.seed(image,machine,path);}
       if(seed&&(dirname(absolute(seed))!==path||!fs.lstatSync(seed).isFile()||fs.lstatSync(seed).isSymbolicLink()))refuse("Seed media is not owned.");
       if(seed){fs.chmodSync(seed,VM_MODES.media);vmEntry(fs.lstatSync(seed),access,"media");}
       const info=object(JSON.parse(await this.command(["qemu-img","info","--output=json",base])));const resources=object(machine.resources);
       if(!Number.isSafeInteger(info["virtual-size"])||(info["virtual-size"] as number)<0||(info["virtual-size"] as number)>(resources.diskGiB as number)*1073741824||!["raw","qcow2"].includes(String(info.format))||info["backing-filename"])refuse("Base disk must be standalone and fit the assignment.");
       // Persist intent before qemu-img: a lost creation acknowledgement cannot repeat provisioning.
+      requireLocal();
       const disk=join(path,"disk.qcow2"),b=new LibvirtLeaseBinding({machine_id:uuid(machine.id),lease_id:leased?uuid(object(machine.lease).id):uuid(machine.id),boot_id:randomUUID(),host_boot_id:this.boot(),fingerprint:assignment,disk});
       const execution=this.journal(folder);try{execution.write({...b.identity(),phase:"preparing"});}finally{execution.close();}
       const output=fs.openSync(disk,"wx",0o600),birth=inode(fs.fstatSync(output));
@@ -257,9 +259,11 @@ export class LibvirtProvider {
         fs.fchmodSync(output,VM_MODES.disk);vmEntry(fs.fstatSync(output),access,"disk");
         // Child access names this retained descriptor, not a swappable output path.
         const destination=process.platform==="linux"?`/proc/${process.pid}/fd/${output}`:disk;
+        requireLocal();
         await this.command(["qemu-img","create","-f","qcow2","-F",String(info.format),"-b",base,destination,`${resources.diskGiB}G`]);
         if(!sameInode(fs.lstatSync(disk),birth))refuse("Prepared disk was replaced during creation.");fs.fsyncSync(output);
       } finally { fs.closeSync(output); }
+      requireLocal();
       vmEntry(fs.lstatSync(disk),access,"disk");const spec:ExecutionSpec={version:1,binding:{...b},uri:this.uri(),library:{path:library.path as string,sha256:library.sha256 as string},storageIdentity:inode(st),diskIdentity:inode(fs.lstatSync(disk)),storageAccess:access,...(leased?{executionMode:"transient" as const}:{})};this.assertStorage(b,spec);j.write(spec);
       const xml=bindDomainXML(withDACLabel(domainXML(machine,{...image,...(seed?{_seedISO:seed}:{})},disk,!leased),access.label),b);
       if(leased){
@@ -269,10 +273,10 @@ export class LibvirtProvider {
       const dir=fs.openSync(path,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);try{fs.fsyncSync(dir);}finally{fs.closeSync(dir);}
       const receipt=this.journal(folder);try{receipt.write({...b.identity(),phase:"prepared"});}finally{receipt.close();}
       this.assertStorage(b,spec);validateDomainXML(xml,b,access.label);
-      if(!leased)await this.definePrepared(j,b,spec);
+      if(!leased)await this.definePrepared(j,b,spec,requireLocal);
     }finally{j.close();}
   }
-  private async definePrepared(j:SupervisorJournal,b:LibvirtLeaseBinding,s:ExecutionSpec):Promise<void>{
+  private async definePrepared(j:SupervisorJournal,b:LibvirtLeaseBinding,s:ExecutionSpec,requireLocal:()=>void):Promise<void>{
     if (!this.location(b,s)) refuse("The prepared domain namespace changed.");
     this.assertStorage(b,s);
     const source=join(dirname(b.disk),"domain.xml");
@@ -282,17 +286,25 @@ export class LibvirtProvider {
     const fd=fs.openSync(path,"wx",0o600);
     try {
       fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);
+      requireLocal();
       await this.virsh("define",path);
     }finally{fs.closeSync(fd);fs.unlinkSync(path);}
   }
   async reconcile(machine:RecordValue,image:RecordValue,folder:string):Promise<RecordValue>{
     uuid(machine.id);if(!["running","stopped"].includes(String(machine.desired)))refuse("Invalid desired state.");domainXML(machine,image,join(this.storagePath(machine),"disk.qcow2"));
+    const local=image._localAuthorized;
+    const requireLocal=()=>{if(typeof local==="function"&&!local())throw new ServiceError("Local assignment authorization ended.",401);};
+    requireLocal();
     const gate=this.journal(folder,"libvirt-reconcile");try{
       const leased=!!machine.lease;let current=this.inspect(machine,folder);
       // A lease without a binding never launched a guardian, the only creator of its domain.
-      if(!current){if(machine.desired==="stopped")return leased?this.leaseReport(true):{state:"unknown",detail:"No execution history; native resources were not adopted."};
+      if(!current){if(machine.desired==="stopped"){
+          if(leased)return this.leaseReport(true);
+          if(typeof local==="function"&&await this.assignmentGone(uuid(machine.id))){requireLocal();return{state:"stopped"};}
+          return{state:"unknown",detail:"No execution history; native resources were not adopted."};
+        }
         if(leased){const value=this.authorization(image)();if(!validAuthorization(value,uuid(object(machine.lease).id))||value.fenced===true||(value.remainingSeconds as number)<=0)refuse("Execution was fenced before preparation.");}
-        await this.prepare(machine,image,folder,leased);current=this.inspect(machine,folder);if(!current)refuse("Preparation outcome is unknown.");
+        await this.prepare(machine,image,folder,leased,requireLocal);current=this.inspect(machine,folder);if(!current)refuse("Preparation outcome is unknown.");
       }
       if(leased)return await this.reconcileLease(machine,image,folder,current);
       const{binding:b,spec:s,execution}=current;if(!this.location(b,s))return{state:"unknown",detail:"Runtime location changed; no native namespace was adopted."};
@@ -300,14 +312,50 @@ export class LibvirtProvider {
         const ids=(await this.virsh("list","--all","--uuid")).toLowerCase().split(/\r?\n/);
         if(!ids.includes(b.machine_id)){
           if((await this.virsh("list","--all","--name")).split(/\r?\n/).includes(`cvm-${b.machine_id}`))refuse("The prepared domain name is occupied.");
-          await this.definePrepared(gate,b,s);
+          await this.definePrepared(gate,b,s,requireLocal);
         }
       }
       const id=uuid(machine.id);const xml=await this.virsh("dumpxml",id);validateDomainXML(xml,b,this.label(s));if((await this.virsh("domuuid",`cvm-${id}`)).toLowerCase()!==id)refuse("Native UUID differs.");this.assertStorage(b,s);
       const state=(await this.virsh("domstate",id)).toLowerCase();
-      if(machine.desired==="stopped"){if(state==="shut off")return{state:"stopped"};await this.adminAction(machine,folder,b,s,"shutdown");return{state:"stopping",detail:"Graceful shutdown requested; storage retained."};}
-      if(state==="shut off"){await this.adminAction(machine,folder,b,s,"start");return{state:"starting"};}return{state:state==="running"?"running":"unknown"};
+      if(machine.desired==="stopped"){if(state==="shut off"){
+        requireLocal();
+        if(typeof local==="function"){const journal=this.journal(folder);try{const old=journal.read();if(old&&["start-pending","shutdown-pending"].includes(String(old.phase)))journal.write({...b.identity(),phase:"shutdown-requested"});}finally{journal.close();}}
+        return{state:"stopped"};
+      }await this.adminAction(machine,folder,b,s,"shutdown",requireLocal);return{state:"stopping",detail:"Graceful shutdown requested; storage retained."};}
+      if(state==="shut off"){await this.adminAction(machine,folder,b,s,"start",requireLocal);return{state:"starting"};}return{state:state==="running"?"running":"unknown"};
     }finally{gate.close();}
+  }
+  async observeLocal(machine: RecordValue, _image: RecordValue, folder: string, authorized: () => boolean): Promise<"running" | "stopped" | undefined> {
+    if (machine.lease || !authorized()) return;
+    const journal = new SupervisorJournal(folder, "libvirt-reconcile", { fixture: this.adapters.fixture === true, existingOnly: true });
+    try {
+      const current = this.inspect(machine, folder, true);
+      if (!current) return;
+      const { binding, spec } = current, id = binding.machine_id;
+      if (!this.location(binding, spec) || (await this.virsh("domuuid", "cvm-" + id)).toLowerCase() !== id) return;
+      validateDomainXML(await this.virsh("dumpxml", id), binding, this.label(spec));
+      const state = (await this.virsh("domstate", id)).toLowerCase();
+      this.assertStorage(binding, spec);
+      if (authorized()) return state === "running" ? "running" : state === "shut off" ? "stopped" : undefined;
+    } finally { journal.close(); }
+  }
+  async assignmentGone(id: string, assignment?: RecordValue, folder?: string): Promise<boolean> {
+    const machine = uuid(id), storage = this.storagePath({ id: machine }), root = dirname(storage);
+    if (assignment) {
+      if (!folder || assignment.id !== machine) return false;
+      const journal = new SupervisorJournal(folder, "libvirt-binding", { fixture: this.adapters.fixture === true, existingOnly: true });
+      try {
+        const { binding, spec } = this.readSpec(journal, assignment, false);
+        if (!this.location(binding, spec)) return false;
+      } finally { journal.close(); }
+    }
+    const storageGone = () => {
+      noLinks(storage);
+      return !present(storage) && !fs.readdirSync(root).some(name => name.startsWith(".removing-" + machine + "-"));
+    };
+    if (!storageGone()) return false;
+    return !(await this.virsh("list", "--all", "--uuid")).toLowerCase().split(/\r?\n/).includes(machine) &&
+      !(await this.virsh("list", "--all", "--name")).split(/\r?\n/).includes("cvm-" + machine) && storageGone();
   }
   async updateStopped(machine: RecordValue, _image: RecordValue, folder: string, readOnly = false): Promise<boolean> {
     if (machine.lease) return this.leaseStopped(machine, folder);
@@ -324,10 +372,10 @@ export class LibvirtProvider {
     } catch { return false; }
     finally { journal?.close(); }
   }
-  private async adminAction(machine:RecordValue,folder:string,b:LibvirtLeaseBinding,s:ExecutionSpec,action:"start"|"shutdown"):Promise<void>{
+  private async adminAction(machine:RecordValue,folder:string,b:LibvirtLeaseBinding,s:ExecutionSpec,action:"start"|"shutdown",requireLocal:()=>void):Promise<void>{
     const j=this.journal(folder);try{const old=j.read();if(old?.phase===`${action}-pending`)refuse("Uncertain native action is not replayed.");
       const validate=async()=>{this.readSpec(j,machine);if(!this.location(b,s)||(await this.virsh("domuuid",`cvm-${b.machine_id}`)).toLowerCase()!==b.machine_id)refuse("Administrative native owner changed.");validateDomainXML(await this.virsh("dumpxml",b.machine_id),b,this.label(s));this.assertStorage(b,s);};
-      await validate();j.write({...b.identity(),phase:`${action}-pending`});await validate();await this.virsh(action,b.machine_id);j.write({...b.identity(),phase:`${action}-requested`});
+      await validate();requireLocal();j.write({...b.identity(),phase:`${action}-pending`});await validate();requireLocal();await this.virsh(action,b.machine_id);j.write({...b.identity(),phase:`${action}-requested`});
     }finally{j.close();}
   }
   private terminal(machine:RecordValue):string{const l=object(machine.lease),intent=object(machine.leaseCleanup);if(machine.desired!=="stopped"||!["released","expired","failed"].includes(String(l.state))||intent.leaseId!==l.id)refuse("Cleanup requires a terminal stopped lease and exact intent.");return uuid(intent.id);}
