@@ -1,20 +1,20 @@
-import { ColdHost, coldConfigFromFile } from "./cold-storage/host.ts";
-import { parseColdStoreConfig } from "./protocol/cold-storage.ts";
+import { configuredGuestAccess, GuestAccessRouter, preferProviderOperation } from "./host/modules/guest-access.ts";
+import { maintenanceStorage, maintenanceStorageRoot, ownedDirectory, readOwnedRecord } from "./host/modules/maintenance-storage.ts";
+import { createRuntimeAdapters, guestRecorder, mobileGuest } from "./host/modules/runtime-adapters.ts";
+import { configuredModules, configuredRuntimeName, hostOffer, imageCache, imageSettings, leaseClockPin, runtimeImage, validateKubernetesRuntimes } from "./host/modules/configuration.ts";
+import { legacyModelJobs } from "./host/modules/model-jobs.ts";
+import type { GuestAccess, HostTaskAdapter, HostWorkContext, Runtime, StoragePresence } from "./host/modules/runtime.ts";
+import { ColdStorageModule } from "./host/modules/cold-storage.ts";
 import type { ColdStoreConfig } from "./protocol/cold-storage.ts";
-import type { ColdHostOptions } from "./cold-storage/host.ts";
-import { AppleProvider } from "./providers/apple.ts";
-import { GuestHelperAccess } from "./guest/helper-access.ts";
+import type { ColdHost, ColdHostOptions } from "./cold-storage/host.ts";
 import { appArtifactSource } from './app-artifact-source.ts';
 import { captureNotRunning, markCaptureNotRunning, markNotStaged } from './providers/mobile.ts';
 import type { WarmAuthorization } from './providers/mobile.ts';
-import { IOS_LEASE_ISOLATION } from './providers/ios.ts';
 import { serveMobileVideo } from './mobile-video.ts';
 import { LiveCaptureHub, LiveCaptureRefused } from './live-capture.ts';
 import type { LiveCaptureSource } from './live-capture.ts';
 import { LIVE_FPS, captureConflict, captureJournalRefusal, captureCleanupUnproven } from './mobile-live.ts';
 import { CaptureJournals, LEGACY_CLEANUP_ATTEMPTS, legacyCleanupDue } from './capture-journals.ts';
-import type { GuestHelperBinding } from "./protocol/session-protocol.ts";
-import type { OwnedGuestAuthority } from "./providers/apple-binding.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { opendir } from "node:fs/promises";
@@ -25,27 +25,18 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setImmediate as yieldWork } from "node:timers/promises";
 import { identifier } from "./consumers.ts";
 import { object, secret, ServiceError } from "./errors.ts";
-import { enabledRuntimes, hostProvider, HOST_RUNTIMES, legacyDigest, loadHostConfig, normalizeOperatorTemplate as normalizeTemplate, resources, runtimeFor, text } from "./protocol/templates.ts";
+import { hostProvider, legacyDigest, loadHostConfig, normalizeOperatorTemplate as normalizeTemplate, text } from "./protocol/templates.ts";
 import { credential, sshPreparation, userData } from "./host/preparation.ts";
-import { libvirtLeaseTemplate, localLibvirtUri } from "./providers/libvirt.ts";
-import { checkLibvirtLeaseHelper, libvirtLeaseHelper, libvirtLeaseKernelSupported } from "./providers/libvirt-native.ts";
-import { LegacyProviderModule, legacyModuleFactories } from "./host/modules/legacy-providers.ts";
+import { RuntimeModule, legacyModuleFactories } from "./host/modules/legacy-providers.ts";
 import { HostModuleRegistry } from "./host/modules/registry.ts";
 import { RemoteTerminals } from "./guest/remote-terminals.ts";
 import type { TerminalJob, TerminalTarget } from "./guest/remote-terminals.ts";
 import { terminalAttachments } from "./guest/terminal-attachments.ts";
 import { offersTerminal } from "./protocol/terminal-capability.ts";
-import { AndroidProvider } from "./providers/android.ts";
 import type { NativeProvider } from "./providers/index.ts";
 import { mobileDisplayBoot, sameMobileDisplayBoot, SimulatorDisplays } from "./providers/simulator-display.ts";
-import type { SimulatorDisplayProvider } from "./providers/simulator-display.ts";
 import { ImageLibrary, prepareImage } from "./host/images.ts";
-import { specification } from "./protocol/images.ts";
-import type { CaptureProvider, ImageReader, ImportOptions } from "./host/images.ts";
-import { inferenceOffer, INFERENCE_HOST_PROVIDERS } from "./protocol/inference.ts";
-import { InferenceRunner, ResourceGuard } from "./host/inference.ts";
-import type { InferenceAssignment } from "./protocol/inference.ts";
-import type { InferenceExecutor } from "./host/inference.ts";
+import type { ImageReader } from "./host/images.ts";
 import { RunnerSessions } from "./host/runner-sessions.ts";
 import { SessionConnection } from "./host/session-connection.ts";
 import { SqliteSessionReceipts } from "./host/session-receipts.ts";
@@ -60,23 +51,24 @@ import { ProcessUsageCollector } from "./host/infrastructure.ts";
 import { validateSample } from "./protocol/infrastructure.ts";
 import type { ProcessObservation } from "./host/infrastructure.ts";
 import type { UsageCategory } from "./protocol/infrastructure.ts";
-import { GuestAccess as LinuxGuestAccess, createGuestAccess, guestReady, guestRecipe, loadHelperArtifacts } from "./guest/access.ts";
-import { createInferenceExecutor } from "./inference-runtime.ts";
+import { guestReady } from "./guest/access.ts";
 import { assignmentAccess, assignmentFingerprint, cleanupLease, contactFresh, executionClock, helpersClosed, LeaseGuard, machineBookkeeping, noLinks, present, privateDirectory, ProcessSupervisor, readRecord, recordPreparation, saveRecord, StateLock, unknownOutcome } from "./runtime-process.ts";
 import type { ExecutionClock, LeaseAuthorization, RecordValue } from "./runtime-process.ts";
 import { nativeExecutionClock } from './native-clock.ts';
 import { TUNNEL_END_REASONS, TunnelRelay, tunnelIntent } from './tunnel-relay.ts';
 import type { TunnelEndReason } from './tunnel-relay.ts';
-import { TunnelMappingError, tunnelStorageProblem } from './providers/android-tunnels.ts';
+import { TunnelMappingError } from './providers/android-tunnels.ts';
 import type { TunnelEndpoint, TunnelSpec } from './providers/android-tunnels.ts';
 import { WORKER_MESSAGES } from './protocol/session-protocol.ts';
 import { PressureMonitor, pressureConfig, readMemorySignal } from "./pressure.ts";
 import { modelConfig, runtimeInventory } from "./host-runtimes/index.ts";
 import type { PressureGates, PressureReport, PressureSample } from "./pressure.ts";
-import type { OrphanEvidence, OrphanRemoval, RuntimeContext, RuntimeReport } from "./providers/mobile-runtimes.ts";
-
 import { kubernetesDeployment, requireKubernetesBackends, requireManagedUpdates } from "./protocol/host-deployment.ts";
 import { cleanupKubernetesEnrollment, enrollKubernetesHost } from "./host-bootstrap.ts";
+
+
+export { hostOffer, leaseOffer } from "./host/modules/configuration.ts";
+export type { GuestAccess, HostTaskAdapter, HostWorkContext } from "./host/modules/runtime.ts";
 
 export interface HostConfig extends RecordValue {
   url: string; stateDir: string;
@@ -86,28 +78,8 @@ export interface HostConfig extends RecordValue {
   coldStorageConfigFile?: string;
 }
 export interface HostTransport { request(method: string, path: string, body: RecordValue, token: string, signal?: AbortSignal): Promise<RecordValue> }
-export interface HostWorkContext {
-  signal: AbortSignal; authorized(): boolean; processes: ProcessSupervisor;
-}
-export interface HostTaskAdapter {
-  execute(task: RecordValue, context: HostWorkContext): Promise<RecordValue>;
-  close?(): Promise<void>;
-  closeMachine?(id: string): Promise<void>;
-}
 export interface HostImageAdapter extends HostTaskAdapter {
   importImage?(metadata: RecordValue, source: ImageReader, size: number, authorized: () => boolean): Promise<RecordValue>;
-}
-export interface GuestAccess {
-  closeMachine?(id: string): Promise<void>;
-  prepare?(machine: RecordValue, image: RecordValue, folder: string): Promise<RecordValue>;
-  control(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue): Promise<RecordValue>;
-  sweep?(active: Set<string>): Promise<unknown>;
-  close?(): Promise<void>;
-  streamUpload?(machine: RecordValue, image: RecordValue, folder: string, path: string, app: string | undefined, reader: ByteReader, size: number, authorized: () => boolean): Promise<RecordValue>;
-  streamDownload?(machine: RecordValue, image: RecordValue, folder: string, path: string, app?: string, authorized?: () => boolean): Promise<VerifiedDownload>;
-  desktop?(machine: RecordValue, image: RecordValue, folder: string): Promise<DisplayConnection>;
-  /** Readiness of a guest connection that needs no preparation recipe (macOS desktops). */
-  ready?(machine: RecordValue, image: RecordValue, folder: string): Promise<boolean>;
 }
 export interface HostDependencies {
   transport?: HostTransport; clock?: ExecutionClock;
@@ -124,48 +96,9 @@ export interface HostDependencies {
   /** One raw memory and disk reading; fixtures script it instead of reading this machine. */
   pressureSample?: () => Promise<PressureSample> | PressureSample;
 }
-interface Runtime extends NativeProvider, SimulatorDisplayProvider {
-  guestHelperBinding?(machine: RecordValue, image: RecordValue, folder: string, authority: OwnedGuestAuthority): Promise<GuestHelperBinding>;
-  closeMachine?(id: string): Promise<void>;
-  updateStopped?(machine: RecordValue, image: RecordValue, folder: string, readOnly?: boolean): Promise<boolean>;
-  confirmExecutionStopped?(machine: RecordValue, folder: string, readOnly?: boolean): RecordValue | null;
-  deletionFingerprint?(machine: RecordValue, image: RecordValue): string;
-  maintenanceStorage?(machine: RecordValue, image: RecordValue, folder: string): Promise<StoragePresence>;
-  readonly state?: string;
-  readonly config?: RecordValue;
-  operate?(machine: RecordValue, image: RecordValue, folder: string, operation: RecordValue, authorized?: () => boolean, handler?: (request: import('./providers/mobile.ts').DeviceRequest) => Promise<RecordValue>): Promise<RecordValue>;
-  installArtifact?(machine: RecordValue, image: RecordValue, folder: string, source: import('./providers/mobile.ts').Download, sha256: string, authorized: () => boolean): Promise<RecordValue>;
-  inspectInstall?(machine: RecordValue, image: RecordValue, args: RecordValue): Promise<RecordValue>;
-  openVideo?(machine: RecordValue, image: RecordValue, folder: string, options: { fps: number; durationSeconds: number; bitRate: number }, authorized: () => boolean, cleanupAuthorized?: () => boolean, beforeDispatch?: () => Promise<void>): Promise<import('./providers/mobile.ts').NativePipe>;
-  pipe?(argv: readonly string[]): Promise<import('./providers/mobile.ts').NativePipe>;
-  /** Installs one lease tunnel mapping. Throws TunnelMappingError once a mapping may exist; any other error means none was installed. */
-  openTunnel?(machine: RecordValue, image: RecordValue, folder: string, spec: TunnelSpec, authorized: () => boolean, onConnection: (socket: import('node:net').Socket) => void): Promise<TunnelEndpoint>;
-  tunnelMappingAbsent?(machine: RecordValue, image: RecordValue, spec: TunnelSpec, authorized: () => boolean): Promise<boolean>;
-  closeTunnels?(machine: RecordValue): Promise<void>;
-  refreshExecution?(machine: RecordValue, image: RecordValue, folder: string, authorization: () => LeaseAuthorization): Promise<RecordValue | undefined>;
-  removeOwnedStorage?(machine: RecordValue, image: RecordValue, folder: string, requestId: string, preboot?: boolean): Promise<RecordValue>;
-  stopForCleanup?(machine: RecordValue, image: RecordValue, folder: string): Promise<RecordValue>;
-  ownsStorage?(machine: RecordValue, image: RecordValue, storage: string): boolean;
-  settleClaim?(machine: RecordValue, image: RecordValue, folder: string): Promise<void>;
-  saveBaseline?(machine: RecordValue, image: RecordValue, folder: string, request: { id: string; name: string; revision: string }, authorized: () => boolean): Promise<RecordValue>;
-  removeBaseline?(request: { id: string; name: string; revision: string }): RecordValue;
-  baselineInventory?(): RecordValue[];
-  sweep?(active: Set<string>): Promise<unknown>;
-  close?(): Promise<unknown>;
-  resourceProcesses?(machine: RecordValue, image: RecordValue, folder: string): Promise<unknown[]>;
-  streamUpload?: GuestAccess["streamUpload"];
-  streamDownload?: GuestAccess["streamDownload"];
-  desktop?: GuestAccess["desktop"];
-  closeShells?(machine: RecordValue): Promise<void>;
-  /** Mobile runtimes only: operator-requested runtime changes and orphan storage evidence. */
-  runtimeOperation?(kind: string, args: RecordValue, context: RuntimeContext): Promise<RuntimeReport>;
-  orphanEvidence?(name: string): Promise<OrphanEvidence>;
-  purgeOrphan?(name: string, requestId: string, hostId: string | undefined): Promise<{ assignmentFingerprint: string | undefined; removed: OrphanRemoval[] }>;
-  strayDevices?(): Promise<{ name: string; machineId: string; kind: string }[]>;
-}
 interface DurableWork { fingerprint: string; state: string; report?: RecordValue }
 interface MaintenanceFence { drainId: string; challenge: string }
-type StoragePresence = "present" | "absent" | "unknown" | "unsupported" | "notMaterialized";
+
 interface MaintenanceProof extends MaintenanceFence {
   idle: boolean; workloadsStopped: boolean;
   inventory: { complete: boolean; assignments: { id: string; storage: StoragePresence; stopProof: "native" | "unsupported" }[]; unexpected: string[] };
@@ -176,7 +109,7 @@ const NOT_IDLE = { idle: false, workloadsStopped: false };
 const DEFAULT_SHUTDOWN_GRACE_SECONDS = 120;
 const MAX_HOST_MESSAGE = 8 * 1_048_576;
 const TERMINAL = new Set(["succeeded", "failed", "unknown", "cancelled"]);
-const PRIVATE_CONFIG = new Set(["url", "stateDir", "enrollmentToken", "allowHTTP", "caFile", "leaseClockHelper", "coldStorage", "coldStorageConfigFile"]);
+
 export interface IdleStopPolicy { defaultSeconds: number | null; templates: Record<string, number | null> }
 /** Operator idle-stop policy (`upkeep` in the host file): off unless set, for the host and
  * optionally per template. The controller applies it; this host only advertises it. */
@@ -257,144 +190,13 @@ export function hostTransport(config: HostConfig): HostTransport {
   } };
 }
 
-function libvirtRuntimeSettings(config: RecordValue): RecordValue | undefined {
-  if (config.provider === "libvirt") return config;
-  if (config.provider === "linux") return enabledRuntimes(config).libvirt as RecordValue | undefined;
-  return undefined;
-}
-
-/** Only supervised Android emulators, guardian-supervised libvirt VMs and, by explicit operator
- * opt-in, supervised iOS simulators have independent native deadline enforcement and owned
- * cleanup. A libvirt lease image needs the pinned native lease helper on Linux 6.5 or later and
- * a headless x64 BIOS Linux template (see hostOffer). Every other runtime keeps
- * refusing lease declarations, whatever the configuration.
- *
- * iOS (owner decision, 21 November 2026): a simulator app is an ordinary process of the Mac
- * host's user, so a leased simulator is not fenced from the host. A host therefore advertises
- * an iOS lease image only when that selector itself declares `isolation: "shared-host"`, on
- * macOS, with the native supervisor and the lease's control companion configured. There is no
- * default for the declaration and nothing outside this configuration can supply it. */
-export function leaseOffer(config: RecordValue, platform: NodeJS.Platform = process.platform, kernel: string = release(), checkHelper = checkLibvirtLeaseHelper): RecordValue {
-  if (!("leaseProtocol" in config) && !("leaseImages" in config)) {
-    if ("leaseTunnelProtocol" in config) throw new ServiceError("Lease tunnels require lease execution on this host.", 400);
-    if ("leaseWarmPool" in config) throw new ServiceError("Warm devices need supervised Android lease execution on this host.", 400);
-    return {};
-  }
-  const refuse = (detail = "before native fencing and owned cleanup acceptance"): never => { throw new ServiceError(`This runner cannot advertise lease execution ${detail}.`, 400); };
-  if (config.leaseProtocol !== 1 || !Array.isArray(config.leaseImages) || !config.leaseImages.length || config.leaseImages.length > 100) refuse();
-  const provider = String(config.provider);
-  const runtime = (kind: "android" | "ios"): RecordValue | undefined => {
-    try { const settings = provider === kind ? config : Object.hasOwn(HOST_RUNTIMES, provider) ? enabledRuntimes(config)[kind] : undefined; return settings === undefined ? undefined : object(settings); }
-    catch { return refuse(); }
-  };
-  const absolute = (value: unknown): boolean => typeof value === "string" && isAbsolute(value);
-  if (!absolute(config.leaseClockHelper)) refuse();
-  let libvirtToCheck: RecordValue | undefined;
-  const leaseImages = (config.leaseImages as unknown[]).map(value => {
-    const entry = object(value), fields = Object.keys(entry).sort().join();
-    const identity = () => ({ id: text(entry.id, "lease image id"), revision: text(entry.revision, "lease image revision"), arch: text(entry.arch, "lease image arch") });
-    if (entry.runtime === "android") {
-      if (fields !== "arch,id,revision,runtime" || !absolute(runtime("android")?.leaseSupervisor) || !["darwin", "linux"].includes(platform)) refuse();
-      return { ...identity(), runtime: "android" };
-    }
-    if (entry.runtime === "ios") {
-      const ios = runtime("ios");
-      if (fields !== "arch,id,isolation,revision,runtime" || entry.isolation !== IOS_LEASE_ISOLATION) refuse("for an iOS simulator without the explicit shared-host isolation declaration on its lease image");
-      if (!ios || !absolute(ios.leaseSupervisor) || !absolute(ios.idbCompanion) || ios.xcrun !== undefined && !absolute(ios.xcrun) || platform !== "darwin") refuse("for iOS simulators without macOS, the native lease supervisor and an absolute idbCompanion");
-      return { ...identity(), runtime: "ios", isolation: IOS_LEASE_ISOLATION };
-    }
-    if (entry.runtime === "libvirt") {
-      const libvirt = libvirtRuntimeSettings(config);
-      if (fields !== "arch,id,revision,runtime" || platform !== "linux" || !libvirt) refuse("for libvirt VMs without a Linux libvirt runtime");
-      let helper: ReturnType<typeof libvirtLeaseHelper>;
-      try { helper = libvirtLeaseHelper(libvirt); } catch { helper = undefined; }
-      if (!helper) return refuse("for libvirt VMs without the pinned lease helper (leaseHelper and leaseHelperSha256)");
-      if (config.leaseClockHelper !== helper.path) refuse("for libvirt VMs unless leaseClockHelper names the pinned lease helper");
-      libvirtToCheck = libvirt;
-      return { ...identity(), runtime: "libvirt" };
-    }
-    return refuse();
-  });
-  if (libvirtToCheck) {
-    checkHelper(libvirtToCheck, kernel);
-    if (!libvirtLeaseKernelSupported(kernel)) throw new ServiceError("Libvirt leases need Linux 6.5 or later for Unix peer pidfds.", 400, { code: "libvirt_lease_kernel_unsupported" });
-  }
-  const offer: RecordValue = { leaseProtocol: 1, leaseImages };
-  // Lease port tunnels are off unless the operator declares them. Their host-side sockets live in
-  // each lease's private storage, so the storage path must fit a Unix socket address.
-  if (config.leaseTunnelProtocol !== undefined) {
-    if (config.leaseTunnelProtocol !== 1) throw new ServiceError("Unsupported lease tunnel protocol.", 400);
-    const android = runtime("android");
-    if (!android || !leaseImages.some(image => image.runtime === "android")) throw new ServiceError("Lease tunnels require an Android lease image on this host.", 400);
-    const root = typeof android.storage === "string" ? android.storage : typeof config.storage === "string" ? join(config.storage, "android") : undefined;
-    const problem = root === undefined ? "Lease tunnels need a configured Android storage path." : tunnelStorageProblem(root);
-    if (problem) throw new ServiceError(problem, 400);
-    offer.leaseTunnelProtocol = 1;
-  }
-  // Warm devices are an explicit host opt-in with the host's own bounds. The controller's targets
-  // can only be smaller; this runner refuses a warm assignment beyond them whatever it is sent.
-  if ("leaseWarmPool" in config) {
-    if (!leaseImages.some(image => image.runtime === "android")) throw new ServiceError("Warm devices need supervised Android lease execution on this host.", 400);
-    const pool = object(config.leaseWarmPool), bound = (key: string, minimum: number, maximum: number): number => {
-      const value = pool[key];
-      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum || value > maximum) throw new ServiceError(`leaseWarmPool.${key} must be an integer from ${minimum} to ${maximum}.`, 400);
-      return value;
-    };
-    if (Object.keys(pool).sort().join() !== "maxAgeSeconds,maxDevices") throw new ServiceError("leaseWarmPool takes exactly maxDevices and maxAgeSeconds.", 400);
-    offer.warmPool = { maxDevices: bound("maxDevices", 1, 64), maxAgeSeconds: bound("maxAgeSeconds", 60, 86400) };
-  }
-  return offer;
-}
-export function hostOffer(config: RecordValue, platform: NodeJS.Platform = process.platform, kernel: string = release(), checkHelper = checkLibvirtLeaseHelper): RecordValue {
-  const provider = hostProvider(config.provider);
-  const leases = leaseOffer(config, platform, kernel, checkHelper);
-  if (!Array.isArray(config.templates) || config.templates.length > 100) throw new ServiceError("Offer at most 100 installed templates.", 400);
-  let templates = config.templates.map(normalizeTemplate);
-  if (new Set(templates.map(t => `${t.id}@${t.revision}:${t.arch}`)).size !== templates.length) throw new ServiceError("Duplicate installed template revision.", 400);
-  if (Object.hasOwn(HOST_RUNTIMES, provider)) { enabledRuntimes(config); for (const image of templates) runtimeFor(config, image); }
-  else for (const image of templates) if (["android", "ios"].includes(image.os) ? image.os !== provider : ["android", "ios", "native"].includes(provider)) throw new ServiceError("Template requires a matching runtime.", 400);
-  if (config.offerTemplateRevisions !== undefined) {
-    const selected = config.offerTemplateRevisions;
-    if (!Array.isArray(selected) || !selected.length || selected.some(x => typeof x !== "string" || !templates.some(t => `${t.id}@${t.revision}:${t.arch}` === x))) throw new ServiceError("Offered revisions must be installed locally.", 400);
-    templates = templates.filter(t => selected.includes(`${t.id}@${t.revision}:${t.arch}`));
-  }
-  const offer: RecordValue = { name: text(config.name, "host name"), provider, capacity: resources(config.capacity), templates };
-  if (Object.hasOwn(HOST_RUNTIMES, provider)) offer.runtimes = Object.keys(enabledRuntimes(config)).sort();
-  for (const entry of (leases.leaseImages ?? []) as RecordValue[]) {
-    if (entry.runtime === "libvirt") {
-      // Only the natively qualified template boots a lease: headless x64 BIOS Linux on the libvirt runtime.
-      const raw = (config.templates as RecordValue[]).find(t => t.id === entry.id && t.revision === entry.revision && t.arch === entry.arch);
-      const offered = templates.some(t => t.id === entry.id && t.revision === entry.revision && t.arch === entry.arch);
-      if (!raw || !offered || !libvirtLeaseTemplate(raw) || (Object.hasOwn(HOST_RUNTIMES, provider) ? runtimeFor(config, raw) !== "libvirt" : provider !== "libvirt")) {
-        throw new ServiceError("Libvirt lease images must name offered headless x64 BIOS Linux templates without TPM, secure boot or guest access.", 400);
-      }
-      continue;
-    }
-    if (!templates.some(t => t.id === entry.id && t.revision === entry.revision && t.arch === entry.arch && t.os === entry.runtime)) throw new ServiceError(`Lease images must name offered ${entry.runtime === "ios" ? "iOS" : "Android"} templates.`, 400);
-  }
-  // An account-owned emulator launches without the lease isolation arguments, so it can reach this
-  // host's adb server and, through it, the device port of another lease's tunnel. A host that
-  // declares tunnels therefore offers Android templates for leases only, and refuses to start.
-  if (leases.leaseTunnelProtocol === 1 && templates.some(t => t.os === "android" && !((leases.leaseImages ?? []) as RecordValue[]).some(entry => entry.id === t.id && entry.revision === t.revision && entry.arch === t.arch))) {
-    throw new ServiceError("A host that declares lease tunnels may offer only leased Android templates; move account-owned Android devices to another host.", 400);
-  }
-  Object.assign(offer, leases);
-  // An inference adapter must provide its validated public catalogue explicitly;
-  // executable paths, model directories and resource guard settings stay private.
-  if (config.inference !== undefined) {
-    if (!INFERENCE_HOST_PROVIDERS.includes(provider)) throw new ServiceError("Embedded inference requires a native Mac or Linux host.", 400);
-    offer.inference = inferenceOffer(config.inference);
-  }
-  return offer;
-}
-
 export class HostRunner {
   readonly config: HostConfig;
   readonly kubernetes: boolean;
   private shutdown: Promise<void> | undefined;
   readonly state: string;
   readonly offer: RecordValue;
-  private readonly pinnedLibvirtClock: boolean;
+  private readonly pinnedLeaseClock: boolean;
   readonly library: ImageLibrary;
   imageAdapter: HostImageAdapter;
   private inferenceAdapter: HostTaskAdapter | undefined;
@@ -415,6 +217,14 @@ export class HostRunner {
   private baselines: RecordValue[] | undefined;
   readonly hostOperationReports = new Map<string, RecordValue>();
   readonly runtimes = new Map<string, Runtime>();
+  private readonly runtimeModules = new WeakMap<Runtime, RuntimeModule>();
+
+  private adapters(runtime: Runtime): ReturnType<typeof createRuntimeAdapters> {
+    return this.runtimeModules.get(runtime)?.adapters ?? createRuntimeAdapters(runtime, runtime.kind);
+  }
+  private baselineRuntime(): Runtime | undefined {
+    return [...this.runtimes.values()].find(runtime => this.adapters(runtime).lifecycle.baselineStore);
+  }
   readonly transport: HostTransport;
   identity: { id: string; credential: string; orchestrator: string } | undefined;
   assignments: RecordValue[] = [];
@@ -439,6 +249,7 @@ export class HostRunner {
   private readonly liveAttempts = new Set<string>();
   private readonly liveAuthority = new Map<string, { at: number; value: boolean }>();
   private readonly cold: ColdHost;
+  private readonly coldModule: ColdStorageModule;
   private readonly captureJournals: CaptureJournals;
   private captureTraffic: Promise<unknown> = Promise.resolve();
   private captureRecoveryChallenge: string | undefined;
@@ -557,11 +368,8 @@ export class HostRunner {
   private log: (message: string) => void;
   private guest: GuestAccess | undefined;
   private readonly retainedAccess = new Set<Runtime | GuestAccess>();
-  private readonly appleAccess = new Map<Runtime, GuestAccess>();
-  /** Per-machine backoff for macOS desktop helper probes that are not yet answering. */
-  private readonly macOSProbeBackoff = new Map<string, { failures: number; next: number }>();
+  private readonly guestAccessRouter = new GuestAccessRouter();
   private readonly accessMachines = new Map<Runtime, Map<string, RecordValue>>();
-  private readonly unsupportedAccess: GuestAccess = {control: async () => { throw new ServiceError("Owned macOS access is unavailable.",409,{code:"capability_unsupported"}); }};
   private accessAuthority(machine: RecordValue): () => boolean {
     const id = String(machine.id), lease = object(machine.lease ?? {}).id, fingerprint = assignmentFingerprint(machine);
     return () => {
@@ -574,18 +382,8 @@ export class HostRunner {
     let machines = this.accessMachines.get(runtime);
     if (!machines) { machines = new Map(); this.accessMachines.set(runtime,machines); }
     machines.set(String(machine.id), machine);
-    let backend: Runtime | GuestAccess;
-    if (this.dependencies.guest) backend = this.dependencies.guest;
-    else if (image.os === "macos" && runtime.guestHelperBinding) {
-      let adapter = this.appleAccess.get(runtime);
-      if (!adapter) {
-        adapter = new GuestHelperAccess((m,i,f) => runtime.guestHelperBinding!(m,i,f,{authorized:this.accessAuthority(m),clock:this.clock}));
-        this.appleAccess.set(runtime,adapter);
-      }
-      backend = adapter;
-    } else if (image.os === "macos") {
-      backend = this.dependencies.providerFactory ? runtime : this.unsupportedAccess;
-    } else backend = image.os === "linux" ? this.guest ?? runtime : runtime;
+    const backend = this.guestAccessRouter.backend(runtime, image, this.guest, this.dependencies.guest,
+      !!this.dependencies.providerFactory, assigned => this.accessAuthority(assigned), this.clock);
     this.retainedAccess.add(backend); return backend;
   }
   private async closeAccessShells(machine: RecordValue): Promise<void> {
@@ -595,7 +393,10 @@ export class HostRunner {
   }
   private async sweepAccess(active: Set<string>): Promise<void> {
     let failed = false;
-    for (const backend of new Set([...this.retainedAccess, ...this.runtimes.values(), ...(this.guest ? [this.guest] : [])])) { try { await backend.sweep?.(active); } catch { failed = true; } }
+    for (const backend of new Set([...this.retainedAccess, ...this.runtimes.values(), ...(this.guest ? [this.guest] : [])])) {
+      const lifecycle = this.runtimeModules.get(backend as Runtime)?.adapters.lifecycle;
+      try { await (lifecycle ? lifecycle.sweep(active) : backend.sweep?.(active)); } catch { failed = true; }
+    }
     if (failed) throw unknownOutcome("Runtime access closure is unconfirmed.");
   }
   private async closeMachineAccess(id: string): Promise<void> {
@@ -630,51 +431,29 @@ export class HostRunner {
       requireKubernetesBackends(config);
       if (config.enrollmentToken !== undefined) throw new ServiceError("Kubernetes enrollment requires the state bootstrap token file.", 409, { code: "kubernetes_bootstrap_token_invalid" });
       if (config.updates !== undefined) requireManagedUpdates(config);
-      const runtimes = config.provider === "linux" ? enabledRuntimes(config) : {};
-      const libvirt = config.provider === "libvirt" ? config : runtimes.libvirt;
-      if ((!libvirt && config.provider !== "native") || Object.keys(runtimes).length > 1) {
-        throw new ServiceError("Kubernetes hosts support native inference and libvirt runtimes.", 400);
-      }
-      if (libvirt) localLibvirtUri({ ...config, ...libvirt, deployment: config.deployment });
+      validateKubernetesRuntimes(config);
     }
     hostProvider(config.provider);
     // Validate trust before writing identity, even with an injected transport.
     const transport = hostTransport(config), platform = dependencies.platform ?? process.platform;
-    const leases = leaseOffer(config, platform);
-    this.pinnedLibvirtClock = (leases.leaseImages as RecordValue[] | undefined)?.some(image => image.runtime === "libvirt") ?? false;
-    const clockPin = this.pinnedLibvirtClock ? libvirtLeaseHelper(libvirtRuntimeSettings(config))?.sha256 : undefined;
-    const clock = dependencies.clock ?? (config.leaseClockHelper === undefined ? executionClock() : nativeExecutionClock(config.leaseClockHelper as string, clockPin));
+    const clockPin = leaseClockPin(config, platform);
+    this.pinnedLeaseClock = clockPin.pinned;
+    const clock = dependencies.clock ?? (config.leaseClockHelper === undefined ? executionClock() : nativeExecutionClock(config.leaseClockHelper as string, clockPin.sha256));
     this.config = structuredClone(config);
     this.state = resolve(config.stateDir);
-    if (config.coldStorage !== undefined) this.config.coldStorage = parseColdStoreConfig(config.coldStorage);
-    this.cold = new ColdHost({
+    this.coldModule = new ColdStorageModule({
       state: this.state, now: () => this.heartbeatClock() ?? NaN, hostId: () => this.identity?.id,
-      config: this.config.coldStorageConfigFile ?
-        coldConfigFromFile(this.config.coldStorageConfigFile, () => this.heartbeatClock() ?? NaN) : () => this.config.coldStorage,
-      storage: () => {
-        const apple = this.runtimes.get("apple");
-        return apple instanceof AppleProvider && typeof apple.config.storage === "string" ? apple.config.storage : undefined;
-      },
+      config: this.config,
+      runtimes: this.runtimes,
+      context: machine => this.runtimeContext(machine),
       admission: () => !this.closed && !this.stopController.signal.aborted && !this.updateAdmissionBlocked,
       busy: id => [...this.upkeepLanes.values()].includes("storage") || this.active.has(`machine:${id}`) || this.stopInspections.has(id) || this.updateExternalWork > 0 ||
         Object.values(this.queues).some(queue => queue.some(job => job.machineId === id || object(job.machine ?? {}).id === id)),
       closeAccess: async id => { this.outboundSessions?.closeMachine(id); await this.closeMachineAccess(id); },
-      target: (id, machine, task) => {
-        if (!machine || machine.id !== id) throw new ServiceError("Cold assignment is unavailable.", 409, { code: "cold_assignment_mismatch" });
-        if (object(machine.template).os !== "linux") throw new ServiceError("Cold storage requires Apple Linux.", 409, { code: "capability_unsupported" });
-        if (task.phase === "parked-delete") {
-          const provider = this.runtimes.get("apple");
-          if (!(provider instanceof AppleProvider)) throw new ServiceError("Cold storage requires Apple Linux.", 409, { code: "capability_unsupported" });
-          return { provider, machine, image: object(machine.template), paths: provider.coldPaths(id, join(provider.state, "machines", id)) };
-        }
-        const { runtime, image, folder } = this.runtimeContext(machine);
-        if (!(runtime instanceof AppleProvider)) throw new ServiceError("Cold storage requires Apple Linux.", 409, { code: "capability_unsupported" });
-        const guest = object(this.config.guestAccess ?? runtime.config.guestAccess ?? {});
-        return { provider: runtime, machine, image: { ...image, _coldPreparation: { identityFile: guest.identityFile } }, paths: runtime.coldPaths(id, folder) };
-      },
       log: message => this.log(message),
       ...(dependencies.openColdStore ? { openStore: dependencies.openColdStore } : {}),
     });
+    this.cold = this.coldModule.work;
     this.captureJournals = new CaptureJournals(this.state, message => this.log(message));
     if (this.kubernetes) {
       noLinks(this.state);
@@ -724,50 +503,36 @@ export class HostRunner {
       this.identity = { id: identifier(value.id), credential: secret(value.credential), orchestrator };
       if (this.kubernetes) cleanupKubernetesEnrollment(this.state, this.identity, this.log);
     } else if (this.kubernetes) {
-      this.identity = await enrollKubernetesHost(this.state, orchestrator, this.advertisedOffer(!this.pinnedLibvirtClock || this.heartbeatClock() !== undefined), this.transport, this.stopController.signal, this.log);
+      this.identity = await enrollKubernetesHost(this.state, orchestrator, this.advertisedOffer(!this.pinnedLeaseClock || this.heartbeatClock() !== undefined), this.transport, this.stopController.signal, this.log);
     } else {
       if (!this.config.enrollmentToken) throw new ServiceError("A new host needs an enrollment credential.", 400);
       this.identity = { id: randomUUID(), credential: randomBytes(32).toString("base64url"), orchestrator }; saveRecord(path, this.identity);
     }
-    if (this.config.enrollmentToken) await this.transport.request("POST", "/v1/hosts/enroll", { ...this.identity, offer: this.advertisedOffer(!this.pinnedLibvirtClock || this.heartbeatClock() !== undefined) }, secret(this.config.enrollmentToken), this.stopController.signal);
+    if (this.config.enrollmentToken) await this.transport.request("POST", "/v1/hosts/enroll", { ...this.identity, offer: this.advertisedOffer(!this.pinnedLeaseClock || this.heartbeatClock() !== undefined) }, secret(this.config.enrollmentToken), this.stopController.signal);
   }
   async initializeProviders(): Promise<void> {
-    const provider = String(this.config.provider);
-    const clean = Object.fromEntries(Object.entries(this.config).filter(([key]) => !PRIVATE_CONFIG.has(key)));
-    // Leased Android guests must not reach the controller's port on this host; the probe needs only the number.
-    try { const controller = new URL(String(this.config.url)); clean.leaseControllerPort = Number(controller.port || (controller.protocol === "https:" ? 443 : 80)); } catch { /* no controller URL */ }
-    const registrations = Object.hasOwn(HOST_RUNTIMES, provider) ?
-      Object.entries(enabledRuntimes(this.config)).map(([kind, options]) => ({
-        config: { ...clean, ...options, provider: kind, deployment: clean.deployment,
-          storage: options.storage ?? join(String(clean.storage), kind), templates: (clean.templates as RecordValue[]).filter(i => runtimeFor(this.config, i) === kind) },
-        state: String(options.stateDirectory ?? this.state),
-      })) : provider === "native" ? [] : [{ config: clean, state: this.state }];
-    await HostModuleRegistry.create(registrations,
-      legacyModuleFactories(this.dependencies.providerFactory, {}, { injectedProvider: !!this.dependencies.providerFactory }),
-      module => { if (module instanceof LegacyProviderModule) this.runtimes.set(module.name, module.provider as Runtime); });
-    if (!this.guest && (this.config.templates as RecordValue[]).some(t => t.guestAccess)) this.guest = createGuestAccess(clean, this.state);
+    const { clean, registrations } = configuredModules(this.config, this.state);
+    await HostModuleRegistry.create([...registrations, { kind: this.coldModule.kind, config: {}, state: this.state }],
+      [...legacyModuleFactories(this.dependencies.providerFactory, {}, { injectedProvider: !!this.dependencies.providerFactory, bindCapabilities: true }),
+        { kind: this.coldModule.kind, create: () => this.coldModule }],
+      module => {
+        if (module instanceof RuntimeModule) {
+          const runtime = module.provider as Runtime;
+          this.runtimeModules.set(runtime, module);
+          this.runtimes.set(module.name, runtime);
+        }
+      });
+    this.guest ??= configuredGuestAccess(clean, this.state);
     if (!this.inferenceAdapter && this.config.inference) {
-      const executor = createInferenceExecutor(object(this.config.inference), this.state); await executor.check();
-      const models = inferenceOffer(this.config.inference).models;
-      const runner = new InferenceRunner(new SqliteStore(join(this.state, "inference-runner.sqlite")), models, new ResourceGuard(this.state), executor);
-      this.inferenceAdapter = {
-        execute: async (task, context) => {
-          if (present(join(this.state, "inference", `${identifier(task.id)}.json`))) return { state: "unknown", stopped: false, cleanup: "pending", detail: "Legacy inference attempt retained; fence and inspect it before recovery." };
-          return { ...await runner.reconcile(task as unknown as InferenceAssignment, () => this.queues.inference?.some(t => t.id === task.id && t.desired === "cancelled") ? "cancel" : context.signal.aborted || !context.authorized() ? "fence" : "continue") };
-        }, close: () => executor.close(),
-      };
+      this.inferenceAdapter = await legacyModelJobs(this.config.inference, this.state,
+        task => this.queues.inference?.some(queued => queued.id === task.id && queued.desired === "cancelled") ?? false);
     }
     if (!this.dependencies.sessions) {
       this.displayControls = new DisplayControls(join(this.state, "display-controls.sqlite"));
-      const mobile = [...this.runtimes].filter(([name, runtime]) => ["android", "ios"].includes(name) && runtime.kind === name &&
-        runtime.control && runtime.displayDensity && runtime.displayEpoch && runtime.withDisplayAuthorization && runtime.executionAllowed).map(([name]) => name).sort();
+      const mobile = [...this.runtimes.values()].flatMap(runtime => this.adapters(runtime).display?.mobileOffer() ?? []).sort();
       if (mobile.length) this.offer.mobileDisplay = mobile;
-      const terminalPlatforms = new Set<string>();
-      for (const [kind, runtime] of this.runtimes) {
-        if (kind === "android" && runtime instanceof AndroidProvider && runtime.transport?.shells) terminalPlatforms.add("android");
-        if (kind === "apple" && (this.guest || this.dependencies.guest)) terminalPlatforms.add("linux");
-        if (kind === "apple" && runtime.guestHelperBinding) terminalPlatforms.add("macos");
-      }
+      const terminalPlatforms = new Set([...this.runtimes.values()].flatMap(runtime =>
+        this.adapters(runtime).terminal?.platforms(!!this.guest) ?? []));
       if (terminalPlatforms.size) {
         this.offer.remoteTerminal = [...terminalPlatforms].sort();
         this.remoteTerminals = new RemoteTerminals(() => this.clock.now(), () => this.clock.wall(), terminalAttachments(this),
@@ -871,33 +636,13 @@ export class HostRunner {
       });
     });
   }
-  private imageSettings(metadata: RecordValue): ImportOptions {
-    const spec = specification(metadata), kind = Object.hasOwn(HOST_RUNTIMES, String(this.config.provider)) ? runtimeFor(this.config, spec) : String(this.config.provider);
-    const compatible: Record<string, string[]> = { apple: ["linux", "macos"], libvirt: ["linux", "windows"], hyperv: ["linux", "windows"] };
-    if (!compatible[kind]?.includes(String(spec.os))) throw new ServiceError("Runtime cannot provision this image OS.", 409);
-    const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : undefined;
-    if (spec.arch !== arch) throw new ServiceError("Image architecture must match this host.", 400);
-    if (kind === "apple" && (Number(object(spec.minimum).memoryMiB) % 1024 || spec.os === "macos" && spec.format !== "ipsw" || spec.os === "linux" && !["iso", "raw", "qcow2"].includes(String(spec.format)))) throw new ServiceError("Apple import requires compatible media and whole GiB memory.", 409);
-    if (kind === "hyperv" && spec.format !== "vhdx") throw new ServiceError("Hyper-V import requires VHDX.", 409);
-    // An automatic guest-access import needs the host's signed/helper bundle
-    // recipe; accepting the flag without installing that recipe would invent readiness.
-    let prepare = this.config.guestPreparation;
-    if (spec.guestAccess && !prepare) {
-      const runtimeConfig = Object.hasOwn(HOST_RUNTIMES, String(this.config.provider)) ? object(enabledRuntimes(this.config)[kind]) : this.config;
-      const settings = object(runtimeConfig.guestAccess ?? this.config.guestAccess);
-      const manifest = settings.helperManifest ?? this.config.guestHelperManifest ?? process.env.CANAVERAL_GUEST_BUNDLE;
-      if (typeof settings.identityFile !== "string" || typeof manifest !== "string") throw new ServiceError("Configure the verified guest SSH identity and service bundle before import.", 409);
-      prepare = guestRecipe(readFileSync(`${settings.identityFile}.pub`, "utf8").trim(), spec.mode === "desktop" ? "desktop" : "headless", loadHelperArtifacts(manifest));
-    }
-    return { memoryStep: kind === "apple" ? 1024 : 1, ...(spec.guestAccess ? { prepare: object(prepare) } : {}) };
-  }
   async importImage(metadata: RecordValue, source: ImageReader, size: number, authorized: () => boolean, committed = false): Promise<RecordValue> {
     if (this.updateAdmissionBlocked) throw new ServiceError("Host update admission is fenced.", 409);
-    return this.localWork(() => this.library.importStream(metadata, source, size, authorized, this.imageSettings(metadata)), committed);
+    return this.localWork(() => this.library.importStream(metadata, source, size, authorized, imageSettings(this.config, metadata)), committed);
   }
   private async imageWork(task: RecordValue, context: HostWorkContext): Promise<RecordValue> {
     if (task.kind === "registry") return { ...await this.library.registryImport(task, {
-      authorized: context.authorized, importSettings: metadata => this.imageSettings(metadata),
+      authorized: context.authorized, importSettings: metadata => imageSettings(this.config, metadata),
       pinSource: async (id, source) => {
         if (!this.identity || !context.authorized()) throw new ServiceError("Registry authorization ended.", 410);
         return this.transport.request("POST", `/v1/hosts/${this.identity.id}/image-tasks/${id}/resolve`, { ...source }, this.identity.credential, context.signal);
@@ -908,10 +653,11 @@ export class HostRunner {
       return record ? { state: "succeeded", result: record.public } : { state: "failed", result: { detail: "Import bytes were not published on this host." } };
     }
     const machine = object(task.machine), { runtime, image, folder } = this.context(machine);
-    if (typeof (runtime as unknown as CaptureProvider).withCaptureSource !== "function") return { state: "failed", result: { detail: "Runtime has no positively fenced cold-capture source." } };
+    const capture = this.adapters(runtime).lifecycle.captureSource();
+    if (!capture) return { state: "failed", result: { detail: "Runtime has no positively fenced cold-capture source." } };
     const captured = { ...image }; delete captured.prepare;
-    if (image.guestAccess) captured.prepare = this.imageSettings({ id: task.id, name: task.name, os: image.os, arch: image.arch, mode: image.mode, minimum: machine.resources, format: "qcow2", guestAccess: true }).prepare;
-    return { ...await this.library.capture({ id: identifier(task.id), machineId: identifier(task.machineId), name: String(task.name), machine }, runtime as unknown as CaptureProvider, captured, folder) };
+    if (image.guestAccess) captured.prepare = imageSettings(this.config, { id: task.id, name: task.name, os: image.os, arch: image.arch, mode: image.mode, minimum: machine.resources, format: "qcow2", guestAccess: true }).prepare;
+    return { ...await this.library.capture({ id: identifier(task.id), machineId: identifier(task.machineId), name: String(task.name), machine }, capture, captured, folder) };
   }
   refreshImages(): void {
     const installed = this.config.templates as RecordValue[];
@@ -920,12 +666,12 @@ export class HostRunner {
       if (old) { if (legacyDigest(normalizeTemplate(old)) !== legacyDigest(normalizeTemplate(definition))) throw new ServiceError("Local immutable image catalogue conflicts.", 409); }
       else {
         installed.push(definition); (this.offer.templates as RecordValue[]).push(normalizeTemplate(definition));
-        const name = Object.hasOwn(HOST_RUNTIMES, String(this.config.provider)) ? runtimeFor(this.config, definition) : String(this.config.provider);
+        const name = configuredRuntimeName(this.config, definition);
         const providerTemplates = this.runtimes.get(name)?.config?.templates;
         if (Array.isArray(providerTemplates) && providerTemplates !== installed) providerTemplates.push(definition);
       }
     }
-    if (!this.guest && installed.some(t => t.guestAccess)) this.guest = createGuestAccess(this.config, this.state);
+    this.guest ??= configuredGuestAccess(this.config, this.state);
   }
   /** Configured definitions are immutable once loaded, but an operator recipe can embed a
    * multi-MiB guest bundle; validating it on every access fence would saturate the host. */
@@ -946,18 +692,16 @@ export class HostRunner {
     const id = identifier(machine.id), template = object(machine.template);
     const image = (this.config.templates as RecordValue[]).find(t => t.id === machine.templateId && t.revision === template.revision && t.arch === template.arch);
     if (!image || this.configuredDigest(image) !== legacyDigest(normalizeTemplate(template))) throw new ServiceError("Assigned immutable template no longer matches this host.", 409);
-    const name = Object.hasOwn(HOST_RUNTIMES, String(this.config.provider)) ? runtimeFor(this.config, image) : String(this.config.provider);
+    const name = configuredRuntimeName(this.config, image);
     const runtime = this.runtimes.get(name);
     if (!runtime) throw new ServiceError("Assignment runtime is unavailable.", 409, { code: "capability_unsupported" });
     const folder = join(runtime.state ?? this.state, "machines", id);
-    // Mobile storage binds the full public template, including normalized defaults.
-    // Keep private host settings while giving the provider that exact definition.
-    return { runtime, image: structuredClone(['android','ios'].includes(String(image.os)) ? { ...image, ...normalizeTemplate(image) } : image), folder };
+    return { runtime, image: runtimeImage(image), folder };
   }
   private heartbeatClock(): number | undefined {
     try { return this.clock.now(); }
     catch (error) {
-      if (!this.pinnedLibvirtClock) throw error;
+      if (!this.pinnedLeaseClock) throw error;
       // Keep reporting cleanup even when the pinned helper has disappeared. A heartbeat without
       // a trusted clock withdraws lease admission and cannot grant any execution authority.
       return undefined;
@@ -1106,7 +850,7 @@ export class HostRunner {
     } catch { this.log("A claimed warm device could not be settled before cleanup; cleanup reports the reason."); }
   }
   private refreshBaselines(): void {
-    const runtime = this.runtimes.get("android");
+    const runtime = this.baselineRuntime();
     if (!runtime?.baselineInventory) return;
     try { this.baselines = runtime.baselineInventory().slice(0, 100); } catch { this.log("The baseline inventory could not be read; the last one is kept."); }
   }
@@ -1124,7 +868,7 @@ export class HostRunner {
     });
   }
   private async baselineWork(task: RecordValue, context: HostWorkContext): Promise<RecordValue> {
-    const runtime = this.runtimes.get("android"), failed = (code: string, detail: string): RecordValue => ({ state: "failed", result: { code, detail } });
+    const runtime = this.baselineRuntime(), failed = (code: string, detail: string): RecordValue => ({ state: "failed", result: { code, detail } });
     if (!runtime?.saveBaseline || !runtime.removeBaseline) return failed("capability_unsupported", "This host has no Android baseline store.");
     const request = { id: identifier(task.baseline), name: String(task.name), revision: String(task.revision) };
     const names = (template: unknown): boolean => { const baseline = object(template).baseline; return !!baseline && object(baseline).name === request.name && object(baseline).revision === request.revision; };
@@ -1163,18 +907,18 @@ export class HostRunner {
   async reconcile(machine: RecordValue, context?: HostWorkContext): Promise<RecordValue> {
     if (this.updateAdmissionBlocked && machine.desired !== "stopped") throw new ServiceError("Host update admission is fenced.", 409);
     const { runtime, image: originalImage, folder } = this.context(machine), id = identifier(machine.id);
+    const lifecycle = this.adapters(runtime).lifecycle;
     const hold = machine.warm ? identifier(object(machine.warm).id) : null;
     if (machine.leaseCleanup) {
       if (hold && machine.lease) await this.settleClaim(machine, runtime, originalImage, folder);
-      const nativeCleanup = runtime.kind === "apple" || ["libvirt", "android", "ios"].includes(runtime.kind) && !!runtime.stopForCleanup;
       return cleanupLease({ state: this.state, storageRoot: String(runtime.config?.storage ?? this.config.storage), machine, folder, guard: this.guard, now: this.clock.wall(),
         closeSessions: async () => {
           this.outboundSessions?.closeMachine(id); await this.closeMachineTunnels(id, runtime, machine); await this.closeMachineAccess(id); await runtime.closeShells?.(machine);
-          const active = new Set(this.assignments.filter(m => m.id !== id && this.machineAuthorized(String(m.id))).map(m => String(m.id))); await runtime.sweep?.(active);
+          const active = new Set(this.assignments.filter(m => m.id !== id && this.machineAuthorized(String(m.id))).map(m => String(m.id))); await lifecycle.sweep(active);
         },
-        ...(nativeCleanup && runtime.removeOwnedStorage ? {
-          stop: () => runtime.stopForCleanup ? runtime.stopForCleanup(machine, originalImage, folder) : runtime.reconcile(machine, { ...originalImage, _leaseAuthorization: () => this.guard.authorization(id, String(object(machine.lease).id)) }, folder),
-          remove: (requestId: string, preboot?: boolean) => runtime.removeOwnedStorage!(machine, originalImage, folder, requestId, preboot), preboot: runtime.kind === "apple",
+        ...(lifecycle.nativeCleanup() && runtime.removeOwnedStorage ? {
+          stop: () => runtime.stopForCleanup ? runtime.stopForCleanup(machine, originalImage, folder) : lifecycle.reconcile(machine, { ...originalImage, _leaseAuthorization: () => this.guard.authorization(id, String(object(machine.lease).id)) }, folder),
+          remove: (requestId: string, preboot?: boolean) => runtime.removeOwnedStorage!(machine, originalImage, folder, requestId, preboot), preboot: lifecycle.preboot,
         } : {}),
         ...(runtime.ownsStorage ? { storageOwned: (storage: string) => runtime.ownsStorage!(machine, originalImage, storage) } : {}),
       });
@@ -1199,7 +943,7 @@ export class HostRunner {
       let leaseAuthorization: (() => LeaseAuthorization) | undefined, refused = false;
       // A host that declares lease tunnels runs no account-owned emulator, whatever template it
       // was created from: only supervised guests are fenced from the host's adb server.
-      const unfenced = !machine.lease && !hold && machine.desired === "running" && runtime.kind === "android" && this.offer.leaseTunnelProtocol === 1;
+      const unfenced = !machine.lease && !hold && machine.desired === "running" && lifecycle.tunnelIsolation && this.offer.leaseTunnelProtocol === 1;
       if (unfenced) current = { ...machine, desired: "stopped" };
       if (machine.lease) {
         // Default portable clock never authorizes leased starts; preserve and stop
@@ -1211,7 +955,7 @@ export class HostRunner {
         if (current.desired === "running") {
           if (!runtime.refreshExecution) throw new ServiceError("Native independent lease fence is unavailable.", 409);
           const leaseId = String(object(machine.lease).id);
-          if (runtime.kind === "apple") recordPreparation(machine, folder, this.guard.neverStarted(id, leaseId));
+          if (lifecycle.preboot) recordPreparation(machine, folder, this.guard.neverStarted(id, leaseId));
           this.guard.beginExecution(id, leaseId);
         }
         leaseAuthorization = () => this.guard.authorization(id, String(object(machine.lease).id));
@@ -1224,11 +968,11 @@ export class HostRunner {
         if (refused) current = { ...machine, desired: "stopped" };
         warmAuthorization = () => this.warmAuthorization(id, hold);
       }
-      const authorizations = { ...(runtime.kind === "apple" ? { _coldAuthorized: () => !this.coldFenced(machine) } : {}), ...(leaseAuthorization ? { _leaseAuthorization: leaseAuthorization } : {}), ...(warmAuthorization ? { _warmAuthorization: warmAuthorization } : {}) };
+      const authorizations = { ...(lifecycle.coldFence ? { _coldAuthorized: () => !this.coldFenced(machine) } : {}), ...(leaseAuthorization ? { _leaseAuthorization: leaseAuthorization } : {}), ...(warmAuthorization ? { _warmAuthorization: warmAuthorization } : {}) };
       // Stopping bypasses credentials, source preparation and guest connectivity.
       if (current.desired === "stopped") {
-        const stopped = await runtime.reconcile(current, { ...image, ...authorizations }, folder);
-        if (!machine.lease && image.os === 'android' && stopped.state === 'stopped') {
+        const stopped = await lifecycle.reconcile(current, { ...image, ...authorizations }, folder);
+        if (!machine.lease && guestRecorder(image) && stopped.state === 'stopped') {
           // This is the same positive device-stop proof used by the controller. Only
           // a live guest recorder with a proven encoder exit can settle this way.
           try {
@@ -1262,23 +1006,11 @@ export class HostRunner {
           image._userData = userData(image, { id }, endpoint, token, this.config.allowHTTP === true, !image.guestAccess);
         }
       }
-      const result = await runtime.reconcile(current, image, folder);
-      // A macOS desktop has no preparation recipe: its access is ready once the
-      // launch's own helper answers the pinned identity challenge and shows a frame.
-      if (!prepared && image.os === "macos" && image.guestAccess && result.state === "running") {
-        result.accessReady = false;
-        const ready = "ready" in backend ? backend.ready : undefined, key = String(current.id), backoff = this.macOSProbeBackoff.get(key);
-        const waiting = "Waiting for the verified macOS guest helper. A desktop whose helper stopped or whose launch certificate expired needs a new launch.";
-        // A helper that is not answering is retried with backoff (5 s doubling to 30 s), so one
-        // stuck desktop does not dial and run process checks on every poll.
-        const unready = (detail: string) => { const failures = (backoff?.failures ?? 0) + 1; this.macOSProbeBackoff.set(key, { failures, next: this.clock.now() + Math.min(30, 5 * 2 ** (failures - 1)) }); result.detail = detail; };
-        if (!ready) result.detail = "This host has no verified macOS guest connection.";
-        else if (backoff && this.clock.now() < backoff.next) result.detail = waiting;
-        else try {
-          if (await ready.call(backend, current, image, folder)) { result.accessReady = true; this.macOSProbeBackoff.delete(key); }
-          else unready("Waiting for the guest helper to show the desktop.");
-        } catch { unready(waiting); }
-      } else this.macOSProbeBackoff.delete(String(current.id));
+      const result = await lifecycle.reconcile(current, image, folder);
+      if (!prepared && this.guestAccessRouter.probesReadiness(image, result)) {
+        const probe = this.guestAccessRouter.readiness(backend, current, image, folder, result, () => this.clock.now());
+        if (probe) await probe;
+      } else this.guestAccessRouter.resetReadiness(String(current.id));
       if (prepared && preparation) {
         if (result.state === "running" && image.guestAccess && backend.control) {
           result.accessReady = false;
@@ -1313,9 +1045,7 @@ export class HostRunner {
     let context: { runtime: Runtime; image: RecordValue };
     try { context = this.context(machine); } catch { return false; }
     const { runtime, image } = context;
-    if (runtime.kind === "libvirt" ? image.os !== "linux" || !libvirtLeaseTemplate(image) : !["android", "ios"].includes(runtime.kind) || image.os !== runtime.kind) return false;
-    return (this.offer.leaseImages as RecordValue[]).some(entry => entry.runtime === runtime.kind && entry.id === image.id && entry.revision === image.revision && entry.arch === image.arch &&
-      (runtime.kind === "ios" ? entry.isolation === IOS_LEASE_ISOLATION : !("isolation" in entry)));
+    return this.adapters(runtime).lifecycle.leaseImage(image, this.offer.leaseImages as RecordValue[]);
   }
   private machineAuthorized(id: string): boolean {
     const current = this.assignments.find(m => m.id === id);
@@ -1353,12 +1083,13 @@ export class HostRunner {
       if (!context.authorized()) return { state: "failed", result: { detail: "Operation authorization ended before execution." } };
       const operation = { ...task };
       const backend = this.accessBackend(machine);
+      const format = this.adapters(runtime).apps?.installFormat(image);
       if (operation.action === 'inspect-install') {
-        if (!runtime.operate || !runtime.inspectInstall || !['android','ios'].includes(String(image.os))) throw new ServiceError('Install inspection is unsupported.', 409);
+        if (!runtime.operate || !runtime.inspectInstall || !format) throw new ServiceError('Install inspection is unsupported.', 409);
         return runtime.operate(machine, image, folder, operation, context.authorized, request => runtime.inspectInstall!(machine, image, request.arguments));
       }
       if (operation.action === 'install-uploaded') {
-        if (!runtime.operate || !runtime.installArtifact || !['android','ios'].includes(String(image.os))) throw new ServiceError('Uploaded app installation is unsupported.', 409);
+        if (!runtime.operate || !runtime.installArtifact || !format) throw new ServiceError('Uploaded app installation is unsupported.', 409);
         const identity = this.identity;
         if (!identity) throw new ServiceError('Host identity is unavailable.', 401);
         return runtime.operate(machine, image, folder, operation, context.authorized, async request => {
@@ -1367,13 +1098,13 @@ export class HostRunner {
           // A failure while opening the controller download precedes any provider stage.
           const { source, sha256 } = await appArtifactSource(
             path => this.transport.request('GET', path, {}, identity.credential, context.signal), prefix,
-            { artifact, machine: identifier(machine.id), format: image.os === 'android' ? 'apk' : 'ios-app-tar' }, context.authorized)
+            { artifact, machine: identifier(machine.id), format }, context.authorized)
             .catch((error: unknown) => { throw markNotStaged(error); });
           try { return await runtime.installArtifact!(machine, image, folder, source, sha256, context.authorized); }
           finally { await source.close(); }
         });
       }
-      if (runtime.operate && (backend === runtime || image.os !== "macos")) return runtime.operate(machine, image, folder, operation, context.authorized);
+      if (runtime.operate && preferProviderOperation(image, runtime, backend)) return runtime.operate(machine, image, folder, operation, context.authorized);
       if (backend.control) return { state: "succeeded", result: await backend.control(machine, image, folder, operation) };
       return { state: "failed", result: { detail: "No verified guest or device access transport is configured.", code: "capability_unsupported" } };
     });
@@ -1590,15 +1321,13 @@ export class HostRunner {
     if (livePending) return captureCleanupUnproven();
   }
   private liveSource(machine: RecordValue, capture: { id: string; generation: string }): LiveCaptureSource | undefined {
-    const { runtime, image, folder } = this.context(machine), encoder = runtime.config?.videoEncoder;
-    // iOS is opt-in per host: idb's stop is unconfirmed on some installations, and there every
-    // ended view would leave a capture that only an administrator can abandon.
-    const offered = image.os === 'android' || image.os === 'ios' && runtime.config?.liveView === true;
-    if (!runtime.openVideo || !runtime.pipe || typeof encoder !== 'string' || !isAbsolute(encoder) || !offered) return undefined;
+    const { runtime, image, folder } = this.context(machine);
+    const video = this.adapters(runtime).display?.video(image, true);
+    if (!video) return undefined;
     // Stopping an early-ended recorder needs the same assignment that started it, as for recordings.
     const sameAssignment = this.assignmentUnchanged(machine), machineId = String(machine.id);
     const leaseId = machine.lease ? identifier(object(machine.lease).id) : undefined;
-    return { encoder, guestSource: image.os === 'android', notRunning: captureNotRunning,
+    return { encoder: video.encoder, guestSource: video.guestSource, notRunning: captureNotRunning,
       leaseFence: () => {
         if (!leaseId || this.stopController.signal.aborted || !sameAssignment()) return undefined;
         const record = this.guard.records.get(machineId);
@@ -1610,9 +1339,9 @@ export class HostRunner {
         const requireDispatch = this.captureDispatch;
         const dispatch = () => this.authorizeCaptureDispatch(capture, authorized, requireDispatch);
         await dispatch().catch(error => { throw markCaptureNotRunning(error); });
-        return runtime.openVideo!(machine, image, folder, options, authorized, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
+        return video.openSource(machine, image, folder, options, authorized, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
       },
-      openEncoder: argv => runtime.pipe!(argv) };
+      openEncoder: video.openEncoder };
   }
   private async runLiveView(job: RecordValue, context: HostWorkContext): Promise<void> {
     const identity = this.identity, machine = this.assignments.find(m => m.id === job.machineId);
@@ -1769,7 +1498,8 @@ export class HostRunner {
         { authorized: live, ...(this.config.caFile ? { ca: readFileSync(this.config.caFile) } : {}) });
       const connection = channel, ready = await connection.receive(30);
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== id || ready.generation !== generation || ready.capability !== 'tunnel') throw unknownOutcome('Tunnel peers did not attach.');
-      if (!intent || !runtime.openTunnel) throw new ServiceError('This runtime has no lease tunnel adapter.', 409, { code: 'capability_unsupported' });
+      const network = this.adapters(runtime).network;
+      if (!intent || !network?.open) throw new ServiceError('This runtime has no lease tunnel adapter.', 409, { code: 'capability_unsupported' });
       // The device side listens for a reverse tunnel and connects for a forward tunnel. Neither
       // side is ever told a destination: this endpoint is the tunnel's only one.
       const relay = new TunnelRelay({ sendControl: value => connection.sendControl(value), sendBytes: value => connection.sendBytes(value), receive: () => connection.receive(30), close: () => connection.close() },
@@ -1784,7 +1514,7 @@ export class HostRunner {
             const code = cause === 'open_rate' ? 'tunnel_open_rate' : 'tunnel_mapping_lost';
             try { await connection.sendControl({ type: 'error', code, message: WORKER_MESSAGES[code]!, outcome: 'unknown' }); } catch { /* The receipt will name the cause. */ }
           } });
-      try { endpoint = await runtime.openTunnel(machine, image, folder, { id, direction: intent.direction, devicePort: intent.devicePort }, live, socket => relay.accept(socket)); }
+      try { endpoint = await network.open(machine, image, folder, { id, direction: intent.direction, devicePort: intent.devicePort }, live, socket => relay.accept(socket)); }
       catch (error) { if (error instanceof TunnelMappingError) { mappingRemoved = error.mappingRemoved; reason = 'mapping_failed'; } throw error; }
       // Sent only once the mapping is installed and verified: the holder's open completes on it.
       await connection.sendControl({ type: 'tunnel', direction: intent.direction, devicePort: intent.devicePort });
@@ -1808,8 +1538,9 @@ export class HostRunner {
       const machine = this.assignments.find(m => m.id === machineId), intent = tunnelIntent(saved.direction, saved.devicePort, undefined);
       if (!machine || !intent || !this.machineAuthorized(machineId)) return;
       const { runtime, image } = this.context(machine);
-      if (!runtime.tunnelMappingAbsent) return;
-      try { if (!await runtime.tunnelMappingAbsent(machine, image, { id, direction: intent.direction, devicePort: intent.devicePort }, () => !context.signal.aborted && this.machineAuthorized(machineId))) return; }
+      const network = this.adapters(runtime).network;
+      if (!network?.mappingAbsent) return;
+      try { if (!await network.mappingAbsent(machine, image, { id, direction: intent.direction, devicePort: intent.devicePort }, () => !context.signal.aborted && this.machineAuthorized(machineId))) return; }
       catch { return; }
       saveRecord(path, { ...saved, state: 'finished', mappingRemoved: true });
     }
@@ -1828,7 +1559,7 @@ export class HostRunner {
   private async closeMachineTunnels(machineId: string, runtime: Runtime, machine: RecordValue): Promise<void> {
     const works = [...this.tunnelMachines].filter(([, owner]) => owner === machineId).map(([tunnel]) => this.active.get(`tunnel:${tunnel}`)).filter(work => work !== undefined);
     for (const work of works) work.controller.abort();
-    try { await runtime.closeTunnels?.(machine); } catch { this.log('Tunnel endpoint closure needs inspection; cleanup continues from the stop proof.'); }
+    try { await this.adapters(runtime).network?.close?.(machine); } catch { this.log('Tunnel endpoint closure needs inspection; cleanup continues from the stop proof.'); }
     await Promise.race([Promise.allSettled(works.map(work => work.promise)), new Promise(resolvePromise => setTimeout(resolvePromise, 5000).unref())]);
   }
   /** A leased emulator records only while its lease is ready on this runner and the host offers
@@ -1869,33 +1600,18 @@ export class HostRunner {
     if (recovery ? recovery !== fingerprint || machine.hostId !== host || machine.lease != null || machine.warm != null : !authorized()) return;
     if (!assigned && machine.observed !== 'stopped') return;
     const { runtime, image, folder } = this.context(machine), backend = this.accessBackend(machine);
-    if (!offersTerminal(this.offer.remoteTerminal, image) || !backend.control ||
-        (image.os !== 'android' && runtime.kind !== 'apple')) return;
-    let boot: ReturnType<typeof mobileDisplayBoot> | null = null;
-    if (!recovery && runtime instanceof AndroidProvider) {
-      try { boot = mobileDisplayBoot(runtime, machine, image, folder); } catch { return; }
-    }
-    const release = this.beginLocalWork(!!recovery);
-    let stopped = false;
-    const unwatch = boot && runtime instanceof AndroidProvider ? runtime.watchTerminalStop(boot.identity, () => { stopped = true; }) : undefined;
+    const terminal = this.adapters(runtime).terminal;
+    if (!offersTerminal(this.offer.remoteTerminal, image) || !backend.control || !terminal?.accepts(image)) return;
+    const boot = terminal.boot(machine, image, folder, !!recovery, authorized, () => this.beginLocalWork(!!recovery));
+    if (!boot) return;
     return {
       fingerprint,
-      canRetryClose: !(runtime instanceof AndroidProvider),
-      authorized: () => authorized() && (!boot || sameMobileDisplayBoot(runtime, machine, image, folder, boot)),
-      bootStopped: () => stopped,
-      release: () => { unwatch?.(); release(); },
+      ...boot,
       control: (request, live, dispatch) => assignmentAccess(machine, folder, async () => {
         if (live && !live()) throw new ServiceError('Terminal assignment ended.', 410);
         runtime.executionAllowed?.(machine);
         if (readRecord(join(folder, "assignment.json")).fingerprint !== fingerprint) throw new ServiceError('Terminal assignment changed.', 410);
-        if (runtime instanceof AndroidProvider && backend === runtime) {
-          const operate = () => runtime.ownerShellControl(machine, image, folder, request, dispatch);
-          return live ? runtime.withDisplayAuthorization(live, operate) : operate();
-        }
-        if (backend instanceof LinuxGuestAccess || backend instanceof GuestHelperAccess)
-          return backend.control(machine, image, folder, { ...request }, live ?? (() => true), dispatch);
-        dispatch?.();
-        return backend.control!(machine, image, folder, { ...request });
+        return terminal.control(backend, machine, image, folder, request, live, dispatch);
       }),
     };
   }
@@ -1927,9 +1643,7 @@ export class HostRunner {
       const ready = await channel.receive(30);
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== id || ready.generation !== generation || ready.capability !== 'display') return;
       const { runtime, image, folder } = this.context(machine), backend = this.accessBackend(machine);
-      const mobile = image.mode === 'device' && typeof machine.ownerId === 'string' && runtime.kind === image.os &&
-        Array.isArray(this.offer.mobileDisplay) && this.offer.mobileDisplay.includes(image.os) &&
-        runtime.control && runtime.displayDensity && runtime.displayEpoch && runtime.withDisplayAuthorization && runtime.executionAllowed;
+      const mobile = this.adapters(runtime).display?.mobileTarget(image, machine, this.offer.mobileDisplay);
       const desktop = image.mode === 'desktop' ? backend.desktop : undefined;
       if (!mobile && !desktop) throw new ServiceError('This host has no adapter for the display session.', 409, { code: 'capability_unsupported' });
       const boot = mobile ? mobileDisplayBoot(runtime, machine, image, folder) : null;
@@ -1993,8 +1707,8 @@ export class HostRunner {
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== job.id || ready.generation !== job.generation || ready.capability !== 'video') throw unknownOutcome('Video peers did not attach.');
       this.captureJournals.scan();
       this.captureJournals.requireReady();
-      const encoder = runtime.config?.videoEncoder;
-      if (!runtime.openVideo || !runtime.pipe || typeof encoder !== 'string' || !isAbsolute(encoder) || !['android','ios'].includes(String(image.os))) {
+      const video = this.adapters(runtime).display?.video(image, false);
+      if (!video) {
         cleaned = true; throw new ServiceError('Native video requires an operator-configured encoder and capture adapter.', 409, { code: 'capability_unsupported' });
       }
       const options = { fps: 30 as const, durationSeconds: Number(job.durationSeconds), bitRate: Number(job.bitRate) };
@@ -2017,8 +1731,8 @@ export class HostRunner {
       const dispatch = () => this.authorizeCaptureDispatch({ id: recordingId, generation }, live, requireDispatch);
       await dispatch();
       captureStarted = true;
-      const source = await runtime.openVideo(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
-      await serveMobileVideo(recording, source, argv => runtime.pipe!(argv), encoder, options, live,
+      const source = await video.openSource(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
+      await serveMobileVideo(recording, source, video.openEncoder, video.encoder, options, live,
         (positive, parts) => { cleaned = positive; hostCleaned = parts.encoder; },
         async () => {
           this.captureJournals.save('video', recordingId, { generation, machineId, state: 'finished', cleaned: true });
@@ -2102,7 +1816,7 @@ export class HostRunner {
     this.captureJournals.scan();
     const checks: RecordValue[] = [];
     for (const runtime of this.runtimes.values()) {
-      try { const result = await runtime.check(); if (this.stopController.signal.aborted) return; checks.push({ id: runtime.kind, label: `${runtime.kind} runtime`, detail: "Provider prerequisite validation completed.", status: objectOrStatus(result) }); }
+      try { const result = await this.adapters(runtime).lifecycle.check(); if (this.stopController.signal.aborted) return; checks.push({ id: runtime.kind, label: `${runtime.kind} runtime`, detail: "Provider prerequisite validation completed.", status: objectOrStatus(result) }); }
       catch { checks.push({ id: runtime.kind, label: `${runtime.kind} runtime`, status: "failed", detail: "Runtime diagnostics failed; inspect private configuration." }); }
     }
     if (!this.stopController.signal.aborted) this.health = { status: checks.some(c => c.status === "failed") ? "failed" : "passed", checkedAt: this.clock.wall(), checks };
@@ -2115,7 +1829,7 @@ export class HostRunner {
     const observations: ProcessObservation[] = [{ pid: process.pid, birth, name: "runner", userSeconds: usage.user / 1e6, systemSeconds: usage.system / 1e6, rssBytes: process.memoryUsage().rss, category: "services", verify: () => true }];
     const unavailable = new Set<UsageCategory>();
     for (const machine of this.assignments) {
-      const category: UsageCategory = ["android", "ios"].includes(String(object(machine.template).os)) ? "simulators" : "virtualMachines";
+      const category: UsageCategory = mobileGuest(object(machine.template)) ? "simulators" : "virtualMachines";
       try {
         const { runtime, image, folder } = this.context(machine);
         if (!runtime.resourceProcesses) { if (machine.observed !== "stopped") unavailable.add(category); continue; }
@@ -2248,12 +1962,10 @@ export class HostRunner {
         const root = maintenanceStorageRoot(runtime);
         if (root) {
           knownStorage.add(join(root, id));
-          if (["apple", "libvirt", "android"].includes(runtime.kind)) {
-            for (const intent of runtime.kind === "android" ? [machine.deletion] : [machine.deletion, machine.leaseCleanup]) {
-              const receipt = object(intent ?? {});
-              if (["queued", "pending", "running", "blocked", "unknown", "uncertain"].includes(String(receipt.state))) {
-                knownQuarantines.add(join(root, `.removing-${id}-${identifier(receipt.id)}`));
-              }
+          for (const intent of this.adapters(runtime).lifecycle.quarantineIntents(machine)) {
+            const receipt = object(intent ?? {});
+            if (["queued", "pending", "running", "blocked", "unknown", "uncertain"].includes(String(receipt.state))) {
+              knownQuarantines.add(join(root, `.removing-${id}-${identifier(receipt.id)}`));
             }
           }
         }
@@ -2363,7 +2075,7 @@ export class HostRunner {
   }
   /** Mobile hosts advertise their upkeep capability, idle-stop policy and locally busy devices. */
   private upkeepReport(): RecordValue | undefined {
-    const mobile = [...this.runtimes.values()].filter(runtime => runtime.kind === "android" || runtime.kind === "ios");
+    const mobile = [...this.runtimes.values()].filter(runtime => this.adapters(runtime).lifecycle.mobileUpkeep);
     if (!mobile.length) return undefined;
     return { version: 1, platforms: mobile.filter(runtime => runtime.runtimeOperation).map(runtime => runtime.kind).sort(), idleStop: this.idlePolicy, busy: this.busyMachines() };
   }
@@ -2556,8 +2268,7 @@ export class HostRunner {
       this.captureJournals.scan();
       if (this.kubernetes) await this.connect();
       for (const image of this.config.templates as RecordValue[]) if (image.source && !image.catalogueImageId) {
-        const runtimeConfig = Object.hasOwn(HOST_RUNTIMES, String(this.config.provider)) ? enabledRuntimes(this.config)[runtimeFor(this.config, image)] : undefined;
-        const cache = runtimeConfig?.imageCache ?? this.config.imageCache;
+        const cache = imageCache(this.config, image);
         if (typeof cache !== "string") throw new ServiceError("Configure imageCache for verified base sources.", 400);
         image.image = await prepareImage(image.source, cache);
       }
@@ -2633,7 +2344,7 @@ export class HostRunner {
     if (this.liveCaptures) await cleanup(() => this.liveCaptures!.close(), 20_000);
     this.stopController.abort();
     for (const work of this.active.values()) work.controller.abort();
-    await cleanup(() => this.cold.close());
+    await cleanup(() => this.coldModule.close());
     if (this.remoteTerminals) await cleanup(() => this.remoteTerminals!.close());
     await cleanup(() => this.processes.close());
     await cleanup(() => this.sweepAccess(new Set()));
@@ -2642,7 +2353,10 @@ export class HostRunner {
     if (this.displayControls) await cleanup(async () => this.displayControls!.close());
     if (this.localDisplayControls) await cleanup(async () => this.localDisplayControls!.close());
     await cleanup(() => this.simulatorDisplays.close());
-    for (const adapter of [this.guest, this.inferenceAdapter, this.imageAdapter, this.sessionAdapter, ...new Set([...this.runtimes.values(), ...this.retainedAccess])]) if (adapter?.close) await cleanup(() => adapter.close!());
+    for (const adapter of [this.guest, this.inferenceAdapter, this.imageAdapter, this.sessionAdapter, ...new Set([...this.runtimes.values(), ...this.retainedAccess])]) if (adapter?.close) {
+      const lifecycle = this.runtimeModules.get(adapter as Runtime)?.adapters.lifecycle;
+      await cleanup(() => lifecycle ? Promise.resolve(lifecycle.close()) : adapter.close!());
+    }
     await cleanup(() => Promise.allSettled([...quiescence, ...this.loops, ...[...this.active.values()].map(w => w.promise)]));
     // A still-running in-process adapter could mutate state. Keep the lock until
     // that work settles; do not let another host adopt it after a timeout.
@@ -2667,54 +2381,9 @@ function maintenanceResponse(value: unknown): MaintenanceFence | null {
   }
   throw new ServiceError("Invalid host maintenance response.", 400);
 }
-function ownedDirectory(path: string): boolean {
-  noLinks(path);
-  if (!present(path)) return false;
-  const stat = lstatSync(path);
-  if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid()) || stat.mode & 0o022) throw new ServiceError("Expected an owned machine directory.", 409);
-  return true;
-}
-function readOwnedRecord(path: string): RecordValue {
-  noLinks(path);
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.nlink !== 1 || (process.getuid && stat.uid !== process.getuid()) || stat.mode & 0o022) throw new ServiceError("Expected an owned machine record.", 409);
-  return readRecord(path, 4096);
-}
 const storageIdPattern = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const storageId = new RegExp(`^${storageIdPattern}$`);
 const removalQuarantine = new RegExp(`^\\.removing-${storageIdPattern}-${storageIdPattern}$`);
-function maintenanceStorageRoot(runtime: Runtime): string | undefined {
-  const root = runtime.config?.storage;
-  if (["apple", "hyperv", "libvirt", "android", "ios"].includes(runtime.kind) && typeof root === "string" && isAbsolute(root)) return resolve(root);
-}
-async function maintenanceStorage(machine: RecordValue, image: RecordValue, folder: string, runtime: Runtime): Promise<StoragePresence> {
-  const hasAssignment = ownedDirectory(folder), fingerprint = assignmentFingerprint(machine);
-  if (hasAssignment) {
-    const owner = readOwnedRecord(join(folder, "assignment.json"));
-    if (owner.fingerprint !== fingerprint || (owner.leaseId ?? null) !== (machine.lease ? object(machine.lease).id : null)) return "unknown";
-  }
-  const root = runtime.config?.storage;
-  if (runtime.maintenanceStorage) return runtime.maintenanceStorage(machine, image, folder);
-  const id = identifier(machine.id);
-  const disk = runtime.kind === "apple" ? join(id.toUpperCase(), "disk.img") : runtime.kind === "hyperv" ? "disk.vhdx" : undefined;
-  if (!disk) return "unsupported";
-  if (typeof root !== "string" || !isAbsolute(root)) return "unknown";
-  const storage = join(root, id);
-  if (!ownedDirectory(storage)) return "absent";
-  if (readOwnedRecord(join(storage, "canaveral-owner.json")).fingerprint !== fingerprint) return "unknown";
-  const path = join(storage, disk);
-  noLinks(path);
-  if (!present(path)) {
-    if (runtime.kind === "apple" && !present(join(storage, id.toUpperCase())) &&
-        !["apple-prepare.json", "guest-launch.json"].some(file => present(join(storage, file))) &&
-        !["apple-boot-request.json", "provisioning.json"].some(file => present(join(folder, file)))) return "notMaterialized";
-    if (runtime.kind === "hyperv" &&
-        !["hyperv-owner.json", "hyperv-operation.json"].some(file => present(join(folder, file)))) return "notMaterialized";
-    return "absent";
-  }
-  const stat = lstatSync(path);
-  return stat.isFile() && stat.nlink === 1 && (!process.getuid || stat.uid === process.getuid()) ? "present" : "unknown";
-}
 function objectOrStatus(value: unknown): string { if (value === false) return "failed"; if (value && typeof value === "object" && "status" in value) return String((value as RecordValue).status); return "passed"; }
 function records(value: unknown, label: string): RecordValue[] { if (!Array.isArray(value) || value.length > 10_000) throw new ServiceError(`Invalid ${label}.`, 400); return value.map(v => { const r = object(v); identifier(r.id); return r; }); }
 function recordsWithoutIds(value: unknown): RecordValue[] { if (!Array.isArray(value)) throw new ServiceError("Invalid template catalogue.", 400); return value.map(object); }
