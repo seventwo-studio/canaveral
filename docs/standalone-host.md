@@ -27,6 +27,10 @@ standalone host runs no controller code.
 - Enrollment, the host identity credential, heartbeats, assignment handling,
   lost-host rules, update drain and lease deadlines are unchanged.
 - `--check` and `--inventory` keep running without enrollment, as today.
+  When Apple is configured, the `apple-native-helper` check fails if the
+  installed storage helper is missing or non-executable. Until the helper is
+  available, the standalone API refuses Apple machine creation and omits
+  deletion from Apple machine capabilities. See [Apple host setup](running.md).
 
 ## Selecting standalone mode
 

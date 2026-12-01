@@ -168,6 +168,7 @@ test("failed local allocation retains capacity and can start after the owner pro
   const auth: Authority = { principal: authorized, current: () => authorized, authorized: () => true };
   const id = randomUUID(), signals = new AbortController().signal;
   let triedStart = 0, triedDelete = "";
+  const logs: string[] = [];
   const local = new LocalMachines(ledger, {
     prepare: request => ({ ...request, template, resources, desired: "running" }),
     runtime: entry => ({ context: { image: template, machine: entry.machine, folder: state }, adapters: {}, canDelete: true }),
@@ -176,11 +177,11 @@ test("failed local allocation retains capacity and can start after the owner pro
       if (action === "start") { if (++triedStart === 1) throw new Error("Uncertain allocation"); return "running"; }
       if (action === "stop") return "stopped";
       const request = String(entry.machine.localDeletionId);
-      if (!triedDelete) { triedDelete = request; throw new Error("Lost cleanup response"); }
+      if (!triedDelete) { triedDelete = request; throw new ServiceError("Lost cleanup response", 503); }
       assert.equal(request, triedDelete);
       return "deleted";
     },
-  });
+  }, message => logs.push(message));
   t.after(async () => { await local.close(); ledger.close(); rmSync(state, { recursive: true, force: true }); });
   const create = { id, name: "fixture", templateId: "fixture" };
   const post = (path: string, value: Record<string, unknown> = {}) => local.route("POST", path, auth, async () => value, signals);
@@ -192,6 +193,7 @@ test("failed local allocation retains capacity and can start after the owner pro
   await post(target + "/stop");
   assert.equal(triedStart, 2);
   await assert.rejects(post(target + "/delete"), { code: "helper_cancellation_uncertain" });
+  assert.deepEqual(logs, ["Host-local machine deletion failed (unavailable): Lost cleanup response"]);
   assert.deepEqual(ledger.localReservation(), resources);
   await post(target + "/delete");
   assert.deepEqual(ledger.localReservation(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });

@@ -1,7 +1,7 @@
 import { dispatchCapability } from "../modules/adapters/queued-dispatch.ts";
 import type { LifecycleAuthority } from "../modules/adapters/lifecycle/index.ts";
 import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
+import { getSystemErrorMap, isDeepStrictEqual } from "node:util";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { object, ServiceError } from "../../errors.ts";
@@ -64,7 +64,8 @@ export class LocalMachines {
   private readonly running = new Set<string>();
   private closing = false;
 
-  constructor(private readonly ledger: LocalAdmission, private readonly backend: LocalMachineBackend) {
+  constructor(private readonly ledger: LocalAdmission, private readonly backend: LocalMachineBackend,
+    private readonly log: (message: string) => void = () => {}) {
     this.artifacts = new LocalArtifacts(ledger);
     this.transfers = new LocalStepTransfers(ledger);
   }
@@ -169,6 +170,7 @@ export class LocalMachines {
   private async performLifecycle(entry: LocalMachine, action: LifecycleAction, ctx: AdapterContext): Promise<LocalMachine> {
     this.requireIdle(entry, true);
     if (this.closing || !ctx.authorized()) throw new ServiceError("Host-local operation authorization ended.", 401);
+    if (action === "delete" && !this.backend.runtime(entry).canDelete) throw capabilityUnsupported();
     if (entry.machine.localCustody ||
         (action !== "delete" && entry.machine.localDeletionId)) throw uncertain();
     if (action === "delete" && entry.observed !== "stopped" && !entry.machine.localDeletionId) {
@@ -194,7 +196,16 @@ export class LocalMachines {
       const updated = { ...pending, machine, observed };
       this.ledger.update(updated);
       return updated;
-    } catch { throw uncertain(); }
+    } catch (error) {
+      if (action === "delete") {
+        // Raw process and filesystem errors can contain arguments, credentials and paths.
+        const [code, message] = error instanceof ServiceError ? [error.code, error.message] :
+          getSystemErrorMap().get((error as NodeJS.ErrnoException | undefined)?.errno ?? 0) ?? ["unavailable", "Unexpected backend error."];
+        const reason = message.split(/[\r\n]/, 1)[0]!.slice(0, 256).replace(/[^ -~]/g, "?");
+        this.log(`Host-local machine deletion failed (${code}): ${reason}`);
+      }
+      throw uncertain();
+    }
     finally { this.running.delete(entry.id); }
   }
 

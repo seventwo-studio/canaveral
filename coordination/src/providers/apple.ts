@@ -5,7 +5,7 @@ import type { GuestAssignmentContext } from "../guest/binding.ts";
 import { buildLaunchTLS, validateLaunchTLS, verifyLaunchTLSClock, type LaunchTLS } from "./guest-tls.ts";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appleColdFileSha256, appleColdSources, coldDirectory, requireAppleCold, validateAppleColdPayload } from "./apple-cold.ts";
@@ -349,6 +349,13 @@ export class AppleProvider {
   private native(machine: Data, create = false): string { const root = create ? this.storage(machine) : ownedStorage(this.config, machine, false); return safePath(join(root, uuid(machine.id).toUpperCase())); }
   private async run(args: string[], input?: Data): Promise<string> { return command(this.config, [string(this.config.runner), ...args], input ? { input: JSON.stringify(input) } : {}); }
   private helper(): string { const path = typeof this.config.nativeHelper === "string" ? this.config.nativeHelper : join(dirname(fileURLToPath(import.meta.url)), "apple-native-helper"); if (!isAbsolute(path)) throw new ServiceError("The native storage helper requires an absolute installed path."); return path; }
+  localStorageHelperAvailable(): boolean {
+    try {
+      const path = this.helper();
+      accessSync(path, constants.X_OK);
+      return statSync(path).isFile();
+    } catch { return false; }
+  }
   private async withRuntimeLock<T>(path: string, consume: () => Promise<T>, readOnly = false): Promise<T> {
     if (typeof this.config.withRuntimeLock === "function") return this.config.withRuntimeLock(path, consume) as Promise<T>;
     return this.withFileLock(join(path, "runtime.lock"), consume, readOnly);
