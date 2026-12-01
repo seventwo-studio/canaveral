@@ -573,6 +573,7 @@ for (const scenario of ['finished', 'rolled_back', 'disappeared'] as const) {
     if (scenario === 'rolled_back') {
       // Durable dispatch history is still present after this runner's journal is restored.
       using db = new DatabaseSync(f.controllerConfig.statePath);
+      db.exec('PRAGMA busy_timeout=5000');
       db.prepare("UPDATE mobile_video_sessions SET journal_state='finished' WHERE id=?").run(recording.id);
     }
     await f.restart();

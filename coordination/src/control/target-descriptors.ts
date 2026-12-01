@@ -198,7 +198,9 @@ export function createTargetModule(store: SqliteStore, machines: MachineStore, l
       const parts = [...request.parts];
       parts[3] = "sessions";
       const delegated = { ...request, path: "/" + parts.join("/"), parts, targetRoute: session };
-      if (request.method === "GET" && parts.length === 5) return sessions.handle(delegated);
+      const read = request.method === "GET" && parts.length === 5;
+      const close = request.method === "POST" && parts.length === 6 && parts[5] === "close";
+      if (read || close) return sessions.handle(delegated);
       const { id, member, direction, ...intent } = request.body;
       if (request.method === "POST" && parts.length === 4 && !route.transferMode && !Object.keys(intent).length) {
         return sessions.handle({ ...delegated, body: { id, member, capability: direction } });
