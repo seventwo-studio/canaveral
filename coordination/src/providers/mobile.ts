@@ -542,7 +542,7 @@ export async function confined<T>(files: ContainerFiles | undefined, root: strin
     return await action(parent, directory ? "." : parts.at(-1)!);
   } finally { for (const handle of opened.reverse()) await handle.close(); }
 }
-export async function atomicUpload(parent: ContainerDirectory, name: string, reader: ByteReader, size: number, check: Authorized): Promise<RecordValue> {
+export async function atomicUpload(parent: ContainerDirectory, name: string, reader: ByteReader, size: number, check: Authorized, replace = true): Promise<RecordValue> {
   await authorized(check); integer(size, "transfer length", 0, Number.MAX_SAFE_INTEGER);
   const temporary = ".canaveral-upload-" + randomUUID();
   const output = await parent.createExclusive(temporary);
@@ -553,7 +553,13 @@ export async function atomicUpload(parent: ContainerDirectory, name: string, rea
       while (at < data.length) { await authorized(check); const count = await output.write(data.subarray(at)); integer(count, "file write count", 1, data.length - at); at += count; }
     }, size, check);
     await output.sync(); await output.close(); await authorized(check);
-    commitAttempted = true; await parent.renameOwned(temporary, name); await parent.sync(); await authorized(check);
+    commitAttempted = true;
+    if (replace) await parent.renameOwned(temporary, name);
+    else if (await parent.publishOwned(temporary, name, false) === "exists") {
+      commitAttempted = false;
+      throw new ServiceError("Guest destination already exists.", 409, { code: "download_destination_exists" });
+    }
+    await parent.sync(); await authorized(check);
     return { uploaded: size, durable: true };
   } catch (error) { if (commitAttempted) throw publicationUncertain(); throw error; }
   finally { await output.close().catch(() => {}); try { if (await check()) await parent.removeOwned(temporary).catch(() => {}); } catch { /* Cleanup cannot replace an uncertain-publication error. */ } }

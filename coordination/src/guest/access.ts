@@ -189,6 +189,7 @@ export class GuestAccess {
     guestPath(path, "absolute"); transferSize(size);
     if (!authorized(check)) throw new ServiceError("Upload authorization ended before opening the guest connection.", 401);
     const b = await this.binding(machine, image, folder), guard = { authorized: () => authorized(check) && authorized(b.authorized) };
+    if (!guard.authorized()) throw new ServiceError("Upload authorization ended before dispatch.", 401);
     const { request, response } = this.open(b, "PUT", "/file", { "Content-Length": size, "X-Canaveral-Path": encodeURIComponent(path) });
     let sent = false;
     try {
@@ -206,6 +207,7 @@ export class GuestAccess {
     if (app !== undefined) throw new ServiceError("Linux guest files do not use app containers.", 400);
     guestPath(path, "absolute"); if (!authorized(check)) throw new ServiceError("Download authorization ended.", 401);
     const b = await this.binding(machine, image, folder), live = () => authorized(check) && authorized(b.authorized);
+    if (!live()) throw new ServiceError("Download authorization ended before dispatch.", 401);
     const headers = { "X-Canaveral-Path": encodeURIComponent(path) }, { request, response } = this.open(b, "GET", "/file", headers);
     request.end(); let r: IncomingMessage;
     try { r = await response; } catch (error) { request.destroy(); throw error; }
