@@ -16,8 +16,9 @@ const scoped = async <T>(authorized: Authorized, work: () => Promise<T>) => {
   return work();
 };
 
-for (const os of ["android", "linux", "macos"] as const) {
-  terminalConformance(os, () => {
+for (const runtime of ["android", "linux", "macos", "libvirt"] as const) {
+  const os = runtime === "libvirt" ? "linux" : runtime;
+  terminalConformance(runtime, () => {
     const fixture = queuedFixture("terminal", { id: identity, ready: true }, { os, mode: os === "android" ? "device" : "desktop", guestAccess: true });
     const broker = fixtureStream("terminal", "pty", { side: "host", message: { type: "truncated" } });
     const perform = (action: unknown) => {

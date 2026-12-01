@@ -4,18 +4,23 @@ import { ServiceError } from "../../../src/errors.ts";
 import type { FilesAdapter } from "../../../src/protocol/capabilities/adapters.ts";
 import { filesConformance } from "../../../src/protocol/capabilities/conformance/index.ts";
 import type { ConformanceFixture, ConformanceRequest } from "../../../src/protocol/capabilities/conformance/index.ts";
-import { copyUpload, GUEST_CHUNK } from "../../../src/protocol/transfers.ts";
+import { copyDownload, copyUpload, GUEST_CHUNK, WIRE_CHUNK } from "../../../src/protocol/transfers.ts";
 import type { ByteReader } from "../../../src/protocol/transfers.ts";
 import { androidFiles } from "../../../src/host/modules/adapters/files/android.ts";
 import { iosFiles } from "../../../src/host/modules/adapters/files/ios.ts";
 import { linuxFiles } from "../../../src/host/modules/adapters/files/linux.ts";
 import { macosFiles } from "../../../src/host/modules/adapters/files/macos.ts";
+import { validateRelayMessage } from "../../../src/protocol/session-protocol.ts";
+import { capabilityUnsupported } from "../../../src/protocol/capabilities/errors.ts";
+import { fixtureStream } from "./streams.ts";
 import { identity, queuedFixture } from "./queued-fixture.ts";
 
-for (const os of ["android", "ios", "linux", "macos"] as const) {
-  filesConformance(os, () => {
+for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) {
+  const os = runtime === "libvirt" ? "linux" : runtime;
+  filesConformance(runtime, () => {
     const mobile = os === "android" || os === "ios";
-    const fixture = queuedFixture("files", { id: identity, ready: true }, { os, mode: mobile ? "device" : "desktop", guestAccess: !mobile });
+    const fixture = queuedFixture("files", { id: identity, ready: true, ...(os !== "android" ? { lease: { id: identity } } : {}) }, { os, mode: mobile ? "device" : "desktop", guestAccess: !mobile });
+    const stream = fixtureStream("files", "download", { side: "host", message: { type: "begin", size: 4 } });
     let bytes = Buffer.from("data");
     const pin = (path: string) => {
       if (path.includes("escape/")) throw new ServiceError("Fixture refused a linked parent.", 409);
@@ -61,6 +66,11 @@ for (const os of ["android", "ios", "linux", "macos"] as const) {
     const data = Buffer.from("data");
     const cases: ConformanceFixture<"files">["cases"] = {
       read: [{ request, paths, assertResult: reply => assert.deepEqual(reply.result, { data, mediaType: "application/octet-stream" }) }],
+      transfer: [{
+        request: { id: identity, body: { ...location, direction: "download" } },
+        changed: { request: { id: identity, body: { ...location, path: `${path}-other`, direction: "download" } } },
+        paths: { traversal: { ...paths.traversal, id: identity }, link: { ...paths.link, id: identity }, namespace: { ...paths.namespace, id: identity } }, transferKind: "stream", assertResult: reply => assert.equal((reply.result as { state: string }).state, "pending"),
+      }],
       write: [{
         request: { id: identity, body: { ...location, data: data.toString("base64") } },
         changed: { request: { id: identity, body: { ...location, data: Buffer.from("new").toString("base64") } } },
@@ -71,12 +81,23 @@ for (const os of ["android", "ios", "linux", "macos"] as const) {
     };
     const invoke: ConformanceFixture<"files">["invoke"] = (op, req, ctx) => {
       const { path, app, data } = req.body as { path: string; app?: string; data?: string };
-      return fixture.invoke(op, req, ctx, adapter.descriptor(ctx).operations, () =>
+      const operations = adapter.descriptor(ctx).operations;
+      if (!operations.includes(op)) return Promise.reject(capabilityUnsupported());
+      if (op === "transfer") return stream.invoke(req, ctx, async () => {
+        const source = await adapter.download!(ctx, path, app);
+        const result = await copyDownload(source, { write: part => part.length });
+        assert.equal(result.bytes, 4);
+      });
+      return fixture.invoke(op, req, ctx, operations, () =>
         op === "read" ? adapter.read!(ctx, path, app) : adapter.write!(ctx, path, Buffer.from(data ?? "", "base64"), app));
     };
     const write = (length: number): ConformanceRequest => ({ id: identity, body: { ...location, data: Buffer.alloc(length).toString("base64") } });
-    return { ...fixture, adapter, cases, invoke, limits: descriptor.limits, seed(size) { bytes = Buffer.alloc(Number(size)); },
+    return { ...fixture, adapter, cases, invoke, limits: descriptor.limits, stream: stream.stream, seed(size) { bytes = Buffer.alloc(Number(size)); },
       boundaries: {
+        transferChunkBytes: {
+          async at() { validateRelayMessage("download", "host", Buffer.alloc(WIRE_CHUNK), true); },
+          async over() { validateRelayMessage("download", "host", Buffer.alloc(WIRE_CHUNK + 1), true); },
+        },
         readBytes: {
           async at(f) { await f.seed(4 * 1048576); await f.invoke("read", request, f.context()); },
           async over(f) { await f.seed(4 * 1048576 + 1); return f.invoke("read", request, f.context()); },

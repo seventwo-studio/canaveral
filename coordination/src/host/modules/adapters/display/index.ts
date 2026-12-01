@@ -4,7 +4,7 @@ import type { CapabilityOperation } from "../../../../protocol/capabilities/desc
 import { capabilityUnsupported } from "../../../../protocol/capabilities/errors.ts";
 import { decodeData, uuid } from "../../../../protocol/transfers.ts";
 import { LIVE_VIEW_MIN_SECONDS, LIVE_VIEW_SECONDS } from "../../../../mobile-live.ts";
-import { validateVideoOptions } from "../../../../mobile-video.ts";
+import { validateVideoOptions } from "../../../../protocol/video.ts";
 import { dimensions, MAX_OUTPUT } from "../../../../providers/mobile.ts";
 import { requireAuthority } from "../authority.ts";
 import type { Control } from "../operations.ts";

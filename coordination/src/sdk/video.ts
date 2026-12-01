@@ -8,9 +8,9 @@ import { ConsumerConfigurationError, ConsumerServiceError, Transport } from './c
 import type { ClientOptions, LeaseClientOptions } from './consumer-client.ts';
 import { checked, identifier, interrupted, record, SessionConnection, SessionError, timeout } from './index.ts';
 import type { SessionChannel, Writer } from './index.ts';
-import { MAX_VIDEO_BYTES, Mp4Envelope, validateVideoOptions } from '../mobile-video.ts';
-import type { VideoOptions } from '../mobile-video.ts';
-export type { VideoOptions } from '../mobile-video.ts';
+import { MAX_VIDEO_BYTES, Mp4Envelope, validateVideoOptions } from '../protocol/video.ts';
+import type { VideoOptions } from '../protocol/video.ts';
+export type { VideoOptions } from '../protocol/video.ts';
 import { LIVE_HOST_END_REASONS, LIVE_VIEW_MIN_SECONDS, LIVE_VIEW_SECONDS, MAX_LIVE_INIT_BYTES, MAX_LIVE_SEGMENT_BYTES, liveSegmentValid } from '../mobile-live.ts';
 export interface VideoSession extends VideoOptions {
   id: string; machineId: string; generation: string; capability: 'video'; protocol: 'canaveral-session-v1'; state: string;

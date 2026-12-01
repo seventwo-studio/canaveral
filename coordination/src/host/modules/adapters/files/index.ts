@@ -19,17 +19,17 @@ interface FileBackend {
   canUpload?(ctx: AdapterContext): boolean;
 }
 
-export function pinnedFiles(paths: "container" | "absolute", backend: FileBackend, write: boolean): FilesAdapter {
+export function pinnedFiles(paths: "container" | "absolute", backend: FileBackend): FilesAdapter {
   const descriptor: FilesAdapter["descriptor"] = ctx => {
     const operations: CapabilityOperation<"files">[] = [];
     const read = backend.available(ctx) && !!backend.download;
     const upload = backend.available(ctx) && !!backend.upload && (backend.canUpload?.(ctx) ?? true);
     if (read) operations.push("read");
-    if (write && upload) operations.push("write");
+    if (upload) operations.push("write");
     const stream = (read || upload && !!backend.streamUpload) && !!ctx.machine.lease;
     if (stream) operations.push("transfer");
     return { version: 1, ready: ctx.machine.ready === true, operations, paths,
-      limits: { ...(read ? { readBytes: READ_BYTES } : {}), ...(write && upload ? { writeBytes: GUEST_CHUNK } : {}),
+      limits: { ...(read ? { readBytes: READ_BYTES } : {}), ...(upload ? { writeBytes: GUEST_CHUNK } : {}),
         ...(stream ? { transferChunkBytes: WIRE_CHUNK, transferModes: ["stream"] } : {}) },
       ...(paths === "container" ? { extensions: { "ios.appContainer": true } } : {}) };
   };
@@ -71,7 +71,7 @@ export function pinnedFiles(paths: "container" | "absolute", backend: FileBacken
       },
       download: (ctx, path, app) => openDownload(ctx, pathFor(ctx, "transfer", path, app), app),
     } : {}),
-    ...(backend.upload && write ? {
+    ...(backend.upload ? {
       async write(ctx, path, data, app) {
         const target = pathFor(ctx, "write", path, app);
         if (!(data instanceof Uint8Array) || data.byteLength > GUEST_CHUNK) throw new ServiceError("Discrete upload exceeds 512 KiB.", 413);

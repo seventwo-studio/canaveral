@@ -460,13 +460,12 @@ export class IosProvider extends MobileProvider {
       return confined(this.transport?.files, root, relative, (parent, name) => atomicUpload(parent, name, reader, size, recheck, replace));
     });
   }
-  async streamDownload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app?: string | null, check: Authorized = () => true): Promise<Download> {
+  async streamDownload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app?: string | null, check: Authorized = () => true, strictAuthority = false): Promise<Download> {
     return this.within(machine, image, async () => {
       await authorized(check); containerParts(relative);
       const id = await this.ready(machine, image), root = await this.containerRoot(id, app);
-      await authorized(check);
       const source = await confined(this.transport?.files, root, relative, async (parent, name) => {
-        await authorized(check);
+        if (strictAuthority) await authorized(check);
         return parent.download(name);
       });
       // The adapter's returned download owns its descriptor independently of the directory handle.

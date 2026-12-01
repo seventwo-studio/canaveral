@@ -1,4 +1,4 @@
-import { lstatSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ServiceError, object } from "../../errors.ts";
 import { run } from "../../host-runtimes/core.ts";
@@ -7,11 +7,9 @@ import { modelRecords } from "../../host-runtimes/model.ts";
 import { nativeRecord, readReceipt } from "../../host-runtimes/native.ts";
 import type { CapabilityAdapters } from "../../protocol/capabilities/adapters.ts";
 import type { Assignment, CapabilityName, HostModule, ModuleAdapters, ModuleCheck, ModuleClose, ModuleConfig, ModuleFactory, ModuleResources, ModuleSweep } from "../../protocol/host-module.ts";
-import { loadHelper, AndroidProvider } from "../../providers/android.ts";
-import { tunnelStorageProblem } from "../../providers/android-tunnels.ts";
+import { AndroidProvider } from "../../providers/android.ts";
 import { createProvider } from "../../providers/index.ts";
 import type { NativeProvider, ProviderRecord } from "../../providers/index.ts";
-import { text } from "../../providers/mobile.ts";
 import { assignmentFingerprint, readRecord } from "../../runtime-process.ts";
 
 import type { GuestAccess } from "../../guest/access.ts";
@@ -53,28 +51,9 @@ function unavailable(): ServiceError {
   return new ServiceError("Host module cannot execute assignments.", 409, { code: "capability_unsupported" });
 }
 
-/** Read-only part of AndroidProvider.check. The legacy check also starts ADB. */
-function checkAndroid(provider: AndroidProvider): void {
-  const { config } = provider;
-  if (!["darwin", "linux"].includes(String(config.hostPlatform ?? process.platform))) throw new ServiceError("Android requires native macOS or Linux.");
-  const images = provider.checkTemplates("android");
-  for (const name of ["adb", "emulator", "avdmanager"] as const) {
-    if (!statSync(provider.tool(name)).isFile()) throw new ServiceError("Install Android SDK tools before offering devices.");
-  }
-  for (const image of images) {
-    const directory = join(String(config.androidSDK), ...String(object(image.device).systemImage).split(";"));
-    if (!statSync(directory).isDirectory()) throw new ServiceError("Install every offered Android system image.");
-    if (config.transferHelperManifest != null) loadHelper(config, image);
-  }
-  if (config.leaseTunnelProtocol !== undefined) {
-    const problem = tunnelStorageProblem(text(config.storage, "storage"));
-    if (problem) throw new ServiceError(problem, 400);
-  }
-}
-
 export class LegacyProviderModule implements HostModule {
-  readonly capabilities: readonly CapabilityName[] = [];
-  readonly adapters: ModuleAdapters = {};
+  get capabilities(): readonly CapabilityName[] { return []; }
+  get adapters(): ModuleAdapters { return {}; }
   readonly resources: ModuleResources;
   private readonly working = new Set<{ id: string }>();
   private readonly state: string;
@@ -94,7 +73,7 @@ export class LegacyProviderModule implements HostModule {
 
   async check(): Promise<ModuleCheck> {
     try {
-      if (this.provider instanceof AndroidProvider) checkAndroid(this.provider);
+      if (this.provider instanceof AndroidProvider) this.provider.checkPrerequisites();
       else {
         const result = await this.provider.check();
         if (result === false || (result && typeof result === "object" && (result as ProviderRecord).status === "failed")) {
@@ -174,8 +153,10 @@ export interface CapabilityBindings {
 
 /** The daemon adds its existing capability bindings to the portable provider wrapper. */
 export class RuntimeModule extends LegacyProviderModule {
-  override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
-  override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
+  // Legacy routing probes current provider methods, including tunnel methods
+  // replaced during native helper recovery. Only provider identity is fixed at construction.
+  override get adapters() { return createRuntimeAdapters(this.provider as Runtime, this.name); }
+  override get capabilities(): readonly CapabilityName[] { return Object.keys(this.adapters) as CapabilityName[]; }
 
   /** Bind the new surface only to services owned by the current target's host. */
   capabilityAdapters(bindings: CapabilityBindings): Partial<CapabilityAdapters> {

@@ -9,7 +9,7 @@ export function androidFiles(provider: Pick<AndroidProvider, "config" | "transpo
     upload(machine, image, folder, path, app, reader, size, authorized) {
       if (provider.config.transferHelperManifest == null) throw capabilityUnsupported();
       provider.requireDurableUpload(image);
-      return provider.streamUpload(machine, image, folder, path, app, { read: async count => reader.read(count) }, size, authorized);
+      return provider.streamUpload(machine, image, folder, path, app, { read: async count => reader.read(count) }, size, authorized, true);
     },
-  }, true);
+  });
 }

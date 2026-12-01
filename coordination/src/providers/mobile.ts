@@ -8,24 +8,15 @@ import { noLinks, present } from "../runtime-process.ts";
 import { createNodeMobileTransport, nativeElapsedClock, NativeCommandNotStarted } from "./mobile-native.ts";
 import { Inspections, inspectProvider, snapshot } from "../protocol/accessibility.ts";
 
+import type { ByteReader, ContainerDirectory, ContainerFiles, Download, NativePipe, RunOptions } from "../protocol/native-file-types.ts";
+export type { ByteReader, ContainerDirectory, ContainerFiles, Download, NativePipe, RunOptions } from "../protocol/native-file-types.ts";
+
 export const MAX_OUTPUT = 4 * 1048576;
 export const MAX_RESULT = 6 * 1048576;
 export type RecordValue = Record<string, unknown>;
 export type Authorized = () => boolean | Promise<boolean>;
-export interface RunOptions { env: Record<string, string>; timeoutMs: number; maxBytes: number; input?: Uint8Array; displayInput?: boolean; waitForExit?: boolean }
 export type DisplayInput = (state: "pending" | "confirmed" | "uncertain") => void;
 export interface CommandResult { stdout: Uint8Array | string; exitCode: number }
-/** read must return at most count bytes, write may be short; implementations enforce timeoutMs. */
-export interface NativePipe {
-  read(count: number, timeoutMs: number): Promise<Uint8Array>;
-  write(data: Uint8Array, timeoutMs: number): Promise<number>;
-  end(): Promise<void>;
-  wait(timeoutMs: number): Promise<number>;
-  close(): Promise<void>;
-  /** Graceful stop of the retained direct child, with a confirmed zero exit. */
-  interrupt?(): Promise<void>;
-  resize?(rows: number, cols: number): Promise<void>;
-}
 export interface NativeChild { pid: number; processStartedAt?: number; stopped(): Promise<boolean> }
 /** The supervised child of the independent native lease supervisor: a leased emulator, or a
  * leased simulator's control companion. */
@@ -74,26 +65,6 @@ export interface MobileTransport {
   files?: ContainerFiles;
   elapsed?(): number;
   leases?: LeaseSupervisorTransport;
-}
-export interface ByteReader { read(count: number): Promise<Uint8Array> }
-export interface Download extends ByteReader { size: number; verify(): Promise<boolean>; close(): Promise<void> }
-/** Native adapter must anchor all operations to open descriptors, disallow symlink traversal,
- * reject nonregular files, and verify descriptor/path identities, including nanosecond times. */
-export interface ContainerFiles {
-  openRoot(root: string): Promise<ContainerDirectory>;
-}
-export interface ContainerDirectory {
-  directory(name: string): Promise<ContainerDirectory>;
-  exists(name: string): Promise<boolean>;
-  list(): Promise<{ name: string; kind: "file" | "directory" }[]>;
-  download(name: string): Promise<Download>;
-  createExclusive(name: string): Promise<{ write(data: Uint8Array): Promise<number>; sync(): Promise<void>; close(): Promise<void> }>;
-  /** rename must check the staged entry still identifies the exclusively created file. */
-  renameOwned(from: string, to: string): Promise<void>;
-  publishOwned(from: string, to: string, replace: boolean): Promise<"published" | "exists">;
-  removeOwned(name: string): Promise<void>;
-  sync(): Promise<void>;
-  close(): Promise<void>;
 }
 export interface ShellConnection { read(offset: number): Promise<RecordValue>; write(text: string): Promise<RecordValue>; resize(rows: number, cols: number): Promise<RecordValue>; close(): Promise<void> }
 export interface ShellAdapter { open(argv: readonly string[], env: Record<string, string>): Promise<ShellConnection> }
@@ -561,7 +532,7 @@ export async function atomicUpload(parent: ContainerDirectory, name: string, rea
     if (replace) await parent.renameOwned(temporary, name);
     else if (await parent.publishOwned(temporary, name, false) === "exists") {
       commitAttempted = false;
-      throw new ServiceError("Guest destination already exists.", 409, { code: "download_destination_exists" });
+      throw new ServiceError("Guest destination already exists.", 409);
     }
     await parent.sync(); await authorized(check);
     return { uploaded: size, durable: true };
