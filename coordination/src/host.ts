@@ -70,7 +70,13 @@ import { cleanupKubernetesEnrollment, enrollKubernetesHost } from "./host-bootst
 export { hostOffer, leaseOffer } from "./host/modules/configuration.ts";
 export type { GuestAccess, HostTaskAdapter, HostWorkContext } from "./host/modules/runtime.ts";
 
+import { localApiConfig, removeRememberedSocket, type LocalApiConfig } from "./host/local-api/config.ts";
+import { listenLocalApi } from "./host/local-api/server.ts";
+import { localHostIdentity, standaloneOptions } from "./host/local-api/startup.ts";
+import type { HostModule, ModuleCheck } from "./protocol/host-module.ts";
+
 export interface HostConfig extends RecordValue {
+  standalone?: true;
   url: string; stateDir: string;
   deployment?: "kubernetes"; shutdownGraceSeconds?: number;
   enrollmentToken?: string; allowHTTP?: boolean; caFile?: string;
@@ -193,6 +199,11 @@ export function hostTransport(config: HostConfig): HostTransport {
 export class HostRunner {
   readonly config: HostConfig;
   readonly kubernetes: boolean;
+  private readonly localConfig?: LocalApiConfig;
+  private readonly localModules = new Map<string, HostModule>();
+  private moduleRegistry?: HostModuleRegistry;
+  private localChecks?: ReadonlyMap<string, ModuleCheck>;
+  private localListener?: Awaited<ReturnType<typeof listenLocalApi>>;
   private shutdown: Promise<void> | undefined;
   readonly state: string;
   readonly offer: RecordValue;
@@ -435,12 +446,15 @@ export class HostRunner {
     }
     hostProvider(config.provider);
     // Validate trust before writing identity, even with an injected transport.
-    const transport = hostTransport(config), platform = dependencies.platform ?? process.platform;
+    const platform = dependencies.platform ?? process.platform;
+    if (config.standalone && (this.kubernetes || config.enrollmentToken !== undefined)) throw new ServiceError("Standalone mode cannot use enrollment or Kubernetes deployment.", 400);
+    const transport = config.standalone ? undefined : hostTransport(config);
     const clockPin = leaseClockPin(config, platform);
     this.pinnedLeaseClock = clockPin.pinned;
     const clock = dependencies.clock ?? (config.leaseClockHelper === undefined ? executionClock() : nativeExecutionClock(config.leaseClockHelper as string, clockPin.sha256));
     this.config = structuredClone(config);
     this.state = resolve(config.stateDir);
+    if (config.standalone || config.localApi !== undefined) this.localConfig = localApiConfig(this.state, config.localApi, platform);
     this.coldModule = new ColdStorageModule({
       state: this.state, now: () => this.heartbeatClock() ?? NaN, hostId: () => this.identity?.id,
       config: this.config,
@@ -479,7 +493,7 @@ export class HostRunner {
     this.pressureGates = pressure.gates;
     if (pressure.enabled) this.pressureMonitor = new PressureMonitor(pressure.thresholds);
     else this.pressureReport = { version: 1, state: "disabled", sampledAt: clock.wall() };
-    this.transport = dependencies.transport ?? transport; this.log = dependencies.log ?? (() => {}); this.guest = dependencies.guest;
+    this.transport = transport ? dependencies.transport ?? transport : { request: async () => { throw new ServiceError("Standalone host has no controller link.", 409); } }; this.log = dependencies.log ?? (() => {}); this.guest = dependencies.guest;
     this.loadReports();
     const retained = join(this.state, "update-assignments.json");
     if (present(retained)) for (const machine of records(readRecord(retained).machines, "retained update assignments")) this.updateAssignments.set(String(machine.id), machine);
@@ -512,16 +526,19 @@ export class HostRunner {
   }
   async initializeProviders(): Promise<void> {
     const { clean, registrations } = configuredModules(this.config, this.state);
-    await HostModuleRegistry.create([...registrations, { kind: this.coldModule.kind, config: {}, state: this.state }],
+    const cold = this.config.coldStorage !== undefined || this.config.coldStorageConfigFile !== undefined;
+    const registry = await HostModuleRegistry.create(cold ? [...registrations, { kind: this.coldModule.kind, config: {}, state: this.state }] : registrations,
       [...legacyModuleFactories(this.dependencies.providerFactory, {}, { injectedProvider: !!this.dependencies.providerFactory, bindCapabilities: true }),
         { kind: this.coldModule.kind, create: () => this.coldModule }],
       module => {
+        if (this.localConfig) this.localModules.set(module.name, module);
         if (module instanceof RuntimeModule) {
           const runtime = module.provider as Runtime;
           this.runtimeModules.set(runtime, module);
           this.runtimes.set(module.name, runtime);
         }
       });
+    if (this.localConfig) this.moduleRegistry = registry;
     this.guest ??= configuredGuestAccess(clean, this.state);
     if (!this.inferenceAdapter && this.config.inference) {
       this.inferenceAdapter = await legacyModelJobs(this.config.inference, this.state,
@@ -1815,7 +1832,14 @@ export class HostRunner {
   async checkEnvironment(): Promise<void> {
     this.captureJournals.scan();
     const checks: RecordValue[] = [];
-    for (const runtime of this.runtimes.values()) {
+    if (this.moduleRegistry) {
+      this.localChecks = await this.moduleRegistry.check();
+      for (const [name, result] of this.localChecks) {
+        const module = this.localModules.get(name)!;
+        if (module instanceof RuntimeModule) checks.push({ id: module.kind, label: module.kind + " runtime",
+          detail: "Provider prerequisite validation completed.", status: result.state === "unavailable" ? "failed" : "passed" });
+      }
+    } else for (const runtime of this.runtimes.values()) {
       try { const result = await this.adapters(runtime).lifecycle.check(); if (this.stopController.signal.aborted) return; checks.push({ id: runtime.kind, label: `${runtime.kind} runtime`, detail: "Provider prerequisite validation completed.", status: objectOrStatus(result) }); }
       catch { checks.push({ id: runtime.kind, label: `${runtime.kind} runtime`, status: "failed", detail: "Runtime diagnostics failed; inspect private configuration." }); }
     }
@@ -2266,6 +2290,7 @@ export class HostRunner {
       // Load the lease checkpoint under the state lock before enrollment can publish a new identity.
       this.leaseGuard ??= new LeaseGuard(this.state, this.clock);
       this.captureJournals.scan();
+      removeRememberedSocket(this.state);
       if (this.kubernetes) await this.connect();
       for (const image of this.config.templates as RecordValue[]) if (image.source && !image.catalogueImageId) {
         const cache = imageCache(this.config, image);
@@ -2276,19 +2301,39 @@ export class HostRunner {
       await this.initializeProviders();
       this.stopController.signal.throwIfAborted();
       this.refreshBaselines();
-      try { if (!this.kubernetes) await this.connect(); } catch (error) { if (!this.identity || !this.guard.records.size && !this.cold.hasRetainedState()) throw error; this.log("Controller enrollment unavailable; enforcing retained assignment fences while reconnecting."); }
+      try { if (!this.kubernetes && !this.config.standalone) await this.connect(); } catch (error) { if (!this.identity || !this.guard.records.size && !this.cold.hasRetainedState()) throw error; this.log("Controller enrollment unavailable; enforcing retained assignment fences while reconnecting."); }
       this.stopController.signal.throwIfAborted();
       this.cold.tick();
       if (this.updateAdmissionBlocked) { await this.poll(); if (!this.fresh()) throw unknownOutcome("Managed startup needs fresh authenticated controller contact."); }
-      this.loops.push(this.loop(async () => { try { await this.poll(); } catch { this.log("Host heartbeat failed; enforcing retained execution deadlines."); } }, this.pollInterval * 1000));
+      if (this.localConfig) await this.startLocalApi();
+      if (!this.config.standalone) this.loops.push(this.loop(async () => { try { await this.poll(); } catch { this.log("Host heartbeat failed; enforcing retained execution deadlines."); } }, this.pollInterval * 1000));
       this.loops.push(this.loop(() => this.step(), 100));
       this.loops.push(this.loop(() => this.deadlines(), 100));
       this.loops.push(this.loop(() => this.cleanupStep(), 100));
       this.loops.push(this.loop(() => this.collectResources(), 5000));
       this.loops.push(this.loop(() => this.samplePressure(), 5000));
+      if (this.localChecks) { this.checkRequested = false; this.nextCheck = this.clock.wall() + 60; }
       this.loops.push(this.loop(async () => { if (this.checkRequested || this.clock.wall() >= this.nextCheck) { this.checkRequested = false; this.nextCheck = this.clock.wall() + 60; await this.checkEnvironment(); } }, 1000));
       return this;
     } catch (error) { try { await this.closeWorkers(); } catch { this.log("Host startup cleanup was not fully confirmed."); } throw error; }
+  }
+  private async startLocalApi(): Promise<void> {
+    const id = localHostIdentity(this.state);
+    this.localChecks = await this.moduleRegistry!.start();
+    const modules = async () => {
+      const checks = this.localChecks!;
+      return [...this.localModules.values()].map(({ name, kind, capabilities }) => ({
+        name, kind, capabilities, ...checks.get(name)!,
+      }));
+    };
+    this.localListener = await listenLocalApi(this.state, this.localConfig!, {
+      host: async () => ({
+        id, version: 1, mode: this.config.standalone ? "standalone" : "enrolled",
+        modules: (await modules()).map(({ name, kind, state }) => ({ name, kind, state })),
+      }),
+      inventory: () => inventoryOf(this),
+      modules,
+    });
   }
   private async loop(work: () => Promise<void>, interval: number): Promise<void> {
     while (!this.stopController.signal.aborted) {
@@ -2341,10 +2386,11 @@ export class HostRunner {
         await bounded(operation, timeout);
       } catch { failed = true; this.log("Host cleanup was not confirmed; inspect retained state."); }
     };
+    if (this.localListener) await cleanup(() => this.localListener!.close());
     if (this.liveCaptures) await cleanup(() => this.liveCaptures!.close(), 20_000);
     this.stopController.abort();
     for (const work of this.active.values()) work.controller.abort();
-    await cleanup(() => this.coldModule.close());
+    if (!this.moduleRegistry?.get(this.coldModule.name)) await cleanup(() => this.coldModule.close());
     if (this.remoteTerminals) await cleanup(() => this.remoteTerminals!.close());
     await cleanup(() => this.processes.close());
     await cleanup(() => this.sweepAccess(new Set()));
@@ -2353,7 +2399,12 @@ export class HostRunner {
     if (this.displayControls) await cleanup(async () => this.displayControls!.close());
     if (this.localDisplayControls) await cleanup(async () => this.localDisplayControls!.close());
     await cleanup(() => this.simulatorDisplays.close());
+    if (this.moduleRegistry) await cleanup(async () => {
+      const results = await this.moduleRegistry!.close();
+      if ([...results.values()].some(result => result.status === "rejected" || !result.value.clean)) throw shutdownIncomplete();
+    });
     for (const adapter of [this.guest, this.inferenceAdapter, this.imageAdapter, this.sessionAdapter, ...new Set([...this.runtimes.values(), ...this.retainedAccess])]) if (adapter?.close) {
+      if (this.moduleRegistry && this.runtimeModules.has(adapter as Runtime)) continue;
       const lifecycle = this.runtimeModules.get(adapter as Runtime)?.adapters.lifecycle;
       await cleanup(() => lifecycle ? Promise.resolve(lifecycle.close()) : adapter.close!());
     }
@@ -2402,6 +2453,11 @@ export async function checkHost(config: HostConfig, dependencies: HostDependenci
     await runner.checkEnvironment();
     if (!inventory) return runner.captureHealth();
 
+    return inventoryOf(runner);
+  } finally { await runner.close(); }
+}
+
+async function inventoryOf(runner: HostRunner): Promise<RecordValue> {
     const filesystem = statfsSync(runner.state);
     const { status, checkedAt, checks } = runner.captureHealth();
     return {
@@ -2417,11 +2473,10 @@ export async function checkHost(config: HostConfig, dependencies: HostDependenci
         stateFilesystemAvailableBytes: filesystem.bavail * filesystem.bsize,
       },
       offer: runner.offer,
-      runtimes: await runtimeInventory(runner.config, { platform: dependencies.platform ?? process.platform }),
+      runtimes: await runtimeInventory(runner.config, { platform: runner.dependencies.platform ?? process.platform }),
       installedImages: (runner.config.templates as RecordValue[]).map(normalizeTemplate),
       checks,
     };
-  } finally { await runner.close(); }
 }
 /** CLI-compatible entry point, invoked by the main CLI rather than import side effects. */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
@@ -2429,15 +2484,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   const options: Record<string, string | boolean> = {};
   for (let i = 0; i < argv.length; i++) {
     const name = argv[i]!;
-    if (name === "--allow-http") options[name] = true;
+    if (name === "--allow-http" || name === "--standalone") options[name] = true;
     else if (["--config", "--setup-file", "--state", "--url", "--enrollment-token-file", "--ca-file"].includes(name) && argv[i + 1] && !argv[i + 1]!.startsWith("--")) options[name] = argv[++i]!;
     else throw new ServiceError("Host requires --config or --setup-file, --state and --url.", 400);
   }
   if (!options["--state"] || (!!options["--config"] === !!options["--setup-file"])) throw new ServiceError("Specify exactly one host config or setup file and a private state directory.", 400);
   const setup = options["--setup-file"] ? object(JSON.parse(readFileSync(String(options["--setup-file"]), "utf8")) as unknown) : undefined;
   const local = setup ? object(setup.config) : loadHostConfig(String(options["--config"]));
+  const standalone = standaloneOptions(options["--standalone"], options["--url"] !== undefined, options["--setup-file"], options["--enrollment-token-file"] ?? process.env.CANAVERAL_ENROLLMENT_TOKEN_FILE);
+  delete local.standalone;
   const token = options["--enrollment-token-file"] ? readFileSync(String(options["--enrollment-token-file"]), "utf8").trim() : setup?.enrollmentToken;
-  const config: HostConfig = { ...local, url: text(setup?.controllerUrl ?? options["--url"], "controller URL", 8000), stateDir: String(options["--state"]), ...(setup ? {} : { coldStorageConfigFile: resolve(String(options["--config"])) }), allowHTTP: options["--allow-http"] === true, ...(token ? { enrollmentToken: secret(token) } : {}), ...(options["--ca-file"] ? { caFile: String(options["--ca-file"]) } : {}) };
+  const config: HostConfig = { ...local, ...standalone, url: standalone.standalone ? "" : text(setup?.controllerUrl ?? options["--url"], "controller URL", 8000), stateDir: String(options["--state"]), ...(setup ? {} : { coldStorageConfigFile: resolve(String(options["--config"])) }), allowHTTP: options["--allow-http"] === true, ...(token ? { enrollmentToken: secret(token) } : {}), ...(options["--ca-file"] ? { caFile: String(options["--ca-file"]) } : {}) };
   const controller = new AbortController();
   const stop = (): void => controller.abort();
   process.once("SIGINT", stop); process.once("SIGTERM", stop);
