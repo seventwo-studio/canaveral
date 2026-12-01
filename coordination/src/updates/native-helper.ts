@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { NodeNativeHelperSelection } from '../providers/mobile-native.ts';
 import { StateLock } from '../runtime-process.ts';
 import { atomicUpdateJSON, readUpdateJSON, UpdateStore } from './manager.ts';
-import { componentFileSetDigest, parseComponentReport } from './components.ts';
-import type { ComponentAdoptionDriver, ComponentAdoptionReceipt, ComponentAdoptionRequest, ComponentContext, ComponentReport, ComponentTarget } from './components.ts';
-import type { SignedRelease } from './protocol.ts';
+import { componentFileSetDigest, parseComponentReport } from '../protocol/update-components.ts';
+import type { ComponentAdoptionDriver, ComponentAdoptionReceipt, ComponentAdoptionRequest, ComponentContext, ComponentReport, ComponentTarget } from '../protocol/update-components.ts';
+import type { SignedRelease } from '../protocol/updates.ts';
 
 function copyRequest(request: ComponentAdoptionRequest): ComponentAdoptionRequest {
   // The strict parser supplies stable field order and rejects extra caller fields.

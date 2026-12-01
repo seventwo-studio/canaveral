@@ -1,5 +1,5 @@
-import { coldStorageErrors, parseColdArchivePin, parseColdStoreKey } from "./contracts.ts";
-import type { ColdArchivePin, ColdStore, ColdWorkBinding } from "./contracts.ts";
+import { coldStorageErrors, parseColdArchivePin, parseColdStoreKey } from "../protocol/cold-storage.ts";
+import type { ColdArchivePin, ColdStore, ColdWorkBinding } from "../protocol/cold-storage.ts";
 import { ServiceError } from "../errors.ts";
 import { ArchiveJournal, archivePrefix, checkedBinding, deleteKey, failure, inStore, journalOperation } from "./archive-io.ts";
 import type { ColdArchiveBinding } from "./archive-io.ts";

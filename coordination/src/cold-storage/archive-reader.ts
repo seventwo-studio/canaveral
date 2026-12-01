@@ -5,8 +5,8 @@ import type { FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { noLinks, present, privateDirectory, syncDirectory } from "../runtime-process.ts";
-import { COLD_CHUNK_BYTES } from "./contracts.ts";
-import type { ColdArchiveFile, ColdArchiveManifest, ColdArchivePin, ColdStore } from "./contracts.ts";
+import { COLD_CHUNK_BYTES } from "../protocol/cold-storage.ts";
+import type { ColdArchiveFile, ColdArchiveManifest, ColdArchivePin, ColdStore } from "../protocol/cold-storage.ts";
 import { ArchiveJournal, archivePrefix, checkedBinding, failure, fileIdentity, journalOperation, readChunk, readColdArchiveManifest } from "./archive-io.ts";
 import type { ColdArchiveBinding, ColdFileIdentity } from "./archive-io.ts";
 

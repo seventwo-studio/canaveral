@@ -14,8 +14,8 @@ import { once } from "node:events";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { abortColdUpload, archivePrefix, writeColdArchive } from "../src/cold-storage/archive.ts";
-import { COLD_MANIFEST_BYTES, coldStorageErrors } from "../src/cold-storage/contracts.ts";
-import type { ColdMachineIdentity, ColdObjectPut, ColdObjectRead, ColdStore, ColdStoreConfig } from "../src/cold-storage/contracts.ts";
+import { COLD_MANIFEST_BYTES, coldStorageErrors } from "../src/protocol/cold-storage.ts";
+import type { ColdMachineIdentity, ColdObjectPut, ColdObjectRead, ColdStore, ColdStoreConfig } from "../src/protocol/cold-storage.ts";
 import { s3RequestTarget, signS3Request } from "../src/cold-storage/sigv4.ts";
 import { openColdStore } from "../src/cold-storage/store.ts";
 

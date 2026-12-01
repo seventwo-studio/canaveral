@@ -9,7 +9,7 @@ import { object } from "../errors.ts";
 import { abortColdUpload, archivePrefix, deleteColdArchive, readColdArchiveManifest, stageColdArchive, verifyColdArchive, verifyColdSources, writeColdArchive } from "./archive.ts";
 import type { ColdPinnedSource, ColdStagingResult } from "./archive.ts";
 import { ArchiveJournal, failure } from "./archive-io.ts";
-import type { ColdStore, ColdWorkBinding, ColdWorkTask } from "./contracts.ts";
+import type { ColdStore, ColdWorkBinding, ColdWorkTask } from "../protocol/cold-storage.ts";
 import type { OpenedColdStore } from "./store.ts";
 
 export interface ColdHostTarget {

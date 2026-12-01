@@ -1,8 +1,8 @@
 import { constants, createReadStream, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { APPLE_LINUX_COLD_FILES, COLD_APPLE_INSTALLER_FILE, classifyColdAppleSourceEntry } from "../cold-storage/contracts.ts";
-import type { ColdAppleSourceDirectory, ColdArchiveManifest } from "../cold-storage/contracts.ts";
+import { APPLE_LINUX_COLD_FILES, COLD_APPLE_INSTALLER_FILE, classifyColdAppleSourceEntry } from "../protocol/cold-storage.ts";
+import type { ColdAppleSourceDirectory, ColdArchiveManifest } from "../protocol/cold-storage.ts";
 import type { ColdSourceFile } from "../cold-storage/archive.ts";
 import { failure } from "../cold-storage/archive-io.ts";
 import { ServiceError, object } from "../errors.ts";

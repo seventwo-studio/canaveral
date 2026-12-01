@@ -18,7 +18,7 @@ import { assignmentFingerprint, readRecord, saveRecord } from "../src/runtime-pr
 import type { RecordValue } from "../src/runtime-process.ts";
 import { archivePrefix, writeColdArchive } from "../src/cold-storage/archive.ts";
 import { openColdStore } from "../src/cold-storage/store.ts";
-import type { ColdStore, ColdHostHeartbeat, ColdWorkBinding, ColdWorkReport } from "../src/cold-storage/contracts.ts";
+import type { ColdStore, ColdHostHeartbeat, ColdWorkBinding, ColdWorkReport } from "../src/protocol/cold-storage.ts";
 
 const GiB = 1024 ** 3;
 const boot = 1_800_000_000;

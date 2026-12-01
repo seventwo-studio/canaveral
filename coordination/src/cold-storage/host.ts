@@ -9,8 +9,8 @@ import { ArchiveJournal, archivePrefix, failure } from "./archive-io.ts";
 import { ColdHostWork, coldWorkJournal, workBinding } from "./host-work.ts";
 import type { ColdHostTarget } from "./host-work.ts";
 import { COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseColdArchivePin,
-  parseColdAssignmentFence, parseColdControllerHeartbeat, parseColdMachineIdentity, parseColdStoreConfig, parseColdWorkReport, parseColdWorkTask } from "./contracts.ts";
-import type { ColdArchivePin, ColdHostHeartbeat, ColdStore, ColdStoreConfig, ColdWorkReceipt, ColdWorkReport, ColdWorkTask } from "./contracts.ts";
+  parseColdAssignmentFence, parseColdControllerHeartbeat, parseColdMachineIdentity, parseColdStoreConfig, parseColdWorkReport, parseColdWorkTask } from "../protocol/cold-storage.ts";
+import type { ColdArchivePin, ColdHostHeartbeat, ColdStore, ColdStoreConfig, ColdWorkReceipt, ColdWorkReport, ColdWorkTask } from "../protocol/cold-storage.ts";
 import { openColdStore } from "./store.ts";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;

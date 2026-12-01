@@ -11,16 +11,16 @@ import test from "node:test";
 import { startController } from "../../src/main.ts";
 import { hostOffer, hostTransport } from "../../src/host.ts";
 import type { HostConfig } from "../../src/host.ts";
-import { canonicalManifest } from "../../src/updates/protocol.ts";
-import type { Manifest, SignedRelease, Target } from "../../src/updates/protocol.ts";
+import { canonicalManifest } from "../../src/protocol/updates.ts";
+import type { Manifest, SignedRelease, Target } from "../../src/protocol/updates.ts";
 import { ManagedUpdater, UpdateStore } from "../../src/updates/manager.ts";
-import { componentFileSetDigest } from "../../src/updates/components.ts";
+import { componentFileSetDigest } from "../../src/protocol/update-components.ts";
 import { GuestAccess } from "../../src/guest/access.ts";
 import { createGuestServer } from "../../src/guest/server.ts";
 import { createGuestAdoptionDriver, createGuestAdoptionService, signedGuestProvision } from "../../src/updates/guest.ts";
 import { NativeHelperAdoptionDriver } from "../../src/updates/native-helper.ts";
 import { NodeNativeHelperSelection } from "../../src/providers/mobile-native.ts";
-import type { ComponentTarget } from "../../src/updates/components.ts";
+import type { ComponentTarget } from "../../src/protocol/update-components.ts";
 import { bootstrapInstall } from "../../src/updates/bootstrap.ts";
 import { StableLauncher } from "../../src/updates/launcher.ts";
 
@@ -270,7 +270,7 @@ for await (const line of readline.createInterface({input:process.stdin})) {
   } finally { await access.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
   const helperPath = join(updater.store.releasePath(candidate.manifest.releaseId), 'native/canaveral-mobile-native');
   const selection = new NodeNativeHelperSelection(helperPath), helper = new NativeHelperAdoptionDriver(updater.store, selection);
-  let helperRequest: import('../../src/updates/components.ts').ComponentAdoptionRequest;
+  let helperRequest: import('../../src/protocol/update-components.ts').ComponentAdoptionRequest;
   try {
     const [target] = await helper.targets(context, candidate);
     helperRequest = { ...context, target: target!, fileSetDigest: componentFileSetDigest(candidate.manifest, 'native-helper') };

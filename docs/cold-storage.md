@@ -148,7 +148,7 @@ normal assignment list never grants deletion authority.
 
 ## Archive format 1
 
-Use the shared [TypeScript contracts](../coordination/src/cold-storage/contracts.ts).
+Use the shared [TypeScript contracts](../coordination/src/protocol/cold-storage.ts).
 The manifest is UTF-8 JSON with no BOM or duplicate members. Emit
 `JSON.stringify` without indentation or a trailing newline and persist the
 exact manifest bytes before its first PUT. The controller pins SHA-256 of those
@@ -216,7 +216,7 @@ working storage, `storage/native/` to its uppercase machine UUID subdirectory,
 and `assignment/` to the private assignment directory. Keep cold journals
 and new fence locks outside all three source directories. Use
 `APPLE_LINUX_COLD_FILES` and `classifyColdAppleSourceEntry` in the
-[shared contract](../coordination/src/cold-storage/contracts.ts) to inventory
+[shared contract](../coordination/src/protocol/cold-storage.ts) to inventory
 all three directories under the assignment and native stop fences before the
 first PUT. Include optional files when present and require those needed by
 the machine's pinned configuration.

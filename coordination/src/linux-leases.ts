@@ -3,7 +3,7 @@ import { parsePreview, type PreviewResponse } from "./linux-preview.ts";
 import { LinuxTransfers, transferError, transferUUID } from "./linux-transfers.ts";
 import { applicationLeaseUsage, legacyTable, mergedLeasePage, refreshLegacyLeases } from "./control/leases.ts";
 import { operationObject, operationArgv, operationReceipt } from "./linux-operations.ts";
-import { updateDraining } from "./updates/drain.ts";
+import { updateDraining } from "./protocol/drain.ts";
 import type { OperationRow } from "./linux-operations.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import { COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseColdHostHeartbeat, parseColdWorkTask } from "../cold-storage/contracts.ts";
-import type { ColdControllerHeartbeat, ColdParsedBatch, ColdWorkReport } from "../cold-storage/contracts.ts";
+import { COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseColdHostHeartbeat, parseColdWorkTask } from "../protocol/cold-storage.ts";
+import type { ColdControllerHeartbeat, ColdParsedBatch, ColdWorkReport } from "../protocol/cold-storage.ts";
 import { ServiceError } from "../errors.ts";
 import { applyColdReport, blockRejectedColdReport, coldBindingMatches, coldWorkBinding } from "./cold-storage.ts";
 import { coldMachine, coldIdentity, coldParked } from "./cold-ledger.ts";

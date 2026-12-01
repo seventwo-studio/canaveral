@@ -4,7 +4,7 @@ import { join, relative, isAbsolute } from 'node:path';
 import { parseArgs } from 'node:util';
 import { bootstrapInstall, absoluteBootstrapPath, pathsOverlap, readBootstrapJSON, unixBootstrapPlatform } from './bootstrap.ts';
 import { updateDirectory, updateObject } from './manager.ts';
-import type { Target, TrustedKeys } from './protocol.ts';
+import type { Target, TrustedKeys } from '../protocol/updates.ts';
 
 export interface InstallIO { stdout?: (text: string) => void; stderr?: (text: string) => void }
 export interface ServiceOptions {

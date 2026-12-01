@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { ManagedUpdater, UpdateStore } from '../../src/updates/manager.ts';
 import type { ControllerRequest, UpdateLifecycle } from '../../src/updates/manager.ts';
-import type { ComponentAdoptionDriver, ComponentReport, ComponentTarget } from '../../src/updates/components.ts';
+import type { ComponentAdoptionDriver, ComponentReport, ComponentTarget } from '../../src/protocol/update-components.ts';
 import { fixture, controller } from './update-manager-fixtures.test.ts';
 
 const lifecycle: UpdateLifecycle = { idle: async () => ({ idle: true, workloadsStopped: true }), quiesce: async () => ({ idle: true, workloadsStopped: true, quiesced: true }), activation: { activate: async () => { throw new Error('Host activation is outside this component fixture'); }, recover: async () => undefined } };

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
 import test from 'node:test';
-import { canonicalManifest, MAX_MANIFEST_BYTES, parseManifest, parseSignedRelease, releasePath, verifyRelease } from '../../src/updates/protocol.ts';
-import type { Manifest, SignedRelease } from '../../src/updates/protocol.ts';
+import { canonicalManifest, MAX_MANIFEST_BYTES, parseManifest, parseSignedRelease, releasePath, verifyRelease } from '../../src/protocol/updates.ts';
+import type { Manifest, SignedRelease } from '../../src/protocol/updates.ts';
 
 const pair = generateKeyPairSync('ed25519');
 const pem = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();

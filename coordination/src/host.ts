@@ -1,6 +1,6 @@
 import { ColdHost, coldConfigFromFile } from "./cold-storage/host.ts";
-import { parseColdStoreConfig } from "./cold-storage/contracts.ts";
-import type { ColdStoreConfig } from "./cold-storage/contracts.ts";
+import { parseColdStoreConfig } from "./protocol/cold-storage.ts";
+import type { ColdStoreConfig } from "./protocol/cold-storage.ts";
 import type { ColdHostOptions } from "./cold-storage/host.ts";
 import { AppleProvider } from "./providers/apple.ts";
 import { GuestHelperAccess } from "./control/sessions.ts";

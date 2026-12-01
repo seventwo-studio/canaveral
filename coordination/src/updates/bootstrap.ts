@@ -4,8 +4,8 @@ import type { FileHandle } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { LAUNCHER_VERSION, UpdateStore, noUpdateLinks, updateDirectory } from './manager.ts';
 import type { UpdateStoreOptions } from './manager.ts';
-import { MAX_MANIFEST_BYTES, verifyRelease } from './protocol.ts';
-import type { SignedRelease } from './protocol.ts';
+import { MAX_MANIFEST_BYTES, verifyRelease } from '../protocol/updates.ts';
+import type { SignedRelease } from '../protocol/updates.ts';
 
 export const MAX_ARTIFACT_BYTES = 512 * 1024 ** 2;
 export const MAX_BUNDLE_BYTES = 2 * 1024 ** 3;

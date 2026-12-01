@@ -6,7 +6,7 @@ import { hasCurrentRunnerBinding } from "../enrollment.ts";
 import { object, ServiceError } from "../errors.ts";
 import { physicalMapping } from "../physical-domains.ts";
 import type { SqliteStore } from "../sqlite.ts";
-import { updateDraining } from "../updates/drain.ts";
+import { updateDraining } from "../protocol/drain.ts";
 import { requireAdmin } from "./contracts.ts";
 import { installAttemptClean } from "./install-cleanup.ts";
 import type { InstallAttempt } from "./install-cleanup.ts";

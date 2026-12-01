@@ -14,8 +14,8 @@ import { MachineStore } from "../../src/control/machines.ts";
 import { createModule, updateChunkBytes } from "../../src/control/updates.ts";
 import type { UpdateOptions } from "../../src/control/updates.ts";
 import type { ControlModule, ControlRequest, Principal } from "../../src/control/contracts.ts";
-import { canonicalManifest } from "../../src/updates/protocol.ts";
-import type { Manifest, SignedRelease, Target } from "../../src/updates/protocol.ts";
+import { canonicalManifest } from "../../src/protocol/updates.ts";
+import type { Manifest, SignedRelease, Target } from "../../src/protocol/updates.ts";
 
 type Json = Record<string, any>;
 const token = () => randomBytes(32).toString("base64url");
@@ -341,7 +341,7 @@ test("component adoption cannot restore an earlier maintenance verdict", async t
   };
   const before = beat(beat().challenge);
   assert.deepEqual(verdict(), [true, true]);
-  const { componentFileSetDigest } = await import("../../src/updates/components.ts");
+  const { componentFileSetDigest } = await import("../../src/protocol/update-components.ts");
   const target = { component: "guest" as const, machineId: randomUUID(), assignmentId: randomUUID(), bootId: randomUUID(), generation: 1 };
   f.options.componentEvidence = { targets: () => [target], acknowledged: () => true }; f.restart();
   const context = { jobId: job.id, attemptId: job.attemptId, installationId: f.installationId, releaseId: release.manifest.releaseId };
@@ -365,7 +365,7 @@ test('component ledger requires independent evidence, exact inventory, ordered r
   const f = fixture(t), { release, job } = await f.assigned();
   let n = 0;
   for (const state of ['draining', 'downloading', 'staged', 'activating', 'verifying', 'succeeded']) await f.report(job, ++n, state, state === 'succeeded' ? { installedReleaseId: release.manifest.releaseId } : {});
-  const { componentFileSetDigest } = await import('../../src/updates/components.ts');
+  const { componentFileSetDigest } = await import('../../src/protocol/update-components.ts');
   const one = { component: 'guest' as const, machineId: randomUUID(), assignmentId: randomUUID(), bootId: randomUUID(), generation: 1 };
   const two = { ...one, machineId: randomUUID(), assignmentId: randomUUID() };
   let targets = [one, two], ack = true;
