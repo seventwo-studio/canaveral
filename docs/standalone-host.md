@@ -89,6 +89,8 @@ The local API never shares a listener, port or socket with anything else, and
 it never accepts browser requests: requests with an `Origin` header are
 refused, as on the controller.
 
+Every ancestor of the socket directory must be trusted: owned by root or the daemon user, and not group- or world-writable. Under a sticky directory such as `/tmp`, only a subdirectory owned by the daemon user is accepted. The socket is published in stages (bind a temporary name, `chmod`, write the marker, then rename it into place), so a crash leaves no half-published endpoint. Cleanup of a remembered socket never blocks startup while the API is off.
+
 ## Host-local credential
 
 The local API accepts only host-local credentials.
@@ -135,6 +137,8 @@ credentials. None of those grants local API access, and a host-local
 credential grants nothing at the controller or inside a guest. This is rule 7
 of the [component boundaries](component-boundaries.md#rules).
 
+Each credential store is bound to one host ID and locked inside the store directory, so two daemon states can never share a store or race its writers. Lookups use a digest-keyed index with precomputed buffers. Besides the per-message checks, a 100 ms monitor rechecks each HTTP request while it runs and aborts it on revocation. This covers commands, file steps and artifact uploads.
+
 ## Routes
 
 All routes use the controller's request and error conventions: exact JSON
@@ -171,6 +175,8 @@ ID returns 404 on the local API; it is controlled through the controller only.
 | Duplication | The controller never sees local machines as its machines and never creates, moves or duplicates them. Lost-host rules stay as they are |
 | Enrolling later | A standalone host with local machines may enroll. Local machines stay local; there is no transfer of a local machine into controller ownership in this stage |
 | Updates and drain | Local machines and open local sessions count as busy for update idle checks and drain, the same as assignments |
+
+Transitional states (`starting`, `stopping`) are persisted. The host learns their outcome by observing native state, never by replaying a launch. Controller inference and image jobs hold capacity exclusively in the same ledger, so local admission cannot overcommit against them. Controller reservation rows are released only with proof of native absence, and `canaverald local-api reservation list` and `release` let an operator act on retained rows. Today both the automatic and the operator absence checks require libvirt evidence; other runtimes keep their reservations until cleanup is proven by hand.
 
 ## Turning the local API off
 
