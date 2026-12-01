@@ -4,7 +4,7 @@ import { SocketPeer } from "../../src/protocol/session-socket.ts";
 import { SESSION_PROTOCOL } from "../../src/protocol/session-protocol.ts";
 import { normalizeTemplate } from "../../src/protocol/templates.ts";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { request, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,8 @@ import { localApiConfig, rememberSocket, removeRememberedSocket, stageSocket } f
 import { LocalCredentials } from "../../src/host/local-api/credentials.ts";
 import { listenLocalApi } from "../../src/host/local-api/server.ts";
 import { main } from "../../src/cli.ts";
+import { LibvirtProvider } from "../../src/providers/libvirt.ts";
+import { readRecord } from "../../src/runtime-process.ts";
 
 function fixture(t: TestContext) {
   const stateDir = mkdtempSync(join(realpathSync(process.platform === "win32" ? tmpdir() : "/tmp"), "canaveral-local-"));
@@ -413,8 +415,16 @@ test("an interrupted image upload releases capacity after its scratch is removed
   let reads = 0;
   const id = randomUUID();
   const arch = process.arch === "arm64" ? "arm64" : "amd64";
-  await assert.rejects(host.importImage({ id, name: "fixture", os: "linux", arch, mode: "headless",
-    mediaType: "disk", format: "raw", minimum: image.minimum }, {
+  const upload = { id, name: "fixture", os: "linux", arch, mode: "headless",
+    mediaType: "disk", format: "raw", minimum: image.minimum };
+  const stale = join(host.library.root, id + ".upload.lock");
+  mkdirSync(stale, { mode: 0o700 });
+  await assert.rejects(host.importImage(upload, { read: () => assert.fail("stale lock must prevent staging") },
+    512, () => true), /operation is locked/);
+  assert.deepEqual(LocalAdmission.listMissing(f.stateDir), []);
+  assert.deepEqual(readdirSync(host.library.root), [id + ".upload.lock"]);
+  rmdirSync(stale);
+  await assert.rejects(host.importImage(upload, {
     async read() {
       if (++reads === 1) return Buffer.alloc(128, 1);
       assert.deepEqual(LocalAdmission.listMissing(f.stateDir), ["upload:" + id]);
@@ -426,6 +436,67 @@ test("an interrupted image upload releases capacity after its scratch is removed
   assert.deepEqual(LocalAdmission.listMissing(f.stateDir), []);
   assert.equal((await get(join(f.stateDir, "local-api/api.sock"), "/v1/machines", { authorization: credential },
     { id: randomUUID(), name: "fixture", templateId: image.id })).status, 201);
+});
+
+test("local libvirt deletion keeps capacity until the native domain and owned disk are gone", { skip: !process.getuid }, async t => {
+  const f = fixture(t), credential = f.authorization(["host:write"]);
+  const socket = join(f.stateDir, "local-api/api.sock"), storage = f.config.storage as string;
+  const base = join(storage, "base.raw"), vmGroupId = process.getgid!() || 1;
+  const { chownSync } = await import("node:fs");
+  mkdirSync(storage, { mode: 0o700 });
+  writeFileSync(base, "fixture", { mode: 0o600 });
+  chownSync(storage, process.getuid!(), vmGroupId);
+  chownSync(base, process.getuid!(), vmGroupId);
+  chmodSync(storage, 0o2750);
+  chmodSync(base, 0o640);
+  const template = { id: "fixture", revision: "1", os: "linux", arch: "amd64", mode: "headless", firmware: "bios",
+    minimum: f.config.capacity, image: base };
+  let nativeId: string | undefined, xml = "", present = false, undefines = 0;
+  const host = new HostRunner({ ...f.config, standalone: true, templates: [template], vmGroupId, unfilteredDomainInventory: true }, {
+    providerFactory: (config, state) => new LibvirtProvider({ ...config, adapters: {
+      fixture: true, platform: "linux", arch: "amd64", effectiveUid: () => 0, hostBoot: randomUUID,
+      run: async (argv: readonly string[]) => {
+        if (argv[0] === "qemu-img") return argv[1] === "info" ? '{"format":"raw","virtual-size":512}' : "";
+        switch (argv[3]) {
+          case "uri": return "qemu:///system";
+          case "list": return !present ? "" : argv[5] === "--uuid" ? nativeId : "cvm-" + nativeId;
+          case "define":
+            xml = readFileSync(argv[4]!, "utf8");
+            nativeId = /<uuid>([^<]+)<\/uuid>/.exec(xml)![1]!;
+            present = true;
+            return "";
+          case "domuuid": return nativeId;
+          case "dumpxml": return xml;
+          case "domstate": return "shut off";
+          case "undefine":
+            assert.equal(argv[4], nativeId);
+            undefines++;
+            throw new Error("lost undefine acknowledgement");
+          default: return "";
+        }
+      },
+    } }, state),
+  });
+  t.after(async () => { await host.close(); f.dispose(); });
+  await host.start();
+  const id = randomUUID(), headers = { authorization: credential }, create = "/v1/machines";
+  const action = (verb: string) => get(socket, `/v1/targets/machine:${id}/lifecycle/${verb}`, headers, {});
+  const made = await get(socket, create, headers, { id, name: "fixture", templateId: template.id });
+  assert.equal(made.status, 201);
+  assert.equal(made.body.observed, "starting");
+  const ownedId = nativeId!;
+  assert.notEqual(ownedId, id);
+  assert.equal((await action("stop")).body.observed, "stopped");
+  assert.equal((await action("delete")).status, 409);
+  assert.ok(existsSync(join(storage, ownedId, "disk.qcow2")));
+  const next = { id: randomUUID(), name: "next", templateId: template.id };
+  assert.equal((await get(socket, create, headers, next)).status, 409);
+  present = false;
+  assert.equal((await action("delete")).body.observed, "deleted");
+  assert.equal(undefines, 1);
+  assert.equal(existsSync(join(storage, ownedId)), false);
+  assert.equal(readRecord(join(f.stateDir, "machines", ownedId, "deletion.json")).storageRemoved, true);
+  assert.equal((await get(socket, create, headers, next)).status, 201);
 });
 
 test("two owners can create the same public UUID even when the controller uses that UUID", { skip: !process.getuid }, async t => {

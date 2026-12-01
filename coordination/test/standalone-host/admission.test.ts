@@ -1,17 +1,57 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { MachineStore } from "../../src/control/machines.ts";
 import { LocalAdmission } from "../../src/host/local-api/admission.ts";
+import { ImageLibrary } from "../../src/host/images.ts";
+import { releaseControllerReservation } from "../../src/host/local-api/reservations.ts";
 import { SqliteStore } from "../../src/sqlite.ts";
 import { ResourceDomains } from "../../src/resource-domains.ts";
 
 const capacity = { cpu: 2, memoryMiB: 2048, diskGiB: 16 };
 const zero = { cpu: 0, memoryMiB: 0, diskGiB: 0 };
 const reservation = { cpu: 1, memoryMiB: 1024, diskGiB: 8 };
+
+test("the public ID migration preserves existing native IDs, owner lookup and replay", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-local-migration-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const id = randomUUID(), controller = randomUUID(), intent = { name: "existing" };
+  const machine = { id, resources: reservation, ownerId: "owner" };
+  new LocalAdmission(state, capacity).close();
+  const old = new DatabaseSync(LocalAdmission.path(state));
+  try {
+    old.exec("DROP INDEX local_public_identity; ALTER TABLE admissions DROP COLUMN public_id");
+    old.prepare("INSERT INTO admissions VALUES (?,'local','owner',?,?,'stopped',1,1024,8,1)")
+      .run(id, JSON.stringify(intent), JSON.stringify(machine));
+    old.prepare("INSERT INTO admissions VALUES (?,'controller',NULL,NULL,NULL,NULL,1,1024,8,0)").run(controller);
+  } finally { old.close(); }
+  const migrated = new LocalAdmission(state, capacity);
+  try {
+    const entry = migrated.read(id, "owner");
+    assert.equal(entry?.id, id);
+    assert.equal(entry?.publicId, id);
+    assert.deepEqual(entry?.machine, machine);
+    assert.equal(migrated.read(id, "other"), undefined);
+    assert.equal(migrated.create(id, "owner", intent, () => assert.fail("existing ID must replay"), () => {}).created, false);
+    assert.notEqual(migrated.create(id, "other", intent, () => ({ resources: reservation }), () => {}).entry.id, id);
+    assert.equal(migrated.read(controller, "owner"), undefined);
+  } finally { migrated.close(); }
+});
+
+test("uncertain installs pin only the owning target's artifact", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-install-owner-"));
+  const db = new LocalAdmission(state, capacity);
+  t.after(() => { db.close(); rmSync(state, { recursive: true, force: true }); });
+  const target = "machine:" + randomUUID(), artifact = randomUUID();
+  const { receipt } = db.admitOperation("owner", { id: randomUUID(), target, capability: "apps", operation: "install", body: { artifact } });
+  db.settleOperation(receipt, "unknown", {});
+  assert.equal(db.hasUncertainInstall(target, artifact, "owner"), true);
+  assert.equal(db.hasUncertainInstall(target, artifact, "other"), false);
+});
 
 test("local and controller admissions retain origin and capacity across uncertain work and restart", t => {
   const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-admit-"));
@@ -140,9 +180,6 @@ test("offline reservation release needs both a missing assignment and runtime ab
 });
 
 test("upload reservation recovery requires a quiescent library without unbound bytes", async t => {
-  const { writeFileSync, unlinkSync } = await import("node:fs");
-  const { ImageLibrary } = await import("../../src/host/images.ts");
-  const { releaseControllerReservation } = await import("../../src/host/local-api/reservations.ts");
   const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-upload-proof-"));
   t.after(() => rmSync(state, { recursive: true, force: true }));
   const db = new LocalAdmission(state, capacity), library = new ImageLibrary(state);
@@ -167,4 +204,46 @@ test("upload reservation recovery requires a quiescent library without unbound b
   const available = new LocalAdmission(state, capacity);
   try { assert.ok(available.create(id, "owner", {}, () => ({ resources: reservation }), () => {}).created); }
   finally { available.close(); }
+});
+
+test("upload recovery accepts unrelated quarantine but refuses its own quarantine and legacy job journal", async t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-upload-quarantine-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const db = new LocalAdmission(state, capacity), library = new ImageLibrary(state);
+  const id = randomUUID(), quarantined = randomUUID(), legacy = randomUUID();
+  const spec = { id: quarantined, name: "capture", os: "linux", arch: "amd64", mode: "headless", mediaType: "disk", format: "raw", minimum: reservation };
+  await library.importStream(spec, { read: count => Buffer.alloc(count, 1) }, 512, () => true);
+  renameSync(join(library.root, quarantined + ".json"), join(library.root, quarantined + ".quarantined"));
+  for (const key of ["upload:" + id, "upload:" + quarantined, "images:" + legacy]) assert.ok(db.holdControllerWork(key));
+  db.close();
+  const legacyDir = join(state, "work", "images");
+  mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(legacyDir, legacy + ".json"), "{}", { mode: 0o600 });
+  await releaseControllerReservation(state, { capacity }, "upload:" + id);
+  for (const key of ["upload:" + quarantined, "images:" + legacy]) {
+    await assert.rejects(releaseControllerReservation(state, { capacity }, key), /absence cannot be verified/);
+  }
+  assert.deepEqual(LocalAdmission.listMissing(state), ["images:" + legacy, "upload:" + quarantined]);
+});
+
+test("an uncertain upload publication retains its hold even after closing the staging file", async t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-upload-outcome-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const db = new LocalAdmission(state, capacity), library = new ImageLibrary(state);
+  const id = randomUUID(), hold = "upload:" + id;
+  const spec = { id, name: "base", os: "linux", arch: "amd64", mode: "headless", mediaType: "disk", format: "raw", minimum: reservation };
+  const bytes = Buffer.alloc(512, 1);
+  const orphaned = join(library.root, createHash("sha256").update(bytes).digest("hex") + ".raw");
+  writeFileSync(orphaned, Buffer.alloc(bytes.length, 2), { mode: 0o600 });
+  try {
+    await assert.rejects(library.importStream(spec, { read: () => bytes }, bytes.length, () => true, {
+      beforeScratch: () => assert.ok(db.holdControllerWork(hold, true)),
+      scratchReleased: () => assert.fail("uncertain publication must retain capacity"),
+    }), /checksum failed/);
+    assert.deepEqual(LocalAdmission.listMissing(state), [hold]);
+  } finally { db.close(); }
+  await assert.rejects(releaseControllerReservation(state, { capacity }, hold), /absence cannot be verified/);
+  unlinkSync(orphaned);
+  await releaseControllerReservation(state, { capacity }, hold);
+  assert.deepEqual(LocalAdmission.listMissing(state), []);
 });

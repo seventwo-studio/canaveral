@@ -246,7 +246,7 @@ export class LocalMachines {
       this.running.add(entry.id);
       try {
         if (id && action) {
-          if (action === "delete" && this.ledger.hasUncertainInstall(targetName, uuid(id))) throw uncertain();
+          if (action === "delete" && this.ledger.hasUncertainInstall(targetName, uuid(id), entry.owner)) throw uncertain();
           return await this.artifacts.change(uuid(id), targetName, entry.owner, ctx, action, body);
         }
         if (id || action) return undefined;

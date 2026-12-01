@@ -103,6 +103,22 @@ test("physical runtime selection and native inference enforce platform restricti
 test("a leased binding cannot be converted into unfenced administrative execution",async t=>{
   const f=fixture(t);delete f.machine.lease;await assert.rejects(f.provider.reconcile(f.machine,f.image,f.folder),/another assignment/);assert.equal(f.commands.length,0);
 });
+test("controller lease deletion still requires its terminal cleanup intent", async t => {
+  const f = fixture(t), localDeletionId = randomUUID();
+  f.machine.desired = "stopped";
+  f.machine.localDeletionId = localDeletionId;
+  const image = { ...f.image, _localAuthorized: () => true };
+  assert.equal(f.provider.canDeleteLocal(image), false);
+  const local = new LibvirtProvider({ ...f.provider.config, unfilteredDomainInventory: true,
+    adapters: { ...f.adapters, effectiveUid: () => 0 } }, f.root);
+  assert.equal(local.canDeleteLocal(image), true);
+  assert.equal(local.canDeleteLocal({ ...image, tpm: true }), false);
+  await assert.rejects(f.provider.removeOwnedStorage(f.machine, image, f.folder, localDeletionId));
+  f.terminal();
+  await assert.rejects(f.provider.removeOwnedStorage(f.machine, image, f.folder, localDeletionId), /intent differs/);
+  assert.equal(f.commands.length, 0);
+  assert.ok(fs.existsSync(f.disk));
+});
 test("administrative shutdown rechecks full metadata and uncertain calls do not replay",async t=>{
   const f=fixture(t);delete f.machine.lease;save(join(f.folder,"assignment.json"),{fingerprint:fingerprint(f.machine)});
   const b=new LibvirtLeaseBinding({...f.binding,lease_id:f.machine.id as string});f.write("libvirt-binding",{...f.spec,binding:{...b}});f.write("libvirt-execution",{...b.identity(),phase:"prepared"});f.driver.xml=bindDomainXML(domainXML(f.machine,f.image,f.disk),b);f.driver.state="running";f.machine.desired="stopped";

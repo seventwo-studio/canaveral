@@ -20,9 +20,10 @@ export function trustedPrivateDirectory(path: string): void {
       info = lstatSync(directory);
     }
     const writable = (info.mode & 0o022) !== 0;
+    const mode = info.mode & 0o7777;
     const privateComponent = made || requireOwner || index === components.length - 1;
     if (!info.isDirectory() || (uid !== undefined && (privateComponent ?
-        info.uid !== uid || (info.mode & 0o7777) !== 0o700 :
+        info.uid !== uid || (mode !== 0o700 && mode !== 0o2700) :
         (info.uid !== 0 && info.uid !== uid) || (writable && !(info.mode & 0o1000))))) throw untrusted();
     requireOwner = uid !== undefined && writable;
   }

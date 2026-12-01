@@ -166,6 +166,9 @@ export function validateDomainXML(xml: string,binding:LibvirtLeaseBinding,label?
 }
 export function domainEmulator(xml:string):string|undefined { const d=one(xmlTree(xml),"devices"); const e=nodes(d,"emulator"); return e.length===1?absolute(e[0]!.text.trim()):undefined; }
 export function domainHasTPM(xml:string):boolean { return nodes(one(xmlTree(xml),"devices"),"tpm").length>0; }
+export function domainHasNvram(xml: string): boolean {
+  return nodes(xmlTree(xml), "os").some(system => nodes(system, "nvram").length > 0);
+}
 
 const kinds=new Set(["libvirt-execution","libvirt-binding","libvirt-authorization","libvirt-launch","libvirt-reconcile","deletion","libvirt-native-spec","libvirt-native-execution","libvirt-native-removal","libvirt-native-erased"]);
 /** SQLite lifetime locks replace flock; no stale-lock reclamation or PID signalling.

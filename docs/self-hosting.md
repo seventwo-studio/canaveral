@@ -143,8 +143,9 @@ stops when the request ends or cancellation is signalled.
 The default endpoint is `<state>/local-api/api.sock` with owner-only
 permissions. Use a short state path to fit the operating system socket limit.
 Every socket path ancestor must be trusted. The daemon creates and verifies
-missing components one at a time with mode `0700`. In a sticky shared
-directory such as `/tmp`, put the socket under an owned private subdirectory.
+missing components one at a time with mode `0700` and accepts an inherited
+setgid bit. In a sticky shared directory such as `/tmp`, put the socket under
+an owned private subdirectory.
 To change the listener or credential path, add a `localApi` section. Paths
 are relative to state unless absolute. Pass the same `--config` to the
 credential commands when using a custom `credentialStore`.
@@ -188,12 +189,18 @@ and filesystem authority over the host state, use
 `canaverald local-api reservation release ID --config FILE --state DIR`.
 Pass an upload's `upload:UUID` from the list. Release requires an image library
 free of partial files, locks, and artifacts without a manifest.
+An unrelated capture's quarantine can remain when its manifest accounts for
+its artifact.
 
 Libvirt assignment release requires the original binding, absent domain and
 storage, and a privileged direct `qemu:///system` connection. Set
 `unfilteredDomainInventory: true` in the libvirt configuration only after
 verifying that its domain inventory has no access filtering. Inconclusive
 evidence leaves the reservation held.
+The host advertises local libvirt deletion only with the same native
+inventory authority. Stop the machine before deleting it. Local deletion
+supports owned regular VM storage and refuses persistent TPM state or
+unexpected entries.
 
 To turn the API off, remove the `localApi` section and `--standalone`, then
 restart with normal enrollment. Revoke any credentials that should expire
