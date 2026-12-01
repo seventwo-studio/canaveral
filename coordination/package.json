@@ -8,44 +8,44 @@
   },
   "exports": {
     "./consumer-client": {
-      "types": "./dist/src/consumer-client.d.ts",
-      "default": "./dist/src/consumer-client.js"
+      "types": "./dist/src/sdk/consumer-client.d.ts",
+      "default": "./dist/src/sdk/consumer-client.js"
     },
     ".": {
-      "types": "./dist/src/consumer-client.d.ts",
-      "default": "./dist/src/consumer-client.js"
+      "types": "./dist/src/sdk/consumer-client.d.ts",
+      "default": "./dist/src/sdk/consumer-client.js"
     },
     "./contracts": {
       "types": "./dist/src/contracts.d.ts",
       "default": "./dist/src/contracts.js"
     },
     "./sdk": {
-      "types": "./dist/src/sdk.d.ts",
-      "default": "./dist/src/sdk.js"
+      "types": "./dist/src/sdk/index.d.ts",
+      "default": "./dist/src/sdk/index.js"
     },
     "./terminal-sdk": {
-      "types": "./dist/src/terminal-sdk.d.ts",
-      "default": "./dist/src/terminal-sdk.js"
+      "types": "./dist/src/sdk/terminal.d.ts",
+      "default": "./dist/src/sdk/terminal.js"
     },
     "./visual-sdk": {
-      "types": "./dist/src/visual-sdk.d.ts",
-      "default": "./dist/src/visual-sdk.js"
+      "types": "./dist/src/sdk/visual.d.ts",
+      "default": "./dist/src/sdk/visual.js"
     },
     "./accessibility-sdk": {
-      "types": "./dist/src/accessibility-sdk.d.ts",
-      "default": "./dist/src/accessibility-sdk.js"
+      "types": "./dist/src/sdk/accessibility.d.ts",
+      "default": "./dist/src/sdk/accessibility.js"
     },
     "./video-sdk": {
-      "types": "./dist/src/video-sdk.d.ts",
-      "default": "./dist/src/video-sdk.js"
+      "types": "./dist/src/sdk/video.d.ts",
+      "default": "./dist/src/sdk/video.js"
     },
     "./tunnel-sdk": {
-      "types": "./dist/src/tunnel-sdk.d.ts",
-      "default": "./dist/src/tunnel-sdk.js"
+      "types": "./dist/src/sdk/tunnel.d.ts",
+      "default": "./dist/src/sdk/tunnel.js"
     },
     "./browser-sdk": {
-      "types": "./dist/src/browser-sdk.d.ts",
-      "default": "./dist/src/browser-sdk.js"
+      "types": "./dist/src/sdk/browser.d.ts",
+      "default": "./dist/src/sdk/browser.js"
     },
     "./browser-runtime": {
       "types": "./dist/src/browser-runtime.d.ts",

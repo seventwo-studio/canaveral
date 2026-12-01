@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { LeaseClient } from "../../src/sdk.ts";
-import { LeaseLiveClient, MobileVideoClient } from "../../src/video-sdk.ts";
-import type { LiveStream } from "../../src/video-sdk.ts";
+import { LeaseClient } from "../../src/sdk/index.ts";
+import { LeaseLiveClient, MobileVideoClient } from "../../src/sdk/video.ts";
+import type { LiveStream } from "../../src/sdk/video.ts";
 import { LIVE_BIT_RATE } from "../../src/mobile-live.ts";
 import { acquire, alive, cleaned, harness, operate, skip, supervised, until } from "./android-fixture.ts";
 import type { Harness } from "./android-fixture.ts";

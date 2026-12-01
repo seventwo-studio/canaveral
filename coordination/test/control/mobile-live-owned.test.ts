@@ -16,12 +16,12 @@ import { saveRecord } from "../../src/runtime-process.ts";
 import type { HostConfig, HostWorkContext } from "../../src/host.ts";
 import { MobileProvider, markCaptureNotRunning } from "../../src/providers/mobile.ts";
 import type { Authorized, NativePipe, RecordValue } from "../../src/providers/mobile.ts";
-import { MachineLiveClient, MobileVideoClient } from "../../src/video-sdk.ts";
-import type { LiveStream } from "../../src/video-sdk.ts";
-import { ConsumerServiceError } from "../../src/consumer-client.ts";
+import { MachineLiveClient, MobileVideoClient } from "../../src/sdk/video.ts";
+import type { LiveStream } from "../../src/sdk/video.ts";
+import { ConsumerServiceError } from "../../src/sdk/consumer-client.ts";
 import { FragmentEncoder, collect, ordered, stoppedWithin } from "./live-fixture.ts";
 import { liveSegmentValid } from "../../src/mobile-live.ts";
-import { decodePng, DisplayClient } from "../../src/visual-sdk.ts";
+import { decodePng, DisplayClient } from "../../src/sdk/visual.ts";
 import { displayFrame } from "./mobile-provider-fixture.ts";
 
 /** Live views of account-owned devices: a real controller, broker, dashboard gateway, HostRunner

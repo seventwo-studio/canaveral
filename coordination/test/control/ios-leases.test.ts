@@ -16,7 +16,7 @@ import { mobileNativeHelper, nativeContainerFiles, nativeLeaseSupervisor } from 
 import type { CommandResult, LeaseSupervisorTransport, MobileTransport, RecordValue, RunOptions } from "../../src/providers/mobile.ts";
 import { normalizeOperatorTemplate } from "../../src/protocol/templates.ts";
 import { validateOffer } from "../../src/control/machines.ts";
-import { ConsumerClient, LeaseClient } from "../../src/sdk.ts";
+import { ConsumerClient, LeaseClient } from "../../src/sdk/index.ts";
 
 /** Disposable iOS simulator lease fixtures. A real loopback controller, a real HostRunner with
  * the native continuous lease clock and the real `lease-supervise` helper drive a stand-in

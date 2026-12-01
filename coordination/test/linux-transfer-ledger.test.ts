@@ -32,7 +32,7 @@ test('one active transfer, one step, spool exhaustion before admission and exact
 });
 
 test('SDK persists exact intent and step then stops on unknown without repeating work',async()=>{
-  const {uploadWorkspaceFile}=await import('../src/linux-transfer-sdk.ts');
+  const {uploadWorkspaceFile}=await import('../src/sdk/linux-transfer.ts');
   const saved:unknown[]=[],id=randomUUID();let creates=0,steps=0;
   const intent={id,member:'primary' as const,direction:'upload' as const,path:'empty',bytes:0,sha256:'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',replace:false};
   const client={

@@ -11,8 +11,8 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import {
   ConsumerClient, ConsumerConfigurationError, ConsumerProtocolError, ConsumerServiceError, ConsumerTransportError, LeaseClient,
-} from "../src/consumer-client.ts";
-import type { AcquireRequest } from "../src/consumer-client.ts";
+} from "../src/sdk/consumer-client.ts";
+import type { AcquireRequest } from "../src/sdk/consumer-client.ts";
 
 const appKey = randomBytes(32).toString("base64url");
 const leaseKey = randomBytes(32).toString("base64url");

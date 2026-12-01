@@ -1,7 +1,7 @@
 # TypeScript display SDK
 
-`coordination/src/visual-sdk.ts` implements the scoped display client exposed by
-`LeaseClient.display(requestId, member, options)` in `coordination/src/sdk.ts`.
+`coordination/src/sdk/visual.ts` implements the scoped display client exposed by
+`LeaseClient.display(requestId, member, options)` in `coordination/src/sdk/index.ts`.
 It uses the existing lease key and controller relay. It neither acquires a machine
 nor renews a lease or falls back to operator credentials. Persist session and action
 UUIDs before dispatch. Provider binding and native acceptance remain separate gates.
@@ -83,7 +83,7 @@ it. A failed, cancelled or interrupted call leaves an incomplete artifact.
 
 ### Recording a leased emulator with its lease key
 
-`LeaseVideoClient` (also `LeaseClient.video` in `coordination/src/sdk.ts`) records the
+`LeaseVideoClient` (also `LeaseClient.video` in `coordination/src/sdk/index.ts`) records the
 lease's own Android emulator with the lease's current key, for CI and marketing capture.
 It uses the same broker protocol, verification and receipt as `MobileVideoClient`, at
 `/v1/leases/{lease}/video-sessions`. See
@@ -153,7 +153,7 @@ capture still holds the device. A watch request returns
 it. Both return HTTP 409. Retry after the other session ends and cleanup is
 confirmed. The SDK exposes the code on the error.
 
-`LeaseLiveClient` (also `LeaseClient.live` in `coordination/src/sdk.ts`) and
+`LeaseLiveClient` (also `LeaseClient.live` in `coordination/src/sdk/index.ts`) and
 `MachineLiveClient`, both exported from `canaveral-machines/video-sdk`, watch a
 device's screen as it happens. The contract, its limits and its open native
 questions are in [live screen](mobile-control.md#live-screen). A live view is not a
