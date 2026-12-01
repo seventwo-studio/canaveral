@@ -1,6 +1,6 @@
 /** Persisted operation submission or read-only recovery with an existing lease key. */
 import { options, failure, readRequestFile } from './sdk-options.ts';
-import type { OperationRequest } from '../coordination/dist/src/sdk.js';
+import type { OperationRequest } from '../coordination/dist/src/sdk/index.js';
 try {
   const args = options('Submit --request-file or inspect --operation-id. No retry or credential rotation.', ['lease-id', 'request-file', 'operation-id']);
   if (args) {

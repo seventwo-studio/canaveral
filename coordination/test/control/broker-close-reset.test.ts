@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo, Socket } from "node:net";
-import { SessionConnection, Transport } from "../../src/sdk.ts";
-import { LiveStream, VideoClient } from "../../src/video-sdk.ts";
-import type { LiveView, VideoSession } from "../../src/video-sdk.ts";
+import { SessionConnection, Transport } from "../../src/sdk/index.ts";
+import { LiveStream, VideoClient } from "../../src/sdk/video.ts";
+import type { LiveView, VideoSession } from "../../src/sdk/video.ts";
 
 /** The SDK's stream clients against a real socket whose broker closes it. The broker ends a pair
  * by destroying its sockets, and it pings each peer every ten seconds. A pong the client sends in

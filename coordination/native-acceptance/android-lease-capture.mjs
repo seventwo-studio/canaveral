@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { startController } from "../dist/src/main.js";
 import { HostRunner } from "../dist/src/host.js";
-import { LeaseClient } from "../dist/src/sdk.js";
+import { LeaseClient } from "../dist/src/sdk/index.js";
 
 const [apk, ffmpeg] = process.argv.slice(2);
 if (!apk || !ffmpeg) throw Error("Pass the trial APK and an absolute ffmpeg path.");

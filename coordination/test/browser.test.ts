@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import { chromium, firefox, webkit } from 'playwright-core';
 import type { Browser, BrowserContext, BrowserServer, Page } from 'playwright-core';
 import { createBrowserRuntime } from '../src/browser-runtime.ts';
-import { BrowserClient, BrowserSession } from '../src/browser-sdk.ts';
+import { BrowserClient, BrowserSession } from '../src/sdk/browser.ts';
 
 const token = 'a'.repeat(32);
 async function fixture(launch?: (engine: string, ports: readonly number[]) => Promise<Pick<BrowserServer, 'close' | 'wsEndpoint'>>) {

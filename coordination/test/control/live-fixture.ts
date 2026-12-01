@@ -1,7 +1,7 @@
 import type { NativePipe } from "../../src/providers/mobile.ts";
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
-import type { LiveSegment, LiveStream } from "../../src/video-sdk.ts";
+import type { LiveSegment, LiveStream } from "../../src/sdk/video.ts";
 
 /** Fragmented MP4 stand-ins for live-view fixtures: a real box structure with the sample flags
  * the runner reads to find key frames, around opaque payloads. They prove segmentation, ordering,

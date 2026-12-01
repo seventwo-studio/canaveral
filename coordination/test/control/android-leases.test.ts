@@ -11,7 +11,7 @@ import { nativeLeaseSupervisor } from "../../src/providers/mobile-native.ts";
 import { SUPERVISOR_REFUSED, SupervisorLaunchError } from "../../src/providers/mobile.ts";
 import type { LeaseSupervisorTransport, RecordValue } from "../../src/providers/mobile.ts";
 import { normalizeOperatorTemplate } from "../../src/protocol/templates.ts";
-import { LeaseClient } from "../../src/sdk.ts";
+import { LeaseClient } from "../../src/sdk/index.ts";
 import { MP4, acquire, alive, arch, cleaned, emulators, groupAlive, harness, helper, operate, ready, skip, supervised, systemImage, unix, until, watchReceipt } from "./android-fixture.ts";
 import type { Harness } from "./android-fixture.ts";
 

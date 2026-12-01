@@ -13,7 +13,7 @@ import {
   ConsumerServiceError,
   ConsumerTransportError,
   LeaseClient,
-} from "../src/consumer-client.ts";
+} from "../src/sdk/consumer-client.ts";
 
 test("preview specifications reject aliases, collisions, external authority and invalid executable", () => {
   const spec = {

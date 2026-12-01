@@ -8,7 +8,7 @@ cover Linux AT-SPI, Android UI Automator and iOS accessibility, with fixture
 evidence rather than live platform acceptance.
 
 ```ts
-import { LeaseClient } from "../coordination/src/sdk.ts";
+import { LeaseClient } from "../coordination/src/sdk/index.ts";
 
 const lease = LeaseClient.fromCredentialFile({ baseUrl, leaseId, credentialFile });
 const tree = await lease.accessibility(inspectionSessionId, "primary");
@@ -33,7 +33,7 @@ requires unique node IDs, parents preceding children and consistent depths.
 Bounds must be finite with nonnegative dimensions, or null. Malformed snapshots,
 incomplete transfers and digest mismatches return errors instead of partial trees.
 The schema is a checked-in JSON artifact. The TypeScript SDK exposes
-`snapshotSchema()` and `validateSnapshot()` from `coordination/src/sdk.ts`; reading
+`snapshotSchema()` and `validateSnapshot()` from `coordination/src/sdk/index.ts`; reading
 a schema requires no controller connection.
 
 ## Wire contract
