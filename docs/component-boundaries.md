@@ -180,8 +180,11 @@ to the host: `RunnerSessions` and `SqliteSessionReceipts` (`sessions.ts`),
 
 ## Migration
 
-Each stage lands as its own pull request, keeps every portable check green and
-changes no wire format unless the stage says so.
+Each stage ships as one or more stacked pull requests (stage 4, for example,
+as five). Every pull request keeps every portable check green and changes no
+wire format unless its stage says so. A stage depends only on earlier stages:
+stage 3 defines the capability name union in `protocol/host-module.ts`, and
+stage 4 reuses it rather than stage 3 importing stage 4 types.
 
 Progress: stage 1 moved `session-protocol.ts`, `transfers.ts`,
 `terminal-capability.ts`, `templates.ts` and `host-deployment.ts` into
@@ -229,8 +232,9 @@ classified yet.
    Move the SDK source into `coordination/src/sdk/` with one core client and
    one module per capability contract, published as modular subpath exports.
    Make the client address a controller or a host. Move the CLI, MCP server
-   and dashboard onto it. Every current subpath export stays as an identical
-   re-export until at least 0.12.0 (see [SDK package](#sdk-package)).
+   and dashboard onto it. New subpath exports may be added; every current
+   subpath export stays as an identical re-export until at least 0.12.0 (see
+   [SDK package](#sdk-package)).
 
 ## SDK package
 
@@ -253,8 +257,10 @@ an identical re-export (same names, same types, same behavior) until at least
 | `./contracts` | `contracts.ts` (packaged schema reader) | Re-export from `sdk/` |
 | `./browser-runtime` | `browser-runtime.ts` (a browser process service, not a client) | Stays where it is; it is not SDK code |
 
-New capability entry points are added beside them (for example
-`canaveral-machines/sdk/files`). The import check classifies `coordination/src/sdk/`
+Adding exports is allowed and expected: new capability entry points are added
+beside the existing ones (for example `canaveral-machines/sdk/files`), and
+each addition is listed in its pull request. Existing subpaths are preserved,
+not renamed or narrowed. The import check classifies `coordination/src/sdk/`
 as the SDK zone once it exists.
 
 ## Where new code goes
@@ -294,7 +300,8 @@ fixed instead.
   `Deprecation` and `Link: <successor>; rel="successor-version"` headers, and
   is removed no earlier than 0.12.0 ([compatibility](capability-contracts.md#compatibility)).
 - A moved SDK module stays importable from every 0.9.0 subpath as an identical
-  re-export until at least 0.12.0.
+  re-export until at least 0.12.0. New exports are additive and may arrive in
+  any minor release.
 - Removal happens only in a minor release whose notes list each removed route
   and export.
 - Every stage pull request lists its wire changes (routes, fields, headers,

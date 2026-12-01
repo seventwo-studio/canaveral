@@ -80,15 +80,47 @@ Why this form, from the code:
   ([consumer API](consumer-api.md#covered-endpoints)), so narrowing it rejects
   nothing that exists. A future member name outside the grammar cannot be
   addressed through `/v1/targets/` and must be rejected at acquisition first.
-- **The colon is safe in the path.** RFC 3986 allows `:` in a path segment, and
-  `control/http.ts` decodes the route once with `decodeURIComponent` before
-  splitting, so `%3A` and `:` arrive identically. The canonical form, used in
-  every response, is the literal colon.
+- **The colon is allowed in a path segment** by RFC 3986. The canonical form,
+  used in every response, is the literal colon.
 
-A malformed target, an uppercase UUID or an unknown kind is 400
-`invalid_request`. A well-formed target that does not exist or is not visible
-to the caller is 404 `not_found`, with the same hiding rules as the equivalent
-old route.
+### Parsing
+
+`control/http.ts` validates a decoded copy of the request target (rejecting
+dot segments, control characters, `%2F`, `%5C` and `%00`) but routes the
+**raw** path: route handlers see `%3A` as three characters, not as `:`. The
+upgrade dispatcher in `main.ts` matches on the raw `req.url` as well. The
+target segment is therefore parsed by one function, `parseTarget()` in
+`protocol/targets.ts`, called by both the HTTP router and the WebSocket
+upgrade dispatch, with these rules:
+
+1. Take the raw path segment after `/v1/targets/`.
+2. Decode it **exactly once** with `decodeURIComponent`. A decoding error is
+   400 `invalid_request`. The decoded value is never decoded again, and the
+   segment is never matched before decoding.
+3. Match the decoded value against the grammar above. Lowercase is enforced by
+   the grammar itself, not by `uuid()`: `uuid()` in `protocol/transfers.ts`
+   accepts uppercase hex and returns it lowercased, so it must not be used to
+   validate a target. An uppercase UUID, an unknown kind or a member outside
+   the grammar is 400 `invalid_request`.
+4. Pass the parsed `TargetRef`, never the raw segment, to the handler.
+
+Old routes keep their own parsing, including their acceptance of uppercase
+UUIDs.
+
+### Denials
+
+A new route denies in the same order and with the same status and code as the
+old handler it reuses. In particular:
+
+| Target | Old handler behaviour that the new route keeps |
+| --- | --- |
+| `machine:` | Scope first (`requireScope()`: 403 `forbidden`), then visibility (`visibleMachine()` or `target()`: 404 for an absent or foreign machine) |
+| `lease:` on the generic ledger | `legacySessionLease()` returns 401 `unauthenticated` both for an absent lease and for a wrong key, so an unknown lease is not distinguished from a bad credential |
+| `lease:` on the Linux ledger | `AccessSessions.authenticate()` and `LinuxLeases`: 403 `lease_credential_required` for the owning application's key, 401 otherwise, including for an absent lease |
+| Either | A lease ID that neither ledger knows falls through to 404 only where the old route did (`/v1/leases/{id}` returns `undefined` from both modules) |
+
+The conformance harness records each old route's denial sequence and checks
+that the new route returns the same status and `code` for the same inputs.
 
 ### Authorization
 
@@ -172,12 +204,22 @@ POST /v1/targets/{target}/{capability}/{operation}
 {"id":"<caller UUID>", ...exact operation fields}
 ```
 
-| Reply | When |
-| --- | --- |
-| 201 with a receipt | New intent admitted |
-| 200 with the current receipt | Identical replay of the same UUID and canonical body |
-| 409 `request_conflict` | The UUID exists with a different target, capability, operation or body |
-| 404 `not_found` | The UUID belongs to another principal's target (hidden, as today) |
+In contract version 1 a new route is a new path over the **same handler and
+ledger** as the old route, so its replies are the old handler's replies. The
+statuses and conflict codes are not unified yet:
+
+| Ledger behind the target | New intent | Identical replay | Same UUID, changed intent | Source |
+| --- | --- | --- | --- | --- |
+| Machine device operations | 200 | 200 | 409 `conflict` | `control/devices.ts` (no explicit status; default `ServiceError` code) |
+| Generic lease operations | 201 | 200 | 409 `conflict` | `control/consumer-operations.ts` |
+| Linux workspace operations | 201 | 200 | 409 `conflict` | `LinuxLeases.createOperation()` in `linux-leases.ts` |
+| Linux workspace transfers | 201 | 200 | 409 `idempotency_conflict` | `linux-transfers.ts`; [consumer API](consumer-api.md#st-535-linux-file-routes-controller-implementation) |
+| Machine lifecycle intents | 200 | 200 | 409 `conflict` | `control/lifecycle.ts` |
+
+In every ledger a UUID that belongs to another principal's target is hidden
+with 404. Clients must treat 200 and 201 alike and branch on the receipt
+state. Making these uniform (201 for new intent, one conflict code) is a
+contract version 2 change, listed under [open decisions](#open-decisions).
 
 ```http
 GET /v1/targets/{target}/operations/{id}
@@ -208,8 +250,8 @@ bodies of at most 6 MiB (`MAX_RESULT`), ordinary POST bodies of 1 MiB. The
 Linux workspace ledger keeps its own lane rule: one queued, dispatched or
 unknown operation per assignment, 429 otherwise
 ([Linux command operations](linux-command-operations.md)). A standalone host
-may answer a queued operation synchronously with a terminal receipt and 201;
-clients must accept a terminal state on the first reply.
+may answer a queued operation synchronously with a terminal receipt; clients
+must accept a terminal state on the first reply.
 
 Each operation is marked **read** or **mutation** below. A read operation has
 no effect, so a caller may retry it under a new UUID after `unknown`. A
@@ -247,10 +289,10 @@ change them.
 | Situation | Code | Status | Retry |
 | --- | --- | --- | --- |
 | Target malformed, field unknown or out of range | `invalid_request` | 400 | No. Correct the request |
-| Target absent or not visible | `not_found` | 404 | No |
+| Target absent or not visible | As the old handler: 404 `not_found` for machines; 401 `unauthenticated` for an absent generic lease (see [denials](#denials)) | 404, 401 | No |
 | Capability or operation not offered by this target; nothing ran | `capability_unsupported` | 409 | No. Read the descriptor and choose another target or operation |
 | Capability offered, target not ready | `member_not_ready` (lease), `files_not_ready` (Linux workspace), 409 `conflict` (machine) | 409 | Yes, once the descriptor shows `ready: true` |
-| Same UUID, different intent | `request_conflict` | 409 | No. Replay the identical request or use a new UUID for new intent |
+| Same UUID, different intent | The old handler's code: `conflict` or `idempotency_conflict` (see [queued operations](#queued-operations)) | 409 | No. Replay the identical request or use a new UUID for new intent |
 | Credential wrong for the target kind | `unauthenticated`, `forbidden`, `lease_credential_required` | 401, 403 | No |
 | Lease or its key ended | `lease_ended` | 410 | No |
 | Queue or per-target limit reached | `limit_exceeded` or the capability's own 429 code | 429 | After `Retry-After` |
@@ -306,11 +348,24 @@ the existing pinned-path code:
 | `container` | Path relative to an iOS app's data container, `.` for the root; requires `app` | iOS simulator | `containerParts()` and `confined()` in `providers/ios.ts` |
 | `workspace` | Normalized relative path inside the lease workspace | Linux workspace lease | `linux-transfers.ts`; [guest wire](guest-wire.md#st-535-data-protocol-contract-unimplemented) |
 
-Symbolic links never lead out of the namespace root. Listing reports a link as
-`symlink` without reading its target where the runtime can tell; the Android
-adapter cannot (its listing script uses `[ -d ]`, which follows links) and
-reports the link's target kind. That difference is declared as
-`limits.listReportsSymlinks: 0` on Android.
+**The new routes require pinned resolution.** Every `files` operation served
+through `/v1/targets/` opens each path component through a pinned parent
+with no following of links out of the namespace root, and reports a link as
+`symlink` without reading its target. An adapter that cannot do this does not
+offer the operation in its descriptor.
+
+**The old routes keep their behaviour exactly.** The Android provider resolves
+paths through the guest's own filesystem: `list-files` runs `cd` and `[ -d ]`
+in an adb shell, which follow links; `pull` runs `cat`; `push` publishes
+with `adb push` from a private host staging file (`providers/android.ts`).
+None of that is pinned, sorted or durable, and none of it changes: the
+`list-files`, `push` and `pull` operations keep their admission, results and
+ordering. Android therefore offers `files` on the new routes only once a
+pinned Android adapter passes the [conformance suite](#conformance-suites);
+the `android_transfer.c` helper already covers pinned, durable upload
+publication, but not listing or reads. iOS (`confined()`), the macOS helper,
+the Linux guest service (`atomicUpload()` through a pinned parent) and
+`WindowsRoot` already pin.
 
 ### Limits
 
@@ -323,10 +378,9 @@ reports the link's target kind. That difference is declared as
 | `transferChunkBytes` | 64 KiB per stream message or step (`MAX_BINARY_BYTES`, `WIRE_CHUNK`) | `protocol/session-protocol.ts`, `linux-transfers.ts` |
 | `transferBytes` | No product cap; any safe integer, subject to storage | `transferSize()`, `transferLength()` |
 
-Entries are sorted by name (bytewise) before the cap is applied. The macOS
-helper and the iOS adapter already sort; the Android adapter returns shell glob
-order and its adapter must sort before truncating, which changes which 2,000
-entries are kept for a larger directory.
+On the new routes entries are sorted by name (bytewise) before the cap is
+applied. The macOS helper and the iOS adapter already sort. Old routes keep
+their current order, including Android's shell glob order.
 
 ### Transfers
 
@@ -357,10 +411,10 @@ neither is ever repeated under a new UUID.
 
 | Existing surface | Runtime | New operation | What the adapter normalizes |
 | --- | --- | --- | --- |
-| `POST /v1/machines/{id}/operations` `list-files` | Android, iOS, Linux guest, macOS guest | `files/list` | Android sorts and caps; Android reports `kind` only (`file`/`directory`) with no size; macOS reports metadata and symlinks |
+| `POST /v1/machines/{id}/operations` `list-files` | iOS, Linux guest, macOS guest; Android once a pinned adapter exists | `files/list` | macOS reports metadata and symlinks; the old Android operation keeps its unpinned, unsorted listing |
 | `POST /v1/leases/{id}/operations` `list-files` | Same, generic lease ledger | `files/list` on `lease:` | Member moves from the body into the target |
-| `push` (machine or lease operation) | Android, iOS, Linux guest | `files/write` | Result becomes `{bytes, sha256, durable}`; the Linux guest returns `{written, durable}` and iOS returns `output` text today |
-| `pull` (machine or lease operation) | Android, iOS, Linux guest | `files/read` | Result gains `bytes` and `sha256`; Android and iOS return `{data, mediaType}` |
+| `push` (machine or lease operation) | iOS, Linux guest; Android once a pinned adapter exists | `files/write` | New result is `{bytes, sha256, durable}`; the old operation keeps its result (Linux guest `{written, durable}`, iOS and Android `output` text) and Android's `adb push` publication |
+| `pull` (machine or lease operation) | iOS, Linux guest; Android once a pinned adapter exists | `files/read` | New result gains `bytes` and `sha256`; the old operation keeps `{data, mediaType}` |
 | `POST /v1/leases/{id}/sessions` with capability `upload` / `download` | Generic lease ledger runtimes | `files/transfers` (mode `stream`) | Session is created by the transfer, not separately |
 | `POST /v1/leases/{id}/transfers` and its steps | Linux workspace lease | `files/transfers` (mode `steps`) | `member` moves into the target; bodies otherwise identical |
 | macOS helper `POST /v1/files/<operation>` (guest-internal) | macOS guest | Adapter transport behind `list`, `read`, transfers | Not a consumer route; unchanged |
@@ -397,7 +451,7 @@ reconnect; a disconnect ends them.
 | `dimensionMax` | Columns and rows 1–500 | Same |
 | `binaryMessageBytes` | 64 KiB per output message | `MAX_BINARY_BYTES` |
 | `idleSeconds`, `lifetimeSeconds`, `reconnectSeconds` | 300, 3,600, 30 (owner terminals) | `protocol/terminal-capability.ts` |
-| `sessionsPerTarget`, `sessionsPerHost` | 4 and 16 (owner terminals); 8 Android device shells | `TERMINALS_PER_MACHINE`, `TERMINALS_PER_HOST`; [devices](devices.md#device-control) |
+| `sessionsPerTarget`, `sessionsPerHost`, `sessionsPerCredential`, `sessionsPerOwnerHost` | Owner terminals: 4, 16, 8 and 8, plus 64 retained rows per machine over 300 s; 8 Android device shells | `OwnerDisplaySessions` with `terminal = true` (`control/display-sessions.ts`); [devices](devices.md#device-control) |
 
 ### Receipts and errors
 
@@ -427,7 +481,7 @@ stream; use [terminal](#terminal) for interactive work.
 
 | Operation | Kind | Request (after `id`) | Result |
 | --- | --- | --- | --- |
-| `run` | mutation | `{argv}` | `{exitCode, signal, timedOut, durationMs, stdoutBase64, stderrBase64, stdoutBytes, stderrBytes, truncated, terminationConfirmed}` |
+| `run` | mutation | `{argv, timeoutMs?}` | `{exitCode, signal, timedOut, durationMs, stdoutBase64, stderrBase64, stdoutBytes, stderrBytes, truncated, terminationConfirmed}` |
 | `cancel` | mutation | `{operation}` | Descriptor-optional. No public cancel exists; the Linux ledger cancels internally on authorization loss (`cancelRequested`) |
 
 The result shape is the Linux workspace receipt
@@ -444,6 +498,7 @@ without a result; anything uncertain is `unknown`.
 | --- | --- | --- | --- |
 | `argvBytes` | 65,536 bytes of JSON | 100 items of at most 4,096 characters | `linux-operations.ts`; `operationRequest()` |
 | `captureBytes` | 262,144 bytes combined | 4 MiB output (`MAX_OUTPUT`), 6 MiB encoded result | Linux runner report; `providers/mobile.ts` |
+| `timeoutMs` | Optional, 1–1,800,000, default 30,000; accepted only on workspace version 1 leases, refused with 400 on legacy Linux leases | Not accepted | `LinuxLeases.createOperation()` in `linux-leases.ts`; `operationRequest()` |
 | `startBeforeSeconds` | 120 after submission, never extended | 120 queue expiry | [Linux command operations](linux-command-operations.md); [devices](devices.md#delivery-and-recovery) |
 | `lane` | 1 queued, dispatched or unknown per assignment (429) | 32 queued per host (429) | Same |
 
@@ -470,16 +525,18 @@ views, live video and recordings.
 | `live` | session | `POST .../display/live` `{id, ttlSeconds?}` | Fragmented MP4 segments (`init`, `media`); no finish receipt |
 | `record` | session | `POST .../display/recordings` `{id, fps, durationSeconds, bitRate}` | Fragmented MP4 with a verified finish receipt |
 
-`live` and `record` are separate session families today with their own
-tables and brokers, so they keep their own sub-resources rather than sharing
-`/sessions`. Watching and recording the same device are mutually exclusive:
+`view`, `live` and `record` are separate session families today with their own
+tables, brokers and quotas, so they keep their own sub-resources and their own
+limits rather than sharing `/sessions` or one quota. Watching and recording the same device are mutually exclusive:
 409 `device_live_view_active` or `device_recording_active`.
 
 ### Limits
 
 | Limit key | Value | Source |
 | --- | --- | --- |
-| `viewsPerTarget`, `viewsPerHost`, `viewsPerCredential` | 4, 16, 8; 8 per owner per host | `control/display-sessions.ts`, `control/live-views.ts` |
+| `view` quotas | 4 per machine, 16 per host, 8 per credential, 8 per owner per host, 64 retained rows per machine over 300 s; 429 | `OwnerDisplaySessions` (`control/display-sessions.ts`) |
+| `live` quotas | 4 per machine, 16 per host, 8 per credential, 64 retained rows per machine over 300 s; no per-owner limit; 429 `live_view_limit` | `limits()` in `control/live-views.ts` |
+| `record` quotas | 4 capture slots per host; 429 | `control/mobile-video-sessions.ts` |
 | `liveTtlSeconds` | 10–120 | `control/live-views.ts` |
 | `liveEpochSeconds` | 180 per capture epoch | [visual SDK](visual-sdk.md#live-screen-views) |
 | `recordSeconds` | 1–180 at exactly 30 fps, `avc1` | `control/mobile-video-sessions.ts`, `protocol/session-protocol.ts` |
@@ -586,7 +643,7 @@ Version 1. Install, launch and manage applications on device targets.
 | `launch` | mutation | `{app}` | Android `package/activity`; iOS bundle ID |
 | `terminate`, `uninstall` | mutation | `{app}` | |
 | `open-url` | mutation | `{url}` | |
-| `permission` | mutation | `{app, permission, state}` | `grant`, `revoke`; `reset` on iOS machines only (leases refuse it) |
+| `permission` | mutation | `{app, permission, state}` | `grant`, `revoke`, and `reset` on iOS machines. On leases it stays gated by the `command` capability (`control/consumer-operations.ts`), so iOS lease members, which have no `command`, cannot use it; Android lease members can grant or revoke, and `reset` is refused |
 | `logs` | read | `{}` | Android last 200 logcat lines; iOS last minute |
 
 The upload resource keeps the existing app-artifact contract
@@ -601,7 +658,8 @@ artifact or machine is deleted.
 | Limit key | Value | Source |
 | --- | --- | --- |
 | `chunkBytes` | 512 KiB | [mobile control](mobile-control.md#current-implementation) |
-| `hostArtifactBytes` | 8 GiB per host, a quarter per application | `STORAGE_BYTES`, `APPLICATION_UPLOAD_SHARE` (`control/app-artifacts.ts`, `control/lease-app-artifacts.ts`) |
+| `controllerArtifactBytes`, `controllerArtifacts` | 8 GiB and 128 live artifacts across the whole controller, not per host | `STORAGE_BYTES` and the count check in `reserveArtifact()` (`control/app-artifacts.ts`) |
+| `applicationArtifactBytes` | 2 GiB (a quarter of the controller total) per application for lease uploads | `APPLICATION_UPLOAD_SHARE` (`control/lease-app-artifacts.ts`) |
 | `leaseArtifacts` | 4 per lease | `LEASE_ARTIFACTS` |
 | `installExpirySeconds` | 1,800 | `control/consumer-operations.ts` |
 
@@ -609,10 +667,11 @@ artifact or machine is deleted.
 
 | Existing surface | Runtime | New operation | What the adapter normalizes |
 | --- | --- | --- | --- |
-| `apps`, `launch`, `terminate`, `uninstall`, `open-url`, `permission`, `logs` operations | Android (capability `command`), iOS (capability `files`) | `apps/*` | Admission capability differs per platform today (`iosAppActions`); the descriptor hides that |
+| `apps`, `launch`, `terminate`, `uninstall`, `open-url`, `logs` operations | Android (capability `command`), iOS (capability `files`) | `apps/*` | Admission capability differs per platform today (`iosAppActions`); the descriptor reports the result |
+| `permission` operation | Android; iOS machines only | `apps/permission` | Lease admission stays `command`-gated, so an iOS lease descriptor does not offer it |
 | `install`, `install-uploaded`, `inspect-install` operations | Android, iOS | `apps/install`, `apps/inspect-install` | `install` and `install-uploaded` merge; the artifact form selects the source |
 | `/v1/machines/{id}/app-artifacts`, `/v1/app-artifacts/{id}/...` | Owned Android and iOS | `apps/upload` on `machine:` | Artifact routes nest under the target |
-| `/v1/leases/{id}/app-artifacts/...` | Leased Android (`apk` only) | `apps/upload` on `lease:` | Member moves into the target |
+| `/v1/leases/{id}/app-artifacts/...` | Leased Android (`apk`) and iOS (`ios-app-tar`) | `apps/upload` on `lease:` | Member moves into the target. The format follows the member's template; there is no Android-only gate at creation (`reserveArtifact()` in `control/app-artifacts.ts`), although [mobile control](mobile-control.md#lease-recording-and-large-installs) documents `apk` only |
 | Desktop guests, Linux workspace, Windows | — | Not offered | No app adapter exists |
 
 ## Network
@@ -660,7 +719,7 @@ Version 1. Start, stop, park and remove a target's runtime.
 
 | Operation | Kind | Request (after `id`) | Today |
 | --- | --- | --- | --- |
-| `start`, `stop` | mutation | `{}` | `POST /v1/machines/{id}/desired` with `{state: "running" | "stopped"}`; not UUID-keyed today, so the alias keeps its exact semantics and the new route adds the UUID receipt |
+| `start`, `stop` | mutation | `{}` (no request UUID) | `POST /v1/machines/{id}/desired` with `{state: "running" | "stopped"}`. `desired()` in `control/machines.ts` stores only the state, with no request identity, so these two operations keep that behaviour: no receipt, idempotent by state. UUID receipts are deferred; they need a new durable ledger and are a later schema change |
 | `power-off` | mutation | `{}` | `POST /v1/machines/{id}/power-off`; Apple VMs (Linux, macOS) only |
 | `delete` | mutation | `{}` | `POST /v1/machines/{id}/delete`; Apple VMs and Android or iOS devices on a matching runtime host; requires confirmed stop |
 | `park`, `restore`, `park-abort`, `restore-abort`, `delete-parked`, `abandon` | mutation | As today's cold-storage bodies | `/v1/machines/{id}/cold-storage/*`; persistent Apple Linux machines only ([cold storage](cold-storage.md)) |
@@ -674,13 +733,13 @@ baselines are host-level administrator actions
 
 Receipts are the existing lifecycle intents (`machine_power_offs`,
 `machine_deletions`) and cold-storage requests; a request UUID belongs to one
-operation forever, and reuse for another is 409 `request_conflict`.
+operation forever, and reuse for another is 409 `conflict`, as today.
 
 ### Mapping
 
 | Existing surface | Runtime | New operation | What the adapter normalizes |
 | --- | --- | --- | --- |
-| `POST /v1/machines/{id}/desired` | All owned machines | `lifecycle/start`, `lifecycle/stop` | Adds a UUID receipt |
+| `POST /v1/machines/{id}/desired` | All owned machines | `lifecycle/start`, `lifecycle/stop` | None; same handler, no receipt |
 | `POST /v1/machines/{id}/power-off`, `/delete` | See operations table | `lifecycle/power-off`, `lifecycle/delete` | Runtime gate moves from `requestIntent()` into the descriptor |
 | `/v1/machines/{id}/cold-storage/*` | Persistent Apple Linux | `lifecycle/park` and related | `delete` becomes `delete-parked` to avoid clashing with machine deletion |
 | Providers' `reconcile`, `stopForCleanup`, `removeOwnedStorage` | All | Host module lifecycle, not consumer routes | See [host modules](host-modules.md) |
@@ -701,9 +760,9 @@ export function parseTarget(segment: string): TargetRef;   // 400 invalid_reques
 export function formatTarget(target: TargetRef): string;   // canonical lowercase form
 
 // protocol/capabilities.ts
-export type CapabilityName =
-  | 'files' | 'terminal' | 'commands' | 'display' | 'input'
-  | 'accessibility' | 'apps' | 'network' | 'lifecycle';
+// CapabilityName is defined by stage 3 in protocol/host-module.ts and reused here,
+// so stage 3 does not depend on stage 4 types.
+import type { CapabilityName } from './host-module.ts';
 export interface CapabilityDescriptor<Operation extends string = string> {
   version: 1;
   ready: boolean;
@@ -729,7 +788,7 @@ export interface OperationReceipt<Result = unknown> {
   state: ReceiptState; updatedAt: string; result?: Result;
 }
 export interface ReceiptStore {
-  /** Stores intent before dispatch. Identical replay returns the stored receipt; changed intent throws request_conflict. */
+  /** Stores intent before dispatch. Identical replay returns the stored receipt; changed intent throws the ledger's conflict code. */
   admit(intent: OperationIntent): { created: boolean; receipt: OperationReceipt };
   /** First terminal state wins; later reports return the stored receipt. */
   settle(id: string, state: Exclude<ReceiptState, 'queued'>, result: unknown): OperationReceipt;
@@ -827,7 +886,7 @@ The suite checks, for every claimed operation:
 5. A failure injected after dispatch of a mutation yields `unknown`, never
    `failed`, and nothing replays it.
 6. Identical replay returns the stored receipt without a second effect;
-   changed intent under the same UUID is `request_conflict`.
+   changed intent under the same UUID returns the old handler's status and code.
 7. Stream capabilities: attach window, per-message reauthorization, message
    size limits and close semantics.
 
@@ -858,8 +917,11 @@ export changes in its description.
 - The unified routes, descriptor route and SDK calls are added in **0.10.0**.
 - Every old route keeps working as an **alias**: same method, path, request
   validation, status codes and a **byte-identical response body** to 0.9.0.
-  Aliases are served by the same adapter as the new route, so behavior cannot
-  drift; the alias layer translates the request and formats the old body.
+  An alias keeps its current handler and ledger. Where the new route reuses
+  that handler, the alias only translates the request and formats the old
+  body. Where the new route needs a stricter adapter than the old one (pinned
+  file access on Android, for example), the old route keeps its old
+  implementation unchanged rather than being moved onto the new adapter.
 - From 0.10.0 every aliased response adds two headers:
   `Deprecation: @<unix seconds of the 0.10.0 release>` (RFC 9745) and
   `Link: </v1/targets/{target}/...>; rel="successor-version"` naming the
@@ -919,9 +981,13 @@ option.
    sessions) behind one creation route (recommended), or converge every
    runtime on `steps`. Converging removes a mode but adds per-step host
    latency to runtimes that stream today.
-2. **Lifecycle `start`/`stop` receipts.** The new routes add a UUID where
-   `/desired` has none (recommended), so the alias and the new route differ in
-   request shape; the alias keeps its exact old body.
+2. **Lifecycle `start`/`stop` receipts.** Deferred (decided): version 1
+   reuses `/desired` unchanged. Adding UUID receipts needs a new durable
+   ledger and is a separate schema change.
 3. **Accessibility `tree` transport.** Move lease snapshots from a stream
    session to a queued receipt (recommended; the 6 MiB limit already fits), or
    keep the stream as the only lease path.
+4. **Uniform replies.** Version 1 keeps each ledger's statuses and conflict
+   codes (200 or 201; `conflict` or `idempotency_conflict`). A version 2
+   could return 201 for every new intent and one conflict code; that changes
+   observable behaviour and needs its own deprecation cycle.

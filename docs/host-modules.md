@@ -31,10 +31,15 @@ Proposed home: `coordination/src/protocol/host-module.ts` for the types (they
 are shared with conformance tests), with implementations under
 `coordination/src/providers/` or a module directory.
 
+This file depends on no stage 4 type. It defines the capability name union,
+which the [capability contracts](capability-contracts.md#shared-building-blocks)
+of stage 4 import from here.
+
 ```ts
-import type { CapabilityName } from './capabilities.ts';
-import type { FilesAdapter, TerminalAdapter, CommandsAdapter, DisplayAdapter, InputAdapter,
-  AccessibilityAdapter, AppsAdapter, NetworkAdapter, LifecycleAdapter } from './adapters.ts';
+/** The nine capability names. Stage 4 reuses this union; it does not redefine it. */
+export type CapabilityName =
+  | 'files' | 'terminal' | 'commands' | 'display' | 'input'
+  | 'accessibility' | 'apps' | 'network' | 'lifecycle';
 
 export type ModuleKind =
   | 'apple' | 'libvirt' | 'hyperv' | 'android' | 'ios'
@@ -83,12 +88,10 @@ export interface HostModule {
   /** Fence new work, release native resources, and report anything left uncertain. */
   close(): Promise<{ clean: boolean; pending: readonly string[] }>;
 
-  /** One adapter per capability listed above. A listed capability without an adapter is a startup error. */
-  adapters: {
-    files?: FilesAdapter; terminal?: TerminalAdapter; commands?: CommandsAdapter;
-    display?: DisplayAdapter; input?: InputAdapter; accessibility?: AccessibilityAdapter;
-    apps?: AppsAdapter; network?: NetworkAdapter; lifecycle?: LifecycleAdapter;
-  };
+  /** One adapter per capability listed above. A listed capability without an adapter is a startup error.
+   *  In stage 3 an entry is the module's existing Runtime members for that capability (opaque here);
+   *  stage 4 narrows each entry to its adapter interface in protocol/adapters.ts. */
+  adapters: Partial<Record<CapabilityName, object>>;
 }
 
 export interface ModuleFactory {

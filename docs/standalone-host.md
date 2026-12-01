@@ -96,16 +96,36 @@ The local API accepts only host-local credentials.
 | Property | Rule |
 | --- | --- |
 | Format | 32 random bytes as base64url (43 characters), matching the existing token pattern `^[A-Za-z0-9_-]{43,128}$` |
-| Creation | `canaverald local-api credential create --state DIR --name NAME --scope SCOPE... --output FILE`. The secret is written once to `FILE` with `privateOutput()` semantics: exclusive create, mode 0600, no link following, never overwriting. It is never printed, never accepted or emitted in argv or environment variables, and never logged |
-| Storage | The host stores only `{id, name, scopes, createdAt, revokedAt, hash}` in the credential store (mode 0600). `hash` is SHA-256 over `"canaveral-host-local:" + secret`, domain-separated like the Linux lease key hash (`"linux-lease:"`, `control/sessions.ts`), so a host-local secret can never match another credential's stored hash |
-| Scopes | `host:read` (inventory, modules, machine list, descriptors), `host:access` (capability operations and sessions on local machines), `host:write` (create, change and delete local machines). Scopes never grant anything outside this host's local API |
+| Creation | `canaverald local-api credential create --state DIR --owner OWNER --name NAME --scope SCOPE... --output FILE`. The secret is written once to `FILE` with `privateOutput()` semantics: exclusive create, mode 0600, no link following, never overwriting. It is never printed, never accepted or emitted in argv or environment variables, and never logged |
+| Storage | The host stores only `{id, owner, name, scopes, createdAt, revokedAt, hash}` in the credential store (mode 0600). `hash` is SHA-256 over `"canaveral-host-local:" + secret`, domain-separated like the Linux lease key hash (`"linux-lease:"`, `control/sessions.ts`), so a host-local secret can never match another credential's stored hash |
+| Scopes | `host:read` (inventory, modules, and the owner's machines and descriptors), `host:access` (capability operations and sessions on the owner's machines), `host:write` (create, change and delete the owner's machines). Every scope is bound to the credential's owner (see [local owners](#local-owners)). Scopes never grant anything outside this host's local API |
 | Rotation | Create a new credential, move clients to it, then revoke the old one. There is no in-place rotation, so a lost response cannot leave a client without a working secret |
-| Revocation | `canaverald local-api credential revoke ID --state DIR`, or `list` to see metadata. The host re-reads the store on every request, so revocation takes effect for the next request and ends open sessions at their next authorization check, as owner display and terminal sessions are rechecked today |
+| Revocation | `canaverald local-api credential revoke ID --state DIR`, or `list` to see metadata. The host checks the credential against the current store on every request and every relayed session message, and at least every 250 ms for each open session even when no message flows, the interval at which owner display and terminal sessions are rechecked today (`control/display-sessions.ts`, `control/sessions.ts`). A revoked credential's sessions end within that interval |
+| Updates | `create` and `revoke` are serialized by an exclusive lock file in the state directory. Each writes the whole store to a new private file, synchronizes it, renames it over the old one and synchronizes the directory, so a reader sees either the old or the new store, never a partial one. A command that cannot confirm the rename reports failure and changes nothing it cannot prove; `revoke` is safe to repeat |
 | Use | `Authorization: Bearer <secret>` on every request; comparison by hash with a timing-safe compare |
 
 Credential commands work on the state directory directly, so whoever can run
 them already has the host operator's filesystem authority; they need no
 running host.
+
+### Local owners
+
+An **owner** is a local name for whoever holds a set of credentials (for
+example one per user or per CI job), chosen at creation and matching
+`^[a-z0-9][a-z0-9-]{0,62}$`. Several credentials can share an owner; rotating
+a credential keeps the owner. Ownership follows the controller's
+`owns()` rule (`control/contracts.ts`), applied locally:
+
+- Each local machine records the owner of the credential that created it,
+  and never changes owner.
+- Every effect checks that the credential's owner equals the machine's owner:
+  at admission, again immediately before native dispatch, and on every
+  relayed session message. A machine of another owner is 404 `not_found`,
+  as a foreign machine is on the controller.
+- Listing returns only the caller's machines. Inventory and module status are
+  host-wide and need only `host:read`.
+- There is no local administrator scope in this stage; an operator acts on
+  another owner's machine by creating a credential for that owner.
 
 **Separate authority.** A host-local credential is refused by the controller,
 and the local API refuses every other credential: operator and admin tokens,
@@ -127,8 +147,8 @@ from the [error catalogue](error-codes.md).
 | `GET /v1/host` | `host:read` | `{id, version, mode: "standalone" \| "enrolled", modules: [{name, kind, state}]}`; `id` is the host's local identity, not a controller ID |
 | `GET /v1/host/inventory` | `host:read` | The same document `canaverald --inventory` prints: hardware, configured offers and runtime checks |
 | `GET /v1/host/modules` | `host:read` | Each [module](host-modules.md)'s `check()` result and declared capabilities |
-| `GET /v1/machines`, `GET /v1/machines/{id}` | `host:read` | Local machines only, with `origin: "local"` |
-| `POST /v1/machines` | `host:write` | Create a local machine from an installed template; the body is today's machine request (`validateMachineRequest()` in `control/machines.ts`) with a caller UUID; 201 new, 200 identical replay, 409 `request_conflict` |
+| `GET /v1/machines`, `GET /v1/machines/{id}` | `host:read` | The caller owner's local machines only, with `origin: "local"` |
+| `POST /v1/machines` | `host:write` | Create a local machine from an installed template; the body is today's machine request (`validateMachineRequest()` in `control/machines.ts`) with a caller UUID; 201 new, 200 identical replay, 409 `conflict` for a changed intent |
 | `GET /v1/targets/{target}/capabilities` | `host:read` | [Descriptor](capability-contracts.md#descriptors) for a local machine |
 | `/v1/targets/{target}/...` capability routes | `host:access`, `host:write` for lifecycle | As in [capability contracts](capability-contracts.md), for `machine:` targets that are local machines |
 
@@ -143,9 +163,10 @@ ID returns 404 on the local API; it is controlled through the controller only.
 
 | Concern | Rule |
 | --- | --- |
-| Ownership | Every machine on the host has exactly one origin, `local` or `controller`, recorded in host state when it is created or assigned and never changed. Local machines live in their own store (`<state>/local-machines.sqlite`) |
-| Identity | A controller assignment whose machine ID equals a local machine's ID is refused, and so is the reverse. Neither side adopts the other's machine, storage or receipts |
-| Capacity | The host keeps one capacity ledger for both. Each new local machine and each new assignment is admitted against the host's remaining capacity (`capacity` in the host configuration). A controller assignment that no longer fits is refused through the existing failed-assignment report, never overcommitted |
+| Origin | Every machine on the host has exactly one origin, `local` or `controller`, recorded in host state when it is created or assigned and never changed. Local machines live in their own tables in the host's state database, so origin, local owner and capacity reservation commit in one transaction |
+| Identity | A controller assignment whose machine ID equals a local machine's ID is refused, and so is the reverse. This matters because providers derive owned storage from the machine ID (for example `leaseStorage()` in `providers/ios.ts`). Neither side adopts the other's machine, storage or receipts |
+| Admission | Local creation and controller assignment share one admission path. Before any native dispatch, one write transaction checks the ID against both origins, records origin and owner, and reserves capacity against the host's remaining `capacity` (host configuration). Nothing reaches a module until that transaction commits. A controller assignment that no longer fits is refused through the existing failed-assignment report, never overcommitted |
+| Uncertain allocations | A reservation is released only when the module proves cleanup: confirmed stop and removal of owned storage, as providers already require today (`confirmExecutionStopped()`, `removeOwnedStorage()` in the `Runtime` interface of `host.ts`). An uncertain create, stop or delete keeps its reservation and its machine ID, is reported as unknown, and is never reused or adopted |
 | Controller view | The heartbeat gains an additive `localReservation: {cpu, memoryMiB, diskGiB}` field so placement can account for local work. A controller that ignores the field still cannot overcommit the host, because the host refuses at admission; it can only place work the host then refuses |
 | Duplication | The controller never sees local machines as its machines and never creates, moves or duplicates them. Lost-host rules stay as they are |
 | Enrolling later | A standalone host with local machines may enroll. Local machines stay local; there is no transfer of a local machine into controller ownership in this stage |
