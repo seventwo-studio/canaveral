@@ -1,10 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { object, ServiceError } from "../../errors.ts";
 import { exact } from "../../protocol/session-protocol.ts";
 import { uuid } from "../../protocol/transfers.ts";
-import { noLinks, present, privateDirectory, readRecord, saveRecord, StateLock, syncDirectory } from "../../runtime-process.ts";
+import { noLinks, present, privateDirectory, saveRecord, StateLock, syncDirectory } from "../../runtime-process.ts";
 
 export const scopes = ["host:read", "host:access", "host:write"] as const;
 export type Scope = typeof scopes[number];
@@ -47,14 +47,36 @@ function checkFile(path: string): void {
 function metadata({ hash: _hash, ...value }: Credential): Omit<Credential, "hash"> { return value; }
 
 export class LocalCredentials {
+  private cached?: { identity: string; rows: Credential[] };
   constructor(readonly state: string, readonly path = credentialPath(state)) {}
 
   private rows(): Credential[] {
     noLinks(this.path);
-    if (!present(this.path)) return [];
-    privateDirectory(dirname(this.path));
-    checkFile(this.path);
-    const { credentials } = readRecord(this.path, storeLimit);
+    if (!present(this.path)) { delete this.cached; return []; }
+    const parent = lstatSync(dirname(this.path));
+    if (!parent.isDirectory() || (process.getuid && (parent.uid !== process.getuid() || (parent.mode & 0o077)))) {
+      throw new ServiceError("The host-local credential store needs a private owned directory.", 409);
+    }
+    const fd = openSync(this.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd, { bigint: true });
+      if (!info.isFile() || info.nlink !== 1n || info.size > BigInt(storeLimit) ||
+          (process.getuid && (info.uid !== BigInt(process.getuid()) || (info.mode & 0o7777n) !== 0o600n))) {
+        throw new ServiceError("The host-local credential store must be a private owned regular file.", 409);
+      }
+      // Reopen the store at every authorization. Atomic replacement changes its
+      // inode and in-place changes invalidate the cache via nanosecond ctime.
+      const identity = `${info.dev}:${info.ino}:${info.ctimeNs}:${info.mtimeNs}:${info.size}`;
+      if (this.cached?.identity === identity) return this.cached.rows;
+      const data = readFileSync(fd);
+      if (data.length > storeLimit) throw new ServiceError("Host-local credential store exceeds its size limit.", 409);
+      const rows = this.decode(object(JSON.parse(data.toString("utf8"))).credentials);
+      this.cached = { identity, rows };
+      return rows;
+    } finally { closeSync(fd); }
+  }
+
+  private decode(credentials: unknown): Credential[] {
     if (!Array.isArray(credentials)) throw new ServiceError("Invalid local credential store.", 409);
     const ids = new Set<string>();
     return credentials.map(value => {
@@ -82,7 +104,7 @@ export class LocalCredentials {
     const lockPath = resolve(this.state, "local-api", "credentials.lock.sqlite");
     if (lockPath === this.path) throw new ServiceError("The credential store cannot be its lock file.", 400);
     const lock = new StateLock(lockPath);
-    try { return work(this.rows()); } finally { lock.close(); }
+    try { return work(structuredClone(this.rows())); } finally { lock.close(); }
   }
 
   create(owner: unknown, name: unknown, values: unknown, destination: string): Omit<Credential, "hash"> {
@@ -91,10 +113,11 @@ export class LocalCredentials {
     if (output === this.path) throw new ServiceError("The secret output cannot be the credential store.", 400);
     return this.update(rows => {
       noLinks(output);
-      const fd = openSync(output, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      const info = fstatSync(fd);
       const secret = randomBytes(32).toString("base64url");
       const row: Credential = { id: randomUUID(), ...principal, createdAt: new Date().toISOString(), revokedAt: null, hash: hash(secret).toString("hex") };
+      const fd = openSync(output, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      const info = fstatSync(fd);
+      let replacing = false;
       try {
         try {
           checkFile(output);
@@ -102,9 +125,16 @@ export class LocalCredentials {
           fsyncSync(fd);
         } finally { closeSync(fd); }
         syncDirectory(dirname(output));
+        replacing = true;
         this.save([...rows, row]);
       } catch (error) {
-        if (present(output)) {
+        let absent = !replacing;
+        if (replacing) {
+          // A directory sync can fail after the rename has committed. Keep
+          // the one-time output if the store's outcome cannot be proven.
+          try { absent = !this.rows().some(candidate => candidate.id === row.id); } catch { /* Preserve the output. */ }
+        }
+        if (absent && present(output)) {
           const current = lstatSync(output);
           if (current.dev === info.dev && current.ino === info.ino) unlinkSync(output);
         }

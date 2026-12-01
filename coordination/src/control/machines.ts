@@ -1,3 +1,4 @@
+import { validateMachineRequest as sharedMachineRequest } from "../protocol/local-api-machine.ts";
 import { readLocalReservation, recordLocalReservation } from "./local-reservations.ts";
 import { coldDiskReserved, coldFenced, coldInventory, coldMachine, coldOperation, initializeColdStorage, requireNotCold } from "./cold-ledger.ts";
 import { coldAssignment, coldHeartbeat } from "./cold-heartbeat.ts";
@@ -181,22 +182,7 @@ export function validateOffer(value: unknown): Json {
   if (result.provider === "native" && result.templates.length) failure("The native inference provider does not offer VMs.");
   return result;
 }
-export function validateMachineRequest(value: unknown): Json {
-  const input = object(value); fields(input, ["id", "name", "templateId", "resources", "templateRevision", "hostId", "arch", "blueprintId", "blueprintRevision"]);
-  const overrides = object(input.resources === undefined ? {} : input.resources); fields(overrides, [...resourceKeys]);
-  const result: Json = { id: machineIdentifier(input.id), name: text(input.name, "machine name"), resources: Object.fromEntries(Object.entries(overrides).map(([key, v]) => [key, integer(v, key)])) };
-  if (input.blueprintId !== undefined) {
-    if (input.templateId !== undefined || input.templateRevision !== undefined || input.arch !== undefined) failure("Choose either a pinned blueprint or an image source.");
-    result.blueprintId = machineIdentifier(input.blueprintId); result.blueprintRevision = text(input.blueprintRevision, "blueprint revision");
-  } else {
-    if (input.blueprintRevision !== undefined) failure("Blueprint revision requires a blueprint ID.");
-    result.templateId = text(input.templateId, "template id");
-  }
-  if ("templateRevision" in input) result.templateRevision = text(input.templateRevision, "template revision");
-  if (input.hostId != null) result.hostId = machineIdentifier(input.hostId);
-  if (input.arch != null) { if (!["arm64", "amd64"].includes(String(input.arch))) failure("Invalid architecture."); result.arch = input.arch; }
-  return result;
-}
+export function validateMachineRequest(value: unknown): Json { return sharedMachineRequest(value); }
 
 export function persistedOffer(value: unknown): Json | undefined {
   try { return validateOffer(JSON.parse(String(value))); }
