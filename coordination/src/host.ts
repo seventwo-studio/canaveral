@@ -782,14 +782,16 @@ export class HostRunner {
   private controllerCapabilityContext(machine: RecordValue, context: HostWorkContext, authorized = context.authorized): AdapterContext {
     const { image, folder } = this.context(machine), unchanged = this.assignmentUnchanged(machine);
     const fingerprint = assignmentFingerprint(machine), id = identifier(machine.id);
+    const lease = object(machine.lease ?? {}).id ?? null, warm = object(machine.warm ?? {}).id ?? null;
     return { machine, image, folder, signal: context.signal, authorized: () => {
-      if (!authorized() || !this.machineAuthorized(id) || !unchanged()) return false;
+      if (!authorized() || !this.machineAuthorized(id) || !unchanged() || warm !== null && lease === null) return false;
       const current = this.assignments.find(m => m.id === id);
-      if (current?.ownerId !== machine.ownerId || current?.warm) return false;
+      if (current?.ownerId !== machine.ownerId || (object(current?.warm ?? {}).id ?? null) !== warm) return false;
       try {
+        // An adopted warm device retains its hold identity beside its new lease.
         const receipt = readOwnedRecord(join(folder, "assignment.json"));
-        return receipt.fingerprint === fingerprint && receipt.origin !== "local" && receipt.warmId == null &&
-          (receipt.leaseId ?? null) === (object(machine.lease ?? {}).id ?? null);
+        return receipt.fingerprint === fingerprint && receipt.origin !== "local" &&
+          (receipt.warmId ?? null) === warm && (receipt.leaseId ?? null) === lease;
       } catch { return false; }
     } };
   }
