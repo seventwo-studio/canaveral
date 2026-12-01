@@ -11,6 +11,7 @@ import type { TunnelCommand } from './lease-tunnels.ts';
 /** Plain, cloneable requests only. Credentials never appear in events. */
 export interface HttpCommand {
   type: "http";
+  targetRoute?: import("./targets.ts").TargetRoute;
   method: string;
   path: string;
   query: string;

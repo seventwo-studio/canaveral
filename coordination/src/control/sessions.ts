@@ -1,3 +1,7 @@
+import { aliasHeaders } from "./target-aliases.ts";
+import { matchesSession, upgradeTargets } from "./targets.ts";
+import type { TargetRoute } from "./targets.ts";
+import { capabilityUnsupported } from "../protocol/capabilities/errors.ts";
 import { requireDomainAdmission, requireHostAdmission } from "./maintenance.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
@@ -40,10 +44,10 @@ export interface SessionView {
   state: string; createdAt: string; attachBefore: string; authorizationDeadline: string;
 }
 export type SessionCommand =
-  | { type: "sessions.attach"; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string; binding?: Binding }
+  | { type: "sessions.attach"; targetRoute?: TargetRoute; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string; binding?: Binding }
   | { type: "sessions.authorized"; sessionId: string; generation: string; ready?: boolean }
   | { type: "sessions.disconnect"; sessionId: string; generation: string };
-export interface SessionModule extends ControlModule { sessionCommand(command: SessionCommand): unknown }
+export interface SessionModule extends ControlModule { sessionCommand(command: SessionCommand): unknown; requireLeaseKey(id: string, token: string): void }
 function bindingOf(a: AssignmentRow): Binding { return { controllerId: a.controller, runnerId: a.runner, generation: a.generation, incarnationId: a.incarnation }; }
 function hash(token: string): string { return createHash("sha256").update("linux-lease:" + secret(token), "ascii").digest("hex"); }
 function matches(a: string, b: string): boolean { return a.length === b.length && timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex")); }
@@ -111,11 +115,12 @@ export class AccessSessions implements SessionModule {
     }
     db.prepare("UPDATE control_access_sessions SET state=?,deadline=? WHERE id=?").run(state, Number(l?.expires ?? row.deadline), row.id);
   }
-  private createLegacy(db: DatabaseSync, leaseId: string, token: string, id: string, request: string): { created: boolean; session: SessionView } {
+  private createLegacy(db: DatabaseSync, leaseId: string, token: string, id: string, request: string, route?: TargetRoute): { created: boolean; session: SessionView } {
     const l = legacySessionLease(db, leaseId, token), old = this.row(db, id), v = JSON.parse(request) as { member: string; capability: SessionCapability };
     if (old) {
       if (old.lease !== leaseId || old.ledger !== "legacy") throw new ServiceError("Unknown session.", 404);
       if (old.request !== request) throw new ServiceError("Session identity belongs to another request.", 409);
+      this.checkTarget(db, old, route);
       return { created: false, session: this.view(old) };
     }
     const now = this.store.clock();
@@ -124,6 +129,7 @@ export class AccessSessions implements SessionModule {
     if (!m) throw new ServiceError("Unknown environment member.", 404);
     requireHostAdmission(db, String(m.host));
     const image = JSON.parse(String(m.template)) as Record<string, unknown>;
+    if (route?.session === "transfer" && image.os === "android") throw capabilityUnsupported();
     if (!capabilities(image)[CAPABILITIES[v.capability]]) throw new ServiceError("Requested session capability is unsupported.", 409, { code: "capability_unsupported" });
     if (l.state !== "ready" || m.desired !== "running" || !leaseEligible(JSON.parse(String(m.host_offer)), image) || !legacyMachineReady(db, m, now))
       throw new ServiceError("Environment member is not ready for access.", 409, { code: "member_not_ready" });
@@ -187,13 +193,15 @@ export class AccessSessions implements SessionModule {
     }
   }
   private transaction<T>(fn: (db: DatabaseSync) => T): T { return this.store.transaction(db => { this.refresh(db); return fn(db); }); }
-  create(leaseId: string, token: string, value: unknown): { created: boolean; session: SessionView } {
+  create(leaseId: string, token: string, value: unknown, route?: TargetRoute): { created: boolean; session: SessionView } {
     const v = exact(value, ["id", "member", "capability"]), id = identifier(v.id), lease = identifier(leaseId);
     if (typeof v.member !== "string" || typeof v.capability !== "string" || !Object.hasOwn(CAPABILITIES, v.capability)) throw new ServiceError("Session requires an explicit member and supported capability.", 400);
+    if (!matchesSession(route?.session, v.capability as SessionCapability)) throw new ServiceError("Invalid transfer direction.", 400);
     const request = JSON.stringify({ id, member: v.member, capability: v.capability });
     return this.transaction(db => {
-      if (this.isLegacy(db, lease)) return this.createLegacy(db, lease, token, id, request);
+      if (this.isLegacy(db, lease)) return this.createLegacy(db, lease, token, id, request, route);
       const l = this.authenticate(db, lease, token), old = this.row(db, id);
+      if (route?.session === "transfer") throw capabilityUnsupported();
       if (old) {
         if (old.lease !== lease || old.ledger !== "linux") throw new ServiceError("Unknown session.", 404);
         if (old.request !== request) throw new ServiceError("Session identity belongs to another request.", 409);
@@ -211,12 +219,25 @@ export class AccessSessions implements SessionModule {
       return { created: true, session: this.view(this.row(db, id)!) };
     });
   }
-  inspect(leaseId: string, sessionId: string, token: string, close = false): SessionView {
+  requireLeaseKey(id: string, token: string): void {
+    this.store.transaction(db => { this.authenticate(db, id, token); });
+  }
+  private checkTarget(db: DatabaseSync, row: SessionRow, route?: TargetRoute): void {
+    if (route?.target.kind !== "lease") return;
+    const session = this.view(row);
+    if (session.member !== route.target.member || !matchesSession(route.session, session.capability))
+      throw new ServiceError("Unknown session.", 404);
+    if (route.session === "transfer" && row.ledger === "legacy" &&
+        db.prepare("SELECT json_extract(template,'$.os') AS os FROM machines WHERE id=?").get(row.machine)?.os === "android")
+      throw capabilityUnsupported();
+  }
+  inspect(leaseId: string, sessionId: string, token: string, close = false, route?: TargetRoute): SessionView {
     return this.transaction(db => {
       if (this.isLegacy(db, identifier(leaseId))) legacySessionLease(db, identifier(leaseId), token);
       else this.authenticate(db, leaseId, token);
       const row = this.row(db, identifier(sessionId));
       if (!row || row.lease !== identifier(leaseId)) throw new ServiceError("Unknown session.", 404);
+      this.checkTarget(db, row, route);
       if (close && LIVE.includes(row.state)) { db.prepare("UPDATE control_access_sessions SET state='closed' WHERE id=?").run(row.id); row.state = "closed"; }
       return this.view(row);
     });
@@ -247,6 +268,7 @@ export class AccessSessions implements SessionModule {
         }
       } else throw new ServiceError("Invalid session peer.", 400);
       if (!row || row[command.side === "host" ? "host" : "lease"] !== owner) throw new ServiceError("Unknown session.", 404);
+      this.checkTarget(db, row, command.targetRoute);
       if (row.generation !== generation) throw new ServiceError("Session generation changed.", 409);
       if (command.side === "host" && row.ledger === "linux" && (command.binding!.controllerId !== row.controller || command.binding!.generation !== row.runner_generation || command.binding!.incarnationId !== row.incarnation)) throw new ServiceError("Session assignment binding differs.", 403);
       if (!LIVE.includes(row.state)) throw new ServiceError("Session has ended. Negotiate a new session identity.", 410);
@@ -272,9 +294,9 @@ export class AccessSessions implements SessionModule {
     }
     if (p[1] !== "leases" || p[3] !== "sessions" || !p[2]) return undefined;
     // These routes use the stronger lease-key role; an account principal or admin is insufficient.
-    if (p.length === 4 && req.method === "POST") { const result = this.create(p[2], req.token, req.body); return { status: result.created ? 201 : 200, body: result.session }; }
-    if (p.length === 5 && p[4] && req.method === "GET") return { body: this.inspect(p[2], p[4], req.token) };
-    if (p.length === 6 && p[4] && p[5] === "close" && req.method === "POST") { exact(req.body, []); return { body: this.inspect(p[2], p[4], req.token, true) }; }
+    if (p.length === 4 && req.method === "POST") { const result = this.create(p[2], req.token, req.body, req.targetRoute); return { status: result.created ? 201 : 200, body: result.session }; }
+    if (p.length === 5 && p[4] && req.method === "GET") return { body: this.inspect(p[2], p[4], req.token, false, req.targetRoute) };
+    if (p.length === 6 && p[4] && p[5] === "close" && req.method === "POST") { exact(req.body, []); return { body: this.inspect(p[2], p[4], req.token, true, req.targetRoute) }; }
     return undefined;
   }
 }
@@ -324,6 +346,8 @@ function upgradeRequest(req: IncomingMessage, family?: SessionFamily): { key: st
   if (typeof key !== "string" || !/^[A-Za-z0-9+/]{22}==$/.test(key) || Buffer.from(key, "base64").toString("base64") !== key || !authorization?.startsWith("Bearer ")) throw new ServiceError("Invalid session WebSocket credentials or key.", 400);
   const side: SessionSide = p[2] === "hosts" ? "host" : "consumer";
   const command: AttachCommand = { type: family ? `${FAMILIES[family].segment}.attach` : 'sessions.attach', sessionId: identifier(p[5]), generation: identifier(p[6]), side, ownerId: identifier(p[3]), token: authorization.slice(7) };
+  const targetRoute = upgradeTargets.get(req);
+  if (targetRoute && command.type !== "terminal-sessions.attach" && command.type !== "display-sessions.attach") command.targetRoute = targetRoute;
   const controller = h["x-canaveral-controller-id"], generation = h["x-canaveral-runner-generation"], incarnation = h["x-canaveral-incarnation-id"];
   if (side === "host" && [controller, generation, incarnation].some(x => x !== undefined)) {
     if (command.type !== 'sessions.attach') throw new ServiceError('Owner session host binding headers are unsupported.', 400);
@@ -461,7 +485,9 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         const currentPair = pair;
         socket.once("close", () => disconnect(currentPair));
         const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-        await peer.write(Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: " + SESSION_PROTOCOL + "\r\n\r\n"));
+        const headers = !upgradeTargets.has(req) && aliasHeaders(req.url!, "UPGRADE", {}, view);
+        const alias = headers ? `Deprecation: ${headers.Deprecation}\r\nLink: ${headers.Link}\r\n` : "";
+        await peer.write(Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: " + SESSION_PROTOCOL + "\r\n" + alias + "\r\n"));
         upgraded = true;
         if (head.length) socket.unshift(head);
         // Each handle may reach this while the other handshake is in flight. The second stored

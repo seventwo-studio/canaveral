@@ -1,4 +1,5 @@
 import { coldFenced, requireNotCold } from "./cold-ledger.ts";
+import { rejectTargetOperation } from "./targets.ts";
 import { requireHostAdmission } from "./maintenance.ts";
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -141,14 +142,17 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       const principal = requireScope(req, "access");
       if (read) {
         const row = db.prepare("SELECT * FROM device_operations WHERE id=?").get(uuid(parts[1])) as unknown as OperationRow | undefined;
-        if (!row) throw new ServiceError("Unknown device operation.", 404);
+        if (!row || req.targetRoute?.target.kind === "machine" && row.machine !== req.targetRoute.target.machineId) throw new ServiceError("Unknown device operation.", 404);
         machine(db, row.machine, principal);
+        if (req.targetRoute && tableExists(db, "consumer_operations") &&
+            db.prepare("SELECT 1 FROM consumer_operations WHERE id=?").get(row.id)) throw new ServiceError("Unknown device operation.", 404);
         return { body: withResolution(db, row) };
       }
       const request = operationRequest(req.body), mid = uuid(parts[1]);
       const old = db.prepare("SELECT * FROM device_operations WHERE id=?").get(request.id) as unknown as OperationRow | undefined;
       if (old) {
-        machine(db, old.machine, principal);
+        const original = machine(db, old.machine, principal);
+        if (req.targetRoute && old.machine === mid) rejectTargetOperation(object(JSON.parse(original.template)), request.action, false, request.arguments);
         if (old.machine !== mid || canonical(JSON.parse(old.request)) !== canonical(request)) throw new ServiceError("Request identity already belongs to another device operation.");
         return { body: receipt(old) };
       }
@@ -157,7 +161,9 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       requireNotPooled(db, mid);
       if (pendingBaselineSave(db, mid)) throw new ServiceError("This device's disk state is being saved as a baseline.", 409);
       requireHostAdmission(db, row.host);
-      platformArguments(object(JSON.parse(row.template)), request);
+      const image = object(JSON.parse(row.template));
+      if (req.targetRoute) rejectTargetOperation(image, request.action, false, request.arguments);
+      platformArguments(image, request);
       if (request.action === 'install-uploaded') validateUploadedArtifact(db, mid, request.arguments.artifact);
       if (request.action === 'inspect-install') validateInspectionTarget(db, mid, request.arguments);
       const now = store.clock();

@@ -888,3 +888,69 @@ test("a preview whose submission the controller refuses fails at once instead of
   await delay(1500);
   assert.equal(q.cancels, 1);
 });
+
+test("unified workspace command, PTY and transfer routes preserve each identity ledger", async t => {
+  const { f, app, lease, credential, runner, poll, report } = await workspaceReady(t);
+  const old = `/v1/leases/${lease.id}`, target = `/v1/targets/lease:${lease.id}:primary`;
+  const compare = (a: Reply, b: Reply, status: number) => {
+    assert.equal(a.status, status, JSON.stringify(a.body));
+    assert.equal(b.status, status, JSON.stringify(b.body));
+    const { requestId: _old, ...original } = a.body, { requestId: _unified, ...unified } = b.body;
+    assert.deepEqual(unified, original);
+  };
+  const id = randomUUID(), argv = ["pwd"], command = { id, argv };
+  const legacyCommand = { id, member: "primary", action: "shell", arguments: { argv } };
+  const transfer = { id: randomUUID(), direction: "download", path: "file" };
+  const session = { id: randomUUID() };
+  const routes = [
+    { before: "operations", after: "commands/run", oldBody: legacyCommand, newBody: command, appStatus: 401 },
+    { before: "transfers", after: "files/transfers", oldBody: { ...transfer, member: "primary" }, newBody: transfer, appStatus: 403 },
+    { before: "sessions", after: "terminal/sessions", oldBody: { ...session, member: "primary", capability: "pty" }, newBody: session, appStatus: 403 },
+  ];
+  for (const { before, after, oldBody, newBody, appStatus } of routes) {
+    for (const [token, expected] of [[app.credential, appStatus], [key(), 401], [runner.credential, before === "transfers" ? 403 : 401]] as const) {
+      compare(await f.post(`${old}/${before}`, oldBody, token), await f.post(`${target}/${after}`, newBody, token), expected);
+    }
+    const absent = randomUUID();
+    compare(await f.post(`${old.replace(lease.id, absent)}/${before}`, oldBody, credential),
+      await f.post(`${target.replace(lease.id, absent)}/${after}`, newBody, credential), before === "transfers" ? 404 : 401);
+    const created = await f.post(`${target}/${after}`, newBody, credential);
+    if (before === "sessions") {
+      // Workspace reports currently exceed the legacy PTY readiness tuple length.
+      compare(await f.post(`${old}/${before}`, oldBody, credential), created, 409);
+      assert.equal(created.body.code, "member_not_ready");
+    } else {
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      compare(await f.post(`${old}/${before}`, oldBody, credential), await f.post(`${target}/${after}`, newBody, credential), 200);
+    }
+  }
+  compare(await f.get(`${old}/operations/${id}`, credential), await f.get(`${target}/operations/${id}`, credential), 200);
+  const conflict = await f.post(`${target}/commands/run`, { id, argv: ["id"] }, credential);
+  assert.deepEqual([conflict.status, conflict.body.code], [409, "conflict"]);
+  const transferConflict = await f.post(`${target}/files/transfers`, { ...transfer, path: "other" }, credential);
+  assert.deepEqual([transferConflict.status, transferConflict.body.code], [409, "idempotency_conflict"]);
+  const step = { step: 1, request: { action: "beginDownload", path: "file" } };
+  const before = `${old}/transfers/${transfer.id}/steps`, after = `${target}/files/transfers/${transfer.id}/steps`;
+  assert.equal((await f.post(after, step, credential)).status, 202);
+  compare(await f.post(before, step, credential), await f.post(after, step, credential), 202);
+  await f.ok(poll());
+  await f.ok(report(transfer.id, 1, { state: "reading", offset: 0, bytes: 1 }));
+  compare(await f.post(before, step, credential), await f.post(after, step, credential), 200);
+  compare(await f.get(before + "/1", credential), await f.get(after + "/1", credential), 200);
+  const wrongMember = target.replace(":primary", ":other");
+  assert.equal((await f.get(`${wrongMember}/files/transfers/${transfer.id}`, credential)).status, 404);
+
+  const descriptor = await f.get(target + "/capabilities", app.credential);
+  assert.equal(descriptor.status, 200, JSON.stringify(descriptor.body));
+  assert.deepEqual(Object.keys(descriptor.body.capabilities as Body).sort(), ["commands", "files", "terminal"]);
+  assert.equal(((descriptor.body.capabilities as Body).terminal as Body).ready, false);
+  assert.deepEqual((await f.post(target + "/display/screenshot", { id: randomUUID() }, credential)).body.code, "capability_unsupported");
+
+  const legacy = await ready(t);
+  const legacySession = `/v1/leases/${legacy.lease.id}/sessions`;
+  const unifiedSession = `/v1/targets/lease:${legacy.lease.id}:primary/terminal/sessions`;
+  assert.equal((await legacy.f.post(unifiedSession, session, legacy.credential)).status, 201);
+  compare(await legacy.f.post(legacySession, { ...session, member: "primary", capability: "pty" }, legacy.credential),
+    await legacy.f.post(unifiedSession, session, legacy.credential), 200);
+  assert.equal((await legacy.f.get(unifiedSession.replace(":primary", ":other") + "/" + session.id, legacy.credential)).status, 404);
+});

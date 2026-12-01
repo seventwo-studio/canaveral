@@ -1,3 +1,4 @@
+import { aliasHeaders } from "./target-aliases.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -6,6 +7,7 @@ import { object, ServiceError } from "../errors.ts";
 import { createIdentityHandler, limitServer } from "../http.ts";
 import type { IdentityClient } from "../identity-client.ts";
 import type { ControlClient, HttpCommand, RequestRead } from "./client.ts";
+import { targetPath, targetUpgrade, translateTarget, upgradeTargets } from "./targets.ts";
 import { createEventStream } from "./event-stream.ts";
 import type { StreamRequester } from "./event-stream.ts";
 
@@ -65,7 +67,8 @@ export function requestTarget(request: IncomingMessage): { path: string; query: 
     throw new ServiceError("Invalid controller request target.", 400);
   }
   let decoded: string;
-  try { decoded = decodeURIComponent(route); } catch { throw new ServiceError("Invalid controller request target.", 400); }
+  // The capability target segment has its own decoder and grammar.
+  try { decoded = decodeURIComponent(route.replace(/^\/v1\/targets\/[^/]+/, "/v1/targets/_")); } catch { throw new ServiceError("Invalid controller request target.", 400); }
   if (decoded.split("/").some(part => part === "." || part === "..") || /[\u0000-\u0020\u007f]/.test(decoded)) {
     throw new ServiceError("Invalid controller request target.", 400);
   }
@@ -219,9 +222,12 @@ export function createControllerHandler(control: Requester, identities: Identity
         // reading that envelope; the module rechecks again in its transaction.
         await control.authorizeHost(target.path.split("/")[3]!, target.token);
       }
-      const body = request.method === "POST" ? await readBody(request, target.path) : {};
+      const parsed = targetPath(target.path);
+      const isTransfer = parsed?.target.kind === "lease" && parsed.segments[0] === "files" && parsed.segments[1] === "transfers";
+      const body = request.method === "POST" ? await readBody(request, target.path, isTransfer ? 131072 : undefined) : {};
+      const translated = parsed && translateTarget(parsed, request.method, body, target.path);
       if (response.destroyed) return;
-      bodies.set(request, body);
+      bodies.set(request, translated?.body ?? body);
       // `wait` belongs to this front end: the control worker answers within its own deadline and never holds a read.
       const held = request.method === "GET" && target.query.has("wait") && read ? /^\/v1\/requests\/([^/]+)$/.exec(target.path) : null;
       if (held && read) {
@@ -251,17 +257,38 @@ export function createControllerHandler(control: Requester, identities: Identity
         }
         respond(response, view); return;
       }
-      const command: HttpCommand = { type: "http", method: request.method, path: target.path, query: target.query.toString(), token: target.token, body };
+      const command: HttpCommand = { type: "http", method: request.method, path: translated?.path ?? target.path,
+        query: target.query.toString(), token: target.token, body: translated?.body ?? body,
+        ...(translated ? { targetRoute: translated.route } : {}) };
       const dispatch = command.method === 'POST' && /^\/v1\/hosts\/[^/]+\/video-sessions\/([^/]+)\/dispatch$/.exec(command.path);
       const stillOpen = dispatch && typeof body.generation === 'string' && captureDispatchGuard?.(dispatch[1]!, body.generation);
+      const markAlias = (value?: unknown) => {
+        if (translated || response.headersSent || response.destroyed) return;
+        const headers = aliasHeaders(target.path, request.method!, body, value);
+        if (headers) for (const [name, content] of Object.entries(headers)) response.setHeader(name, content);
+      };
+      markAlias();
       dispatched = true;
       const result = await control.request(command);
       if (dispatch && result && (!stillOpen || !stillOpen())) throw new ServiceError('Capture peers ended before dispatch.', 410);
       if (response.destroyed) return;
+      if (result !== undefined) markAlias(result.body);
       if (result === undefined) {
         if (/^\/v1\/(?:auth(?:\/|$)|users(?:\/|$)|admin\/tokens(?:\/|$))/.test(target.path)) throw new ServiceError("Unknown endpoint.", 404);
         // Identity-owned releases, runner receipts and policy changes wake the sole queue owner.
         response.once("finish", () => { if (request.method === "POST") void control.wakeRequests?.().catch(() => {}); });
+        if (translated) {
+          const scoped = translated.route.target;
+          const transfer = scoped.kind === "lease" && scoped.member !== "primary"
+            && /^\/v1\/leases\/[^/]+\/transfers\/([^/]+)/.exec(translated.path);
+          if (transfer && scoped.kind === "lease") {
+            await identities.request({ type: "leases.transfer", token: target.token, id: scoped.leaseId, transferId: transfer[1]! });
+            throw new ServiceError("Unknown transfer.", 404, { code: "not_found" });
+          }
+          if (translated.path === target.path) throw new ServiceError("Unknown endpoint.", 404);
+          const queryAt = request.url?.indexOf("?") ?? -1;
+          request.url = translated.path + (queryAt === -1 ? "" : request.url!.slice(queryAt));
+        }
         identity(request, response);
       } else if (result.contentType !== undefined && typeof result.body === "string") respondText(response, result.body, result.contentType, result.status);
       else respond(response, result.body, result.status);
@@ -290,8 +317,11 @@ export function createControllerUpgradeHandler(upgrade: UpgradeHandler): Upgrade
     const requestId = randomUUID();
     try {
       const target = requestTarget(request);
+      const parsed = targetPath(target.path);
+      const translated = parsed && targetUpgrade(parsed);
+      const path = translated?.path ?? target.path;
       if (pending >= 64) throw new ServiceError("Session admission is busy.", 429, { retryable: false });
-      if (request.method !== "GET" || request.httpVersion !== "1.1" || !/^(?:\/v1\/(?:leases|hosts)\/[^/]+\/sessions\/[^/]+\/[^/]+|\/v1\/(?:machines|hosts)\/[^/]+\/(?:video|display|terminal)-sessions\/[^/]+\/[^/]+|\/v1\/leases\/[^/]+\/video-sessions\/[^/]+\/[^/]+|\/v1\/(?:machines|hosts|leases)\/[^/]+\/live-views\/[^/]+\/[^/]+|\/v1\/(?:leases|hosts)\/[^/]+\/tunnels\/[^/]+\/[^/]+)$/.test(target.path) ||
+      if (request.method !== "GET" || request.httpVersion !== "1.1" || !/^(?:\/v1\/(?:leases|hosts)\/[^/]+\/sessions\/[^/]+\/[^/]+|\/v1\/(?:machines|hosts)\/[^/]+\/(?:video|display|terminal)-sessions\/[^/]+\/[^/]+|\/v1\/leases\/[^/]+\/video-sessions\/[^/]+\/[^/]+|\/v1\/(?:machines|hosts|leases)\/[^/]+\/live-views\/[^/]+\/[^/]+|\/v1\/(?:leases|hosts)\/[^/]+\/tunnels\/[^/]+\/[^/]+)$/.test(path) ||
           target.query.size !== 0 || request.url?.includes("?") || request.headers["content-length"] !== undefined ||
           request.headers["transfer-encoding"] !== undefined || request.headers.expect !== undefined || request.headers.trailer !== undefined ||
           countHeader(request, "upgrade") !== 1 || request.headers.upgrade?.toLowerCase() !== "websocket" ||
@@ -303,6 +333,10 @@ export function createControllerUpgradeHandler(upgrade: UpgradeHandler): Upgrade
           !request.headers["sec-websocket-protocol"].split(",").some(value => value.trim() === "canaveral-session-v1") ||
           request.headers["sec-websocket-extensions"] !== undefined) {
         throw new ServiceError("Invalid session WebSocket upgrade.", 400);
+      }
+      if (translated) {
+        request.url = path;
+        upgradeTargets.set(request, translated.route);
       }
       pending++;
       let released = false;

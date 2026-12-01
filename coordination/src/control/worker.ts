@@ -25,6 +25,7 @@ import { createBaselinesModule } from "./baselines.ts";
 import { createModule as updatesModule } from "./updates.ts";
 import { createModule as upkeepModule } from "./upkeep.ts";
 import { requireHostAdmission, hostAdmissionClosed } from "./maintenance.ts";
+import { createTargetModule } from "./target-descriptors.ts";
 import { Observability } from "./observability.ts";
 import { installObservability, observabilitySettings } from "../observability.ts";
 import { requireAdmin } from "./contracts.ts";
@@ -74,7 +75,7 @@ modules.push(updatesModule(store, options));
 // Runtime, storage and idle upkeep; registers its heartbeat hooks before the first request.
 modules.push(upkeepModule(store, options));
 const observability = new Observability(store, options, leases.applications);
-modules.unshift(observability);
+modules.unshift(observability, createTargetModule(store, machines, leases, sessions));
 // Every module above has created and migrated its tables; capture can now name their columns.
 observability.installCapture();
 observability.start();
@@ -149,6 +150,7 @@ async function dispatch(command: ControlCommand): Promise<unknown> {
   const request: ControlRequest = {
     method: command.method, path: command.path, parts: command.path.split("/").filter(Boolean),
     query: new URLSearchParams(command.query), body: command.body, token: command.token,
+    ...(command.targetRoute ? { targetRoute: command.targetRoute } : {}),
     principal: () => principal(command.token),
   };
   for (const module of modules) {
