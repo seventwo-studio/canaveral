@@ -22,7 +22,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }, dispatch: (c
     if (command.type === "applications.create") return { id: (command.body as { id: string }).id };
     return { consumers: [] };
   } } as unknown as IdentityClient;
-  const server = createControllerServer({ async authorizeHost() {}, async request(command) { controls.push(command); return await dispatch(command); } }, identities);
+  const server = createControllerServer({ async authorizeHost() {}, async usesStepTransfers() { return false; }, async request(command) { controls.push(command); return await dispatch(command); } }, identities);
   t.after(async () => { await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }); });
   server.listen(0, "127.0.0.1"); await once(server, "listening");
   const port = (server.address() as AddressInfo).port;
