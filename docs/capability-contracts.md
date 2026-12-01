@@ -929,6 +929,24 @@ Each PR adds the unified routes and SDK calls for its capabilities, turns the
 old routes into aliases with deprecation headers, and lists its wire and
 export changes in its description.
 
+## Wire changes
+
+The host heartbeat offer can carry `capabilityAdapters`, a bounded array
+keyed by installed template ID, revision and architecture. Each entry describes
+the machine surface and can separately describe an explicitly offered lease
+template. Claims do not convey target identity, permission or readiness.
+The controller intersects host-side operations with its own template and
+admission rules. Android pinned listing requires a positive helper binding.
+
+Heartbeat device jobs may carry `capabilityDispatch` containing
+`provenance: "unified"` and, for lease jobs, the admitted member. Absent or
+legacy provenance keeps legacy execution. Admission stores the unified marker
+in the existing free-form result column while the operation is queued. Public
+queued receipts omit that metadata. A terminal result replaces it. Drain these
+jobs before rolling back the controller binary. Older controllers ignore
+unknown offer fields and older hosts omit the offer, preserving legacy
+descriptors and dispatch.
+
 ## Compatibility
 
 - The unified routes, descriptor route and SDK calls are added in **0.10.0**.

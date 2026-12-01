@@ -34,7 +34,9 @@ export const LEASE_ISOLATION_ARGUMENTS: readonly string[] = ["-feature", "-WiFiP
 /** The guest's alias for the host loopback under user-mode networking. */
 export const GUEST_HOST_ALIAS = "10.0.2.2";
 export function quote(value: string): string { return "'" + value.replaceAll("'", "'\"'\"'") + "'"; }
-export interface TransferHelper { data: Buffer; sha256: string }
+type PinnedCommand = "upload-pinned" | "list-pinned";
+export interface TransferHelper { data: Buffer; sha256: string; pinnedCommands: readonly PinnedCommand[] }
+const pinnedCommands: readonly PinnedCommand[] = ["upload-pinned", "list-pinned"];
 export function loadHelper(config: RecordValue, image: RecordValue): TransferHelper {
   try {
     const manifestPath = text(config.transferHelperManifest, "transfer helper manifest");
@@ -51,7 +53,13 @@ export function loadHelper(config: RecordValue, image: RecordValue): TransferHel
     const data = readRegular(path.join(path.dirname(manifestPath), artifact.file as string), 16 * 1048576);
     const sha256 = createHash("sha256").update(data).digest("hex");
     if (data.length !== artifact.bytes || sha256 !== artifact.sha256 || !data.subarray(0, 6).equals(Buffer.from("7f454c460201", "hex")) || data.readUInt16LE(16) !== 3 || data.readUInt16LE(18) !== machine || data.includes(Buffer.from("CANAVERAL_TRANSFER_TEST_FAIL"))) throw new Error("invalid helper binary");
-    return { data, sha256 };
+    const commands = artifact.commands;
+    if (commands !== undefined && (!Array.isArray(commands) || commands.length > pinnedCommands.length ||
+        new Set(commands).size !== commands.length || commands.some(command => !pinnedCommands.includes(command)))) {
+      throw new Error("invalid pinned helper commands");
+    }
+    return { data, sha256, pinnedCommands: commands === undefined
+      ? pinnedCommands.filter(command => data.includes(Buffer.from(command + "\0"))) : commands as PinnedCommand[] };
   } catch { throw new ServiceError("Android transfer helper manifest, architecture, API level or checksum validation failed.", 400, { code: "transfer_helper_invalid" }); }
 }
 function guestPath(value: unknown, app: unknown): string {
@@ -983,10 +991,25 @@ export class AndroidProvider extends MobileProvider {
     if (this.config.transferHelperManifest == null) unsupported("Android durable uploads require a configured native transfer helper.");
     loadHelper(this.config, image);
   }
-  private hasPinnedHelper(image: RecordValue, command: "upload-pinned" | "list-pinned"): boolean {
-    if (!this.transport?.pipe || this.config.transferHelperManifest == null) return false;
-    try { return loadHelper(this.config, image).data.includes(Buffer.from(command + "\0")); }
-    catch { return false; }
+  private readonly verifiedPinnedHelpers = new Map<string, { identity: string; commands: readonly PinnedCommand[] }>();
+  private hasPinnedHelper(image: RecordValue, command: PinnedCommand): boolean {
+    const manifest = this.config.transferHelperManifest, arch = image.arch;
+    if (!this.transport?.pipe || typeof manifest !== "string" || (arch !== "arm64" && arch !== "amd64")) return false;
+    try {
+      const artifact = path.join(path.dirname(manifest), "canaveral-transfer-" + arch);
+      const identities = [manifest, artifact].map(file => {
+        noLinks(file);
+        const stat = fs.lstatSync(file, { bigint: true });
+        return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(":");
+      });
+      const identity = [...identities, manifest, String(object(image.device).systemImage)].join("\0");
+      let cached = this.verifiedPinnedHelpers.get(arch);
+      if (cached?.identity !== identity) {
+        cached = { identity, commands: loadHelper(this.config, image).pinnedCommands };
+        this.verifiedPinnedHelpers.set(arch, cached);
+      }
+      return cached.commands.includes(command);
+    } catch { return false; }
   }
   hasPinnedUpload(image: RecordValue): boolean { return this.hasPinnedHelper(image, "upload-pinned"); }
   hasPinnedList(image: RecordValue): boolean { return this.hasPinnedHelper(image, "list-pinned"); }
@@ -1032,7 +1055,7 @@ export class AndroidProvider extends MobileProvider {
     await authorized(check);
     if (!this.transport?.pipe || this.config.transferHelperManifest == null) unsupported("Pinned Android listings require a transfer helper.");
     const helper = loadHelper(this.config, image);
-    if (!helper.data.includes(Buffer.from("list-pinned\0"))) unsupported("The Android helper does not support pinned listings.");
+    if (!helper.pinnedCommands.includes("list-pinned")) unsupported("The Android helper does not support pinned listings.");
     return this.withTransferHelper(machine, image, folder, helper, check, async launch => {
       const pipe = await launch(`list-pinned ${quote(target)}`);
       const chunks: Uint8Array[] = [];
@@ -1072,7 +1095,7 @@ export class AndroidProvider extends MobileProvider {
       return this.legacyUpload(machine, image, destination, reader, size, check);
     }
     const helper = loadHelper(this.config, image);
-    if (pinnedOnly && !helper.data.includes(Buffer.from("upload-pinned\0"))) unsupported("The Android helper does not support pinned uploads.");
+    if (pinnedOnly && !helper.pinnedCommands.includes("upload-pinned")) unsupported("The Android helper does not support pinned uploads.");
     let commitAttempted = false;
     try {
       await this.withTransferHelper(machine, image, folder, helper, check, async (launch, recheck, id) => {
