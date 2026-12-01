@@ -36,9 +36,9 @@ async function fixture(t: TestContext) {
   const controller = await startController({ statePath, adminTokenFile, enrollmentTokenFile, controllerId: randomUUID(), listen: { host: "127.0.0.1", port: 0 } });
   t.after(async () => { await controller.close(); rmSync(dir, { recursive: true, force: true }); });
   const port = controller.address.port, store = new SqliteStore(statePath);
-  const api = async (method: string, route: string, token: string, body?: Body): Promise<Reply> => {
+  const api = async (method: string, route: string, token: string, body?: Body | string): Promise<Reply> => {
     const response = await fetch(`http://127.0.0.1:${port}${route}`, { method, headers: { Authorization: `Bearer ${token}`,
-      ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }) });
     const text = await response.text();
     return { status: response.status, text, body: JSON.parse(text) as Body };
   };
@@ -59,13 +59,13 @@ async function fixture(t: TestContext) {
     templates: [],
     limits: { resources: { cpu: 16, memoryMiB: 16384, diskGiB: 128 }, activeLeases: 8, defaultTTLSeconds: 60,
       maxTTLSeconds: 600, maxLifetimeSeconds: 600, provisioningTimeoutSeconds: 120, tunnelsPerLease: 2 } });
-  async function seed(image: Image, leased = false) {
+  async function seed(image: Image, leased = false, secondary?: string) {
     const host = randomUUID(), hostToken = key(), machine = randomUUID(), lease = randomUUID(), leaseToken = key();
     const provider = image.os === "linux" ? "apple" : image.os;
     const enrolled = await api("POST", "/v1/hosts/enroll", enrollment, { id: host, credential: hostToken, offer: {
       name: "target fixture", provider, capacity: { cpu: 16, memoryMiB: 16384, diskGiB: 128 }, templates: [image],
       ...(image.os === "android" ? { remoteTerminal: ["android"], mobileDisplay: ["android"] } : {}),
-      ...(leased ? { leaseProtocol: 1, leaseImages: [{ id: image.id, revision: image.revision, arch: image.arch, runtime: provider }],
+      ...(leased ? { leaseProtocol: 1, leaseImages: [{ id: image.id, revision: image.revision, arch: image.arch, runtime: provider, ...(image.os === "ios" ? { isolation: "shared-host" } : {}) }],
         ...(image.os === "android" ? { leaseTunnelProtocol: 1 } : {}) } : {}),
     } });
     assert.equal(enrolled.status, 200, enrolled.text);
@@ -78,12 +78,18 @@ async function fixture(t: TestContext) {
         db.prepare("INSERT INTO leases VALUES (?,?,?,'ready',1,?,?,?,?, 'notRequested')")
           .run(lease, application.id, "{}", now, now + 300, now + 150, machineDigest(leaseToken));
         db.prepare("INSERT INTO lease_members VALUES (?,'primary',?)").run(lease, machine);
+        if (secondary) {
+          const second = randomUUID();
+          db.prepare("INSERT INTO machines (id,request,host,template,desired,observed,detail,updated,access_ready) VALUES (?,?,?,?,'running','running','',?,1)")
+            .run(second, JSON.stringify({ id: second, resources, name: image.id }), host, template, now);
+          db.prepare("INSERT INTO lease_members VALUES (?,?,?)").run(lease, secondary, second);
+        }
       }
     });
     return { machine, lease, leaseToken, old: leased ? `/v1/leases/${lease}` : `/v1/machines/${machine}`,
       target: leased ? `/v1/targets/lease:${lease}:primary` : `/v1/targets/machine:${machine}`, token: leased ? leaseToken : owner.token };
   }
-  return { api, seed, port, owner, foreign, viewer, application };
+  return { api, seed, port, owner, foreign, viewer, application, store };
 }
 
 function parity(old: Reply, unified: Reply, status = old.status) {
@@ -240,10 +246,97 @@ test("HTTP and production WebSocket dispatch parse the raw target segment once",
 });
 
 test("only mapped aliases with a concrete target advertise the release date and successor", () => {
-  const id = randomUUID(), path = `/v1/machines/${id}/operations`, date = "1800000000";
+  const id = randomUUID(), path = `/v1/machines/${id}/operations`, date = 1800000000;
   assert.deepEqual(aliasHeaders(path, "POST", { action: "tap" }, undefined, date), { Deprecation: "@" + date,
     Link: `</v1/targets/machine:${id}/input/tap>; rel="successor-version"` });
   assert.equal(aliasHeaders(path, "POST", { action: "shell-open" }, undefined, date), undefined);
   assert.equal(aliasHeaders("/v1/operations/" + id + "/resolve", "POST", {}, { machineId: id }, date), undefined);
-  assert.equal(aliasHeaders(path, "POST", { action: "tap" }, undefined, ""), undefined);
+  assert.equal(aliasHeaders(path, "POST", { action: "tap" }, undefined, null), undefined);
+});
+
+test("generic stream creation keeps the legacy session limit and transfer conflicts", async t => {
+  const f = await fixture(t), x = await f.seed(linux, true);
+  const old = x.old + "/sessions", next = x.target + "/files/transfers";
+  const id = randomUUID(), padding = " ".repeat(160 * 1024);
+  const original = { id, member: "primary", capability: "download" };
+  const unified = { id, mode: "stream", direction: "download" };
+  const created = await f.api("POST", old, x.token, JSON.stringify(original) + padding);
+  assert.equal(created.status, 201, created.text);
+  const replay = await f.api("POST", next, x.token, JSON.stringify(unified) + padding);
+  assert.equal(replay.status, 200, replay.text);
+  assert.equal(replay.text, created.text);
+  const conflict = await f.api("POST", next, x.token, { ...unified, direction: "upload" });
+  parity(await f.api("POST", old, x.token, { ...original, capability: "upload" }), conflict, 409);
+  assert.equal(conflict.body.code, "conflict");
+});
+
+test("lease display sessions and iOS member operations preserve the legacy replies", async t => {
+  const f = await fixture(t), x = await f.seed(ios, true);
+  const descriptor = validateTargetDescriptor((await f.api("GET", x.target + "/capabilities", x.token)).body);
+  assert.equal(descriptor.isolation, "shared-host");
+  assert.equal(descriptor.capabilities.files?.paths, "container");
+  for (const [action, route, args] of [
+    ["list-files", "files/list", { path: ".", app: "fixture.app" }],
+    ["launch", "apps/launch", { app: "fixture.app" }],
+    ["screenshot", "display/screenshot", {}],
+  ] as const) {
+    const id = randomUUID(), old = { id, member: "primary", action, arguments: args };
+    const created = await f.api("POST", x.target + "/" + route, x.token, { id, ...args });
+    assert.equal(created.status, 201, created.text);
+    assert.equal((await f.api("POST", x.old + "/operations", x.token, old)).text, created.text);
+    parity(await f.api("POST", x.old + "/operations", x.token, old), await f.api("POST", x.target + "/" + route, x.token, { id, ...args }), 200);
+  }
+  const id = randomUUID(), old = x.old + "/sessions", next = x.target + "/display/sessions";
+  const legacy = { id, member: "primary", capability: "display" };
+  const session = await f.api("POST", next, x.token, { id });
+  assert.equal(session.status, 201, session.text);
+  parity(await f.api("POST", old, x.token, legacy), await f.api("POST", next, x.token, { id }), 200);
+  parity(await f.api("GET", old + "/" + id, x.token), await f.api("GET", next + "/" + id, x.token), 200);
+  parity(await f.api("POST", old + "/" + id + "/close", x.token, {}), await f.api("POST", next + "/" + id + "/close", x.token, {}), 200);
+});
+
+test("cold-storage operation receipts match the legacy read and ownership refusal", async t => {
+  const f = await fixture(t), x = await f.seed(linux), id = randomUUID();
+  f.store.transaction(db => {
+    db.prepare(`INSERT INTO cold_operations (id,machine,host,action,phase,state,actor_kind,actor_id,intent)
+      SELECT ?,id,host,'park','park-prepare','queued','account',owner,'{}' FROM machines WHERE id=?`).run(id, x.machine);
+  });
+  const old = x.old + "/cold-storage/requests/" + id, next = x.target + "/operations/" + id;
+  parity(await f.api("GET", old, x.token), await f.api("GET", next, x.token), 200);
+  parity(await f.api("GET", old, f.foreign.token), await f.api("GET", next, f.foreign.token), 404);
+});
+
+test("a second generic lease member cannot read, close, or attach the first member's resources", async t => {
+  const f = await fixture(t), x = await f.seed(android, true, "secondary");
+  const second = x.target.replace(/:primary$/, ":secondary");
+  const resources = [
+    { create: "input/tap", read: "operations", intent: { x: 5, y: 7 } },
+    { create: "display/live", close: true, attach: true },
+    { create: "display/recordings", close: true, attach: true, intent: { fps: 30, durationSeconds: 1, bitRate: 1_000_000 } },
+    { create: "network/tunnels", close: true, attach: true, intent: { direction: "forward", devicePort: 8080 } },
+    { create: "apps/artifacts", intent: { format: "apk", bytes: 1, sha256: createHash("sha256").update("a").digest("hex") } },
+    { create: "terminal/sessions", close: true, attach: true },
+    { create: "display/sessions", close: true, attach: true },
+  ];
+  for (const resource of resources) {
+    const id = randomUUID(), created = await f.api("POST", x.target + "/" + resource.create, x.token, { id, ...resource.intent });
+    assert.equal(created.status, 201, created.text);
+    const suffix = "/" + (resource.read ?? resource.create) + "/" + id;
+    const before = await f.api("GET", x.target + suffix, x.token);
+    assert.equal(before.status, 200, before.text);
+    assert.equal((await f.api("GET", second + suffix, x.token)).status, 404, resource.create);
+    if (resource.close) assert.equal((await f.api("POST", second + suffix + "/close", x.token, {})).status, 404, resource.create);
+    if (resource.attach) assert.match(await upgrade(f.port, second + suffix + "/" + created.body.generation, x.token), /^HTTP\/1\.1 404 /, resource.create);
+    if (resource.create === "network/tunnels") {
+      const firstList = await f.api("GET", x.target + "/network/tunnels", x.token);
+      assert.deepEqual((firstList.body.tunnels as Body[]).map(tunnel => tunnel.id), [id]);
+      const secondList = await f.api("GET", second + "/network/tunnels", x.token);
+      assert.equal(secondList.status, 200, secondList.text);
+      assert.deepEqual(secondList.body, { tunnels: [] });
+    }
+    const after = await f.api("GET", x.target + suffix, x.token);
+    assert.equal(after.status, 200, after.text);
+    assert.equal(after.body.state, before.body.state);
+    if (resource.close) assert.equal((await f.api("POST", x.target + suffix + "/close", x.token, {})).status, 200);
+  }
 });

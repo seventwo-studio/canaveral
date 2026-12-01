@@ -11,11 +11,12 @@ import { targetPath, targetUpgrade, translateTarget, upgradeTargets } from "./ta
 import { createEventStream } from "./event-stream.ts";
 import type { StreamRequester } from "./event-stream.ts";
 
-type Requester = Pick<ControlClient, "authorizeHost"> & Partial<Pick<ControlClient,"wakeRequests" | "readRequests">> & { request(command: HttpCommand): Promise<import("./contracts.ts").ControlResponse | undefined> };
+type Requester = Pick<ControlClient, "authorizeHost" | "usesStepTransfers"> & Partial<Pick<ControlClient,"wakeRequests" | "readRequests">> & { request(command: HttpCommand): Promise<import("./contracts.ts").ControlResponse | undefined> };
 /** `close` ends the event streams the handler holds open; plain requests need no teardown. */
 export type ControllerHandler = ((request: IncomingMessage, response: ServerResponse) => void) & { close?(): void };
 export type UpgradeHandler = (request: IncomingMessage, socket: Duplex, head: Buffer) => void | Promise<void>;
 const MAX_BODY = 1_048_576;
+const MAX_STEP_TRANSFER_BODY = 131072;
 const MAX_HEARTBEAT = 8 * MAX_BODY;
 const CREDENTIAL_QUERY = new Set(["token", "authorization", "secret", "claim", "access_token", "credential", "password", "api_key"]);
 /** Longest hold of `GET /v1/requests/{id}?wait=N`. */
@@ -81,7 +82,7 @@ export function requestTarget(request: IncomingMessage): { path: string; query: 
   return { path, query, token };
 }
 
-export async function readBody(request: IncomingMessage, path: string, maximumBody?: number): Promise<Record<string, unknown>> {
+export async function readBody(request: IncomingMessage, path: string, maximumBody?: number | ((size: number) => Promise<number | undefined>)): Promise<Record<string, unknown>> {
   if (request.headers["transfer-encoding"] !== undefined || countHeader(request, "content-length") !== 1) {
     throw new ServiceError("A single Content-Length is required.", 400);
   }
@@ -91,8 +92,10 @@ export async function readBody(request: IncomingMessage, path: string, maximumBo
   const length = request.headers["content-length"]!;
   if (!/^[0-9]+$/.test(length)) throw new ServiceError("Invalid body length.", 400);
   const size = Number(length);
-  const maximum = maximumBody ?? (/^\/v1\/leases\/[^/]+\/transfers(?:\/|$)/.test(path) ? 131072 : /^\/v1\/hosts\/[^/]+\/heartbeat$/.test(path) ? MAX_HEARTBEAT : MAX_BODY);
-  if (!Number.isSafeInteger(size) || size < 1 || size > maximum) throw new ServiceError("Request body exceeds the endpoint's size limit.", 413);
+  if (!Number.isSafeInteger(size) || size < 1) throw new ServiceError("Request body exceeds the endpoint's size limit.", 413);
+  const override = typeof maximumBody === "function" ? await maximumBody(size) : maximumBody;
+  const maximum = override ?? (/^\/v1\/leases\/[^/]+\/transfers(?:\/|$)/.test(path) ? MAX_STEP_TRANSFER_BODY : /^\/v1\/hosts\/[^/]+\/heartbeat$/.test(path) ? MAX_HEARTBEAT : MAX_BODY);
+  if (size > maximum) throw new ServiceError("Request body exceeds the endpoint's size limit.", 413);
   const chunks: Buffer[] = [];
   let received = 0;
   for await (const chunk of request) {
@@ -223,8 +226,12 @@ export function createControllerHandler(control: Requester, identities: Identity
         await control.authorizeHost(target.path.split("/")[3]!, target.token);
       }
       const parsed = targetPath(target.path);
-      const isTransfer = parsed?.target.kind === "lease" && parsed.segments[0] === "files" && parsed.segments[1] === "transfers";
-      const body = request.method === "POST" ? await readBody(request, target.path, isTransfer ? 131072 : undefined) : {};
+      const transferLease = parsed?.target.kind === "lease" && parsed.segments[0] === "files" &&
+        parsed.segments[1] === "transfers" ? parsed.target.leaseId : undefined;
+      // Small bodies fit both ledgers. Consult the worker only after framing is valid and the limits differ.
+      const transferLimit = transferLease === undefined ? undefined : async (size: number) =>
+        size > MAX_STEP_TRANSFER_BODY && size <= MAX_BODY && await control.usesStepTransfers(transferLease) ? MAX_STEP_TRANSFER_BODY : undefined;
+      const body = request.method === "POST" ? await readBody(request, target.path, transferLimit) : {};
       const translated = parsed && translateTarget(parsed, request.method, body, target.path);
       if (response.destroyed) return;
       bodies.set(request, translated?.body ?? body);
