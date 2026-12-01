@@ -277,7 +277,7 @@ test("a client that leaves a held read frees its slot at once", { timeout: 30_00
 test("held reads never use the admitting route: one first look each, then one batched look a second for all of them", { timeout: 30_000 }, async t => {
   const routed: HttpCommand[] = [], batches: number[] = [];
   let view: Record<string, unknown> = { state: "waiting", position: 3, reason: null }, busy = 0;
-  const control = { async authorizeHost() {}, async request(command: HttpCommand) { routed.push(command); return { body: view }; },
+  const control = { async authorizeHost() {}, async usesStepTransfers() { return false; }, async request(command: HttpCommand) { routed.push(command); return { body: view }; },
     async readRequests(reads: { token: string; id: string }[]): Promise<RequestRead[]> {
       batches.push(reads.length);
       // A control queue that is momentarily full must not fail reads that are only waiting.
