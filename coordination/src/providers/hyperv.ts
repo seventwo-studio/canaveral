@@ -64,6 +64,16 @@ export class HypervProvider {
     localTemplates(this.config, ["linux", "windows"]); if (!this.config.switch) throw new ServiceError("Choose an existing Hyper-V virtual switch.");
     return this.execute({ operation: "check" });
   }
+  async observeLocal(machine: Data, _image: Data, folder: string, authorized: () => boolean): Promise<"running" | "stopped" | undefined> {
+    if (machine.lease || !authorized()) return;
+    const id = uuid(machine.id), disk = safePath(join(ownedStorage(this.config, machine, false), "disk.vhdx"));
+    const owner = readRecord(join(safePath(folder), "hyperv-owner.json"));
+    if (owner.machineId !== id || owner.fingerprint !== assignmentFingerprint(machine) || owner.disk !== disk) return;
+    const result = object(JSON.parse(await this.execute({ operation: "inspect", id, name: this.name(machine), vmId: uuid(owner.vmId), disk })));
+    if (authorized() && result.vmId === owner.vmId && result.disk === disk) {
+      return result.state === "Running" ? "running" : result.state === "Off" ? "stopped" : undefined;
+    }
+  }
   async reconcile(machine: Data, image: Data, folder: string): Promise<Data> {
     safePath(folder); if (present(join(folder, "deletion.json"))) throw new ServiceError("Deletion intent blocks Hyper-V reconciliation.");
     if (!["running", "stopped"].includes(string(machine.desired))) throw new ServiceError("Invalid desired state.", 400);

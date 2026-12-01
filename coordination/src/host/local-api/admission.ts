@@ -10,7 +10,7 @@ import { MAX_RESULT } from "../../protocol/device-operations.ts";
 import type { OperationIntent, OperationReceipt } from "../../protocol/capabilities/receipts.ts";
 import { noLinks, present, privateDirectory, syncDirectory, type RecordValue } from "../../runtime-process.ts";
 
-type LocalState = "pending" | "running" | "stopped" | "unknown" | "deleted";
+type LocalState = "pending" | "starting" | "stopping" | "running" | "stopped" | "unknown" | "deleted";
 export interface LocalMachine {
   id: string;
   owner: string;
@@ -31,6 +31,16 @@ export class LocalAdmission {
     const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
     try { return Number(db.prepare("SELECT COUNT(*) AS count FROM admissions WHERE origin='local' AND held=1").get()!.count); }
     finally { db.close(); }
+  }
+  static listMissing(state: string): string[] {
+    const path = this.path(state);
+    if (!present(path)) return [];
+    noLinks(path);
+    const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='missing_controller_assignments'").get()) return [];
+      return db.prepare("SELECT id FROM missing_controller_assignments ORDER BY id").all().map(row => String(row.id));
+    } finally { db.close(); }
   }
   private readonly db: DatabaseSync;
 
@@ -66,6 +76,8 @@ export class LocalAdmission {
         CREATE TABLE IF NOT EXISTS local_scratch (
           id TEXT PRIMARY KEY, diskGiB INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS controller_work (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS missing_controller_assignments (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS local_transfer_steps (
           id TEXT NOT NULL, step INTEGER NOT NULL, fingerprint TEXT NOT NULL, view TEXT NOT NULL,
           evicted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id,step)
@@ -125,6 +137,32 @@ export class LocalAdmission {
     return !!this.db.prepare("SELECT 1 FROM admissions WHERE origin='local' AND held=1 UNION ALL SELECT 1 FROM local_scratch LIMIT 1").get();
   }
 
+  /** Legacy jobs lack one common capacity vector. Keep them exclusive with local reservations. */
+  holdControllerWork(id: string): boolean {
+    return this.transaction(() => {
+      if (this.busy()) return false;
+      this.db.prepare("INSERT OR IGNORE INTO controller_work VALUES (?)").run(id);
+      return true;
+    });
+  }
+
+  releaseControllerWork(id: string): void {
+    this.db.prepare("DELETE FROM controller_work WHERE id=?").run(id);
+  }
+
+  missingControllerIds(): string[] {
+    return this.db.prepare("SELECT id FROM missing_controller_assignments ORDER BY id").all().map(row => String(row.id));
+  }
+
+  releaseMissingController(id: string): boolean {
+    return this.transaction(() => {
+      const released = this.db.prepare(`UPDATE admissions SET held=0 WHERE id=? AND origin='controller' AND held=1
+        AND EXISTS(SELECT 1 FROM missing_controller_assignments WHERE id=?)`).run(id, id).changes === 1;
+      if (released) this.db.prepare("DELETE FROM missing_controller_assignments WHERE id=?").run(id);
+      return released;
+    });
+  }
+
   hasScratch(target: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM local_scratch JOIN sessions USING(id) WHERE target=? LIMIT 1").get(target);
   }
@@ -178,20 +216,23 @@ export class LocalAdmission {
   admitController<T extends RecordValue>(machines: T[], retired: ReadonlySet<string>): { accepted: T[]; refused: T[] } {
     return this.transaction(() => {
       for (const id of retired) this.db.prepare("UPDATE admissions SET held=0 WHERE id=? AND origin='controller'").run(id);
+      this.db.exec(`DELETE FROM missing_controller_assignments;
+        INSERT INTO missing_controller_assignments SELECT id FROM admissions WHERE origin='controller' AND held=1;`);
       const accepted: T[] = [], refused: T[] = [];
       for (const machine of machines) {
         const id = uuid(machine.id), row = this.row(id), size = resources(machine.resources);
+        this.db.prepare("DELETE FROM missing_controller_assignments WHERE id=?").run(id);
         const current = row?.origin === "controller" && row.held === 1 ?
           { cpu: Number(row.cpu), memoryMiB: Number(row.memoryMiB), diskGiB: Number(row.diskGiB) } : emptyResources();
         // Never shrink an old reservation without a cleanup receipt.
         const held = { cpu: Math.max(size.cpu, current.cpu), memoryMiB: Math.max(size.memoryMiB, current.memoryMiB),
           diskGiB: Math.max(size.diskGiB, current.diskGiB) };
-        if (row?.origin === "local" || row?.held === 0 || (!isDeepStrictEqual(held, current) && !this.fits(held, current))) {
+        if (row?.origin === "local" || (!isDeepStrictEqual(held, current) && !this.fits(held, current))) {
           refused.push(machine);
           continue;
         }
         if (!row) this.insertController(id, machine, held);
-        else this.db.prepare("UPDATE admissions SET owner=?,cpu=?,memoryMiB=?,diskGiB=? WHERE id=?")
+        else this.db.prepare("UPDATE admissions SET owner=?,cpu=?,memoryMiB=?,diskGiB=?,held=1 WHERE id=?")
           .run(typeof machine.ownerId === "string" ? machine.ownerId : null, held.cpu, held.memoryMiB, held.diskGiB, id);
         accepted.push(machine);
       }
@@ -204,12 +245,15 @@ export class LocalAdmission {
     return this.transaction(() => {
       authorized();
       const row = this.row(id);
-      if (row?.origin === "controller") throw conflict();
+      if (row?.origin === "controller") throw new ServiceError("Unknown host-local machine.", 404);
       if (row) {
         if (row.owner !== owner) throw new ServiceError("Unknown host-local machine.", 404);
         const entry = this.local(row);
         if (!isDeepStrictEqual(entry.intent, intent)) throw conflict();
         return { entry, created: false };
+      }
+      if (this.db.prepare("SELECT 1 FROM controller_work LIMIT 1").get()) {
+        throw new ServiceError("Controller work holds shared host capacity.", 409);
       }
       const machine = prepare();
       const size = resources(machine.resources);
@@ -304,7 +348,10 @@ export class LocalAdmission {
   admitArtifact(id: string, target: string, owner: string, intent: unknown, view: unknown, diskGiB: number): void {
     this.transaction(() => {
       if (!this.fits({ ...emptyResources(), diskGiB })) throw new ServiceError("Host has insufficient unreserved artifact capacity.", 409);
-      if (this.db.prepare("SELECT count(*) AS count FROM local_scratch").get()!.count as number >= 128) {
+      const hostCount = Number(this.db.prepare("SELECT count(*) AS count FROM local_scratch").get()!.count);
+      const ownerCount = Number(this.db.prepare(`SELECT count(*) AS count FROM local_scratch JOIN sessions USING(id)
+        WHERE owner=?`).get(owner)!.count);
+      if (hostCount >= 128 || ownerCount >= 32) {
         throw new ServiceError("Host-local artifact limit reached.", 429);
       }
       this.db.prepare("INSERT INTO local_scratch VALUES (?,?)").run(id, diskGiB);

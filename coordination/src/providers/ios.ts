@@ -265,6 +265,17 @@ export class IosProvider extends MobileProvider {
       return { state: "running" };
     });
   }
+  async observeLocal(machine: RecordValue, image: RecordValue, _folder: string, authorized: () => boolean): Promise<"running" | "stopped" | undefined> {
+    if (machine.lease || !authorized()) return;
+    const storage = this.maintenanceDirectory(machine, image);
+    if (!storage) return;
+    const device = await this.owned(machine, image, storage);
+    if (!device || !authorized()) return;
+    if (device.state === "Shutdown") return "stopped";
+    const boot = readJson(path.join(storage, "display-boot.json"));
+    if (device.state === "Booted" && boot?.confirmed === true && boot.udid === device.udid &&
+        boot.fingerprint === digest(this.binding(machine, image))) return "running";
+  }
   displayEpoch(machine: RecordValue, image: RecordValue): RecordValue | undefined {
     const storage = this.storage(machine, image);
     const boot = readJson(path.join(storage, "display-boot.json")), device = readJson(path.join(storage, "simulator.json"));

@@ -32,7 +32,7 @@ test("local and controller admissions retain origin and capacity across uncertai
   let result = db.admitController(batch, new Set());
   assert.deepEqual(result.accepted.map(machine => machine.id), [assigned]);
   assert.deepEqual(result.refused.map(machine => machine.id), [id, blocked]);
-  assert.throws(() => db.create(assigned, "a", intent, prepare, () => {}), { status: 409 });
+  assert.throws(() => db.create(assigned, "a", intent, prepare, () => {}), { status: 404 });
   db.update({ ...local.entry, observed: "unknown" });
   db.close();
   db = new LocalAdmission(state, capacity);
@@ -70,4 +70,72 @@ test("authenticated heartbeat reservation reduces controller placement capacity,
   });
   controller.heartbeat(host, credential, { offer, localReservation: reservation });
   assert.deepEqual(remaining(), reservation, "mapped placement also includes the local reservation");
+});
+
+test("shared legacy jobs and local reservations exclude each other across restarts", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-jobs-"));
+  const id = randomUUID();
+  let db = new LocalAdmission(state, capacity);
+  t.after(() => { db.close(); rmSync(state, { recursive: true, force: true }); });
+  const create = () => db.create(id, "a", {}, () => ({ id, resources: reservation }), () => {});
+  assert.ok(db.holdControllerWork("inference:fixture"));
+  assert.ok(db.holdControllerWork("images:fixture"));
+  db.close();
+  db = new LocalAdmission(state, capacity);
+  assert.throws(create, /Controller work holds/);
+  db.releaseControllerWork("inference:fixture");
+  assert.throws(create, /Controller work holds/);
+  db.releaseControllerWork("images:fixture");
+  assert.ok(create().created);
+  assert.equal(db.holdControllerWork("images:other"), false);
+});
+
+test("missing controller reservations require explicit release and allow fresh controller admission", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-missing-"));
+  const db = new LocalAdmission(state, reservation), id = randomUUID(), other = randomUUID(), row = { id, resources: reservation };
+  t.after(() => { db.close(); rmSync(state, { recursive: true, force: true }); });
+  db.admitController([row], new Set());
+  assert.equal(db.releaseMissingController(id), false);
+  assert.deepEqual(db.admitController([{ id: other, resources: reservation }], new Set()).refused.map(row => row.id), [other]);
+  assert.deepEqual(db.missingControllerIds(), [id]);
+  assert.equal(db.controllerOwns(id), true);
+  assert.equal(db.releaseMissingController(id), true);
+  assert.equal(db.admitController([row], new Set()).accepted.length, 1);
+  assert.throws(() => db.create(id, "a", {}, () => ({ id, resources: reservation }), () => {}), { status: 404 });
+});
+
+test("artifact quota leaves slots for a second local owner", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-artifact-quota-"));
+  const db = new LocalAdmission(state, { ...capacity, diskGiB: 256 });
+  t.after(() => { db.close(); rmSync(state, { recursive: true, force: true }); });
+  const reserve = (owner: string) => db.admitArtifact(randomUUID(), "machine:" + randomUUID(), owner, {}, {}, 1);
+  for (let i = 0; i < 32; i++) reserve("first");
+  assert.throws(() => reserve("first"), { status: 429 });
+  for (const owner of ["second", "third", "fourth"]) for (let i = 0; i < 32; i++) reserve(owner);
+  assert.throws(() => reserve("fifth"), { status: 429 });
+});
+
+test("offline reservation release needs both a missing assignment and runtime absence proof", async t => {
+  const { releaseControllerReservation } = await import("../../src/host/local-api/reservations.ts");
+  const { saveRecord, StateLock } = await import("../../src/runtime-process.ts");
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-reservation-recovery-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const db = new LocalAdmission(state, capacity), id = randomUUID();
+  const machine = { id, resources: reservation, template: { id: "fixture" } };
+  db.admitController([machine], new Set());
+  db.admitController([], new Set());
+  db.close();
+  saveRecord(join(state, "update-assignments.json"), { machines: [machine] });
+  const config = { provider: "libvirt", templates: [], capacity }, lock = new StateLock(join(state, "host-runner.sqlite"));
+  let proof = false;
+  const provider = () => ({ kind: "libvirt", async reconcile() { return {}; }, async check() {},
+    async assignmentGone(checked: string) { assert.equal(checked, id); return proof; },
+  });
+  const release = () => releaseControllerReservation(state, config, id, provider);
+  try { await assert.rejects(release(), { code: "assignment_busy" }); } finally { lock.close(); }
+  await assert.rejects(release(), /absence cannot be verified/);
+  assert.deepEqual(LocalAdmission.listMissing(state), [id]);
+  proof = true;
+  await release();
+  assert.deepEqual(LocalAdmission.listMissing(state), []);
 });

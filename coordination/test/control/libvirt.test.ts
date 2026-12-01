@@ -253,3 +253,50 @@ test("DAC label validation accepts live labels and refuses relabelling or a seco
   validateDomainXML(xml.replace(`${label}</label></seclabel>`,`${label}</label><imagelabel>${label}</imagelabel></seclabel><seclabel type="dynamic" model="apparmor" relabel="yes"><label>libvirt-a</label><imagelabel>libvirt-a</imagelabel></seclabel>`),f.binding,label);
   for(const changed of [xml.replace(`>${label}<`,">root:root<"),xml.replace('type="static"','type="dynamic"'),xml.replace('relabel="no"','relabel="yes"'),xml.replace("</seclabel>",`</seclabel><seclabel type="static" model="dac" relabel="no"><label>${label}</label></seclabel>`),xml.replace(`${label}</label>`,`${label}</label><baselabel>x</baselabel>`),bindDomainXML(domainXML(f.machine,f.image,f.disk),f.binding)])assert.throws(()=>validateDomainXML(changed,f.binding,label));
 });
+
+test("local administrative mutation rechecks authorization after native inspection", async t => {
+  for (const action of ["start", "shutdown"]) await t.test(action, async t => {
+    const f = fixture(t), run = f.adapters.run!;
+    delete f.machine.lease;
+    f.machine.desired = action === "start" ? "running" : "stopped";
+    f.driver.state = action === "start" ? "shut off" : "running";
+    const b = new LibvirtLeaseBinding({ ...f.binding, lease_id: f.machine.id as string });
+    save(join(f.folder, "assignment.json"), { fingerprint: fingerprint(f.machine) });
+    f.write("libvirt-binding", { ...f.spec, binding: { ...b } });
+    f.write("libvirt-execution", { ...b.identity(), phase: "start-requested" });
+    f.driver.xml = bindDomainXML(domainXML(f.machine, f.image, f.disk), b);
+    let allowed = true, inspections = 0;
+    f.image._localAuthorized = () => allowed;
+    f.adapters.run = async (argv, options) => {
+      if (argv[3] === "dumpxml" && ++inspections === 3) allowed = false;
+      return run(argv, options);
+    };
+    await assert.rejects(f.provider.reconcile(f.machine, f.image, f.folder), { status: 401 });
+    assert.ok(!f.commands.some(command => command[3] === action));
+    assert.equal(inspections, 3);
+  });
+});
+
+test("libvirt startup is observed without replaying the launch and absence requires storage and domain proof", async t => {
+  const f = fixture(t), run = f.adapters.run!;
+  delete f.machine.lease;
+  const b = new LibvirtLeaseBinding({ ...f.binding, lease_id: f.machine.id as string });
+  save(join(f.folder, "assignment.json"), { fingerprint: fingerprint(f.machine) });
+  f.write("libvirt-binding", { ...f.spec, binding: { ...b } });
+  f.write("libvirt-execution", { ...b.identity(), phase: "start-requested" });
+  f.driver.xml = bindDomainXML(domainXML(f.machine, f.image, f.disk), b);
+  f.image._localAuthorized = () => true;
+  f.adapters.run = async (argv, options) => {
+    if (argv[3] === "list") return f.driver.present ? (argv.includes("--name") ? "cvm-" + f.machine.id : String(f.machine.id)) : "";
+    return run(argv, options);
+  };
+  assert.deepEqual(await f.provider.reconcile(f.machine, f.image, f.folder), { state: "starting" });
+  f.driver.state = "running";
+  assert.equal(await f.provider.observeLocal(f.machine, f.image, f.folder, () => true), "running");
+  assert.equal(f.commands.filter(command => command[3] === "start").length, 1);
+  assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), false);
+  fs.rmSync(f.storage, { recursive: true });
+  assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), false);
+  f.driver.present = false;
+  assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), true);
+});

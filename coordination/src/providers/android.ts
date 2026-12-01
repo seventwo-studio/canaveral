@@ -237,6 +237,16 @@ export class AndroidProvider extends MobileProvider {
     const origin = leaseId && launched?.leaseId === leaseId ? launched.adoptedFrom === hold ? "warm" : "cold" : undefined;
     return { ...report, warm: { id: hold, ...(leaseId ? { lease: leaseId } : {}), ...(origin ? { origin } : {}) } };
   }
+  async observeLocal(machine: RecordValue, image: RecordValue, _folder: string, authorized: () => boolean): Promise<"running" | "stopped" | undefined> {
+    if (machine.lease || machine.warm || !authorized()) return;
+    const storage = this.maintenanceDirectory(machine, image);
+    if (!storage) return;
+    const endpoint = await this.endpoint(machine, storage, authorized);
+    if (endpoint) {
+      if (await this.adb(endpoint, ["shell", "getprop", "sys.boot_completed"]) === "1" && authorized()) return "running";
+    } else if (readJson(path.join(storage, "stop.json"))?.acknowledged === true &&
+        await this.processStopped(machine, storage) && authorized()) return "stopped";
+  }
   private reconcileLocked(machine: RecordValue, image: RecordValue, storage: string, folder: string, lease: (() => LeaseAuthorization) | undefined, warm: (() => WarmAuthorization) | undefined): Promise<RecordValue> {
     return locked(path.join(storage, "assignment.lock"), async () => {
       if (machine.desired !== "running" && machine.desired !== "stopped") throw new ServiceError("Invalid desired mobile state.", 400);

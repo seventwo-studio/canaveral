@@ -38,7 +38,8 @@ export interface LocalMachineBackend {
   prepare(intent: RecordValue, owner: string): RecordValue;
   runtime(entry: LocalMachine): LocalMachineRuntime;
   gate(cleanup?: boolean): void;
-  lifecycle(entry: LocalMachine, action: LifecycleAction, context: AdapterContext): Promise<"running" | "stopped" | "deleted">;
+  lifecycle(entry: LocalMachine, action: LifecycleAction, context: AdapterContext): Promise<"running" | "stopped" | "starting" | "stopping" | "deleted">;
+  observe?(entry: LocalMachine, context: AdapterContext): Promise<"running" | "stopped" | undefined>;
 }
 
 function machineView(entry: LocalMachine): RecordValue {
@@ -71,26 +72,28 @@ export class LocalMachines {
     await Promise.all([this.transfers.close(), this.sessions.close()]);
   }
 
-  /** Reconcile only an already-confirmed running intent. Unknown work stays fenced. */
+  /** Poll only for evidence. A restart can never replay a native launch or shutdown. */
   async reconcile(signal: AbortSignal): Promise<void> {
+    if (!this.backend.observe) return;
     for (const entry of this.ledger.list()) {
       if (this.closing || signal.aborted) return;
-      if (entry.observed !== "running" || entry.machine.desired !== "running" ||
-          this.running.has(entry.id) || this.sessions.uses("machine:" + entry.id) ||
-          this.ledger.hasOpenTransfer("machine:" + entry.id)) continue;
-      try { this.backend.gate(); } catch { return; }
+      if (!["running", "starting", "stopping"].includes(entry.observed) || this.running.has(entry.id)) continue;
       this.running.add(entry.id);
       try {
         const authority: AdapterContext = { ...this.backend.runtime(entry).context, signal,
-          authorized: () => !this.closing && !signal.aborted && this.ledger.read(entry.id, entry.owner)?.machine.desired === "running" };
+          authorized: () => !this.closing && !signal.aborted && !!this.ledger.read(entry.id, entry.owner) };
         if (!authority.authorized()) continue;
-        // A crash between dispatch and proof leaves an unknown owner reservation.
-        this.ledger.update({ ...entry, observed: "unknown", machine: { ...entry.machine, localRecovery: true } });
-        const observed = await this.backend.lifecycle(entry, "start", authority);
-        if (observed === "running") this.ledger.update(entry);
-      } catch {
-        this.ledger.update({ ...entry, observed: "unknown", machine: { ...entry.machine, localRecovery: true } });
-      } finally { this.running.delete(entry.id); }
+        const observed = await this.backend.observe(entry, authority);
+        if (!authority.authorized() || !observed ||
+            (entry.observed === "starting" && observed !== "running") ||
+            (entry.observed === "stopping" && observed !== "stopped")) continue;
+        if (entry.observed !== observed) {
+          const machine = { ...entry.machine };
+          delete machine.localRecovery;
+          this.ledger.update({ ...entry, observed, machine });
+        }
+      } catch { /* Missing evidence does not erase the last confirmed state. */ }
+      finally { this.running.delete(entry.id); }
     }
   }
 
@@ -126,7 +129,7 @@ export class LocalMachines {
     const { os, mode, arch, isolation } = object(entry.machine.template);
     return validateTargetDescriptor({ target, kind: "machine", platform: { os, mode, arch },
       ...(typeof isolation === "string" ? { isolation } : {}),
-      state: entry.observed === "pending" ? "starting" : entry.observed === "running" ? "ready" : entry.observed,
+      state: entry.observed === "deleted" ? "ended" : entry.observed === "stopped" ? "stopped" : entry.observed === "running" ? "ready" : entry.observed === "unknown" ? "unknown" : "starting",
       capabilities });
   }
 
@@ -137,14 +140,16 @@ export class LocalMachines {
   private async performLifecycle(entry: LocalMachine, action: LifecycleAction, ctx: AdapterContext): Promise<LocalMachine> {
     this.requireIdle(entry, true);
     if (this.closing || !ctx.authorized()) throw new ServiceError("Host-local operation authorization ended.", 401);
-    if (entry.machine.localCustody || (action === "start" && (entry.observed === "unknown" || entry.machine.localRecovery)) ||
+    if (entry.machine.localCustody ||
         (action !== "delete" && entry.machine.localDeletionId)) throw uncertain();
     if (action === "delete" && entry.observed !== "stopped" && !entry.machine.localDeletionId) {
       throw new ServiceError("Stop the machine and confirm its execution has ended before deleting it.", 409);
     }
     if (action === "delete" && (this.ledger.hasScratch("machine:" + entry.id) || this.ledger.hasOpenTransfer("machine:" + entry.id))) throw busy();
     const desired = action === "start" ? "running" : "stopped";
-    if (action !== "delete" && entry.observed === desired && entry.machine.desired === desired) return entry;
+    const transition = action === "start" ? "starting" : "stopping";
+    if (action !== "delete" && (entry.observed === desired || entry.observed === transition) && entry.machine.desired === desired) return entry;
+    if (action === "start" && (entry.observed === "unknown" || entry.machine.localRecovery)) throw uncertain();
     this.running.add(entry.id);
     // Persist uncertainty before dispatch. Reopening the daemon cannot retry an interrupted write.
     const pending = { ...entry, machine: { ...entry.machine, desired, localRecovery: true,
@@ -154,9 +159,9 @@ export class LocalMachines {
       this.ledger.update(pending);
       if (!ctx.authorized()) throw uncertain();
       const observed = await this.backend.lifecycle(pending, action, { ...ctx, machine: pending.machine });
-      if (observed !== (action === "delete" ? "deleted" : desired)) throw uncertain();
+      if (action === "delete" ? observed !== "deleted" : observed !== desired && observed !== transition) throw uncertain();
       const machine: RecordValue = { ...pending.machine };
-      if (!entry.machine.localRecovery) delete machine.localRecovery;
+      if (observed === "stopped" || observed === "running") delete machine.localRecovery;
       const updated = { ...pending, machine, observed };
       this.ledger.update(updated);
       return updated;

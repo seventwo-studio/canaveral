@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,7 +160,7 @@ test("app scratch stays reserved until owned cleanup is confirmed", async t => {
   assert.deepEqual(f.ledger.localReservation(), resources);
 });
 
-test("failed local allocation retains capacity and cannot restart after the owner proves stop", async t => {
+test("failed local allocation retains capacity and can start after the owner proves stop", async t => {
   const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-local-recovery-"));
   const ledger = new LocalAdmission(state, capacity);
   const principal = { id: randomUUID(), owner: "owner", scopes: ["host:write"] as const };
@@ -172,7 +173,7 @@ test("failed local allocation retains capacity and cannot restart after the owne
     runtime: entry => ({ context: { image: template, machine: entry.machine, folder: state }, adapters: {}, canDelete: true }),
     gate() {},
     async lifecycle(entry, action) {
-      if (action === "start") { triedStart++; throw new Error("Uncertain allocation"); }
+      if (action === "start") { if (++triedStart === 1) throw new Error("Uncertain allocation"); return "running"; }
       if (action === "stop") return "stopped";
       const request = String(entry.machine.localDeletionId);
       if (!triedDelete) { triedDelete = request; throw new Error("Lost cleanup response"); }
@@ -187,12 +188,84 @@ test("failed local allocation retains capacity and cannot restart after the owne
   assert.equal(((await post("/v1/machines", create))!.body as { observed: string }).observed, "unknown");
   assert.deepEqual(ledger.localReservation(), resources);
   await post(target + "/stop");
-  await assert.rejects(post(target + "/start"), { code: "helper_cancellation_uncertain" });
-  assert.equal(triedStart, 1);
+  await post(target + "/start");
+  await post(target + "/stop");
+  assert.equal(triedStart, 2);
   await assert.rejects(post(target + "/delete"), { code: "helper_cancellation_uncertain" });
   assert.deepEqual(ledger.localReservation(), resources);
   await post(target + "/delete");
   assert.deepEqual(ledger.localReservation(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });
   assert.equal((await post("/v1/machines", create))?.status ?? 200, 200);
-  assert.equal(triedStart, 1);
+  assert.equal(triedStart, 2);
+});
+
+test("starting transitions to running and a cancelled observation leaves a durable running state", async t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-local-observe-"));
+  const id = randomUUID(), ledger = new LocalAdmission(state, capacity);
+  const principal = { id: randomUUID(), owner: "owner", scopes: ["host:write"] as const };
+  const authorized = { ...principal, scopes: [...principal.scopes] };
+  const auth: Authority = { principal: authorized, current: () => authorized, authorized: () => true };
+  const shutdown = new AbortController();
+  let dispatches = 0, observing = false;
+  const local = new LocalMachines(ledger, {
+    prepare: request => ({ ...request, template, resources, desired: "running" }),
+    runtime: entry => ({ context: { image: template, machine: entry.machine, folder: state }, adapters: {}, canDelete: false }),
+    gate() {},
+    async lifecycle() { dispatches++; return "starting"; },
+    async observe(_entry, ctx) {
+      if (!observing) return "running";
+      await new Promise<void>(resolve => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
+      return "stopped";
+    },
+  });
+  t.after(async () => { await local.close(); ledger.close(); rmSync(state, { recursive: true, force: true }); });
+  const result = await local.route("POST", "/v1/machines", auth, async () => ({ id, name: "fixture", templateId: "fixture" }), shutdown.signal);
+  assert.equal((result!.body as { observed: string }).observed, "starting");
+  await local.reconcile(shutdown.signal);
+  assert.equal(ledger.read(id, "owner")?.observed, "running");
+  observing = true;
+  const reconcile = local.reconcile(shutdown.signal);
+  shutdown.abort();
+  await reconcile;
+  assert.equal(dispatches, 1);
+  const reopened = new LocalAdmission(state, capacity);
+  try { assert.equal(reopened.read(id, "owner")?.observed, "running"); } finally { reopened.close(); }
+});
+
+test("a process crash during periodic observation preserves the last confirmed state", { skip: process.platform === "win32" }, async t => {
+  const { spawn } = await import("node:child_process");
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-crash-observe-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const db = new LocalAdmission(state, capacity);
+  const id = randomUUID(), row = db.create(id, "owner", {}, () => ({ id, template, resources, desired: "running" }), () => {}).entry;
+  db.update({ ...row, observed: "running" });
+  db.close();
+  const script = `
+    import { LocalAdmission } from ${JSON.stringify(new URL("../../src/host/local-api/admission.js", import.meta.url).href)};
+    import { LocalMachines } from ${JSON.stringify(new URL("../../src/host/local-api/machines.js", import.meta.url).href)};
+    const ledger = new LocalAdmission(process.argv[1], ${JSON.stringify(capacity)});
+    const machines = new LocalMachines(ledger, {
+      gate() {},
+      runtime: row => ({ context: { machine: row.machine, image: row.machine.template, folder: process.argv[1] }, adapters: {}, canDelete: false }),
+      async observe() { process.stdout.write("observing"); return new Promise(() => {}); },
+      async lifecycle() { throw new Error("Observation must never dispatch a mutation"); }
+    });
+    setInterval(() => {}, 1000);
+    await machines.reconcile(new AbortController().signal);`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script, state], { stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    const [chunk] = await once(child.stdout, "data", { signal: AbortSignal.timeout(3000) });
+    assert.equal(String(chunk), "observing");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
+  const recovered = new LocalAdmission(state, capacity);
+  try {
+    assert.equal(recovered.read(id, "owner")?.observed, "running");
+    assert.equal(recovered.read(id, "owner")?.machine.localRecovery, undefined);
+  } finally { recovered.close(); }
 });
