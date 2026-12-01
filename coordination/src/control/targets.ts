@@ -110,9 +110,11 @@ export function translateTarget(parsed: TargetPath, method: string, body: Record
   if (target.kind === "lease" && capability === "files" && operation === "transfers") {
     if (create && body.mode === "stream") {
       const { id, direction, mode, ...extra } = body;
-      if (Object.keys(extra).length) throw new ServiceError("Stream transfer details belong in the session.", 400);
       route.session = "transfer";
-      return use(`${base}/sessions`, withMember(target, { id, capability: direction }));
+      // Route unknown fields through the legacy session validator without
+      // letting them override the selected capability or target member.
+      const session = { id, capability: direction, ...(Object.keys(extra).length ? { transferDetails: extra } : {}) };
+      return use(`${base}/sessions`, withMember(target, session));
     }
     const { mode, ...intent } = body;
     if (mode !== undefined && mode !== "steps") throw new ServiceError("Unknown transfer mode.", 400);

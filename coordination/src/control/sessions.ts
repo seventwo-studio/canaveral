@@ -358,7 +358,7 @@ function upgradeRequest(req: IncomingMessage, family?: SessionFamily): { key: st
 }
 /** Concurrent monitor checks, and consecutive transient failures (at 250 ms) before a pair ends. */
 const MONITOR_CONCURRENCY = 8, MONITOR_TRANSIENT_LIMIT = 40;
-export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; terminal?: boolean; heartbeat?: SessionHeartbeat } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; captureDispatchGuard(id: string, generation: string): () => boolean; close(): void } {
+export function createSessionUpgradeHandler(client: SessionCommandClient, options: { video?: boolean; display?: boolean; live?: boolean; tunnel?: boolean; terminal?: boolean; heartbeat?: SessionHeartbeat; releaseEpoch?: number | null } = {}): { handle(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>; captureDispatchGuard(id: string, generation: string): () => boolean; close(): void } {
   if ([options.video, options.display, options.live, options.tunnel, options.terminal].filter(Boolean).length > 1) throw new ServiceError("Choose one session family.", 400);
   const family: SessionFamily | undefined = options.video ? 'video' : options.display ? 'display' : options.terminal ? 'terminal' : options.live ? 'live' : options.tunnel ? 'tunnel' : undefined;
   const capability = family === 'terminal' ? 'pty' : family;
@@ -485,7 +485,7 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
         const currentPair = pair;
         socket.once("close", () => disconnect(currentPair));
         const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-        const headers = !upgradeTargets.has(req) && aliasHeaders(req.url!, "UPGRADE", {}, view);
+        const headers = !upgradeTargets.has(req) && aliasHeaders(req.url!, "UPGRADE", {}, view, options.releaseEpoch);
         const alias = headers ? `Deprecation: ${headers.Deprecation}\r\nLink: ${headers.Link}\r\n` : "";
         await peer.write(Buffer.from("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: " + SESSION_PROTOCOL + "\r\n" + alias + "\r\n"));
         upgraded = true;

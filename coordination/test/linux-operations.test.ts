@@ -902,6 +902,14 @@ test("unified workspace command, PTY and transfer routes preserve each identity 
   const legacyCommand = { id, member: "primary", action: "shell", arguments: { argv } };
   const transfer = { id: randomUUID(), direction: "download", path: "file" };
   const session = { id: randomUUID() };
+  const oversized = { ...transfer, path: "x".repeat(160 * 1024) };
+  compare(await f.post(old + "/transfers", { ...oversized, member: "primary" }, credential),
+    await f.post(target + "/files/transfers", oversized, credential), 413);
+  const unexpected = { extra: "x".repeat(160 * 1024) };
+  const oldStream = await f.post(old + "/sessions", { ...session, member: "primary", capability: "download", ...unexpected }, credential);
+  const newStream = await f.post(target + "/files/transfers", { ...session, mode: "stream", direction: "download", ...unexpected }, credential);
+  assert.deepEqual([oldStream.status, oldStream.body.code], [400, "invalid_request"]);
+  compare(oldStream, newStream, 400);
   const routes = [
     { before: "operations", after: "commands/run", oldBody: legacyCommand, newBody: command, appStatus: 401 },
     { before: "transfers", after: "files/transfers", oldBody: { ...transfer, member: "primary" }, newBody: transfer, appStatus: 403 },
@@ -944,7 +952,10 @@ test("unified workspace command, PTY and transfer routes preserve each identity 
   assert.equal(descriptor.status, 200, JSON.stringify(descriptor.body));
   assert.deepEqual(Object.keys(descriptor.body.capabilities as Body).sort(), ["commands", "files", "terminal"]);
   assert.equal(((descriptor.body.capabilities as Body).terminal as Body).ready, false);
-  assert.deepEqual((await f.post(target + "/display/screenshot", { id: randomUUID() }, credential)).body.code, "capability_unsupported");
+  const display = { id: randomUUID() };
+  assert.equal((await f.post(target + "/display/screenshot", display, credential)).body.code, "capability_unsupported");
+  const owningApplication = await f.post(target + "/display/screenshot", display, app.credential);
+  assert.deepEqual([owningApplication.status, owningApplication.body.code], [403, "lease_credential_required"]);
 
   const legacy = await ready(t);
   const legacySession = `/v1/leases/${legacy.lease.id}/sessions`;
