@@ -32,7 +32,7 @@ export class GuestHelperAccess {
     }
     if (action === "list-files") {
       const v = exact(args, ["path"]), b = await this.binding(machine, image, folder);
-      return new GuestChunkFiles((path, body) => b.call(path, body)).list(v.path as string);
+      return new GuestChunkFiles((path, body) => b.call(path, body, false, dispatch)).list(v.path as string, terminalAuthority);
     }
     if (action === "accessibility" && !Object.keys(args).length) return this.inspect(machine, image, folder, terminalAuthority);
     throw new ServiceError("This action requires an owned display context or is unsupported.", 409, { code: "capability_unsupported", retryable: false });

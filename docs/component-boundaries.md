@@ -151,6 +151,10 @@ record per runtime.
 
 ## Current state
 
+Unified macOS file listing sorts the entries returned by the existing guest
+helper bytewise. For directories over 2,000 entries, the helper truncates
+before sorting and the adapter preserves its truncation flag.
+
 Measured on main at `30462e9` by scanning imports in `coordination/src`.
 
 | Boundary | Where it is today | Gap |

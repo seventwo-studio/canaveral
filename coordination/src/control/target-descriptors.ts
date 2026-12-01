@@ -44,7 +44,7 @@ function targetDescriptor(target: TargetRef, image: Record<string, unknown>, sta
     ...(image.os === "ios" ? { isolation: "shared-host" } : {}), state, capabilities: {} };
 }
 
-function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unknown>, offer: Record<string, unknown>,
+export function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unknown>, offer: Record<string, unknown>,
   ready: boolean, owner: boolean, capture: boolean, tunnelLimit: number): void {
   const { os } = image;
   const lease = result.kind === "lease";

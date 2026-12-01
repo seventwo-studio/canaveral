@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createLinuxServices } from "../../../src/guest/linux-services.ts";
 import { GuestHelperAccess } from "../../../src/guest/helper-access.ts";
@@ -32,6 +32,15 @@ function macosHelper() {
   const binding = new GuestHelperBinding(async (route, request) => {
     const id = String(request?.id);
     switch (route) {
+      case "/v1/files/list": {
+        const path = String(request?.path);
+        return confined(nativeContainerFiles(native), "/", path.slice(1), async () => {
+          const entries = readdirSync(path, { withFileTypes: true });
+          return { path, truncated: entries.length > FILE_LIST_ENTRIES, entries: entries.slice(0, FILE_LIST_ENTRIES).map(entry => ({
+            name: entry.name, kind: entry.isSymbolicLink() ? "symlink" : entry.isDirectory() ? "directory" : "file",
+          })) };
+        }, true);
+      }
       case "/v1/files/download/begin": {
         const path = String(request?.path), files = nativeContainerFiles(native);
         const bytes: Buffer[] = [];
@@ -156,6 +165,7 @@ for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) 
     const write = (length: number): ConformanceRequest => ({ id: identity, body: { ...location, data: Buffer.alloc(length).toString("base64") } });
     return { ...fixture, adapter, cases, invoke, limits: descriptor.limits, stream: stream.stream,
       listing: largeListing,
+      truncatesBeforeSorting: os === "macos",
       seed(value) {
         if (Array.isArray(value)) {
           const directory = join(base, "listing");

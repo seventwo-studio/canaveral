@@ -23,7 +23,8 @@ const ios = { ...baseImage, id: "sim", os: "ios", mode: "device", device: {
   runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", deviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
 } };
 const linux = { ...baseImage, id: "guest", os: "linux", mode: "desktop", image: "/fixture/guest.img", guestAccess: true };
-type Image = typeof android | typeof ios | typeof linux;
+const macos = { ...baseImage, id: "mac", os: "macos", mode: "desktop", image: "/fixture/mac.ipsw", guestAccess: true };
+type Image = typeof android | typeof ios | typeof linux | typeof macos;
 type Body = Record<string, unknown>;
 type Reply = { status: number; body: Body; text: string; headers: Headers };
 
@@ -61,7 +62,7 @@ async function fixture(t: TestContext, releaseEpoch?: number) {
       maxTTLSeconds: 600, maxLifetimeSeconds: 600, provisioningTimeoutSeconds: 120, tunnelsPerLease: 2 } });
   async function seed(image: Image, leased = false, secondary?: string) {
     const host = randomUUID(), hostToken = key(), machine = randomUUID(), lease = randomUUID(), leaseToken = key();
-    const provider = image.os === "linux" ? "apple" : image.os;
+    const provider = image.os === "linux" || image.os === "macos" ? "apple" : image.os;
     const enrolled = await api("POST", "/v1/hosts/enroll", enrollment, { id: host, credential: hostToken, offer: {
       name: "target fixture", provider, capacity: { cpu: 16, memoryMiB: 16384, diskGiB: 128 }, templates: [image],
       ...(image.os === "android" ? { remoteTerminal: ["android"], mobileDisplay: ["android"] } : {}),
@@ -441,4 +442,62 @@ test("host adapter offers only narrow capabilities and keep legacy queue deliver
   assert.deepEqual(downgrade.body.deviceOperations, []);
   const closed = await f.api("GET", x.target + "/operations/" + unifiedId, x.token);
   assert.equal(closed.body.state, "unknown");
+});
+
+test("pinned Android replays require stored unified provenance for machines and lease members", async t => {
+  const f = await fixture(t);
+  for (const leased of [false, true]) {
+    const x = await f.seed(android, leased);
+    const offer = f.store.read(db => JSON.parse(String(db.prepare("SELECT offer FROM hosts WHERE id=?").get(x.host)!.offer)) as Body);
+    const files = { version: 1, ready: true, operations: ["list", "write"], limits: {}, paths: "absolute" };
+    offer.capabilityAdapters = [{ id: android.id, revision: android.revision, arch: android.arch, machine: { files },
+      ...(leased ? { lease: { files } } : {}) }];
+    const beat = (deviceReports: Body = {}) =>
+      f.api("POST", `/v1/hosts/${x.host}/heartbeat`, x.hostToken, { offer, reports: {}, deviceReports });
+    assert.equal((await beat()).status, 200);
+    for (const [verb, action, args] of [
+      ["list", "list-files", { path: "/data" }],
+      ["write", "push", { path: "/data/file", data: "YQ==" }],
+    ] as const) {
+      const legacy = randomUUID(), unified = randomUUID();
+      const route = x.target + "/files/" + verb;
+      const submit = (id: string) => f.api("POST", route, x.token, { id, ...args });
+      const legacyResult = { output: "legacy" }, unifiedResult = { marker: "pinned" };
+      assert.equal((await f.api("POST", x.old + "/operations", x.token, {
+        id: legacy, action, arguments: args, ...(leased ? { member: "primary" } : {}),
+      })).status, leased ? 201 : 200);
+      assert.equal((await submit(legacy)).body.code, "capability_unsupported");
+      assert.equal((await beat()).status, 200);
+      assert.equal((await beat({ [legacy]: { state: "succeeded", result: legacyResult } })).status, 200);
+      assert.equal((await submit(legacy)).body.code, "capability_unsupported");
+      assert.equal((await submit(unified)).status, leased ? 201 : 200);
+      assert.equal((await submit(unified)).status, 200);
+      const dispatch = await beat();
+      assert.equal(dispatch.status, 200, dispatch.text);
+      assert.deepEqual((dispatch.body.deviceOperations as Body[])[0]?.capabilityDispatch,
+        { provenance: "unified", ...(leased ? { member: "primary" } : {}) });
+      assert.equal((await beat({ [unified]: { state: "succeeded", result: unifiedResult } })).status, 200);
+      const replay = await submit(unified);
+      assert.equal(replay.status, 200, replay.text);
+      assert.deepEqual(replay.body.result, unifiedResult);
+    }
+  }
+});
+
+test("the macOS listing route advertises and queues the bound helper operation", async t => {
+  const f = await fixture(t), x = await f.seed(macos);
+  const offer = f.store.read(db => JSON.parse(String(db.prepare("SELECT offer FROM hosts WHERE id=?").get(x.host)!.offer)) as Body);
+  const files = { version: 1, ready: true, operations: ["list", "read"], limits: {}, paths: "absolute" };
+  offer.capabilityAdapters = [{ id: macos.id, revision: macos.revision, arch: macos.arch, machine: { files } }];
+  const beat = () => f.api("POST", `/v1/hosts/${x.host}/heartbeat`, x.hostToken, { offer, reports: {} });
+  const heartbeat = await beat();
+  assert.equal(heartbeat.status, 200, heartbeat.text);
+  const descriptor = validateTargetDescriptor((await f.api("GET", x.target + "/capabilities", x.token)).body);
+  assert.deepEqual(descriptor.capabilities.files?.operations, ["list"]);
+  const id = randomUUID();
+  const admitted = await f.api("POST", x.target + "/files/list", x.token, { id, path: "/Users" });
+  assert.equal(admitted.status, 200, admitted.text);
+  const dispatched = await beat();
+  assert.deepEqual((dispatched.body.deviceOperations as Body[]).map(job => [job.id, job.action, job.capabilityDispatch]),
+    [[id, "list-files", { provenance: "unified" }]]);
 });

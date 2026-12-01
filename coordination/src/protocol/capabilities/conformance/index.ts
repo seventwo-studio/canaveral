@@ -80,6 +80,8 @@ export interface ConformanceFixture<Name extends CapabilityName> {
   stream?(response: ConformanceResponse): StreamDriver;
   /** Route parity vectors are supplied when old and new handlers are both wired. */
   denials?: readonly { expected: Refusal; legacy(): Promise<unknown>; unified(): Promise<unknown> }[];
+  /** The backend caps its enumeration before the adapter sorts the returned subset. */
+  truncatesBeforeSorting?: boolean;
   /** Builds seed data for an unbounded directory. Both listings use the normal adapter. */
   listing?(names: readonly string[]): { seed: unknown; request: ConformanceRequest };
   close?(): Promise<void> | void;
@@ -324,7 +326,14 @@ function conformance<Name extends CapabilityName>(name: Name, label: string, fac
             const result = await f.invoke("list" as Op, request, f.context());
             successful(result);
             const list = (result.receipt?.result ?? result.result) as FileListResult;
-            assert.deepEqual(list.entries.map(entry => entry.name), names.map(name => ({ name })).sort(compareNames).slice(0, cap).map(entry => entry.name));
+            const returned = list.entries.map(entry => entry.name);
+            if (f.truncatesBeforeSorting && names.length > cap) {
+              assert.equal(new Set(returned).size, cap);
+              assert.ok(returned.every(name => names.includes(name)));
+              assert.deepEqual(returned, [...list.entries].sort(compareNames).map(entry => entry.name));
+            } else {
+              assert.deepEqual(returned, names.map(name => ({ name })).sort(compareNames).slice(0, cap).map(entry => entry.name));
+            }
             assert.equal(list.truncated, names.length > cap);
           }
         });

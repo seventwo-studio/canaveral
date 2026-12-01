@@ -5,7 +5,7 @@ import { object, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import type { ControlModule, ControlOptions } from "./contracts.ts";
 import { operationRequest } from "../protocol/device-operations.ts";
-import { initializeDevices, UNIFIED_QUEUE_RESULT } from "./devices.ts";
+import { deviceResultForStorage, initializeDevices, unifiedDeviceOperation, UNIFIED_QUEUE_RESULT } from "./devices.ts";
 import { validateUploadedArtifact } from "./app-artifacts.ts";
 import { machineIdentifier, persistedOffer } from "./machines.ts";
 import { ACTIVE, capabilities, legacyMachineReady, legacySessionLease, legacyTable, refreshLegacyLeases, sameJson, utc } from "./leases.ts";
@@ -59,7 +59,7 @@ export function refreshConsumerOperations(db: DatabaseSync, now: number, leaseId
       db.prepare("SELECT 1 FROM consumers WHERE id=? AND revoked=0").get(lease.consumer!);
     if (!valid) {
       db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=? AND state='queued'")
-        .run(op.dispatched ? "unknown" : "failed", JSON.stringify({ detail: "Operation authorization ended before a completed receipt. Inspect before issuing another effect." }), now, op.id);
+        .run(op.dispatched ? "unknown" : "failed", deviceResultForStorage(op, { detail: "Operation authorization ended before a completed receipt. Inspect before issuing another effect." }), now, op.id);
     }
   }
 }
@@ -89,14 +89,10 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
         const old = row(db, request.id);
         if (!old || old.lease !== lease.id) throw new ServiceError("Unknown operation.", 404);
         if (old.member !== input.member || !sameJson(JSON.parse(old.request), request)) throw new ServiceError("Operation identity belongs to another request.", 409);
-        if (req.targetRoute) {
-          const image = db.prepare("SELECT m.template,h.offer FROM machines m JOIN hosts h ON h.id=m.host WHERE m.id=?").get(old.machine);
+        if (req.targetRoute && !unifiedDeviceOperation(old)) {
+          const image = db.prepare("SELECT template FROM machines WHERE id=?").get(old.machine);
           if (!image) throw new ServiceError("Unknown environment member.", 404);
-          const template = object(JSON.parse(String(image.template)));
-          if (old.result !== UNIFIED_QUEUE_RESULT &&
-              (template.os !== "android" || !["list-files", "push"].includes(request.action) || !persistedOffer(image.offer)?.capabilityAdapters)) {
-            rejectTargetOperation(template, request.action, true, request.arguments);
-          }
+          rejectTargetOperation(object(JSON.parse(String(image.template))), request.action, true, request.arguments);
         }
         return { body: view(old) };
       }
