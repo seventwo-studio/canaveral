@@ -532,7 +532,7 @@ test('mixed runtime selection captures macOS authority and retains old backends 
   assert.deepEqual(await runner.guestAccess.streamUpload!(m,mac,folder,'/empty',undefined,{read:()=>Buffer.alloc(0)},0,()=>true),{uploaded:0,durable:true});
   const download=await runner.guestAccess.streamDownload!(m,mac,folder,'/empty',undefined,()=>true);assert.equal(await download.verify(),true);await download.close();
   const desktop=await runner.guestAccess.desktop!(m,mac,folder);await desktop.close();
-  const session=(runner as unknown as {sessionBackend(job:import('../../src/control/sessions.ts').RunnerSessionJob):import('../../src/control/sessions.ts').RunnerSessionBackend}).sessionBackend({id:randomUUID(),generation:randomUUID(),leaseId:(m.lease as RecordValue).id as string,machineId:String(m.id),capability:'pty'});
+  const session=(runner as unknown as {sessionBackend(job:import('../../src/protocol/session-protocol.ts').RunnerSessionJob):import('../../src/protocol/session-protocol.ts').RunnerSessionBackend}).sessionBackend({id:randomUUID(),generation:randomUUID(),leaseId:(m.lease as RecordValue).id as string,machineId:String(m.id),capability:'pty'});
   const originalRuntime=runner.runtimes.get('apple')!;runner.runtimes.clear();
   assert.deepEqual(await session.control!('shell-close',{session:randomUUID()}),{closed:true});runner.runtimes.set('apple',originalRuntime);
   runner.assignments=[{...m,lease:{...m.lease as RecordValue,id:randomUUID()}}];

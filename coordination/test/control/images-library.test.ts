@@ -6,8 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { checksum, ImageLibrary, prepareImage } from "../../src/control/images.ts";
-import type { CaptureProvider, CaptureTask, ImageReader } from "../../src/control/images.ts";
+import { checksum, ImageLibrary, prepareImage } from "../../src/host/images.ts";
+import type { CaptureProvider, ImageReader } from "../../src/host/images.ts";
+import type { CaptureTask } from "../../src/protocol/images.ts";
 import { legacyJson } from "../../src/protocol/templates.ts";
 import { ServiceError } from "../../src/errors.ts";
 

@@ -8,7 +8,7 @@ import { createServer } from "node:https";
 import { createHash, X509Certificate } from "node:crypto";
 import { guestAssignment, guestBindingAuthorization, guestBindingMAC, guestBindingBytes, pinnedGuestBindingFactory, verifiedGuestHelperBinding, type GuestAssignmentContext } from "../../src/guest/binding.ts";
 import { AppleBindings } from "../../src/providers/apple-binding.ts";
-import { GuestHelperAccess } from "../../src/control/sessions.ts";
+import { GuestHelperAccess } from "../../src/guest/helper-access.ts";
 import { ServiceError } from "../../src/errors.ts";
 import type { GuestHTTPS } from "../../src/guest/https.ts";
 

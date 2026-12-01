@@ -16,7 +16,7 @@ import { MachineLiveClient, MobileVideoClient } from '../../src/video-sdk.ts';
 import { object, ServiceError } from '../../src/errors.ts';
 import { ControlClient } from '../../src/control/client.ts';
 import type { ControlCommand } from '../../src/control/client.ts';
-import { SessionConnection } from '../../src/control/sessions.ts';
+import { SessionConnection } from '../../src/host/session-connection.ts';
 import { CaptureJournals } from '../../src/capture-journals.ts';
 import { readRecord, saveRecord } from '../../src/runtime-process.ts';
 

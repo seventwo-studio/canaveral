@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CliClient } from '../../src/account-cli.ts';
-import { SessionConnection } from '../../src/control/sessions.ts';
+import { SessionConnection } from '../../src/host/session-connection.ts';
 import { startController } from '../../src/main.ts';
 import { startDashboard } from '../../src/dashboard.ts';
 

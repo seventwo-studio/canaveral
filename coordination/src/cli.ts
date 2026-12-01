@@ -804,6 +804,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
 
 /** Use the shared guarded image cache, including uncertain-publication recovery. */
 export async function prepareCachedImage(value: Record<string, unknown>, directory: string): Promise<string> {
-  const { prepareImage } = await import("./control/images.ts");
+  const { prepareImage } = await import("./host/images.ts");
   return prepareImage(value, resolve(expandPath(directory)));
 }

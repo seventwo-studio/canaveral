@@ -15,7 +15,7 @@ const SDK_FILES = new Set([
   'browser-sdk.ts', 'video-sdk.ts', 'tunnel-sdk.ts', 'linux-transfer-sdk.ts',
 ]);
 const HOST_FILES = new Set(['host.ts', 'canaverald.ts']);
-const HOST_DIRECTORIES = ['providers', 'host-runtimes', 'guest', 'cold-storage', 'updates'];
+const HOST_DIRECTORIES = ['host', 'providers', 'host-runtimes', 'guest', 'cold-storage', 'updates'];
 
 /** Which boundary a source path (relative to coordination/src, `/`-separated) belongs to, if any. */
 export function zoneOf(path) {

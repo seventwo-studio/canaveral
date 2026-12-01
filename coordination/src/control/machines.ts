@@ -21,7 +21,8 @@ import { recordPreparation } from "./preparation.ts";
 import { initializePressure, pressureAdmission, pressureRefusal, pressureView, recordPressure } from "./pressure.ts";
 import type { PressureCode } from "./pressure.ts";
 import { reportImageTasks, assignedImageTasks, acknowledgedImages, validateCatalogueOffer } from "./images.ts";
-import { reportInferenceJobs, assignedInferenceJobs, INFERENCE_HOST_PROVIDERS } from "./inference.ts";
+import { reportInferenceJobs, assignedInferenceJobs } from "./inference.ts";
+import { INFERENCE_HOST_PROVIDERS } from "../protocol/inference.ts";
 import { blueprint, initializeBlueprints } from "./blueprints.ts";
 import { baselineUsable, pendingBaselineSave, requireNotPooled } from "./pool-ledger.ts";
 

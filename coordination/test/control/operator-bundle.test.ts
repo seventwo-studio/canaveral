@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { normalizeOperatorTemplate, normalizeTemplate, operatorRecipe, recipe } from "../../src/protocol/templates.ts";
-import { userData } from "../../src/control/preparation.ts";
+import { userData } from "../../src/host/preparation.ts";
 
 test("large private guest bundles retain the public preparation envelope", () => {
   const prepare = { driver: "cloud-init", files: Array.from({ length: 120 }, (_, index) => ({ path: `/opt/canaveral/part-${index}`, content: "a".repeat(4096), mode: "0600" })) };

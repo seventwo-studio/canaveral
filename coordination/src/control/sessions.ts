@@ -1,13 +1,8 @@
 import { requireDomainAdmission, requireHostAdmission } from "./maintenance.ts";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
-import type { ConnectionOptions } from "node:tls";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { DatabaseSync } from "node:sqlite";
 import type { Duplex } from "node:stream";
-import { lstatSync } from "node:fs";
-import { join } from "node:path";
 import { ConsumerIdentities, identifier } from "../consumers.ts";
 import { RunnerEnrollment } from "../enrollment.ts";
 import type { Binding } from "../enrollment.ts";
@@ -19,22 +14,16 @@ import type { ControlModule, ControlOptions, ControlRequest, ControlResponse } f
 import { registerMachineHooks } from "./machines.ts";
 import { legacyDigest } from "../protocol/templates.ts";
 import { legacySessionLease, refreshLegacyLeases, legacyMachineReady, leaseEligible, capabilities } from "./leases.ts";
-import { encodeControl, exact, MAX_BINARY_BYTES, MAX_CONTROL_BYTES, SESSION_PROTOCOL, validateRelayMessage, workerError } from "../protocol/session-protocol.ts";
-import type { SessionCapability, SessionSide, SessionChannel, SessionMessage } from "../protocol/session-protocol.ts";
+import { exact, MAX_BINARY_BYTES, SESSION_PROTOCOL, validateRelayMessage } from "../protocol/session-protocol.ts";
+import type { SessionCapability, SessionSide } from "../protocol/session-protocol.ts";
 import type { RelayCapability } from '../protocol/session-protocol.ts';
 import type { VideoSessionCommand } from './mobile-video-sessions.ts';
 import type { DisplaySessionCommand } from './display-sessions.ts';
 import type { LiveViewCommand } from './live-views.ts';
 import type { TunnelCommand } from './lease-tunnels.ts';
-import { GuestHelperBinding, MAX_INSPECTION_BYTES, validateSnapshot } from "../protocol/session-protocol.ts";
-import { GuestChunkFiles } from "../guest/chunk-files.ts";
-import { GuestChunkShells } from "../guest/chunk-shells.ts";
-import { connect as connectGuestDisplay } from "../guest/display.ts";
-import type { DisplayConnection } from "../guest/display.ts";
-import { jsonBytes } from "../protocol/transfers.ts";
 import { TUNNEL_AUTHORITY_MS, TUNNEL_RELAY_BYTES, TUNNEL_RELAY_MESSAGES, TUNNEL_RELAY_OPENS } from "../tunnel-relay.ts";
-import type { ByteReader, VerifiedDownload } from "../protocol/transfers.ts";
-export * from "../protocol/session-protocol.ts";
+import { heartbeatOption, SocketPeer } from "../protocol/session-socket.ts";
+import type { SessionHeartbeat } from "../protocol/session-socket.ts";
 
 const LIVE = ["pending", "attaching", "ready"];
 const CAPABILITIES = { pty: "pty", display: "displayStream", upload: "files", download: "files", accessibility: "hierarchy" } as const;
@@ -316,118 +305,6 @@ interface Pair {
 interface TunnelGate { checked: number; checking?: Promise<boolean> | undefined; ready: boolean; used: Record<SessionSide, { bytes: number; messages: number; opens: number }> }
 const unusedBudget = (): TunnelGate["used"] => ({ host: { bytes: 0, messages: 0, opens: 0 }, consumer: { bytes: 0, messages: 0, opens: 0 } });
 const pause = (ms: number): Promise<void> => new Promise(resolve => { setTimeout(resolve, Math.max(1, ms)); });
-/** Peer liveness: ping every `intervalMs`; drop a peer from which no frame arrived for
- * `timeoutMs`. Any received frame counts, so a pong queued behind media still in socket
- * buffers does not drop a peer whose stream is merely slow to drain. Only tests shorten
- * it. A peer answers pings only while a read is outstanding. */
-export interface SessionHeartbeat { intervalMs: number; timeoutMs: number }
-export const SESSION_HEARTBEAT: Readonly<SessionHeartbeat> = Object.freeze({ intervalMs: 10_000, timeoutMs: 30_000 });
-function heartbeatOption(value: SessionHeartbeat | undefined): SessionHeartbeat {
-  if (value === undefined) return SESSION_HEARTBEAT;
-  if (!Number.isSafeInteger(value.intervalMs) || !Number.isSafeInteger(value.timeoutMs) || value.intervalMs < 10 || value.timeoutMs <= value.intervalMs) throw new ServiceError("Invalid session heartbeat.", 400);
-  return { intervalMs: value.intervalMs, timeoutMs: value.timeoutMs };
-}
-/** One assembled input message and one pending socket write per direction. No retry/reconnect.
- * Ping and pong frames have their own small queue, so they never fail on, or wait for
- * queue space behind, a continuous media stream; all frames still serialize through one
- * writer, so bytes already written are sent first. */
-class SocketPeer {
-  private writer: Promise<void> = Promise.resolve();
-  private queued = 0;
-  private controlQueued = 0;
-  private lastFrame = Date.now();
-  private lastPing = Date.now();
-  private timer: NodeJS.Timeout;
-  constructor(readonly socket: Duplex, readonly server = true, heartbeat: SessionHeartbeat = SESSION_HEARTBEAT, readonly writeDeadline = 30_000) {
-    socket.on("error", () => {});
-    this.timer = setInterval(() => {
-      if (Date.now() - this.lastFrame >= heartbeat.timeoutMs) { this.close(); return; }
-      if (!this.controlQueued && Date.now() - this.lastPing >= heartbeat.intervalMs) {
-        this.lastPing = Date.now(); void this.send(Buffer.from("canaveral"), 9).catch(() => this.close());
-      }
-    }, Math.min(500, Math.max(5, Math.floor(heartbeat.intervalMs / 4))));
-    this.timer.unref();
-    socket.once("close", () => clearInterval(this.timer));
-  }
-  close(): void { clearInterval(this.timer); this.socket.destroy(); }
-  async read(size: number): Promise<Buffer> {
-    const result = Buffer.alloc(size); let offset = 0;
-    while (offset < size) {
-      if (this.socket.destroyed || this.socket.readableEnded) throw new ServiceError("Session disconnected.", 410, { code: "session_disconnected" });
-      const part = this.socket.read(Math.min(size - offset, this.socket.readableLength || size - offset)) as Buffer | null;
-      if (part) { part.copy(result, offset); offset += part.length; continue; }
-      await new Promise<void>((resolve, reject) => {
-        const done = (): void => { cleanup(); resolve(); };
-        const ended = (): void => { cleanup(); reject(new ServiceError("Session disconnected.", 410)); };
-        const cleanup = (): void => { this.socket.off("readable", done); this.socket.off("close", ended); this.socket.off("end", ended); this.socket.off("error", ended); };
-        this.socket.once("readable", done); this.socket.once("close", ended); this.socket.once("end", ended); this.socket.once("error", ended);
-      });
-    }
-    return result;
-  }
-  async send(data: Uint8Array, opcode = 1): Promise<void> {
-    const control = opcode >= 8;
-    if (this.socket.destroyed || (control ? this.controlQueued : this.queued) >= 2) throw new ServiceError("Session output is blocked or disconnected.", 410);
-    if (control) this.controlQueued++; else this.queued++;
-    const previous = this.writer;
-    let release!: () => void;
-    this.writer = new Promise<void>(resolve => { release = resolve; });
-    await previous;
-    try {
-      const length = data.byteLength;
-      const header = Buffer.alloc(length < 126 ? 2 : length <= 65535 ? 4 : 10);
-      header[0] = 0x80 | opcode;
-      if (length < 126) header[1] = length;
-      else if (length <= 65535) { header[1] = 126; header.writeUInt16BE(length, 2); }
-      else { header[1] = 127; header.writeBigUInt64BE(BigInt(length), 2); }
-      if (this.server) await this.write(Buffer.concat([header, data]));
-      else {
-        header[1] = header[1]! | 128;
-        const mask = randomBytes(4), payload = Buffer.from(data);
-        for (let i = 0; i < payload.length; i++) payload[i] = payload[i]! ^ mask[i % 4]!;
-        await this.write(Buffer.concat([header, mask, payload]));
-      }
-    } finally { if (control) this.controlQueued--; else this.queued--; release(); }
-  }
-  async write(data: Uint8Array): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { this.close(); finish(new ServiceError("Session output remained blocked; delivery is uncertain.", 408, { retryable: false, outcome: "unknown" })); }, this.writeDeadline);
-      const closed = (): void => finish(new ServiceError("Session disconnected during output.", 410));
-      const finish = (error?: Error | null): void => { clearTimeout(timer); this.socket.off("close", closed); error ? reject(error) : resolve(); };
-      this.socket.once("close", closed);
-      this.socket.write(data, error => finish(error));
-    });
-  }
-  async message(): Promise<{ binary: boolean; data: Uint8Array } | null> {
-    let kind = 0, size = 0;
-    const assembled = Buffer.alloc(MAX_BINARY_BYTES);
-    for (;;) {
-      const h = await this.read(2), opcode = h[0]! & 15, final = !!(h[0]! & 128);
-      if ((h[0]! & 112) || !!(h[1]! & 128) !== this.server) throw new ServiceError("Invalid masked session frame.", 400);
-      let length = h[1]! & 127;
-      if (length === 126) { length = (await this.read(2)).readUInt16BE(); if (length < 126) throw new ServiceError("Noncanonical session frame.", 400); }
-      else if (length === 127) {
-        const n = (await this.read(8)).readBigUInt64BE();
-        if (n < 65536n || n > BigInt(MAX_BINARY_BYTES)) throw new ServiceError("Session frame exceeds its budget.", 400);
-        length = Number(n);
-      }
-      if (![0, 1, 2, 8, 9, 10].includes(opcode) || (opcode >= 8 && (!final || length > 125))) throw new ServiceError("Unsupported session frame.", 400);
-      if (opcode < 8) {
-        if (opcode === 0 ? kind === 0 : kind !== 0) throw new ServiceError("Invalid fragmented session message.", 400);
-        if (opcode !== 0) kind = opcode;
-        if (size + length > (kind === 1 ? MAX_CONTROL_BYTES : MAX_BINARY_BYTES)) throw new ServiceError("Session message exceeds its budget.", 400);
-      }
-      const mask = this.server ? await this.read(4) : undefined, data = await this.read(length);
-      this.lastFrame = Date.now();
-      if (mask) for (let i = 0; i < length; i++) data[i] = data[i]! ^ mask[i % 4]!;
-      if (opcode === 8) return null;
-      if (opcode === 9) { await this.send(data, 10); continue; }
-      if (opcode === 10) continue;
-      data.copy(assembled, size); size += length;
-      if (final) return { binary: kind === 2, data: assembled.subarray(0, size) };
-    }
-  }
-}
 
 /** HTTP boundary checks are repeated here before durable attachment, including on direct callers. */
 type AttachCommand = Extract<SessionCommand | VideoSessionCommand | DisplaySessionCommand | LiveViewCommand | TunnelCommand, { type: 'sessions.attach' | 'video-sessions.attach' | 'display-sessions.attach' | 'terminal-sessions.attach' | 'live-views.attach' | 'tunnels.attach' }>;
@@ -640,195 +517,4 @@ export function createSessionUpgradeHandler(client: SessionCommandClient, option
       }
     },
   };
-}
-
-/** Bounded raw-socket client, with default TLS verification and no automatic reconnect.
-  * It keeps one bounded read outstanding, so peer pings are answered while the caller is only
- * sending, for example during a native capture. At most one received message waits for
- * `receive()`; once it waits, TCP backpressure applies and pings are answered again only after
- * the caller reads it. Video channels read nothing during capture, so their slot stays empty. */
-export class SessionConnection implements SessionChannel {
-  private pending: Promise<SessionMessage> | undefined;
-  private failure: ServiceError | undefined;
-  private readonly timer: NodeJS.Timeout;
-  private reading = false;
-  private constructor(private readonly peer: SocketPeer, readonly authorized: () => boolean, readonly sessionId: string) {
-    this.timer = setInterval(() => { if (!this.allowed()) this.close(); }, 250); this.timer.unref();
-    this.readAhead();
-  }
-  private readAhead(): Promise<SessionMessage> {
-    this.pending ??= this.peer.message().then(message => {
-      if (!message) throw new ServiceError("Session disconnected; open a new identity without replaying input.", 410, { code: "session_disconnected" });
-      if (message.binary) return message.data;
-      let value: Record<string, unknown>;
-      try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(message.data)) as Record<string, unknown>; encodeControl(value); }
-      catch { throw new ServiceError("Invalid session control.", 400); }
-      return value;
-    }).catch(error => { this.failure ??= error instanceof ServiceError ? error : new ServiceError("Session protocol failed; input is not replayed.", 503, { retryable: false }); this.close(); throw this.failure; });
-    void this.pending.catch(() => {});
-    return this.pending;
-  }
-  private allowed(): boolean { try { return this.authorized() === true && !this.peer.socket.destroyed && !this.peer.socket.readableEnded; } catch { return false; } }
-  /** False once the controller ends the pair (for example on revocation) or authority lapses. */
-  get open(): boolean { return !this.failure && this.allowed(); }
-  private check(): void { if (this.failure) throw this.failure; if (!this.allowed()) throw new ServiceError("Session authorization or connection ended.", 410, { code: "session_disconnected", retryable: false }); }
-  static async connect(origin: string, path: string, token: string, options: { authorized?: () => boolean; binding?: Binding; ca?: ConnectionOptions["ca"]; heartbeat?: SessionHeartbeat; onUnclaimed?: () => void } = {}): Promise<SessionConnection> {
-    let url: URL; try { url = new URL(origin); } catch { throw new ServiceError("Invalid session origin.", 400); }
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash || !/^\/v1\/(?:(hosts|leases)\/[0-9a-f-]+\/(?:sessions|tunnels)|(hosts|machines)\/[0-9a-f-]+\/(?:video-sessions|display-sessions|terminal-sessions|live-views)|leases\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/.test(path)) throw new ServiceError("Invalid session origin or attachment path.", 400);
-    secret(token);
-    const allowed = options.authorized ?? (() => true), heartbeat = heartbeatOption(options.heartbeat);
-    if (!allowed()) { options.onUnclaimed?.(); throw new ServiceError("Session authorization ended.", 410); }
-    const key = randomBytes(16).toString("base64"), expected = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-    const socket = await new Promise<Duplex>((resolve, reject) => {
-      const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, { method: "GET", path, agent: false, timeout: 20_000,
-        ...(options.ca === undefined ? {} : { ca: options.ca }), rejectUnauthorized: true,
-        headers: { Authorization: "Bearer " + token, Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key, "Sec-WebSocket-Protocol": SESSION_PROTOCOL,
-          ...(options.binding ? { "x-canaveral-controller-id": options.binding.controllerId, "x-canaveral-runner-generation": String(options.binding.generation), "x-canaveral-incarnation-id": options.binding.incarnationId } : {}) } });
-      const timer = setTimeout(() => req.destroy(new Error("deadline")), 20_000);
-      req.once("upgrade", (response, stream, head) => {
-        clearTimeout(timer);
-        if (response.statusCode !== 101 || response.headers["sec-websocket-accept"] !== expected || response.headers["sec-websocket-protocol"] !== SESSION_PROTOCOL || response.headers["sec-websocket-extensions"] !== undefined || head.length > MAX_BINARY_BYTES + 14 || !allowed()) {
-          stream.destroy(); reject(new ServiceError("Session upgrade was not accepted.", 409)); return;
-        }
-        stream.pause(); if (head.length) stream.unshift(head); resolve(stream);
-      });
-      req.once("response", response => {
-        clearTimeout(timer); response.destroy();
-        // Capture brokers return these authentication and identity refusals
-        // before claiming a peer, including in v0.7.1. EOF and other statuses
-        // can occur after a durable claim, so they cannot prove non-attachment.
-        if ([401, 403, 404].includes(response.statusCode ?? 0)) options.onUnclaimed?.();
-        reject(response.statusCode === 409 && response.headers["x-canaveral-error"] === "capture_journal_uncertain"
-          ? captureJournalRefusal() : new ServiceError("Session upgrade rejected.", response.statusCode ?? 503));
-      });
-      req.once("error", () => { clearTimeout(timer); reject(new ServiceError("Session connection failed; no input is automatically replayed.", 503, { retryable: false })); });
-      req.end();
-    });
-    return new SessionConnection(new SocketPeer(socket, false, heartbeat), allowed, path.split("/")[5]!);
-  }
-  async sendControl(value: Record<string, unknown>): Promise<void> { this.check(); await this.peer.send(Buffer.from(encodeControl(value))); this.check(); }
-  async sendBytes(value: Uint8Array): Promise<void> {
-    this.check(); if (!(value instanceof Uint8Array) || value.byteLength > MAX_BINARY_BYTES) throw new ServiceError("Session binary messages must fit 64 KiB.", 400);
-    await this.peer.send(value, 2); this.check();
-  }
-  async receive(timeoutSeconds = 30): Promise<SessionMessage | null> {
-    this.check();
-    if (this.reading) throw new ServiceError("Concurrent session reads are not permitted.", 409);
-    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > 120) throw new ServiceError("Invalid session receive timeout.", 400);
-    this.reading = true;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      const value = await Promise.race([this.readAhead(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutSeconds * 1000); })]);
-      if (value !== null) {
-        this.pending = undefined; this.check();
-        if (!(value instanceof Uint8Array)) this.failure = workerError(value, this.sessionId);
-        if (!this.failure) this.readAhead();
-      }
-      return value;
-    } finally { if (timer) clearTimeout(timer); this.reading = false; }
-  }
-  close(): void { clearInterval(this.timer); this.peer.close(); }
-}
-
-/** Durable runner attempt ledger. Only correlation identities and completion/cleanup states are retained. */
-export class SqliteSessionReceipts {
-  constructor(readonly store: SqliteStore, readonly legacyDirectory?: string) {
-    store.transaction(db => db.exec("CREATE TABLE IF NOT EXISTS runner_access_session_attempts (id TEXT PRIMARY KEY,binding TEXT NOT NULL,state TEXT NOT NULL,cleanup TEXT NOT NULL)"));
-  }
-  private binding(job: import("../protocol/session-protocol.ts").RunnerSessionJob): string {
-    return JSON.stringify([identifier(job.id), identifier(job.generation), identifier(job.leaseId), identifier(job.machineId), job.capability]);
-  }
-  claim(job: import("../protocol/session-protocol.ts").RunnerSessionJob): boolean {
-    return this.store.transaction(db => {
-      const binding = this.binding(job), row = db.prepare("SELECT binding FROM runner_access_session_attempts WHERE id=?").get(job.id);
-      if (row) { if (row.binding !== binding) throw new ServiceError("Session attempt identity belongs to another binding.", 409); return false; }
-      if (this.legacyDirectory !== undefined) {
-        try { lstatSync(join(this.legacyDirectory, identifier(job.id) + ".json")); return false; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new ServiceError("Prior session attempt requires inspection.", 409, { retryable: false, outcome: "unknown" }); }
-      }
-      db.prepare("INSERT INTO runner_access_session_attempts VALUES (?,?,'connecting','notNeeded')").run(job.id, binding); return true;
-    });
-  }
-  update(job: import("../protocol/session-protocol.ts").RunnerSessionJob, state: "active" | "complete" | "unknown", cleanup: "notNeeded" | "unknown" | "complete"): void {
-    this.store.transaction(db => {
-      if (!db.prepare("UPDATE runner_access_session_attempts SET state=?,cleanup=? WHERE id=? AND binding=?").run(state, cleanup, job.id, this.binding(job)).changes) throw new ServiceError("Session attempt binding differs.", 409);
-    });
-  }
-}
-
-/** Native helper facade; only an owner-injected authenticated assignment binding can enable it. */
-export class GuestHelperAccess {
-  readonly inspectionSystems = new Set(["macos"]);
-  readonly supportsScopedDesktop = true;
-  constructor(readonly resolve: (machine: Record<string, unknown>, image: Record<string, unknown>, folder: string) => GuestHelperBinding | Promise<GuestHelperBinding>) {}
-  private async binding(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string): Promise<GuestHelperBinding> {
-    if (image.os !== "macos") throw new ServiceError("This guest helper adapter supports macOS only.", 409, { code: "capability_unsupported" });
-    const binding = await this.resolve(machine, image, folder);
-    if (!(binding instanceof GuestHelperBinding)) throw new ServiceError("Native guest assignment binding is missing.", 409);
-    return binding;
-  }
-  private app(app: string | undefined): void { if (app !== undefined) throw new ServiceError("Native guest files do not use simulator app containers.", 400); }
-  async control(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, request: Record<string, unknown>, terminalAuthority?: () => boolean, dispatch?: () => void): Promise<Record<string, unknown>> {
-    const args = request.arguments;
-    if (!args || typeof args !== "object" || Array.isArray(args)) throw new ServiceError("Invalid native guest arguments.", 400);
-    const action = request.action;
-    if (typeof action === "string" && ["shell-open", "shell-read", "shell-write", "shell-resize", "shell-close"].includes(action)) {
-      const b = await this.binding(machine, image, folder);
-      return new GuestChunkShells((path, body) => {
-        if (terminalAuthority && !terminalAuthority()) throw new ServiceError("Terminal authorization ended before guest dispatch.", 410);
-        return b.call(path, body, action === "shell-close", dispatch);
-      }).control(action, args as Record<string, unknown>);
-    }
-    if (action === "list-files") {
-      const v = exact(args, ["path"]), b = await this.binding(machine, image, folder);
-      return new GuestChunkFiles((path, body) => b.call(path, body)).list(v.path as string);
-    }
-    if (action === "accessibility" && !Object.keys(args).length) return this.inspect(machine, image, folder);
-    throw new ServiceError("This action requires an owned display context or is unsupported.", 409, { code: "capability_unsupported", retryable: false });
-  }
-  async inspect(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string): Promise<Record<string, unknown>> {
-    const b = await this.binding(machine, image, folder), value = await b.call("/v1/accessibility", null);
-    jsonBytes(value, MAX_INSPECTION_BYTES); validateSnapshot(value);
-    if (value.source !== "macos-accessibility" || value.coordinateSpace !== "screen-points") throw new ServiceError("Native accessibility source or coordinates differ.", 409);
-    return value;
-  }
-  private readonly displayed = new WeakMap<GuestHelperBinding, number>();
-  /** Desktop readiness: a verified binding to this launch's helper whose display returned a
-   * well-formed frame within the last 30 seconds. The probe is a read; it claims and resets
-   * no input. Re-probing keeps Ready from outliving the helper or its certificate. */
-  async ready(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, now = performance.now()): Promise<boolean> {
-    const b = await this.binding(machine, image, folder), last = this.displayed.get(b);
-    if (last === undefined || now - last >= 30000) {
-      let value: Record<string, unknown>;
-      try { value = await b.call("/v1/display/frame", null); }
-      catch (error) {
-        // The helper refuses a frame while a user's input is in flight. That is a live helper,
-        // not a lost one: keep the last verified result and probe again on the next poll.
-        if (error instanceof ServiceError && error.status === 409 && ["input_busy", "input_stale"].includes(error.code)) {
-          if (!b.authorized()) throw new ServiceError("Guest helper binding ended.", 410);
-          return last !== undefined;
-        }
-        throw error;
-      }
-      const frame = value.frame && typeof value.frame === "object" ? value.frame as Record<string, unknown> : {};
-      const size = (n: unknown) => Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= 4096;
-      if (typeof frame.pngBase64 !== "string" || !frame.pngBase64.startsWith("iVBORw0KGgo") || !size(frame.width) || !size(frame.height)) { this.displayed.delete(b); return false; }
-      this.displayed.set(b, now);
-    }
-    if (!b.authorized()) throw new ServiceError("Guest helper binding ended.", 410);
-    return true;
-  }
-  async desktop(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string): Promise<DisplayConnection> { return this.desktopSession(machine, image, folder, () => true); }
-  async desktopSession(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, authorized: () => boolean): Promise<DisplayConnection> {
-    const b = await this.binding(machine, image, folder);
-    return connectGuestDisplay((path, body) => b.call(path, body, path === "/v1/display/release"), () => authorized() && b.authorized(), b.cleanupAuthorized ?? b.authorized);
-  }
-  async streamUpload(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, path: string, app: string | undefined, reader: ByteReader, size: number, authorized: () => boolean): Promise<{ uploaded: number; durable: true }> {
-    this.app(app); const b = await this.binding(machine, image, folder);
-    return new GuestChunkFiles((route, body) => b.call(route, body)).upload(path, reader, size, () => authorized() && b.authorized());
-  }
-  async streamDownload(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, path: string, app?: string, authorized: () => boolean = () => true): Promise<VerifiedDownload> {
-    this.app(app); const b = await this.binding(machine, image, folder);
-    return new GuestChunkFiles((route, body) => b.call(route, body)).download(path, () => authorized() && b.authorized());
-  }
 }

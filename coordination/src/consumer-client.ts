@@ -12,6 +12,10 @@ import type { IncomingMessage, OutgoingHttpHeaders } from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
 import tls from "node:tls";
+import { ConsumerError, ConsumerConfigurationError } from "./protocol/consumer-errors.ts";
+
+export { ConsumerError, ConsumerConfigurationError } from "./protocol/consumer-errors.ts";
+export type { ErrorOutcome } from "./protocol/consumer-errors.ts";
 
 /** Consumer HTTP SDK for the application/lease subset of the packaged OpenAPI contract.
  * It never retries, rotates credentials, follows redirects or generates identifiers.
@@ -168,24 +172,6 @@ function boundOperation(value: unknown, leaseId: string, id: string): Operation 
   return value as unknown as Operation;
 }
 
-export type ErrorOutcome = "unknown" | undefined;
-/** Base for all SDK errors. `outcome === "unknown"` means a mutation may or may not have taken effect. */
-export class ConsumerError extends Error {
-  readonly code: string;
-  readonly outcome: ErrorOutcome;
-  readonly requestId: string | undefined;
-  /** SDK errors never authorize an automatic retry; service errors echo the controller's hint. */
-  readonly retryable: boolean;
-  constructor(name: string, message: string, code: string, options: { outcome?: "unknown"; requestId?: string; retryable?: boolean } = {}) {
-    super(message);
-    this.name = name; this.code = code; this.outcome = options.outcome;
-    this.requestId = options.requestId; this.retryable = options.retryable ?? false;
-  }
-}
-/** Invalid local options or request, raised before any network activity. */
-export class ConsumerConfigurationError extends ConsumerError {
-  constructor(message: string, code = "invalid_configuration") { super("ConsumerConfigurationError", message, code); }
-}
 /** The controller returned its structured error shape (or the legacy error-only 503). */
 export class ConsumerServiceError extends ConsumerError {
   readonly status: number;

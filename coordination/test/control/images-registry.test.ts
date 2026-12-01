@@ -4,8 +4,10 @@ import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { allowedUrl, catalogue, checksums, ImageLibrary, openSource, registryEntry, resolveRegistrySource, validateEntrySource } from "../../src/control/images.ts";
-import type { ImageReader, RegistrySource, RegistryWorkerOptions } from "../../src/control/images.ts";
+import { allowedUrl, catalogue, registryEntry, validateEntrySource } from "../../src/protocol/images.ts";
+import { checksums, ImageLibrary, openSource, resolveRegistrySource } from "../../src/host/images.ts";
+import type { ImageReader, RegistryWorkerOptions } from "../../src/host/images.ts";
+import type { RegistrySource } from "../../src/protocol/images.ts";
 
 const payload = Buffer.alloc(512); payload.set([81, 70, 73, 251, 0, 0, 0, 3]);
 const digest = createHash("sha256").update(payload).digest("hex");
