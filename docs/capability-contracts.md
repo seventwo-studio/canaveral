@@ -121,6 +121,8 @@ do. In particular:
 | `lease:` on the Linux ledger, sessions | `AccessSessions.authenticate()`: 403 `lease_credential_required` for the owning application's key, 401 otherwise, including for an absent lease |
 | `lease:` on the Linux ledger, commands | `LinuxLeases` operations: 401 for any key that is not the current lease key, the owning application's key included |
 | `lease:` on the Linux ledger, transfers | `LinuxLeases` transfers (`linux-leases.ts`, `identity-worker.ts`): 403 `credential_role` for an application, operator, account or runner credential; 404 for another lease's key |
+| `lease:` on the Linux ledger, `display/*` (no legacy route) | An owning application key receives 403 `lease_credential_required` |
+| `lease:` on the Linux ledger, `commands/run` (no legacy route for this key) | An owning application key receives 401 `unauthenticated` |
 | Either | A lease ID that neither ledger knows falls through to 404 only where the old route did (`/v1/leases/{id}` returns `undefined` from both modules) |
 
 The conformance harness records each old route's denial sequence and checks
