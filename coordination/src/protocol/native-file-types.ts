@@ -1,3 +1,6 @@
+import type { FileEntry } from "./capabilities/adapters.ts";
+import type { BoundedList } from "./capabilities/bounded-list.ts";
+
 export interface RunOptions { env: Record<string, string>; timeoutMs: number; maxBytes: number; input?: Uint8Array; displayInput?: boolean; waitForExit?: boolean }
 /** read must return at most count bytes, write may be short; implementations enforce timeoutMs. */
 export interface NativePipe {
@@ -21,6 +24,8 @@ export interface ContainerDirectory {
   directory(name: string): Promise<ContainerDirectory>;
   exists(name: string): Promise<boolean>;
   list(): Promise<{ name: string; kind: "file" | "directory" }[]>;
+  /** Separate from the legacy scan, which caps before sorting. */
+  listPinned?(): Promise<BoundedList<FileEntry>>;
   download(name: string): Promise<Download>;
   createExclusive(name: string): Promise<{ write(data: Uint8Array): Promise<number>; sync(): Promise<void>; close(): Promise<void> }>;
   /** rename must check the staged entry still identifies the exclusively created file. */

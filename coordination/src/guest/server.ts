@@ -24,6 +24,7 @@ export interface GuestServiceBindings {
   ready(): boolean;
   files: {
     list(path: string): Promise<Record<string, unknown>>;
+    listPinned?(path: string): Promise<Record<string, unknown>>;
     download(path: string): Promise<VerifiedDownload & { identity: string }>;
     /** Retains a native parent handle across exclusive staging, sync and final publication. */
     parent(path: string): Promise<{ directory: PinnedDirectory; name: string; close(): Promise<void> }>;
@@ -63,6 +64,10 @@ export function createGuestServices(bindings: GuestServiceBindings): GuestServer
         return bindings.shells.control(action, validated.arguments);
       }
       if (action === "list-files") return bindings.files.list(guestPath(args.path, "absolute", true));
+      if (action === "list-files-pinned") {
+        if (!bindings.files.listPinned) throw new ServiceError("Pinned file listings are unavailable.", 409, { code: "capability_unsupported" });
+        return bindings.files.listPinned(guestPath(args.path, "absolute", true));
+      }
       if (action === "push") {
         const data = decodeData(args.data), path = guestPath(args.path, "absolute"); let offset = 0;
         await upload(path, { read: async maximum => { const part = data.subarray(offset, offset + maximum); offset += part.length; return part; } }, data.length, () => true);

@@ -15,6 +15,7 @@ export function androidTransferFixture(folder: string, executable: string) {
   elf.writeUInt16LE(3, 16);
   elf.writeUInt16LE(183, 18);
   elf.write("upload-pinned", 64);
+  elf.write("list-pinned", 80);
   const file = "canaveral-transfer-arm64", sha256 = createHash("sha256").update(elf).digest("hex");
   const manifest = join(folder, "android-transfer.json");
   writeFileSync(join(folder, file), elf);
@@ -36,8 +37,10 @@ export function androidTransferFixture(folder: string, executable: string) {
     },
     pipe: (async (argv, options) => {
       const command = /^exec '[^']+' (upload-pinned) '([^']+)' (\d+) ([a-f0-9-]{36})$/.exec(argv.at(-1)!);
-      assert.ok(command);
-      return new NodeMobilePipe([executable, ...command.slice(1)], options);
+      const listing = /^exec '[^']+' (list-pinned) '([^']+)'$/.exec(argv.at(-1)!);
+      const args = command ?? listing;
+      assert.ok(args);
+      return new NodeMobilePipe([executable, ...args.slice(1)], options);
     }) satisfies NonNullable<MobileTransport["pipe"]>,
   };
 }

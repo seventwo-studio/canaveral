@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { ServiceError } from "../../../../errors.ts";
-import type { AdapterContext, FilesAdapter } from "../../../../protocol/capabilities/adapters.ts";
+import type { AdapterContext, FileEntry, FilesAdapter } from "../../../../protocol/capabilities/adapters.ts";
 import type { CapabilityOperation } from "../../../../protocol/capabilities/descriptor.ts";
+import { FILE_LIST_ENTRIES, pinnedFileList } from "../../../../protocol/capabilities/file-list.ts";
+import type { BoundedList } from "../../../../protocol/capabilities/bounded-list.ts";
 import { capabilityUnsupported } from "../../../../protocol/capabilities/errors.ts";
 import { validateCapabilityPath } from "../../../../protocol/capabilities/pinned-path.ts";
 import { copyDownload, GUEST_CHUNK, transferSize, WIRE_CHUNK } from "../../../../protocol/transfers.ts";
@@ -13,6 +15,8 @@ const READ_BYTES = 4 * 1048576;
 
 interface FileBackend {
   available(ctx: AdapterContext): boolean;
+  list?(ctx: AdapterContext, path: string, app?: string): Promise<BoundedList<FileEntry> | Record<string, unknown>>;
+  canList?(ctx: AdapterContext): boolean;
   download?: NonNullable<GuestAccess["streamDownload"]>;
   upload?: NonNullable<GuestAccess["streamUpload"]>;
   streamUpload?(ctx: AdapterContext, path: string, app: string | undefined, reader: ByteReader, size: number, replace: boolean): Promise<Record<string, unknown>>;
@@ -22,21 +26,24 @@ interface FileBackend {
 export function pinnedFiles(paths: "container" | "absolute", backend: FileBackend): FilesAdapter {
   const descriptor: FilesAdapter["descriptor"] = ctx => {
     const operations: CapabilityOperation<"files">[] = [];
-    const read = backend.available(ctx) && !!backend.download;
-    const upload = backend.available(ctx) && !!backend.upload && (backend.canUpload?.(ctx) ?? true);
+    const available = backend.available(ctx);
+    const list = available && !!backend.list && (backend.canList?.(ctx) ?? true);
+    const read = available && !!backend.download;
+    const upload = available && !!backend.upload && (backend.canUpload?.(ctx) ?? true);
+    if (list) operations.push("list");
     if (read) operations.push("read");
     if (upload) operations.push("write");
     const stream = (read || upload && !!backend.streamUpload) && !!ctx.machine.lease;
     if (stream) operations.push("transfer");
     return { version: 1, ready: ctx.machine.ready === true, operations, paths,
-      limits: { ...(read ? { readBytes: READ_BYTES } : {}), ...(upload ? { writeBytes: GUEST_CHUNK } : {}),
+      limits: { ...(list ? { listEntries: FILE_LIST_ENTRIES } : {}), ...(read ? { readBytes: READ_BYTES } : {}), ...(upload ? { writeBytes: GUEST_CHUNK } : {}),
         ...(stream ? { transferChunkBytes: WIRE_CHUNK, transferModes: ["stream"] } : {}) },
       ...(paths === "container" ? { extensions: { "ios.appContainer": true } } : {}) };
   };
   const pathFor = (ctx: AdapterContext, operation: CapabilityOperation<"files">, path: string, app?: string) => {
     if (!descriptor(ctx).operations.includes(operation)) throw capabilityUnsupported();
     requireAuthority(ctx);
-    return validateCapabilityPath(paths, path, app);
+    return validateCapabilityPath(paths, path, app, operation === "list");
   };
   const openDownload = async (ctx: AdapterContext, path: string, app?: string): Promise<VerifiedDownload> => {
     if (!backend.download) throw capabilityUnsupported();
@@ -56,6 +63,14 @@ export function pinnedFiles(paths: "container" | "absolute", backend: FileBacken
   };
   return {
     descriptor,
+    ...(backend.list ? {
+      async list(ctx, path, app) {
+        const resolved = pathFor(ctx, "list", path, app);
+        const result = await backend.list!(ctx, resolved, app);
+        requireAuthority(ctx);
+        return pinnedFileList(result);
+      },
+    } : {}),
     ...(backend.download ? {
       async read(ctx, path, app) {
         const source = await openDownload(ctx, pathFor(ctx, "read", path, app), app);

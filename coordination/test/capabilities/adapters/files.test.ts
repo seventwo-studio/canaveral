@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createLinuxServices } from "../../../src/guest/linux-services.ts";
 import { GuestHelperAccess } from "../../../src/guest/helper-access.ts";
 import type { FilesAdapter } from "../../../src/protocol/capabilities/adapters.ts";
 import { filesConformance } from "../../../src/protocol/capabilities/conformance/index.ts";
 import type { ConformanceFixture, ConformanceRequest } from "../../../src/protocol/capabilities/conformance/index.ts";
+import { FILE_LIST_ENTRIES } from "../../../src/protocol/capabilities/file-list.ts";
 import { capabilityUnsupported } from "../../../src/protocol/capabilities/errors.ts";
 import { copyDownload, GUEST_CHUNK, WIRE_CHUNK } from "../../../src/protocol/transfers.ts";
 import { GuestHelperBinding, validateRelayMessage } from "../../../src/protocol/session-protocol.ts";
@@ -102,7 +103,24 @@ for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) 
       namespace: { body: { ...location, path: os === "ios" ? "/container/file" : "file" } },
     };
     const bytes = update.toString("base64");
+    const listPath = os === "ios" ? "." : "/container";
+    const listBody = { ...location, path: listPath };
+    const listRequest = { body: listBody };
+    const largeListing = (names: readonly string[]) => ({
+      seed: names, request: { body: { ...listBody, path: os === "ios" ? "listing" : "/container/listing" } },
+    });
     const cases: ConformanceFixture<"files">["cases"] = {
+      list: [{
+        request: listRequest,
+        paths: {
+          traversal: { body: { ...listBody, path: os === "ios" ? "../container" : "/container/../container" } },
+          link: { body: { ...listBody, path: os === "ios" ? "escape" : "/container/escape" } },
+          namespace: { body: { ...listBody, path: os === "ios" ? "/container" : "." } },
+        },
+        assertResult: reply => assert.deepEqual(reply.result, { path: listPath, entries: [
+          { name: "escape", kind: "symlink" }, { name: "file", kind: "file" },
+        ], truncated: false }),
+      }],
       read: [{ request, paths, assertResult: reply => assert.deepEqual(reply.result, { data: initial, mediaType: "application/octet-stream" }) }],
       transfer: [{
         request: { id: identity, body: { ...location, direction: "download" } },
@@ -128,7 +146,8 @@ for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) 
         const result = await copyDownload(source, { write: part => part.length });
         assert.equal(result.bytes, initial.length);
       });
-      return fixture.invoke(op, req, ctx, operations, opCtx => {
+      return fixture.invoke(op, req, ctx, operations, async opCtx => {
+        if (op === "list") return { path: input, ...await adapter.list!(opCtx, path, app) };
         if (op === "read") return adapter.read!(opCtx, path, app);
         if (op === "write") return adapter.write!(opCtx, path, Buffer.from(data ?? "", "base64"), app);
         throw capabilityUnsupported();
@@ -136,7 +155,18 @@ for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) 
     };
     const write = (length: number): ConformanceRequest => ({ id: identity, body: { ...location, data: Buffer.alloc(length).toString("base64") } });
     return { ...fixture, adapter, cases, invoke, limits: descriptor.limits, stream: stream.stream,
-      seed(size) { seeded = Buffer.alloc(Number(size)); writeFileSync(pathname, seeded); },
+      listing: largeListing,
+      seed(value) {
+        if (Array.isArray(value)) {
+          const directory = join(base, "listing");
+          rmSync(directory, { force: true, recursive: true });
+          mkdirSync(directory);
+          for (const name of value) writeFileSync(join(directory, name as string), "");
+        } else {
+          seeded = Buffer.alloc(Number(value));
+          writeFileSync(pathname, seeded);
+        }
+      },
       observe() {
         const effects = [pathname, join(outside, "file")].flatMap((p, index) => {
           const content = readFileSync(p);
@@ -146,6 +176,20 @@ for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) 
       },
       async close() { try { await closeGuest?.(); } finally { fixture.close(); } },
       boundaries: {
+        listEntries: {
+          async at(f) {
+            const { seed, request } = largeListing(Array.from({ length: FILE_LIST_ENTRIES }, (_, n) => String(n)));
+            await f.seed(seed);
+            const { result } = await f.invoke("list", request, f.context());
+            assert.equal((result as { truncated: boolean }).truncated, false);
+          },
+          async over(f) {
+            const { seed, request } = largeListing(Array.from({ length: FILE_LIST_ENTRIES + 1 }, (_, n) => String(n)));
+            await f.seed(seed);
+            return (await f.invoke("list", request, f.context())).result;
+          },
+          assertTruncated: result => assert.equal((result as { truncated: boolean }).truncated, true),
+        },
         transferChunkBytes: {
           async at() { validateRelayMessage("download", "host", Buffer.alloc(WIRE_CHUNK), true); },
           async over() { validateRelayMessage("download", "host", Buffer.alloc(WIRE_CHUNK + 1), true); },

@@ -6,6 +6,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { ServiceError, object } from "../errors.ts";
 import { assignmentFingerprint, StateLock, noLinks, present } from "../runtime-process.ts";
 import type { LeaseAuthorization } from "../runtime-process.ts";
+import { pinnedFileList } from "../protocol/capabilities/file-list.ts";
+import { guestPath as validateGuestPath } from "../protocol/transfers.ts";
 import { baselineReference } from "../protocol/templates.ts";
 import { BaselineStore } from "./android-baselines.ts";
 import type { BaselineBinding } from "./android-baselines.ts";
@@ -971,11 +973,85 @@ export class AndroidProvider extends MobileProvider {
     if (this.config.transferHelperManifest == null) unsupported("Android durable uploads require a configured native transfer helper.");
     loadHelper(this.config, image);
   }
-  hasPinnedUpload(image: RecordValue): boolean {
+  private hasPinnedHelper(image: RecordValue, command: "upload-pinned" | "list-pinned"): boolean {
     if (!this.transport?.pipe || this.config.transferHelperManifest == null) return false;
-    try { return loadHelper(this.config, image).data.includes(Buffer.from("upload-pinned\0")); }
+    try { return loadHelper(this.config, image).data.includes(Buffer.from(command + "\0")); }
     catch { return false; }
   }
+  hasPinnedUpload(image: RecordValue): boolean { return this.hasPinnedHelper(image, "upload-pinned"); }
+  hasPinnedList(image: RecordValue): boolean { return this.hasPinnedHelper(image, "list-pinned"); }
+
+  private async withTransferHelper<T>(machine: RecordValue, image: RecordValue, folder: string, helper: TransferHelper, check: Authorized,
+    work: (launch: (args: string) => Promise<NativePipe>, recheck: () => Promise<void>, id: string) => Promise<T>): Promise<T> {
+    await authorized(check);
+    const storage = this.storage(machine, image), serial = await this.endpoint(machine, storage, check);
+    if (!serial) throw new ServiceError("Android device is not connected.");
+    const recheck = async () => { await authorized(check); this.storage(machine, image); await this.owned(machine, serial); await authorized(check); };
+    await recheck();
+    const id = randomUUID(), directory = "/data/local/tmp/.canaveral-transfer-" + id, installed = directory + "/helper";
+    privateDirectory(folder);
+    const temporary = path.join(folder, "android-helper-" + id);
+    fs.writeFileSync(temporary, helper.data, { flag: "wx", mode: 0o600 });
+    let directoryOwned = false, pipe: NativePipe | undefined;
+    let result: T;
+    try {
+      await recheck();
+      if (await this.adb(serial, ["shell", `umask 077; mkdir -m 700 -- ${quote(directory)} && printf '%s' ${quote("CREATED " + id)}`]) !== "CREATED " + id) throw new ServiceError("Helper directory creation was not confirmed.");
+      directoryOwned = true;
+      await recheck(); await this.adb(serial, ["push", temporary, installed]);
+      await recheck();
+      if ((await this.adb(serial, ["shell", `chmod 500 ${quote(installed)} && sha256sum -- ${quote(installed)}`])).split(/\s+/).join(" ") !== helper.sha256 + " " + installed) throw new ServiceError("Installed helper identity was not confirmed.");
+      const launch = async (args: string) => {
+        await recheck();
+        pipe = await this.pipe([this.tool("adb"), "-s", serial, "shell", "-T", `exec ${quote(installed)} ${args}`]);
+        return pipe;
+      };
+      result = await work(launch, recheck, id);
+    } finally {
+      if (pipe) await pipe.close().catch(() => {});
+      fs.unlinkSync(temporary);
+      if (directoryOwned) try { await recheck(); await this.adb(serial, ["shell", `rm -f -- ${quote(installed)}; rmdir -- ${quote(directory)}`]); } catch { /* No guest cleanup after authorization ends; no recursive removal. */ }
+    }
+    await recheck();
+    return result;
+  }
+
+  async listPinned(machine: RecordValue, image: RecordValue, folder: string, target: string, check: Authorized) {
+    this.executionAllowed(machine);
+    validateGuestPath(target, "absolute", true);
+    await authorized(check);
+    if (!this.transport?.pipe || this.config.transferHelperManifest == null) unsupported("Pinned Android listings require a transfer helper.");
+    const helper = loadHelper(this.config, image);
+    if (!helper.data.includes(Buffer.from("list-pinned\0"))) unsupported("The Android helper does not support pinned listings.");
+    return this.withTransferHelper(machine, image, folder, helper, check, async launch => {
+      const pipe = await launch(`list-pinned ${quote(target)}`);
+      const chunks: Uint8Array[] = [];
+      const deadline = performance.now() + 30000;
+      let size = 0;
+      for (;;) {
+        await authorized(check);
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw new ServiceError("Pinned Android listing timed out.", 409);
+        const chunk = await pipe.read(65536, remaining);
+        await authorized(check);
+        if (!chunk.length) break;
+        size += chunk.length;
+        if (chunk.length > 65536 || size > 1_048_576) throw new ServiceError("Pinned Android listing exceeds its envelope.", 413);
+        chunks.push(chunk);
+      }
+      if (await pipe.wait(Math.max(1, deadline - performance.now())) !== 0) throw new ServiceError("Pinned Android listing was refused.", 409);
+      const fields = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)).split("\0");
+      const header = fields.shift();
+      if (fields.pop() !== "" || fields.length % 2 !== 0 ||
+          (header !== "CANAVERAL_LIST_V1 FULL" && header !== "CANAVERAL_LIST_V1 TRUNCATED")) {
+        throw new ServiceError("Malformed pinned Android listing.", 409);
+      }
+      const entries = [];
+      for (let i = 0; i < fields.length; i += 2) entries.push({ kind: fields[i], name: fields[i + 1] });
+      return pinnedFileList({ entries, truncated: header === "CANAVERAL_LIST_V1 TRUNCATED" });
+    });
+  }
+
   async streamUpload(machine: RecordValue, image: RecordValue, folder: string, destination: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized, pinnedOnly = false): Promise<RecordValue> {
     this.executionAllowed(machine);
     guestPath(destination, app); integer(size, "transfer length", 0, Number.MAX_SAFE_INTEGER); await authorized(check);
@@ -987,40 +1063,20 @@ export class AndroidProvider extends MobileProvider {
     }
     const helper = loadHelper(this.config, image);
     if (pinnedOnly && !helper.data.includes(Buffer.from("upload-pinned\0"))) unsupported("The Android helper does not support pinned uploads.");
-    await authorized(check);
-    const storage = this.storage(machine, image), serial = await this.endpoint(machine, storage, check);
-    if (!serial) throw new ServiceError("Android device is not connected.");
-    const recheck = async () => { await authorized(check); this.storage(machine, image); await this.owned(machine, serial); await authorized(check); };
-    await recheck();
-    const id = randomUUID(), directory = "/data/local/tmp/.canaveral-transfer-" + id, installed = directory + "/helper";
-    privateDirectory(folder);
-    const temporary = path.join(folder, "android-helper-" + id);
-    fs.writeFileSync(temporary, helper.data, { flag: "wx", mode: 0o600 });
-    let directoryOwned = false, pipe: NativePipe | undefined, commitAttempted = false;
+    let commitAttempted = false;
     try {
-      await recheck();
-      if (await this.adb(serial, ["shell", `umask 077; mkdir -m 700 -- ${quote(directory)} && printf '%s' ${quote("CREATED " + id)}`]) !== "CREATED " + id) throw new ServiceError("Helper directory creation was not confirmed.");
-      directoryOwned = true;
-      await recheck(); await this.adb(serial, ["push", temporary, installed]);
-      await recheck();
-      if ((await this.adb(serial, ["shell", `chmod 500 ${quote(installed)} && sha256sum -- ${quote(installed)}`])).split(/\s+/).join(" ") !== helper.sha256 + " " + installed) throw new ServiceError("Installed helper identity was not confirmed.");
-      await recheck();
-      pipe = await this.pipe([this.tool("adb"), "-s", serial, "shell", "-T", `exec ${quote(installed)} ${pinnedOnly ? "upload-pinned" : "upload"} ${quote(destination)} ${size} ${id}`]);
-      await copyUpload(reader, bytes => writeAll(pipe!, bytes, check), size, check);
-      if (!(await receiptLine(pipe, check)).equals(Buffer.from(`CANAVERAL_TRANSFER_V1 STAGED ${id} ${size}\n`))) throw new ServiceError("Staged upload receipt did not match.");
-      await recheck();
-      commitAttempted = true;
-      await writeAll(pipe, Buffer.from(`COMMIT ${id}\n`), check); await pipe.end();
-      if (!(await receiptLine(pipe, check)).equals(Buffer.from(`CANAVERAL_TRANSFER_V1 COMMITTED ${id} ${size}\n`))) throw new ServiceError("Committed upload receipt did not match.");
-      if (await pipe.wait(30000) !== 0 || (await pipe.read(1, 30000)).length) throw new ServiceError("Helper completion was not confirmed.");
-      await recheck();
+      await this.withTransferHelper(machine, image, folder, helper, check, async (launch, recheck, id) => {
+        const pipe = await launch(`${pinnedOnly ? "upload-pinned" : "upload"} ${quote(destination)} ${size} ${id}`);
+        await copyUpload(reader, bytes => writeAll(pipe, bytes, check), size, check);
+        if (!(await receiptLine(pipe, check)).equals(Buffer.from(`CANAVERAL_TRANSFER_V1 STAGED ${id} ${size}\n`))) throw new ServiceError("Staged upload receipt did not match.");
+        await recheck();
+        commitAttempted = true;
+        await writeAll(pipe, Buffer.from(`COMMIT ${id}\n`), check); await pipe.end();
+        if (!(await receiptLine(pipe, check)).equals(Buffer.from(`CANAVERAL_TRANSFER_V1 COMMITTED ${id} ${size}\n`))) throw new ServiceError("Committed upload receipt did not match.");
+        if (await pipe.wait(30000) !== 0 || (await pipe.read(1, 30000)).length) throw new ServiceError("Helper completion was not confirmed.");
+        await recheck();
+      });
     } catch (error) { if (commitAttempted) throw publicationUncertain(); throw error; }
-    finally {
-      if (pipe) await pipe.close().catch(() => {});
-      fs.unlinkSync(temporary);
-      if (directoryOwned) try { await recheck(); await this.adb(serial, ["shell", `rm -f -- ${quote(installed)}; rmdir -- ${quote(directory)}`]); } catch { /* No guest cleanup after authorization ends; no recursive removal. */ }
-    }
-    try { await recheck(); } catch { throw publicationUncertain(); }
     return { uploaded: size, durable: true };
   }
   private async legacyUpload(machine: RecordValue, image: RecordValue, destination: string, reader: ByteReader, size: number, check: Authorized): Promise<RecordValue> {
