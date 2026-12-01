@@ -1,3 +1,4 @@
+import { RELEASE_0_10_0_EPOCH } from "../protocol/release.ts";
 import { formatTarget } from "../protocol/capabilities/target.ts";
 
 const operationRoutes: Readonly<Record<string, string>> = {
@@ -22,11 +23,11 @@ function mapped(routes: Readonly<Record<string, string>>, value: unknown): strin
   return typeof value === "string" && Object.hasOwn(routes, value) ? routes[value] : undefined;
 }
 
-/** Release packaging supplies the published 0.10.0 timestamp. Never substitute startup or build time. */
+/** Release preparation records the published 0.10.0 timestamp. Never substitute startup or build time. */
 export function aliasHeaders(
-  path: string, method: string, body: Record<string, unknown>, result?: unknown, epoch = process.env.CANAVERAL_0_10_0_RELEASE_EPOCH,
+  path: string, method: string, body: Record<string, unknown>, result?: unknown, epoch: number | null = RELEASE_0_10_0_EPOCH,
 ): { Deprecation: string; Link: string } | undefined {
-  if (!epoch || !/^[1-9][0-9]{0,11}$/.test(epoch)) return undefined;
+  if (epoch === null || !Number.isSafeInteger(epoch) || epoch <= 0) return undefined;
   const [, version, collection, id, resource = "", ...suffix] = path.split("/");
   if (version !== "v1" || !id) return undefined;
   const view = result && typeof result === "object" ? result as Record<string, unknown> : {};
