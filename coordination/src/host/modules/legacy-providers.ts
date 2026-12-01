@@ -165,14 +165,15 @@ function statusFactory(kind: "model" | "containerd", env: Environment): ModuleFa
   };
 }
 
-export function legacyModuleFactories(providerFactory: LegacyProviderFactory = createProvider, overrides: Partial<Environment> = {}): ModuleFactory[] {
+export function legacyModuleFactories(providerFactory: LegacyProviderFactory = createProvider, overrides: Partial<Environment> = {},
+  options: { injectedProvider?: boolean } = {}): ModuleFactory[] {
   const env = { platform: process.platform, arch: process.arch, run, lstat: lstatSync, receipt: readReceipt, ...overrides };
   const providers: ModuleFactory[] = providerKinds.map(kind => ({
     kind,
     async create(config, state, name = kind) {
       if (config.provider !== undefined && config.provider !== kind) throw unavailable();
       const provider = await providerFactory(config.provider === kind ? config : { ...config, provider: kind }, state);
-      if (provider.kind !== kind) throw unavailable();
+      if (provider.kind !== kind && !options.injectedProvider) throw unavailable();
       return new LegacyProviderModule(kind, name, config, state, provider);
     },
   }));
