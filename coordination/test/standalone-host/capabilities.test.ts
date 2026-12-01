@@ -177,7 +177,7 @@ test("failed local allocation retains capacity and can start after the owner pro
       if (action === "start") { if (++triedStart === 1) throw new Error("Uncertain allocation"); return "running"; }
       if (action === "stop") return "stopped";
       const request = String(entry.machine.localDeletionId);
-      if (!triedDelete) { triedDelete = request; throw new ServiceError("Lost cleanup response", 503); }
+      if (!triedDelete) { triedDelete = request; throw new ServiceError("Lost cleanup response at /home/owner/state token=secret-value", 503); }
       assert.equal(request, triedDelete);
       return "deleted";
     },
@@ -193,7 +193,8 @@ test("failed local allocation retains capacity and can start after the owner pro
   await post(target + "/stop");
   assert.equal(triedStart, 2);
   await assert.rejects(post(target + "/delete"), { code: "helper_cancellation_uncertain" });
-  assert.deepEqual(logs, ["Host-local machine deletion failed (unavailable): Lost cleanup response"]);
+  assert.deepEqual(logs, ["Host-local machine deletion failed (unavailable); see the deletion journal."]);
+  assert.ok(logs.every(line => !line.includes("secret-value") && !line.includes("/home/owner")));
   assert.deepEqual(ledger.localReservation(), resources);
   await post(target + "/delete");
   assert.deepEqual(ledger.localReservation(), { cpu: 0, memoryMiB: 0, diskGiB: 0 });

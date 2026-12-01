@@ -198,11 +198,10 @@ export class LocalMachines {
       return updated;
     } catch (error) {
       if (action === "delete") {
-        // Raw process and filesystem errors can contain arguments, credentials and paths.
-        const [code, message] = error instanceof ServiceError ? [error.code, error.message] :
-          getSystemErrorMap().get((error as NodeJS.ErrnoException | undefined)?.errno ?? 0) ?? ["unavailable", "Unexpected backend error."];
-        const reason = message.split(/[\r\n]/, 1)[0]!.slice(0, 256).replace(/[^ -~]/g, "?");
-        this.log(`Host-local machine deletion failed (${code}): ${reason}`);
+        // Error messages can contain arguments, credentials and paths, so only a stable code is logged.
+        const code = error instanceof ServiceError ? error.code :
+          getSystemErrorMap().get((error as NodeJS.ErrnoException | undefined)?.errno ?? 0)?.[0] ?? "unavailable";
+        this.log(`Host-local machine deletion failed (${String(code).replace(/[^A-Za-z0-9_-]/g, "?").slice(0, 64)}); see the deletion journal.`);
       }
       throw uncertain();
     }
