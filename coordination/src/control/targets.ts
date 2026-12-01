@@ -151,7 +151,8 @@ export function rejectTargetOperation(image: Record<string, unknown>, action: st
   const unsupported = (() => {
     switch (action) {
       case "list-files": return os !== "ios" && !(guestAccess === true && (os === "linux" || os === "macos" && !offered)) && !(os === "android" && offered?.files?.paths === "absolute");
-      case "pull": case "push": return os !== "ios" && !(guestAccess === true && os === "linux");
+      case "pull": return os !== "ios" && !(guestAccess === true && os === "linux");
+      case "push": return os !== "ios" && !(guestAccess === true && os === "linux") && !(os === "android" && offered?.files?.paths === "absolute");
       case "shell": return os !== "android";
       case "tap": case "swipe": case "text": case "key": case "rotate": case "location": case "hierarchy": return !mobile;
       case "screenshot": case "accessibility-action": return !mobile && !(graphicalGuest && os === "linux");

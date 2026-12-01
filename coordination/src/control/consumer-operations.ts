@@ -94,7 +94,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
           if (!image) throw new ServiceError("Unknown environment member.", 404);
           const template = object(JSON.parse(String(image.template)));
           if (old.result !== UNIFIED_QUEUE_RESULT &&
-              (template.os !== "android" || request.action !== "list-files" || !persistedOffer(image.offer)?.capabilityAdapters)) {
+              (template.os !== "android" || !["list-files", "push"].includes(request.action) || !persistedOffer(image.offer)?.capabilityAdapters)) {
             rejectTargetOperation(template, request.action, true, request.arguments);
           }
         }

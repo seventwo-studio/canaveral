@@ -52,9 +52,11 @@ function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unk
   const caps = capabilities(image);
   const supported = result.capabilities;
   const offered = offeredCapabilities(offer.capabilityAdapters as Parameters<typeof offeredCapabilities>[0], image, lease);
-  if (os === "android" && caps.files && offered?.files?.paths === "absolute" && offered.files.operations.includes("list")) {
-    supported.files = { version: 1, ready, operations: ["list"], paths: "absolute",
-      limits: { listEntries: 2000, listBytes: 6 * 1048576 } };
+  if (os === "android" && caps.files && offered?.files?.paths === "absolute") {
+    const operations = (["list", "write"] as const).filter(operation => offered.files?.operations.includes(operation));
+    if (operations.length) supported.files = { version: 1, ready, operations, paths: "absolute",
+      limits: { ...(operations.includes("list") ? { listEntries: 2000, listBytes: 6 * 1048576 } : {}),
+        ...(operations.includes("write") ? { writeBytes: GUEST_CHUNK } : {}) } };
   }
   if (caps.files && os !== "android" && os !== "windows") {
     const operations: CapabilityOperation<"files">[] = os === "macos" ? ["list"] : ["list", "read", "write"];
@@ -105,10 +107,10 @@ function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unk
     for (const name of Object.keys(supported) as CapabilityName[]) {
       const current = supported[name]!;
       const bound = offered[name];
-      // The controller owns artifact admission, tunnel views and the existing
-      // capture coordinators. Host claims narrow their provider-side operations.
-      const controllerOwned = (operation: string) => name === "apps" && operation === "upload" ||
-        name === "network" || name === "display" && (operation === "live" || operation === "record");
+      // The controller owns upload admission and tunnel views, while the host
+      // must bind the native installation and tunnel effects.
+      const controllerOwned = (operation: string) => name === "apps" && operation === "upload" && offered.apps?.operations.includes("install") ||
+        name === "network" && operation === "list" && offered.network?.operations.includes("tunnel");
       const operations = current.operations.filter(operation => controllerOwned(operation) ||
         (bound?.operations as readonly string[] | undefined)?.includes(operation));
       if (!operations.length) { delete supported[name]; continue; }

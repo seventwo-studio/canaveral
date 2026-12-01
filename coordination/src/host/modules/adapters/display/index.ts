@@ -12,6 +12,7 @@ import type { Control } from "../operations.ts";
 /** Attach only through existing host session owners. They own the generation,
  * assignment boot identity, display input ownership and capture cleanup. */
 export type DisplaySessions = Pick<DisplayAdapter, "view" | "live" | "record"> & {
+  /** Availability of the session owner, including handlers bound when a broker job attaches. */
   offered(ctx: AdapterContext, operation: "view" | "live" | "record"): boolean;
 };
 
@@ -23,10 +24,10 @@ export function displayAdapter(os: "linux" | "macos" | "android" | "ios", contro
     const access = image.os === os && (mobile ? image.mode === "device" : image.mode === "desktop" && image.guestAccess === true);
     if (access) {
       if (os !== "macos") operations.push("screenshot");
-      if (sessions?.view && sessions.offered(ctx, "view")) operations.push("view");
+      if (sessions?.offered(ctx, "view")) operations.push("view");
       if (mobile && (!machine.lease || os === "android")) {
-        if (sessions?.live && sessions.offered(ctx, "live")) operations.push("live");
-        if (sessions?.record && sessions.offered(ctx, "record")) operations.push("record");
+        if (sessions?.offered(ctx, "live")) operations.push("live");
+        if (sessions?.offered(ctx, "record")) operations.push("record");
       }
     }
     return { version: 1, ready: machine.ready === true, operations,
@@ -48,7 +49,8 @@ export function displayAdapter(os: "linux" | "macos" | "android" | "ios", contro
     },
     async view(ctx, request, channel) {
       requireOperation(ctx, "view");
-      await sessions!.view!(ctx, { id: uuid(request.id) }, channel);
+      if (!sessions?.view) throw capabilityUnsupported();
+      await sessions.view(ctx, { id: uuid(request.id) }, channel);
     },
     async live(ctx, request, channel) {
       requireOperation(ctx, "live");
@@ -56,12 +58,14 @@ export function displayAdapter(os: "linux" | "macos" | "android" | "ios", contro
       if (ttlSeconds !== undefined && (!Number.isSafeInteger(ttlSeconds) || ttlSeconds < LIVE_VIEW_MIN_SECONDS || ttlSeconds > LIVE_VIEW_SECONDS)) {
         throw new ServiceError("Invalid live view duration.", 400);
       }
-      await sessions!.live!(ctx, { ...request, id: uuid(request.id) }, channel);
+      if (!sessions?.live) throw capabilityUnsupported();
+      await sessions.live(ctx, { ...request, id: uuid(request.id) }, channel);
     },
     async record(ctx, request, channel) {
       requireOperation(ctx, "record");
       validateVideoOptions(request);
-      await sessions!.record!(ctx, { ...request, id: uuid(request.id) }, channel);
+      if (!sessions?.record) throw capabilityUnsupported();
+      await sessions.record(ctx, { ...request, id: uuid(request.id) }, channel);
     },
   };
 }

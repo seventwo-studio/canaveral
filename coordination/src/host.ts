@@ -1273,6 +1273,7 @@ export class HostRunner {
     const format = this.adapters(runtime).apps?.installFormat(image);
     return {
       display: this.displayBinding(runtime, false),
+      ...(runtime.openTunnel && this.offer.leaseTunnelProtocol === 1 ? { tunnels: { offered: () => true } } : {}),
       ...(format && runtime.installArtifact ? { artifacts: {
         installUploaded: async (ctx, { artifact }) => {
           if (!runtime.operate || !task) throw capabilityUnsupported();
@@ -1320,7 +1321,12 @@ export class HostRunner {
     const path = join(this.state, "capability-receipts.sqlite");
     noLinks(path);
     const receipts = this.capabilityReceipts ??= new SqliteCapabilityReceipts(new SqliteStore(path));
-    const call = queuedCall(adapters, capability, verb, descriptor, { ...args, id }).call;
+    let call: ReturnType<typeof queuedCall>["call"];
+    try { call = queuedCall(adapters, capability, verb, descriptor, { ...args, id }, machineId).call; }
+    catch (error) {
+      if (!(error instanceof ServiceError)) throw error;
+      return { state: "failed", result: { code: error.code } };
+    }
     const { receipt } = await dispatchCapability(ctx, descriptor.operations, { id, target, capability, operation: verb,
       body: { ...args, machineId, assignment: assignmentFingerprint(machine) } }, receipts, call, (result, failure) => {
       if (providerReport) {
@@ -1879,7 +1885,9 @@ export class HostRunner {
   }
   private displayBinding(runtime: Runtime, local: boolean): DisplaySessions {
     return {
-      offered: (ctx, operation) => operation === "view" && (
+      offered: (ctx, operation) => operation !== "view"
+        ? !local && !!this.adapters(runtime).display?.video(ctx.image, operation === "live")
+        : (
         !!this.adapters(runtime).display?.mobileTarget(ctx.image, ctx.machine, this.offer.mobileDisplay) ||
         ctx.image.mode === "desktop" && ctx.image.guestAccess === true &&
           (ctx.image.os === "macos" ? !!runtime.guestHelperBinding : !!this.guest?.desktop)),

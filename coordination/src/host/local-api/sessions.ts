@@ -224,6 +224,7 @@ export class LocalSessions {
     recheck.unref();
     socket.once("close", () => { clearInterval(recheck); this.end(row, "disconnected"); });
     let reading = false, writing = false;
+    let pending: ReturnType<SocketPeer["message"]> | undefined;
     const check = () => { if (!authorized()) throw new ServiceError("Host-local session authorization ended.", 410); };
     const send = async (data: Uint8Array, binary: boolean) => {
       check();
@@ -241,10 +242,17 @@ export class LocalSessions {
         check();
         if (reading) throw new ServiceError("Host-local session already has a pending read.", 409);
         reading = true;
-        const timer = timeoutSeconds === undefined ? undefined : setTimeout(() => peer.close(), Math.max(1, timeoutSeconds * 1000));
+        let timer: NodeJS.Timeout | undefined;
         try {
-          const message = await peer.message();
+          pending ??= peer.message();
+          const idle = Symbol();
+          const message = timeoutSeconds === undefined ? await pending : await Promise.race([
+            pending, new Promise<typeof idle>(resolve => { timer = setTimeout(() => resolve(idle), timeoutSeconds * 1000); }),
+          ]);
           check();
+          // Short terminal polls must leave an unfinished frame for the next read.
+          if (message === idle) return null;
+          pending = undefined;
           if (!message) return null;
           row.lastActivity = Date.now();
           return validateRelayMessage(row.spec.relay, "consumer", message.data, message.binary);

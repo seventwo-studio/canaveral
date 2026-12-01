@@ -155,7 +155,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
         const original = machine(db, old.machine, principal);
         if (req.targetRoute && old.machine === mid && old.result !== UNIFIED_QUEUE_RESULT) {
           const image = object(JSON.parse(original.template));
-          if (image.os !== "android" || request.action !== "list-files" || !persistedOffer(original.host_offer)?.capabilityAdapters) {
+          if (image.os !== "android" || !["list-files", "push"].includes(request.action) || !persistedOffer(original.host_offer)?.capabilityAdapters) {
             rejectTargetOperation(image, request.action, false, request.arguments);
           }
         }
