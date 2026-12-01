@@ -16,6 +16,7 @@ interpreter dependency to the controller, host or SDK; see
 - [applications](applications.md)
 - [client recovery](client-recovery.md)
 - [cold storage](cold-storage.md) (park, restore and delete stopped Apple Linux VMs in an S3-compatible or directory store; one native trial with a directory store, no S3 server qualified)
+- [component boundaries](component-boundaries.md) (proposed: host, host modules, controller and SDK boundaries, one contract per capability across runtimes, and a staged migration; not implemented)
 - [real browser API and agent-runtime forwarding](browser-api.md)
 - [consumer api](consumer-api.md)
 - [TypeScript consumer SDK](consumer-sdk.md)
