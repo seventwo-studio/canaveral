@@ -107,6 +107,8 @@ export async function listenLocalApi(state: string, config: LocalApiConfig, api:
           const auth = authority(request);
           const watch = setInterval(() => { if (!auth.authorized()) cancel.abort(unauthenticated()); }, 100);
           watch.unref();
+          const stopWatch = () => clearInterval(watch);
+          cancel.signal.addEventListener("abort", stopWatch, { once: true });
           try {
             if (request.headers["transfer-encoding"] !== undefined || request.headers.expect !== undefined ||
                 request.headers.trailer !== undefined || request.headers.upgrade !== undefined ||
@@ -123,7 +125,10 @@ export async function listenLocalApi(state: string, config: LocalApiConfig, api:
             if (!result) throw notFound();
             auth.current();
             respond(response, result);
-          } finally { clearInterval(watch); }
+          } finally {
+            stopWatch();
+            cancel.signal.removeEventListener("abort", stopWatch);
+          }
         } finally { pending--; }
       } catch (error) { respond(response, failure(cancel.signal.reason instanceof ServiceError ? cancel.signal.reason : error, request.method === "POST")); }
     })();

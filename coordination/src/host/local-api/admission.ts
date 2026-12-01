@@ -1,4 +1,5 @@
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { randomUUID } from "node:crypto";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -8,11 +9,13 @@ import { resources } from "../../protocol/templates.ts";
 import { jsonBytes, uuid } from "../../protocol/transfers.ts";
 import { MAX_RESULT } from "../../protocol/device-operations.ts";
 import type { OperationIntent, OperationReceipt } from "../../protocol/capabilities/receipts.ts";
-import { noLinks, present, privateDirectory, syncDirectory, type RecordValue } from "../../runtime-process.ts";
+import { noLinks, present, syncDirectory, type RecordValue } from "../../runtime-process.ts";
+import { trustedPrivateDirectory } from "./private-path.ts";
 
 type LocalState = "pending" | "starting" | "stopping" | "running" | "stopped" | "unknown" | "deleted";
 export interface LocalMachine {
   id: string;
+  publicId: string;
   owner: string;
   intent: RecordValue;
   machine: RecordValue;
@@ -39,7 +42,8 @@ export class LocalAdmission {
     const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='missing_controller_assignments'").get()) return [];
-      return db.prepare("SELECT id FROM missing_controller_assignments ORDER BY id").all().map(row => String(row.id));
+      return db.prepare(`SELECT id FROM missing_controller_assignments UNION ALL
+        SELECT id FROM controller_work WHERE id LIKE 'upload:%' OR id LIKE 'images:%' ORDER BY id`).all().map(row => String(row.id));
     } finally { db.close(); }
   }
   private readonly db: DatabaseSync;
@@ -47,7 +51,7 @@ export class LocalAdmission {
   constructor(state: string, private readonly capacity: ResourceVector) {
     const path = LocalAdmission.path(state);
     const root = join(state, "local-api");
-    privateDirectory(root);
+    trustedPrivateDirectory(root);
     noLinks(path);
     if (!present(path)) {
       closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
@@ -82,6 +86,13 @@ export class LocalAdmission {
           id TEXT NOT NULL, step INTEGER NOT NULL, fingerprint TEXT NOT NULL, view TEXT NOT NULL,
           evicted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id,step)
         );`);
+      // Older local machines keep their public UUID, stored receipts and native ownership.
+      this.transaction(() => {
+        if (!this.db.prepare("PRAGMA table_info(admissions)").all().some(column => column.name === "public_id")) {
+          this.db.exec("ALTER TABLE admissions ADD COLUMN public_id TEXT; UPDATE admissions SET public_id=id WHERE origin='local';");
+        }
+        this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS local_public_identity ON admissions(owner,public_id) WHERE origin='local'");
+      });
       this.db.prepare("UPDATE operations SET receipt=json_set(receipt,'$.state','unknown','$.result',json(?)) WHERE json_extract(receipt,'$.state')='queued'")
         .run(JSON.stringify({ code: "helper_cancellation_uncertain", detail: "Host restarted before the operation outcome was recorded." }));
       this.db.exec(`UPDATE sessions SET view=json_set(view,'$.state','unknown','$.error','controller_restarted')
@@ -117,7 +128,7 @@ export class LocalAdmission {
   }
 
   private local(row: Record<string, SQLOutputValue>): LocalMachine {
-    return { id: String(row.id), owner: String(row.owner), intent: JSON.parse(String(row.intent)) as RecordValue,
+    return { id: String(row.id), publicId: String(row.public_id), owner: String(row.owner), intent: JSON.parse(String(row.intent)) as RecordValue,
       machine: JSON.parse(String(row.machine)) as RecordValue, observed: row.observed as LocalState };
   }
 
@@ -138,16 +149,20 @@ export class LocalAdmission {
   }
 
   /** Legacy jobs lack one common capacity vector. Keep them exclusive with local reservations. */
-  holdControllerWork(id: string): boolean {
+  holdControllerWork(id: string, newOnly = false): boolean {
     return this.transaction(() => {
       if (this.busy()) return false;
-      this.db.prepare("INSERT OR IGNORE INTO controller_work VALUES (?)").run(id);
-      return true;
+      const { changes } = this.db.prepare("INSERT OR IGNORE INTO controller_work VALUES (?)").run(id);
+      return !newOnly || changes === 1;
     });
   }
 
   releaseControllerWork(id: string): void {
     this.db.prepare("DELETE FROM controller_work WHERE id=?").run(id);
+  }
+
+  hasControllerWork(id: string): boolean {
+    return this.db.prepare("SELECT 1 FROM controller_work WHERE id=?").get(id) !== undefined;
   }
 
   missingControllerIds(): string[] {
@@ -163,13 +178,13 @@ export class LocalAdmission {
     });
   }
 
-  hasScratch(target: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM local_scratch JOIN sessions USING(id) WHERE target=? LIMIT 1").get(target);
+  hasScratch(target: string, owner: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM local_scratch JOIN sessions USING(id) WHERE target=? AND owner=? LIMIT 1").get(target, owner);
   }
 
-  hasOpenTransfer(target: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM sessions WHERE target=? AND family='files/transfers'
-      AND json_extract(view,'$.state') IN ('created','writing','reading','unknown') LIMIT 1`).get(target);
+  hasOpenTransfer(target: string, owner: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM sessions WHERE target=? AND owner=? AND family='files/transfers'
+      AND json_extract(view,'$.state') IN ('created','writing','reading','unknown') LIMIT 1`).get(target, owner);
   }
 
   hasUncertainInstall(target: string, id: string): boolean {
@@ -240,14 +255,16 @@ export class LocalAdmission {
     });
   }
 
-  create(id: string, owner: string, intent: RecordValue, prepare: () => RecordValue, authorized: () => void): { entry: LocalMachine; created: boolean } {
-    uuid(id);
+  private publicRow(publicId: string, owner: string) {
+    return this.db.prepare("SELECT * FROM admissions WHERE origin='local' AND owner=? AND public_id=?").get(owner, publicId);
+  }
+
+  create(publicId: string, owner: string, intent: RecordValue, prepare: (nativeId: string) => RecordValue, authorized: () => void): { entry: LocalMachine; created: boolean } {
+    publicId = uuid(publicId);
     return this.transaction(() => {
       authorized();
-      const row = this.row(id);
-      if (row?.origin === "controller") throw new ServiceError("Unknown host-local machine.", 404);
+      const row = this.publicRow(publicId, owner);
       if (row) {
-        if (row.owner !== owner) throw new ServiceError("Unknown host-local machine.", 404);
         const entry = this.local(row);
         if (!isDeepStrictEqual(entry.intent, intent)) throw conflict();
         return { entry, created: false };
@@ -255,18 +272,20 @@ export class LocalAdmission {
       if (this.db.prepare("SELECT 1 FROM controller_work LIMIT 1").get()) {
         throw new ServiceError("Controller work holds shared host capacity.", 409);
       }
-      const machine = prepare();
+      let id = randomUUID();
+      while (this.row(id)) id = randomUUID();
+      const machine: RecordValue = { ...prepare(id), id };
       const size = resources(machine.resources);
       if (!this.fits(size)) throw new ServiceError("Host has insufficient unreserved capacity.", 409);
-      this.db.prepare(`INSERT INTO admissions(id,origin,owner,intent,machine,observed,cpu,memoryMiB,diskGiB,held)
-        VALUES (?,'local',?,?,?,'pending',?,?,?,1)`).run(id, owner, JSON.stringify(intent), JSON.stringify(machine), size.cpu, size.memoryMiB, size.diskGiB);
-      return { entry: { id, owner, intent, machine, observed: "pending" }, created: true };
+      this.db.prepare(`INSERT INTO admissions(id,origin,owner,intent,machine,observed,cpu,memoryMiB,diskGiB,held,public_id)
+        VALUES (?,'local',?,?,?,'pending',?,?,?,1,?)`).run(id, owner, JSON.stringify(intent), JSON.stringify(machine), size.cpu, size.memoryMiB, size.diskGiB, publicId);
+      return { entry: { id, publicId, owner, intent, machine, observed: "pending" }, created: true };
     });
   }
 
   read(id: string, owner: string): LocalMachine | undefined {
-    const row = this.row(id);
-    return row?.origin === "local" && row.owner === owner && row.held === 1 ? this.local(row) : undefined;
+    const row = this.publicRow(id, owner);
+    return row?.held === 1 ? this.local(row) : undefined;
   }
 
   list(owner?: string): LocalMachine[] {

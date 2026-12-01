@@ -72,7 +72,7 @@ function fileCall(adapter: FilesAdapter, descriptor: CapabilityDescriptor<"files
 }
 
 export function queuedCall(adapters: Partial<CapabilityAdapters>, capability: CapabilityName, operation: string,
-  descriptor: CapabilityDescriptor<CapabilityName>, body: Record<string, unknown>) {
+  descriptor: CapabilityDescriptor<CapabilityName>, body: Record<string, unknown>, publicId: string) {
   const { id, ...args } = body;
   const requestId = uuid(id);
   if (capability === "files" && adapters.files) {
@@ -112,8 +112,8 @@ export function queuedCall(adapters: Partial<CapabilityAdapters>, capability: Ca
         if (loss !== "host" && loss !== "store") throw new ServiceError("Invalid loss confirmation.", 400);
         const abandon = adapterMethod(lifecycle, "abandon");
         return { id: requestId, call: (ctx: AdapterContext) => {
-          if (ctx.machine.id !== confirmed) throw new ServiceError("Machine confirmation differs.", 400);
-          return abandon(ctx, { confirmMachineId: confirmed, loss });
+          if (publicId !== confirmed) throw new ServiceError("Machine confirmation differs.", 400);
+          return abandon(ctx, { confirmMachineId: uuid(ctx.machine.id), loss });
         } };
       }
       default: throw capabilityUnsupported();

@@ -24,15 +24,14 @@ test("local and controller admissions retain origin and capacity across uncertai
   const local = db.create(id, "a", intent, prepare, () => {});
   assert.equal(local.created, true);
   assert.equal(db.create(id, "a", intent, () => assert.fail("replay may not dispatch"), () => {}).created, false);
-  assert.throws(() => db.create(id, "b", intent, prepare, () => {}), { status: 404 });
   assert.throws(() => db.create(id, "a", { name: "changed" }, prepare, () => {}), { status: 409 });
   assert.deepEqual(db.read(id, "a"), local.entry);
   assert.equal(db.read(id, "b"), undefined);
-  const batch = [id, assigned, blocked].map(id => ({ id, resources: reservation }));
+  const batch = [local.entry.id, assigned, blocked].map(id => ({ id, resources: reservation }));
   let result = db.admitController(batch, new Set());
   assert.deepEqual(result.accepted.map(machine => machine.id), [assigned]);
-  assert.deepEqual(result.refused.map(machine => machine.id), [id, blocked]);
-  assert.throws(() => db.create(assigned, "a", intent, prepare, () => {}), { status: 404 });
+  assert.deepEqual(result.refused.map(machine => machine.id), [local.entry.id, blocked]);
+  assert.throws(() => db.create(assigned, "a", intent, prepare, () => {}), { status: 409 });
   db.update({ ...local.entry, observed: "unknown" });
   db.close();
   db = new LocalAdmission(state, capacity);
@@ -42,7 +41,7 @@ test("local and controller admissions retain origin and capacity across uncertai
   assert.equal(result.accepted[0]?.id, blocked);
   db.update({ ...local.entry, observed: "deleted" });
   assert.deepEqual(db.localReservation(), zero);
-  assert.equal(db.admitController([{ id, resources: reservation }], new Set()).refused.length, 1, "cleanup must not confer controller origin");
+  assert.equal(db.admitController([{ id: local.entry.id, resources: reservation }], new Set()).refused.length, 1, "cleanup must not confer controller origin");
 });
 
 test("authenticated heartbeat reservation reduces controller placement capacity, including an explicit clear", t => {
@@ -101,7 +100,7 @@ test("missing controller reservations require explicit release and allow fresh c
   assert.equal(db.controllerOwns(id), true);
   assert.equal(db.releaseMissingController(id), true);
   assert.equal(db.admitController([row], new Set()).accepted.length, 1);
-  assert.throws(() => db.create(id, "a", {}, () => ({ id, resources: reservation }), () => {}), { status: 404 });
+  assert.throws(() => db.create(id, "a", {}, () => ({ id, resources: reservation }), () => {}), { status: 409 });
 });
 
 test("artifact quota leaves slots for a second local owner", t => {
@@ -138,4 +137,34 @@ test("offline reservation release needs both a missing assignment and runtime ab
   proof = true;
   await release();
   assert.deepEqual(LocalAdmission.listMissing(state), []);
+});
+
+test("upload reservation recovery requires a quiescent library without unbound bytes", async t => {
+  const { writeFileSync, unlinkSync } = await import("node:fs");
+  const { ImageLibrary } = await import("../../src/host/images.ts");
+  const { releaseControllerReservation } = await import("../../src/host/local-api/reservations.ts");
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-upload-proof-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const db = new LocalAdmission(state, capacity), library = new ImageLibrary(state);
+  const hold = "upload:" + randomUUID(), id = randomUUID();
+  assert.ok(db.holdControllerWork(hold));
+  db.close();
+  const staged = join(library.root, randomUUID() + ".partial");
+  const orphaned = join(library.root, "a".repeat(64) + ".raw");
+  writeFileSync(staged, "interrupted upload");
+  writeFileSync(orphaned, "publication without a manifest");
+  const release = () => releaseControllerReservation(state, { capacity }, hold);
+  await assert.rejects(release(), /absence cannot be verified/);
+  unlinkSync(staged);
+  await assert.rejects(release(), /absence cannot be verified/);
+  assert.deepEqual(LocalAdmission.listMissing(state), [hold]);
+  const blocked = new LocalAdmission(state, capacity);
+  try { assert.throws(() => blocked.create(id, "owner", {}, () => ({ resources: reservation }), () => {}), /Controller work holds/); }
+  finally { blocked.close(); }
+  unlinkSync(orphaned);
+  await release();
+  assert.deepEqual(LocalAdmission.listMissing(state), []);
+  const available = new LocalAdmission(state, capacity);
+  try { assert.ok(available.create(id, "owner", {}, () => ({ resources: reservation }), () => {}).created); }
+  finally { available.close(); }
 });

@@ -1,29 +1,29 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 import { parse, resolve, sep } from "node:path";
 import { ServiceError } from "../../errors.ts";
-import { present, privateDirectory } from "../../runtime-process.ts";
 
-/** Check existing ancestors before mkdir, then check the complete chain in place. */
+/** Walk and create one component at a time. Never follow a link, including after a sticky ancestor. */
 export function trustedPrivateDirectory(path: string): void {
-  const absolute = resolve(path);
-  const check = () => {
-    const uid = process.getuid?.();
-    if (uid === undefined) return;
-    let directory = parse(absolute).root, requireOwner = false;
-    for (const component of ["", ...absolute.slice(directory.length).split(sep).filter(Boolean)]) {
-      if (component) directory = resolve(directory, component);
-      if (!present(directory)) break;
-      const info = lstatSync(directory);
-      const writable = (info.mode & 0o022) !== 0;
-      if (!info.isDirectory() || (info.uid !== 0 && info.uid !== uid) ||
-          (requireOwner && (info.uid !== uid || writable)) ||
-          (writable && !(info.mode & 0o1000))) {
-        throw new ServiceError("The host-local path has an untrusted directory ancestor.", 409);
-      }
-      requireOwner = writable;
+  const absolute = resolve(path), uid = process.getuid?.();
+  let directory = parse(absolute).root, requireOwner = false;
+  const components = ["", ...absolute.slice(directory.length).split(sep).filter(Boolean)];
+  const untrusted = () => new ServiceError("The host-local path has an untrusted directory ancestor.", 409);
+
+  for (const [index, component] of components.entries()) {
+    if (component) directory = resolve(directory, component);
+    let info, made = false;
+    try { info = lstatSync(directory); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !component) throw error;
+      mkdirSync(directory, { mode: 0o700 });
+      made = true;
+      info = lstatSync(directory);
     }
-  };
-  check();
-  privateDirectory(absolute);
-  check();
+    const writable = (info.mode & 0o022) !== 0;
+    const privateComponent = made || requireOwner || index === components.length - 1;
+    if (!info.isDirectory() || (uid !== undefined && (privateComponent ?
+        info.uid !== uid || (info.mode & 0o7777) !== 0o700 :
+        (info.uid !== 0 && info.uid !== uid) || (writable && !(info.mode & 0o1000))))) throw untrusted();
+    requireOwner = uid !== undefined && writable;
+  }
 }

@@ -43,8 +43,8 @@ export interface LocalMachineBackend {
 }
 
 function machineView(entry: LocalMachine): RecordValue {
-  const { id, name, templateId, template, resources, desired, templateRevision, arch, hostId } = entry.machine;
-  return { id, name, templateId, templateRevision, arch, hostId, template, resources, ownerId: entry.owner,
+  const { name, templateId, template, resources, desired, templateRevision, arch, hostId } = entry.machine;
+  return { id: entry.publicId, name, templateId, templateRevision, arch, hostId, template, resources, ownerId: entry.owner,
     desired, observed: entry.observed, ready: entry.observed === "running", origin: "local",
     ...(entry.machine.localRecovery === true ? { recoveryRequired: true } : {}) };
 }
@@ -81,7 +81,7 @@ export class LocalMachines {
       this.running.add(entry.id);
       try {
         const authority: AdapterContext = { ...this.backend.runtime(entry).context, signal,
-          authorized: () => !this.closing && !signal.aborted && !!this.ledger.read(entry.id, entry.owner) };
+          authorized: () => !this.closing && !signal.aborted && !!this.ledger.read(entry.publicId, entry.owner) };
         if (!authority.authorized()) continue;
         const observed = await this.backend.observe(entry, authority);
         if (!authority.authorized() || !observed ||
@@ -99,7 +99,7 @@ export class LocalMachines {
 
   private context(entry: LocalMachine, auth: Authority, scope: Scope, signal: AbortSignal): AdapterContext {
     return { ...this.backend.runtime(entry).context, signal,
-      authorized: () => !this.closing && !signal.aborted && auth.authorized(scope) && !!this.ledger.read(entry.id, entry.owner) };
+      authorized: () => !this.closing && !signal.aborted && auth.authorized(scope) && !!this.ledger.read(entry.publicId, entry.owner) };
   }
 
   private machine(id: string, auth: Authority, scope: Scope): LocalMachine {
@@ -125,7 +125,7 @@ export class LocalMachines {
       operations: [...new Set(["start", "stop", ...(runtime.canDelete ? ["delete"] : []),
         ...((lifecycle.operations ?? []) as string[]).filter(op => op !== "delete")])],
     });
-    const target = formatTarget({ kind: "machine", machineId: entry.id });
+    const target = formatTarget({ kind: "machine", machineId: entry.publicId });
     const { os, mode, arch, isolation } = object(entry.machine.template);
     return validateTargetDescriptor({ target, kind: "machine", platform: { os, mode, arch },
       ...(typeof isolation === "string" ? { isolation } : {}),
@@ -134,7 +134,7 @@ export class LocalMachines {
   }
 
   private requireIdle(entry: LocalMachine, includeSessions: boolean): void {
-    if (this.running.has(entry.id) || includeSessions && this.sessions.uses(`machine:${entry.id}`)) throw busy();
+    if (this.running.has(entry.id) || includeSessions && this.sessions.uses(`machine:${entry.publicId}`, entry.owner)) throw busy();
   }
 
   private async performLifecycle(entry: LocalMachine, action: LifecycleAction, ctx: AdapterContext): Promise<LocalMachine> {
@@ -145,7 +145,7 @@ export class LocalMachines {
     if (action === "delete" && entry.observed !== "stopped" && !entry.machine.localDeletionId) {
       throw new ServiceError("Stop the machine and confirm its execution has ended before deleting it.", 409);
     }
-    if (action === "delete" && (this.ledger.hasScratch("machine:" + entry.id) || this.ledger.hasOpenTransfer("machine:" + entry.id))) throw busy();
+    if (action === "delete" && (this.ledger.hasScratch("machine:" + entry.publicId, entry.owner) || this.ledger.hasOpenTransfer("machine:" + entry.publicId, entry.owner))) throw busy();
     const desired = action === "start" ? "running" : "stopped";
     const transition = action === "start" ? "starting" : "stopping";
     if (action !== "delete" && (entry.observed === desired || entry.observed === transition) && entry.machine.desired === desired) return entry;
@@ -199,7 +199,7 @@ export class LocalMachines {
       const intent = validateMachineRequest(await readBody());
       const principal = auth.current("host:write");
       const { entry, created } = this.ledger.create(String(intent.id), principal.owner, intent,
-        () => { this.backend.gate(); return this.backend.prepare(intent, principal.owner); },
+        id => { this.backend.gate(); return this.backend.prepare({ ...intent, id }, principal.owner); },
         () => { if (signal.aborted || this.closing) throw new ServiceError("Host-local request has ended.", 410); auth.current("host:write"); });
       if (!created) return { body: machineView(entry) };
       let updated: LocalMachine;
@@ -239,7 +239,7 @@ export class LocalMachines {
     if (family === "apps/artifacts") {
       if (method === "GET" && id && !action) return { body: this.artifacts.read(uuid(id), targetName, entry.owner) };
       if (method !== "POST") return undefined;
-      const body = await readBody(), current = this.machine(entry.id, auth, "host:access");
+      const body = await readBody(), current = this.machine(entry.publicId, auth, "host:access");
       this.requireIdle(current, true);
       this.backend.gate(action === "delete");
       const ctx = this.context(current, auth, "host:access", signal);
@@ -263,7 +263,7 @@ export class LocalMachines {
       if (method === "GET" && !id && family === "network/tunnels") return { body: this.sessions.list(targetName, entry.owner, family) };
       if (method !== "POST") return undefined;
       const body = await readBody();
-      const current = this.machine(entry.id, auth, scope);
+      const current = this.machine(entry.publicId, auth, scope);
       if (family === "files/transfers" && contract) {
         const files = contract as CapabilityDescriptor<"files">;
         const ctx = this.context(current, auth, "host:access", signal);
@@ -300,11 +300,11 @@ export class LocalMachines {
       this.requireIdle(current, false);
       if (current.observed !== "running") throw uncertain();
       supports(spec.operation);
-      if (family === "files/transfers" && this.ledger.hasOpenTransfer(targetName)) {
+      if (family === "files/transfers" && this.ledger.hasOpenTransfer(targetName, entry.owner)) {
         throw new ServiceError("Host-local target already has an unfinished transfer.", 429, { code: "transfer_busy" });
       }
       const result = this.sessions.create(targetName, entry.owner, auth.principal.id, family, intent, spec,
-        () => !this.closing && auth.authorized("host:access") && this.ledger.read(entry.id, entry.owner)?.observed === "running",
+        () => !this.closing && auth.authorized("host:access") && this.ledger.read(entry.publicId, entry.owner)?.observed === "running",
         view => this.ledger.finishSession(sessionId, view));
       // Persist the UUID before returning a generation that can be attached.
       try { this.ledger.saveSession(sessionId, targetName, entry.owner, family, intent, result.body); }
@@ -313,7 +313,7 @@ export class LocalMachines {
     }
     if (method !== "POST" || id || action) return undefined;
     const body = await readBody();
-    const current = this.machine(entry.id, auth, scope);
+    const current = this.machine(entry.publicId, auth, scope);
     const currentContext = this.context(current, auth, scope, signal);
     if (capability === "lifecycle" && (lifecycleActions as readonly string[]).includes(verb)) {
       supports(verb);
@@ -330,7 +330,7 @@ export class LocalMachines {
       return { body: machineView(await this.powerOff(current, currentContext, runtime.adapters.lifecycle)) };
     }
     if (!contract || !(contract.operations as readonly string[]).includes(verb)) throw capabilityUnsupported();
-    const { id: requestId, call } = queuedCall(runtime.adapters, capability, verb, contract, body);
+    const { id: requestId, call } = queuedCall(runtime.adapters, capability, verb, contract, body, entry.publicId);
     const intent = { id: requestId, target: targetName, capability, operation: verb, body: { ...body, id: requestId } };
     const existing = this.ledger.operation(requestId, entry.owner, targetName);
     if (!existing) {
@@ -353,7 +353,7 @@ export class LocalMachines {
       const { os } = object(current.machine.template);
       if (os !== "linux") throw capabilityUnsupported();
       if (current.observed !== "stopped" || current.machine.localDeletionId ||
-          this.ledger.hasScratch(targetName) || this.ledger.hasOpenTransfer(targetName)) throw busy();
+          this.ledger.hasScratch(targetName, entry.owner) || this.ledger.hasOpenTransfer(targetName, entry.owner)) throw busy();
       const needsParked = ["restore", "delete-parked", "abandon"].includes(verb);
       if ((verb === "park" && current.machine.localCustody) || (needsParked && current.machine.localCustody !== "parked")) throw uncertain();
       if (verb.endsWith("-abort")) {

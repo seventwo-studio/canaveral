@@ -75,6 +75,7 @@ import type { LocalMachine } from "./host/local-api/admission.ts";
 import { LocalAdmission } from "./host/local-api/admission.ts";
 import { resources as resourceVector } from "./protocol/templates.ts";
 import { localApiConfig, removeRememberedSocket, type LocalApiConfig } from "./host/local-api/config.ts";
+import { trustedPrivateDirectory } from "./host/local-api/private-path.ts";
 import { listenLocalApi } from "./host/local-api/server.ts";
 import { localHostIdentity, standaloneOptions } from "./host/local-api/startup.ts";
 import type { HostModule, ModuleCheck } from "./protocol/host-module.ts";
@@ -494,7 +495,8 @@ export class HostRunner {
       if (!info?.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o700) {
         throw new ServiceError("Pre-provision Kubernetes host state as an owned 0700 directory.", 409);
       }
-    } else privateDirectory(this.state);
+    } else if (this.localConfig) trustedPrivateDirectory(this.state);
+    else privateDirectory(this.state);
     this.library = new ImageLibrary(this.state);
     this.config.templates = [...recordsWithoutIds(config.templates), ...this.library.definitions()];
     this.offer = hostOffer(this.config, platform);
@@ -675,13 +677,19 @@ export class HostRunner {
   async importImage(metadata: RecordValue, source: ImageReader, size: number, authorized: () => boolean, committed = false): Promise<RecordValue> {
     if (this.updateAdmissionBlocked) throw new ServiceError("Host update admission is fenced.", 409);
     if (!this.localAdmission) return this.localWork(() => this.library.importStream(metadata, source, size, authorized, imageSettings(this.config, metadata)), committed);
-    const settings = imageSettings(this.config, metadata), key = "images:" + identifier(metadata.id);
+    const settings = imageSettings(this.config, metadata), key = "upload:" + identifier(metadata.id);
     const done = this.beginLocalWork(committed);
+    const admission = this.localAdmission;
     try {
-      if (!this.localAdmission.holdControllerWork(key)) throw new ServiceError("Local machines hold shared host capacity.", 409);
-      const result = await this.library.importStream(metadata, source, size, authorized, settings);
-      this.localAdmission.releaseControllerWork(key);
-      return result;
+      return await this.library.importStream(metadata, source, size, authorized, {
+        ...settings,
+        beforeScratch: () => {
+          if (!admission.holdControllerWork(key, true)) {
+            throw new ServiceError("Local machines hold shared capacity or this upload still needs cleanup proof.", 409);
+          }
+        },
+        scratchReleased: () => admission.releaseControllerWork(key),
+      });
     } finally { done(); }
   }
   private async imageWork(task: RecordValue, context: HostWorkContext): Promise<RecordValue> {

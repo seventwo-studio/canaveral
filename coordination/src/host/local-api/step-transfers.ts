@@ -54,7 +54,7 @@ export class LocalStepTransfers {
       return { status: 200, body: { created: false, transfer: saved.view } };
     }
     if (!authorized()) throw fail("unauthenticated", 401);
-    if (this.active.size >= 16 || this.ledger.hasOpenTransfer(target)) throw fail("transfer_busy", 429);
+    if (this.active.size >= 16 || this.ledger.hasOpenTransfer(target, owner)) throw fail("transfer_busy", 429);
     const view: TransferResource = { id, target, direction: intent.direction, mode: "steps", state: "created",
       offset: 0, bytes: intent.bytes ?? null, sha256: intent.sha256 ?? null, durable: false,
       error: null, updatedAt: new Date().toISOString() };

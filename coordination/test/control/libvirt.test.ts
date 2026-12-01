@@ -286,7 +286,11 @@ test("libvirt startup is observed without replaying the launch and absence requi
   f.write("libvirt-execution", { ...b.identity(), phase: "start-requested" });
   f.driver.xml = bindDomainXML(domainXML(f.machine, f.image, f.disk), b);
   f.image._localAuthorized = () => true;
+  let uid = 0, reportedUri = "qemu:///system";
+  f.provider.config.unfilteredDomainInventory = true;
+  f.adapters.effectiveUid = () => uid;
   f.adapters.run = async (argv, options) => {
+    if (argv[3] === "uri") return reportedUri;
     if (argv[3] === "list") return f.driver.present ? (argv.includes("--name") ? "cvm-" + f.machine.id : String(f.machine.id)) : "";
     return run(argv, options);
   };
@@ -298,5 +302,13 @@ test("libvirt startup is observed without replaying the launch and absence requi
   fs.rmSync(f.storage, { recursive: true });
   assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), false);
   f.driver.present = false;
-  assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), true);
+  const gone = () => f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder);
+  uid = 1234;
+  assert.equal(await gone(), false, "an empty unprivileged listing is inconclusive");
+  uid = 0; reportedUri = "qemu:///session";
+  assert.equal(await gone(), false);
+  reportedUri = "qemu:///system"; f.provider.config.unfilteredDomainInventory = false;
+  assert.equal(await gone(), false, "privileges alone cannot rule out server ACL filtering");
+  f.provider.config.unfilteredDomainInventory = true;
+  assert.equal(await gone(), true);
 });

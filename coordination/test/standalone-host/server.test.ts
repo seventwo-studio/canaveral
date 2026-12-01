@@ -185,16 +185,18 @@ test("enrolled host advertises local capacity and refuses colliding or excessive
   await runner.poll();
   const intent = { id, name: "fixture", templateId: "fixture", resources: f.config.capacity };
   assert.equal((await get(socket, "/v1/machines", { authorization: credential }, intent)).status, 201);
-  assignments = [id, large].map(id => ({ id, template: normalizeTemplate(image), templateId: image.id, desired: "running",
+  const nativeId = String(effects[0]);
+  assert.notEqual(nativeId, id);
+  assignments = [nativeId, large].map(id => ({ id, template: normalizeTemplate(image), templateId: image.id, desired: "running",
     resources: image.minimum }));
   await runner.poll();
   assert.deepEqual(last?.localReservation, f.config.capacity);
   assert.deepEqual(runner.assignments, []);
   await runner.poll();
   const statuses = last?.reports as Record<string, { state: string }>;
-  assert.equal(statuses[id]?.state, "error");
+  assert.equal(statuses[nativeId]?.state, "error");
   assert.equal(statuses[large]?.state, "error");
-  assert.deepEqual(effects, [id]);
+  assert.deepEqual(effects, [nativeId]);
 });
 
 test("disabling the listener preserves machines and their retained heartbeat reservation", { skip: !process.getuid }, async t => {
@@ -395,4 +397,104 @@ test("in-flight controller inference blocks native local allocation", { skip: !p
   assert.equal(result.status, 409);
   assert.match(result.body.message, /Controller work holds/);
   assert.equal(starts, 0);
+});
+
+test("an interrupted image upload releases capacity after its scratch is removed", { skip: !process.getuid }, async t => {
+  const { readdirSync } = await import("node:fs");
+  const { LocalAdmission } = await import("../../src/host/local-api/admission.ts");
+  const f = fixture(t), credential = f.authorization(["host:write"]);
+  const image = { id: "fixture", revision: "1", os: "linux", arch: "amd64", mode: "headless",
+    minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 }, image: "/fixture/base.img" };
+  const host = new HostRunner({ ...f.config, standalone: true, templates: [image] }, {
+    providerFactory: () => ({ kind: "libvirt", async check() {}, async reconcile(m) { return { state: m.desired }; } }),
+  });
+  t.after(async () => { await host.close(); f.dispose(); });
+  await host.start();
+  let reads = 0;
+  const id = randomUUID();
+  const arch = process.arch === "arm64" ? "arm64" : "amd64";
+  await assert.rejects(host.importImage({ id, name: "fixture", os: "linux", arch, mode: "headless",
+    mediaType: "disk", format: "raw", minimum: image.minimum }, {
+    async read() {
+      if (++reads === 1) return Buffer.alloc(128, 1);
+      assert.deepEqual(LocalAdmission.listMissing(f.stateDir), ["upload:" + id]);
+      throw new Error("upload interrupted");
+    },
+  }, 512, () => true), /upload interrupted/);
+  assert.equal(reads, 2);
+  assert.deepEqual(readdirSync(host.library.root), []);
+  assert.deepEqual(LocalAdmission.listMissing(f.stateDir), []);
+  assert.equal((await get(join(f.stateDir, "local-api/api.sock"), "/v1/machines", { authorization: credential },
+    { id: randomUUID(), name: "fixture", templateId: image.id })).status, 201);
+});
+
+test("two owners can create the same public UUID even when the controller uses that UUID", { skip: !process.getuid }, async t => {
+  const f = fixture(t), scopes = ["host:write", "host:read"], first = f.authorization(scopes);
+  const output = join(f.stateDir, "second.token");
+  f.credentials.create("other", "other fixture", scopes, output);
+  const second = "Bearer " + readFileSync(output, "utf8").trim();
+  const id = randomUUID(), socket = join(f.stateDir, "local-api/api.sock");
+  const image = { id: "fixture", revision: "1", os: "linux", arch: "amd64", mode: "headless",
+    minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 }, image: "/fixture/base.img" };
+  const controller = { id, template: normalizeTemplate(image), templateId: image.id, desired: "stopped", resources: image.minimum };
+  const allocations = new Map<string, unknown>();
+  const host = new HostRunner({ ...f.config, templates: [image], localApi: {}, enrollmentToken: "a".repeat(43) }, {
+    providerFactory: () => ({ kind: "libvirt", async check() {}, async reconcile(machine) {
+      if (typeof machine.ownerId === "string") allocations.set(machine.ownerId, machine.id);
+      return { state: machine.desired };
+    } }),
+    transport: { request: async () => ({ machines: [controller] }) },
+  });
+  t.after(async () => { await host.close(); f.dispose(); });
+  await host.start();
+  await host.poll();
+  const create = (authorization: string, name: string) => get(socket, "/v1/machines", { authorization }, { id, name, templateId: image.id });
+  assert.equal((await create(first, "one")).status, 201);
+  assert.equal((await get(socket, "/v1/machines/" + id, { authorization: second })).status, 404);
+  assert.equal((await create(second, "two")).status, 201);
+  assert.equal((await create(first, "one")).status, 200);
+  assert.equal((await create(second, "two")).status, 200);
+  for (const [authorization, name] of [[first, "one"], [second, "two"]] as const) {
+    const view = (await get(socket, "/v1/machines/" + id, { authorization })).body;
+    assert.equal(view.id, id);
+    assert.equal(view.name, name);
+    const descriptor = await get(socket, "/v1/targets/machine:" + id + "/capabilities", { authorization });
+    assert.equal(descriptor.body.target, "machine:" + id);
+  }
+  assert.equal(new Set([id, allocations.get("fixture"), allocations.get("other")]).size, 3);
+});
+
+test("a revoked HTTP request stops polling even while its adapter ignores abort", { skip: !process.getuid }, async t => {
+  const f = fixture(t), authorization = f.authorization(["host:access"]);
+  const id = f.credentials.authenticate(authorization).id;
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const original = LocalCredentials.prototype.authenticate;
+  let checks = 0;
+  LocalCredentials.prototype.authenticate = function (...args) { checks++; return original.apply(this, args); };
+  let release!: () => void, entered!: () => void, aborted!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const called = new Promise<void>(resolve => { entered = resolve; });
+  const cancelled = new Promise<void>(resolve => { aborted = resolve; });
+  let listener: Awaited<ReturnType<typeof listenLocalApi>> | undefined;
+  try {
+    listener = await listenLocalApi(f.stateDir, localApiConfig(f.stateDir, undefined), {
+      host: async () => ({}), modules: async () => [], inventory: async () => ({}),
+      async route(_method, _url, _auth, getBody, signal) {
+        await getBody();
+        signal.addEventListener("abort", aborted, { once: true });
+        entered();
+        await waiting;
+        return { body: {} };
+      },
+    });
+    const http = get(join(f.stateDir, "local-api/api.sock"), "/v1/effect", { authorization }, {});
+    await Promise.race([called, delay(2500, undefined, { ref: false }).then(() => assert.fail("request did not enter the adapter"))]);
+    f.credentials.revoke(id);
+    await Promise.race([cancelled, delay(2500, undefined, { ref: false }).then(() => assert.fail("request did not abort"))]);
+    const afterAbort = checks;
+    await delay(350);
+    assert.equal(checks, afterAbort);
+    release();
+    assert.equal((await http).status, 401);
+  } finally { release(); await listener?.close(); LocalCredentials.prototype.authenticate = original; f.dispose(); }
 });

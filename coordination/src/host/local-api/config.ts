@@ -63,7 +63,9 @@ export function stageSocket(state: string, path: string): string {
   if (name === basename(path)) name = (name[0] === "a" ? "b" : "a") + name.slice(1);
   const temporary = join(parent, name);
   if (present(temporary)) throw new ServiceError("Local API socket staging name is occupied.", 409);
-  saveRecord(socketRecord(state), { path, temporary });
+  const marker = socketRecord(state);
+  trustedPrivateDirectory(dirname(marker));
+  saveRecord(marker, { path, temporary });
   return temporary;
 }
 

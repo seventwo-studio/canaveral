@@ -1,12 +1,14 @@
 import { join } from "node:path";
 import { object, ServiceError } from "../../errors.ts";
 import { resources } from "../../protocol/templates.ts";
-import { readRecord, saveRecord, StateLock, type RecordValue } from "../../runtime-process.ts";
+import { noLinks, present, readRecord, saveRecord, StateLock, type RecordValue } from "../../runtime-process.ts";
 import { configuredModules, configuredRuntimeName } from "../modules/configuration.ts";
 import { LegacyProviderModule, legacyModuleFactories, type LegacyProviderFactory } from "../modules/legacy-providers.ts";
 import { HostModuleRegistry } from "../modules/registry.ts";
 import type { Runtime } from "../modules/runtime.ts";
 import { LocalAdmission } from "./admission.ts";
+import { ImageLibrary } from "../images.ts";
+import { uuid } from "../../protocol/transfers.ts";
 
 /** Operator recovery never starts modules or contacts the controller. */
 export async function releaseControllerReservation(state: string, config: RecordValue, id: string, factory?: LegacyProviderFactory): Promise<void> {
@@ -16,6 +18,20 @@ export async function releaseControllerReservation(state: string, config: Record
   try {
     const admission = new LocalAdmission(state, resources(config.capacity));
     try {
+      if (id.startsWith("upload:") || id.startsWith("images:")) {
+        const [kind, suffix] = id.split(":");
+        if (id !== kind + ":" + uuid(suffix) || !admission.hasControllerWork(id)) {
+          throw new ServiceError("No matching image reservation is held.", 404);
+        }
+        // The old upload key was shared with image jobs. A durable job
+        // journal means its outcome needs the job's own proof instead.
+        const work = join(state, "work", "images", suffix + ".json");
+        noLinks(work);
+        if ((kind === "images" && present(work)) || !present(join(state, "image-library")) ||
+            !new ImageLibrary(state).proveUploadCleanup()) throw unknown();
+        admission.releaseControllerWork(id);
+        return;
+      }
       if (!admission.missingControllerIds().includes(id)) throw new ServiceError("No missing controller reservation matches that ID.", 404);
       const path = join(state, "update-assignments.json");
       const stored = readRecord(path).machines;
