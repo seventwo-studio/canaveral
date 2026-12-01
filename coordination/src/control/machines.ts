@@ -1,3 +1,4 @@
+import { validateCapabilityOffers } from "../protocol/capabilities/host-offer.ts";
 import { validateMachineRequest as sharedMachineRequest } from "../protocol/local-api-machine.ts";
 import { readLocalReservation, recordLocalReservation } from "./local-reservations.ts";
 import { coldDiskReserved, coldFenced, coldInventory, coldMachine, coldOperation, initializeColdStorage, requireNotCold } from "./cold-ledger.ts";
@@ -178,6 +179,9 @@ export function validateOffer(value: unknown): Json {
     });
     if (new Set(models.map(m => m.id)).size !== models.length) failure("Model IDs must be unique within a host offer.");
     result.inference = { runtime: "ollama", models };
+  }
+  if (Object.hasOwn(input, "capabilityAdapters")) {
+    result.capabilityAdapters = validateCapabilityOffers(input.capabilityAdapters, result.templates, result.leaseImages);
   }
   if (result.provider === "native" && result.templates.length) failure("The native inference provider does not offer VMs.");
   return result;

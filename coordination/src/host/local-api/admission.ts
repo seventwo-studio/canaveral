@@ -5,9 +5,8 @@ import { isDeepStrictEqual } from "node:util";
 import { ServiceError } from "../../errors.ts";
 import { emptyResources, resourceKeys, type ResourceVector } from "../../protocol/local-api-resources.ts";
 import { resources } from "../../protocol/templates.ts";
-import { jsonBytes, uuid } from "../../protocol/transfers.ts";
-import { MAX_RESULT } from "../../protocol/device-operations.ts";
-import type { OperationIntent, OperationReceipt } from "../../protocol/capabilities/receipts.ts";
+import { uuid } from "../../protocol/transfers.ts";
+import { LedgerReceiptStore, type OperationIntent, type OperationReceipt } from "../../protocol/capabilities/receipts.ts";
 import { noLinks, present, privateDirectory, syncDirectory, type RecordValue } from "../../runtime-process.ts";
 
 type LocalState = "pending" | "starting" | "stopping" | "running" | "stopped" | "unknown" | "deleted";
@@ -283,26 +282,24 @@ export class LocalAdmission {
     return row && JSON.parse(String(row.receipt)) as OperationReceipt;
   }
 
-  admitOperation(owner: string, intent: OperationIntent): { created: boolean; receipt: OperationReceipt } {
-    return this.transaction(() => {
-      const row = this.db.prepare("SELECT * FROM operations WHERE id=?").get(intent.id);
-      if (row) {
-        if (row.owner !== owner || row.target !== intent.target) throw new ServiceError("Unknown host-local operation.", 404);
-        if (!isDeepStrictEqual(JSON.parse(String(row.context)), intent)) throw conflict();
-        return { created: false, receipt: JSON.parse(String(row.receipt)) as OperationReceipt };
-      }
-      const receipt: OperationReceipt = { id: intent.id, target: intent.target, capability: intent.capability,
-        operation: intent.operation, state: "queued", updatedAt: new Date().toISOString() };
-      this.db.prepare("INSERT INTO operations VALUES (?,?,?,?,?)").run(intent.id, owner, intent.target, JSON.stringify(intent), JSON.stringify(receipt));
-      return { created: true, receipt };
+  operationReceipts(owner: string, target: string): LedgerReceiptStore {
+    return new LedgerReceiptStore({
+      transaction: work => this.transaction(() => work({
+        get: id => {
+          const row = this.db.prepare("SELECT * FROM operations WHERE id=?").get(id);
+          if (!row) return undefined;
+          if (row.owner !== owner || row.target !== target) throw new ServiceError("Unknown host-local operation.", 404);
+          const intent = JSON.parse(String(row.context)) as OperationIntent;
+          return { body: intent.body, receipt: JSON.parse(String(row.receipt)) as OperationReceipt };
+        },
+        set: (id, row) => {
+          const { capability, operation } = row.receipt;
+          const intent = { id, target, capability, operation, body: row.body };
+          this.db.prepare("INSERT INTO operations VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET receipt=excluded.receipt")
+            .run(id, owner, target, JSON.stringify(intent), JSON.stringify(row.receipt));
+        },
+      })),
     });
-  }
-
-  settleOperation(receipt: OperationReceipt, state: "succeeded" | "failed" | "unknown", result: unknown): OperationReceipt {
-    const body = JSON.parse(jsonBytes(result ?? {}, MAX_RESULT).toString()) as unknown;
-    const updated = { ...receipt, state, result: body, updatedAt: new Date().toISOString() };
-    this.db.prepare("UPDATE operations SET receipt=? WHERE id=? AND target=?").run(JSON.stringify(updated), receipt.id, receipt.target);
-    return updated;
   }
 
   session(id: string, target: string, owner: string, family: string): { intent: unknown; view: RecordValue } | undefined {

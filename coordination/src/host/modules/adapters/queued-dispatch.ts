@@ -1,3 +1,4 @@
+import type { OperationState } from "../../../protocol/device-operations.ts";
 import { ServiceError } from "../../../errors.ts";
 import type { AdapterContext } from "../../../protocol/capabilities/adapters.ts";
 import { capabilityUnsupported } from "../../../protocol/capabilities/errors.ts";
@@ -12,6 +13,7 @@ export async function dispatchCapability(
   intent: Omit<OperationIntent, "id"> & { id?: string },
   receipts: ReceiptStore,
   run: (context: AdapterContext) => Promise<unknown>,
+  classify?: (result: unknown, failure?: { error: unknown }) => { state: OperationState; result: unknown },
 ) {
   if (!operations.includes(intent.operation)) throw capabilityUnsupported();
   requireAuthority(ctx);
@@ -24,11 +26,16 @@ export async function dispatchCapability(
   try {
     result = await run({ ...ctx, operationId: id });
   } catch (error) {
+    if (classify) {
+      const outcome = classify(undefined, { error });
+      return { status: admission.status, receipt: receipts.settle(id, outcome.state, outcome.result) };
+    }
     const known = error instanceof ServiceError;
     const state = !known || error.outcome === "unknown" ? "unknown" : "failed";
     const receipt = receipts.settle(id, state, { code: known ? error.code : "unavailable" });
     if (known && state === "failed" && [400, 413].includes(error.status)) throw error;
     return { status: admission.status, receipt };
   }
-  return { status: admission.status, receipt: receipts.settle(id, "succeeded", result) };
+  const outcome = classify?.(result) ?? { state: "succeeded", result };
+  return { status: admission.status, receipt: receipts.settle(id, outcome.state, outcome.result) };
 }

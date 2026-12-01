@@ -726,3 +726,70 @@ test("terminal recovery isolates a retired template and retires receipts on fres
   await runner.close();
 
 });
+
+test("host capability offer works with a controller returning a legacy heartbeat", async t => {
+  const { config, clock } = setup(t);
+  const image = { id: "phone", revision: "1", os: "android", arch: "arm64", mode: "device",
+    minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 },
+    device: { systemImage: "system-images;android-35;google_apis;arm64-v8a", profile: "pixel_8" } };
+  let advertised: RecordValue | undefined;
+  const transport: HostTransport = { request: async (_method, path, body) => {
+    if (!path.endsWith("heartbeat")) return {};
+    advertised = object(body.offer);
+    // The existing controller parser reads known offer fields and drops unknown extensions.
+    return { machines: [], deviceOperations: [] };
+  } };
+  const runner = new HostRunner({ ...config, provider: "android", templates: [image] }, { clock, transport });
+  t.after(() => runner.close());
+  await runner.initializeProviders();
+  await runner.connect();
+  await runner.poll();
+  const [capability] = advertised?.capabilityAdapters as RecordValue[];
+  assert.equal(capability?.id, image.id);
+  assert.deepEqual(object(object(capability?.machine).commands).operations, ["run"]);
+  assert.equal(object(capability?.machine).files, undefined);
+});
+
+test("unified controller jobs use the bound adapter and check the assignment receipt", async t => {
+  const { config, clock } = setup(t);
+  const image = { id: "phone", revision: "1", os: "android", arch: "arm64", mode: "device",
+    minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 },
+    device: { systemImage: "system-images;android-35;google_apis;arm64-v8a", profile: "pixel_8" } };
+  const m: RecordValue = { ...machine(image), ownerId: "owner", ready: true };
+  const legacy = { id: randomUUID(), machineId: m.id, expiresAt: clock.wall() + 120, action: "shell", arguments: { argv: ["pwd"] } };
+  const unified = { ...legacy, id: randomUUID(), capabilityDispatch: { provenance: "unified" } };
+  const unauthorized = { ...unified, id: randomUUID() };
+  let queued = [legacy, unified, unauthorized], calls = 0;
+  class FixtureAndroid extends AndroidProvider {
+    override async control() { calls++; return { output: "fixture" }; }
+    override async operate() { return { state: "succeeded" as const, result: { output: "legacy" } }; }
+    async sweep() { return []; }
+    async close() {}
+  }
+  const runner = new HostRunner({ ...config, provider: "android", templates: [image] }, {
+    clock, transport: fakeTransport(() => ({ machines: [m], deviceOperations: queued })),
+    providerFactory: (config, state) => new FixtureAndroid(config, state),
+  });
+  t.after(() => runner.close());
+  await runner.initializeProviders(); await runner.connect();
+  const id = String(legacy.machineId), folder = runner.context(m).folder;
+  runner.reports.set(id, { state: "running" });
+  await runner.poll();
+  await runner.step(); await drain();
+  assert.deepEqual(runner.deviceReports.get(legacy.id), { state: "succeeded", result: { output: "legacy" } });
+  assert.equal(runner.deviceReports.get(unified.id)?.state, "failed");
+  assert.equal(calls, 0);
+  saveRecord(join(folder, "assignment.json"), { fingerprint: assignmentFingerprint(m) });
+  const authorized = { ...unified, id: randomUUID() };
+  queued = [authorized];
+  await runner.poll();
+  await runner.step(); await drain();
+  const result = object(runner.deviceReports.get(authorized.id)?.result);
+  assert.equal(result.stdoutBase64, Buffer.from("fixture").toString("base64"));
+  assert.equal(result.exitCode, null);
+  const receipts = new DatabaseSync(join(config.stateDir, "capability-receipts.sqlite"));
+  try {
+    assert.equal(receipts.prepare("SELECT count(*) AS count FROM capability_receipts").get()?.count, 1);
+  } finally { receipts.close(); }
+  assert.equal(calls, 1);
+});
