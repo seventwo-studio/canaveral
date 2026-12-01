@@ -1,8 +1,8 @@
 # Standalone host
 
-Status: proposed (1 December 2026). This is the stage 5 contract of the
-[component boundaries](component-boundaries.md) plan. Nothing here is
-implemented yet. It adds a wire surface (the host-local API) and one additive
+Status: fixture-verified (1 December 2026); native acceptance is pending. This
+is the stage 5 contract of the [component boundaries](component-boundaries.md)
+plan. It adds a wire surface (the host-local API) and one additive
 heartbeat field; both are listed under [wire changes](#wire-changes).
 
 A standalone host is `canaverald` running with no controller: it serves a local
@@ -209,3 +209,16 @@ machine and then enrolling with local work present. Until then it is not
 called supported. Windows loopback-only operation needs its own native
 acceptance and stays unsupported until it has one. Each module keeps its
 existing native acceptance status.
+
+The portable fixtures cover:
+
+- the owner-only socket (`0600` socket in an owned `0700` directory) and explicit loopback TCP;
+- owner and scope checks before dispatch and on every session message;
+- revocation of an idle session within 250 ms while an adapter is blocked;
+- atomic admission of origin, owner and capacity, refusing collisions and over-capacity work;
+- retained reservations for uncertain native work;
+- a mixed host with local and controller work, counted through `localReservation`.
+
+Current limits: local creation refuses templates that need controller
+preparation, terminal reconnect is not advertised, and interrupted transfer or
+artifact handles stay fenced across a restart.
