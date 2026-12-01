@@ -176,6 +176,23 @@ test("machine and device commands keep stable UUIDs and validate arguments befor
   assert.equal((await f.invoke(["device", id, "tap", "--arguments-file", args, "--request-id", randomUUID()])).status, 1); assert.equal(f.calls.length, 1);
   assert.equal((await f.invoke(["create", "test", "--template", "linux", "--request-id", "bad"])).status, 1); assert.equal(f.calls.length, 1);
 }));
+test("operator SDK device commands preserve request and CLI output bytes", async () => withFixture(async f => {
+  const machine = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  f.setReply(async () => ({ id, state: "queued" }));
+  assert.deepEqual(await f.invoke(["device", machine, "screenshot", "--request-id", id]), {
+    status: 0, stdout: '{\n  "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",\n  "state": "queued"\n}\n', stderr: "",
+  });
+  assert.deepEqual(f.calls.map(({ token: _token, ...call }) => call), [{
+    method: "POST", path: `/v1/machines/${machine}/operations`, body: { id, action: "screenshot", arguments: {} },
+  }]);
+
+  f.setReply(async () => { throw new CliError("Controller response was not confirmed.", 503, id, "unknown"); });
+  assert.deepEqual(await f.invoke(["device", machine, "screenshot", "--request-id", id]), {
+    status: 1, stdout: "", stderr: `canaveral: Controller response was not confirmed. outcome=unknown; no automatic retry. requestId=${id}\n`,
+  });
+  assert.equal(f.calls.length, 2);
+}));
 test("operation exports verify base64 and refuse existing output", async () => withFixture(async f => {
   const bytes = Buffer.from([0, 255, 42]), destination = join(f.root, "shot");
   f.setReply(async () => ({ state: "succeeded", result: { data: bytes.toString("base64"), mediaType: "image/png" } }));

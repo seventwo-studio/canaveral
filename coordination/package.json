@@ -90,6 +90,10 @@
     "./sdk/capabilities/terminal": {
       "types": "./dist/src/sdk/capabilities/terminal.d.ts",
       "default": "./dist/src/sdk/capabilities/terminal.js"
+    },
+    "./sdk/browser-core": {
+      "types": "./dist/src/sdk/browser-core.d.ts",
+      "default": "./dist/src/sdk/browser-core.js"
     }
   },
   "scripts": {

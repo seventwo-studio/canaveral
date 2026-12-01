@@ -47,8 +47,12 @@ async function fixture(t: TestContext) {
   const admin = key(), enrollment = key(), adminTokenFile = join(dir, "admin"), enrollmentTokenFile = join(dir, "enroll");
   writeFileSync(adminTokenFile, admin, { mode: 0o600 });
   writeFileSync(enrollmentTokenFile, enrollment, { mode: 0o600 });
-  const controller = await startController({ statePath, adminTokenFile, enrollmentTokenFile, controllerId: randomUUID(), listen: { host: "127.0.0.1", port: 0 } });
-  t.after(async () => { await controller.close(); rmSync(dir, { recursive: true, force: true }); });
+  let controller: Awaited<ReturnType<typeof startController>> | undefined;
+  t.after(async () => {
+    try { await controller?.close(); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  controller = await startController({ statePath, adminTokenFile, enrollmentTokenFile, controllerId: randomUUID(), listen: { host: "127.0.0.1", port: 0 } });
   const port = controller.address.port, store = new SqliteStore(statePath);
   const api = async (method: string, route: string, token: string, body?: Body): Promise<Reply> => {
     const response = await fetch(`http://127.0.0.1:${port}${route}`, { method, headers: { Authorization: `Bearer ${token}`,

@@ -296,3 +296,16 @@ file-copy, video and port-forwarding helpers, use the existing SDK entry points.
 A descriptor can advertise a narrower set of operations than a legacy route
 allowed. Use the calls supported by the target's descriptor during migration.
 Fixture parity establishes controller route and receipt behavior only.
+
+The CLI uses SDK bindings for operator device operations, machine desired
+state and app-artifact inspection and deletion. These bindings preserve
+the legacy operator routes and response formatting. The agent CLI and MCP
+use the scoped lease SDK for operations and app installs. The tunnel CLI
+uses the scoped tunnel SDK for its full attach and relay lifecycle.
+
+`canaveral-machines/sdk/browser-core` (also
+`@canaveral/coordination/sdk/browser-core`) exposes `BrowserClient` for JSON
+requests through a same-origin cookie-authenticated proxy. It uses browser
+fetch without Node dependencies. The dashboard uses it with
+`basePath: "/api/v1"` and keeps its existing response validators and UI
+error mapping.

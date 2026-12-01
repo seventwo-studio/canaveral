@@ -3,7 +3,7 @@ import type { TransferIntent } from "../../protocol/capabilities/chunked-transfe
 import type { TargetRef } from "../../protocol/capabilities/target.ts";
 import { identifier } from "../../protocol/sdk-session.ts";
 import { ConsumerConfigurationError } from "../consumer-client.ts";
-import { fileReply } from "../linux-transfer.ts";
+import { fileReply } from "../transfer-receipt.ts";
 import type { FileRequest, FileStep, FileTransfer } from "../linux-transfer.ts";
 import { sessions } from "./sessions.ts";
 import { TargetTransport } from "./transport.ts";

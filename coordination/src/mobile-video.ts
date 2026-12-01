@@ -5,12 +5,11 @@ import { ServiceError } from './errors.ts';
 import type { NativePipe } from './providers/mobile.ts';
 import type { SessionChannel } from './protocol/session-protocol.ts';
 
-import { MAX_VIDEO_SECONDS, validateVideoOptions } from './protocol/capabilities/video-options.ts';
-import type { VideoOptions } from './protocol/capabilities/video-options.ts';
-export { MAX_VIDEO_SECONDS, validateVideoOptions } from './protocol/capabilities/video-options.ts';
-export type { VideoOptions } from './protocol/capabilities/video-options.ts';
+import { MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS, Mp4Envelope, validateVideoOptions } from './protocol/capabilities/video.ts';
+import type { VideoOptions } from './protocol/capabilities/video.ts';
+export { MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS, Mp4Envelope, validateVideoOptions } from './protocol/capabilities/video.ts';
+export type { VideoOptions } from './protocol/capabilities/video.ts';
 
-export const MAX_VIDEO_BYTES = 512 * 1024 * 1024;
 /** Longest single read: the whole capture plus its exit grace. Android emits no frames
  * while the screen is static, so a quiet stretch can last until the time limit. */
 export const MAX_VIDEO_READ_MS = (MAX_VIDEO_SECONDS + 10) * 1000;
@@ -23,34 +22,6 @@ export function videoEncoderArguments(ffmpeg: string, value: VideoOptions): stri
     '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-b:v', String(options.bitRate), '-maxrate', String(options.bitRate), '-bufsize', String(options.bitRate),
     '-g', '30', '-keyint_min', '30', '-sc_threshold', '0', '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
     '-frag_duration', '250000', '-flush_packets', '1', '-f', 'mp4', 'pipe:1'];
-}
-
-/** Checks the streamed MP4 box envelope without buffering box bodies or decoding video. */
-export class Mp4Envelope {
-  private header = Buffer.alloc(0);
-  private remaining = 0;
-  private boxes = 0;
-  private movie = false;
-  private fragment = false;
-  private media = false;
-  push(data: Uint8Array): void {
-    let offset = 0;
-    while (offset < data.length) {
-      if (this.remaining) { const count = Math.min(this.remaining, data.length - offset); this.remaining -= count; offset += count; continue; }
-      const target = this.header.length >= 8 && this.header.readUInt32BE(0) === 1 ? 16 : 8;
-      const count = Math.min(target - this.header.length, data.length - offset);
-      this.header = Buffer.concat([this.header, data.subarray(offset, offset + count)]); offset += count;
-      if (this.header.length < target) continue;
-      if (target === 8 && this.header.readUInt32BE(0) === 1) continue;
-      const size = target === 16 ? Number(this.header.readBigUInt64BE(8)) : this.header.readUInt32BE(0), type = this.header.toString('ascii', 4, 8);
-      if (!Number.isSafeInteger(size) || size < target || size > MAX_VIDEO_BYTES || !/^[A-Za-z0-9 ]{4}$/.test(type) || (!this.boxes && type !== 'ftyp')) throw new ServiceError('Video did not contain a bounded MP4 stream.', 409);
-      if (type === 'moov') this.movie = true;
-      if (type === 'moof') { if (!this.movie) throw new ServiceError('MP4 fragment preceded initialization.', 409); this.fragment = true; }
-      if (type === 'mdat') { if (!this.fragment) throw new ServiceError('MP4 media preceded a fragment.', 409); this.media = true; }
-      this.boxes++; this.remaining = size - target; this.header = Buffer.alloc(0);
-    }
-  }
-  complete(): boolean { return this.boxes > 0 && this.movie && this.fragment && this.media && !this.remaining && !this.header.length; }
 }
 
 /** Source and encoder are owned by this attempt. No native process or input is replayed. */
