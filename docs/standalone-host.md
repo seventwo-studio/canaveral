@@ -91,6 +91,8 @@ refused, as on the controller.
 
 Every ancestor of the socket directory must be trusted: owned by root or the daemon user, and not group- or world-writable. Under a sticky directory such as `/tmp`, only a subdirectory owned by the daemon user is accepted. The socket is published in stages (bind a temporary name, `chmod`, write the marker, then rename it into place), so a crash leaves no half-published endpoint. Cleanup of a remembered socket never blocks startup while the API is off.
 
+Missing directories are created one component at a time: the existing chain is validated first, and each new component is checked for ownership, mode `0700` and not being a symlink as soon as it is created.
+
 ## Host-local credential
 
 The local API accepts only host-local credentials.
@@ -139,6 +141,8 @@ of the [component boundaries](component-boundaries.md#rules).
 
 Each credential store is bound to one host ID and locked inside the store directory, so two daemon states can never share a store or race its writers. Lookups use a digest-keyed index with precomputed buffers. Besides the per-message checks, a 100 ms monitor rechecks each HTTP request while it runs and aborts it on revocation. This covers commands, file steps and artifact uploads.
 
+Public machine UUIDs are scoped by owner. Each new machine gets its own native UUID, so one owner's create request cannot reveal whether another owner or the controller already uses an ID. The revocation monitor's timer is cleared when a request aborts, even if the adapter never settles.
+
 ## Routes
 
 All routes use the controller's request and error conventions: exact JSON
@@ -177,6 +181,8 @@ ID returns 404 on the local API; it is controlled through the controller only.
 | Updates and drain | Local machines and open local sessions count as busy for update idle checks and drain, the same as assignments |
 
 Transitional states (`starting`, `stopping`) are persisted. The host learns their outcome by observing native state, never by replaying a launch. Controller inference and image jobs hold capacity exclusively in the same ledger, so local admission cannot overcommit against them. Controller reservation rows are released only with proof of native absence, and `canaverald local-api reservation list` and `release` let an operator act on retained rows. Today both the automatic and the operator absence checks require libvirt evidence; other runtimes keep their reservations until cleanup is proven by hand.
+
+An interrupted image upload releases its hold only after scratch cleanup is durable. Offline recovery refuses to release while partial files or unbound artifacts remain. Releasing a reservation requires filesystem authority over the host state. Proving that libvirt has no such machine requires a privileged direct `qemu:///system` connection with an unfiltered domain inventory; an empty listing without that authority is treated as uncertain.
 
 ## Turning the local API off
 
