@@ -12,7 +12,7 @@ import { hostAdmissionClosed, requireHostAdmission } from "./maintenance.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import { owns, requireAdmin, requireScope } from "./contracts.ts";
 import type { ControlModule, ControlOptions, ControlRequest } from "./contracts.ts";
-import { legacyDigest, legacyJson, normalizeTemplate, source as imageSource, supportedStoredHostOffer } from "./templates.ts";
+import { legacyDigest, legacyJson, normalizeTemplate, source as imageSource, supportedStoredHostOffer } from "../protocol/templates.ts";
 
 type Json = Record<string, unknown>;
 const GiB = 1_073_741_824, chunkSize = 1_048_576;

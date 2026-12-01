@@ -1,5 +1,5 @@
 import { parseColdDiscovery } from "./cold-storage/contracts.ts";
-import { kubernetesDeployment } from "./host-deployment.ts";
+import { kubernetesDeployment } from "./protocol/host-deployment.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants, promises as fs, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -332,7 +332,7 @@ const defaults: CliRuntime = {
   },
   async dashboard(options) { return await (await exported(`./dashboard.${extension}`, "startDashboard"))({ ...options, orchestratorUrl: options.controllerUrl } as never) as CliService; },
   async host(options) {
-    const { loadHost } = await import("./control/templates.ts");
+    const { loadHost } = await import("./protocol/templates.ts");
     const { startHost } = await import("./host.ts");
     const config = { ...loadHost(options.config, options.configDirectory), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp,
       ...(options.configFile ? { coldStorageConfigFile: options.configFile } : {}),
@@ -344,11 +344,11 @@ const defaults: CliRuntime = {
     return startHost(config, {}, options.signal);
   },
   async checkHost(options) {
-    const { loadHost } = await import("./control/templates.ts");
+    const { loadHost } = await import("./protocol/templates.ts");
     const { checkHost } = await import("./host.ts");
     return checkHost({ ...loadHost(options.config, options.configDirectory), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp, ...(options.caFile ? { caFile: options.caFile } : {}) }, {}, options.inventory);
   },
-  async template(value) { const { normalizeTemplate } = await import("./control/templates.ts"); return normalizeTemplate(value); },
+  async template(value) { const { normalizeTemplate } = await import("./protocol/templates.ts"); return normalizeTemplate(value); },
   prepareImage: prepareCachedImage,
 };
 export interface CliIO {
@@ -444,7 +444,7 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 async function promoteMacHost(args: CliArguments, io: CliIO): Promise<void> {
-  const { loadHost } = await import("./control/templates.ts");
+  const { loadHost } = await import("./protocol/templates.ts");
   const { hostOffer } = await import("./host.ts");
   const { readRecord, saveRecord, StateLock, syncDirectory } = await import("./runtime-process.ts");
   if (!args.tokenFile || args.allowHttp || new URL(args.url).protocol !== "https:") throw new CliError("Supply an operator token file and an HTTPS controller origin.");
@@ -535,7 +535,7 @@ async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
     if (args.action === "list") result = await client.request("GET", route);
     else if (args.action === "revoke") result = await client.request("POST", `${route}/${uuid(positional(args))}/revoke`, {});
     else {
-      const { hostProvider, resources, text } = await import("./control/templates.ts");
+      const { hostProvider, resources, text } = await import("./protocol/templates.ts");
       const config = await jsonFile(option(args, "config"), HOST_CONFIG_BYTES);
       const id = uuid(option(args, "id")), destination = option(args, "output-file");
       const spec = { id, name: text(config.name, "connection name"), provider: hostProvider(config.provider), capacity: resources(config.capacity) };
@@ -579,7 +579,7 @@ async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
     result = args.options.delete ? await client.request('POST', path + '/delete', {}) : await client.request('GET', path);
   } else if (args.command === "device") {
     const action = positional(args, 1); if (!deviceActions.includes(action)) throw new CliError("Unsupported device action.");
-    const { operationRequest } = await import("./control/devices.ts");
+    const { operationRequest } = await import("./protocol/device-operations.ts");
     const validated = operationRequest({ id: uuid(option(args, "request-id")), action, arguments: args.options["arguments-file"] ? await jsonFile(option(args, "arguments-file")) : {} });
     const body = { id: validated.id, action: validated.action, arguments: validated.arguments };
     result = await client.request("POST", `/v1/machines/${uuid(positional(args))}/operations`, body);

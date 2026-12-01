@@ -1,7 +1,7 @@
 import { pinnedGuestBindingFactory, type GuestAssignmentContext } from "../guest/binding.ts";
 import type { PinnedGuestEndpoint } from "../guest/https.ts";
 import type { ExecutionClock } from "../runtime-process.ts";
-import type { GuestHelperBinding } from "../control/session-protocol.ts";
+import type { GuestHelperBinding } from "../protocol/session-protocol.ts";
 import { GuestUnavailableError, ServiceError } from "../errors.ts";
 export interface OwnedGuestAuthority { authorized(): boolean; clock: ExecutionClock }
 export interface AppleBindingEvidence {

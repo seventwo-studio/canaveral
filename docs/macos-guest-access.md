@@ -2,7 +2,7 @@
 
 The TypeScript guest adapters connect the native helper's file, terminal, display
 and accessibility protocols to provider and runner interfaces. Their binding is
-`GuestHelperBinding` in `coordination/src/control/session-protocol.ts`. Production
+`GuestHelperBinding` in `coordination/src/protocol/session-protocol.ts`. Production
 macOS guest connection/bootstrap, admission and native acceptance remain open.
 
 ## HTTPS request transport

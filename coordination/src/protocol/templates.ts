@@ -1,4 +1,4 @@
-import { requireKubernetesBackends } from "../host-deployment.ts";
+import { requireKubernetesBackends } from "./host-deployment.ts";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";

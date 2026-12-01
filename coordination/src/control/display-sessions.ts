@@ -11,9 +11,9 @@ import { owns, requireScope } from './contracts.ts';
 import type { ControlModule, ControlRequest, Principal } from './contracts.ts';
 import { MachineStore, machineDigest, mobileDisplaySelectors, offersMobileDisplay, registerMachineHooks } from './machines.ts';
 import { deletion, leaseOwned } from './lifecycle.ts';
-import { uuid } from './transfers.ts';
-import { terminalSelectors, offersTerminal, TERMINAL_LIFETIME_SECONDS, TERMINAL_RECONNECT_SECONDS } from './terminal-capability.ts';
-import type { SessionSide } from './session-protocol.ts';
+import { uuid } from '../protocol/transfers.ts';
+import { terminalSelectors, offersTerminal, TERMINAL_LIFETIME_SECONDS, TERMINAL_RECONNECT_SECONDS } from '../protocol/terminal-capability.ts';
+import type { SessionSide } from '../protocol/session-protocol.ts';
 
 type OwnerSegment = 'display-sessions' | 'terminal-sessions';
 type OwnerSessionCommand<S extends OwnerSegment> = S extends OwnerSegment ?

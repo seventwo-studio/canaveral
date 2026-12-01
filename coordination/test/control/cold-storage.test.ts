@@ -19,7 +19,7 @@ import { createModule as upkeep } from "../../src/control/upkeep.ts";
 import { InfrastructureStore, consolidateLocalRuntimes } from "../../src/control/infrastructure.ts";
 import { Observability } from "../../src/control/observability.ts";
 import { OwnerDisplaySessions } from "../../src/control/display-sessions.ts";
-import { legacyDigest, normalizeTemplate } from "../../src/control/templates.ts";
+import { legacyDigest, normalizeTemplate } from "../../src/protocol/templates.ts";
 import type { ControlRequest, Principal } from "../../src/control/contracts.ts";
 import { ServiceError } from "../../src/errors.ts";
 import { assignmentFingerprint } from "../../src/providers/apple.ts";

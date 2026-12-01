@@ -13,8 +13,8 @@ import type { SqliteStore } from "../sqlite.ts";
 import { requireAdmin } from "./contracts.ts";
 import { pressureView } from "./pressure.ts";
 import type { ControlModule, ControlOptions } from "./contracts.ts";
-import { enabledRuntimes, hostProvider, HOST_RUNTIMES, legacyDigest, legacyJson, normalizeTemplate, resources, runtimeFor, text } from "./templates.ts";
-import type { Template } from "./templates.ts";
+import { enabledRuntimes, hostProvider, HOST_RUNTIMES, legacyDigest, legacyJson, normalizeTemplate, resources, runtimeFor, text } from "../protocol/templates.ts";
+import type { Template } from "../protocol/templates.ts";
 
 const keys = ["cpu", "memoryMiB", "diskGiB"] as const;
 const zero = (): Resources => ({ cpu: 0, memoryMiB: 0, diskGiB: 0 });

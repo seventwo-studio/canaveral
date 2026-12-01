@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { GuestStreamScreen, connect, ClientMessages, DisplayControls, DisplayEndpoint, InputDenied } from "../../src/guest/display.ts";
 import { ServiceError } from "../../src/errors.ts";
 import type { GuestRequest } from "../../src/guest/https.ts";
-import type { SessionChannel, SessionMessage } from "../../src/control/session-protocol.ts";
+import type { SessionChannel, SessionMessage } from "../../src/protocol/session-protocol.ts";
 
 const transcript = JSON.parse(readFileSync(resolve(import.meta.dirname, "../../../../tests/fixtures/native_guest_stream.json"), "utf8")) as { events: { route: string; request: Record<string, unknown> | null; response: Record<string, unknown> }[] };
 const frame = transcript.events[0]!.response;

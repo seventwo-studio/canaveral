@@ -1,5 +1,5 @@
 import { ServiceError, object } from "../errors.ts";
-import { decodeData, jsonBytes, uuid } from "../control/transfers.ts";
+import { decodeData, jsonBytes, uuid } from "../protocol/transfers.ts";
 import { integer, sameUUID, validUnicode } from "./https.ts";
 import type { GuestRequest } from "./https.ts";
 

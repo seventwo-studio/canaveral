@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { join } from "node:path";
 import { memberSource } from "../../src/consumer-client.ts";
 import { LEASE_ISOLATION_ARGUMENTS } from "../../src/providers/android.ts";
-import { normalizeTemplate } from "../../src/control/templates.ts";
+import { normalizeTemplate } from "../../src/protocol/templates.ts";
 import type { RecordValue } from "../../src/providers/mobile.ts";
 import { acquire, arch, cleaned, emulators, harness, ready, skip, systemImage, until } from "./android-fixture.ts";
 import type { Harness, HarnessOptions } from "./android-fixture.ts";

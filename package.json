@@ -79,6 +79,7 @@
     "test": "node script/tasks.mjs test",
     "test:tools": "node --test script/*.test.mjs",
     "check:no-python": "node script/check_no_python.mjs",
+    "check:boundaries": "node script/check_boundaries.mjs",
     "check": "node script/tasks.mjs check",
     "smoke": "node script/smoke.mjs",
     "test:remote-tls": "node script/check_remote_tls.mjs",

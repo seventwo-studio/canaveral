@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { SqliteStore } from "../../src/sqlite.ts";
 import { credential, createModule, notifyScript, preparationReadiness, powershellScript, recordPreparation, seedFiles, sshPreparation, unixScript, userData } from "../../src/control/preparation.ts";
-import { legacyDigest, recipe } from "../../src/control/templates.ts";
+import { legacyDigest, recipe } from "../../src/protocol/templates.ts";
 import type { ControlRequest } from "../../src/control/contracts.ts";
 const id = randomUUID(), host = randomUUID(), token = "a".repeat(43);
 const options = { controllerId: randomUUID(), adminToken: "b".repeat(43) };

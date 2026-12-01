@@ -13,9 +13,9 @@ import { owns, requireAdmin, requireScope } from "./contracts.ts";
 import type { ControlModule, ControlOptions, ControlRequest } from "./contracts.ts";
 
 import { initializeLifecycle, isDeleted, computeReserved, deletion, hasPendingPowerOff, leaseOwned, lifecycleAssignment, reportLifecycle } from "./lifecycle.ts";
-import { TERMINAL_PLATFORMS, terminalSelectors, offersTerminal } from "./terminal-capability.ts";
+import { TERMINAL_PLATFORMS, terminalSelectors, offersTerminal } from "../protocol/terminal-capability.ts";
 
-import { hostProvider, legacyJson, legacyDigest, normalizeTemplate } from "./templates.ts";
+import { hostProvider, legacyJson, legacyDigest, normalizeTemplate } from "../protocol/templates.ts";
 import { initializeInfrastructure, claimSetup, healthReady, recordInfrastructure, recordHostImages } from "./infrastructure.ts";
 import { recordPreparation } from "./preparation.ts";
 import { initializePressure, pressureAdmission, pressureRefusal, pressureView, recordPressure } from "./pressure.ts";

@@ -9,7 +9,7 @@ import { serveMobileVideo, videoEncoderArguments, Mp4Envelope, MAX_VIDEO_READ_MS
 import { MobileVideoClient, VideoClient } from '../../src/video-sdk.ts';
 import { Transport } from '../../src/consumer-client.ts';
 import { createSessionUpgradeHandler, SessionConnection } from '../../src/control/sessions.ts';
-import { validateRelayMessage } from '../../src/control/session-protocol.ts';
+import { validateRelayMessage } from '../../src/protocol/session-protocol.ts';
 import type { NativePipe } from '../../src/providers/mobile.ts';
 import type { SessionChannel, SessionMessage } from '../../src/sdk.ts';
 const options = { fps: 30, durationSeconds: 1, bitRate: 4000000 };

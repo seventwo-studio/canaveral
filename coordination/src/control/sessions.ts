@@ -17,24 +17,24 @@ import { secret, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import type { ControlModule, ControlOptions, ControlRequest, ControlResponse } from "./contracts.ts";
 import { registerMachineHooks } from "./machines.ts";
-import { legacyDigest } from "./templates.ts";
+import { legacyDigest } from "../protocol/templates.ts";
 import { legacySessionLease, refreshLegacyLeases, legacyMachineReady, leaseEligible, capabilities } from "./leases.ts";
-import { encodeControl, exact, MAX_BINARY_BYTES, MAX_CONTROL_BYTES, SESSION_PROTOCOL, validateRelayMessage, workerError } from "./session-protocol.ts";
-import type { SessionCapability, SessionSide, SessionChannel, SessionMessage } from "./session-protocol.ts";
-import type { RelayCapability } from './session-protocol.ts';
+import { encodeControl, exact, MAX_BINARY_BYTES, MAX_CONTROL_BYTES, SESSION_PROTOCOL, validateRelayMessage, workerError } from "../protocol/session-protocol.ts";
+import type { SessionCapability, SessionSide, SessionChannel, SessionMessage } from "../protocol/session-protocol.ts";
+import type { RelayCapability } from '../protocol/session-protocol.ts';
 import type { VideoSessionCommand } from './mobile-video-sessions.ts';
 import type { DisplaySessionCommand } from './display-sessions.ts';
 import type { LiveViewCommand } from './live-views.ts';
 import type { TunnelCommand } from './lease-tunnels.ts';
-import { GuestHelperBinding, MAX_INSPECTION_BYTES, validateSnapshot } from "./session-protocol.ts";
+import { GuestHelperBinding, MAX_INSPECTION_BYTES, validateSnapshot } from "../protocol/session-protocol.ts";
 import { GuestChunkFiles } from "../guest/chunk-files.ts";
 import { GuestChunkShells } from "../guest/chunk-shells.ts";
 import { connect as connectGuestDisplay } from "../guest/display.ts";
 import type { DisplayConnection } from "../guest/display.ts";
-import { jsonBytes } from "./transfers.ts";
+import { jsonBytes } from "../protocol/transfers.ts";
 import { TUNNEL_AUTHORITY_MS, TUNNEL_RELAY_BYTES, TUNNEL_RELAY_MESSAGES, TUNNEL_RELAY_OPENS } from "../tunnel-relay.ts";
-import type { ByteReader, VerifiedDownload } from "./transfers.ts";
-export * from "./session-protocol.ts";
+import type { ByteReader, VerifiedDownload } from "../protocol/transfers.ts";
+export * from "../protocol/session-protocol.ts";
 
 const LIVE = ["pending", "attaching", "ready"];
 const CAPABILITIES = { pty: "pty", display: "displayStream", upload: "files", download: "files", accessibility: "hierarchy" } as const;
@@ -735,10 +735,10 @@ export class SqliteSessionReceipts {
   constructor(readonly store: SqliteStore, readonly legacyDirectory?: string) {
     store.transaction(db => db.exec("CREATE TABLE IF NOT EXISTS runner_access_session_attempts (id TEXT PRIMARY KEY,binding TEXT NOT NULL,state TEXT NOT NULL,cleanup TEXT NOT NULL)"));
   }
-  private binding(job: import("./session-protocol.ts").RunnerSessionJob): string {
+  private binding(job: import("../protocol/session-protocol.ts").RunnerSessionJob): string {
     return JSON.stringify([identifier(job.id), identifier(job.generation), identifier(job.leaseId), identifier(job.machineId), job.capability]);
   }
-  claim(job: import("./session-protocol.ts").RunnerSessionJob): boolean {
+  claim(job: import("../protocol/session-protocol.ts").RunnerSessionJob): boolean {
     return this.store.transaction(db => {
       const binding = this.binding(job), row = db.prepare("SELECT binding FROM runner_access_session_attempts WHERE id=?").get(job.id);
       if (row) { if (row.binding !== binding) throw new ServiceError("Session attempt identity belongs to another binding.", 409); return false; }
@@ -749,7 +749,7 @@ export class SqliteSessionReceipts {
       db.prepare("INSERT INTO runner_access_session_attempts VALUES (?,?,'connecting','notNeeded')").run(job.id, binding); return true;
     });
   }
-  update(job: import("./session-protocol.ts").RunnerSessionJob, state: "active" | "complete" | "unknown", cleanup: "notNeeded" | "unknown" | "complete"): void {
+  update(job: import("../protocol/session-protocol.ts").RunnerSessionJob, state: "active" | "complete" | "unknown", cleanup: "notNeeded" | "unknown" | "complete"): void {
     this.store.transaction(db => {
       if (!db.prepare("UPDATE runner_access_session_attempts SET state=?,cleanup=? WHERE id=? AND binding=?").run(state, cleanup, job.id, this.binding(job)).changes) throw new ServiceError("Session attempt binding differs.", 409);
     });

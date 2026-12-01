@@ -306,7 +306,7 @@ test('an unleased desktop resolves only its own machine-scoped custody', async t
   const assignment = receipt.assignment as Data, now = Math.floor(Date.now() / 1000);
   const { guestMAC } = await import('../../src/providers/guest-tls.ts');
   const { AppleBindings } = await import('../../src/providers/apple-binding.ts');
-  const { GuestHelperBinding } = await import('../../src/control/session-protocol.ts');
+  const { GuestHelperBinding } = await import('../../src/protocol/session-protocol.ts');
   f.config.readNATLeases = () => `{\nhw_address=1,${guestMAC(String(f.machine.id))}\nip_address=192.168.64.2\nlease=0xfffffff0\n}\n`;
   mkdirSync(f.native, { mode: 0o700 });
   const definition = { id: f.machine.id, executionLeaseID: null, macAddress: guestMAC(String(f.machine.id)) };

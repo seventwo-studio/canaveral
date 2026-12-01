@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { ServiceError } from './errors.ts';
 import type { NativePipe } from './providers/mobile.ts';
-import type { SessionChannel } from './control/session-protocol.ts';
+import type { SessionChannel } from './protocol/session-protocol.ts';
 
 export interface VideoOptions { fps: number; durationSeconds: number; bitRate: number }
 export const MAX_VIDEO_BYTES = 512 * 1024 * 1024;

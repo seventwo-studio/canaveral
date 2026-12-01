@@ -12,7 +12,7 @@ import { installAttemptClean } from "./install-cleanup.ts";
 import type { InstallAttempt } from "./install-cleanup.ts";
 import type { ControlRequest } from "./contracts.ts";
 import type { MachineHooks } from "./machines.ts";
-import { supportedStoredHostOffer } from "./templates.ts";
+import { supportedStoredHostOffer } from "../protocol/templates.ts";
 
 type Owner = "manual" | "update" | "legacy";
 type Row = Record<string, string | number | null>;

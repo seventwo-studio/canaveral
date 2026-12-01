@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { checksum, ImageLibrary, prepareImage } from "../../src/control/images.ts";
 import type { CaptureProvider, CaptureTask, ImageReader } from "../../src/control/images.ts";
-import { legacyJson } from "../../src/control/templates.ts";
+import { legacyJson } from "../../src/protocol/templates.ts";
 import { ServiceError } from "../../src/errors.ts";
 
 const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");

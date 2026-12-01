@@ -11,7 +11,7 @@ import type { ControlModule, ControlRequest, Principal } from './contracts.ts';
 import { MachineStore, registerMachineHooks } from './machines.ts';
 import { installAttemptClean, installAttempts } from './install-cleanup.ts';
 import { requireNotPooled } from './pool-ledger.ts';
-import { decodeData, uuid } from './transfers.ts';
+import { decodeData, uuid } from '../protocol/transfers.ts';
 
 import { APP_CHUNK_BYTES, APP_ARTIFACT_BYTES } from '../app-artifact-contract.ts';
 export { APP_CHUNK_BYTES, APP_ARTIFACT_BYTES } from '../app-artifact-contract.ts';

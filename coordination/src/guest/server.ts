@@ -3,10 +3,10 @@ import { createServer } from "node:http";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { ServiceError, object } from "../errors.ts";
-import { atomicUpload, decodeData, guestPath, jsonBytes, transferSize, uuid } from "../control/transfers.ts";
-import type { ByteReader, PinnedDirectory, VerifiedDownload } from "../control/transfers.ts";
-import { operationRequest } from "../control/devices.ts";
-import type { SessionChannel, SessionMessage } from "../control/session-protocol.ts";
+import { atomicUpload, decodeData, guestPath, jsonBytes, transferSize, uuid } from "../protocol/transfers.ts";
+import type { ByteReader, PinnedDirectory, VerifiedDownload } from "../protocol/transfers.ts";
+import { operationRequest } from "../protocol/device-operations.ts";
+import type { SessionChannel, SessionMessage } from "../protocol/session-protocol.ts";
 import type { StreamAttachment } from "../dashboard.ts";
 import type { DisplayConnection } from "./display.ts";
 

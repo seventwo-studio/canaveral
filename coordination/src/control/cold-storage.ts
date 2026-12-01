@@ -18,7 +18,7 @@ import { deletion, hasPendingPowerOff, isDeleted, leaseOwned } from "./lifecycle
 import { hostAdmissionClosed, requireHostAdmission } from "./maintenance.ts";
 import { machineIdentifier, machineImageRuntime, visibleMachine } from "./machines.ts";
 import type { MachineRow, MachineStore } from "./machines.ts";
-import { legacyJson } from "./templates.ts";
+import { legacyJson } from "../protocol/templates.ts";
 import { poolDevice } from "./pool-ledger.ts";
 
 const discovery = { protocolVersion: COLD_STORAGE_VERSION } as const;

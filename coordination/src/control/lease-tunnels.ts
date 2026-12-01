@@ -29,9 +29,9 @@ import type { ControlModule, ControlRequest } from './contracts.ts';
 import { ACTIVE, legacyMachineReady, legacySessionLease, legacyTable, utc } from './leases.ts';
 import { MachineStore, machineDigest, registerMachineHooks } from './machines.ts';
 import { requireHostAdmission } from './maintenance.ts';
-import { SESSION_PROTOCOL } from './session-protocol.ts';
-import type { SessionSide } from './session-protocol.ts';
-import { uuid } from './transfers.ts';
+import { SESSION_PROTOCOL } from '../protocol/session-protocol.ts';
+import type { SessionSide } from '../protocol/session-protocol.ts';
+import { uuid } from '../protocol/transfers.ts';
 import { TUNNEL_ATTACH_SECONDS, TUNNEL_CONNECTIONS, TUNNEL_END_REASONS, TUNNEL_IDENTITIES_PER_HOUR, TUNNEL_RESIDUE_PER_LEASE, TUNNEL_WINDOW_BYTES, TUNNELS_PER_HOST, TUNNELS_PER_LEASE_MAX, tunnelIntent } from '../tunnel-relay.ts';
 
 export type TunnelCommand =

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkHost, HostRunner, hostOffer, hostTransport, startHost } from "../../src/host.ts";
 import type { HostConfig, HostDependencies, HostTransport } from "../../src/host.ts";
-import { normalizeTemplate } from "../../src/control/templates.ts";
+import { normalizeTemplate } from "../../src/protocol/templates.ts";
 import { validateOffer } from "../../src/control/machines.ts";
 import { assignmentFingerprint, readRecord, saveRecord, StateLock } from "../../src/runtime-process.ts";
 import type { ExecutionClock, RecordValue } from "../../src/runtime-process.ts";
@@ -480,7 +480,7 @@ test("guest preparation receives cloneable data and verified health determines a
 test("a macOS desktop is ready only after its verified helper shows a display frame", async t => {
   const { config, clock, image: base } = setup(t);
   const mac = { ...base, id: "mac", os: "macos", mode: "desktop", arch: "arm64", guestAccess: true }, m = machine(mac);
-  const { GuestHelperBinding } = await import("../../src/control/session-protocol.ts");
+  const { GuestHelperBinding } = await import("../../src/protocol/session-protocol.ts");
   let frame: RecordValue = {}, reads = 0, resolves = 0, fail = false, cached: InstanceType<typeof GuestHelperBinding> | undefined;
   // Like AppleBindings, the fake keeps one verified binding per live launch.
   const runtime = { kind: "apple", check: async () => ({}), reconcile: async () => ({ state: "running" }),
@@ -513,7 +513,7 @@ test('mixed runtime selection captures macOS authority and retains old backends 
   const lin = {...linux,arch:'arm64',guestAccess:true};
   const m=machine(mac), l=machine(lin); m.lease={id:randomUUID(),revision:1,state:'ready',controllerNow:1000,authorizationDeadline:1060};
   const authorities: Array<import('../../src/providers/apple-binding.ts').OwnedGuestAuthority> = [];
-  const {GuestHelperBinding}=await import('../../src/control/session-protocol.ts');
+  const {GuestHelperBinding}=await import('../../src/protocol/session-protocol.ts');
   let closed=0,swept=0,files=0;
   const runtime={kind:'apple',check:async()=>({}),reconcile:async()=>({state:'running'}),guestHelperBinding:async(_m:RecordValue,_i:RecordValue,_f:string,a:import('../../src/providers/apple-binding.ts').OwnedGuestAuthority)=>{authorities.push(a);return new GuestHelperBinding(async(path,body)=>{
     if(path.endsWith("/shell/close"))return {closed:true};

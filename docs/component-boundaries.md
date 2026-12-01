@@ -176,16 +176,31 @@ to the host: `RunnerSessions` and `SqliteSessionReceipts` (`sessions.ts`),
 Each stage lands as its own pull request, keeps every portable check green and
 changes no wire format unless the stage says so.
 
+Progress: stage 1 moved `session-protocol.ts`, `transfers.ts`,
+`terminal-capability.ts`, `templates.ts` and `host-deployment.ts` into
+`protocol/`, and split the device operation contract into
+`protocol/device-operations.ts`. That removed the `templates.ts` →
+`host-deployment.ts` reverse import, and no provider or guest file imports
+`control/` any more. `npm run check:boundaries` enforces the rules against
+`script/boundary-allowlist.json`, which lists the 16 crossings left: five from
+`host.ts` into controller behaviour, ten from `control/` into host code, and
+one from a provider into the SDK. Top-level modules outside the four
+boundaries (`errors.ts`, `consumers.ts`, `sqlite.ts` and the like) are not
+classified yet.
+
 1. **Shared protocol.** Move the shared contracts and utilities listed above
-   into a neutral directory (for example `coordination/src/protocol/`). Leave
-   re-exports in the old locations for one release. Add an import check to
-   `npm run check` that fails when the host, modules, controller or SDK import
-   across a boundary, with an allowlist that starts with today's exceptions and
-   only shrinks.
-2. **Host-owned behaviour.** Move the host behaviour listed above out of
-   `control/` into the host. Remove the `control/templates.ts` →
-   `host-deployment.ts` import. The allowlist reaches zero for the host and the
-   controller.
+   into `coordination/src/protocol/`. Re-export from the old location only
+   where it is a public package export. Add an import check to `npm run check`
+   that fails when the host, modules, controller or SDK import across a
+   boundary, with an allowlist that starts with today's exceptions and only
+   shrinks.
+2. **Host-owned behaviour and remaining contracts.** Move the host behaviour
+   listed above out of `control/` into the host. Move the remaining shared
+   contracts the check found into `protocol/` (`cold-storage/contracts.ts`,
+   `updates/protocol.ts`, `updates/components.ts`, `updates/drain.ts`). Take
+   the guest relays out of `control/sessions.ts`, and stop
+   `providers/mobile.ts` importing the accessibility SDK. The allowlist reaches
+   zero.
 3. **Module interface.** Define the host module interface (kind, capabilities,
    resources, lifecycle, reconcile, sweep, close). Wrap existing providers and
    runtimes in it one at a time, starting with the simplest, and replace the

@@ -39,8 +39,8 @@ const OTHER_VOCABULARIES: Record<string, string> = {
 /** Every template literal at a code position, with exactly the codes it can produce. */
 const TEMPLATE_CODES: Record<string, string[]> = {
   "src/agent-session.ts request_${}": ["request_cancelled", "request_rejected"],
-  "src/control/transfers.ts ${}_publication_uncertain": ["upload_publication_uncertain", "download_publication_uncertain"],
-  "src/control/transfers.ts ${}_temporary_cleanup_failed": ["upload_temporary_cleanup_failed", "download_temporary_cleanup_failed"],
+  "src/protocol/transfers.ts ${}_publication_uncertain": ["upload_publication_uncertain", "download_publication_uncertain"],
+  "src/protocol/transfers.ts ${}_temporary_cleanup_failed": ["upload_temporary_cleanup_failed", "download_temporary_cleanup_failed"],
   // InputState without "owned": busy, stale, reset-uncertain.
   "src/guest/display.ts input_${}": ["input_busy", "input_stale", "input_reset_uncertain"],
 };

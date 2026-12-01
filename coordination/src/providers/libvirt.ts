@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { basename, dirname, join, normalize } from "node:path";
-import { kubernetesDeployment } from "../host-deployment.ts";
+import { kubernetesDeployment } from "../protocol/host-deployment.ts";
 import { ServiceError, object } from "../errors.ts";
 import { noLinks, present, syncDirectory } from "../runtime-process.ts";
 import { LibvirtLeaseBinding, SupervisorJournal, absolute, bindDomainXML, canonical, domainEmulator, domainHasTPM, escapeXML, exact, fingerprint, finite, inode, matches, noSymlinks, owned, readPrivate, refuse, regular, sameInode, snapshotFile, uuid, validateDomainXML } from "./libvirt-ownership.ts";

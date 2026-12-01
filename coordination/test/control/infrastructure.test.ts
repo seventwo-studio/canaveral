@@ -8,7 +8,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { SqliteStore } from "../../src/sqlite.ts";
 import { authenticateSetup, claimSetup, consolidateLocalRuntimes, createModule, healthReady, hostHealth, InfrastructureStore, inspectHost, ProcessUsageCollector, recordHostImages, recordInfrastructure, validateHealth, validateSample } from "../../src/control/infrastructure.ts";
-import { legacyDigest, normalizeTemplate } from "../../src/control/templates.ts";
+import { legacyDigest, normalizeTemplate } from "../../src/protocol/templates.ts";
 import type { ControlRequest, Principal } from "../../src/control/contracts.ts";
 const capacity = { cpu: 8, memoryMiB: 8192, diskGiB: 100 }, size = { cpu: 2, memoryMiB: 1024, diskGiB: 8 };
 const template = () => normalizeTemplate({ id: "development", revision: "1", os: "linux", arch: "arm64", mode: "headless", minimum: size });

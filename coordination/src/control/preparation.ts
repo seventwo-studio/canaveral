@@ -6,8 +6,8 @@ import { identifier } from "../consumers.ts";
 import { object, secret, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import type { ControlModule, ControlOptions } from "./contracts.ts";
-import { legacyDigest, operatorRecipe as recipe } from "./templates.ts";
-import type { PreparationRecipe } from "./templates.ts";
+import { legacyDigest, operatorRecipe as recipe } from "../protocol/templates.ts";
+import type { PreparationRecipe } from "../protocol/templates.ts";
 
 const quote = (value: string): string => `'${value.replaceAll("'", `'"'"'`)}'`;
 const psQuote = (value: string): string => `'${value.replaceAll("'", "''")}'`;

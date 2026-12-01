@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeOperatorTemplate, normalizeTemplate, operatorRecipe, recipe } from "../../src/control/templates.ts";
+import { normalizeOperatorTemplate, normalizeTemplate, operatorRecipe, recipe } from "../../src/protocol/templates.ts";
 import { userData } from "../../src/control/preparation.ts";
 
 test("large private guest bundles retain the public preparation envelope", () => {

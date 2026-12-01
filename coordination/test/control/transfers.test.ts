@@ -2,8 +2,8 @@ import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { ServiceError } from "../../src/errors.ts";
-import { androidUpload, atomicUpload, CHUNK, copyDownload, copyUpload, decodeData, fileIdentity, GUEST_CHUNK, GuestChunkFiles, guestPath, jsonBytes, receiveFile, saveJson, validateAndroidHelper, withHostLock, writeAll } from "../../src/control/transfers.ts";
-import type { AndroidUploadProvider, ByteReader, ByteWriter, PinnedDirectory, TransferGuard } from "../../src/control/transfers.ts";
+import { androidUpload, atomicUpload, CHUNK, copyDownload, copyUpload, decodeData, fileIdentity, GUEST_CHUNK, GuestChunkFiles, guestPath, jsonBytes, receiveFile, saveJson, validateAndroidHelper, withHostLock, writeAll } from "../../src/protocol/transfers.ts";
+import type { AndroidUploadProvider, ByteReader, ByteWriter, PinnedDirectory, TransferGuard } from "../../src/protocol/transfers.ts";
 
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 function reader(bytes: Uint8Array): ByteReader {

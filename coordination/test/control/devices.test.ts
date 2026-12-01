@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SqliteStore } from "../../src/sqlite.ts";
 import { ServiceError } from "../../src/errors.ts";
-import { assignedDeviceOperations, createModule, deviceDefinition, deviceExecutionReceipt, executeDeviceOperation, importDeviceExecutionReceipt, MAX_RESULT, operationRequest, platformArguments, reportDeviceOperations } from "../../src/control/devices.ts";
-import type { OperationAssignment, OperationReceipt } from "../../src/control/devices.ts";
+import { deviceDefinition, MAX_RESULT, operationRequest } from "../../src/protocol/device-operations.ts";
+import { assignedDeviceOperations, createModule, deviceExecutionReceipt, executeDeviceOperation, importDeviceExecutionReceipt, platformArguments, reportDeviceOperations } from "../../src/control/devices.ts";
+import type { OperationAssignment, OperationReceipt } from "../../src/protocol/device-operations.ts";
 import type { ControlRequest, ControlOptions, Principal } from "../../src/control/contracts.ts";
 import { initializeLifecycle } from "../../src/control/lifecycle.ts";
 import { MachineStore } from "../../src/control/machines.ts";
-import { legacyDigest } from "../../src/control/templates.ts";
+import { legacyDigest } from "../../src/protocol/templates.ts";
 
 const options: ControlOptions = { adminToken: "a".repeat(43), controllerId: randomUUID() };
 const ownerId = randomUUID();

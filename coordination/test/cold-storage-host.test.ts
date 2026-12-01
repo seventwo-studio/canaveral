@@ -10,7 +10,7 @@ import type { TestContext } from "node:test";
 import { ArchiveJournal } from "../src/cold-storage/archive-io.ts";
 import { HostRunner } from "../src/host.ts";
 import type { HostConfig, HostDependencies } from "../src/host.ts";
-import { normalizeOperatorTemplate } from "../src/control/templates.ts";
+import { normalizeOperatorTemplate } from "../src/protocol/templates.ts";
 import { AppleProvider, legacyDigest } from "../src/providers/apple.ts";
 import { appleColdSources } from "../src/providers/apple-cold.ts";
 import { guestMAC } from "../src/providers/guest-tls.ts";

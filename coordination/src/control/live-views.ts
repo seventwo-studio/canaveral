@@ -31,8 +31,8 @@ import { captureRecoveryBlocked } from './capture-recovery.ts';
 import { HELD_VIDEO_SESSION } from './video-cleanup.ts';
 import { legacyMachineReady, leaseScopedMember, legacySessionLease } from './leases.ts';
 import type { MobileVideoSessions, VideoSessionRow } from './mobile-video-sessions.ts';
-import { uuid } from './transfers.ts';
-import type { SessionSide } from './session-protocol.ts';
+import { uuid } from '../protocol/transfers.ts';
+import type { SessionSide } from '../protocol/session-protocol.ts';
 import { requireNotPooled } from './pool-ledger.ts';
 
 export type LiveViewCommand =

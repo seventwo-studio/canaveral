@@ -170,8 +170,8 @@ test("default local simulator desktop connector serves RFB over a real socket", 
 test("offline local consolidation retains machine ownership, disk reservations and original backup", async () => withFixture(async f => {
   const { consolidateLocalHost } = await import("../../src/local.ts");
   const { MachineStore, initializeMachines } = await import("../../src/control/machines.ts");
-  const { normalizeTemplate } = await import("../../src/control/templates.ts");
-  const { legacyDigest } = await import("../../src/control/templates.ts");
+  const { normalizeTemplate } = await import("../../src/protocol/templates.ts");
+  const { legacyDigest } = await import("../../src/protocol/templates.ts");
   const { DatabaseSync } = await import("node:sqlite");
   const root = f.host.state, path = join(root, "controller.sqlite3"), store = new SqliteStore(path);
   const target = randomUUID(), source = randomUUID(), machineId = randomUUID(), owner = randomUUID(), token = "c".repeat(43);

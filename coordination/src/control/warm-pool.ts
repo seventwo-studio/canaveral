@@ -24,7 +24,7 @@ import { isDeleted } from "./lifecycle.ts";
 import { hostAdmissionClosed } from "./maintenance.ts";
 import { machineDigest, machineLeaseEligible, placementSize, validateMachineRequest } from "./machines.ts";
 import type { MachineStore, Resources } from "./machines.ts";
-import { supportedStoredHostOffer } from "./templates.ts";
+import { supportedStoredHostOffer } from "../protocol/templates.ts";
 import { baselineUsable } from "./pool-ledger.ts";
 
 type Json = Record<string, any>;

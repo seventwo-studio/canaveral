@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { check, crossings, importsOf, zoneOf } from './check_boundaries.mjs';
+
+test('classifies source paths into boundaries', () => {
+  assert.equal(zoneOf('protocol/transfers.ts'), 'protocol');
+  assert.equal(zoneOf('control/leases.ts'), 'controller');
+  assert.equal(zoneOf('host.ts'), 'host');
+  assert.equal(zoneOf('providers/android.ts'), 'host');
+  assert.equal(zoneOf('guest/windows/files.ts'), 'host');
+  assert.equal(zoneOf('visual-sdk.ts'), 'sdk');
+  assert.equal(zoneOf('errors.ts'), undefined);
+});
+
+test('finds static, type and dynamic relative imports', () => {
+  const text = [
+    'import { a } from "./a.ts";',
+    "import type { B } from '../b.ts';",
+    'export { c } from "./c.ts";',
+    'const d = await import("./d.ts");',
+    'import "./e.ts";',
+    'import { f } from "node:fs";',
+  ].join('\n');
+  assert.deepEqual(importsOf(text), ['./a.ts', '../b.ts', './c.ts', './d.ts', './e.ts']);
+});
+
+test('reports forbidden crossings and ignores allowed directions', () => {
+  const root = mkdtempSync(join(tmpdir(), 'boundaries-'));
+  const write = (path, text) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+  try {
+    write('protocol/wire.ts', 'export const x = 1;');
+    write('control/leases.ts', 'import { x } from "../protocol/wire.ts";\nimport { h } from "../host.ts";');
+    write('host.ts', 'import { x } from "./protocol/wire.ts";\nimport { l } from "./control/leases.ts";\nexport const h = 1;');
+    write('providers/apple.ts', 'import { e } from "../errors.ts";');
+    write('sdk.ts', 'import type { L } from "./control/leases.ts";');
+    write('protocol/bad.ts', 'import { h } from "../host.ts";');
+    write('host.test.ts', 'import { l } from "./control/leases.ts";');
+    assert.deepEqual(crossings(root), [
+      'control/leases.ts -> host.ts',
+      'host.ts -> control/leases.ts',
+      'protocol/bad.ts -> host.ts',
+      'sdk.ts -> control/leases.ts',
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('flags new crossings and allowlist entries that are no longer needed', () => {
+  assert.deepEqual(check(['a -> b', 'c -> d'], ['a -> b', 'e -> f']), { added: ['c -> d'], stale: ['e -> f'] });
+});
+
+test('the repository matches its allowlist exactly', () => {
+  const allowed = JSON.parse(readFileSync(new URL('./boundary-allowlist.json', import.meta.url), 'utf8'));
+  assert.deepEqual(check(crossings(), allowed), { added: [], stale: [] });
+});

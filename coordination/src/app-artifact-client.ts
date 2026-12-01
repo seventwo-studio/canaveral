@@ -5,7 +5,7 @@ import { ServiceError } from './errors.ts';
 import { appArtifactMetadata } from './app-artifact-contract.ts';
 import type { AppArtifactMetadata } from './app-artifact-contract.ts';
 import { APP_CHUNK_BYTES, APP_ARTIFACT_BYTES } from './app-artifact-contract.ts';
-import { uuid } from './control/transfers.ts';
+import { uuid } from './protocol/transfers.ts';
 
 export interface AppArtifactClient { request(method: string, path: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> }
 /** Reusing the UUID resumes confirmed chunks of the same immutable file, never installation.

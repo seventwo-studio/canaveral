@@ -6,7 +6,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { ServiceError, object } from "../errors.ts";
 import { assignmentFingerprint, StateLock, noLinks, present } from "../runtime-process.ts";
 import type { LeaseAuthorization } from "../runtime-process.ts";
-import { baselineReference } from "../control/templates.ts";
+import { baselineReference } from "../protocol/templates.ts";
 import { BaselineStore } from "./android-baselines.ts";
 import type { BaselineBinding } from "./android-baselines.ts";
 import { MobileProvider, SUPERVISOR_REFUSED, SupervisorLaunchError, authorized, canonical, copyUpload, markNotStaged, decodeData, digest, encoded, integer, locked, operationRequest, privateDirectory, publicationUncertain, readJson, readRegular, saveJson, text, unsupported, uuid, writeAll } from "./mobile.ts";

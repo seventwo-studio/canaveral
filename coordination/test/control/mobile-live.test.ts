@@ -7,7 +7,7 @@ import { LiveSegmenter, MAX_LIVE_INIT_BYTES, MAX_LIVE_SEGMENT_BYTES, liveSegment
 import type { LiveItem } from "../../src/mobile-live.ts";
 import { LiveCaptureHub, LiveCaptureRefused } from "../../src/live-capture.ts";
 import type { LiveCaptureSource, LiveReceipt, LiveViewItem } from "../../src/live-capture.ts";
-import { validateRelayMessage } from "../../src/control/session-protocol.ts";
+import { validateRelayMessage } from "../../src/protocol/session-protocol.ts";
 import { consumerApiSchema, sessionProtocolSchema } from "../../src/contracts.ts";
 import { captureNotRunning, markCaptureNotRunning } from "../../src/providers/mobile.ts";
 import type { NativePipe } from "../../src/providers/mobile.ts";

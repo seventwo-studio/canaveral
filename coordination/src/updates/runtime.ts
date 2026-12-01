@@ -1,4 +1,4 @@
-import { requireManagedUpdates } from "../host-deployment.ts";
+import { requireManagedUpdates } from "../protocol/host-deployment.ts";
 import { createPublicKey } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';

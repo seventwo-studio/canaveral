@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { identifier } from "./consumers.ts";
-import { legacyDigest } from "./control/templates.ts";
+import { legacyDigest } from "./protocol/templates.ts";
 import { object, secret, ServiceError } from "./errors.ts";
 import type { HostTransport } from "./host.ts";
 import { noLinks, present, readRecord, saveRecord, syncDirectory } from "./runtime-process.ts";

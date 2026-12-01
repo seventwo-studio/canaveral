@@ -13,7 +13,7 @@ import { LiveCaptureHub, LiveCaptureRefused } from './live-capture.ts';
 import type { LiveCaptureSource } from './live-capture.ts';
 import { LIVE_FPS, captureConflict, captureJournalRefusal, captureCleanupUnproven } from './mobile-live.ts';
 import { CaptureJournals, LEGACY_CLEANUP_ATTEMPTS, legacyCleanupDue } from './capture-journals.ts';
-import type { GuestHelperBinding } from "./control/session-protocol.ts";
+import type { GuestHelperBinding } from "./protocol/session-protocol.ts";
 import type { OwnedGuestAuthority } from "./providers/apple-binding.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setImmediate as yieldWork } from "node:timers/promises";
 import { identifier } from "./consumers.ts";
 import { object, secret, ServiceError } from "./errors.ts";
-import { enabledRuntimes, hostProvider, HOST_RUNTIMES, legacyDigest, loadHostConfig, normalizeOperatorTemplate as normalizeTemplate, resources, runtimeFor, text } from "./control/templates.ts";
+import { enabledRuntimes, hostProvider, HOST_RUNTIMES, legacyDigest, loadHostConfig, normalizeOperatorTemplate as normalizeTemplate, resources, runtimeFor, text } from "./protocol/templates.ts";
 import { credential, sshPreparation, userData } from "./control/preparation.ts";
 import { libvirtLeaseTemplate, localLibvirtUri } from "./providers/libvirt.ts";
 import { checkLibvirtLeaseHelper, libvirtLeaseHelper, libvirtLeaseKernelSupported } from "./providers/libvirt-native.ts";
@@ -33,7 +33,7 @@ import { createProvider } from "./providers/index.ts";
 import { RemoteTerminals } from "./guest/remote-terminals.ts";
 import type { TerminalJob, TerminalTarget } from "./guest/remote-terminals.ts";
 import { terminalAttachments } from "./guest/terminal-attachments.ts";
-import { offersTerminal } from "./control/terminal-capability.ts";
+import { offersTerminal } from "./protocol/terminal-capability.ts";
 import { AndroidProvider } from "./providers/android.ts";
 import type { NativeProvider } from "./providers/index.ts";
 import { mobileDisplayBoot, sameMobileDisplayBoot, SimulatorDisplays } from "./providers/simulator-display.ts";
@@ -48,7 +48,7 @@ import type { RunnerSessionBackend, RunnerSessionJob, SessionDownload } from "./
 import { SqliteStore } from "./sqlite.ts";
 import { DisplayControls, DisplayEndpoint } from "./guest/display.ts";
 import type { DisplayConnection } from "./guest/display.ts";
-import type { ByteReader, VerifiedDownload } from "./control/transfers.ts";
+import type { ByteReader, VerifiedDownload } from "./protocol/transfers.ts";
 import { availableParallelism, cpus, freemem, hostname, release, totalmem } from "node:os";
 import { statfsSync } from "node:fs";
 import { ProcessUsageCollector, validateSample } from "./control/infrastructure.ts";
@@ -62,13 +62,13 @@ import { TUNNEL_END_REASONS, TunnelRelay, tunnelIntent } from './tunnel-relay.ts
 import type { TunnelEndReason } from './tunnel-relay.ts';
 import { TunnelMappingError, tunnelStorageProblem } from './providers/android-tunnels.ts';
 import type { TunnelEndpoint, TunnelSpec } from './providers/android-tunnels.ts';
-import { WORKER_MESSAGES } from './control/session-protocol.ts';
+import { WORKER_MESSAGES } from './protocol/session-protocol.ts';
 import { PressureMonitor, pressureConfig, readMemorySignal } from "./pressure.ts";
 import { modelConfig, runtimeInventory } from "./host-runtimes/index.ts";
 import type { PressureGates, PressureReport, PressureSample } from "./pressure.ts";
 import type { OrphanEvidence, OrphanRemoval, RuntimeContext, RuntimeReport } from "./providers/mobile-runtimes.ts";
 
-import { kubernetesDeployment, requireKubernetesBackends, requireManagedUpdates } from "./host-deployment.ts";
+import { kubernetesDeployment, requireKubernetesBackends, requireManagedUpdates } from "./protocol/host-deployment.ts";
 import { cleanupKubernetesEnrollment, enrollKubernetesHost } from "./host-bootstrap.ts";
 
 export interface HostConfig extends RecordValue {
