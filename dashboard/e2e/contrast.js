@@ -10,6 +10,16 @@
  * exempts, and terminal output, whose colours the remote program chooses. Native checkboxes are
  * drawn by the browser and are measured from pixels in the spec instead. */
 export async function contrastFailures(page, { nonText = false } = {}) {
+  // Wait for finite transitions and animations without waiting on looping indicators.
+  await page.waitForFunction(() =>
+    document
+      .getAnimations()
+      .every(
+        (animation) =>
+          (!animation.pending && animation.playState !== "running") ||
+          !Number.isFinite(animation.effect?.getComputedTiming().endTime),
+      ),
+  );
   return page.evaluate(measure, { nonText });
 }
 
