@@ -44,6 +44,8 @@ export interface ImageReader { read(count: number): Uint8Array | Promise<Uint8Ar
 export interface LibraryRecord { public: ImageMetadata; definition: Json; registered: boolean }
 export interface ImportOptions {
   prepare?: Json; memoryStep?: number; defer?: boolean; expectedSha256?: string | null; registry?: Json;
+  beforeScratch?: () => void;
+  scratchReleased?: () => void;
 }
 
 /** The provider must hold its own runtime lock and positively prove assignment ownership,
@@ -159,15 +161,39 @@ export class ImageLibrary {
       pin.unchanged();
     } finally { closeSync(pin.fd); }
   }
+  /** Offline proof under the host runner lock. Unknown stages and unbound bytes keep the hold. */
+  proveUploadCleanup(): boolean {
+    try {
+      const records = this.records();
+      const artifacts = new Set(records.map(record => String(record.definition.image)));
+      const manifests = new Set(records.map(record => this.path(record.public.id, ".json")));
+      for (const name of readdirSync(this.root)) {
+        const path = join(this.root, name);
+        if (manifests.has(path)) continue;
+        if (artifacts.has(path)) {
+          const file = pinnedFile(path);
+          closeSync(file.fd);
+          artifacts.delete(path);
+        } else if (/^[a-f0-9-]{36}\.(?:capture\.json|registry)\.receipt$/.test(name)) {
+          this.json(path);
+        } else return false;
+      }
+      if (artifacts.size) return false;
+      this.syncDirectory();
+      return true;
+    } catch { return false; }
+  }
   async importStream(value: unknown, reader: ImageReader, size: number, authorized: () => boolean, options: ImportOptions = {}): Promise<ImageMetadata> {
     const metadata = specification(value); bytes(size);
     const step = options.memoryStep ?? 1;
     if (!Number.isSafeInteger(step) || step < 1 || metadata.minimum.memoryMiB % step) throw new ServiceError("Image memory must match the runtime memory granularity.", 400);
     if (options.expectedSha256 != null && !shaPattern.test(options.expectedSha256)) throw new ServiceError("Invalid pinned publisher checksum.", 400);
-    this.guard(); const unlock = this.lock(metadata.id, "upload"), temporary = join(this.root, `${randomUUID()}.partial`);
-    let fd: number | undefined;
+    this.guard();
+    options.beforeScratch?.();
+    const unlock = this.lock(metadata.id, "upload"), temporary = join(this.root, `${randomUUID()}.partial`);
+    let fd: number | undefined, staged = false, publicationSettled = true;
     try {
-      fd = openSync(temporary, "wx", 0o600); const digest = createHash("sha256"); let copied = 0;
+      fd = openSync(temporary, "wx", 0o600); staged = true; const digest = createHash("sha256"); let copied = 0;
       while (copied < size) {
         this.guard(); if (!authorized()) throw new ServiceError("Image import authorization ended.", 403);
         const count = Math.min(chunkSize, size - copied), data = await reader.read(count);
@@ -198,6 +224,7 @@ export class ImageLibrary {
         return validateImage(previous.public); // An identical retry is not a new health proof.
       }
       this.guard(); if (!authorized()) throw new ServiceError("Image import authorization ended.", 403);
+      publicationSettled = false;
       let created = false;
       if (!this.present(artifact)) {
         try { linkSync(temporary, artifact); created = true; chmodSync(artifact, 0o400); }
@@ -211,11 +238,16 @@ export class ImageLibrary {
         if (created && !this.present(record)) unlinkSync(artifact);
         throw error;
       }
+      publicationSettled = true;
       return publicImage;
     } finally {
       if (fd !== undefined) closeSync(fd);
-      if (this.present(temporary)) unlinkSync(temporary);
+      if (staged && this.present(temporary)) unlinkSync(temporary);
       unlock();
+      if (publicationSettled && options.scratchReleased) {
+        this.syncDirectory();
+        options.scratchReleased();
+      }
     }
   }
   async capture(task: CaptureTask, provider: CaptureProvider, image: Json, folder?: string): Promise<ImageReport> {

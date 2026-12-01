@@ -138,7 +138,7 @@ test("app scratch stays reserved until owned cleanup is confirmed", async t => {
     apps: {
       descriptor: () => ({ version: 1, ready: true, operations: ["upload"], limits: {} }),
       async upload(ctx, intent) {
-        const receipt = { ...intent, target: "machine:" + fixtureMachineId, chunkBytes: 524288 };
+        const receipt = { ...intent, target: "machine:" + ctx.machine.id, chunkBytes: 524288 };
         return {
           async read() { return { ...receipt, state: "uploading", received: written }; },
           async write(offset, bytes) { assert.ok(ctx.authorized()); assert.equal(offset, 0); written = bytes.byteLength; return { ...receipt, state: "uploading", received: written }; },

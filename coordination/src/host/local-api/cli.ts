@@ -43,7 +43,10 @@ async function reservationCommand(action: string | undefined, args: string[], pr
   const state = resolve(expandPath(values.state));
   if (!release) print(JSON.stringify(LocalAdmission.listMissing(state)) + "\n");
   else {
-    const id = uuid(positionals[0]), { releaseControllerReservation } = await import("./reservations.ts");
+    const raw = positionals[0]!;
+    const prefix = ["upload:", "images:"].find(value => raw.startsWith(value)) ?? "";
+    const id = prefix + uuid(raw.slice(prefix.length));
+    const { releaseControllerReservation } = await import("./reservations.ts");
     await releaseControllerReservation(state, loadHostConfig(expandPath(values.config!)), id);
     print(JSON.stringify({ released: id }) + "\n");
   }

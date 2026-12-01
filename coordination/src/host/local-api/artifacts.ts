@@ -43,9 +43,9 @@ export class LocalArtifacts {
     if (this.read(id, target, owner).state !== "ready") throw conflict();
   }
 
-  private validate(expected: ArtifactReceipt, actual: ArtifactReceipt, state: ArtifactReceipt["state"], received: number): ArtifactReceipt {
+  private validate(expected: ArtifactReceipt, actual: ArtifactReceipt, state: ArtifactReceipt["state"], received: number, nativeId: unknown): ArtifactReceipt {
     const { id, target, format, bytes, sha256, chunkBytes } = expected;
-    if (actual.id !== id || actual.target !== target || actual.format !== format || actual.bytes !== bytes || actual.sha256 !== sha256 ||
+    if (actual.id !== id || actual.target !== "machine:" + uuid(nativeId) || actual.format !== format || actual.bytes !== bytes || actual.sha256 !== sha256 ||
         actual.state !== state || actual.received !== received || actual.chunkBytes !== chunkBytes) throw uncertain();
     return { id, target, format, bytes, sha256, chunkBytes, received, state };
   }
@@ -76,7 +76,7 @@ export class LocalArtifacts {
       handle.upload = await upload({ ...ctx, authorized, signal: handle.abort.signal }, intent);
       if (!authorized()) throw uncertain();
       const actual = await handle.upload.read();
-      const result = this.validate(expected, actual, "uploading", 0);
+      const result = this.validate(expected, actual, "uploading", 0, ctx.machine.id);
       if (!authorized()) throw uncertain();
       this.ledger.finishArtifact(id, result, false);
       return { status: 201, body: result };
@@ -116,7 +116,7 @@ export class LocalArtifacts {
       const receipt = await operation(handle.upload);
       if (!ctx.authorized()) throw uncertain();
       // Cleanup receipts can retain the final cursor or reset it to zero.
-      const result = this.validate(expected, receipt, state, state === "deleted" && receipt.received === 0 ? 0 : received);
+      const result = this.validate(expected, receipt, state, state === "deleted" && receipt.received === 0 ? 0 : received, ctx.machine.id);
       this.ledger.finishArtifact(id, result, state === "deleted");
       if (state === "deleted") this.handles.delete(id);
       return { body: result };

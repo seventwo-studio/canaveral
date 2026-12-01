@@ -69,3 +69,25 @@ test("an absolute credential store is bound to the first host and shares its wri
   owner.revoke(row.id);
   assert.throws(() => owner.authenticate(authorization), { status: 401 });
 });
+
+test("private paths validate each new component below sticky directories", { skip: !process.getuid }, async t => {
+  const { mkdirSync, existsSync } = await import("node:fs");
+  const { trustedPrivateDirectory } = await import("../../src/host/local-api/private-path.ts");
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-private-path-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const shared = join(root, "shared"), bad = join(shared, "bad"), link = join(shared, "link");
+  mkdirSync(shared, { mode: 0o700 });
+  chmodSync(shared, 0o1777);
+  mkdirSync(bad, { mode: 0o755 });
+  chmodSync(bad, 0o755);
+  symlinkSync(bad, link);
+  assert.throws(() => trustedPrivateDirectory(join(bad, "absent", "state")), /untrusted directory ancestor/);
+  assert.throws(() => trustedPrivateDirectory(join(link, "absent", "state")), /untrusted directory ancestor/);
+  assert.equal(existsSync(join(bad, "absent")), false);
+  const owned = join(shared, "owned"), state = join(owned, "nested", "state");
+  trustedPrivateDirectory(state);
+  for (const dir of [owned, join(owned, "nested"), state]) {
+    assert.equal(statSync(dir).mode & 0o7777, 0o700);
+    assert.equal(statSync(dir).uid, process.getuid!());
+  }
+});

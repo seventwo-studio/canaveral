@@ -117,6 +117,7 @@ export interface LibvirtLeaseNative {
 }
 export interface LibvirtAdapters {
   run?:ProcessRunner;platform?:NodeJS.Platform;arch?:string;fixture?:boolean;hostBoot?:()=>string;clock?:()=>number;
+  effectiveUid?: () => number | undefined;
   /** Read-only native observation for resource attribution. */
   connect?:(uri:string,id:string)=>OwnedNativeConnection;
   lease?:LibvirtLeaseNative;
@@ -340,6 +341,11 @@ export class LibvirtProvider {
     } finally { journal.close(); }
   }
   async assignmentGone(id: string, assignment?: RecordValue, folder?: string): Promise<boolean> {
+    // A successful but ACL-filtered listing cannot prove absence. Only trust the
+    // direct privileged system connection after the filesystem operator has
+    // confirmed that its libvirt domain inventory is unfiltered.
+    if (this.config.unfilteredDomainInventory !== true || this.uri() !== "qemu:///system" ||
+        (this.adapters.effectiveUid ?? process.geteuid)?.() !== 0 || await this.virsh("uri") !== "qemu:///system") return false;
     const machine = uuid(id), storage = this.storagePath({ id: machine }), root = dirname(storage);
     if (assignment) {
       if (!folder || assignment.id !== machine) return false;
