@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { Duplex } from 'node:stream';
 import { CliClient } from '../../src/account-cli.ts';
-import { encodePng } from '../../src/visual-sdk.ts';
+import { encodePng } from '../../src/sdk/visual.ts';
 import { harness, skip, until } from './android-fixture.ts';
 import { desktopFixture } from './desktop-fixture.ts';
 

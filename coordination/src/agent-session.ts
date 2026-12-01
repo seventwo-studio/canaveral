@@ -13,8 +13,8 @@
  * It has no native acceptance against a real emulator.
  */
 import { randomUUID } from "node:crypto";
-import { ConsumerClient, ConsumerConfigurationError, ConsumerError, ConsumerServiceError, LeaseClient, Serial, identifier } from "./sdk.ts";
-import type { Catalogue, CatalogueImage, ClientOptions, Lease, WaitingRequest, WaitingRequestInput } from "./sdk.ts";
+import { ConsumerClient, ConsumerConfigurationError, ConsumerError, ConsumerServiceError, LeaseClient, Serial, identifier } from "./sdk/index.ts";
+import type { Catalogue, CatalogueImage, ClientOptions, Lease, WaitingRequest, WaitingRequestInput } from "./sdk/index.ts";
 
 /** A refusal decided by this layer, before or instead of a controller call. `message` is static text. */
 export class AgentError extends Error {

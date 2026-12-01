@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { memberSource } from "../../src/consumer-client.ts";
+import { memberSource } from "../../src/sdk/consumer-client.ts";
 import { LEASE_ISOLATION_ARGUMENTS } from "../../src/providers/android.ts";
 import { normalizeTemplate } from "../../src/protocol/templates.ts";
 import type { RecordValue } from "../../src/providers/mobile.ts";

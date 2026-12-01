@@ -2,7 +2,7 @@
 import { chromium, firefox, webkit } from 'playwright-core';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
-import { BrowserClient } from '../coordination/dist/src/browser-sdk.js';
+import { BrowserClient } from '../coordination/dist/src/sdk/browser.js';
 
 const origin = process.env.CANAVERAL_BROWSER_ORIGIN, token = process.env.CANAVERAL_BROWSER_TOKEN;
 if (!origin || !token) throw new Error('Set CANAVERAL_BROWSER_ORIGIN and CANAVERAL_BROWSER_TOKEN.');

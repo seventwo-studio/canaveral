@@ -12,7 +12,7 @@ import { HostRunner } from '../../src/host.ts';
 import type { HostConfig } from '../../src/host.ts';
 import { MobileProvider, markCaptureNotRunning } from '../../src/providers/mobile.ts';
 import type { Authorized, DeviceRequest, NativePipe, RecordValue } from '../../src/providers/mobile.ts';
-import { MachineLiveClient, MobileVideoClient } from '../../src/video-sdk.ts';
+import { MachineLiveClient, MobileVideoClient } from '../../src/sdk/video.ts';
 import { object, ServiceError } from '../../src/errors.ts';
 import { ControlClient } from '../../src/control/client.ts';
 import type { ControlCommand } from '../../src/control/client.ts';

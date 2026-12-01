@@ -43,9 +43,9 @@ test('actual emitted npm and signed release trees close imports and ship helper 
   const installed = join(root, 'package'), files = tree(installed);
   checkModuleClosure(files);
   const manifest = JSON.parse(readFileSync(join(installed, 'package.json')));
-  const imports = [...new Set(Object.values(manifest.exports).map(value => value.default))];
+  const imports = Object.keys(manifest.exports).map(key => manifest.name + key.slice(1));
   imports.push('./coordination/dist/src/updates/install-cli.js', './coordination/dist/src/updates/bootstrap.js', './coordination/dist/src/updates/launcher.js', './coordination/dist/src/updates/cli.js', './coordination/dist/src/host.js', './coordination/dist/src/guest/windows/native.js');
-  const program = `import assert from 'node:assert/strict';\nfor(const path of ${JSON.stringify(imports)}) await import(new URL(path, import.meta.url));\nconst c=await import('./coordination/dist/src/contracts.js'); assert.ok(c.consumerApiSchema().openapi); assert.ok(c.sessionProtocolSchema());\nconst a=await import('./coordination/dist/src/accessibility-sdk.js'); assert.ok(a.snapshotSchema());\nconst m=await import('./coordination/dist/src/providers/mobile-native.js'); assert.equal(m.mobileNativeHelper({}),new URL('./native/canaveral-mobile-native', import.meta.url).pathname);`;
+  const program = `import assert from 'node:assert/strict';\nfor(const path of ${JSON.stringify(imports)}) await import(path);\nconst c=await import('./coordination/dist/src/contracts.js'); assert.ok(c.consumerApiSchema().openapi); assert.ok(c.sessionProtocolSchema());\nconst a=await import('./coordination/dist/src/accessibility-sdk.js'); assert.ok(a.snapshotSchema());\nconst core = await import('canaveral-machines/sdk'); const legacy = await import('./coordination/dist/src/sdk.js');\nassert.equal(legacy.SessionError, core.SessionError); assert.ok(new legacy.SessionError('fixture') instanceof core.SessionError);\nassert.equal(a.snapshotSchema, (await import('canaveral-machines/accessibility-sdk')).snapshotSchema);\nconst m=await import('./coordination/dist/src/providers/mobile-native.js'); assert.equal(m.mobileNativeHelper({}),new URL('./native/canaveral-mobile-native', import.meta.url).pathname);`;
   writeFileSync(join(installed, 'smoke.mjs'), program);
   if (process.platform !== 'win32') run(process.execPath, ['smoke.mjs'], installed);
   installerHelp(installed);
@@ -101,6 +101,8 @@ test('guest module/resource closure imports with schemas from the assembled file
   const base = join(root, 'opt/canaveral');
   const services = await import(pathToFileURL(join(base, 'modules/guest/linux-services.mjs')).href); assert.equal(typeof services.createLinuxServices, 'function');
   const schema = await import(pathToFileURL(join(base, 'modules/accessibility-sdk.mjs')).href); assert.ok(schema.snapshotSchema());
+  const movedSchema = await import(pathToFileURL(join(base, 'modules/sdk/accessibility.mjs')).href);
+  assert.equal(schema.snapshotSchema, movedSchema.snapshotSchema);
   for (const h of bundle.helpers) { const bytes = Buffer.from(h.parts.map(p => readFileSync(join(root, p.slice(1)), 'utf8')).join(''), 'base64'); assert.deepEqual(bytes, elf); }
 });
 

@@ -11,7 +11,7 @@ import { MachineStore } from '../../src/control/machines.ts';
 import { createModule as devicesModule, assignedDeviceOperations, reportDeviceOperations } from '../../src/control/devices.ts';
 import { createAppArtifactsModule, APP_CHUNK_BYTES } from '../../src/control/app-artifacts.ts';
 import { appArtifactSource } from '../../src/app-artifact-source.ts';
-import { uploadAppArtifactFile } from '../../src/app-artifact-client.ts';
+import { uploadAppArtifactFile } from '../../src/sdk/app-artifacts.ts';
 import type { ControlRequest, Principal } from '../../src/control/contracts.ts';
 const owner: Principal = { kind: 'token', user: { id: randomUUID(), username: 'owner', role: 'user', status: 'active' }, scopes: ['machines:read','machines:write','machines:access'] };
 const other: Principal = { ...owner, user: { ...owner.user!, id: randomUUID() } };

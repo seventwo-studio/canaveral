@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { AndroidProvider } from "../../src/providers/android.ts";
 import { IosProvider } from "../../src/providers/ios.ts";
 import type { MobileTransport, NativeChild, RecordValue, RunOptions } from "../../src/providers/mobile.ts";
-import { encodePng } from "../../src/visual-sdk.ts";
+import { encodePng } from "../../src/sdk/visual.ts";
 
 export const displayFrame = encodePng(32, 24, Buffer.alloc(32 * 24 * 3, 0x42));
 

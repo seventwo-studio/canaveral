@@ -7,11 +7,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ConsumerClient, ConsumerError, ConsumerConfigurationError, credentialFile, LeaseClient, operationRequest, receiveFile, SessionConnection, Transport } from '../../src/sdk.ts';
-import type { AccessSession, SessionChannel, SessionMessage, TransferFinish } from '../../src/sdk.ts';
-import { TerminalClient } from '../../src/terminal-sdk.ts';
-import { Inspections, receiveSnapshot, snapshot, snapshotSchema, validateSnapshot } from '../../src/accessibility-sdk.ts';
-import { decodePng, DisplayClient, encodePng } from '../../src/visual-sdk.ts';
+import { ConsumerClient, ConsumerError, ConsumerConfigurationError, credentialFile, LeaseClient, operationRequest, receiveFile, SessionConnection, Transport } from '../../src/sdk/index.ts';
+import type { AccessSession, SessionChannel, SessionMessage, TransferFinish } from '../../src/sdk/index.ts';
+import { TerminalClient } from '../../src/sdk/terminal.ts';
+import { Inspections, receiveSnapshot, snapshot, snapshotSchema, validateSnapshot } from '../../src/sdk/accessibility.ts';
+import { decodePng, DisplayClient, encodePng } from '../../src/sdk/visual.ts';
 import { mobileNativeHelper } from '../../src/providers/mobile-native.ts';
 const id = () => randomUUID(), key = randomBytes(32).toString('base64url');
 class Wire implements SessionChannel {
@@ -303,9 +303,9 @@ test('WebSocket HTTPS uses pinned CA, refuses unrelated CA/default trust and hos
 });
 
 test('provider inspection dispatch preserves cache ownership, frame separation and headless refusal', async () => {
-  const { inspectProvider } = await import('../../src/accessibility-sdk.ts');
+  const { inspectProvider } = await import('../../src/sdk/accessibility.ts');
   const calls: Record<string, unknown>[] = [];
-  const provider: import('../../src/accessibility-sdk.ts').InspectionProvider = {
+  const provider: import('../../src/sdk/accessibility.ts').InspectionProvider = {
     control: (_machine, _image, _folder, request) => { calls.push(request); return request.action === 'hierarchy' ? { label: 'Target', frame: { x: 0, y: 0, width: 4, height: 2 } } : { synthetic: true }; },
   };
   await assert.rejects(inspectProvider(provider, { id: 'machine' }, { os: 'ios', mode: 'headless' }, null, true, () => 10)); assert.equal(calls.length, 0);

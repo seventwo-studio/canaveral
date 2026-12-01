@@ -388,7 +388,7 @@ export function createLocalConnectors(options: LocalConnectorOptions): Dashboard
     },
     async accessibility(id) {
       const context = attached(id), check = () => still(context), access = backend(context);
-      const { inspectProvider } = await import("./accessibility-sdk.ts");
+      const { inspectProvider } = await import("./sdk/accessibility.ts");
       if (!access.control) throw new ServiceError("This provider has no accessibility connection.", 409);
       return withSession(context, () => assignmentAccess(context.machine, context.folder, async () => {
         const result = await inspectProvider({ control: (m, i, _f, r) => control(context, { id: randomUUID(), ...r }, check) }, context.machine, context.image, context.folder, false, context.host.clock.suspendAware ? () => context.host.clock.now() : undefined);

@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { ServiceError } from "./errors.ts";
-import { ConsumerError, ConsumerProtocolError, ConsumerServiceError, identifier, record } from "./sdk.ts";
+import { ConsumerError, ConsumerProtocolError, ConsumerServiceError, identifier, record } from "./sdk/index.ts";
 import { AgentError, Cancelled, LeaseSession, deviceTemplates } from "./agent-session.ts";
 import type { LeaseIntent, SessionNotice, SessionOptions } from "./agent-session.ts";
 import { AGENT_ACTIONS, LEASE_ACTIONS, OperationUnknown, installBuild, runOperation } from "./agent-device.ts";

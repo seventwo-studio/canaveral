@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { HostRunner, hostOffer } from "../../src/host.ts";
 import { normalizeOperatorTemplate } from "../../src/protocol/templates.ts";
 import { LEASE_ISOLATION_ARGUMENTS } from "../../src/providers/android.ts";
-import { memberSource } from "../../src/consumer-client.ts";
+import { memberSource } from "../../src/sdk/consumer-client.ts";
 import type { RecordValue } from "../../src/providers/mobile.ts";
 import { acquire, alive, arch, cleaned, emulators, groupAlive, harness, helper, operate, ready, skip, sleep, supervised, systemImage, unix, until, watchReceipt } from "./android-fixture.ts";
 import type { Harness, HarnessOptions } from "./android-fixture.ts";

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { ConsumerClient, ConsumerConfigurationError } from "../../src/consumer-client.ts";
+import { ConsumerClient, ConsumerConfigurationError } from "../../src/sdk/consumer-client.ts";
 import { ConsumerIdentities } from "../../src/consumers.ts";
 import { ControlClient } from "../../src/control/client.ts";
 import type { HttpCommand, RequestRead } from "../../src/control/client.ts";

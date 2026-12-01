@@ -1,6 +1,6 @@
 # TypeScript consumer HTTP SDK
 
-`coordination/src/consumer-client.ts` (export `@canaveral/coordination/consumer-client`)
+`coordination/src/sdk/consumer-client.ts` (export `@canaveral/coordination/consumer-client`)
 is a small Node 24 client for the application/lease subset of the
 [consumer HTTP contract](consumer-api.md). It uses only the Node standard library.
 
@@ -17,7 +17,7 @@ whether its device was taken over from the host's
 client sends only its own bearer. `rotateLeaseCredential` is the explicit owner-only exchange:
 it is not idempotent, is never retried, revokes the previous lease key, and its result must not
 be logged. After an unknown outcome, inspect the lease before deliberately exchanging again.
-The companion `coordination/src/sdk.ts` extends these clients with private credential
+The companion `coordination/src/sdk/index.ts` extends these clients with private credential
 file loaders, `scopedLease`, session creation/attachment, streaming files,
 lease-key app installs (`uploadApp`, `appArtifact`, `deleteAppArtifact`, `installApp`),
 MP4 recording (`video`) and live screen views (`live`) for leased Android emulators
@@ -122,7 +122,7 @@ key may submit or inspect, including old receipts after lease termination. Treat
 command arguments and returned output as private. These methods have controller
 and fake-peer fixture coverage, without native execution acceptance.
 
-The [waiting request contract](requests.md) is opt-in. Request methods use only the application key, preserve caller UUIDs, and never poll or retry. `submitRequest` accepts `kind: "model-job"` with a `ModelJobIntent` (`{adapter, model, digest, prompt, maxTokens}`) for [queued model calls](requests.md#queued-model-calls); request views of that kind return a `ModelJobRequestIntent` (`{adapter, model, digest, promptDigest, maxTokens}`), never the prompt. Types and methods are also exposed through `sdk.ts`.
+The [waiting request contract](requests.md) is opt-in. Request methods use only the application key, preserve caller UUIDs, and never poll or retry. `submitRequest` accepts `kind: "model-job"` with a `ModelJobIntent` (`{adapter, model, digest, prompt, maxTokens}`) for [queued model calls](requests.md#queued-model-calls); request views of that kind return a `ModelJobRequestIntent` (`{adapter, model, digest, promptDigest, maxTokens}`), never the prompt. Types and methods are also exposed through `sdk/index.ts`.
 
 Request views carry `position`, the request's place in the controller's attempt order while it waits, and lease views carry `name`, the caller's label. Both are optional in the SDK types because an older controller omits them. `inspectRequest(id, { waitSeconds })` asks the controller to hold one read for 1 to 15 seconds until the request's state, position or reason changes; it is a single bounded request, and it is refused when the wait does not leave five seconds inside the client's `timeoutMs`. The controller refuses a held read beyond its limits with 429 `request_wait_limit`, which the SDK reports as a retryable `ConsumerServiceError` with `retryAfterSeconds`; a controller that predates held reads answers 400. See [position and waiting](requests.md#position-and-waiting).
 
