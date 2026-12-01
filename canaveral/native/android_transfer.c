@@ -5,6 +5,7 @@
 #endif
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -92,9 +93,88 @@ static int same_file(const struct stat *first, const struct stat *second) {
         fm.tv_sec == sm.tv_sec && fm.tv_nsec == sm.tv_nsec && fc.tv_sec == sc.tv_sec && fc.tv_nsec == sc.tv_nsec;
 }
 
+/* The pinned mode never follows a link while walking the absolute parent. */
+static int open_pinned(char *parent) {
+    int directory = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) return -1;
+    char *save = NULL;
+    for (char *part = strtok_r(parent, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".") || !strcmp(part, "..")) {
+            close(directory);
+            errno = EINVAL;
+            return -1;
+        }
+        int next = openat(directory, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = errno;
+        close(directory);
+        if (next < 0) {
+            errno = error;
+            return -1;
+        }
+        directory = next;
+    }
+    return directory;
+}
+
+#define LIST_ENTRIES 2000
+
+static int list_pinned(const char *target) {
+    char path[PATH_MAX];
+    size_t length = strlen(target);
+    if (!length || length >= sizeof path || target[0] != '/') return 2;
+    memcpy(path, target, length + 1);
+    int descriptor = open_pinned(path);
+    if (descriptor < 0) return 3;
+    DIR *directory = fdopendir(descriptor);
+    if (!directory) { close(descriptor); return 3; }
+    char *entries[LIST_ENTRIES];
+    size_t count = 0;
+    int truncated = 0, result = 3;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (!entry) { if (errno) goto cleanup; break; }
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        size_t first = 0, last = count;
+        while (first < last) {
+            size_t middle = first + (last - first) / 2;
+            if (strcmp(entries[middle], name) < 0) first = middle + 1;
+            else last = middle;
+        }
+        if (first < count && !strcmp(entries[first], name)) continue;
+        if (count == LIST_ENTRIES) {
+            truncated = 1;
+            if (first == count) continue;
+        }
+        char *copy = strdup(name);
+        if (!copy) goto cleanup;
+        if (count == LIST_ENTRIES) free(entries[--count]);
+        memmove(entries + first + 1, entries + first, (count - first) * sizeof *entries);
+        entries[first] = copy;
+        ++count;
+    }
+    const char *header = truncated ? "CANAVERAL_LIST_V1 TRUNCATED" : "CANAVERAL_LIST_V1 FULL";
+    if (send_all(STDOUT_FILENO, header, strlen(header) + 1)) goto cleanup;
+    for (size_t i = 0; i < count; ++i) {
+        struct stat metadata;
+        if (fstatat(descriptor, entries[i], &metadata, AT_SYMLINK_NOFOLLOW)) goto cleanup;
+        const char *kind = S_ISDIR(metadata.st_mode) ? "directory" : S_ISLNK(metadata.st_mode) ? "symlink" :
+            S_ISREG(metadata.st_mode) ? "file" : "other";
+        if (send_all(STDOUT_FILENO, kind, strlen(kind) + 1) ||
+            send_all(STDOUT_FILENO, entries[i], strlen(entries[i]) + 1)) goto cleanup;
+    }
+    result = 0;
+cleanup:
+    for (size_t i = 0; i < count; ++i) free(entries[i]);
+    closedir(directory);
+    return result;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
-    if (argc != 5 || strcmp(argv[1], "upload") || argv[2][0] != '/' || !uuid_valid(argv[4])) return 2;
+    if (argc == 3 && !strcmp(argv[1], "list-pinned")) return list_pinned(argv[2]);
+    if (argc != 5 || (strcmp(argv[1], "upload") && strcmp(argv[1], "upload-pinned")) || argv[2][0] != '/' || !uuid_valid(argv[4])) return 2;
     if (!argv[3][0]) return 2;
     for (const char *p = argv[3]; *p; ++p) if (*p < '0' || *p > '9') return 2;
     errno = 0; char *end;
@@ -112,7 +192,7 @@ int main(int argc, char **argv) {
     const char *stage = "open-directory";
     char temporary[80], message[128], commit[80];
     snprintf(temporary, sizeof temporary, ".canaveral-upload-%s", argv[4]);
-    directory = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    directory = !strcmp(argv[1], "upload-pinned") ? open_pinned(parent) : open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) goto cleanup;
     stage = "create-temporary";
     file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);

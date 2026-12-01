@@ -153,11 +153,11 @@ async function streamChecks(make: () => Promise<{ driver: StreamDriver; revoke()
   await assert.rejects(() => closed.attach("host", closed.view().generation, now), matches());
 }
 
-function conformance<Name extends CapabilityName>(name: Name, label: string, factory: FixtureFactory<Name>): void {
+function conformance<Name extends CapabilityName>(name: Name, label: string, factory: FixtureFactory<Name>, skip?: string): void {
   type Op = CapabilityOperation<Name>;
   const operations: readonly Op[] = CAPABILITY_OPERATIONS[name];
   const modes: { [Key in CapabilityName]: Record<CapabilityOperation<Key>, OperationKind> } = kinds;
-  describe(`${name} conformance: ${label}`, () => {
+  describe(`${name} conformance: ${label}`, skip ? { skip } : {}, () => {
     test("descriptor and operation admission", async t => {
       const fixture = async () => {
         const f = await factory();
@@ -337,7 +337,7 @@ function conformance<Name extends CapabilityName>(name: Name, label: string, fac
   });
 }
 
-export const filesConformance = (label: string, factory: FixtureFactory<"files">) => conformance("files", label, factory);
+export const filesConformance = (label: string, factory: FixtureFactory<"files">, skip?: string) => conformance("files", label, factory, skip);
 export const terminalConformance = (label: string, factory: FixtureFactory<"terminal">) => conformance("terminal", label, factory);
 export const commandsConformance = (label: string, factory: FixtureFactory<"commands">) => conformance("commands", label, factory);
 export const displayConformance = (label: string, factory: FixtureFactory<"display">) => conformance("display", label, factory);
