@@ -63,8 +63,9 @@ export class MemoryReceiptStore implements ReceiptStore {
     if (row) {
       if (row.receipt.target !== target || row.receipt.capability !== capability ||
           row.receipt.operation !== operation || !isDeepStrictEqual(row.body, body)) {
-        const { status, code } = this.policy.conflict ?? { status: 409, code: "conflict" };
-        throw new ServiceError("Request identity already belongs to another operation.", status, { code });
+        throw new ServiceError("Request identity already belongs to another operation.", this.policy.conflict?.status ?? 409, {
+          code: this.policy.conflict?.code === "idempotency_conflict" ? "idempotency_conflict" : "conflict",
+        });
       }
       return { created: false, status: this.policy.replayStatus ?? 200, receipt: structuredClone(row.receipt) };
     }
