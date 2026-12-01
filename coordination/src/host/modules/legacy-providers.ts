@@ -16,6 +16,9 @@ import { assignmentFingerprint, readRecord } from "../../runtime-process.ts";
 import type { GuestAccess } from "../../guest/access.ts";
 import type { GuestHelperAccess } from "../../guest/helper-access.ts";
 import { IosProvider } from "../../providers/ios.ts";
+import { androidCommands } from "./adapters/commands/android.ts";
+import { androidTerminal } from "./adapters/terminal/android.ts";
+import { guestTerminal } from "./adapters/terminal/guest.ts";
 import { androidFiles } from "./adapters/files/android.ts";
 import { iosFiles } from "./adapters/files/ios.ts";
 import { linuxFiles } from "./adapters/files/linux.ts";
@@ -153,6 +156,16 @@ export class LegacyProviderModule implements HostModule {
 export class RuntimeModule extends LegacyProviderModule {
   override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
   override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
+
+  commandsAdapter() {
+    if (this.provider instanceof AndroidProvider) return androidCommands(this.provider);
+  }
+
+  terminalAdapter(guest?: GuestAccess | GuestHelperAccess, ownerOffered = false) {
+    if (this.provider instanceof AndroidProvider) return androidTerminal(this.provider, ownerOffered);
+    if (guest && this.kind === "apple" && "inspect" in guest) return guestTerminal("macos", guest, ownerOffered);
+    if (guest && (this.kind === "apple" || this.kind === "libvirt") && !("inspect" in guest)) return guestTerminal("linux", guest, ownerOffered);
+  }
 
   filesAdapter(guest?: GuestAccess | GuestHelperAccess) {
     if (this.provider instanceof AndroidProvider) return androidFiles(this.provider);
