@@ -9,6 +9,7 @@ test('classifies source paths into boundaries', () => {
   assert.equal(zoneOf('protocol/transfers.ts'), 'protocol');
   assert.equal(zoneOf('control/leases.ts'), 'controller');
   assert.equal(zoneOf('host.ts'), 'host');
+  assert.equal(zoneOf('canaverald.ts'), undefined);
   assert.equal(zoneOf('host/runner-sessions.ts'), 'host');
   assert.equal(zoneOf('providers/android.ts'), 'host');
   assert.equal(zoneOf('guest/windows/files.ts'), 'host');
@@ -52,6 +53,24 @@ test('reports forbidden crossings and ignores allowed directions', () => {
       'providers/bad.ts -> sdk.ts',
       'sdk/index.ts -> control/leases.ts',
     ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('follows imports through unclassified modules', () => {
+  const root = mkdtempSync(join(tmpdir(), 'boundaries-'));
+  const write = (path, text) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+  try {
+    write('protocol/wire.ts', 'import { a } from "../shared.ts";');
+    write('shared.ts', 'import { b } from "./deeper.ts";');
+    write('deeper.ts', 'import { c } from "./control/leases.ts";');
+    write('control/leases.ts', 'export const c = 1;');
+    write('sdk/index.ts', 'import { a } from "../shared-ok.ts";');
+    write('shared-ok.ts', 'import { x } from "./protocol/wire.ts";');
+    const chains = new Map();
+    assert.deepEqual(crossings(root, chains), ['protocol/wire.ts -> control/leases.ts']);
+    assert.deepEqual(chains.get('protocol/wire.ts -> control/leases.ts'), ['shared.ts', 'deeper.ts']);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -2,11 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { identifier } from "./consumers.ts";
 import type { Resources } from "./consumers.ts";
 import { object, ServiceError } from "./errors.ts";
+import { RESOURCE_KEYS as keys, resources } from "./protocol/resources.ts";
+export { resources };
 import { comparePlacementScore, placementScore } from './placement.ts';
 
 import { PhysicalDomains, physicalBudget } from "./physical-domains.ts";
 
-const keys = ["cpu", "memoryMiB", "diskGiB"] as const;
 
 export interface ResourceDomain {
   hostId?: string; physicalDomainId?: string; effectiveCapacity?: Resources;
@@ -18,20 +19,6 @@ function requireTransaction(db: DatabaseSync): void {
   if (!db.isTransaction) throw new TypeError("Resource reservations require the caller's admission transaction.");
 }
 
-/** Positive bounded integers for every resource; extra or missing fields fail closed. */
-export function resources(value: unknown): Resources {
-  const input = object(value);
-  if (Object.keys(input).length !== keys.length || keys.some(key => !Object.hasOwn(input, key))) {
-    throw new ServiceError("Resources require exactly cpu, memoryMiB and diskGiB.", 400);
-  }
-  const result = { cpu: 0, memoryMiB: 0, diskGiB: 0 };
-  for (const key of keys) {
-    const amount = input[key];
-    if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 1 || amount > 1_048_576) throw new ServiceError(`Invalid ${key}.`, 400);
-    result[key] = amount;
-  }
-  return result;
-}
 
 function stored(value: unknown): Resources {
   try { return resources(JSON.parse(String(value)) as unknown); }
