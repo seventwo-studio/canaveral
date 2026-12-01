@@ -8,15 +8,15 @@ export { CliClient as OperatorClient } from "../protocol/operator-http.ts";
 export function operatorMachines(client: RequestClient) {
   return {
     desired: (machineId: string, state: "running" | "stopped") =>
-      client.request("POST", `/v1/machines/${machineId}/desired`, { state }),
+      client.request("POST", `/v1/machines/${uuid(machineId)}/desired`, { state }),
     operate(machineId: string, request: unknown) {
       const body = operationRequest(request);
       return client.request("POST", `/v1/machines/${uuid(machineId)}/operations`, { ...body });
     },
-    operation: (operationId: string) => client.request("GET", `/v1/operations/${operationId}`),
+    operation: (operationId: string) => client.request("GET", `/v1/operations/${uuid(operationId)}`),
     resolveOperation: (operationId: string, body: Record<string, unknown>) =>
-      client.request("POST", `/v1/operations/${operationId}/resolve`, body),
-    artifact: (artifactId: string) => client.request("GET", `/v1/app-artifacts/${artifactId}`),
-    deleteArtifact: (artifactId: string) => client.request("POST", `/v1/app-artifacts/${artifactId}/delete`, {}),
+      client.request("POST", `/v1/operations/${uuid(operationId)}/resolve`, body),
+    artifact: (artifactId: string) => client.request("GET", `/v1/app-artifacts/${uuid(artifactId)}`),
+    deleteArtifact: (artifactId: string) => client.request("POST", `/v1/app-artifacts/${uuid(artifactId)}/delete`, {}),
   };
 }
