@@ -128,3 +128,11 @@ export function queuedCall(adapters: Partial<CapabilityAdapters>, capability: Ca
   const call = adapterMethod(adapter, operation) as (ctx: AdapterContext, request?: Record<string, unknown>) => Promise<unknown>;
   return { id: requestId, call: (ctx: AdapterContext) => Object.keys(validated).length ? call(ctx, validated) : call(ctx) };
 }
+
+/** Relay just the active request's cancellation into a retained adapter handle. */
+export function relayAbort(signal: AbortSignal, controller: AbortController): () => void {
+  const abort = () => controller.abort(signal.reason);
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  return () => signal.removeEventListener("abort", abort);
+}

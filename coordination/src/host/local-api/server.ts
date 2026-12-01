@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync } from "node:fs";
+import { chmodSync, renameSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { dirname } from "node:path";
 import type { Duplex } from "node:stream";
 import { object, ServiceError } from "../../errors.ts";
-import { privateDirectory, present, noLinks } from "../../runtime-process.ts";
-import { rememberSocket, removeRememberedSocket, type LocalApiConfig } from "./config.ts";
+import { present, syncDirectory } from "../../runtime-process.ts";
+import { lockSocket, rememberSocket, removeRememberedSocket, stageSocket, type LocalApiConfig } from "./config.ts";
 import { LocalCredentials, unauthenticated, type LocalPrincipal, type Scope } from "./credentials.ts";
 
 export const notFound = () => new ServiceError("Unknown host-local resource.", 404);
@@ -97,7 +97,7 @@ export async function listenLocalApi(state: string, config: LocalApiConfig, api:
   server.on("connection", (socket: Socket) => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
   const handle = (request: IncomingMessage, response: ServerResponse) => {
     const cancel = new AbortController();
-    response.once("close", () => cancel.abort());
+    response.once("close", () => { if (!response.writableFinished) cancel.abort(); });
     const work = (async () => {
       try {
         if (pending >= 64) throw new ServiceError("Host-local request admission is busy.", 429);
@@ -105,23 +105,27 @@ export async function listenLocalApi(state: string, config: LocalApiConfig, api:
         try {
           const path = requestPath(request);
           const auth = authority(request);
-          if (request.headers["transfer-encoding"] !== undefined || request.headers.expect !== undefined ||
-              request.headers.trailer !== undefined || request.headers.upgrade !== undefined ||
-              (request.method === "GET" && ![undefined, "0"].includes(request.headers["content-length"]))) {
-            throw new ServiceError("Invalid request framing.", 400);
-          }
-          if (request.method === "GET" && ["/v1/host", "/v1/host/inventory", "/v1/host/modules"].includes(path)) {
-            auth.current("host:read");
-            const body = await (path === "/v1/host" ? api.host() : path === "/v1/host/inventory" ? api.inventory() : api.modules());
-            auth.current("host:read");
-            return respond(response, { body });
-          }
-          const result = await api.route?.(request.method ?? "", path, auth, () => json(request), cancel.signal);
-          if (!result) throw notFound();
-          auth.current();
-          respond(response, result);
+          const watch = setInterval(() => { if (!auth.authorized()) cancel.abort(unauthenticated()); }, 100);
+          watch.unref();
+          try {
+            if (request.headers["transfer-encoding"] !== undefined || request.headers.expect !== undefined ||
+                request.headers.trailer !== undefined || request.headers.upgrade !== undefined ||
+                (request.method === "GET" && ![undefined, "0"].includes(request.headers["content-length"]))) {
+              throw new ServiceError("Invalid request framing.", 400);
+            }
+            if (request.method === "GET" && ["/v1/host", "/v1/host/inventory", "/v1/host/modules"].includes(path)) {
+              auth.current("host:read");
+              const body = await (path === "/v1/host" ? api.host() : path === "/v1/host/inventory" ? api.inventory() : api.modules());
+              auth.current("host:read");
+              return respond(response, { body });
+            }
+            const result = await api.route?.(request.method ?? "", path, auth, () => json(request), cancel.signal);
+            if (!result) throw notFound();
+            auth.current();
+            respond(response, result);
+          } finally { clearInterval(watch); }
         } finally { pending--; }
-      } catch (error) { respond(response, failure(error, request.method === "POST")); }
+      } catch (error) { respond(response, failure(cancel.signal.reason instanceof ServiceError ? cancel.signal.reason : error, request.method === "POST")); }
     })();
     requests.add(work);
     void work.then(() => requests.delete(work), () => { requests.delete(work); response.destroy(); });
@@ -141,30 +145,36 @@ export async function listenLocalApi(state: string, config: LocalApiConfig, api:
   });
 
   const endpoint = config.listen;
-  if ("socket" in endpoint) {
-    privateDirectory(dirname(endpoint.socket));
-    noLinks(endpoint.socket);
-    if (present(endpoint.socket)) throw new ServiceError("Local API socket already exists.", 409);
-  }
-  await new Promise<void>((ready, reject) => {
-    server.once("error", reject);
-    server.listen("socket" in endpoint ? { path: endpoint.socket } : endpoint, () => {
-      server.removeListener("error", reject);
-      ready();
+  const socketLock = "socket" in endpoint ? lockSocket(endpoint.socket) : undefined;
+  let staged: string | undefined;
+  try {
+    if ("socket" in endpoint) staged = stageSocket(state, endpoint.socket);
+    await new Promise<void>((ready, reject) => {
+      server.once("error", reject);
+      server.listen(staged ? { path: staged } : endpoint, () => {
+        server.removeListener("error", reject);
+        ready();
+      });
     });
-  });
+  } catch (error) {
+    try { if (staged) removeRememberedSocket(state); } finally { socketLock?.close(); }
+    throw error;
+  }
   const close = async () => {
     closed = true;
     const stopped = new Promise<void>(resolve => server.close(() => resolve()));
     for (const socket of sockets) socket.destroy();
     await stopped;
-    if ("socket" in endpoint) removeRememberedSocket(state);
-    await Promise.allSettled(requests);
+    try { if ("socket" in endpoint) removeRememberedSocket(state); }
+    finally { await Promise.allSettled(requests); socketLock?.close(); }
   };
   try {
-    if ("socket" in endpoint) {
-      chmodSync(endpoint.socket, 0o600);
-      rememberSocket(state, endpoint.socket);
+    if ("socket" in endpoint && staged) {
+      chmodSync(staged, 0o600);
+      rememberSocket(state, endpoint.socket, staged);
+      if (present(endpoint.socket)) throw new ServiceError("Local API socket already exists.", 409);
+      renameSync(staged, endpoint.socket);
+      syncDirectory(dirname(endpoint.socket));
     }
     started = true;
   } catch (error) { await close(); throw error; }

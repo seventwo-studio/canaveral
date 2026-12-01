@@ -4,13 +4,13 @@ import { SocketPeer } from "../../src/protocol/session-socket.ts";
 import { SESSION_PROTOCOL } from "../../src/protocol/session-protocol.ts";
 import { normalizeTemplate } from "../../src/protocol/templates.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { request, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { checkHost, HostRunner, type HostConfig } from "../../src/host.ts";
-import { localApiConfig } from "../../src/host/local-api/config.ts";
+import { localApiConfig, rememberSocket, removeRememberedSocket, stageSocket } from "../../src/host/local-api/config.ts";
 import { LocalCredentials } from "../../src/host/local-api/credentials.ts";
 import { listenLocalApi } from "../../src/host/local-api/server.ts";
 import { main } from "../../src/cli.ts";
@@ -224,4 +224,175 @@ test("disabling the listener preserves machines and their retained heartbeat res
     assert.equal(existsSync(socket), false);
     assert.deepEqual(reservation, minimum);
   } finally { await enrolled.close(); }
+});
+
+test("socket publication rejects a writable ancestor and accepts an owned child of a sticky directory", { skip: !process.getuid }, async t => {
+  const f = fixture(t);
+  t.after(f.dispose);
+  const ancestor = join(f.stateDir, "shared"), parent = join(ancestor, "owned"), socket = join(parent, "api.sock");
+  mkdirSync(ancestor, { mode: 0o700 });
+  chmodSync(ancestor, 0o777);
+  const config = localApiConfig(f.stateDir, { listen: { socket } });
+  const api = { host: async () => ({}), inventory: async () => ({}), modules: async () => [] };
+  await assert.rejects(listenLocalApi(f.stateDir, config, api), /untrusted directory ancestor/);
+  assert.equal(existsSync(parent), false);
+  chmodSync(ancestor, 0o1777);
+  const listener = await listenLocalApi(f.stateDir, config, api);
+  try { assert.equal(statSync(socket).mode & 0o777, 0o600); }
+  finally { await listener.close(); }
+});
+
+test("staged socket survives a pre-publication process exit and disabled startup tolerates a replacement", { skip: !process.getuid }, async t => {
+  const f = fixture(t);
+  t.after(f.dispose);
+  const socket = join(f.stateDir, "local-api/api.sock"), staged = stageSocket(f.stateDir, socket);
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["--input-type=module", "-e",
+    'import {createServer} from "node:net"; createServer().listen(process.argv[1], () => process.stdout.write("ready"));', staged], { stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    await once(child.stdout, "data", { signal: AbortSignal.timeout(3000) });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
+  assert.equal(existsSync(staged), true);
+  removeRememberedSocket(f.stateDir);
+  assert.equal(existsSync(staged), false);
+
+  const marker = join(f.stateDir, "local-api/socket-owner.json");
+  writeFileSync(socket, "foreign entry", { mode: 0o600 });
+  writeFileSync(marker, JSON.stringify({ path: socket, device: "0", inode: "0" }), { mode: 0o600 });
+  const messages: string[] = [];
+  const runner = new HostRunner({ ...f.config, enrollmentToken: "a".repeat(43) }, {
+    providerFactory: () => ({ kind: "libvirt", check: async () => {}, reconcile: async () => ({}) }),
+    transport: { request: async () => ({ machines: [] }) },
+    log: message => messages.push(message),
+  });
+  try {
+    await runner.start();
+    assert.equal(readFileSync(socket, "utf8"), "foreign entry");
+    assert.ok(messages.some(message => message.includes("socket could not be removed")));
+  } finally { await runner.close(); }
+});
+
+test("HTTP revocation aborts each blocked command, file step, and artifact adapter", { skip: !process.getuid }, async t => {
+  const { LocalAdmission } = await import("../../src/host/local-api/admission.ts");
+  const { LocalMachines } = await import("../../src/host/local-api/machines.ts");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  for (const kind of ["command", "step", "artifact"]) await t.test(kind, async t => {
+    const f = fixture(t), token = f.authorization(["host:access"]), socket = join(f.stateDir, "local-api/api.sock");
+    const id = randomUUID(), target = "machine:" + id, path = "/v1/targets/" + target;
+    const ledger = new LocalAdmission(f.stateDir, { cpu: 4, memoryMiB: 4096, diskGiB: 32 });
+    const template = { os: "ios", mode: "device", arch: "arm64", revision: "1" };
+    const entry = ledger.create(id, "fixture", {}, () => ({ id, template, desired: "running", resources: { cpu: 1, memoryMiB: 1024, diskGiB: 8 } }), () => {}).entry;
+    ledger.update({ ...entry, observed: "running" });
+    let entered!: () => void, aborted = false;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const block = async (signal: AbortSignal): Promise<never> => {
+      entered();
+      try { await delay(3000, undefined, { signal }); }
+      catch (error) { aborted = signal.aborted; throw error; }
+      throw new Error("Request revocation missed the adapter");
+    };
+    const machines = new LocalMachines(ledger, {
+      prepare: () => ({}), lifecycle: async () => "running", gate() {},
+      runtime: row => ({
+        context: { image: template, machine: row.machine, folder: f.stateDir }, canDelete: false,
+        adapters: {
+          commands: { descriptor: () => ({ version: 1, ready: true, operations: ["run"], limits: {} }), run: ctx => block(ctx.signal) },
+          files: { descriptor: () => ({ version: 1, ready: true, operations: ["transfer"], paths: "workspace", limits: { transferModes: ["steps"] } }),
+            async uploadSteps(ctx) { return { begin: () => block(ctx.signal), async write() { return 0; },
+              async finish() { return { durable: true }; }, async abort() { return "removed"; } }; } },
+          apps: { descriptor: () => ({ version: 1, ready: true, operations: ["upload"], limits: {} }), upload: ctx => block(ctx.signal) },
+        },
+      }),
+    });
+    const listener = await listenLocalApi(f.stateDir, localApiConfig(f.stateDir, undefined), {
+      host: async () => ({}), modules: async () => [], inventory: async () => ({}), route: machines.route.bind(machines),
+    });
+    t.after(async () => { await listener.close(); await machines.close(); ledger.close(); f.dispose(); });
+    const post = (url: string, value: unknown) => get(socket, path + url, { authorization: token }, value);
+    const requestId = randomUUID(), sha256 = "a".repeat(64);
+    let response: ReturnType<typeof post>;
+    if (kind === "command") response = post("/commands/run", { id: requestId, argv: ["fixture"] });
+    else if (kind === "artifact") response = post("/apps/artifacts", { id: requestId, bytes: 1, sha256, format: "ios-app-tar" });
+    else {
+      const transfer = { path: "fixture", bytes: 1, sha256, replace: false };
+      assert.equal((await post("/files/transfers", { id: requestId, direction: "upload", ...transfer })).status, 201);
+      response = post("/files/transfers/" + requestId + "/steps", { step: 1, request: { action: "beginUpload", ...transfer } });
+    }
+    await started;
+    const start = performance.now();
+    f.credentials.revoke(f.credentials.authenticate(token).id);
+    assert.equal((await response).status, 401);
+    assert.ok(aborted);
+    assert.ok(performance.now() - start <= 250);
+  });
+});
+
+test("graceful restart drains a blocked native observation before closing its state", { skip: !process.getuid }, async t => {
+  const { LocalAdmission } = await import("../../src/host/local-api/admission.ts");
+  const f = fixture(t);
+  t.after(f.dispose);
+  const authorization = f.authorization(["host:read"]), socket = join(f.stateDir, "local-api/api.sock"), id = randomUUID();
+  const minimum = { cpu: 1, memoryMiB: 1024, diskGiB: 8 };
+  const image = { id: "fixture", revision: "1", os: "linux", arch: "amd64", mode: "headless", minimum, image: "/fixture/base.img" };
+  const config = { ...f.config, standalone: true as const, templates: [image] };
+  const db = new LocalAdmission(f.stateDir, { cpu: 4, memoryMiB: 4096, diskGiB: 32 });
+  const entry = db.create(id, "fixture", {}, () => ({ id, template: normalizeTemplate(image), templateId: image.id,
+    desired: "running", resources: minimum }), () => {}).entry;
+  db.update({ ...entry, observed: "running" });
+  db.close();
+  let unblock!: () => void, entered!: () => void, stillAuthorized: (() => boolean) | undefined;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  const observed = new Promise<void>(resolve => { entered = resolve; });
+  const providerFactory = () => ({ kind: "libvirt", async check() {}, async reconcile() { throw new Error("Observation cannot start a VM"); },
+    async observeLocal(_machine: unknown, _image: unknown, _folder: string, authorized: () => boolean) {
+      stillAuthorized = authorized; entered(); await blocked; return "stopped" as const;
+    },
+  });
+  const first = new HostRunner(config, { providerFactory });
+  try {
+    await first.start();
+    await observed;
+    const closed = first.close();
+    assert.equal(stillAuthorized?.(), false);
+    unblock();
+    await closed;
+  } finally { unblock(); await first.close(); }
+  const second = new HostRunner(config, { providerFactory: () => ({
+    kind: "libvirt", async check() {}, async reconcile() { throw new Error("Unexpected native dispatch"); },
+  }) });
+  try {
+    await second.start();
+    const response = await get(socket, "/v1/machines/" + id, { authorization });
+    assert.equal(response.body.observed, "running");
+    assert.equal(response.body.recoveryRequired, undefined);
+  } finally { await second.close(); }
+});
+
+test("in-flight controller inference blocks native local allocation", { skip: !process.getuid }, async t => {
+  const f = fixture(t);
+  const authorization = f.authorization(["host:write"]), socket = join(f.stateDir, "local-api/api.sock");
+  const image = { id: "fixture", revision: "1", os: "linux", arch: "amd64", mode: "headless",
+    minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 }, image: "/fixture/base.img" };
+  let release!: () => void, entered!: () => void, starts = 0;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const dispatched = new Promise<void>(resolve => { entered = resolve; });
+  const inferenceJob = { id: randomUUID() };
+  const runner = new HostRunner({ ...f.config, localApi: {}, enrollmentToken: "a".repeat(43), templates: [image] }, {
+    providerFactory: () => ({ kind: "libvirt", async check() {}, async reconcile() { starts++; return { state: "running" }; } }),
+    transport: { request: async () => ({ machines: [], inferenceJobs: [inferenceJob] }) },
+    inference: { async execute() { entered(); await blocked; return { state: "succeeded" }; } },
+  });
+  t.after(async () => { release(); await runner.close(); f.dispose(); });
+  await runner.start();
+  await dispatched;
+  const result = await get(socket, "/v1/machines", { authorization }, { id: randomUUID(), name: "fixture", templateId: "fixture" });
+  assert.equal(result.status, 409);
+  assert.match(result.body.message, /Controller work holds/);
+  assert.equal(starts, 0);
 });

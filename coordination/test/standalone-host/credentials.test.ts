@@ -52,3 +52,20 @@ test("credential store and output refuse symlinks and permissive modes", { skip:
   chmodSync(credentials.path, 0o644);
   assert.throws(() => credentials.authenticate("Bearer " + readFileSync(valid, "utf8").trim()), { status: 401 });
 });
+
+test("an absolute credential store is bound to the first host and shares its writer lock", t => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-shared-store-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const path = join(root, "store", "credentials.json");
+  const owner = new LocalCredentials(join(root, "one"), path);
+  const foreign = new LocalCredentials(join(root, "two"), path);
+  const output = join(root, "token");
+  const row = owner.create("owner", "fixture", ["host:read"], output);
+  const authorization = "Bearer " + readFileSync(output, "utf8").trim();
+  assert.throws(() => foreign.authenticate(authorization), { status: 401 });
+  const lock = new StateLock(join(root, "store", "credentials.lock.sqlite"));
+  try { assert.throws(() => foreign.revoke(row.id), { code: "assignment_busy" }); } finally { lock.close(); }
+  assert.throws(() => foreign.revoke(row.id), /another host/);
+  owner.revoke(row.id);
+  assert.throws(() => owner.authenticate(authorization), { status: 401 });
+});

@@ -4,7 +4,9 @@ import { dirname, resolve } from "node:path";
 import { object, ServiceError } from "../../errors.ts";
 import { exact } from "../../protocol/session-protocol.ts";
 import { uuid } from "../../protocol/transfers.ts";
-import { noLinks, present, privateDirectory, saveRecord, StateLock, syncDirectory } from "../../runtime-process.ts";
+import { localHostIdentity } from "./startup.ts";
+import { trustedPrivateDirectory } from "./private-path.ts";
+import { noLinks, present, saveRecord, StateLock, syncDirectory } from "../../runtime-process.ts";
 
 export const scopes = ["host:read", "host:access", "host:write"] as const;
 export type Scope = typeof scopes[number];
@@ -47,10 +49,10 @@ function checkFile(path: string): void {
 function metadata({ hash: _hash, ...value }: Credential): Omit<Credential, "hash"> { return value; }
 
 export class LocalCredentials {
-  private cached?: { identity: string; rows: Credential[] };
+  private cached?: { identity: string; rows: Credential[]; digests: Map<string, { row: Credential; digest: Buffer }> };
   constructor(readonly state: string, readonly path = credentialPath(state)) {}
 
-  private rows(): Credential[] {
+  private rows(migrate = false): Credential[] {
     noLinks(this.path);
     if (!present(this.path)) { delete this.cached; return []; }
     const parent = lstatSync(dirname(this.path));
@@ -70,15 +72,23 @@ export class LocalCredentials {
       if (this.cached?.identity === identity) return this.cached.rows;
       const data = readFileSync(fd);
       if (data.length > storeLimit) throw new ServiceError("Host-local credential store exceeds its size limit.", 409);
-      const rows = this.decode(object(JSON.parse(data.toString("utf8"))).credentials);
-      this.cached = { identity, rows };
+      const value = exact(JSON.parse(data.toString("utf8")), ["credentials"], ["hostId"]);
+      const hostId = localHostIdentity(this.state);
+      const legacyDefault = value.hostId === undefined && this.path === credentialPath(this.state);
+      if (value.hostId !== hostId && !legacyDefault) throw new ServiceError("The credential store belongs to another host or is unbound.", 409);
+      const rows = this.decode(value.credentials);
+      if (legacyDefault) {
+        if (!migrate) throw new ServiceError("Initialize the host-local credential store before reading it.", 409);
+        this.save(rows);
+      }
+      this.cached = { identity, rows, digests: new Map(rows.map(row => [row.hash, { row, digest: Buffer.from(row.hash, "hex") }])) };
       return rows;
     } finally { closeSync(fd); }
   }
 
   private decode(credentials: unknown): Credential[] {
     if (!Array.isArray(credentials)) throw new ServiceError("Invalid local credential store.", 409);
-    const ids = new Set<string>();
+    const ids = new Set<string>(), hashes = new Set<string>();
     return credentials.map(value => {
       const row = exact(value, ["id", "owner", "name", "scopes", "createdAt", "revokedAt", "hash"]);
       const id = uuid(row.id);
@@ -87,24 +97,26 @@ export class LocalCredentials {
           typeof row.hash !== "string" || !/^[a-f0-9]{64}$/.test(row.hash) || row.hash.length !== 64) {
         throw new ServiceError("Invalid local credential store.", 409);
       }
+      if (hashes.has(row.hash)) throw new ServiceError("Duplicate local credential digest.", 409);
+      hashes.add(row.hash);
       ids.add(id);
       return { id, ...identity(row.owner, row.name, row.scopes), createdAt: row.createdAt, revokedAt: row.revokedAt, hash: row.hash };
     });
   }
 
   private save(credentials: Credential[]): void {
-    const value = { credentials };
+    const value = { hostId: localHostIdentity(this.state), credentials };
     if (Buffer.byteLength(JSON.stringify(value)) > storeLimit) throw new ServiceError("Local credential store is full.", 409);
     saveRecord(this.path, value);
   }
 
   private update<T>(work: (rows: Credential[]) => T): T {
-    privateDirectory(this.state);
-    privateDirectory(dirname(this.path));
-    const lockPath = resolve(this.state, "local-api", "credentials.lock.sqlite");
+    trustedPrivateDirectory(this.state);
+    trustedPrivateDirectory(dirname(this.path));
+    const lockPath = resolve(dirname(this.path), "credentials.lock.sqlite");
     if (lockPath === this.path) throw new ServiceError("The credential store cannot be its lock file.", 400);
     const lock = new StateLock(lockPath);
-    try { return work(structuredClone(this.rows())); } finally { lock.close(); }
+    try { return work(structuredClone(this.rows(true))); } finally { lock.close(); }
   }
 
   create(owner: unknown, name: unknown, values: unknown, destination: string): Omit<Credential, "hash"> {
@@ -144,7 +156,11 @@ export class LocalCredentials {
     });
   }
 
-  list(): Omit<Credential, "hash">[] { return this.rows().map(metadata); }
+  initialize(): void {
+    if (present(this.path)) this.update(() => {});
+  }
+
+  list(): Omit<Credential, "hash">[] { this.initialize(); return this.rows().map(metadata); }
 
   revoke(value: string): Omit<Credential, "hash"> {
     const id = uuid(value);
@@ -159,17 +175,14 @@ export class LocalCredentials {
   authenticate(header: string | undefined, scope?: Scope): LocalPrincipal {
     const match = /^Bearer ([A-Za-z0-9_-]{43,128})$/.exec(header ?? "");
     if (!match || match[0] !== header) throw unauthenticated();
-    let rows: Credential[];
-    try { rows = this.rows(); } catch { throw unauthenticated(); }
+    try { this.rows(); } catch { throw unauthenticated(); }
     const candidate = hash(match[1]!);
-    let credential: Credential | undefined;
-    for (const row of rows) {
-      if (timingSafeEqual(candidate, Buffer.from(row.hash, "hex")) && !row.revokedAt) credential = row;
-    }
-    if (!credential) throw unauthenticated();
+    const found = this.cached?.digests.get(candidate.toString("hex"));
+    if (!found || !timingSafeEqual(candidate, found.digest) || found.row.revokedAt) throw unauthenticated();
+    const credential = found.row;
     const { id, owner, scopes: granted } = credential;
     if (scope && !granted.includes(scope)) throw new ServiceError("Host-local credential lacks the required scope.", 403);
-    return { id, owner, scopes: granted };
+    return { id, owner, scopes: [...granted] };
   }
 }
 

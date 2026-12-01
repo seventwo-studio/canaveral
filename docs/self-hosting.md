@@ -137,12 +137,19 @@ send its contents in the `Authorization: Bearer` header. The credential
 command writes the secret once and returns metadata with the credential ID.
 Use that ID with `canaverald local-api credential revoke ID --state DIR` to
 revoke it. Open sessions recheck revocation even when idle.
+In-flight HTTP requests also recheck authorization every 100 ms and signal
+cancellation on revocation.
 
 The default endpoint is `<state>/local-api/api.sock` with owner-only
 permissions. Use a short state path to fit the operating system socket limit.
+Every socket path ancestor must be trusted. In a sticky shared directory such
+as `/tmp`, put the socket under an owned private subdirectory.
 To change the listener or credential path, add a `localApi` section. Paths
 are relative to state unless absolute. Pass the same `--config` to the
 credential commands when using a custom `credentialStore`.
+Each store belongs to one host identity. An existing unbound default store
+is upgraded in place. Reissue credentials when moving from an unbound
+custom store.
 
 ```json
 {
@@ -164,6 +171,20 @@ start at `/v1/host` and `/v1/machines`. Read
 `/v1/targets/machine:<id>/capabilities` to see which operations the installed
 module exposes. Templates that require controller preparation are unavailable
 for local creation.
+
+When a runtime reports `starting` or `stopping`, the daemon observes native
+state until it can confirm the transition. A proven stop permits a fresh
+start while preserving the disk. Controller inference and image jobs and
+local reservations use shared capacity exclusively. Artifact staging allows
+up to 32 artifacts per owner and 128 per host. Sessions allow up to eight
+per owner and 16 per host.
+
+Use `canaverald local-api reservation list --state DIR` to see held controller
+assignments absent from the last heartbeat. With the daemon stopped, use
+`canaverald local-api reservation release ID --config FILE --state DIR` to
+recheck native absence and release a reservation. The libvirt check uses the
+original runtime binding and requires the domain and owned storage to be gone.
+Inconclusive evidence leaves the reservation held.
 
 To turn the API off, remove the `localApi` section and `--standalone`, then
 restart with normal enrollment. Revoke any credentials that should expire

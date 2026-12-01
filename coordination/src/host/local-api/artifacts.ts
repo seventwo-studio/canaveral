@@ -3,6 +3,7 @@ import { APP_ARTIFACT_BYTES, APP_CHUNK_BYTES } from "../../app-artifact-contract
 import { ServiceError } from "../../errors.ts";
 import type { AdapterContext, AppsAdapter, ArtifactReceipt, ArtifactUpload } from "../../protocol/capabilities/adapters.ts";
 import { capabilityUnsupported } from "../../protocol/capabilities/errors.ts";
+import { relayAbort } from "./requests.ts";
 import { exact } from "../../protocol/session-protocol.ts";
 import { decodeData, uuid } from "../../protocol/transfers.ts";
 import type { LocalAdmission } from "./admission.ts";
@@ -68,6 +69,7 @@ export class LocalArtifacts {
     this.ledger.admitArtifact(id, target, owner, intent, { ...expected, uncertain: true }, 1 + Math.ceil(2 * bytes / 1024 ** 3));
     const handle: Handle = { authorized: ctx.authorized, abort: new AbortController() };
     this.handles.set(id, handle);
+    const detach = relayAbort(ctx.signal, handle.abort);
     const authorized = () => !handle.abort.signal.aborted && handle.authorized?.() === true;
     try {
       if (!authorized()) throw uncertain();
@@ -79,7 +81,7 @@ export class LocalArtifacts {
       this.ledger.finishArtifact(id, result, false);
       return { status: 201, body: result };
     } catch { throw uncertain(); }
-    finally { delete handle.authorized; }
+    finally { detach(); delete handle.authorized; }
   }
 
   async change(id: string, target: string, owner: string, ctx: AdapterContext, action: string, body: Record<string, unknown>): Promise<LocalReply> {
@@ -106,8 +108,9 @@ export class LocalArtifacts {
       } else throw notFound();
     }
     const handle = this.handles.get(id);
-    if (!handle?.upload || handle.authorized || !ctx.authorized()) throw uncertain();
+    if (!handle?.upload || handle.abort.signal.aborted || handle.authorized || !ctx.authorized()) throw uncertain();
     handle.authorized = ctx.authorized;
+    const detach = relayAbort(ctx.signal, handle.abort);
     try {
       this.ledger.finishArtifact(id, { ...expected, uncertain: true }, false);
       const receipt = await operation(handle.upload);
@@ -121,6 +124,6 @@ export class LocalArtifacts {
       if (error instanceof ServiceError && error.status === 409 && error.outcome === undefined && action === "chunks" &&
           Number(body.offset) < expected.received) this.ledger.finishArtifact(id, expected, false);
       throw error instanceof ServiceError && error.outcome === undefined ? error : uncertain();
-    } finally { delete handle.authorized; }
+    } finally { detach(); delete handle.authorized; }
   }
 }
