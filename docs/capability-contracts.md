@@ -110,13 +110,17 @@ UUIDs.
 ### Denials
 
 A new route denies in the same order and with the same status and code as the
-old handler it reuses. In particular:
+old handler it reuses. Denial rules are per route, not per target kind: two
+capabilities on the same lease can deny differently because their old handlers
+do. In particular:
 
 | Target | Old handler behaviour that the new route keeps |
 | --- | --- |
 | `machine:` | Scope first (`requireScope()`: 403 `forbidden`), then visibility (`visibleMachine()` or `target()`: 404 for an absent or foreign machine) |
 | `lease:` on the generic ledger | `legacySessionLease()` returns 401 `unauthenticated` both for an absent lease and for a wrong key, so an unknown lease is not distinguished from a bad credential |
-| `lease:` on the Linux ledger | `AccessSessions.authenticate()` and `LinuxLeases`: 403 `lease_credential_required` for the owning application's key, 401 otherwise, including for an absent lease |
+| `lease:` on the Linux ledger, sessions | `AccessSessions.authenticate()`: 403 `lease_credential_required` for the owning application's key, 401 otherwise, including for an absent lease |
+| `lease:` on the Linux ledger, commands | `LinuxLeases` operations: 401 for any key that is not the current lease key, the owning application's key included |
+| `lease:` on the Linux ledger, transfers | `LinuxLeases` transfers (`linux-leases.ts`, `identity-worker.ts`): 403 `credential_role` for an application, operator, account or runner credential; 404 for another lease's key |
 | Either | A lease ID that neither ledger knows falls through to 404 only where the old route did (`/v1/leases/{id}` returns `undefined` from both modules) |
 
 The conformance harness records each old route's denial sequence and checks
@@ -196,8 +200,12 @@ never contains credentials, host IDs, private paths or argv.
 
 ### Queued operations
 
-Every non-streaming operation uses the shape of today's device operations
-(`control/devices.ts`, `protocol/device-operations.ts`), generalized:
+Every non-streaming operation except lifecycle `start` and `stop` uses the shape
+of today's device operations (`control/devices.ts`,
+`protocol/device-operations.ts`), generalized. Lifecycle `start` and `stop` are
+exempt from the caller UUID and replay rules in this section in version 1: they
+reuse `/desired` unchanged, which stores state without a request identity (see
+[lifecycle](#lifecycle)).
 
 ```http
 POST /v1/targets/{target}/{capability}/{operation}
@@ -379,8 +387,11 @@ the Linux guest service (`atomicUpload()` through a pinned parent) and
 | `transferBytes` | No product cap; any safe integer, subject to storage | `transferSize()`, `transferLength()` |
 
 On the new routes entries are sorted by name (bytewise) before the cap is
-applied. The macOS helper and the iOS adapter already sort. Old routes keep
-their current order, including Android's shell glob order.
+applied. The iOS adapter already does this. The macOS helper sorts but applies
+the cap first (`VirtualMachines/Sources/CanaveralVMCore/GuestFiles.swift`), so
+its adapter needs work before it passes the files conformance suite on a
+directory larger than the cap. Old routes keep their current order, including
+Android's shell glob order.
 
 ### Transfers
 
@@ -526,8 +537,11 @@ views, live video and recordings.
 | `record` | session | `POST .../display/recordings` `{id, fps, durationSeconds, bitRate}` | Fragmented MP4 with a verified finish receipt |
 
 `view`, `live` and `record` are separate session families today with their own
-tables, brokers and quotas, so they keep their own sub-resources and their own
-limits rather than sharing `/sessions` or one quota. Watching and recording the same device are mutually exclusive:
+tables and brokers, so they keep their own sub-resources rather than sharing
+`/sessions`. Their quotas are not all separate: live captures and recordings
+share four capture slots per host (`control/mobile-video-sessions.ts`, 429 when
+all four are in use), while live-view rows and display sessions have their own
+limits. The new routes keep that sharing. Watching and recording the same device are mutually exclusive:
 409 `device_live_view_active` or `device_recording_active`.
 
 ### Limits
