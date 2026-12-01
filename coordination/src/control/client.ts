@@ -26,7 +26,7 @@ type BrowserReceiptCommand = { type: "browsers.receipt"; hostId: string; id: str
  * admission pass. Each read is verified against its own credential; one refusal does not affect the others. */
 export interface RequestReadsCommand { type: "requests.read"; reads: { token: string; id: string }[] }
 export type RequestRead = { view: unknown } | { error: { message: string; status: number; code: string; retryable: boolean } };
-export type ControlCommand = BrowserAuthorizeCommand | BrowserLaunchCommand | BrowserReceiptCommand | HttpCommand | SessionCommand | VideoSessionCommand | DisplaySessionCommand | LiveViewCommand | TunnelCommand | HostAuthenticateCommand | RequestReadsCommand | { type: "requests.wake" } | { type: "events.latest" };
+export type ControlCommand = BrowserAuthorizeCommand | BrowserLaunchCommand | BrowserReceiptCommand | HttpCommand | SessionCommand | VideoSessionCommand | DisplaySessionCommand | LiveViewCommand | TunnelCommand | HostAuthenticateCommand | RequestReadsCommand | { type: "requests.wake" } | { type: "events.latest" } | { type: "leases.usesStepTransfers"; leaseId: string };
 export function mutatesControlCommand(command: ControlCommand): boolean {
   if (command.type === "http") return !["GET", "HEAD", "OPTIONS"].includes(command.method);
   return command.type === "browsers.launch" || command.type === "browsers.receipt" || command.type === "sessions.attach" || command.type === "sessions.disconnect" || command.type === 'video-sessions.attach' || command.type === 'video-sessions.disconnect' || command.type === 'video-sessions.authorized' && command.finish === true ||
@@ -121,6 +121,7 @@ export class ControlClient extends EventEmitter {
   request(command: { type: "events.latest" }): Promise<number>;
   request(command: BrowserAuthorizeCommand | BrowserReceiptCommand): Promise<unknown>;
   request(command: BrowserLaunchCommand): Promise<boolean | "inspect">;
+  request(command: { type: "leases.usesStepTransfers"; leaseId: string }): Promise<boolean>;
   request(command: HttpCommand): Promise<ControlResponse | undefined>;
   request(command: SessionCommand): Promise<unknown>;
   request(command: HostAuthenticateCommand): Promise<unknown>;
@@ -140,6 +141,10 @@ export class ControlClient extends EventEmitter {
         reject(new ServiceError("Controller request cannot cross its worker boundary.", 400, { retryable: false }));
       }
     });
+  }
+
+  usesStepTransfers(leaseId: string): Promise<boolean> {
+    return this.request({ type: "leases.usesStepTransfers", leaseId });
   }
 
   async authorizeHost(hostId: string, token: string): Promise<void> {
