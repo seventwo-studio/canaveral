@@ -905,6 +905,11 @@ test("unified workspace command, PTY and transfer routes preserve each identity 
   const oversized = { ...transfer, path: "x".repeat(160 * 1024) };
   compare(await f.post(old + "/transfers", { ...oversized, member: "primary" }, credential),
     await f.post(target + "/files/transfers", oversized, credential), 413);
+  const unexpected = { extra: "x".repeat(160 * 1024) };
+  const oldStream = await f.post(old + "/sessions", { ...session, member: "primary", capability: "download", ...unexpected }, credential);
+  const newStream = await f.post(target + "/files/transfers", { ...session, mode: "stream", direction: "download", ...unexpected }, credential);
+  assert.deepEqual([oldStream.status, oldStream.body.code], [400, "invalid_request"]);
+  compare(oldStream, newStream, 400);
   const routes = [
     { before: "operations", after: "commands/run", oldBody: legacyCommand, newBody: command, appStatus: 401 },
     { before: "transfers", after: "files/transfers", oldBody: { ...transfer, member: "primary" }, newBody: transfer, appStatus: 403 },

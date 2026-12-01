@@ -82,7 +82,7 @@ export function requestTarget(request: IncomingMessage): { path: string; query: 
   return { path, query, token };
 }
 
-export async function readBody(request: IncomingMessage, path: string, maximumBody?: number | ((size: number) => Promise<number | undefined>)): Promise<Record<string, unknown>> {
+export async function readBody(request: IncomingMessage, path: string, maximumBody?: number, stepTransfer?: (size: number, body?: Record<string, unknown>) => Promise<boolean>): Promise<Record<string, unknown>> {
   if (request.headers["transfer-encoding"] !== undefined || countHeader(request, "content-length") !== 1) {
     throw new ServiceError("A single Content-Length is required.", 400);
   }
@@ -93,8 +93,7 @@ export async function readBody(request: IncomingMessage, path: string, maximumBo
   if (!/^[0-9]+$/.test(length)) throw new ServiceError("Invalid body length.", 400);
   const size = Number(length);
   if (!Number.isSafeInteger(size) || size < 1) throw new ServiceError("Request body exceeds the endpoint's size limit.", 413);
-  const override = typeof maximumBody === "function" ? await maximumBody(size) : maximumBody;
-  const maximum = override ?? (/^\/v1\/leases\/[^/]+\/transfers(?:\/|$)/.test(path) ? MAX_STEP_TRANSFER_BODY : /^\/v1\/hosts\/[^/]+\/heartbeat$/.test(path) ? MAX_HEARTBEAT : MAX_BODY);
+  const maximum = maximumBody ?? (/^\/v1\/leases\/[^/]+\/transfers(?:\/|$)/.test(path) ? MAX_STEP_TRANSFER_BODY : /^\/v1\/hosts\/[^/]+\/heartbeat$/.test(path) ? MAX_HEARTBEAT : MAX_BODY);
   if (size > maximum) throw new ServiceError("Request body exceeds the endpoint's size limit.", 413);
   const chunks: Buffer[] = [];
   let received = 0;
@@ -105,8 +104,12 @@ export async function readBody(request: IncomingMessage, path: string, maximumBo
     chunks.push(data);
   }
   if (received !== size || !request.complete) throw new ServiceError("Incomplete request.", 400);
-  try { return object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)))); }
-  catch { throw new ServiceError("Malformed request.", 400); }
+  let body: Record<string, unknown> | undefined;
+  try { body = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)))); }
+  catch { /* An oversized step transfer takes precedence over JSON validation. */ }
+  if (stepTransfer && await stepTransfer(size, body)) throw new ServiceError("Request body exceeds the endpoint's size limit.", 413);
+  if (!body) throw new ServiceError("Malformed request.", 400);
+  return body;
 }
 
 export function respond(response: ServerResponse, value: unknown, status = 200, retryAfterSeconds = 60): void {
@@ -139,7 +142,7 @@ export function envelope(error: unknown, requestId: string, mutation: boolean) {
 
 /** Control modules get first refusal. Only an unowned route reaches identity. */
 export function createControllerHandler(control: Requester, identities: IdentityClient,
-  captureDispatchGuard?: (id: string, generation: string) => () => boolean): ControllerHandler {
+  captureDispatchGuard?: (id: string, generation: string) => () => boolean, releaseEpoch?: number | null): ControllerHandler {
   const bodies = new WeakMap<IncomingMessage, Record<string, unknown>>();
   const identity = createIdentityHandler(identities, request => bodies.get(request));
   const streams = createEventStream(control as unknown as StreamRequester);
@@ -228,10 +231,12 @@ export function createControllerHandler(control: Requester, identities: Identity
       const parsed = targetPath(target.path);
       const transferLease = parsed?.target.kind === "lease" && parsed.segments[0] === "files" &&
         parsed.segments[1] === "transfers" ? parsed.target.leaseId : undefined;
-      // Small bodies fit both ledgers. Consult the worker only after framing is valid and the limits differ.
-      const transferLimit = transferLease === undefined ? undefined : async (size: number) =>
-        size > MAX_STEP_TRANSFER_BODY && size <= MAX_BODY && await control.usesStepTransfers(transferLease) ? MAX_STEP_TRANSFER_BODY : undefined;
-      const body = request.method === "POST" ? await readBody(request, target.path, transferLimit) : {};
+      // Stream creation and step transfers share the URL. Read at most the session limit,
+      // then apply the lower workspace limit only to requests using the step route.
+      const transferCreate = parsed?.segments.length === 2;
+      const stepTransfer = transferLease === undefined ? undefined : async (size: number, body?: Record<string, unknown>) =>
+        size > MAX_STEP_TRANSFER_BODY && !(transferCreate && body?.mode === "stream") && await control.usesStepTransfers(transferLease);
+      const body = request.method === "POST" ? await readBody(request, target.path, undefined, stepTransfer) : {};
       const translated = parsed && translateTarget(parsed, request.method, body, target.path);
       if (response.destroyed) return;
       bodies.set(request, translated?.body ?? body);
@@ -271,7 +276,7 @@ export function createControllerHandler(control: Requester, identities: Identity
       const stillOpen = dispatch && typeof body.generation === 'string' && captureDispatchGuard?.(dispatch[1]!, body.generation);
       const markAlias = (value?: unknown) => {
         if (translated || response.headersSent || response.destroyed) return;
-        const headers = aliasHeaders(target.path, request.method!, body, value);
+        const headers = aliasHeaders(target.path, request.method!, body, value, releaseEpoch);
         if (headers) for (const [name, content] of Object.entries(headers)) response.setHeader(name, content);
       };
       markAlias();

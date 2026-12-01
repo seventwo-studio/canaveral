@@ -88,7 +88,7 @@ export function parseControllerConfig(value: unknown): ControllerConfig {
 }
 
 /** Start explicit identity and control workers on the same database and listener. */
-export async function startController(config: ControllerConfig) {
+export async function startController(config: ControllerConfig, releaseEpoch?: number | null) {
   config = parseControllerConfig(config);
   const adminToken = secret(readFileSync(config.adminTokenFile, "utf8").replace(/\r?\n$/, ""));
   const enrollmentToken = config.enrollmentTokenFile === undefined ? undefined
@@ -121,7 +121,7 @@ export async function startController(config: ControllerConfig) {
       const videoOpen = videoBroker!.captureDispatchGuard(id, generation);
       const liveOpen = liveBroker!.captureDispatchGuard(id, generation);
       return () => videoOpen() || liveOpen();
-    });
+    }, releaseEpoch);
     streams = handleController;
     const handler: typeof handleController = (req, res) => {
       if (browsers?.matches(req)) { void browsers.handle(req, res); return; }
@@ -130,12 +130,13 @@ export async function startController(config: ControllerConfig) {
     server = limitServer(tls ? createHttpsServer(tls, handler) : createHttpServer(handler));
     server.on("checkContinue", handler);
     server.on("checkExpectation", handler);
-    broker = createSessionUpgradeHandler(control);
-    videoBroker = createSessionUpgradeHandler(control, { video: true });
-    terminalBroker = createSessionUpgradeHandler(control, { terminal: true });
-    displayBroker = createSessionUpgradeHandler(control, { display: true });
-    liveBroker = createSessionUpgradeHandler(control, { live: true });
-    tunnelBroker = createSessionUpgradeHandler(control, { tunnel: true });
+    const aliasOptions = releaseEpoch === undefined ? {} : { releaseEpoch };
+    broker = createSessionUpgradeHandler(control, aliasOptions);
+    videoBroker = createSessionUpgradeHandler(control, { ...aliasOptions, video: true });
+    terminalBroker = createSessionUpgradeHandler(control, { ...aliasOptions, terminal: true });
+    displayBroker = createSessionUpgradeHandler(control, { ...aliasOptions, display: true });
+    liveBroker = createSessionUpgradeHandler(control, { ...aliasOptions, live: true });
+    tunnelBroker = createSessionUpgradeHandler(control, { ...aliasOptions, tunnel: true });
     const sessions = createControllerUpgradeHandler((req, socket, head) => req.url?.includes('/video-sessions/') ? videoBroker!.handle(req, socket, head)
       : req.url?.includes('/live-views/') ? liveBroker!.handle(req, socket, head)
       : req.url?.includes('/terminal-sessions/') ? terminalBroker!.handle(req, socket, head)

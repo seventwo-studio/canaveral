@@ -25,22 +25,22 @@ const ios = { ...baseImage, id: "sim", os: "ios", mode: "device", device: {
 const linux = { ...baseImage, id: "guest", os: "linux", mode: "desktop", image: "/fixture/guest.img", guestAccess: true };
 type Image = typeof android | typeof ios | typeof linux;
 type Body = Record<string, unknown>;
-type Reply = { status: number; body: Body; text: string };
+type Reply = { status: number; body: Body; text: string; headers: Headers };
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, releaseEpoch?: number) {
   const dir = mkdtempSync(join(tmpdir(), "canaveral-target-routes-"));
   const statePath = join(dir, "controller.sqlite");
   const admin = key(), enrollment = key(), adminTokenFile = join(dir, "admin"), enrollmentTokenFile = join(dir, "enroll");
   writeFileSync(adminTokenFile, admin, { mode: 0o600 });
   writeFileSync(enrollmentTokenFile, enrollment, { mode: 0o600 });
-  const controller = await startController({ statePath, adminTokenFile, enrollmentTokenFile, controllerId: randomUUID(), listen: { host: "127.0.0.1", port: 0 } });
+  const controller = await startController({ statePath, adminTokenFile, enrollmentTokenFile, controllerId: randomUUID(), listen: { host: "127.0.0.1", port: 0 } }, releaseEpoch);
   t.after(async () => { await controller.close(); rmSync(dir, { recursive: true, force: true }); });
   const port = controller.address.port, store = new SqliteStore(statePath);
   const api = async (method: string, route: string, token: string, body?: Body | string): Promise<Reply> => {
     const response = await fetch(`http://127.0.0.1:${port}${route}`, { method, headers: { Authorization: `Bearer ${token}`,
       ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }) });
     const text = await response.text();
-    return { status: response.status, text, body: JSON.parse(text) as Body };
+    return { status: response.status, text, body: JSON.parse(text) as Body, headers: response.headers };
   };
   function account(scopes: string[]) {
     const id = randomUUID(), token = key();
@@ -255,7 +255,7 @@ test("only mapped aliases with a concrete target advertise the release date and 
 });
 
 test("generic stream creation keeps the legacy session limit and transfer conflicts", async t => {
-  const f = await fixture(t), x = await f.seed(linux, true);
+  const f = await fixture(t), x = await f.seed(linux, true, "secondary");
   const old = x.old + "/sessions", next = x.target + "/files/transfers";
   const id = randomUUID(), padding = " ".repeat(160 * 1024);
   const original = { id, member: "primary", capability: "download" };
@@ -268,6 +268,11 @@ test("generic stream creation keeps the legacy session limit and transfer confli
   const conflict = await f.api("POST", next, x.token, { ...unified, direction: "upload" });
   parity(await f.api("POST", old, x.token, { ...original, capability: "upload" }), conflict, 409);
   assert.equal(conflict.body.code, "conflict");
+  const second = next.replace(":primary/", ":secondary/");
+  assert.equal((await f.api("POST", second + "/" + id + "/close", x.token, {})).status, 404);
+  const closed = await f.api("POST", next + "/" + id + "/close", x.token, {});
+  assert.equal(closed.body.state, "closed");
+  parity(await f.api("POST", old + "/" + id + "/close", x.token, {}), closed, 200);
 });
 
 test("lease display sessions and iOS member operations preserve the legacy replies", async t => {
@@ -333,10 +338,59 @@ test("a second generic lease member cannot read, close, or attach the first memb
       const secondList = await f.api("GET", second + "/network/tunnels", x.token);
       assert.equal(secondList.status, 200, secondList.text);
       assert.deepEqual(secondList.body, { tunnels: [] });
+      const legacyList = await f.api("GET", x.old + "/tunnels?member=nonexistent", x.token);
+      assert.equal(legacyList.status, 400, legacyList.text);
+      const unfiltered = await f.api("GET", x.old + "/tunnels", x.token);
+      assert.equal(unfiltered.status, 200, unfiltered.text);
+      assert.deepEqual((unfiltered.body.tunnels as Body[]).map(tunnel => tunnel.id), [id]);
+      const missingMember = await f.api("GET", x.target.replace(/:primary$/, ":nonexistent") + "/network/tunnels", x.token);
+      assert.equal(missingMember.status, unfiltered.status, missingMember.text);
+      assert.deepEqual(missingMember.body, { tunnels: [] });
     }
     const after = await f.api("GET", x.target + suffix, x.token);
     assert.equal(after.status, 200, after.text);
     assert.equal(after.body.state, before.body.state);
     if (resource.close) assert.equal((await f.api("POST", x.target + suffix + "/close", x.token, {})).status, 200);
   }
+});
+
+test("artifact mutations preserve replay conflicts and refuse another member's upload", async t => {
+  const f = await fixture(t), x = await f.seed(android, true, "secondary"), foreign = await f.seed(android, true);
+  const second = x.target.replace(/:primary$/, ":secondary");
+  const id = randomUUID(), intent = { id, format: "apk", bytes: 1, sha256: createHash("sha256").update("a").digest("hex") };
+  const root = "/apps/artifacts", path = root + "/" + id;
+  assert.equal((await f.api("POST", x.target + root, x.token, intent)).status, 201);
+  parity(await f.api("POST", x.old + "/app-artifacts", x.token, { ...intent, member: "secondary" }),
+    await f.api("POST", second + root, x.token, intent), 409);
+
+  // The legacy mutation URL has lease authority and no member selector. Its
+  // foreign-resource refusal is the counterpart to a wrong-member mutation.
+  for (const [action, body] of [["chunks", { offset: 0, data: "YQ==" }], ["complete", {}], ["delete", {}]] as const) {
+    parity(await f.api("POST", foreign.old + "/app-artifacts/" + id + "/" + action, foreign.token, body),
+      await f.api("POST", second + path + "/" + action, x.token, body), 404);
+    assert.equal((await f.api("POST", x.target + path + "/" + action, x.token, body)).status, 200);
+  }
+  assert.equal((await f.api("GET", x.target + path, x.token)).body.state, "deleted");
+});
+
+test("legacy session aliases advertise their successor over HTTP and WebSocket", async t => {
+  const epoch = 1800000000;
+  const f = await fixture(t, epoch), x = await f.seed(linux, true);
+  const old = x.old + "/sessions", next = x.target + "/files/transfers";
+  const id = randomUUID(), original = { id, member: "primary", capability: "download" };
+  const created = await f.api("POST", old, x.token, original);
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.headers.get("Deprecation"), "@" + epoch);
+  assert.equal(created.headers.get("Link"), `<${next}>; rel="successor-version"`);
+  const second = await f.api("POST", next, x.token, { id: randomUUID(), mode: "stream", direction: "download" });
+  assert.equal(second.status, 201, second.text);
+  assert.equal(second.headers.get("Deprecation"), null);
+  assert.equal(second.headers.get("Link"), null);
+  const suffix = `/${id}/${created.body.generation}`;
+  const legacyUpgrade = await upgrade(f.port, old + suffix, x.token);
+  assert.match(legacyUpgrade, /^HTTP\/1\.1 101 /);
+  assert.ok(legacyUpgrade.includes(`\r\nDeprecation: @${epoch}\r\nLink: <${next + suffix}>; rel="successor-version"\r\n`));
+  const unifiedUpgrade = await upgrade(f.port, next + `/${second.body.id}/${second.body.generation}`, x.token);
+  assert.match(unifiedUpgrade, /^HTTP\/1\.1 101 /);
+  assert.doesNotMatch(unifiedUpgrade, /\r\n(?:Deprecation|Link):/i);
 });
