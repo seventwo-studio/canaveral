@@ -16,6 +16,12 @@ import { assignmentFingerprint, readRecord } from "../../runtime-process.ts";
 import type { GuestAccess } from "../../guest/access.ts";
 import type { GuestHelperAccess } from "../../guest/helper-access.ts";
 import { IosProvider } from "../../providers/ios.ts";
+import { accessibilityAdapter } from "./adapters/accessibility/index.ts";
+import { displayAdapter } from "./adapters/display/index.ts";
+import type { DisplaySessions } from "./adapters/display/index.ts";
+import { guestControl } from "./adapters/guest-control.ts";
+import { mobileInput } from "./adapters/input/mobile.ts";
+import { mobileControl } from "./adapters/operations.ts";
 import { androidCommands } from "./adapters/commands/android.ts";
 import { androidTerminal } from "./adapters/terminal/android.ts";
 import { guestTerminal } from "./adapters/terminal/guest.ts";
@@ -156,6 +162,22 @@ export class LegacyProviderModule implements HostModule {
 export class RuntimeModule extends LegacyProviderModule {
   override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
   override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
+
+  visualAdapters(guest?: GuestAccess | GuestHelperAccess, sessions?: DisplaySessions) {
+    if (this.provider instanceof AndroidProvider || this.provider instanceof IosProvider) {
+      const control = mobileControl(this.provider), os = this.provider.kind;
+      return { display: displayAdapter(os, control, sessions), input: mobileInput(os, control),
+        accessibility: accessibilityAdapter(os, control) };
+    }
+    if (guest) {
+      const os = "inspect" in guest ? "macos" : "linux";
+      if (this.kind === "apple" || this.kind === "libvirt" && os === "linux") {
+        const control = guestControl(guest);
+        return { display: displayAdapter(os, control, sessions), accessibility: accessibilityAdapter(os, control) };
+      }
+    }
+    return {};
+  }
 
   commandsAdapter() {
     if (this.provider instanceof AndroidProvider) return androidCommands(this.provider);

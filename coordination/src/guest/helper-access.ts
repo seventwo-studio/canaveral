@@ -34,11 +34,13 @@ export class GuestHelperAccess {
       const v = exact(args, ["path"]), b = await this.binding(machine, image, folder);
       return new GuestChunkFiles((path, body) => b.call(path, body)).list(v.path as string);
     }
-    if (action === "accessibility" && !Object.keys(args).length) return this.inspect(machine, image, folder);
+    if (action === "accessibility" && !Object.keys(args).length) return this.inspect(machine, image, folder, terminalAuthority);
     throw new ServiceError("This action requires an owned display context or is unsupported.", 409, { code: "capability_unsupported", retryable: false });
   }
-  async inspect(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string): Promise<Record<string, unknown>> {
-    const b = await this.binding(machine, image, folder), value = await b.call("/v1/accessibility", null);
+  async inspect(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, authorized?: () => boolean): Promise<Record<string, unknown>> {
+    const b = await this.binding(machine, image, folder);
+    if (authorized && !authorized()) throw new ServiceError("Guest authorization ended before dispatch.", 410);
+    const value = await b.call("/v1/accessibility", null);
     jsonBytes(value, MAX_INSPECTION_BYTES); validateSnapshot(value);
     if (value.source !== "macos-accessibility" || value.coordinateSpace !== "screen-points") throw new ServiceError("Native accessibility source or coordinates differ.", 409);
     return value;
