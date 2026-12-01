@@ -7,7 +7,7 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { createModule, InfrastructureStore } from "../../src/control/infrastructure.ts";
-import { legacyDigest, normalizeTemplate } from "../../src/control/templates.ts";
+import { legacyDigest, normalizeTemplate } from "../../src/protocol/templates.ts";
 import { ServiceError } from "../../src/errors.ts";
 import { cleanupKubernetesEnrollment } from "../../src/host-bootstrap.ts";
 import { MachineStore } from "../../src/control/machines.ts";

@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { HostRunner, hostTransport } from '../../src/host.ts';
 import type { HostConfig } from '../../src/host.ts';
-import { normalizeTemplate } from '../../src/control/templates.ts';
+import { normalizeTemplate } from '../../src/protocol/templates.ts';
 import { saveRecord } from '../../src/runtime-process.ts';
 import { UpdateStore } from '../../src/updates/manager.ts';
 import { canonicalManifest } from '../../src/updates/protocol.ts';

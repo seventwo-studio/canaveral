@@ -1,4 +1,4 @@
-import { object, ServiceError } from "./errors.ts";
+import { object, ServiceError } from "../errors.ts";
 
 export function kubernetesDeployment(config: Record<string, unknown>): boolean {
   if (config.deployment === undefined) {

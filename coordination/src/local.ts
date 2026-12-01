@@ -213,10 +213,10 @@ import type { DatabaseSync } from "node:sqlite";
 import { requireHostAdmission } from "./control/maintenance.ts";
 import { assignmentAccess, contactFresh, StateLock } from "./runtime-process.ts";
 import { ImageLibrary, ImagesController, specification } from "./control/images.ts";
-import { enabledRuntimes, legacyDigest, loadHost, normalizeOperatorTemplate as normalizeTemplate, runtimeFor } from "./control/templates.ts";
+import { enabledRuntimes, legacyDigest, loadHost, normalizeOperatorTemplate as normalizeTemplate, runtimeFor } from "./protocol/templates.ts";
 import { DashboardError } from "./dashboard.ts";
 import type { DashboardConnectors, DownloadSource, StreamAttachment } from "./dashboard.ts";
-import type { ByteReader } from "./control/transfers.ts";
+import type { ByteReader } from "./protocol/transfers.ts";
 import { terminalAttachments } from "./guest/terminal-attachments.ts";
 import type { DisplayConnection, BootEpoch } from "./guest/display.ts";
 import type { DeviceRequest } from "./providers/mobile.ts";
@@ -532,7 +532,7 @@ async function attachLocalDisplay(request: StreamAttachment, factory: () => Prom
   }
   let epoch = await readEpoch(); const initial = legacyDigest(epoch);
   async function sameBoot() { epoch = await readEpoch(); if (!check() || legacyDigest(epoch) !== initial) throw new ServiceError("Display boot or authorization changed; input was not replayed.", 410); }
-  const perform = async (operation: import("./control/devices.ts").OperationRequest, effect?: (request: import("./control/devices.ts").OperationRequest) => Promise<Json>) => {
+  const perform = async (operation: import("./protocol/device-operations.ts").OperationRequest, effect?: (request: import("./protocol/device-operations.ts").OperationRequest) => Promise<Json>) => {
     await sameBoot(); const id = uuid(operation.id), machine = String(context.machine.id);
     const fingerprint = legacyDigest({ machine: context.machine.id, template: context.machine.template, resources: context.machine.resources, epoch, operation });
     const previous = store.transaction(db => { const old = db.prepare("SELECT fingerprint,report FROM local_display_actions WHERE machine=? AND id=?").get(machine, id); if (old) { if (old.fingerprint !== fingerprint) throw new ServiceError("Display action ID belongs to another request.", 409); return old; } db.prepare("INSERT INTO local_display_actions VALUES (?,?,?,NULL)").run(machine, id, fingerprint); return undefined; });

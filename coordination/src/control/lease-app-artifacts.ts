@@ -13,7 +13,7 @@ import { ServiceError } from '../errors.ts';
 import type { MachineStore } from './machines.ts';
 import { artifactRow, artifactView, changeArtifact, fields, initializeAppArtifacts, insertArtifact, reserveArtifact, scratchGiB, STORAGE_BYTES } from './app-artifacts.ts';
 import { ACTIVE, leaseScopedMember, legacySessionLease, requireApplicationCapacity } from './leases.ts';
-import { uuid } from './transfers.ts';
+import { uuid } from '../protocol/transfers.ts';
 
 /** Uploads a single lease may hold at once, in any state but deleted. */
 export const LEASE_ARTIFACTS = 4;

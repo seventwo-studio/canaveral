@@ -13,7 +13,7 @@ import { MachineStore } from "../../src/control/machines.ts";
 import { MobileVideoSessions } from "../../src/control/mobile-video-sessions.ts";
 import { createModule as upkeepModule, IDLE_STOP_MINIMUM_SECONDS } from "../../src/control/upkeep.ts";
 import { hostOffer, upkeepPolicy } from "../../src/host.ts";
-import { loadHostConfig } from "../../src/control/templates.ts";
+import { loadHostConfig } from "../../src/protocol/templates.ts";
 import { pressureConfig } from "../../src/pressure.ts";
 import { fileURLToPath } from "node:url";
 import { SqliteStore } from "../../src/sqlite.ts";

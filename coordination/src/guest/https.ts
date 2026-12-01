@@ -5,7 +5,7 @@ import { request as httpsRequest } from "node:https";
 import { readFileSync } from "node:fs";
 import { checkServerIdentity, createSecureContext } from "node:tls";
 import { GuestOperationError, GuestUnavailableError, ServiceError, object } from "../errors.ts";
-import { jsonBytes } from "../control/transfers.ts";
+import { jsonBytes } from "../protocol/transfers.ts";
 
 export type GuestRequest = (path: string, body: Record<string, unknown> | null) => Promise<Record<string, unknown>>;
 export type Authority = () => boolean;

@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { identifier } from "./consumers.ts";
 import { object, ServiceError } from "./errors.ts";
-import { legacyDigest } from "./control/templates.ts";
+import { legacyDigest } from "./protocol/templates.ts";
 
 export type RecordValue = Record<string, unknown>;
 export const unknownOutcome = (message = "Owned process closure is unconfirmed; retain its reservation."): ServiceError =>

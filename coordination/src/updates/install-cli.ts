@@ -1,4 +1,4 @@
-import { requireManagedUpdates } from "../host-deployment.ts";
+import { requireManagedUpdates } from "../protocol/host-deployment.ts";
 import { promises as fs } from 'node:fs';
 import { join, relative, isAbsolute } from 'node:path';
 import { parseArgs } from 'node:util';

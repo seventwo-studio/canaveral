@@ -17,8 +17,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ServiceError, object } from "../errors.ts";
-import { BASELINE_NAME, BASELINE_REVISION } from "../control/templates.ts";
-import type { BaselineReference } from "../control/templates.ts";
+import { BASELINE_NAME, BASELINE_REVISION } from "../protocol/templates.ts";
+import type { BaselineReference } from "../protocol/templates.ts";
 import { canonical, digest, integer, privateDirectory, readJson, saveJson, uuid } from "./mobile.ts";
 import type { RecordValue } from "./mobile.ts";
 

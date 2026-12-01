@@ -16,7 +16,7 @@ import { GuestAccess } from "../../src/guest/access.ts";
 
 import type { TerminalJob, TerminalTarget } from '../../src/guest/remote-terminals.ts';
 import { terminalAttachments } from '../../src/guest/terminal-attachments.ts';
-import type { SessionMessage } from '../../src/control/session-protocol.ts';
+import type { SessionMessage } from '../../src/protocol/session-protocol.ts';
 
 const until = async (predicate: () => boolean, signal: AbortSignal) => {
   while (!predicate()) { signal.throwIfAborted(); await setImmediate(); }

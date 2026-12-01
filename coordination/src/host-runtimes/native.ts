@@ -1,4 +1,4 @@
-import { kubernetesDeployment } from "../host-deployment.ts";
+import { kubernetesDeployment } from "../protocol/host-deployment.ts";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { open } from "node:fs/promises";

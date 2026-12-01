@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { HostRunner, hostOffer } from "../../src/host.ts";
-import { normalizeOperatorTemplate } from "../../src/control/templates.ts";
+import { normalizeOperatorTemplate } from "../../src/protocol/templates.ts";
 import { LEASE_ISOLATION_ARGUMENTS } from "../../src/providers/android.ts";
 import { memberSource } from "../../src/consumer-client.ts";
 import type { RecordValue } from "../../src/providers/mobile.ts";

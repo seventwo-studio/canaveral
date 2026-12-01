@@ -4,8 +4,8 @@ import { object, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import { requireAdmin, requireScope } from "./contracts.ts";
 import type { ControlModule } from "./contracts.ts";
-import { legacyDigest, normalizeTemplate, resources, text } from "./templates.ts";
-import type { Template } from "./templates.ts";
+import { legacyDigest, normalizeTemplate, resources, text } from "../protocol/templates.ts";
+import type { Template } from "../protocol/templates.ts";
 import type { Resources } from "../consumers.ts";
 
 export interface Blueprint {

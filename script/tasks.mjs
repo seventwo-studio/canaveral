@@ -35,7 +35,7 @@ export function main(action) {
     case 'build': build(); break;
     case 'typecheck': typecheck(); break;
     case 'test': test(); break;
-    case 'check': run(process.execPath, ['script/check_no_python.mjs']); typecheck(); build(); test(); break;
+    case 'check': run(process.execPath, ['script/check_no_python.mjs']); run(process.execPath, ['script/check_boundaries.mjs']); typecheck(); build(); test(); break;
     default: throw new Error('Usage: node script/tasks.mjs install|prepare|build|typecheck|test|check');
   }
 }

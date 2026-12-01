@@ -14,7 +14,7 @@ import { IosProvider, IOS_LEASE_ISOLATION } from "../../src/providers/ios.ts";
 import { leasedApps, parsePlist, redactHost, tail } from "../../src/providers/ios-apps.ts";
 import { mobileNativeHelper, nativeContainerFiles, nativeLeaseSupervisor } from "../../src/providers/mobile-native.ts";
 import type { CommandResult, LeaseSupervisorTransport, MobileTransport, RecordValue, RunOptions } from "../../src/providers/mobile.ts";
-import { normalizeOperatorTemplate } from "../../src/control/templates.ts";
+import { normalizeOperatorTemplate } from "../../src/protocol/templates.ts";
 import { validateOffer } from "../../src/control/machines.ts";
 import { ConsumerClient, LeaseClient } from "../../src/sdk.ts";
 

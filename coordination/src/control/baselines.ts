@@ -21,7 +21,7 @@ import { requireHostAdmission } from "./maintenance.ts";
 import { registerMachineHooks } from "./machines.ts";
 import type { MachineStore } from "./machines.ts";
 import { poolDevice } from "./pool-ledger.ts";
-import { BASELINE_NAME, BASELINE_REVISION } from "./templates.ts";
+import { BASELINE_NAME, BASELINE_REVISION } from "../protocol/templates.ts";
 
 type Json = Record<string, any>;
 interface BaselineRow {

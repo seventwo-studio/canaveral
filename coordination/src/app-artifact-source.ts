@@ -3,7 +3,7 @@ import { ServiceError, object } from './errors.ts';
 import { APP_CHUNK_BYTES, appArtifactMetadata } from './app-artifact-contract.ts';
 export { appArtifactMetadata } from './app-artifact-contract.ts';
 export type { AppArtifactMetadata } from './app-artifact-contract.ts';
-import { decodeData } from './control/transfers.ts';
+import { decodeData } from './protocol/transfers.ts';
 import type { Download } from './providers/mobile.ts';
 
 /** Only reads the controller-selected artifact for this exact pending operation. */

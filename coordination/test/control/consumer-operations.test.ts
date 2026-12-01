@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { LegacyLeases } from "../../src/control/leases.ts";
-import { operationRequest, reportDeviceOperations } from "../../src/control/devices.ts";
+import { operationRequest } from "../../src/protocol/device-operations.ts";
+import { reportDeviceOperations } from "../../src/control/devices.ts";
 import { SqliteStore } from "../../src/sqlite.ts";
 import { failure, key, leaseFixture } from "./leases-fixture.test.ts";
 

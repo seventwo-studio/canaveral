@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { GuestHelperBinding } from "../control/session-protocol.ts";
+import { GuestHelperBinding } from "../protocol/session-protocol.ts";
 import { GuestOperationError, GuestUnavailableError, ServiceError } from "../errors.ts";
 import { GuestHTTPS, authorized, type Authority, type PinnedGuestEndpoint } from "./https.ts";
 

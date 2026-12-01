@@ -23,7 +23,7 @@ import type { VideoOptions } from './mobile-video.ts';
 import { LIVE_BIT_RATE, LIVE_EPOCH_SECONDS, LIVE_FPS, LiveSegmenter, captureConflict } from './mobile-live.ts';
 import type { LiveHostEndReason, LiveItem } from './mobile-live.ts';
 import type { NativePipe } from './providers/mobile.ts';
-import type { SessionChannel } from './control/session-protocol.ts';
+import type { SessionChannel } from './protocol/session-protocol.ts';
 
 export interface LiveCaptureJob { id: string; generation: string; machineId: string }
 export interface LiveCaptureSource {

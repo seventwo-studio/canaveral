@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { legacyDigest } from "../../src/control/templates.ts";
+import { legacyDigest } from "../../src/protocol/templates.ts";
 import { STORAGE_INSPECTION_SECONDS } from "../../src/control/upkeep.ts";
 import { AndroidProvider } from "../../src/providers/android.ts";
 import { digest, saveJson } from "../../src/providers/mobile.ts";

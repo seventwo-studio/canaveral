@@ -34,7 +34,8 @@ cargo test --workspace --locked -j2
 ```
 
 Root scripts also provide `npm run setup`, `npm run typecheck`, `npm run build`,
-`npm test` and `npm run check:no-python`. The language scan is a repository check;
+`npm test`, `npm run check:no-python` and `npm run check:boundaries` (the
+[component boundary](docs/component-boundaries.md) import check). The language scan is a repository check;
 external guest tool pins are not controller runtime dependencies.
 
 These checks do not prove a guest boots, native input works, deadlines survive suspend or owned resources are reclaimed. Native experiments, signing, installation and deployment require explicit operator authorization. Provider-specific acceptance gaps remain in the contracts. Linux guest command execution has bounded fixture coverage; it does not confer consumer lease eligibility on every provider.

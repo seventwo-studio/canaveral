@@ -6,7 +6,7 @@ import { connect } from "node:net";
 import { once } from "node:events";
 import { createGuestServer, acceptDashboardSocket, attachShell, serveTerminal } from "../../src/guest/server.ts";
 import type { GuestServerServices } from "../../src/guest/server.ts";
-import type { SessionChannel, SessionMessage } from "../../src/control/session-protocol.ts";
+import type { SessionChannel, SessionMessage } from "../../src/protocol/session-protocol.ts";
 import { GuestAccess, guestHost, guestReady, guestRecipe, prepareRecipe } from "../../src/guest/access.ts";
 
 async function listening(server: ReturnType<typeof createServer>): Promise<number> { await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve)); const address = server.address(); assert.ok(address && typeof address !== "string"); return address.port; }

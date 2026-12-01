@@ -10,7 +10,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ServiceError, object } from "../errors.ts";
-import { legacyDigest } from "../control/templates.ts";
+import { legacyDigest } from "../protocol/templates.ts";
 import { noLinks } from "../runtime-process.ts";
 import { canonical, digest, readJson, readRegular, uuid } from "./mobile.ts";
 import type { MobileProvider, NativePipe, RecordValue } from "./mobile.ts";

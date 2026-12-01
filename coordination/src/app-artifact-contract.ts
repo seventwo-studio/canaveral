@@ -1,5 +1,5 @@
 import { ServiceError, object } from './errors.ts';
-import { uuid } from './control/transfers.ts';
+import { uuid } from './protocol/transfers.ts';
 export const APP_CHUNK_BYTES = 512 * 1024;
 export const APP_ARTIFACT_BYTES = 2 * 1024 ** 3;
 export interface AppArtifactMetadata { id: string; machineId: string; leaseId?: string; format: 'apk' | 'ios-app-tar'; bytes: number; sha256: string; received: number; state: string; chunkBytes: number }

@@ -2,11 +2,11 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { ServiceError } from '../errors.ts';
 import type { RecordValue } from '../runtime-process.ts';
-import type { SessionChannel } from '../control/session-protocol.ts';
+import type { SessionChannel } from '../protocol/session-protocol.ts';
 type TerminalChannel = SessionChannel & { readonly open: boolean };
-import { TERMINAL_IDLE_SECONDS, TERMINAL_LIFETIME_SECONDS, TERMINALS_PER_HOST, TERMINALS_PER_MACHINE } from '../control/terminal-capability.ts';
+import { TERMINAL_IDLE_SECONDS, TERMINAL_LIFETIME_SECONDS, TERMINALS_PER_HOST, TERMINALS_PER_MACHINE } from '../protocol/terminal-capability.ts';
 import type { SqliteStore } from '../sqlite.ts';
-import { operationRequest } from '../control/devices.ts';
+import { operationRequest } from '../protocol/device-operations.ts';
 import { serveTerminal } from './server.ts';
 import type { TerminalAttachments } from './terminal-attachments.ts';
 

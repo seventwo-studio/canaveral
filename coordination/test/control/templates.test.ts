@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { enabledRuntimes, legacyDigest, legacyJson, loadHostConfig, normalizeTemplate, recipe, runtimeFor, source } from "../../src/control/templates.ts";
+import { enabledRuntimes, legacyDigest, legacyJson, loadHostConfig, normalizeTemplate, recipe, runtimeFor, source } from "../../src/protocol/templates.ts";
 const minimum = { cpu: 2, memoryMiB: 2048, diskGiB: 10 };
 const image = () => ({ id: "development", revision: "1", os: "linux", arch: "arm64", mode: "headless", minimum, prepare: { driver: "cloud-init", commands: ["touch /ready"] } });
 test("public recipe contract strips private bindings, pins content and round trips", () => {
