@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { test } from "node:test";
 import { GuestHelperAccess } from "../../../src/guest/helper-access.ts";
 import { createGuestServices } from "../../../src/guest/server.ts";
 import { guestFixture } from "./guest-fixture.ts";
@@ -117,4 +118,32 @@ commandsConformance("android", () => {
       refusal: { status: 413, code: "payload_too_large" },
     } },
   };
+});
+
+test("Android terminal initial resize has a different operation ID from shell open", async t => {
+  const { machine, image } = mobileRecords("android");
+  const fixture = queuedFixture("terminal", machine, image);
+  t.after(fixture.close);
+  const ctx = fixture.context();
+  const provider = mobileProvider("android", ctx.folder, machine, image, () => assert.fail("Unexpected Android terminal command"), {
+    shells: { async open() {
+      return {
+        async read() { return { data: "", offset: 0, truncated: false, exited: true, exitCode: 0 }; },
+        async write(text) { return { written: Buffer.byteLength(text) }; },
+        async resize(rows, cols) { return { rows, cols }; },
+        async close() {},
+      };
+    } },
+  });
+  const control = provider.ownerShellControl.bind(provider);
+  const ids = new Map<string, string>();
+  provider.ownerShellControl = (machine, image, folder, request, dispatch) => {
+    ids.set(request.action, request.id);
+    return control(machine, image, folder, request, dispatch);
+  };
+  await androidTerminal(provider, true).open!(ctx, { id: identity, cols: 120, rows: 40 }, {
+    async receive() { return null; }, async sendBytes() {}, async sendControl() {}, close() {},
+  });
+  assert.ok(ids.has("shell-open") && ids.has("shell-resize"));
+  assert.notEqual(ids.get("shell-open"), ids.get("shell-resize"));
 });

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { ServiceError } from "../../../../errors.ts";
 import { operationRequest } from "../../../../protocol/device-operations.ts";
 import type { AndroidProvider } from "../../../../providers/android.ts";
@@ -26,7 +27,7 @@ export function androidTerminal(provider: Provider, ownerOffered: boolean) {
       const { session, rows, cols } = args;
       const opened = await control(ctx, "shell-open", { session }, id);
       if (rows !== 24 || cols !== 80) {
-        const resized = await control(ctx, "shell-resize", { session, rows, cols }, id);
+        const resized = await control(ctx, "shell-resize", { session, rows, cols }, randomUUID());
         if (resized.resized !== true) throw new ServiceError("Terminal dimensions were not confirmed.", 409, { outcome: "unknown" });
       }
       return opened;
