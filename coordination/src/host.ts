@@ -70,6 +70,8 @@ import { cleanupKubernetesEnrollment, enrollKubernetesHost } from "./host-bootst
 export { hostOffer, leaseOffer } from "./host/modules/configuration.ts";
 export type { GuestAccess, HostTaskAdapter, HostWorkContext } from "./host/modules/runtime.ts";
 
+import { LocalAdmission } from "./host/local-api/admission.ts";
+import { resources as resourceVector } from "./protocol/templates.ts";
 import { localApiConfig, removeRememberedSocket, type LocalApiConfig } from "./host/local-api/config.ts";
 import { listenLocalApi } from "./host/local-api/server.ts";
 import { localHostIdentity, standaloneOptions } from "./host/local-api/startup.ts";
@@ -203,6 +205,8 @@ export class HostRunner {
   private readonly localModules = new Map<string, HostModule>();
   private moduleRegistry?: HostModuleRegistry;
   private localChecks?: ReadonlyMap<string, ModuleCheck>;
+  private localAdmission?: LocalAdmission;
+  private controllerAdmissionReady = false;
   private localListener?: Awaited<ReturnType<typeof listenLocalApi>>;
   private shutdown: Promise<void> | undefined;
   readonly state: string;
@@ -751,7 +755,7 @@ export class HostRunner {
     const upkeep = this.upkeepReport(), hostOperationReports = upkeep ? Object.fromEntries([...this.hostOperationReports].slice(0, 16)) : {};
     const reportedBusy = upkeep ? upkeep.busy as string[] : [];
     const cold = this.cold.snapshot();
-    const body = { ...(cold.body ? { coldStorage: cold.body } : {}), offer, reports: Object.fromEntries(sentReports), deviceReports, inferenceReports, imageReports, installedImages: (this.config.templates as RecordValue[]).map(normalizeTemplate), health: this.captureHealth(), captureJournals: this.captureJournals.report(this.captureRecoveryChallenge), maintenance: { version: 1, ...(proof ? { proof } : {}) }, ...(this.resourceSample ? { resources: this.resourceSample } : {}),
+    const body = { ...(this.localAdmission ? { localReservation: this.localAdmission.localReservation() } : {}), ...(cold.body ? { coldStorage: cold.body } : {}), offer, reports: Object.fromEntries(sentReports), deviceReports, inferenceReports, imageReports, installedImages: (this.config.templates as RecordValue[]).map(normalizeTemplate), health: this.captureHealth(), captureJournals: this.captureJournals.report(this.captureRecoveryChallenge), maintenance: { version: 1, ...(proof ? { proof } : {}) }, ...(this.resourceSample ? { resources: this.resourceSample } : {}),
       ...(this.pressureReport ? { pressure: this.pressureReport } : {}), ...(upkeep ? { upkeep, hostOperationReports } : {}), ...(this.baselines ? { baselines: this.baselines, baselineReports } : {}) };
     if (Buffer.byteLength(JSON.stringify(body)) > MAX_HOST_MESSAGE) {
       delete body.maintenance.proof;
@@ -767,12 +771,25 @@ export class HostRunner {
     const response = await this.transport.request("POST", `/v1/hosts/${this.identity.id}/heartbeat`, body, this.identity.credential, this.stopController.signal);
     const recovery = object(response.captureRecovery ?? {});
     this.captureRecoveryChallenge = typeof recovery.challenge === "string" ? recovery.challenge : undefined;
-    const machines = records(response.machines, "machines");
+    let machines = records(response.machines, "machines");
     if (new Set(machines.map(m => identifier(m.id))).size !== machines.length) throw new ServiceError("Duplicate host assignments.", 409);
     // Validate the complete response before replacing current authorization.
     const queues = { device: records(response.deviceOperations ?? [], "device operations"), inference: records(response.inferenceJobs ?? [], "inference jobs"), images: records(response.imageTasks ?? [], "image tasks"), sessions: records(response.accessSessions ?? [], "access sessions"), video: records(response.videoSessions ?? [], 'video sessions'), display: records(response.displaySessions ?? [], 'display sessions'), terminal: records(response.terminalSessions ?? [], 'terminal sessions'), baselines: records(response.baselineTasks ?? [], "baseline tasks"), hostOperations: records(response.hostOperations ?? [], "host operations"), tunnels: records(response.leaseTunnels ?? [], "lease tunnels") ,
       live: records(response.liveViews ?? [], 'live views'), liveCaptures: records(response.liveCaptures ?? [], 'live captures') };
     const maintenance = Object.hasOwn(response, "maintenance") ? maintenanceResponse(response.maintenance) : undefined;
+    let declined = new Set<string>();
+    if (this.localAdmission) {
+      const assigned = new Set(machines.map(machine => String(machine.id)));
+      const retired = new Set([...sentReports].filter(([id, report]) => !assigned.has(id) &&
+        (object(report.deletion ?? {}).state === "complete" || object(report.leaseCleanup ?? {}).state === "complete")).map(([id]) => id));
+      const { accepted, refused } = this.localAdmission.admitController(machines, retired);
+      machines = accepted;
+      declined = new Set(refused.map(machine => String(machine.id)));
+      for (const [lane, jobs] of Object.entries(queues)) {
+        const kept = jobs.filter(job => !declined.has(String(job.machineId ?? object(job.machine ?? {}).id)));
+        queues[lane as keyof typeof queues] = kept;
+      }
+    }
     const received = this.heartbeatClock();
     const timed = sent !== undefined && received !== undefined;
     if (timed) this.observeWarm(machines, sent);
@@ -784,15 +801,22 @@ export class HostRunner {
       if (report.deletion && object(report.deletion).state === "complete") this.forgetWarm(id);
       this.reports.delete(id);
     }
+    for (const id of declined) this.publish(this.reports, id, { state: "error", detail: "Host admission refused the assignment's identity or capacity." });
     if (legacyDigest({ machines: this.assignments, queues: this.queues }) !== legacyDigest({ machines, queues })) this.updateEpoch++;
     for (const machine of machines) this.updateAssignments.set(String(machine.id), structuredClone(machine));
     for (const [id, record] of this.guard.records) if (record.retired) this.updateAssignments.delete(id);
     saveRecord(join(this.state, "update-assignments.json"), { machines: [...this.updateAssignments.values()] });
     this.captureDispatch = response.captureDispatch === true;
     this.legacyCaptureReceiptScan = !this.captureDispatch;
-    this.cold.observe(response.coldStorage, cold.sent, machines, timed ? sent : undefined);
+    let coldResponse = response.coldStorage;
+    if (this.localAdmission && coldResponse && typeof coldResponse === "object" && "tasks" in coldResponse && Array.isArray(coldResponse.tasks)) {
+      coldResponse = { ...coldResponse, tasks: coldResponse.tasks.filter(task =>
+        task && typeof task === "object" && this.localAdmission!.controllerOwns(String(task.machineId))) };
+    }
+    this.cold.observe(coldResponse, cold.sent, machines, timed ? sent : undefined);
     for (const machine of machines) if (this.coldFenced(machine)) this.reports.delete(String(machine.id));
     this.assignments = machines; this.queues = queues; this.lastContact = timed ? sent : 0;
+    if (this.localAdmission) this.controllerAdmissionReady = true;
     const acknowledged = new Set(Array.isArray(response.captureJournalAcknowledged) ? response.captureJournalAcknowledged : []);
     const heldCaptures = new Set([...queues.video, ...queues.liveCaptures].map(job => job.id));
     this.captureJournals.retire(body.captureJournals, acknowledged, id => heldCaptures.has(id) ||
@@ -1134,6 +1158,7 @@ export class HostRunner {
     this.stepBaselines();
     const machines = this.guard.assignments(this.assignments);
     const activeIds = new Set(machines.filter(m => this.machineAuthorized(String(m.id))).map(m => String(m.id)));
+    for (const entry of this.localAdmission?.list() ?? []) activeIds.add(entry.id);
     try { await this.sweepAccess(activeIds); } catch { this.log("Runtime connection closure is unconfirmed."); }
     for (const machine of machines) if (!activeIds.has(String(machine.id)) && !this.coldFenced(machine)) {
       try { await this.context(machine).runtime.closeShells?.(machine); } catch { this.log("Owned shell closure remains unconfirmed."); }
@@ -1876,7 +1901,7 @@ export class HostRunner {
   fenceUpdateAdmission(): void { this.updateAdmissionBlocked = true; }
   resumeUpdateAdmission(): void { this.updateAdmissionBlocked = false; }
   private idleEligible(): boolean {
-    return this.fresh() && !this.closed && !this.cold.hasWork() && this.active.size === 0 && this.updateExternalWork === 0 && (this.liveCaptures?.idle ?? true) &&
+    return this.fresh() && !this.closed && !this.localAdmission?.busy() && !this.cold.hasWork() && this.active.size === 0 && this.updateExternalWork === 0 && (this.liveCaptures?.idle ?? true) &&
       Object.values(this.queues).every(queue => queue.length === 0) &&
       [this.reports, this.deviceReports, this.inferenceReports, this.imageReports, this.sessionReports, this.hostOperationReports].every(reports =>
         [...reports.values()].every(r => ["stopped", "succeeded", "failed", "cancelled"].includes(String(r.state)) && (r.stopped === undefined || r.stopped === true) && !["pending", "unknown"].includes(String(r.cleanup))));
@@ -2168,6 +2193,7 @@ export class HostRunner {
    * storage can be proven; the caller must hold fresh controller contact. */
   async inspectStorage(live: () => boolean = () => true): Promise<RecordValue | undefined> {
     const held = new Map(this.guard.assignments(this.assignments).map(machine => [String(machine.id), machine])), known = { folders: new Set<string>(), storage: new Set<string>(), quarantines: new Set<string>() };
+    for (const entry of this.localAdmission?.list() ?? []) held.set(entry.id, entry.machine);
     let complete = true;
     for (const machine of held.values()) {
       try {
@@ -2232,7 +2258,7 @@ export class HostRunner {
       const entry = (inventory.entries as RecordValue[]).find(candidate => candidate.name === name && candidate.root === "storage");
       const runtime = [...this.runtimes.values()].find(candidate => candidate.kind === entry?.runtime);
       if (!entry || entry.removable !== true || !runtime?.purgeOrphan) { results.push({ name, state: "refused", reason: entry ? entry.reason : "not_found" }); continue; }
-      if (!live() || this.cold.fenced(String(entry.machineId))) { results.push({ name, state: "refused", reason: "interrupted" }); continue; }
+      if (!live() || this.localAdmission?.localOwns(String(entry.machineId)) || this.cold.fenced(String(entry.machineId))) { results.push({ name, state: "refused", reason: "interrupted" }); continue; }
       try {
         const proof = await runtime.purgeOrphan(name, requestId, this.identity?.id), journal = this.orphanJournal(runtime, String(entry.machineId), proof.assignmentFingerprint);
         if (journal) rmSync(journal, { recursive: true });
@@ -2289,6 +2315,10 @@ export class HostRunner {
     try {
       // Load the lease checkpoint under the state lock before enrollment can publish a new identity.
       this.leaseGuard ??= new LeaseGuard(this.state, this.clock);
+      if (this.localConfig || LocalAdmission.exists(this.state)) {
+        this.localAdmission = new LocalAdmission(this.state, resourceVector(this.offer.capacity));
+        this.localAdmission.recoverController(this.retainedAssignments([]).values());
+      }
       this.captureJournals.scan();
       removeRememberedSocket(this.state);
       if (this.kubernetes) await this.connect();
@@ -2411,8 +2441,12 @@ export class HostRunner {
     await cleanup(() => Promise.allSettled([...quiescence, ...this.loops, ...[...this.active.values()].map(w => w.promise)]));
     // A still-running in-process adapter could mutate state. Keep the lock until
     // that work settles; do not let another host adopt it after a timeout.
-    if (!failed) { this.lock?.close(); this.lock = undefined; }
-    else { void Promise.allSettled(pending).then(() => { this.lock?.close(); this.lock = undefined; }); throw shutdownIncomplete(); }
+    const release = () => {
+      this.localAdmission?.close(); delete this.localAdmission;
+      this.lock?.close(); this.lock = undefined;
+    };
+    if (!failed) release();
+    else { void Promise.allSettled(pending).then(release); throw shutdownIncomplete(); }
   }
 }
 function shutdownIncomplete(): ServiceError {
