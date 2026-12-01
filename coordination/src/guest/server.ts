@@ -189,7 +189,14 @@ export function createGuestServer(options: GuestServerOptions): Server {
             if (!live() || !data.length || data.length > maximum) throw new ServiceError("Guest download changed or ended.", 409);
             remaining -= data.length;
             if (!remaining && (await source.verify() !== true || !live())) throw new ServiceError("Guest download source changed.", 409);
-            await new Promise<void>((resolve, reject) => response.write(data, error => error ? reject(error) : resolve()));
+            await new Promise<void>((resolve, reject) => {
+              const closed = () => reject(new ServiceError("Guest download ended.", 410));
+              response.once("close", closed);
+              response.write(data, error => {
+                response.off("close", closed);
+                if (error) reject(error); else resolve();
+              });
+            });
           }
           response.end();
         } finally { await source.close(); }

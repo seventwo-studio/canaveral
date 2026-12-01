@@ -971,6 +971,11 @@ export class AndroidProvider extends MobileProvider {
     if (this.config.transferHelperManifest == null) unsupported("Android durable uploads require a configured native transfer helper.");
     loadHelper(this.config, image);
   }
+  hasPinnedUpload(image: RecordValue): boolean {
+    if (!this.transport?.pipe || this.config.transferHelperManifest == null) return false;
+    try { return loadHelper(this.config, image).data.includes(Buffer.from("upload-pinned\0")); }
+    catch { return false; }
+  }
   async streamUpload(machine: RecordValue, image: RecordValue, folder: string, destination: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized, pinnedOnly = false): Promise<RecordValue> {
     this.executionAllowed(machine);
     guestPath(destination, app); integer(size, "transfer length", 0, Number.MAX_SAFE_INTEGER); await authorized(check);
@@ -980,7 +985,9 @@ export class AndroidProvider extends MobileProvider {
       if (pinnedOnly) unsupported("Android durable uploads require a configured native transfer helper.");
       return this.legacyUpload(machine, image, destination, reader, size, check);
     }
-    const helper = loadHelper(this.config, image); await authorized(check);
+    const helper = loadHelper(this.config, image);
+    if (pinnedOnly && !helper.data.includes(Buffer.from("upload-pinned\0"))) unsupported("The Android helper does not support pinned uploads.");
+    await authorized(check);
     const storage = this.storage(machine, image), serial = await this.endpoint(machine, storage, check);
     if (!serial) throw new ServiceError("Android device is not connected.");
     const recheck = async () => { await authorized(check); this.storage(machine, image); await this.owned(machine, serial); await authorized(check); };
@@ -998,7 +1005,7 @@ export class AndroidProvider extends MobileProvider {
       await recheck();
       if ((await this.adb(serial, ["shell", `chmod 500 ${quote(installed)} && sha256sum -- ${quote(installed)}`])).split(/\s+/).join(" ") !== helper.sha256 + " " + installed) throw new ServiceError("Installed helper identity was not confirmed.");
       await recheck();
-      pipe = await this.pipe([this.tool("adb"), "-s", serial, "shell", "-T", `exec ${quote(installed)} upload ${quote(destination)} ${size} ${id}`]);
+      pipe = await this.pipe([this.tool("adb"), "-s", serial, "shell", "-T", `exec ${quote(installed)} ${pinnedOnly ? "upload-pinned" : "upload"} ${quote(destination)} ${size} ${id}`]);
       await copyUpload(reader, bytes => writeAll(pipe!, bytes, check), size, check);
       if (!(await receiptLine(pipe, check)).equals(Buffer.from(`CANAVERAL_TRANSFER_V1 STAGED ${id} ${size}\n`))) throw new ServiceError("Staged upload receipt did not match.");
       await recheck();

@@ -1,47 +1,63 @@
 import assert from "node:assert/strict";
-import { ServiceError } from "../../../src/errors.ts";
+import { GuestHelperAccess } from "../../../src/guest/helper-access.ts";
+import { createGuestServices } from "../../../src/guest/server.ts";
+import { guestFixture } from "./guest-fixture.ts";
+import { mobileProvider, mobileRecords } from "./mobile-fixture.ts";
 import { androidTerminal } from "../../../src/host/modules/adapters/terminal/android.ts";
 import { guestTerminal } from "../../../src/host/modules/adapters/terminal/guest.ts";
 import { androidCommands } from "../../../src/host/modules/adapters/commands/android.ts";
 import { commandsConformance, terminalConformance } from "../../../src/protocol/capabilities/conformance/index.ts";
 import { operationRequest } from "../../../src/protocol/device-operations.ts";
-import { MAX_BINARY_BYTES, validateRelayMessage } from "../../../src/protocol/session-protocol.ts";
+import { GuestHelperBinding, MAX_BINARY_BYTES, validateRelayMessage } from "../../../src/protocol/session-protocol.ts";
 import { MAX_OUTPUT } from "../../../src/providers/mobile.ts";
-import type { Authorized } from "../../../src/providers/mobile.ts";
 import { identity, queuedFixture } from "./queued-fixture.ts";
 import { fixtureStream } from "./streams.ts";
 
-const scoped = async <T>(authorized: Authorized, work: () => Promise<T>) => {
-  if (!await authorized()) throw new ServiceError("Fixture revoked.", 410);
-  return work();
-};
-
 for (const runtime of ["android", "linux", "macos", "libvirt"] as const) {
   const os = runtime === "libvirt" ? "linux" : runtime;
-  terminalConformance(runtime, () => {
-    const fixture = queuedFixture("terminal", { id: identity, ready: true }, { os, mode: os === "android" ? "device" : "desktop", guestAccess: true });
+  terminalConformance(runtime, async () => {
+    const { machine, image } = os === "android" ? mobileRecords("android") :
+      { machine: { id: identity, ready: true }, image: { os, mode: "desktop", guestAccess: true } };
+    const fixture = queuedFixture("terminal", machine, image);
     const broker = fixtureStream("terminal", "pty", { side: "host", message: { type: "truncated" } });
     const perform = (action: unknown) => {
       fixture.effect(action);
       return action === "shell-read" ? { data: "YQ==", offset: 1, truncated: false, exited: true, exitCode: 0 }
         : action === "shell-resize" ? { resized: true } : {};
     };
-    const adapter = os === "android" ? androidTerminal({
-      transport: { shells: {} } as never, withOperationAuthority: scoped,
-      withDisplayAuthorization: scoped,
-      async ownerShellControl(_m, _i, _f, request) { return perform(request.action); },
-      async control(_m, _i, _f, request) { return perform(request.action); },
-    }, true) : guestTerminal(os, {
-      async control(_m, _i, _f, request, check, dispatch) {
-        assert.equal(check?.(), true);
-        dispatch?.();
-        return perform(request.action);
-      },
-    }, true);
+    let closeGuest: (() => Promise<void>) | undefined;
+    const adapter = os === "android"
+      ? androidTerminal(mobileProvider("android", fixture.context().folder, machine, image,
+        () => assert.fail("Unexpected Android terminal command"), { shells: {
+          async open() {
+            perform("shell-open");
+            return {
+              async read() { return perform("shell-read"); },
+              async write(text) { return { written: Buffer.byteLength(text) }; },
+              async resize(rows, cols) { perform("shell-resize"); return { rows, cols }; },
+              async close() { perform("shell-close"); },
+            };
+          },
+        } }), true)
+      : os === "macos"
+        ? guestTerminal("macos", new GuestHelperAccess(() => new GuestHelperBinding(async (route, body) => {
+          const action = "shell-" + route.split("/").at(-1);
+          return { ...perform(action), session: body?.session, closed: action === "shell-close" };
+        }, () => true)), true)
+        : await (async () => {
+          const bound = await guestFixture(createGuestServices({
+            ready: () => true,
+            files: { async list() { return {}; }, async download() { assert.fail(); }, async parent() { assert.fail(); } },
+            shells: { async control(action) { return perform(action); } },
+          }));
+          closeGuest = bound.close;
+          return guestTerminal("linux", bound.guest, true);
+        })();
     const dimensions = (cols: number) => ({ id: identity, body: { cols } });
     const request = dimensions(80);
     return {
       ...fixture, adapter, limits: adapter.descriptor(fixture.context()).limits, seed() {},
+      async close() { try { await closeGuest?.(); } finally { fixture.close(); } },
       cases: { open: [{ request, changed: { request: dimensions(100) },
         assertResult: reply => assert.equal((reply.result as { state: string }).state, "pending") }] },
       invoke(_op, request, ctx) {
@@ -68,16 +84,14 @@ for (const runtime of ["android", "linux", "macos", "libvirt"] as const) {
   });
 }
 commandsConformance("android", () => {
-  const fixture = queuedFixture("commands", { id: identity, ready: true }, { os: "android", mode: "device" });
+  const { machine, image } = mobileRecords("android");
+  const fixture = queuedFixture("commands", machine, image);
   let size = 2;
-  const adapter = androidCommands({
-    withOperationAuthority: scoped,
-    async control(_m, _i, _f, request) {
-      assert.equal(request.action, "shell");
-      if (size <= MAX_OUTPUT) fixture.effect(request.arguments.argv);
-      return { output: "a".repeat(size) };
-    },
-  });
+  const adapter = androidCommands(mobileProvider("android", fixture.context().folder, machine, image, argv => {
+    assert.equal(argv[3], "shell");
+    if (size <= MAX_OUTPUT) fixture.effect(argv);
+    return "a".repeat(size);
+  }));
   const request = { id: identity, body: { argv: ["pwd"] } };
   return {
     ...fixture, adapter, limits: adapter.descriptor(fixture.context()).limits, seed(value) { size = Number(value); },
@@ -89,8 +103,8 @@ commandsConformance("android", () => {
       }),
     }] },
     invoke(op, req, ctx) {
-      return fixture.invoke(op, req, ctx, adapter.descriptor(ctx).operations, () =>
-        adapter.run!(ctx, { argv: req.body.argv as string[] }));
+      return fixture.invoke(op, req, ctx, adapter.descriptor(ctx).operations, operationContext =>
+        adapter.run!(operationContext, { argv: req.body.argv as string[] }));
     },
     boundaries: { captureBytes: {
       async at(f) { await f.seed(MAX_OUTPUT); await f.invoke("run", request, f.context()); },
@@ -100,7 +114,7 @@ commandsConformance("android", () => {
         await f.seed(MAX_OUTPUT + 1);
         return f.adapter.run!(f.context(), { argv: ["pwd"] });
       },
-      refusal: { status: 409, code: "conflict" },
+      refusal: { status: 413, code: "payload_too_large" },
     } },
   };
 });

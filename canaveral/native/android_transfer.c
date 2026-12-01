@@ -92,9 +92,32 @@ static int same_file(const struct stat *first, const struct stat *second) {
         fm.tv_sec == sm.tv_sec && fm.tv_nsec == sm.tv_nsec && fc.tv_sec == sc.tv_sec && fc.tv_nsec == sc.tv_nsec;
 }
 
+/* The pinned mode never follows a link while walking the absolute parent. */
+static int open_pinned(char *parent) {
+    int directory = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) return -1;
+    char *save = NULL;
+    for (char *part = strtok_r(parent, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+        if (!strcmp(part, ".") || !strcmp(part, "..")) {
+            close(directory);
+            errno = EINVAL;
+            return -1;
+        }
+        int next = openat(directory, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = errno;
+        close(directory);
+        if (next < 0) {
+            errno = error;
+            return -1;
+        }
+        directory = next;
+    }
+    return directory;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
-    if (argc != 5 || strcmp(argv[1], "upload") || argv[2][0] != '/' || !uuid_valid(argv[4])) return 2;
+    if (argc != 5 || (strcmp(argv[1], "upload") && strcmp(argv[1], "upload-pinned")) || argv[2][0] != '/' || !uuid_valid(argv[4])) return 2;
     if (!argv[3][0]) return 2;
     for (const char *p = argv[3]; *p; ++p) if (*p < '0' || *p > '9') return 2;
     errno = 0; char *end;
@@ -112,7 +135,7 @@ int main(int argc, char **argv) {
     const char *stage = "open-directory";
     char temporary[80], message[128], commit[80];
     snprintf(temporary, sizeof temporary, ".canaveral-upload-%s", argv[4]);
-    directory = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    directory = !strcmp(argv[1], "upload-pinned") ? open_pinned(parent) : open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (directory < 0) goto cleanup;
     stage = "create-temporary";
     file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
