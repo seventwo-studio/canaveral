@@ -1,6 +1,6 @@
 import { domainAdmissionClosed } from "./control/maintenance.ts";
 import { randomUUID } from "node:crypto";
-import { updateDraining } from "./updates/drain.ts";
+import { updateDraining } from "./protocol/drain.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { identifier } from "./consumers.ts";
 import type { ConsumerIdentities } from "./consumers.ts";

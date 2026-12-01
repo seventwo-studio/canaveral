@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import type { ColdS3Credentials } from "./contracts.ts";
+import type { ColdS3Credentials } from "../protocol/cold-storage.ts";
 
 export const emptyPayloadHash = createHash("sha256").digest("hex");
 

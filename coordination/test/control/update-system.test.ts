@@ -8,8 +8,8 @@ import test from "node:test";
 import { startController } from "../../src/main.ts";
 import { hostOffer, hostTransport } from "../../src/host.ts";
 import type { HostConfig } from "../../src/host.ts";
-import { canonicalManifest } from "../../src/updates/protocol.ts";
-import type { Manifest, SignedRelease, Target } from "../../src/updates/protocol.ts";
+import { canonicalManifest } from "../../src/protocol/updates.ts";
+import type { Manifest, SignedRelease, Target } from "../../src/protocol/updates.ts";
 import { ManagedUpdater, UpdateStore } from "../../src/updates/manager.ts";
 import { StableLauncher } from "../../src/updates/launcher.ts";
 

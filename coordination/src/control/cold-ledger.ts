@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { ColdActionStatus, ColdMachineIdentity, ColdMachineStorage, ColdParkedRecord, ColdWorkPhase } from "../cold-storage/contracts.ts";
+import type { ColdActionStatus, ColdMachineIdentity, ColdMachineStorage, ColdParkedRecord, ColdWorkPhase } from "../protocol/cold-storage.ts";
 import { ServiceError } from "../errors.ts";
 import { eventSchema } from "../events.ts";
 

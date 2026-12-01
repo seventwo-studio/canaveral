@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NativeHelperAdoptionDriver } from '../../src/updates/native-helper.ts';
 import { UpdateStore } from '../../src/updates/manager.ts';
-import { canonicalManifest } from '../../src/updates/protocol.ts';
-import type { Manifest } from '../../src/updates/protocol.ts';
+import { canonicalManifest } from '../../src/protocol/updates.ts';
+import type { Manifest } from '../../src/protocol/updates.ts';
 import { createNodeMobileTransport, mobileNativeHelper, NodeNativeHelperSelection, nativeContainerFiles, nativeShells } from '../../src/providers/mobile-native.ts';
 
 async function fixture(t: test.TestContext, bad = '', stop = '') {
@@ -41,7 +41,7 @@ for await (const line of readline.createInterface({input:process.stdin})) {
   const selection = new NodeNativeHelperSelection(legacy), driver = new NativeHelperAdoptionDriver(store, selection);
   const context = { jobId: randomUUID(), attemptId: randomUUID(), installationId: store.installationId, releaseId: manifest.releaseId };
   const [target] = await driver.targets(context, envelope);
-  const { componentFileSetDigest } = await import('../../src/updates/components.ts');
+  const { componentFileSetDigest } = await import('../../src/protocol/update-components.ts');
   const request = { ...context, target: target!, fileSetDigest: componentFileSetDigest(manifest, 'native-helper') };
   t.after(async () => { driver.close(); await selection.close().catch(() => {}); const writable = (p: string): void => { chmodSync(p, 0o700); for (const e of readdirSync(p, { withFileTypes: true })) if (e.isDirectory()) writable(join(p,e.name)); }; writable(root); rmSync(root, { recursive: true, force: true }); });
   const events = () => { try { return readFileSync(log, 'utf8'); } catch { return ''; } };

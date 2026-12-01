@@ -6,8 +6,8 @@ import { request } from "node:https";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { getCACertificates } from "node:tls";
-import { parseColdS3Credentials } from "./contracts.ts";
-import type { ColdObjectHead, ColdObjectPage, ColdObjectPut, ColdObjectRange, ColdObjectRead, ColdStore, ColdStoreConfig } from "./contracts.ts";
+import { parseColdS3Credentials } from "../protocol/cold-storage.ts";
+import type { ColdObjectHead, ColdObjectPage, ColdObjectPut, ColdObjectRange, ColdObjectRead, ColdStore, ColdStoreConfig } from "../protocol/cold-storage.ts";
 import { emptyPayloadHash, s3RequestTarget, signS3Request } from "./sigv4.ts";
 import { parseS3Page, s3ErrorCode } from "./s3-xml.ts";
 import {

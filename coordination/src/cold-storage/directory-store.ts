@@ -4,8 +4,8 @@ import type { BigIntStats } from "node:fs";
 import { link, lstat, mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { COLD_MANIFEST_BYTES } from "./contracts.ts";
-import type { ColdObjectHead, ColdObjectPage, ColdObjectPut, ColdObjectRange, ColdObjectRead, ColdStore, ColdStoreConfig } from "./contracts.ts";
+import { COLD_MANIFEST_BYTES } from "../protocol/cold-storage.ts";
+import type { ColdObjectHead, ColdObjectPage, ColdObjectPut, ColdObjectRange, ColdObjectRead, ColdStore, ColdStoreConfig } from "../protocol/cold-storage.ts";
 import { directoryQueue } from "./directory-queue.ts";
 import {
   checkKey, checkPrefix, checkPut, codeIs, mapStoreError, markerKey, pageSize, rangeEnd,

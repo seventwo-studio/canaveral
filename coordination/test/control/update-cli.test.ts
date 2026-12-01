@@ -11,8 +11,8 @@ import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { CliClient, CliError } from '../../src/account-cli.ts';
 import { ARTIFACT_CHUNK_BYTES, updateMain } from '../../src/updates/cli.ts';
-import { verifyRelease } from '../../src/updates/protocol.ts';
-import type { SignedRelease } from '../../src/updates/protocol.ts';
+import { verifyRelease } from '../../src/protocol/updates.ts';
+import type { SignedRelease } from '../../src/protocol/updates.ts';
 import { startController } from '../../src/main.ts';
 
 const execute = promisify(execFile);

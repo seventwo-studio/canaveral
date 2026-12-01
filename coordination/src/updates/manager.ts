@@ -3,11 +3,11 @@ import { constants, closeSync, existsSync, fchmodSync, fstatSync, fsyncSync, lst
 import type { Stats } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StateLock } from '../runtime-process.ts';
-import { parseTarget, verifyRelease } from './protocol.ts';
-import type { ReleaseFile, SignedRelease, Target, TrustedKeys } from './protocol.ts';
+import { parseTarget, verifyRelease } from '../protocol/updates.ts';
+import type { ReleaseFile, SignedRelease, Target, TrustedKeys } from '../protocol/updates.ts';
 
-import { componentFileSetDigest, componentTargetKey, parseComponentReport, parseComponentTarget } from './components.ts';
-import type { ComponentAdoptionDriver, ComponentAdoptionRequest, ComponentAdoptionReceipt, ComponentReport, ComponentTarget } from './components.ts';
+import { componentFileSetDigest, componentTargetKey, parseComponentReport, parseComponentTarget } from '../protocol/update-components.ts';
+import type { ComponentAdoptionDriver, ComponentAdoptionRequest, ComponentAdoptionReceipt, ComponentReport, ComponentTarget } from '../protocol/update-components.ts';
 
 export const LAUNCHER_VERSION = 1;
 export const ARTIFACT_CHUNK_BYTES = 524288;

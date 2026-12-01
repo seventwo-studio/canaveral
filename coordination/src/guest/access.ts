@@ -1,7 +1,7 @@
 import { signedGuestProvision } from "../updates/guest.ts";
 import type { SignedGuestPreparation } from "../updates/guest.ts";
-import { componentTargetKey, parseComponentReport } from "../updates/components.ts";
-import type { ComponentAdoptionRequest, ComponentAdoptionReceipt } from "../updates/components.ts";
+import { componentTargetKey, parseComponentReport } from "../protocol/update-components.ts";
+import type { ComponentAdoptionRequest, ComponentAdoptionReceipt } from "../protocol/update-components.ts";
 import { request as httpRequest } from "node:http";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { isIP } from "node:net";

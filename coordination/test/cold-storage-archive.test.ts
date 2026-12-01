@@ -18,10 +18,10 @@ import { ArchiveJournal } from "../src/cold-storage/archive-io.ts";
 import {
   COLD_CHUNK_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_LOGICAL_BYTES, COLD_MANIFEST_BYTES, COLD_MAX_FILES, COLD_MAX_OBJECTS,
   parseColdArchiveManifest,
-} from "../src/cold-storage/contracts.ts";
+} from "../src/protocol/cold-storage.ts";
 import type {
   ColdArchiveManifest, ColdArchivePin, ColdMachineIdentity, ColdObjectPut, ColdStore, ColdWorkBinding,
-} from "../src/cold-storage/contracts.ts";
+} from "../src/protocol/cold-storage.ts";
 
 const uuid = (suffix: string) => "00000000-0000-4000-8000-00000000000" + suffix;
 const binding: ColdArchiveBinding = { hostId: uuid("1"), machineId: uuid("2"), archiveId: uuid("3"), storeId: uuid("4") };

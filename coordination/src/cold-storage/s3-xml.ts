@@ -1,5 +1,5 @@
 import { markerKey, pageSize, storeError, validKey } from "./store-common.ts";
-import type { ColdObjectPage } from "./contracts.ts";
+import type { ColdObjectPage } from "../protocol/cold-storage.ts";
 
 interface Element { name: string; text: string; children: Element[] }
 

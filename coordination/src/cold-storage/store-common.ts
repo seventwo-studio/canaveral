@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { ServiceError } from "../errors.ts";
-import { COLD_MANIFEST_BYTES, coldStorageErrors, parseColdStoreKey } from "./contracts.ts";
-import type { ColdObjectPut, ColdObjectRange } from "./contracts.ts";
+import { COLD_MANIFEST_BYTES, coldStorageErrors, parseColdStoreKey } from "../protocol/cold-storage.ts";
+import type { ColdObjectPut, ColdObjectRange } from "../protocol/cold-storage.ts";
 
 export const markerKey = ".canaveral-cold-store.json";
 export const pageSize = 100;

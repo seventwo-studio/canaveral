@@ -2,11 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   COLD_HEARTBEAT_BATCH, COLD_STORAGE_VERSION, coldStorageErrors, parseColdAbandonRequest,
   parseColdAbortRequest, parseColdActionRequest, parseColdMachineIdentity,
-} from "../cold-storage/contracts.ts";
+} from "../protocol/cold-storage.ts";
 import type {
   ColdAction, ColdActionStatus, ColdArchivePin, ColdCapability, ColdParkedRecord,
   ColdWorkBinding, ColdWorkPhase, ColdWorkReport,
-} from "../cold-storage/contracts.ts";
+} from "../protocol/cold-storage.ts";
 import { ServiceError } from "../errors.ts";
 import { recordEvent } from "../events.ts";
 import { assignmentFingerprint } from "../runtime-process.ts";

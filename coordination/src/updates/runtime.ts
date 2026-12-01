@@ -9,7 +9,7 @@ import { secret } from '../errors.ts';
 import { ManagedUpdater, readUpdateJSON, updateObject, updateUUID } from './manager.ts';
 import type { ActivationDriver, IdleReceipt, QuiesceReceipt, UpdateStore, ControllerRequest, HostIdentity, RunnerUpdateBinding } from './manager.ts';
 import { noLinks } from '../runtime-process.ts';
-import { verifyRelease } from './protocol.ts';
+import { verifyRelease } from '../protocol/updates.ts';
 
 export interface ManagedRuntimeOptions {
   config: HostConfig;

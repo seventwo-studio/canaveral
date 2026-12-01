@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { open, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { parseColdStoreConfig } from "./contracts.ts";
-import type { ColdObjectPut, ColdStore, ColdStoreConfig } from "./contracts.ts";
+import { parseColdStoreConfig } from "../protocol/cold-storage.ts";
+import type { ColdObjectPut, ColdStore, ColdStoreConfig } from "../protocol/cold-storage.ts";
 import { DirectoryColdStore } from "./directory-store.ts";
 import type { ProbeStore } from "./directory-store.ts";
 import { S3ColdStore } from "./s3-store.ts";

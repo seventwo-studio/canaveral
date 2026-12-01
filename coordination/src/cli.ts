@@ -1,4 +1,4 @@
-import { parseColdDiscovery } from "./cold-storage/contracts.ts";
+import { parseColdDiscovery } from "./protocol/cold-storage.ts";
 import { kubernetesDeployment } from "./protocol/host-deployment.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { constants, promises as fs, realpathSync } from "node:fs";

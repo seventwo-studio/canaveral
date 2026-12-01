@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { parseManifest, releasePath } from './protocol.ts';
-import type { Manifest, SignedRelease } from './protocol.ts';
+import { parseManifest, releasePath } from './updates.ts';
+import type { Manifest, SignedRelease } from './updates.ts';
 
 export type AdoptableComponent = 'guest' | 'native-helper';
 export type ComponentTarget =

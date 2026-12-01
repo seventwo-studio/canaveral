@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ManagedUpdater, UpdateStore, atomicUpdateJSON } from '../../src/updates/manager.ts';
 import type { ControllerRequest, UpdateLifecycle, UpdateStoreOptions } from '../../src/updates/manager.ts';
-import { canonicalManifest } from '../../src/updates/protocol.ts';
-import type { Manifest, SignedRelease } from '../../src/updates/protocol.ts';
+import { canonicalManifest } from '../../src/protocol/updates.ts';
+import type { Manifest, SignedRelease } from '../../src/protocol/updates.ts';
 
 export function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'canaveral-managed-')), keys = generateKeyPairSync('ed25519');

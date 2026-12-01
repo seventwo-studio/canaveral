@@ -14,7 +14,7 @@ import {
   parseColdDiscovery, parseColdHostHeartbeat, parseColdMachineIdentity, parseColdMachineStorage,
   parseColdParkedRecord, parseColdS3Credentials, parseColdStoreConfig, parseColdStoreKey, parseColdWorkAcknowledgement,
   parseColdWorkReport, parseColdWorkTask, validateColdRestoreManifestBinding,
-} from "../src/cold-storage/contracts.ts";
+} from "../src/protocol/cold-storage.ts";
 
 const bytes = readFileSync(new URL("../../../fixtures/cold-storage/manifest-v1.json", import.meta.url));
 const manifest = parseColdArchiveManifest(JSON.parse(bytes.toString("utf8")));

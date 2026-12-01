@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { componentFileSetDigest, parseComponentReport, parseComponentTarget } from '../../src/updates/components.ts';
+import { componentFileSetDigest, parseComponentReport, parseComponentTarget } from '../../src/protocol/update-components.ts';
 import { fixture } from './update-manager-fixtures.test.ts';
 
 test('component digest covers complete signed subset and canonicalizes only file order', t => {

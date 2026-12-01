@@ -9,8 +9,8 @@ import { noLinks, present, privateDirectory, readRecord, saveRecord, saveRecordB
 import {
   COLD_MANIFEST_BYTES, COLD_STORAGE_VERSION, coldStorageErrors,
   parseColdArchiveManifest, parseColdArchivePin, validateColdRestoreManifestBinding,
-} from "./contracts.ts";
-import type { ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdStore, ColdWorkBinding } from "./contracts.ts";
+} from "../protocol/cold-storage.ts";
+import type { ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdStore, ColdWorkBinding } from "../protocol/cold-storage.ts";
 
 export type ColdArchiveBinding = Pick<ColdWorkBinding, "hostId" | "machineId" | "archiveId" | "storeId">;
 export interface ColdFileIdentity {

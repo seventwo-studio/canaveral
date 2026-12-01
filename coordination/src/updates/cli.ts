@@ -7,8 +7,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { CliClient, CliError, metadata, privateInput } from '../account-cli.ts';
 import type { RequestClient } from '../account-cli.ts';
-import { UUID, MAX_MANIFEST_BYTES, canonicalManifest, parseSignedRelease, verifyRelease } from './protocol.ts';
-import type { SignedRelease, TrustedKeys } from './protocol.ts';
+import { UUID, MAX_MANIFEST_BYTES, canonicalManifest, parseSignedRelease, verifyRelease } from '../protocol/updates.ts';
+import type { SignedRelease, TrustedKeys } from '../protocol/updates.ts';
 
 export interface UpdateIO {
   stdout?: (text: string) => void;

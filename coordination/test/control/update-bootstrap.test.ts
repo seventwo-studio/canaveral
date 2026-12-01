@@ -8,8 +8,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bootstrapInstall, unixBootstrapPlatform, MAX_ARTIFACT_BYTES } from '../../src/updates/bootstrap.ts';
 import { UpdateStore } from '../../src/updates/manager.ts';
-import { canonicalManifest } from '../../src/updates/protocol.ts';
-import type { Manifest, SignedRelease } from '../../src/updates/protocol.ts';
+import { canonicalManifest } from '../../src/protocol/updates.ts';
+import type { Manifest, SignedRelease } from '../../src/protocol/updates.ts';
 
 export function bootstrapFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-bootstrap-')));

@@ -5,7 +5,7 @@ import { constants, promises as fs } from 'node:fs';
 import { dirname, join, resolve, parse } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { canonicalManifest, parseManifest, parseSignedRelease, releasePath, verifyRelease } from '../coordination/src/updates/protocol.ts';
+import { canonicalManifest, parseManifest, parseSignedRelease, releasePath, verifyRelease } from '../coordination/src/protocol/updates.ts';
 import { checkModuleClosure } from './package_checks.mjs';
 
 const METADATA = '.canaveral-build.json';

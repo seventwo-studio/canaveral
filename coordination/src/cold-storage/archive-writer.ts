@@ -9,8 +9,8 @@ import { noLinks } from "../runtime-process.ts";
 import {
   COLD_CHUNK_BYTES, COLD_DATA_EXTENT_BYTES, COLD_ENCODED_CHUNK_BYTES, COLD_LOGICAL_BYTES, COLD_MANIFEST_BYTES,
   COLD_MAX_FILES, COLD_MAX_OBJECTS, COLD_STORAGE_VERSION, coldStorageErrors, parseColdArchiveObject, parseColdArchivePin,
-} from "./contracts.ts";
-import type { ColdArchiveFile, ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdMachineIdentity } from "./contracts.ts";
+} from "../protocol/cold-storage.ts";
+import type { ColdArchiveFile, ColdArchiveManifest, ColdArchiveObject, ColdArchivePin, ColdMachineIdentity } from "../protocol/cold-storage.ts";
 import {
   ArchiveJournal, archivePrefix, checkedBinding, checkedManifest, deleteKey, digest, encodeChunk, failure,
   fileIdentity, getBytes, inStore, journalOperation, manifestPin, putBytes, verifyChunk,
