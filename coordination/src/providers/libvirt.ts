@@ -6,7 +6,7 @@ import { basename, dirname, join, normalize } from "node:path";
 import { kubernetesDeployment } from "../protocol/host-deployment.ts";
 import { ServiceError, object } from "../errors.ts";
 import { noLinks, present, syncDirectory } from "../runtime-process.ts";
-import { LibvirtLeaseBinding, SupervisorJournal, absolute, bindDomainXML, canonical, domainEmulator, domainHasTPM, escapeXML, exact, fingerprint, finite, inode, matches, noSymlinks, owned, readPrivate, refuse, regular, sameInode, snapshotFile, uuid, validateDomainXML } from "./libvirt-ownership.ts";
+import { LibvirtLeaseBinding, SupervisorJournal, absolute, bindDomainXML, canonical, domainEmulator, domainHasNvram, domainHasTPM, escapeXML, exact, fingerprint, finite, inode, matches, noSymlinks, owned, readPrivate, refuse, regular, sameInode, snapshotFile, uuid, validateDomainXML } from "./libvirt-ownership.ts";
 import type { BindingData, Inode, RecordValue } from "./libvirt-ownership.ts";
 
 const mountedSocketPrefix = "qemu+unix:///system?socket=";
@@ -340,12 +340,25 @@ export class LibvirtProvider {
       if (authorized()) return state === "running" ? "running" : state === "shut off" ? "stopped" : undefined;
     } finally { journal.close(); }
   }
-  async assignmentGone(id: string, assignment?: RecordValue, folder?: string): Promise<boolean> {
+  private hasInventoryAuthority(): boolean {
     // A successful but ACL-filtered listing cannot prove absence. Only trust the
     // direct privileged system connection after the filesystem operator has
     // confirmed that its libvirt domain inventory is unfiltered.
-    if (this.config.unfilteredDomainInventory !== true || this.uri() !== "qemu:///system" ||
-        (this.adapters.effectiveUid ?? process.geteuid)?.() !== 0 || await this.virsh("uri") !== "qemu:///system") return false;
+    return this.config.unfilteredDomainInventory === true && this.uri() === "qemu:///system" &&
+      (this.adapters.effectiveUid ?? process.geteuid)?.() === 0;
+  }
+  private async unfilteredInventory(): Promise<boolean> {
+    return this.hasInventoryAuthority() && await this.virsh("uri") === "qemu:///system";
+  }
+  canDeleteLocal(image: RecordValue): boolean {
+    return this.hasInventoryAuthority() && !(image.tpm ?? image.os === "windows");
+  }
+  private async domainPresent(id: string): Promise<boolean> {
+    return (await this.virsh("list", "--all", "--uuid")).toLowerCase().split(/\r?\n/).includes(id) ||
+      (await this.virsh("list", "--all", "--name")).split(/\r?\n/).includes("cvm-" + id);
+  }
+  async assignmentGone(id: string, assignment?: RecordValue, folder?: string): Promise<boolean> {
+    if (!await this.unfilteredInventory()) return false;
     const machine = uuid(id), storage = this.storagePath({ id: machine }), root = dirname(storage);
     if (assignment) {
       if (!folder || assignment.id !== machine) return false;
@@ -360,8 +373,7 @@ export class LibvirtProvider {
       return !present(storage) && !fs.readdirSync(root).some(name => name.startsWith(".removing-" + machine + "-"));
     };
     if (!storageGone()) return false;
-    return !(await this.virsh("list", "--all", "--uuid")).toLowerCase().split(/\r?\n/).includes(machine) &&
-      !(await this.virsh("list", "--all", "--name")).split(/\r?\n/).includes("cvm-" + machine) && storageGone();
+    return !await this.domainPresent(machine) && storageGone();
   }
   async updateStopped(machine: RecordValue, _image: RecordValue, folder: string, readOnly = false): Promise<boolean> {
     if (machine.lease) return this.leaseStopped(machine, folder);
@@ -493,7 +505,10 @@ export class LibvirtProvider {
       return this.nativeStopProven(receipt)&&canonical(receipt?.identity)===canonical(b.identity());
     }catch{return false;}
   }
-  async removeOwnedStorage(machine:RecordValue,_image:RecordValue,folder:string,requestId:string):Promise<RecordValue>{
+  async removeOwnedStorage(machine:RecordValue,image:RecordValue,folder:string,requestId:string):Promise<RecordValue>{
+    if (!machine.lease && typeof image._localAuthorized === "function") {
+      return this.removeLocalStorage(machine, folder, requestId, image._localAuthorized as () => boolean);
+    }
     if(this.terminal(machine)!==uuid(requestId))refuse("Removal cleanup intent differs.");
     const id=uuid(machine.id),root=this.storagePath(machine),parent=dirname(root),quarantine=join(parent,`.removing-${id}-${requestId}`);
     const exists=(path:string)=>{noLinks(path);return present(path);};
@@ -527,6 +542,86 @@ export class LibvirtProvider {
       if(erased?.phase!=="removed"||erased.cleanupId!==requestId||exists(root)||exists(quarantine))refuse("Lease storage removal is unconfirmed.");
       proof={...expected,state:"complete",executionStopped:true,storageRemoved:true};deletion.write(proof);return proof;
     }finally{deletion.close();}
+  }
+  private async removeLocalStorage(machine: RecordValue, folder: string, requestId: string, authorized: () => boolean): Promise<RecordValue> {
+    const id = uuid(machine.id), root = this.storagePath(machine), parent = dirname(root);
+    const expected = { machineId: id, id: uuid(requestId), origin: "local", fingerprint: fingerprint(machine) };
+    const requireAuthority = () => { if (!authorized()) refuse("Local deletion authorization ended."); };
+    requireAuthority();
+    if (machine.warm || machine.desired !== "stopped" || machine.localDeletionId !== expected.id ||
+        typeof machine.ownerId !== "string" || folder !== join(this.state, "machines", id)) refuse("Local deletion intent differs.");
+    const gate = this.journal(folder, "libvirt-reconcile");
+    try {
+      const journal = this.journal(folder, "deletion");
+      try {
+        const owner = journal.readNamed("assignment.json");
+        if (!matches(owner, { origin: "local", owner: machine.ownerId, fingerprint: expected.fingerprint }) ||
+            owner.leaseId != null || owner.warmId != null || journal.readNamed("libvirt-launch.json") ||
+            journal.readNamed("libvirt-native-spec.json")) refuse("Local deletion ownership differs.");
+        if (!await this.unfilteredInventory()) refuse("Unfiltered native absence cannot be verified.");
+        noSymlinks(parent);
+        this.storageEntry(fs.lstatSync(parent), "directory");
+        noLinks(root);
+        if (fs.readdirSync(parent).some(name => name.startsWith(`.removing-${id}-`))) refuse("An unresolved storage quarantine exists.");
+        let proof = journal.read();
+        if (proof && (!matches(proof, expected) || !["planned", "erasing", "complete"].includes(String(proof.state)))) refuse("Local deletion receipt differs.");
+        const binding = journal.readNamed("libvirt-binding.json") ? this.readSpec(journal, machine, false) : undefined;
+        if (binding && (!this.location(binding.binding, binding.spec) || binding.spec.executionMode)) refuse("Local deletion binding differs.");
+        const snapshot = () => fs.readdirSync(root).map(name => {
+          if (!["canaveral-owner.json", "disk.qcow2", "domain.xml", "nvram.fd"].includes(name)) refuse("Local storage contains unexpected entries.");
+          const stat = fs.lstatSync(join(root, name));
+          if (name === "disk.qcow2" && binding?.spec.storageAccess) vmEntry(stat, binding.spec.storageAccess, "disk");
+          else regular(stat, false);
+          return { name, ...inode(stat) };
+        });
+        if (await this.domainPresent(id)) {
+          if (!binding || (proof && proof.state !== "planned")) refuse("Native domain absence is unconfirmed.");
+          const b = binding.binding;
+          if (await this.virsh("domuuid", "cvm-" + id) !== id) refuse("Native UUID differs.");
+          const xml = await this.virsh("dumpxml", id);
+          validateDomainXML(xml, b, this.label(binding.spec));
+          if (domainHasTPM(xml)) refuse("Local deletion of persistent TPM state is unsupported.");
+          if (await this.virsh("domstate", id) !== "shut off") refuse("Local domain stop is unconfirmed.");
+          this.assertStorage(b, binding.spec);
+          snapshot();
+          requireAuthority();
+          if (!proof) journal.write(proof = { ...expected, state: "planned" });
+          await this.virsh("undefine", id, ...(domainHasNvram(xml) ? ["--nvram"] : []));
+        }
+        if (await this.domainPresent(id)) refuse("Native domain absence is unconfirmed.");
+        requireAuthority();
+        noLinks(root);
+        if (proof?.state === "complete") {
+          if (present(root)) refuse("Local storage reappeared after deletion.");
+          return proof;
+        }
+        if (present(root)) {
+          const directory = fs.lstatSync(root);
+          owned(directory);
+          if (!directory.isDirectory()) refuse("Local storage is not an owned directory.");
+          if (proof?.state !== "erasing") {
+            if (binding) this.assertStorage(binding.binding, binding.spec);
+            else if (readPrivate(join(root, "canaveral-owner.json"))?.fingerprint !== expected.fingerprint) refuse("Local storage ownership differs.");
+            journal.write(proof = { ...expected, state: "erasing", directory: inode(directory), files: snapshot() });
+          }
+          const pinned = proof.files;
+          if (!sameInode(directory, proof.directory as Inode) || !Array.isArray(pinned)) refuse("Local storage directory was replaced.");
+          const entries = snapshot();
+          if (entries.some(file => !pinned.some(prior => canonical(prior) === canonical(file)))) refuse("Local storage contents were replaced.");
+          for (const file of entries) {
+            requireAuthority();
+            fs.unlinkSync(join(root, file.name));
+          }
+          requireAuthority();
+          fs.rmdirSync(root);
+        }
+        syncDirectory(parent);
+        requireAuthority();
+        const complete = { ...expected, state: "complete", executionStopped: true, storageRemoved: true };
+        journal.write(complete);
+        return complete;
+      } finally { journal.close(); }
+    } finally { gate.close(); }
   }
   /** Storage of a preparation that never recorded its binding. A launch needs that binding, so no QEMU ever opened it. */
   private removeUnprepared(machine:RecordValue,deletion:SupervisorJournal,requestId:string,root:string,quarantine:string):RecordValue{

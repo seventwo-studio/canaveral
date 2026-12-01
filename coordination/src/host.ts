@@ -2698,7 +2698,7 @@ export class HostRunner {
         return { context: { machine, image, folder },
           authorized: lifecycle => this.localCapabilityAuthority(entry, folder, lifecycle),
           adapters: this.dependencies.localCapabilityAdapters?.(module!, entry.machine) ?? adapters ?? {},
-          canDelete: typeof runtime.removeOwnedStorage === "function" };
+          canDelete: typeof runtime.removeOwnedStorage === "function" && (runtime.canDeleteLocal?.(image) ?? true) };
       },
       gate: cleanup => {
         if (this.closed || (!cleanup && (this.updateAdmissionBlocked || this.maintenanceFence))) {
@@ -2782,8 +2782,8 @@ export class HostRunner {
       const requestId = identifier(machine.localDeletionId);
       if (!runtime.removeOwnedStorage) throw capabilityUnsupported();
       // The provider proves both execution closure and verified owned storage removal.
-      const proof = await runtime.removeOwnedStorage(machine, image, folder, requestId);
-      if (proof.state !== "complete" || proof.id !== requestId || proof.machineId !== id) throw unknownOutcome();
+      const proof = await runtime.removeOwnedStorage(machine, { ...image, _localAuthorized: authorized }, folder, requestId);
+      if (!authorized() || proof.state !== "complete" || proof.id !== requestId || proof.machineId !== id) throw unknownOutcome();
       return "deleted";
     }
     if (present(join(folder, "deletion.json"))) throw unknownOutcome();

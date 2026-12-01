@@ -90,4 +90,12 @@ test("private paths validate each new component below sticky directories", { ski
     assert.equal(statSync(dir).mode & 0o7777, 0o700);
     assert.equal(statSync(dir).uid, process.getuid!());
   }
+  chmodSync(owned, 0o2700);
+  assert.equal(statSync(owned).mode & 0o7777, 0o2700);
+  trustedPrivateDirectory(owned);
+  trustedPrivateDirectory(join(owned, "inherited", "state"));
+  for (const mode of [0o2720, 0o2701, 0o4700]) {
+    chmodSync(owned, mode);
+    assert.throws(() => trustedPrivateDirectory(owned), /untrusted directory ancestor/);
+  }
 });

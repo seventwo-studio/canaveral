@@ -191,10 +191,10 @@ export class LocalAdmission {
       AND json_extract(view,'$.state') IN ('created','writing','reading','unknown') LIMIT 1`).get(target, owner);
   }
 
-  hasUncertainInstall(target: string, id: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM operations WHERE target=? AND json_extract(context,'$.capability')='apps'
+  hasUncertainInstall(target: string, id: string, owner: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM operations WHERE target=? AND owner=? AND json_extract(context,'$.capability')='apps'
       AND json_extract(context,'$.operation')='install' AND lower(json_extract(context,'$.body.artifact'))=?
-      AND json_extract(receipt,'$.state') IN ('queued','unknown','failed') LIMIT 1`).get(target, id);
+      AND json_extract(receipt,'$.state') IN ('queued','unknown','failed') LIMIT 1`).get(target, owner, id);
   }
 
   hasUncertainOperation(owner: string, intent: OperationIntent): boolean {

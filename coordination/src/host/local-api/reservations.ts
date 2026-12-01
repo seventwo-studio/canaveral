@@ -19,8 +19,9 @@ export async function releaseControllerReservation(state: string, config: Record
     const admission = new LocalAdmission(state, resources(config.capacity));
     try {
       if (id.startsWith("upload:") || id.startsWith("images:")) {
-        const [kind, suffix] = id.split(":");
-        if (id !== kind + ":" + uuid(suffix) || !admission.hasControllerWork(id)) {
+        const [kind, rawId] = id.split(":");
+        const suffix = uuid(rawId);
+        if (id !== kind + ":" + suffix || !admission.hasControllerWork(id)) {
           throw new ServiceError("No matching image reservation is held.", 404);
         }
         // The old upload key was shared with image jobs. A durable job
@@ -28,7 +29,7 @@ export async function releaseControllerReservation(state: string, config: Record
         const work = join(state, "work", "images", suffix + ".json");
         noLinks(work);
         if ((kind === "images" && present(work)) || !present(join(state, "image-library")) ||
-            !new ImageLibrary(state).proveUploadCleanup()) throw unknown();
+            !new ImageLibrary(state).proveUploadCleanup(suffix)) throw unknown();
         admission.releaseControllerWork(id);
         return;
       }

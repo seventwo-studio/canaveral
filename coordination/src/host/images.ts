@@ -162,15 +162,33 @@ export class ImageLibrary {
     } finally { closeSync(pin.fd); }
   }
   /** Offline proof under the host runner lock. Unknown stages and unbound bytes keep the hold. */
-  proveUploadCleanup(): boolean {
+  proveUploadCleanup(id: string): boolean {
     try {
+      id = identifier(id);
       const records = this.records();
       const artifacts = new Set(records.map(record => String(record.definition.image)));
+      const quarantinedArtifacts = new Set<string>();
       const manifests = new Set(records.map(record => this.path(record.public.id, ".json")));
-      for (const name of readdirSync(this.root)) {
+      const entries = readdirSync(this.root);
+      for (const name of entries) {
+        if (!/^[a-f0-9-]{36}\.quarantined$/.test(name)) continue;
+        if (name === id + ".quarantined") return false;
+        const path = join(this.root, name);
+        // A quarantined capture can explain its own bytes, but cannot prove
+        // anything about a different, unbound artifact.
+        try {
+          const record = this.json(path), image = validateImage(record.public), definition = object(record.definition);
+          if (path === this.path(image.id, ".quarantined")) {
+            this.checkBinding(image, definition);
+            quarantinedArtifacts.add(String(definition.image));
+          }
+        } catch { /* Leave unbound bytes uncertain. */ }
+        manifests.add(path);
+      }
+      for (const name of entries) {
         const path = join(this.root, name);
         if (manifests.has(path)) continue;
-        if (artifacts.has(path)) {
+        if (artifacts.has(path) || quarantinedArtifacts.has(path)) {
           const file = pinnedFile(path);
           closeSync(file.fd);
           artifacts.delete(path);
@@ -189,10 +207,11 @@ export class ImageLibrary {
     if (!Number.isSafeInteger(step) || step < 1 || metadata.minimum.memoryMiB % step) throw new ServiceError("Image memory must match the runtime memory granularity.", 400);
     if (options.expectedSha256 != null && !shaPattern.test(options.expectedSha256)) throw new ServiceError("Invalid pinned publisher checksum.", 400);
     this.guard();
+    const temporary = join(this.root, `${randomUUID()}.partial`);
     options.beforeScratch?.();
-    const unlock = this.lock(metadata.id, "upload"), temporary = join(this.root, `${randomUUID()}.partial`);
-    let fd: number | undefined, staged = false, publicationSettled = true;
+    let unlock: (() => void) | undefined, fd: number | undefined, staged = false, publicationSettled = true;
     try {
+      unlock = this.lock(metadata.id, "upload");
       fd = openSync(temporary, "wx", 0o600); staged = true; const digest = createHash("sha256"); let copied = 0;
       while (copied < size) {
         this.guard(); if (!authorized()) throw new ServiceError("Image import authorization ended.", 403);
@@ -243,9 +262,9 @@ export class ImageLibrary {
     } finally {
       if (fd !== undefined) closeSync(fd);
       if (staged && this.present(temporary)) unlinkSync(temporary);
-      unlock();
+      unlock?.();
       if (publicationSettled && options.scratchReleased) {
-        this.syncDirectory();
+        if (unlock) this.syncDirectory();
         options.scratchReleased();
       }
     }

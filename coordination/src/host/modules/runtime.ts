@@ -43,6 +43,7 @@ export interface Runtime extends NativeProvider, SimulatorDisplayProvider {
   closeTunnels?(machine: RecordValue): Promise<void>;
   refreshExecution?(machine: RecordValue, image: RecordValue, folder: string, authorization: () => LeaseAuthorization): Promise<RecordValue | undefined>;
   removeOwnedStorage?(machine: RecordValue, image: RecordValue, folder: string, requestId: string, preboot?: boolean): Promise<RecordValue>;
+  canDeleteLocal?(image: RecordValue): boolean;
   stopForCleanup?(machine: RecordValue, image: RecordValue, folder: string): Promise<RecordValue>;
   ownsStorage?(machine: RecordValue, image: RecordValue, storage: string): boolean;
   settleClaim?(machine: RecordValue, image: RecordValue, folder: string): Promise<void>;
