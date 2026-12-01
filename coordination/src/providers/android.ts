@@ -37,15 +37,19 @@ export function quote(value: string): string { return "'" + value.replaceAll("'"
 type PinnedCommand = "upload-pinned" | "list-pinned";
 export interface TransferHelper { data: Buffer; sha256: string; pinnedCommands: readonly PinnedCommand[] }
 const pinnedCommands: readonly PinnedCommand[] = ["upload-pinned", "list-pinned"];
+function transferApiSupported(image: RecordValue): boolean {
+  const systemImage = text(object(image.device).systemImage, "system image");
+  const api = /^system-images;android-([0-9]+);[^;]+;[^;]+$/.exec(systemImage);
+  return !!api && Number(api[1]) >= 26;
+}
+
 export function loadHelper(config: RecordValue, image: RecordValue): TransferHelper {
   try {
     const manifestPath = text(config.transferHelperManifest, "transfer helper manifest");
     if (!path.isAbsolute(manifestPath)) throw new Error("absolute path required");
     const manifest = object(JSON.parse(readRegular(manifestPath, 65536).toString("utf8")));
     if (manifest.schemaVersion !== 1 || manifest.protocol !== "CANAVERAL_TRANSFER_V1" || manifest.minimumAPI !== 26) throw new Error("invalid helper protocol");
-    const systemImage = text(object(image.device).systemImage, "system image");
-    const api = /^system-images;android-([0-9]+);[^;]+;[^;]+$/.exec(systemImage);
-    if (!api || Number(api[1]) < 26) throw new Error("unsupported API");
+    if (!transferApiSupported(image)) throw new Error("unsupported API");
     const arch = String(image.arch), machine = arch === "arm64" ? 183 : arch === "amd64" ? 62 : undefined;
     const artifact = object(object(manifest.artifacts)[arch]);
     if (!machine || artifact.file !== "canaveral-transfer-" + arch || typeof artifact.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(artifact.sha256)) throw new Error("invalid artifact");
@@ -996,13 +1000,14 @@ export class AndroidProvider extends MobileProvider {
     const manifest = this.config.transferHelperManifest, arch = image.arch;
     if (!this.transport?.pipe || typeof manifest !== "string" || (arch !== "arm64" && arch !== "amd64")) return false;
     try {
+      if (!transferApiSupported(image)) return false;
       const artifact = path.join(path.dirname(manifest), "canaveral-transfer-" + arch);
       const identities = [manifest, artifact].map(file => {
         noLinks(file);
         const stat = fs.lstatSync(file, { bigint: true });
         return [stat.dev, stat.ino, stat.mtimeNs, stat.ctimeNs, stat.size].join(":");
       });
-      const identity = [...identities, manifest, String(object(image.device).systemImage)].join("\0");
+      const identity = [manifest, ...identities].join("\0");
       let cached = this.verifiedPinnedHelpers.get(arch);
       if (cached?.identity !== identity) {
         cached = { identity, commands: loadHelper(this.config, image).pinnedCommands };

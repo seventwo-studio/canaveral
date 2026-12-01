@@ -28,7 +28,7 @@ export function lifecycleAdapter(runtime: string, authority: LifecycleAuthority)
       const mobile = (runtime === "android" || runtime === "ios") && image.os === runtime && image.mode === "device";
       const intents: Intent[] = [];
       if (apple) intents.push("power-off");
-      if (apple || mobile) intents.push("delete");
+      if (apple || mobile || runtime === "libvirt" && image.os === "linux") intents.push("delete");
       if (apple && image.os === "linux") intents.push(...cold);
       operations.push(...intents.filter(operation => authority.supports(ctx, operation)));
     }

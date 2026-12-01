@@ -63,8 +63,8 @@ async function json(request: IncomingMessage): Promise<Record<string, unknown>> 
 function failure(error: unknown, mutation = false): Required<LocalReply> {
   const known = error instanceof ServiceError ? error :
     new ServiceError("Host-local service unavailable.", 503, { retryable: false, ...(mutation ? { outcome: "unknown" } : {}) });
-  const { message, code, retryable, outcome, status } = known;
-  return { status, body: { error: message, message, code, requestId: randomUUID(), retryable, ...(outcome ? { outcome } : {}) } };
+  const { message, retryable, outcome, status } = known;
+  return { status, body: { error: message, message, code: known.code, requestId: randomUUID(), retryable, ...(outcome ? { outcome } : {}) } };
 }
 
 function respond(response: ServerResponse, { status = 200, body }: LocalReply): void {
