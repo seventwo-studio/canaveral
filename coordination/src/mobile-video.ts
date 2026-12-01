@@ -5,17 +5,15 @@ import { ServiceError } from './errors.ts';
 import type { NativePipe } from './providers/mobile.ts';
 import type { SessionChannel } from './protocol/session-protocol.ts';
 
-export interface VideoOptions { fps: number; durationSeconds: number; bitRate: number }
+import { MAX_VIDEO_SECONDS, validateVideoOptions } from './protocol/capabilities/video-options.ts';
+import type { VideoOptions } from './protocol/capabilities/video-options.ts';
+export { MAX_VIDEO_SECONDS, validateVideoOptions } from './protocol/capabilities/video-options.ts';
+export type { VideoOptions } from './protocol/capabilities/video-options.ts';
+
 export const MAX_VIDEO_BYTES = 512 * 1024 * 1024;
-export const MAX_VIDEO_SECONDS = 180;
 /** Longest single read: the whole capture plus its exit grace. Android emits no frames
  * while the screen is static, so a quiet stretch can last until the time limit. */
 export const MAX_VIDEO_READ_MS = (MAX_VIDEO_SECONDS + 10) * 1000;
-export function validateVideoOptions(value: VideoOptions): VideoOptions {
-  if (value.fps !== 30 || !Number.isSafeInteger(value.durationSeconds) || value.durationSeconds < 1 || value.durationSeconds > MAX_VIDEO_SECONDS ||
-      !Number.isSafeInteger(value.bitRate) || value.bitRate < 100000 || value.bitRate > 20000000) throw new ServiceError('Video requires 30 fps, 1–180 seconds and 100000–20000000 bits per second.', 400);
-  return { fps: 30, durationSeconds: value.durationSeconds, bitRate: value.bitRate };
-}
 export function videoEncoderArguments(ffmpeg: string, value: VideoOptions): string[] {
   const options = validateVideoOptions(value);
   if (!path.isAbsolute(ffmpeg) || ffmpeg.includes('\0')) throw new ServiceError('Configure an absolute ffmpeg executable path before requesting video.', 400);

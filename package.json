@@ -58,6 +58,46 @@
     "./browser-runtime": {
       "types": "./coordination/dist/src/browser-runtime.d.ts",
       "default": "./coordination/dist/src/browser-runtime.js"
+    },
+    "./sdk/capabilities": {
+      "types": "./coordination/dist/src/sdk/capabilities/index.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/index.js"
+    },
+    "./sdk/capabilities/accessibility": {
+      "types": "./coordination/dist/src/sdk/capabilities/accessibility.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/accessibility.js"
+    },
+    "./sdk/capabilities/apps": {
+      "types": "./coordination/dist/src/sdk/capabilities/apps.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/apps.js"
+    },
+    "./sdk/capabilities/commands": {
+      "types": "./coordination/dist/src/sdk/capabilities/commands.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/commands.js"
+    },
+    "./sdk/capabilities/display": {
+      "types": "./coordination/dist/src/sdk/capabilities/display.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/display.js"
+    },
+    "./sdk/capabilities/files": {
+      "types": "./coordination/dist/src/sdk/capabilities/files.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/files.js"
+    },
+    "./sdk/capabilities/input": {
+      "types": "./coordination/dist/src/sdk/capabilities/input.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/input.js"
+    },
+    "./sdk/capabilities/lifecycle": {
+      "types": "./coordination/dist/src/sdk/capabilities/lifecycle.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/lifecycle.js"
+    },
+    "./sdk/capabilities/network": {
+      "types": "./coordination/dist/src/sdk/capabilities/network.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/network.js"
+    },
+    "./sdk/capabilities/terminal": {
+      "types": "./coordination/dist/src/sdk/capabilities/terminal.d.ts",
+      "default": "./coordination/dist/src/sdk/capabilities/terminal.js"
     }
   },
   "files": [
