@@ -1,8 +1,11 @@
 # Host modules
 
-Status: proposed (1 December 2026). This is the stage 3 contract of the
-[component boundaries](component-boundaries.md) plan. Nothing here is
-implemented yet. The current code it replaces is named with its source file.
+Status: partly implemented (1 December 2026). This is the stage 3 contract of
+the [component boundaries](component-boundaries.md) plan. Stage 3 built the
+interface, the registry and the module wrappers; the lifecycle, configuration
+and fail-closed rules below arrive with the stage 4 adapters. See
+[implementation status](#implementation-status). The code each piece replaced
+is named with its source file.
 Wrapping a provider in a module changes no native behavior and does not change
 its native acceptance status.
 
@@ -20,10 +23,28 @@ and from the controller. A module never talks to the controller.
 | Shared interface | `NativeProvider` in `providers/index.ts`: `kind`, `check()`, `reconcile()` | Covers only health and reconciliation |
 | Everything else | The `Runtime` interface in `host.ts` adds about 35 optional members (`operate`, `desktop`, `streamUpload`, `openTunnel`, `openVideo`, `saveBaseline`, `removeOwnedStorage`, `sweep`, `close` and others) | `host.ts` probes each member with `if (runtime.x)` and special-cases runtimes with `instanceof` (`AndroidProvider`, `AppleProvider`) |
 | Multi-runtime hosts | `HOST_RUNTIMES` and `enabledRuntimes()` in `protocol/templates.ts` (`macos`: apple, android, ios; `linux`: libvirt, android; `windows`: hyperv) and `initializeProviders()` in `host.ts` | One provider instance per enabled runtime, keyed by name |
-| Guest access | `createGuestAccess()` in `host.ts`, `guest/access.ts`, `GuestHelperAccess` in `control/sessions.ts` | Attached separately from the provider; macOS helper access is a controller-side file |
+| Guest access | `createGuestAccess()` in `host.ts`, `guest/access.ts`, `GuestHelperAccess` (was in `control/sessions.ts`; since stage 2 in `guest/helper-access.ts`) | Attached separately from the provider |
 | Model runtimes | `createInferenceExecutor()` (`inference-runtime.ts`), `InferenceRunner`; managed engines in `host-runtimes/` | Wired directly in `initializeProviders()` |
 | Cold storage | `ColdHost` (`cold-storage/host.ts`), constructed in the `HostRunner` constructor | Requires `AppleProvider` by `instanceof` |
 | containerd | `host-runtimes/native.ts`, `host-runtimes/core.ts` (`backendIds`) | Installer receipt and detection only; no lease execution |
+
+## Implementation status
+
+What stage 3 built, and where it still differs from the rest of this document:
+
+| Topic | Stage 3 | Planned |
+| --- | --- | --- |
+| Interface | `protocol/host-module.ts`, including the `CapabilityName` union | As below |
+| Registry | `host/modules/registry.ts`. `createProvider()` remains, as a lookup table instead of a `switch` | As below |
+| Lifecycle | The registry builds modules only. The host still calls each provider's `check`, `reconcile`, `sweep` and `close` directly, in the old order, and never calls `start`. A runtime whose check fails stays in the offer with health `failed`, as before | The registry drives the lifecycle, and the offer is computed from started modules (stage 4) |
+| Configuration | The legacy `provider` and `runtimes` keys only. There is no `modules` list, so the mutual-exclusion rule does not apply yet | A `modules` list |
+| Duplicate kinds | Refused, even with distinct names | Allowed with distinct names and storage |
+| Model jobs | Run through the legacy model-job path (`host/modules/model-jobs.ts`). The `model` and `containerd` modules are status-only and the host does not register them | A `model` module |
+| Cold storage | Registered as a module (`host/modules/cold-storage.ts`). Its dependency on `apple` is not declared or checked at startup | A declared dependency |
+
+The host also keeps the relay sessions (display, video, tunnel and terminal),
+the cold-storage heartbeat, the runtime inventory and the macOS readiness
+probe, because they share host-wide authorization, scheduling and receipts.
 
 ## Module interface
 
@@ -122,7 +143,7 @@ The `switch` in `providers/index.ts` is replaced by a registry of factories
 and a configuration list:
 
 ```ts
-// providers/registry.ts
+// host/modules/registry.ts
 const FACTORIES: ReadonlyMap<ModuleKind, ModuleFactory> = new Map([
   ['apple', appleModule], ['libvirt', libvirtModule], ['hyperv', hypervModule],
   ['android', androidModule], ['ios', iosModule],
@@ -170,7 +191,7 @@ Rules:
 
 | Module | Wraps | Capabilities it will implement | Notes |
 | --- | --- | --- | --- |
-| `apple` | `AppleProvider` (`providers/apple.ts`, `apple-native.rs`, `apple-nat.ts`, `apple-binding.ts`), Linux guest access (`guest/access.ts`), macOS helper access (`GuestHelperAccess`, moved out of `control/sessions.ts`) | files, terminal, display, input, accessibility, lifecycle; commands for direct-boot Linux workspace leases only | Linux and macOS guests on Apple Virtualization; direct-boot Linux workspace leases run through the Rust satellite and its own ledger. The Linux guest service has no `shell` action, so guests declare no commands |
+| `apple` | `AppleProvider` (`providers/apple.ts`, `apple-native.rs`, `apple-nat.ts`, `apple-binding.ts`), Linux guest access (`guest/access.ts`), macOS helper access (`GuestHelperAccess`, `guest/helper-access.ts`) | files, terminal, display, input, accessibility, lifecycle; commands for direct-boot Linux workspace leases only | Linux and macOS guests on Apple Virtualization; direct-boot Linux workspace leases run through the Rust satellite and its own ledger. The Linux guest service has no `shell` action, so guests declare no commands |
 | `libvirt` | `LibvirtProvider` (`providers/libvirt*.ts`) | lifecycle; files, terminal, display, input, accessibility through Linux guest access where templates enable it | Lease execution binds the pinned native helper (`productionLibvirtAdapters`) |
 | `hyperv` | `HypervProvider` (`providers/hyperv.ts`) and the Windows guest components (`guest/windows/`) | lifecycle only, until a provider binding exists for the Windows guest components | The Windows file, terminal, display, input and accessibility components have no production provider binding; they are not declared |
 | `android` | `AndroidProvider` (`providers/android*.ts`, `mobile.ts`, `mobile-native.ts`) | files, terminal, commands, display, input, accessibility, apps, network, lifecycle | Network only on hosts declaring `leaseTunnelProtocol: 1`; durable upload only with the transfer helper manifest; baselines and warm pool stay host-level |
