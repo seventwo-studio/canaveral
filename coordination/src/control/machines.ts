@@ -1,3 +1,4 @@
+import { readLocalReservation, recordLocalReservation } from "./local-reservations.ts";
 import { coldDiskReserved, coldFenced, coldInventory, coldMachine, coldOperation, initializeColdStorage, requireNotCold } from "./cold-ledger.ts";
 import { coldAssignment, coldHeartbeat } from "./cold-heartbeat.ts";
 import { canPark, handleColdStorage, requireUnusedColdRequest } from "./cold-storage.ts";
@@ -379,7 +380,7 @@ export class MachineStore implements ControlModule {
   used(db: DatabaseSync, hostId: string, exclude?: string): Resources {
     const physical = physicalBudget(db, { hostId }, exclude);
     if (physical) return physical.reserved;
-    const used: Resources = { cpu: 0, memoryMiB: 0, diskGiB: 0 };
+    const used = readLocalReservation(db, hostId);
     for (const row of db.prepare("SELECT * FROM machines WHERE host=?").all(hostId)) {
       if (row.id === exclude || isDeleted(db, String(row.id))) continue;
       const size = machineResources(JSON.parse(String(row.request)).resources);
@@ -627,6 +628,7 @@ export class MachineStore implements ControlModule {
       }
       let extra: Json = { checksRequestedAt: recordInfrastructure(db, id, value, this.store.clock()) };
       // Recorded before any admission in this transaction reads it.
+      recordLocalReservation(db, id, value.localReservation);
       recordPressure(db, id, value.pressure, this.store.clock());
       recordHostImages(db, id, value.installedImages, this.store.clock(), (db, hostId, templates) => validateCatalogueOffer(db, hostId, { templates }));
       if (table(db, "image_tasks") && !this.hooks.some(h => h.heartbeatFields?.includes("imageReports"))) reportImageTasks(db, id, value.imageReports ?? {}, this.store.clock());

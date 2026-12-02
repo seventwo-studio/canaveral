@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { MachineStore } from "../../src/control/machines.ts";
+import { LocalAdmission } from "../../src/host/local-api/admission.ts";
+import { SqliteStore } from "../../src/sqlite.ts";
+
+const capacity = { cpu: 2, memoryMiB: 2048, diskGiB: 16 };
+const zero = { cpu: 0, memoryMiB: 0, diskGiB: 0 };
+const reservation = { cpu: 1, memoryMiB: 1024, diskGiB: 8 };
+
+test("local and controller admissions retain origin and capacity across uncertain work and restart", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-admit-"));
+  const id = randomUUID(), assigned = randomUUID(), blocked = randomUUID();
+  let db = new LocalAdmission(state, capacity);
+  t.after(() => { db.close(); rmSync(state, { recursive: true, force: true }); });
+  const intent = { name: "fixture" }, prepare = () => ({ id, resources: reservation });
+  assert.throws(() => db.create(id, "a", intent, prepare, () => { throw new Error("revoked"); }), /revoked/);
+  assert.deepEqual(db.localReservation(), zero);
+  const local = db.create(id, "a", intent, prepare, () => {});
+  assert.equal(local.created, true);
+  assert.equal(db.create(id, "a", intent, () => assert.fail("replay may not dispatch"), () => {}).created, false);
+  assert.throws(() => db.create(id, "b", intent, prepare, () => {}), { status: 404 });
+  assert.throws(() => db.create(id, "a", { name: "changed" }, prepare, () => {}), { status: 409 });
+  assert.deepEqual(db.read(id, "a"), local.entry);
+  assert.equal(db.read(id, "b"), undefined);
+  const batch = [id, assigned, blocked].map(id => ({ id, resources: reservation }));
+  let result = db.admitController(batch, new Set());
+  assert.deepEqual(result.accepted.map(machine => machine.id), [assigned]);
+  assert.deepEqual(result.refused.map(machine => machine.id), [id, blocked]);
+  assert.throws(() => db.create(assigned, "a", intent, prepare, () => {}), { status: 409 });
+  db.update({ ...local.entry, observed: "unknown" });
+  db.close();
+  db = new LocalAdmission(state, capacity);
+  assert.deepEqual(db.localReservation(), reservation);
+  assert.equal(db.read(id, "a")?.observed, "unknown");
+  result = db.admitController([{ id: blocked, resources: reservation }], new Set([assigned]));
+  assert.equal(result.accepted[0]?.id, blocked);
+  db.update({ ...local.entry, observed: "deleted" });
+  assert.deepEqual(db.localReservation(), zero);
+  assert.equal(db.admitController([{ id, resources: reservation }], new Set()).refused.length, 1, "cleanup must not confer controller origin");
+});
+
+test("authenticated heartbeat reservation reduces controller placement capacity, including an explicit clear", t => {
+  const state = mkdtempSync(join(realpathSync(tmpdir()), "canaveral-placement-"));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const db = new SqliteStore(join(state, "controller.sqlite"), () => 10);
+  const enrollmentToken = "e".repeat(43), credential = "h".repeat(43), host = randomUUID();
+  const controller = new MachineStore(db, { adminToken: "a".repeat(43), enrollmentToken, controllerId: randomUUID() });
+  const offer = { provider: "libvirt", name: "fixture", templates: [], capacity };
+  controller.enroll({ id: host, offer, credential }, enrollmentToken);
+  const remaining = () => db.transaction(sql => controller.remainingCapacity(sql, host));
+  assert.deepEqual(remaining(), capacity);
+  assert.throws(() => controller.heartbeat(host, credential, { offer, localReservation: { ...reservation, cpu: -1 } }), { status: 400 });
+  controller.heartbeat(host, credential, { offer, localReservation: reservation });
+  assert.deepEqual(remaining(), reservation);
+  controller.heartbeat(host, credential, { offer });
+  assert.deepEqual(remaining(), reservation);
+  controller.heartbeat(host, credential, { offer, localReservation: zero });
+  assert.deepEqual(remaining(), capacity);
+});
