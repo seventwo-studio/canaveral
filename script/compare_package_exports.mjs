@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** Compare two built checkouts offline: node script/compare_package_exports.mjs BASE HEAD */
+/** Compare two built checkouts offline: node script/compare_package_exports.mjs BASE HEAD [--allow-additions] */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -19,14 +19,21 @@ function snapshot(directory) {
     }));
     console.log(JSON.stringify(Object.fromEntries(entries)));
   `, JSON.stringify(exports)], { cwd: directory, encoding: 'utf8' });
-  return { name: manifest.name, exports: JSON.parse(result) };
+  return { name: manifest.name, targets: manifest.exports, exports: JSON.parse(result) };
 }
 
-const [base, head] = process.argv.slice(2);
+const [base, head, mode] = process.argv.slice(2);
 assert.ok(base && head, 'Provide paths to the built base and head checkouts.');
+assert.ok(mode === undefined || mode === '--allow-additions', 'Unknown comparison mode.');
 for (const packagePath of ['.', 'coordination']) {
   const previous = snapshot(resolve(base, packagePath));
   const current = snapshot(resolve(head, packagePath));
-  assert.deepEqual(current, previous);
-  console.log(`${current.name}: ${Object.keys(current.exports).length} subpaths match by export names and typeof.`);
+  assert.equal(current.name, previous.name);
+  const baseline = Object.keys(previous.exports);
+  if (!mode) assert.deepEqual(Object.keys(current.exports).sort(), baseline.sort());
+  for (const key of baseline) {
+    if (mode) assert.deepEqual(current.targets[key], previous.targets[key], `${current.name} ${key}: export targets changed`);
+    assert.deepEqual(current.exports[key], previous.exports[key], `${current.name} ${key}: runtime exports changed`);
+  }
+  console.log(`${current.name}: ${baseline.length} existing subpaths match by export names and typeof, ${Object.keys(current.exports).length - baseline.length} added.`);
 }

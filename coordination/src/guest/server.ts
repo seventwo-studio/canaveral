@@ -7,7 +7,7 @@ import { atomicUpload, decodeData, guestPath, jsonBytes, transferSize, uuid } fr
 import type { ByteReader, PinnedDirectory, VerifiedDownload } from "../protocol/transfers.ts";
 import { operationRequest } from "../protocol/device-operations.ts";
 import type { SessionChannel, SessionMessage } from "../protocol/session-protocol.ts";
-import type { StreamAttachment } from "../dashboard.ts";
+import type { StreamAttachment } from "../protocol/stream-attachment.ts";
 import type { DisplayConnection } from "./display.ts";
 
 export interface GuestServerServices {
@@ -24,6 +24,7 @@ export interface GuestServiceBindings {
   ready(): boolean;
   files: {
     list(path: string): Promise<Record<string, unknown>>;
+    listPinned?(path: string): Promise<Record<string, unknown>>;
     download(path: string): Promise<VerifiedDownload & { identity: string }>;
     /** Retains a native parent handle across exclusive staging, sync and final publication. */
     parent(path: string): Promise<{ directory: PinnedDirectory; name: string; close(): Promise<void> }>;
@@ -63,6 +64,10 @@ export function createGuestServices(bindings: GuestServiceBindings): GuestServer
         return bindings.shells.control(action, validated.arguments);
       }
       if (action === "list-files") return bindings.files.list(guestPath(args.path, "absolute", true));
+      if (action === "list-files-pinned") {
+        if (!bindings.files.listPinned) throw new ServiceError("Pinned file listings are unavailable.", 409, { code: "capability_unsupported" });
+        return bindings.files.listPinned(guestPath(args.path, "absolute", true));
+      }
       if (action === "push") {
         const data = decodeData(args.data), path = guestPath(args.path, "absolute"); let offset = 0;
         await upload(path, { read: async maximum => { const part = data.subarray(offset, offset + maximum); offset += part.length; return part; } }, data.length, () => true);
@@ -189,7 +194,14 @@ export function createGuestServer(options: GuestServerOptions): Server {
             if (!live() || !data.length || data.length > maximum) throw new ServiceError("Guest download changed or ended.", 409);
             remaining -= data.length;
             if (!remaining && (await source.verify() !== true || !live())) throw new ServiceError("Guest download source changed.", 409);
-            await new Promise<void>((resolve, reject) => response.write(data, error => error ? reject(error) : resolve()));
+            await new Promise<void>((resolve, reject) => {
+              const closed = () => reject(new ServiceError("Guest download ended.", 410));
+              response.once("close", closed);
+              response.write(data, error => {
+                response.off("close", closed);
+                if (error) reject(error); else resolve();
+              });
+            });
           }
           response.end();
         } finally { await source.close(); }
