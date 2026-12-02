@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { openLiveStateDb } from "./live-state-db.ts";
 import { parseControllerConfig } from "../src/main.ts";
-import { ConsumerClient } from "../src/consumer-client.ts";
+import { ConsumerClient } from "../src/sdk/consumer-client.ts";
 
 type Body = Record<string, unknown>;
 type Reply = { status: number; body: Body };

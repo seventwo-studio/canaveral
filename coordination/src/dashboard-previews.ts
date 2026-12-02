@@ -10,12 +10,12 @@ import {
   LeaseClient,
   uploadWorkspaceFile,
   downloadWorkspaceFile,
-} from "./consumer-client.ts";
-import type { ClientOptions } from "./consumer-client.ts";
+} from "./sdk/consumer-client.ts";
+import type { ClientOptions } from "./sdk/consumer-client.ts";
 import { DashboardError } from "./dashboard.ts";
 import { transferPath, transferUUID } from "./linux-transfers.ts";
 
-import type { TransferJournal } from "./linux-transfer-sdk.ts";
+import type { TransferJournal } from "./sdk/linux-transfer.ts";
 import { operationReceipt } from "./linux-operations.ts";
 
 type BuildImage = Pick<

@@ -570,7 +570,7 @@ async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
     if (args.options.digest) body.digest = option(args, "digest"); if (args.options["host-id"]) body.hostId = uuid(option(args, "host-id"));
     result = await client.request("POST", "/v1/jobs", body);
   } else if (args.command === 'app-upload') {
-    const { uploadAppArtifactFile } = await import('./app-artifact-client.ts');
+    const { uploadAppArtifactFile } = await import('./sdk/app-artifacts.ts');
     const format = option(args, 'format');
     if (format !== 'apk' && format !== 'ios-app-tar') throw new CliError('Use apk or ios-app-tar.');
     result = { ...await uploadAppArtifactFile(client, { machineId: uuid(positional(args)), file: expandPath(positional(args, 1)), id: uuid(option(args, 'request-id')), format }) };

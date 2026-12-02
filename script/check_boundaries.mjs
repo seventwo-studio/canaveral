@@ -10,9 +10,10 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE = join(ROOT, 'coordination', 'src');
 const ALLOWLIST = join(ROOT, 'script', 'boundary-allowlist.json');
 
-const SDK_FILES = new Set([
+const SDK_SHIMS = new Set([
   'sdk.ts', 'consumer-client.ts', 'terminal-sdk.ts', 'visual-sdk.ts', 'accessibility-sdk.ts',
   'browser-sdk.ts', 'video-sdk.ts', 'tunnel-sdk.ts', 'linux-transfer-sdk.ts',
+  'app-artifact-client.ts',
 ]);
 const HOST_FILES = new Set(['host.ts', 'canaverald.ts']);
 const HOST_DIRECTORIES = ['host', 'providers', 'host-runtimes', 'guest', 'cold-storage', 'updates'];
@@ -23,7 +24,7 @@ export function zoneOf(path) {
   if (first === 'protocol') return 'protocol';
   if (first === 'control') return 'controller';
   if (HOST_FILES.has(path) || HOST_DIRECTORIES.includes(first)) return 'host';
-  if (SDK_FILES.has(path)) return 'sdk';
+  if (first === 'sdk' || SDK_SHIMS.has(path)) return 'sdk';
   return undefined;
 }
 

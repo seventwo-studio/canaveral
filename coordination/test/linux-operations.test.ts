@@ -11,11 +11,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { ConsumerClient, ConsumerServiceError, LeaseClient } from "../src/consumer-client.ts";
+import { ConsumerClient, ConsumerServiceError, LeaseClient } from "../src/sdk/consumer-client.ts";
 import { DashboardPreviews } from "../src/dashboard-previews.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { openLiveStateDb } from "./live-state-db.ts";
-import type { AcquireRequest, Lease } from "../src/consumer-client.ts";
+import type { AcquireRequest, Lease } from "../src/sdk/consumer-client.ts";
 
 type Body = Record<string, unknown>;
 type Reply = { status: number; body: Body };

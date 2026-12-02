@@ -30,8 +30,8 @@ import { fileURLToPath } from "node:url";
 import { validateRelayMessage } from "../../src/protocol/session-protocol.ts";
 import { consumerApiSchema, sessionProtocolSchema } from "../../src/contracts.ts";
 import { main } from "../../src/cli.ts";
-import { LeaseClient, LeaseTunnelClient, SessionConnection } from "../../src/sdk.ts";
-import type { LeaseTunnel } from "../../src/sdk.ts";
+import { LeaseClient, LeaseTunnelClient, SessionConnection } from "../../src/sdk/index.ts";
+import type { LeaseTunnel } from "../../src/sdk/index.ts";
 import { TUNNEL_AUTHORITY_MS, TUNNEL_CONNECTIONS, TUNNEL_IDENTITIES_PER_HOUR, TUNNEL_OPEN_BURST, TUNNEL_OPENS_PER_SECOND, TUNNEL_RELAY_BYTES, TUNNEL_RELAY_OPENS, TUNNEL_RESIDUE_PER_LEASE, TUNNEL_WINDOW_BYTES, TunnelRelay, tunnelIntent } from "../../src/tunnel-relay.ts";
 import type { TunnelChannel, TunnelEnd } from "../../src/tunnel-relay.ts";
 

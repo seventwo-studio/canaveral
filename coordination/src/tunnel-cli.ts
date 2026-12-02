@@ -6,9 +6,9 @@ import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { CliError, credential, expandPath, option, positional, uuid } from "./account-cli.ts";
 import type { CliArguments } from "./account-cli.ts";
-import { ConsumerError } from "./consumer-client.ts";
-import { LeaseTunnelClient } from "./tunnel-sdk.ts";
-import type { LeaseTunnel, TunnelRequest } from "./tunnel-sdk.ts";
+import { ConsumerError } from "./sdk/consumer-client.ts";
+import { LeaseTunnelClient } from "./sdk/tunnel.ts";
+import type { LeaseTunnel, TunnelRequest } from "./sdk/tunnel.ts";
 import { TUNNEL_IDLE_SECONDS_MAX, TUNNEL_IDLE_SECONDS_MIN, tunnelIntent } from "./tunnel-relay.ts";
 
 export interface TunnelCliIO { stdout(text: string): void; stderr(text: string): void }

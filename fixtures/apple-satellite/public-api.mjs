@@ -18,7 +18,7 @@ const exec = promisify(execFile);
 assert.equal(process.platform, 'darwin', 'the Apple satellite fixture requires a macOS host (no VM is started)');
 const [coordination, satelliteBin, runnerBin, helperBin, builderBin] = process.argv.slice(2).map(p => p && resolve(p));
 assert(coordination && satelliteBin && runnerBin && helperBin && builderBin, 'COORDINATION_DIR SATELLITE RUNNER_CLIENT FIXTURE_HELPER FIXTURE_BUILDER required');
-const {ConsumerClient, LeaseClient, ConsumerServiceError} = await import(pathToFileURL(join(coordination, 'dist/src/consumer-client.js')));
+const {ConsumerClient, LeaseClient, ConsumerServiceError} = await import(pathToFileURL(join(coordination, 'dist/src/sdk/consumer-client.js')));
 const dir = realpathSync(mkdtempSync(join(tmpdir(), 'canaveral-apple-satellite-')));
 const children = [], orphans = [], relays = [];
 const key = () => randomBytes(32).toString('base64url');

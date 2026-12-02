@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { memberSource } from "../../src/consumer-client.ts";
+import { memberSource } from "../../src/sdk/consumer-client.ts";
 import { nativeLeaseSupervisor } from "../../src/providers/mobile-native.ts";
 import { NOTHING, WARM_SLOT, acquire, alive, cleaned, configurePool, emulators, groupAlive, harness, helper, operate, poolState, ready, skip, sleep, stored, supervised, until, warmReady, warmTarget } from "./android-fixture.ts";
 import type { Harness, HarnessOptions } from "./android-fixture.ts";

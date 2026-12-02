@@ -1,8 +1,8 @@
 /** Shared options for portable SDK examples. No live operation runs on --help. */
 import { parseArgs } from 'node:util';
 import { writeFile, lstat, open } from 'node:fs/promises';
-import { ConsumerError, LeaseClient } from '../coordination/dist/src/sdk.js';
-import type { ClientOptions } from '../coordination/dist/src/sdk.js';
+import { ConsumerError, LeaseClient } from '../coordination/dist/src/sdk/index.js';
+import type { ClientOptions } from '../coordination/dist/src/sdk/index.js';
 export function options(description: string, fields: string[], booleans: string[] = []) {
   const definitions = Object.fromEntries([...new Set(['url', 'ca-file', 'credential-file', ...fields])].map(key => [key, { type: 'string' as const }]));
   const { values } = parseArgs({ options: { ...definitions, ...Object.fromEntries(['help', 'allow-loopback-http', ...booleans].map(key => [key, { type: 'boolean' as const }])) }, strict: true });

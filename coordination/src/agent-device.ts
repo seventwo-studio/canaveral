@@ -8,8 +8,8 @@
  *
  * Only Android emulator leases execute today. Fixture-covered; no native acceptance of this module.
  */
-import { ConsumerError } from "./sdk.ts";
-import type { DurableOperation, DurableOperationRequest, LeaseClient } from "./sdk.ts";
+import { ConsumerError } from "./sdk/index.ts";
+import type { DurableOperation, DurableOperationRequest, LeaseClient } from "./sdk/index.ts";
 import type { AppArtifactMetadata } from "./app-artifact-contract.ts";
 import { Cancelled, pause, transient } from "./agent-session.ts";
 

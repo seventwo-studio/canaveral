@@ -53,7 +53,7 @@ const ACKNOWLEDGED: Record<string, { why: string; codes?: string[] }> = {
   "src/control/event-stream.ts stream_lifetime": { why: "end-of-stream code of the event stream, documented in docs/events.md" },
   "src/control/event-stream.ts controller_closing": { why: "end-of-stream code of the event stream, documented in docs/events.md" },
   "src/runtime-process.ts child.exitCode": { why: "a process exit status in a helper result, not an error code" },
-  "src/consumer-client.ts clean(json[\"code\"]).slice(0, 100)": { why: "the controller's own reply code, forwarded after redaction" },
+  "src/sdk/consumer-client.ts clean(json[\"code\"]).slice(0, 100)": { why: "the controller's own reply code, forwarded after redaction" },
   "src/linux-transfers.ts a.reason": { why: "a `reason` chosen by the lease authority callback in linux-leases.ts and copied into the receipt code", codes: ["data_channel_lost"] },
 };
 
