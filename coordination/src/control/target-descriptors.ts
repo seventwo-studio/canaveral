@@ -1,3 +1,4 @@
+import { offeredCapabilities } from "../protocol/capabilities/host-offer.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { object, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
@@ -43,13 +44,20 @@ function targetDescriptor(target: TargetRef, image: Record<string, unknown>, sta
     ...(image.os === "ios" ? { isolation: "shared-host" } : {}), state, capabilities: {} };
 }
 
-function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unknown>, offer: Record<string, unknown>,
+export function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unknown>, offer: Record<string, unknown>,
   ready: boolean, owner: boolean, capture: boolean, tunnelLimit: number): void {
   const { os } = image;
   const lease = result.kind === "lease";
   const mobile = os === "ios" || os === "android";
   const caps = capabilities(image);
   const supported = result.capabilities;
+  const offered = offeredCapabilities(offer.capabilityAdapters as Parameters<typeof offeredCapabilities>[0], image, lease);
+  if (os === "android" && caps.files && offered?.files?.paths === "absolute") {
+    const operations = (["list", "write"] as const).filter(operation => offered.files?.operations.includes(operation));
+    if (operations.length) supported.files = { version: 1, ready, operations, paths: "absolute",
+      limits: { ...(operations.includes("list") ? { listEntries: 2000, listBytes: 6 * 1048576 } : {}),
+        ...(operations.includes("write") ? { writeBytes: GUEST_CHUNK } : {}) } };
+  }
   if (caps.files && os !== "android" && os !== "windows") {
     const operations: CapabilityOperation<"files">[] = os === "macos" ? ["list"] : ["list", "read", "write"];
     if (lease) operations.push("transfer");
@@ -94,6 +102,27 @@ function runtimeCapabilities(result: TargetDescriptor, image: Record<string, unk
   { ...appLimits, ...(lease ? { applicationArtifactBytes: 2 * 2 ** 30, leaseArtifacts: 4 } : {}) });
   if (lease && os === "android" && offer.leaseTunnelProtocol === 1 && tunnelLimit > 0) supported.network =
     descriptor("network", ready, ["tunnel", "list"], { devicePort: 65535, idleSeconds: 3600, tunnelsPerTarget: tunnelLimit });
+
+  if (offered) {
+    for (const name of Object.keys(supported) as CapabilityName[]) {
+      const current = supported[name]!;
+      const bound = offered[name];
+      // The controller owns upload admission and tunnel views, while the host
+      // must bind the native installation and tunnel effects.
+      const controllerOwned = (operation: string) => name === "apps" && operation === "upload" && offered.apps?.operations.includes("install") ||
+        name === "network" && operation === "list" && offered.network?.operations.includes("tunnel");
+      const operations = current.operations.filter(operation => controllerOwned(operation) ||
+        (bound?.operations as readonly string[] | undefined)?.includes(operation));
+      if (!operations.length) { delete supported[name]; continue; }
+      const limits = { ...current.limits } as Record<string, unknown>;
+      for (const [key, limit] of Object.entries(bound?.limits ?? {})) {
+        const previous = limits[key];
+        if (typeof previous === "number" && typeof limit === "number") limits[key] = Math.min(previous, limit);
+        if (Array.isArray(previous) && Array.isArray(limit)) limits[key] = previous.filter(value => limit.includes(value));
+      }
+      Object.assign(current, { operations, limits, ready: current.ready && (bound?.ready ?? true) });
+    }
+  }
 }
 
 function machineDescriptor(db: DatabaseSync, machines: MachineStore, request: ControlRequest, target: Extract<TargetRef, { kind: "machine" }>) {

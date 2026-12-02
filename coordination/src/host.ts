@@ -1,3 +1,16 @@
+import { GuestHelperAccess } from "./guest/helper-access.ts";
+import { GuestAccess as LinuxGuestAccess } from "./guest/access.ts";
+import { localArtifactSource, uploadLocalArtifact } from "./host/local-api/artifact-worker.ts";
+import type { DisplaySessions } from "./host/modules/adapters/display/index.ts";
+import type { CapabilityBindings } from "./host/modules/legacy-providers.ts";
+import { dispatchCapability } from "./host/modules/adapters/queued-dispatch.ts";
+import { SqliteCapabilityReceipts } from "./host/modules/adapters/sqlite-receipts.ts";
+import { authorized as adapterAuthorized } from "./host/modules/adapters/authority.ts";
+import { queuedCall } from "./host/local-api/requests.ts";
+import { capabilityAction, sameTemplate, type CapabilityOffer } from "./protocol/capabilities/host-offer.ts";
+import { CAPABILITY_NAMES } from "./protocol/capabilities/names.ts";
+import { formatTarget } from "./protocol/capabilities/target.ts";
+import { exact, type SessionChannel } from "./protocol/session-protocol.ts";
 import { configuredGuestAccess, GuestAccessRouter, preferProviderOperation } from "./host/modules/guest-access.ts";
 import { maintenanceStorage, maintenanceStorageRoot, ownedDirectory, readOwnedRecord } from "./host/modules/maintenance-storage.ts";
 import { createRuntimeAdapters, guestRecorder, mobileGuest } from "./host/modules/runtime-adapters.ts";
@@ -243,6 +256,7 @@ export class HostRunner {
   private baselines: RecordValue[] | undefined;
   readonly hostOperationReports = new Map<string, RecordValue>();
   readonly runtimes = new Map<string, Runtime>();
+  private capabilityReceipts?: SqliteCapabilityReceipts;
   private readonly runtimeModules = new WeakMap<Runtime, RuntimeModule>();
 
   private adapters(runtime: Runtime): ReturnType<typeof createRuntimeAdapters> {
@@ -399,6 +413,8 @@ export class HostRunner {
   private accessAuthority(machine: RecordValue): () => boolean {
     const id = String(machine.id), lease = object(machine.lease ?? {}).id, fingerprint = assignmentFingerprint(machine);
     return () => {
+      const local = typeof machine.ownerId === "string" && this.localAdmission?.readNative(id, machine.ownerId);
+      if (local) return local.observed === "running" && this.localCapabilityAuthority(local, this.context(local.machine).folder);
       const current = this.assignments.find(m => m.id === id);
       return !!current && object(current.lease ?? {}).id === lease && assignmentFingerprint(current) === fingerprint && this.machineAuthorized(id);
     };
@@ -750,6 +766,67 @@ export class HostRunner {
     const folder = join(runtime.state ?? this.state, "machines", id);
     return { runtime, image: runtimeImage(image), folder };
   }
+  private localCapabilityAuthority(entry: LocalMachine, folder: string, allowAbsent = false): boolean {
+    const current = this.localAdmission?.read(entry.publicId, entry.owner);
+    if (!current || this.closed || !this.guard.allowed(entry.id) ||
+        assignmentFingerprint(current.machine) !== assignmentFingerprint(entry.machine) || this.coldFenced(entry.machine)) return false;
+    const path = join(folder, "assignment.json");
+    try {
+      if (!present(path)) return allowAbsent && current.observed !== "running";
+      const receipt = readOwnedRecord(path);
+      return receipt.fingerprint === assignmentFingerprint(current.machine) && receipt.origin === "local" &&
+        receipt.owner === entry.owner && receipt.leaseId == null && receipt.warmId == null;
+    } catch { return false; }
+  }
+
+  private controllerCapabilityContext(machine: RecordValue, context: HostWorkContext, authorized = context.authorized): AdapterContext {
+    const { image, folder } = this.context(machine), unchanged = this.assignmentUnchanged(machine);
+    const fingerprint = assignmentFingerprint(machine), id = identifier(machine.id);
+    const lease = object(machine.lease ?? {}).id ?? null, warm = object(machine.warm ?? {}).id ?? null;
+    return { machine, image, folder, signal: context.signal, authorized: () => {
+      if (!authorized() || !this.machineAuthorized(id) || !unchanged() || warm !== null && lease === null) return false;
+      const current = this.assignments.find(m => m.id === id);
+      if (current?.ownerId !== machine.ownerId || (object(current?.warm ?? {}).id ?? null) !== warm) return false;
+      try {
+        // An adopted warm device retains its hold identity beside its new lease.
+        const receipt = readOwnedRecord(join(folder, "assignment.json"));
+        return receipt.fingerprint === fingerprint && receipt.origin !== "local" &&
+          (receipt.warmId ?? null) === warm && (receipt.leaseId ?? null) === lease;
+      } catch { return false; }
+    } };
+  }
+
+  private targetAdapters(runtime: Runtime, image: RecordValue, guest: Runtime | GuestAccess,
+    bindings: CapabilityBindings = {}): Partial<CapabilityAdapters> {
+    return this.runtimeModules.get(runtime)?.capabilityAdapters({
+      ...(guest instanceof LinuxGuestAccess || guest instanceof GuestHelperAccess ? { guest } : {}),
+      ownerTerminal: offersTerminal(this.offer.remoteTerminal, image),
+      ...bindings,
+    }) ?? {};
+  }
+
+  private capabilityOffer(offer: RecordValue): CapabilityOffer[] {
+    const leaseImages = (offer.leaseImages ?? []) as RecordValue[];
+    return (offer.templates as RecordValue[]).flatMap(template => {
+      const configured = (this.config.templates as RecordValue[]).find(image => sameTemplate(image, template));
+      if (!configured) return [];
+      const image = runtimeImage(configured), runtime = this.runtimes.get(configuredRuntimeName(this.config, image));
+      if (!runtime || !this.runtimeModules.has(runtime)) return [];
+      const describe = (lease: boolean) => {
+        const machine = lease ? { lease: {} } : { ownerId: "descriptor" };
+        const ctx = { machine, image, folder: "", signal: this.stopController.signal, authorized: () => false };
+        const guest = this.guestAccessRouter.backend(runtime, image, this.guest, this.dependencies.guest, false, assigned => this.accessAuthority(assigned), this.clock);
+        const adapters = this.targetAdapters(runtime, image, guest, this.controllerCapabilityBindings(runtime, image));
+        return Object.fromEntries(CAPABILITY_NAMES.flatMap(name => {
+          const value = adapters[name]?.descriptor(ctx);
+          return value?.operations.length ? [[name, { ...value, ready: true }]] : [];
+        }));
+      };
+      return [{ id: String(template.id), revision: String(template.revision), arch: String(template.arch),
+        machine: describe(false), ...(leaseImages.some(entry => sameTemplate(entry, template)) ? { lease: describe(true) } : {}) }];
+    });
+  }
+
   private heartbeatClock(): number | undefined {
     try { return this.clock.now(); }
     catch (error) {
@@ -760,9 +837,9 @@ export class HostRunner {
     }
   }
   private advertisedOffer(clockAvailable: boolean): RecordValue {
-    if (clockAvailable) return this.offer;
     const offer = { ...this.offer };
-    for (const field of ["leaseProtocol", "leaseImages", "leaseTunnelProtocol", "warmPool"]) delete offer[field];
+    if (!clockAvailable) for (const field of ["leaseProtocol", "leaseImages", "leaseTunnelProtocol", "warmPool"]) delete offer[field];
+    if (this.runtimes.size && !this.dependencies.providerFactory) offer.capabilityAdapters = this.capabilityOffer(offer);
     return offer;
   }
   async poll(): Promise<void> { return this.orderCaptureTraffic(() => this.pollOrdered()); }
@@ -807,6 +884,18 @@ export class HostRunner {
     // Validate the complete response before replacing current authorization.
     const queues = { device: records(response.deviceOperations ?? [], "device operations"), inference: records(response.inferenceJobs ?? [], "inference jobs"), images: records(response.imageTasks ?? [], "image tasks"), sessions: records(response.accessSessions ?? [], "access sessions"), video: records(response.videoSessions ?? [], 'video sessions'), display: records(response.displaySessions ?? [], 'display sessions'), terminal: records(response.terminalSessions ?? [], 'terminal sessions'), baselines: records(response.baselineTasks ?? [], "baseline tasks"), hostOperations: records(response.hostOperations ?? [], "host operations"), tunnels: records(response.leaseTunnels ?? [], "lease tunnels") ,
       live: records(response.liveViews ?? [], 'live views'), liveCaptures: records(response.liveCaptures ?? [], 'live captures') };
+    for (const task of queues.device) {
+      if (task.capabilityDispatch === undefined) continue;
+      const dispatch = exact(task.capabilityDispatch, ["provenance"], task.leaseId ? ["member"] : []);
+      if (dispatch.provenance !== "unified" && dispatch.provenance !== "legacy" ||
+          dispatch.provenance === "unified" && (!capabilityAction(String(task.action)) || task.leaseId && typeof dispatch.member !== "string")) {
+        throw new ServiceError("Invalid host capability assignment.", 400);
+      }
+      if (dispatch.member !== undefined) {
+        if (typeof dispatch.member !== "string") throw new ServiceError("Invalid host capability assignment.", 400);
+        formatTarget({ kind: "lease", leaseId: identifier(task.leaseId), member: dispatch.member });
+      }
+    }
     const maintenance = Object.hasOwn(response, "maintenance") ? maintenanceResponse(response.maintenance) : undefined;
     let declined = new Set<string>();
     if (this.localAdmission) {
@@ -1132,7 +1221,7 @@ export class HostRunner {
   }
   private async durableWork(kind: string, task: RecordValue, target: Map<string, RecordValue>, work: (context: HostWorkContext) => Promise<RecordValue>, context: HostWorkContext): Promise<void> {
     const id = identifier(task.id), path = join(this.state, "work", kind, `${id}.json`);
-    const stable = kind === "device" ? ["id", "machineId", "leaseId", "action", "arguments"] : kind === "inference" ? ["id", "hostId", "request", "definition"] : kind === "images" ? ["id", "kind", "machineId", "name", "metadata", "registryId"] : kind === "baselines" ? ["id", "kind", "baseline", "name", "revision", "machineId"] : kind === "hostOperations" ? ["id", "kind", "arguments"] : ["id", "generation", "leaseId", "machineId", "capability"];
+    const stable = kind === "device" ? ["id", "machineId", "leaseId", "action", "arguments", ...(object(task.capabilityDispatch ?? {}).provenance === "unified" ? ["capabilityDispatch"] : [])] : kind === "inference" ? ["id", "hostId", "request", "definition"] : kind === "images" ? ["id", "kind", "machineId", "name", "metadata", "registryId"] : kind === "baselines" ? ["id", "kind", "baseline", "name", "revision", "machineId"] : kind === "hostOperations" ? ["id", "kind", "arguments"] : ["id", "generation", "leaseId", "machineId", "capability"];
     const fingerprint = legacyDigest(Object.fromEntries(stable.filter(k => Object.hasOwn(task, k)).map(k => [k, task[k]])));
     if (present(path)) {
       const previous = readRecord(path) as unknown as DurableWork;
@@ -1156,6 +1245,7 @@ export class HostRunner {
       const operation = { ...task };
       const backend = this.accessBackend(machine);
       const format = this.adapters(runtime).apps?.installFormat(image);
+      if (object(task.capabilityDispatch ?? {}).provenance === "unified") return this.operateCapability(task, machine, context);
       if (operation.action === 'inspect-install') {
         if (!runtime.operate || !runtime.inspectInstall || !format) throw new ServiceError('Install inspection is unsupported.', 409);
         return runtime.operate(machine, image, folder, operation, context.authorized, request => runtime.inspectInstall!(machine, image, request.arguments));
@@ -1181,6 +1271,84 @@ export class HostRunner {
       return { state: "failed", result: { detail: "No verified guest or device access transport is configured.", code: "capability_unsupported" } };
     });
   }
+  private controllerCapabilityBindings(runtime: Runtime, image: RecordValue, task?: RecordValue, record?: (report: RecordValue) => void): CapabilityBindings {
+    const format = this.adapters(runtime).apps?.installFormat(image);
+    return {
+      display: this.displayBinding(runtime, false),
+      ...(runtime.openTunnel && this.offer.leaseTunnelProtocol === 1 ? { tunnels: { offered: () => true } } : {}),
+      ...(format && runtime.installArtifact ? { artifacts: {
+        installUploaded: async (ctx, { artifact }) => {
+          if (!runtime.operate || !task) throw capabilityUnsupported();
+          const report = await runtime.operate(ctx.machine, ctx.image, ctx.folder, task, () => adapterAuthorized(ctx), async () => {
+            const identity = this.identity;
+            if (!identity || !ctx.operationId) throw capabilityUnsupported();
+            const allowed = () => adapterAuthorized(ctx);
+            const prefix = `/v1/hosts/${identity.id}/app-artifacts/${artifact}/operations/${ctx.operationId}`;
+            const { source, sha256 } = await appArtifactSource(
+              path => this.transport.request("GET", path, {}, identity.credential, ctx.signal), prefix,
+              { artifact, machine: identifier(ctx.machine.id), format }, allowed).catch((error: unknown) => { throw markNotStaged(error); });
+            try { return await runtime.installArtifact!(ctx.machine, ctx.image, ctx.folder, source, sha256, allowed); }
+            finally { await source.close(); }
+          });
+          record?.(report);
+        },
+        ...(runtime.inspectInstall ? { "inspect-install": async (ctx, args) => {
+          if (!runtime.operate || !task) throw capabilityUnsupported();
+          const report = await runtime.operate(ctx.machine, ctx.image, ctx.folder, task, () => adapterAuthorized(ctx),
+            () => runtime.inspectInstall!(ctx.machine, ctx.image, { ...args }));
+          record?.(report);
+          return object(report.result);
+        } } : {}),
+      } } : {}),
+    };
+  }
+
+  private async operateCapability(task: RecordValue, machine: RecordValue, work: HostWorkContext): Promise<RecordValue> {
+    const operation = capabilityAction(String(task.action));
+    if (!operation) throw capabilityUnsupported();
+    const [capability, verb] = operation;
+    const ctx = this.controllerCapabilityContext(machine, work);
+    if (!adapterAuthorized(ctx)) return { state: "failed", result: { detail: "Operation authorization ended before execution." } };
+    const { runtime, image } = this.context(machine);
+    let providerReport: RecordValue | undefined;
+    const bindings = this.controllerCapabilityBindings(runtime, image, task, report => { providerReport = report; });
+    const adapters = this.targetAdapters(runtime, image, this.accessBackend(machine), bindings);
+    const descriptor = adapters[capability]?.descriptor(ctx);
+    if (!descriptor || !(descriptor.operations as readonly string[]).includes(verb)) {
+      return { state: "failed", result: { code: "capability_unsupported" } };
+    }
+    const id = identifier(task.id), machineId = identifier(machine.id), args = object(task.arguments);
+    const member = object(task.capabilityDispatch).member;
+    const target = formatTarget(task.leaseId ? { kind: "lease", leaseId: identifier(task.leaseId), member: String(member) } : { kind: "machine", machineId });
+    const path = join(this.state, "capability-receipts.sqlite");
+    noLinks(path);
+    const receipts = this.capabilityReceipts ??= new SqliteCapabilityReceipts(new SqliteStore(path));
+    let call: ReturnType<typeof queuedCall>["call"];
+    try { call = queuedCall(adapters, capability, verb, descriptor, { ...args, id }, machineId).call; }
+    catch (error) {
+      if (!(error instanceof ServiceError)) throw error;
+      return { state: "failed", result: { code: error.code } };
+    }
+    const { receipt } = await dispatchCapability(ctx, descriptor.operations, { id, target, capability, operation: verb,
+      body: { ...args, machineId, assignment: assignmentFingerprint(machine) } }, receipts, call, (result, failure) => {
+      if (providerReport) {
+        const state = providerReport.state;
+        if (state === "succeeded") return { state, result: providerReport.result };
+        if (state === "failed" || state === "unknown") return { state, result: { code: "conflict", ...object(providerReport.result) } };
+      }
+      if (!failure && adapterAuthorized(ctx)) return { state: "succeeded", result: result ?? {} };
+      const error = failure?.error;
+      if (error instanceof ServiceError && error.outcome !== "unknown" &&
+          (error.code === "input_rejected" || error.code === "capability_unsupported" || [400, 413].includes(error.status))) {
+        return { state: "failed", result: { code: error.code } };
+      }
+      return { state: "unknown", result: { code: "helper_cancellation_uncertain" } };
+    });
+    if (providerReport) return providerReport;
+    return receipt?.state === "queued" || !receipt ? { state: "unknown", result: { detail: "Capability dispatch was interrupted." } }
+      : { state: receipt.state, result: receipt.result ?? {} };
+  }
+
   async step(): Promise<void> {
     this.cancelUnauthorized();
     this.cold.step(this.concurrency);
@@ -1487,22 +1655,33 @@ export class HostRunner {
       if (!ownerAuthorized()) { await this.sendCaptureRefusal(stream, new ServiceError('Live view rejected.', 404)); return; }
       if (!source) { await stream.sendControl({ type: 'error', code: 'capability_unsupported', message: 'This host has no live screen capture for this device.', outcome: 'unknown' }); return; }
       if (!handle) { await stream.sendControl({ type: 'end', reason: 'capture_ended' }); return; }
-      await stream.sendControl({ type: 'live', mediaType: 'video/mp4', codec: 'avc1', fps: LIVE_FPS });
-      recheckAdmission();
-      if (refusal) { await this.sendCaptureRefusal(stream, refusal); return; }
-      if (!authorized() || !ownerAuthorized() || !stream.open) return;
-      // A view feeds the capture only while its own socket and authority hold.
-      const subscription = handle.subscribe(() => authorized() && ownerAuthorized() && stream.open);
-      try {
-        while (authorized() && ownerAuthorized() && stream.open) {
-          const item = await subscription.next(250);
-          if (!item) continue;
-          if (item.type === 'end') { await stream.sendControl({ type: 'end', reason: item.reason }); break; }
-          await stream.sendControl(item.type === 'init' ? { type: 'init', epoch: item.epoch, bytes: item.data.length }
-            : { type: 'segment', epoch: item.epoch, sequence: item.sequence, keyframe: item.keyframe, bytes: item.data.length });
-          for (let offset = 0; offset < item.data.length; offset += 65536) await stream.sendBytes(item.data.subarray(offset, offset + 65536));
-        }
-      } finally { subscription.close(); }
+      const serve = async (allowed: () => boolean) => {
+        await stream.sendControl({ type: 'live', mediaType: 'video/mp4', codec: 'avc1', fps: LIVE_FPS });
+        recheckAdmission();
+        if (refusal) { await this.sendCaptureRefusal(stream, refusal); return; }
+        if (!allowed()) return;
+        // A view feeds the capture only while its own socket and authority hold.
+        const subscription = handle!.subscribe(allowed);
+        try {
+          while (allowed()) {
+            const item = await subscription.next(250);
+            if (!item) continue;
+            if (item.type === 'end') { await stream.sendControl({ type: 'end', reason: item.reason }); break; }
+            await stream.sendControl(item.type === 'init' ? { type: 'init', epoch: item.epoch, bytes: item.data.length }
+              : { type: 'segment', epoch: item.epoch, sequence: item.sequence, keyframe: item.keyframe, bytes: item.data.length });
+            for (let offset = 0; offset < item.data.length; offset += 65536) await stream.sendBytes(item.data.subarray(offset, offset + 65536));
+          }
+        } finally { subscription.close(); }
+      };
+      const allowed = () => authorized() && ownerAuthorized() && stream.open;
+      const { runtime, image } = this.context(machine);
+      const ctx = this.controllerCapabilityContext(machine, context, allowed);
+      const adapter = this.targetAdapters(runtime, image, runtime, { display: {
+        offered: (_ctx, operation) => operation === "live",
+        live: authority => serve(() => adapterAuthorized(authority)),
+      } }).display;
+      if (adapter?.descriptor(ctx).operations.includes("live")) await adapter.live!(ctx, { id }, stream);
+      else await serve(allowed);
     } catch {
       if (!channel && this.captureJournals.blocked) await this.reportCaptureFault();
       // A viewer holds no durable intent: a refused attach, a departed viewer or lost authority
@@ -1596,11 +1775,20 @@ export class HostRunner {
             const code = cause === 'open_rate' ? 'tunnel_open_rate' : 'tunnel_mapping_lost';
             try { await connection.sendControl({ type: 'error', code, message: WORKER_MESSAGES[code]!, outcome: 'unknown' }); } catch { /* The receipt will name the cause. */ }
           } });
-      try { endpoint = await network.open(machine, image, folder, { id, direction: intent.direction, devicePort: intent.devicePort }, live, socket => relay.accept(socket)); }
-      catch (error) { if (error instanceof TunnelMappingError) { mappingRemoved = error.mappingRemoved; reason = 'mapping_failed'; } throw error; }
-      // Sent only once the mapping is installed and verified: the holder's open completes on it.
-      await connection.sendControl({ type: 'tunnel', direction: intent.direction, devicePort: intent.devicePort });
-      await relay.run();
+      const serve = async (authorized: () => boolean) => {
+        try { endpoint = await network.open!(machine, image, folder, { id, direction: intent.direction, devicePort: intent.devicePort }, authorized, socket => relay.accept(socket)); }
+        catch (error) { if (error instanceof TunnelMappingError) { mappingRemoved = error.mappingRemoved; reason = "mapping_failed"; } throw error; }
+        // The holder completes its open only after the mapping is installed and verified.
+        await connection.sendControl({ type: "tunnel", direction: intent.direction, devicePort: intent.devicePort });
+        await relay.run();
+      };
+      const ctx = this.controllerCapabilityContext(machine, context, live);
+      const adapter = this.targetAdapters(runtime, image, runtime, { tunnels: {
+        offered: () => this.tunnelOffered(machineId, identifier(lease)),
+        tunnel: async authority => serve(() => adapterAuthorized(authority)),
+      } }).network;
+      if (adapter?.descriptor(ctx).operations.includes("tunnel")) await adapter.tunnel!(ctx, { id, ...intent }, connection);
+      else await serve(live);
     } catch (error) {
       const code = error instanceof ServiceError && ['capability_unsupported', 'tunnel_mapping_failed'].includes(error.code) ? error.code : 'session_incomplete';
       try { await channel?.sendControl({ type: 'error', code, message: WORKER_MESSAGES[code]!, outcome: 'unknown' }); } catch { /* A disconnected holder learns the outcome from the tunnel's receipt. */ }
@@ -1697,6 +1885,34 @@ export class HostRunner {
       }),
     };
   }
+  private displayBinding(runtime: Runtime, local: boolean): DisplaySessions {
+    return {
+      offered: (ctx, operation) => operation !== "view"
+        ? !local && !!this.adapters(runtime).display?.video(ctx.image, operation === "live")
+        : (
+        !!this.adapters(runtime).display?.mobileTarget(ctx.image, ctx.machine, this.offer.mobileDisplay) ||
+        ctx.image.mode === "desktop" && ctx.image.guestAccess === true &&
+          (ctx.image.os === "macos" ? !!runtime.guestHelperBinding : !!this.guest?.desktop)),
+      view: async (ctx, { id }, channel) => {
+        const backend = this.accessBackend(ctx.machine);
+        const mobile = this.adapters(runtime).display?.mobileTarget(ctx.image, ctx.machine, this.offer.mobileDisplay);
+        const boot = mobile ? mobileDisplayBoot(runtime, ctx.machine, ctx.image, ctx.folder) : null;
+        if (!boot && !backend.desktop) throw capabilityUnsupported();
+        const allowed = () => adapterAuthorized(ctx) && (!boot || sameMobileDisplayBoot(runtime, ctx.machine, ctx.image, ctx.folder, boot));
+        const endpoint = new DisplayEndpoint(local ? this.attachedDisplayControls() : this.displayControls!, identifier(ctx.machine.id),
+          () => {
+            if (!allowed()) throw new ServiceError("Display authorization ended.", 410);
+            return boot ? this.simulatorDisplays.connect(runtime, ctx.machine, ctx.image, ctx.folder, boot, allowed)
+              : backend.desktop!(ctx.machine, ctx.image, ctx.folder);
+          }, allowed, { viewer: id, epoch: () => boot });
+        const stop = () => endpoint.close();
+        ctx.signal.addEventListener("abort", stop, { once: true });
+        try { await endpoint.runDisplay(channel); }
+        finally { ctx.signal.removeEventListener("abort", stop); }
+      },
+    };
+  }
+
   /** Account display viewers relayed by a standalone dashboard through the controller. */
   private stepDisplay(): void {
     const queued = new Set((this.queues.display ?? []).map(job => `${String(job.id)}:${String(job.generation)}`));
@@ -1725,6 +1941,15 @@ export class HostRunner {
       const ready = await channel.receive(30);
       if (!ready || ready instanceof Uint8Array || ready.type !== 'ready' || ready.sessionId !== id || ready.generation !== generation || ready.capability !== 'display') return;
       const { runtime, image, folder } = this.context(machine), backend = this.accessBackend(machine);
+      if (!this.dependencies.providerFactory) {
+        const ctx = this.controllerCapabilityContext(machine, context, live);
+        const binding = this.displayBinding(runtime, false);
+        const adapter = this.targetAdapters(runtime, image, backend, { display: binding }).display;
+        if (adapter?.descriptor(ctx).operations.includes("view")) {
+          await adapter.view!(ctx, { id }, channel);
+          return;
+        }
+      }
       const mobile = this.adapters(runtime).display?.mobileTarget(image, machine, this.offer.mobileDisplay);
       const desktop = image.mode === 'desktop' ? backend.desktop : undefined;
       if (!mobile && !desktop) throw new ServiceError('This host has no adapter for the display session.', 409, { code: 'capability_unsupported' });
@@ -1811,10 +2036,12 @@ export class HostRunner {
       this.captureJournals.save('video', recordingId, { generation: job.generation, machineId, state: 'started' });
       const requireDispatch = this.captureDispatch;
       const dispatch = () => this.authorizeCaptureDispatch({ id: recordingId, generation }, live, requireDispatch);
-      await dispatch();
-      captureStarted = true;
-      const source = await video.openSource(machine, image, folder, options, live, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
-      await serveMobileVideo(recording, source, video.openEncoder, video.encoder, options, live,
+      const record = async (recording: SessionChannel, allowed: () => boolean) => {
+        if (!allowed()) throw new ServiceError("Video authorization ended before capture.", 410);
+        await dispatch();
+        captureStarted = true;
+        const source = await video.openSource(machine, image, folder, options, allowed, () => this.machineAuthorized(machineId) && sameAssignment(), dispatch);
+        await serveMobileVideo(recording, source, video.openEncoder, video.encoder, options, allowed,
         (positive, parts) => { cleaned = positive; hostCleaned = parts.encoder; },
         async () => {
           this.captureJournals.save('video', recordingId, { generation, machineId, state: 'finished', cleaned: true });
@@ -1830,6 +2057,14 @@ export class HostRunner {
           this.captureJournals.scan();
           this.captureJournals.requireReady();
         });
+      };
+      const ctx = this.controllerCapabilityContext(machine, context, live);
+      const adapter = this.targetAdapters(runtime, image, runtime, { display: {
+        offered: (_ctx, operation) => operation === "record",
+        record: (authority, _request, channel) => record(channel, () => adapterAuthorized(authority)),
+      } }).display;
+      if (adapter?.descriptor(ctx).operations.includes("record")) await adapter.record!(ctx, { id: recordingId, ...options }, recording);
+      else await record(recording, live);
       ackReceived = true;
       cleaned = true;
     } catch (error) {
@@ -2439,11 +2674,32 @@ export class HostRunner {
     this.health = { status: checks.some(check => check.status === "failed") ? "failed" : "passed", checkedAt: this.clock.wall(), checks };
     this.localMachines = new LocalMachines(this.localAdmission!, {
       prepare: (intent, owner) => this.prepareLocalMachine(intent, owner),
-      runtime: entry => {
+      runtime: (entry, lifecycle) => {
         const { runtime, image, folder } = this.context(entry.machine);
         const module = this.runtimeModules.get(runtime);
-        return { context: { machine: entry.machine, image, folder },
-          adapters: this.dependencies.localCapabilityAdapters?.(module!, entry.machine) ?? (module?.adapters ?? {}) as unknown as Partial<CapabilityAdapters>,
+        const machine = { ...entry.machine, ready: entry.observed === "running" };
+        const adapters = lifecycle && this.targetAdapters(runtime, image, this.accessBackend(machine), {
+          lifecycle, display: this.displayBinding(runtime, true),
+          ...(runtime.installArtifact && runtime.operate ? { artifacts: {
+            upload: uploadLocalArtifact,
+            installUploaded: async (ctx, { artifact }) => {
+              const operation = { id: ctx.operationId, action: "install-uploaded", arguments: { artifact }, expiresAt: this.clock.wall() + 1800 };
+              const allowed = () => adapterAuthorized(ctx);
+              const report = await runtime.operate!(ctx.machine, ctx.image, ctx.folder, operation, allowed, async () => {
+                const receipt = this.localMachines!.readyArtifact(entry, artifact);
+                const source = await localArtifactSource(ctx, receipt).catch((error: unknown) => { throw markNotStaged(error); });
+                try { return await runtime.installArtifact!(ctx.machine, ctx.image, ctx.folder, source, receipt.sha256, allowed); }
+                finally { await source.close(); }
+              });
+              if (report.state !== "succeeded") throw unknownOutcome("Native app installation requires inspection.");
+            },
+            ...(runtime.inspectInstall ? { "inspect-install": (ctx: AdapterContext, args: { operation: string; artifact: string }) =>
+              runtime.inspectInstall!(ctx.machine, ctx.image, args) } : {}),
+          } } : {}),
+        });
+        return { context: { machine, image, folder },
+          authorized: lifecycle => this.localCapabilityAuthority(entry, folder, lifecycle),
+          adapters: this.dependencies.localCapabilityAdapters?.(module!, entry.machine) ?? adapters ?? {},
           canDelete: typeof runtime.removeOwnedStorage === "function" && (runtime.canDeleteLocal?.(image) ?? true) };
       },
       gate: cleanup => {

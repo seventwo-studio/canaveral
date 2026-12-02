@@ -1,3 +1,4 @@
+import { persistedOffer } from "./machines.ts";
 import { coldFenced, requireNotCold } from "./cold-ledger.ts";
 import { rejectTargetOperation } from "./targets.ts";
 import { requireHostAdmission } from "./maintenance.ts";
@@ -43,7 +44,7 @@ function closeUnprovenDeviceOperations(db: DatabaseSync, now: number): void {
 }
 function receipt(row: OperationRow): OperationReceipt {
   return { id: row.id, machineId: row.machine, hostId: row.host, state: row.state, updatedAt: row.updated,
-    ...(row.result === null ? {} : { result: JSON.parse(row.result) as unknown }) };
+    ...(row.state === "queued" || row.result === null ? {} : { result: JSON.parse(row.result) as unknown }) };
 }
 interface ResolutionRow { id: string; operation: string; decision: string; inspection: string | null; reason: string; decided_by: string; created: number }
 function resolutionView(row: ResolutionRow) {
@@ -106,6 +107,12 @@ function resolveInstall(db: DatabaseSync, req: ControlRequest, operationId: stri
   db.prepare("INSERT INTO device_operation_resolutions VALUES (?,?,?,?,?,?,?)").run(id, op.id, decision, inspection, reason, decidedBy, now);
   return resolutionView(db.prepare("SELECT * FROM device_operation_resolutions WHERE id=?").get(id) as unknown as ResolutionRow);
 }
+function capabilityOffer(db: DatabaseSync, hostId: string) {
+  // Imported administrative ledgers may predate the optional host offer.
+  const row = db.prepare("SELECT * FROM hosts WHERE id=?").get(hostId);
+  return persistedOffer(row?.offer)?.capabilityAdapters;
+}
+
 function machine(db: DatabaseSync, id: string, principal: Principal): MachineRow {
   const row = db.prepare("SELECT m.*,h.seen,h.enabled FROM machines m JOIN hosts h ON h.id=m.host WHERE m.id=?").get(id) as unknown as MachineRow | undefined;
   if (!row || !owns(principal, row.owner)) throw new ServiceError("Unknown machine.", 404);
@@ -152,7 +159,9 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       const old = db.prepare("SELECT * FROM device_operations WHERE id=?").get(request.id) as unknown as OperationRow | undefined;
       if (old) {
         const original = machine(db, old.machine, principal);
-        if (req.targetRoute && old.machine === mid) rejectTargetOperation(object(JSON.parse(original.template)), request.action, false, request.arguments);
+        if (req.targetRoute && old.machine === mid && !unifiedDeviceOperation(old)) {
+          rejectTargetOperation(object(JSON.parse(original.template)), request.action, false, request.arguments);
+        }
         if (old.machine !== mid || canonical(JSON.parse(old.request)) !== canonical(request)) throw new ServiceError("Request identity already belongs to another device operation.");
         return { body: receipt(old) };
       }
@@ -162,7 +171,8 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       if (pendingBaselineSave(db, mid)) throw new ServiceError("This device's disk state is being saved as a baseline.", 409);
       requireHostAdmission(db, row.host);
       const image = object(JSON.parse(row.template));
-      if (req.targetRoute) rejectTargetOperation(image, request.action, false, request.arguments);
+      const adapters = req.targetRoute ? capabilityOffer(db, row.host) : undefined;
+      if (req.targetRoute) rejectTargetOperation(image, request.action, false, request.arguments, adapters);
       platformArguments(image, request);
       if (request.action === 'install-uploaded') validateUploadedArtifact(db, mid, request.arguments.artifact);
       if (request.action === 'inspect-install') validateInspectionTarget(db, mid, request.arguments);
@@ -170,7 +180,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       if (!row.enabled || row.desired !== "running" || row.observed !== "running" || now - row.seen >= 30) throw new ServiceError("Device must be running on an online host.");
       const count = db.prepare("SELECT count(*) AS n FROM device_operations WHERE host=? AND state='queued'").get(row.host)!.n as number;
       if (count >= 32) throw new ServiceError("Host device operation queue is full.", 429);
-      db.prepare("INSERT INTO device_operations(id,machine,host,request,state,result,updated,created) VALUES (?,?,?,?,'queued',NULL,?,?)").run(request.id, mid, row.host, JSON.stringify(request), now, now);
+      db.prepare("INSERT INTO device_operations(id,machine,host,request,state,result,updated,created) VALUES (?,?,?,?,'queued',?,?,?)").run(request.id, mid, row.host, JSON.stringify(request), req.targetRoute && adapters ? UNIFIED_QUEUE_RESULT : null, now, now);
       db.prepare("INSERT INTO control_device_pending VALUES (?)").run(request.id);
       return { body: receipt({ id: request.id, machine: mid, host: row.host, request: JSON.stringify(request), state: "queued", result: null, updated: now, created: now }) };
     });
@@ -199,12 +209,31 @@ export function reportDeviceOperations(db: DatabaseSync, hostId: string, reports
     if (!row || row.host !== hostId) throw new ServiceError("Cannot report another host's device operation.", 403);
     const report = object(value);
     if (Object.keys(report).some(key => !["state", "result"].includes(key)) || !TERMINAL.includes(report.state as OperationState)) throw new ServiceError("Invalid device operation report.", 400);
-    const encoded = jsonBytes(report.result ?? {}, MAX_RESULT).toString("utf8");
+    const encoded = deviceResultForStorage(row, report.result ?? {});
     if (TERMINAL.includes(row.state as OperationState)) continue;
     db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=?").run(report.state as string, encoded, now, id);
   }
 }
 function tableExists(db: DatabaseSync, name: string): boolean { return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined; }
+
+export const UNIFIED_QUEUE_RESULT = JSON.stringify({ provenance: "unified" });
+
+// Keep provenance for routes that require pinned Android adapters on replay.
+type ResultRow = Pick<OperationRow, "request" | "result" | "state">;
+// The suffix is JSON whitespace, so older readers still decode the original
+// result. Controller serialization cannot emit it from provider-supplied data.
+const settledUnifiedSuffix = "\n\t\n";
+
+export function unifiedDeviceOperation(row: ResultRow): boolean {
+  return row.state === "queued" ? row.result === UNIFIED_QUEUE_RESULT : row.result?.endsWith(settledUnifiedSuffix) === true;
+}
+
+export function deviceResultForStorage(row: ResultRow, value: unknown): string {
+  const encoded = jsonBytes(value, MAX_RESULT).toString("utf8");
+  const { action } = JSON.parse(row.request);
+  return row.result === UNIFIED_QUEUE_RESULT && (action === "list-files" || action === "push")
+    ? encoded + settledUnifiedSuffix : encoded;
+}
 
 /** Returns one FIFO action. The runner must honor expiresAt and its contact lease before starting. */
 export function assignedDeviceOperations(db: DatabaseSync, hostId: string, now: number): OperationAssignment[] {
@@ -212,11 +241,11 @@ export function assignedDeviceOperations(db: DatabaseSync, hostId: string, now: 
   refreshConsumerOperations(db, now);
   const rows = db.prepare("SELECT * FROM device_operations WHERE host=? AND state='queued' ORDER BY rowid").all(hostId) as unknown as OperationRow[];
   for (const row of rows) {
-    let leaseId: string | undefined, expiresAt = row.created + (JSON.parse(row.request).action === 'install-uploaded' ? 1800 : 120), scopedInvalid = false, scopedDispatched = false;
+    let leaseId: string | undefined, member: string | undefined, expiresAt = row.created + (JSON.parse(row.request).action === 'install-uploaded' ? 1800 : 120), scopedInvalid = false, scopedDispatched = false;
     if (tableExists(db, "consumer_operations")) {
-      const scoped = db.prepare("SELECT * FROM consumer_operations WHERE id=?").get(row.id) as { lease: string; credential: string; dispatched: number } | undefined;
+      const scoped = db.prepare("SELECT * FROM consumer_operations WHERE id=?").get(row.id) as { lease: string; member: string; credential: string; dispatched: number } | undefined;
       if (scoped) {
-        leaseId = scoped.lease; scopedDispatched = !!scoped.dispatched;
+        leaseId = scoped.lease; member = scoped.member; scopedDispatched = !!scoped.dispatched;
         const lease = tableExists(db, "leases") ? db.prepare("SELECT state,credential,expires FROM leases WHERE id=?").get(scoped.lease) as { state: string; credential: string; expires: number } | undefined : undefined;
         scopedInvalid = !lease || lease.state !== "ready" || lease.credential !== scoped.credential || now >= lease.expires;
         if (lease) expiresAt = Math.min(expiresAt, lease.expires);
@@ -226,13 +255,20 @@ export function assignedDeviceOperations(db: DatabaseSync, hostId: string, now: 
     if (now >= expiresAt || coldFenced(db, row.machine) || !target || target.host !== hostId || target.desired !== "running" || target.observed !== "running" || scopedInvalid) {
       const undispatched = !scopedDispatched && (leaseId !== undefined || !!db.prepare("SELECT 1 FROM control_device_pending WHERE id=?").get(row.id));
       const dispatched = !undispatched || !!db.prepare("SELECT 1 FROM control_device_dispatch WHERE id=?").get(row.id);
-      db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=?").run(dispatched ? "unknown" : "failed", JSON.stringify({ detail: "Device operation expired or authorization ended; inspect before issuing another effect." }), now, row.id);
+      db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=?").run(dispatched ? "unknown" : "failed", deviceResultForStorage(row, { detail: "Device operation expired or authorization ended; inspect before issuing another effect." }), now, row.id);
+      continue;
+    }
+    if (row.result === UNIFIED_QUEUE_RESULT && !capabilityOffer(db, hostId)) {
+      db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=?")
+        .run(db.prepare("SELECT 1 FROM control_device_dispatch WHERE id=?").get(row.id) ? "unknown" : "failed",
+          deviceResultForStorage(row, { code: "capability_unsupported" }), now, row.id);
       continue;
     }
     if (leaseId !== undefined) db.prepare("UPDATE consumer_operations SET dispatched=1 WHERE id=?").run(row.id);
     db.prepare("INSERT OR IGNORE INTO control_device_dispatch VALUES (?,?)").run(row.id, now);
     db.prepare("DELETE FROM control_device_pending WHERE id=?").run(row.id);
-    return [{ ...operationRequest(JSON.parse(row.request)), machineId: row.machine, expiresAt, ...(leaseId === undefined ? {} : { leaseId }) }];
+    return [{ ...operationRequest(JSON.parse(row.request)), machineId: row.machine, expiresAt, ...(leaseId === undefined ? {} : { leaseId }),
+      ...(row.result === UNIFIED_QUEUE_RESULT ? { capabilityDispatch: { provenance: "unified", ...(member === undefined ? {} : { member }) } } : {}) }];
   }
   return [];
 }

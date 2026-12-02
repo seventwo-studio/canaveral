@@ -47,8 +47,9 @@ test("uncertain installs pin only the owning target's artifact", t => {
   const db = new LocalAdmission(state, capacity);
   t.after(() => { db.close(); rmSync(state, { recursive: true, force: true }); });
   const target = "machine:" + randomUUID(), artifact = randomUUID();
-  const { receipt } = db.admitOperation("owner", { id: randomUUID(), target, capability: "apps", operation: "install", body: { artifact } });
-  db.settleOperation(receipt, "unknown", {});
+  const receipts = db.operationReceipts("owner", target);
+  const { receipt } = receipts.admit({ id: randomUUID(), target, capability: "apps", operation: "install", body: { artifact } });
+  receipts.settle(receipt.id, "unknown", { code: "helper_cancellation_uncertain" });
   assert.equal(db.hasUncertainInstall(target, artifact, "owner"), true);
   assert.equal(db.hasUncertainInstall(target, artifact, "other"), false);
 });

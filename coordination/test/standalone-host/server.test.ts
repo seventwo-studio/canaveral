@@ -128,7 +128,12 @@ test("local WebSocket revocation closes an idle stream while its adapter is awai
     providerFactory: () => ({ kind: "libvirt", check: async () => {}, reconcile: async m => ({ state: m.desired }) }),
     localCapabilityAdapters: () => ({ terminal: {
       descriptor: () => ({ version: 1, ready: true, operations: ["open"], limits: {} }),
-      async open(context) { adapterSignal = context.signal; adapterEntered(); await blocked; },
+      async open(context, _request, channel) {
+        adapterSignal = context.signal;
+        assert.equal(await channel.receive(0.02), null);
+        adapterEntered();
+        await blocked;
+      },
     } }),
   });
   t.after(async () => { endAdapter(); await runner.close(); f.dispose(); });

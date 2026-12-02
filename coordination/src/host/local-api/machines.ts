@@ -1,3 +1,5 @@
+import { dispatchCapability } from "../modules/adapters/queued-dispatch.ts";
+import type { LifecycleAuthority } from "../modules/adapters/lifecycle/index.ts";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { IncomingMessage } from "node:http";
@@ -32,11 +34,12 @@ export interface LocalMachineRuntime {
   context: Omit<AdapterContext, "authorized" | "signal">;
   adapters: Partial<CapabilityAdapters>;
   canDelete: boolean;
+  authorized?(lifecycle: boolean): boolean;
 }
 
 export interface LocalMachineBackend {
   prepare(intent: RecordValue, owner: string): RecordValue;
-  runtime(entry: LocalMachine): LocalMachineRuntime;
+  runtime(entry: LocalMachine, lifecycle?: LifecycleAuthority): LocalMachineRuntime;
   gate(cleanup?: boolean): void;
   lifecycle(entry: LocalMachine, action: LifecycleAction, context: AdapterContext): Promise<"running" | "stopped" | "starting" | "stopping" | "deleted">;
   observe?(entry: LocalMachine, context: AdapterContext): Promise<"running" | "stopped" | undefined>;
@@ -64,6 +67,12 @@ export class LocalMachines {
   constructor(private readonly ledger: LocalAdmission, private readonly backend: LocalMachineBackend) {
     this.artifacts = new LocalArtifacts(ledger);
     this.transfers = new LocalStepTransfers(ledger);
+  }
+
+  readyArtifact(entry: LocalMachine, id: string) {
+    const target = formatTarget({ kind: "machine", machineId: entry.publicId });
+    this.artifacts.requireReady(id, target, entry.owner);
+    return this.artifacts.read(id, target, entry.owner);
   }
 
   async close(): Promise<void> {
@@ -98,8 +107,28 @@ export class LocalMachines {
   }
 
   private context(entry: LocalMachine, auth: Authority, scope: Scope, signal: AbortSignal): AdapterContext {
-    return { ...this.backend.runtime(entry).context, signal,
-      authorized: () => !this.closing && !signal.aborted && auth.authorized(scope) && !!this.ledger.read(entry.publicId, entry.owner) };
+    const runtime = this.backend.runtime(entry);
+    return { ...runtime.context, signal,
+      authorized: () => !this.closing && !signal.aborted && auth.authorized(scope) &&
+        !!this.ledger.read(entry.publicId, entry.owner) && (runtime.authorized?.(scope === "host:write") ?? true) };
+  }
+
+  private targetRuntime(entry: LocalMachine): LocalMachineRuntime {
+    const current = () => this.ledger.read(entry.publicId, entry.owner);
+    const apply = async (ctx: AdapterContext, action: LifecycleAction) => {
+      const owned = current();
+      if (!owned || !ctx.authorized()) throw uncertain();
+      await this.performLifecycle(owned, action, ctx);
+    };
+    return this.backend.runtime(entry, {
+      ready: () => true,
+      supports: (_ctx, operation) => operation === "delete" && this.backend.runtime(entry).canDelete,
+      desired: (ctx, state) => apply(ctx, state === "running" ? "start" : "stop"),
+      request: async (ctx, operation) => {
+        if (operation !== "delete") throw capabilityUnsupported();
+        await apply(ctx, "delete");
+      },
+    });
   }
 
   private machine(id: string, auth: Authority, scope: Scope): LocalMachine {
@@ -116,7 +145,7 @@ export class LocalMachines {
       if (!adapter) continue;
       const descriptor = adapter.descriptor(ctx);
       // Stage 3 bindings have only operation names. Advertise only Stage 4 descriptors.
-      if (descriptor.version !== 1) continue;
+      if (descriptor.version !== 1 || !descriptor.operations.length) continue;
       capabilities[name] = validateCapabilityDescriptor(name, descriptor);
     }
     const lifecycle = capabilities.lifecycle ? object(capabilities.lifecycle) : {};
@@ -221,7 +250,7 @@ export class LocalMachines {
       if (!receipt) throw notFound();
       return { body: receipt };
     }
-    const runtime = this.backend.runtime(entry), context = this.context(entry, auth, scope, signal);
+    const runtime = this.targetRuntime(entry), context = this.context(entry, auth, scope, signal);
     const descriptor = this.descriptor(entry, runtime, context);
     if (method === "GET" && operation === "capabilities" && !rest.length) return { body: descriptor };
     const [verb, id, action, ...extra] = rest;
@@ -319,8 +348,15 @@ export class LocalMachines {
       supports(verb);
       exact(body, []);
       this.backend.gate(verb !== "start");
-      const updated = await this.performLifecycle(current, verb as LifecycleAction, currentContext);
-      return { body: machineView(updated) };
+      const lifecycle = runtime.adapters.lifecycle;
+      const action = verb as LifecycleAction;
+      if (lifecycle?.descriptor(currentContext).operations.includes(action)) {
+        await adapterMethod(lifecycle, action)(currentContext);
+        const updated = action === "delete" ? this.ledger.retiredLocal(entry.id) : this.ledger.read(entry.publicId, entry.owner);
+        if (!updated) throw uncertain();
+        return { body: machineView(updated) };
+      }
+      return { body: machineView(await this.performLifecycle(current, action, currentContext)) };
     }
     if (capability === "lifecycle" && verb === "power-off" && runtime.adapters.lifecycle) {
       supports(verb);
@@ -362,40 +398,44 @@ export class LocalMachines {
         if (current.machine.localCustody !== "unknown") throw uncertain();
       }
     }
-    const { created, receipt } = this.ledger.admitOperation(entry.owner, intent);
-    if (!created) return { body: receipt };
-    let dispatched = false;
-    this.running.add(entry.id);
+    const receipts = this.ledger.operationReceipts(entry.owner, targetName);
+    let dispatched = false, running = false;
     try {
-      if (!currentContext.authorized()) throw new ServiceError("Host-local authorization ended before dispatch.", 401);
-      if (custody) this.ledger.update({ ...current, machine: { ...current.machine, localCustody: "unknown" } });
-      dispatched = true;
-      const result = await call(currentContext);
-      if (!currentContext.authorized()) throw uncertain();
-      if (custody) {
-        const machine = { ...current.machine };
-        if (verb === "park" || verb === "restore-abort") machine.localCustody = "parked";
-        else if (verb === "abandon") machine.localCustody = "unknown";
-        else delete machine.localCustody;
-        const released = verb === "delete-parked";
-        this.ledger.update({ ...current, machine, observed: released ? "deleted" : current.observed });
-      }
-      if (family === "commands/run") {
-        const command = object(result);
-        if (command.terminationConfirmed !== true || command.exitCode === null) {
-          return { body: this.ledger.settleOperation(receipt, "unknown", { ...command, code: "helper_cancellation_uncertain" }) };
+      const result = await dispatchCapability(currentContext, contract.operations, intent, receipts, async ctx => {
+        this.running.add(entry.id); running = true;
+        if (custody) this.ledger.update({ ...current, machine: { ...current.machine, localCustody: "unknown" } });
+        dispatched = true;
+        const result = await call(ctx);
+        if (!ctx.authorized()) throw uncertain();
+        if (custody) {
+          const machine = { ...current.machine };
+          if (verb === "park" || verb === "restore-abort") machine.localCustody = "parked";
+          else if (verb === "abandon") machine.localCustody = "unknown";
+          else delete machine.localCustody;
+          const released = verb === "delete-parked";
+          this.ledger.update({ ...current, machine, observed: released ? "deleted" : current.observed });
         }
-        if (command.exitCode !== 0 || command.signal !== null || command.timedOut === true) {
-          return { body: this.ledger.settleOperation(receipt, "failed", { ...command, code: "conflict" }) };
+        return result;
+      }, (result, failure) => {
+        if (failure) {
+          const { error } = failure;
+          const known = error instanceof ServiceError && error.outcome !== "unknown" &&
+            (!dispatched || readOperations.has(family) || error.code === "capability_unsupported");
+          return { state: known ? "failed" : "unknown", result: { code: known ? error.code : "helper_cancellation_uncertain" } };
         }
-      }
-      return { body: this.ledger.settleOperation(receipt, "succeeded", result) };
-    } catch (error) {
-      const known = error instanceof ServiceError && error.outcome !== "unknown" &&
-        (!dispatched || readOperations.has(family) || error.code === "capability_unsupported");
-      return { body: this.ledger.settleOperation(receipt, known ? "failed" : "unknown",
-        { code: known ? error.code : "helper_cancellation_uncertain" }) };
-    } finally { this.running.delete(entry.id); }
+        if (family === "commands/run") {
+          const command = object(result);
+          if (command.terminationConfirmed !== true || command.exitCode === null) {
+            return { state: "unknown", result: { ...command, code: "helper_cancellation_uncertain" } };
+          }
+          if (command.exitCode !== 0 || command.signal !== null || command.timedOut === true) {
+            return { state: "failed", result: { ...command, code: "conflict" } };
+          }
+        }
+        return { state: "succeeded", result: result ?? {} };
+      });
+      return { body: result.receipt };
+    } finally { if (running) this.running.delete(entry.id); }
   }
 
   private viewSession(entry: LocalMachine, target: string, family: string, id: string, close = false): RecordValue {

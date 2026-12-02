@@ -15,7 +15,7 @@ export function androidNetwork(provider: Pick<AndroidProvider, "config"> & Parti
   const descriptor: NetworkAdapter["descriptor"] = ctx => ({
     version: 1, ready: ctx.machine.ready === true,
     operations: mobileTarget("android", ctx) && ctx.machine.lease && provider.config.leaseTunnelProtocol === 1 && sessions.offered(ctx)
-      ? [...(sessions.tunnel && typeof provider.openTunnel === "function" ? ["tunnel" as const] : []), ...(sessions.list ? ["list" as const] : [])] : [],
+      ? [...(typeof provider.openTunnel === "function" ? ["tunnel" as const] : []), ...(sessions.list ? ["list" as const] : [])] : [],
     limits: { devicePort: 65535, idleSeconds: 3600 },
   });
   return {
@@ -25,7 +25,8 @@ export function androidNetwork(provider: Pick<AndroidProvider, "config"> & Parti
       requireAuthority(ctx);
       const intent = tunnelIntent(request.direction, request.devicePort, request.idleSeconds);
       if (!intent) throw new ServiceError("Invalid lease tunnel intent.", 400);
-      await sessions.tunnel!(ctx, { id: uuid(request.id), ...intent }, channel);
+      if (!sessions.tunnel) throw capabilityUnsupported();
+      await sessions.tunnel(ctx, { id: uuid(request.id), ...intent }, channel);
     },
     async list(ctx) {
       if (!descriptor(ctx).operations.includes("list")) throw capabilityUnsupported();

@@ -389,12 +389,11 @@ the Linux guest service (`atomicUpload()` through a pinned parent) and
 | `transferChunkBytes` | 64 KiB per stream message or step (`MAX_BINARY_BYTES`, `WIRE_CHUNK`) | `protocol/session-protocol.ts`, `linux-transfers.ts` |
 | `transferBytes` | No product cap; any safe integer, subject to storage | `transferSize()`, `transferLength()` |
 
-On the new routes entries are sorted by name (bytewise) before the cap is
-applied. The iOS adapter already does this. The macOS helper sorts but applies
-the cap first (`VirtualMachines/Sources/CanaveralVMCore/GuestFiles.swift`), so
-its adapter needs work before it passes the files conformance suite on a
-directory larger than the cap. Old routes keep their current order, including
-Android's shell glob order.
+On the new routes entries are sorted by name (bytewise). For directories over
+2,000 entries, macOS truncates before sorting until the Swift helper is updated.
+The adapter sorts the returned entries and preserves the helper's truncation
+flag. Other bound adapters sort before the cap. Old routes keep their current
+order, including Android's shell glob order.
 
 ### Transfers
 
@@ -425,7 +424,7 @@ neither is ever repeated under a new UUID.
 
 | Existing surface | Runtime | New operation | What the adapter normalizes |
 | --- | --- | --- | --- |
-| `POST /v1/machines/{id}/operations` `list-files` | iOS, Linux guest, macOS guest; Android once a pinned adapter exists | `files/list` | macOS reports metadata and symlinks; the old Android operation keeps its unpinned, unsorted listing |
+| `POST /v1/machines/{id}/operations` `list-files` | iOS, Linux guest, macOS guest; Android once a pinned adapter exists | `files/list` | macOS returns bounded names and kinds, including symlinks. The legacy macOS reply retains its metadata and the legacy Android reply retains its unpinned ordering |
 | `POST /v1/leases/{id}/operations` `list-files` | Same, generic lease ledger | `files/list` on `lease:` | Member moves from the body into the target |
 | `push` (machine or lease operation) | iOS, Linux guest; Android once a pinned adapter exists | `files/write` | New result is `{bytes, sha256, durable}`; the old operation keeps its result (Linux guest `{written, durable}`, iOS and Android `output` text) and Android's `adb push` publication |
 | `pull` (machine or lease operation) | iOS, Linux guest; Android once a pinned adapter exists | `files/read` | New result gains `bytes` and `sha256`; the old operation keeps `{data, mediaType}` |
@@ -928,6 +927,25 @@ requests:
 Each PR adds the unified routes and SDK calls for its capabilities, turns the
 old routes into aliases with deprecation headers, and lists its wire and
 export changes in its description.
+
+## Wire changes
+
+The host heartbeat offer can carry `capabilityAdapters`, a bounded array
+keyed by installed template ID, revision and architecture. Each entry describes
+the machine surface and can separately describe an explicitly offered lease
+template. Claims do not convey target identity, permission or readiness.
+The controller intersects host-side operations with its own template and
+admission rules. Android pinned listing requires a positive helper binding.
+
+Heartbeat device jobs may carry `capabilityDispatch` containing
+`provenance: "unified"` and, for lease jobs, the admitted member. Absent or
+legacy provenance keeps legacy execution. Admission stores the unified marker
+in the existing free-form result column while the operation is queued. Public
+queued receipts omit that metadata. Settled pinned file operations retain
+provenance alongside the stored result so an identical unified replay can be
+distinguished from legacy work. Drain these jobs before rolling back the controller binary. Older controllers ignore
+unknown offer fields and older hosts omit the offer, preserving legacy
+descriptors and dispatch.
 
 ## Compatibility
 

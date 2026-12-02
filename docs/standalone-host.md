@@ -205,6 +205,7 @@ An interrupted image upload releases its hold only after scratch cleanup is dura
 | Host-local API (routes above), served by `canaverald` | New surface | 0.10.0 at the earliest, behind explicit selection |
 | `canaverald --standalone` and `canaverald local-api credential ...` | New CLI | Same |
 | Heartbeat `localReservation` | Additive field; older controllers ignore it | Same |
+| Heartbeat offer `capabilityAdapters` and device-job `capabilityDispatch` | Additive internal host transport for opted-in dispatch and descriptor narrowing, detailed in [capability contracts](capability-contracts.md#wire-changes) | Same |
 
 The local API reuses the [capability contracts](capability-contracts.md); it
 introduces no second shape for any capability. New error codes, if any are

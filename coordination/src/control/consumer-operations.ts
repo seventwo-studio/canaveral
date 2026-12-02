@@ -5,9 +5,9 @@ import { object, ServiceError } from "../errors.ts";
 import type { SqliteStore } from "../sqlite.ts";
 import type { ControlModule, ControlOptions } from "./contracts.ts";
 import { operationRequest } from "../protocol/device-operations.ts";
-import { initializeDevices } from "./devices.ts";
+import { deviceResultForStorage, initializeDevices, unifiedDeviceOperation, UNIFIED_QUEUE_RESULT } from "./devices.ts";
 import { validateUploadedArtifact } from "./app-artifacts.ts";
-import { machineIdentifier } from "./machines.ts";
+import { machineIdentifier, persistedOffer } from "./machines.ts";
 import { ACTIVE, capabilities, legacyMachineReady, legacySessionLease, legacyTable, refreshLegacyLeases, sameJson, utc } from "./leases.ts";
 
 interface Row {
@@ -45,7 +45,7 @@ function row(db: DatabaseSync, id: string): Row | undefined {
 }
 function view(value: Row) {
   return { id: value.id, leaseId: value.lease, member: value.member, state: value.state, updatedAt: utc(value.updated),
-    ...(value.result === null ? {} : { result: JSON.parse(value.result) as unknown }) };
+    ...(value.state === "queued" || value.result === null ? {} : { result: JSON.parse(value.result) as unknown }) };
 }
 /** Closes invalid intents before dispatch/receipts. Dispatched effects without a receipt remain uncertain. */
 export function refreshConsumerOperations(db: DatabaseSync, now: number, leaseId?: string): void {
@@ -59,7 +59,7 @@ export function refreshConsumerOperations(db: DatabaseSync, now: number, leaseId
       db.prepare("SELECT 1 FROM consumers WHERE id=? AND revoked=0").get(lease.consumer!);
     if (!valid) {
       db.prepare("UPDATE device_operations SET state=?,result=?,updated=? WHERE id=? AND state='queued'")
-        .run(op.dispatched ? "unknown" : "failed", JSON.stringify({ detail: "Operation authorization ended before a completed receipt. Inspect before issuing another effect." }), now, op.id);
+        .run(op.dispatched ? "unknown" : "failed", deviceResultForStorage(op, { detail: "Operation authorization ended before a completed receipt. Inspect before issuing another effect." }), now, op.id);
     }
   }
 }
@@ -89,7 +89,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
         const old = row(db, request.id);
         if (!old || old.lease !== lease.id) throw new ServiceError("Unknown operation.", 404);
         if (old.member !== input.member || !sameJson(JSON.parse(old.request), request)) throw new ServiceError("Operation identity belongs to another request.", 409);
-        if (req.targetRoute) {
+        if (req.targetRoute && !unifiedDeviceOperation(old)) {
           const image = db.prepare("SELECT template FROM machines WHERE id=?").get(old.machine);
           if (!image) throw new ServiceError("Unknown environment member.", 404);
           rejectTargetOperation(object(JSON.parse(String(image.template))), request.action, true, request.arguments);
@@ -102,7 +102,8 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       if (!machine) throw new ServiceError("Unknown environment member.", 404);
       requireHostAdmission(db, String(machine.host));
       const image = object(JSON.parse(String(machine.template))), cap = actionCapability(request.action, image);
-      if (req.targetRoute) rejectTargetOperation(image, request.action, true, request.arguments);
+      const adapters = persistedOffer(machine.host_offer)?.capabilityAdapters;
+      if (req.targetRoute) rejectTargetOperation(image, request.action, true, request.arguments, adapters);
       if (!cap || !capabilities(image)[cap as keyof ReturnType<typeof capabilities>]) throw new ServiceError("Requested operation capability is unsupported.", 409, { code: "capability_unsupported" });
       // These inputs need a mobile device. Their capabilities still gate each action.
       if (DEVICE_ONLY.has(request.action) && image.os !== "android" && image.os !== "ios") throw new ServiceError("Requested operation capability is unsupported.", 409, { code: "capability_unsupported" });
@@ -113,7 +114,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       if (request.action === "install-uploaded") validateUploadedArtifact(db, String(machine.id), request.arguments.artifact, lease.id);
       if (Number(db.prepare("SELECT count(*) AS n FROM device_operations WHERE host=? AND state='queued'").get(machine.host!)!.n) >= 32) throw new ServiceError("Host device operation queue is full.", 429);
       const now = store.clock();
-      db.prepare("INSERT INTO device_operations VALUES (?,?,?,?,'queued',NULL,?,?)").run(request.id, machine.id!, machine.host!, JSON.stringify(request), now, now);
+      db.prepare("INSERT INTO device_operations VALUES (?,?,?,?,'queued',?,?,?)").run(request.id, machine.id!, machine.host!, JSON.stringify(request), req.targetRoute && adapters ? UNIFIED_QUEUE_RESULT : null, now, now);
       db.prepare("INSERT INTO consumer_operations VALUES (?,?,?,?,0)").run(request.id, lease.id, input.member, lease.credential);
       return { status: 201, body: view(row(db, request.id)!) };
     });

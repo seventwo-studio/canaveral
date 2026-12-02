@@ -1,3 +1,4 @@
+import { capabilityAction, offeredCapabilities, type CapabilityOffer } from "../protocol/capabilities/host-offer.ts";
 import { ServiceError } from "../errors.ts";
 import { capabilityUnsupported } from "../protocol/capabilities/errors.ts";
 import { parseTarget } from "../protocol/capabilities/target.ts";
@@ -138,14 +139,20 @@ export function translateTarget(parsed: TargetPath, method: string, body: Record
   return use(original);
 }
 
-export function rejectTargetOperation(image: Record<string, unknown>, action: string, lease: boolean, args: Record<string, unknown>): void {
+export function rejectTargetOperation(image: Record<string, unknown>, action: string, lease: boolean, args: Record<string, unknown>, offers?: CapabilityOffer[]): void {
   const { os, mode, guestAccess } = image;
   const mobile = os === "android" || os === "ios";
   const graphicalGuest = guestAccess === true && mode !== "headless";
+  const offered = offeredCapabilities(offers, image, lease);
+  const operation = capabilityAction(action);
+  if (offered && (!operation || !(offered[operation[0]]?.operations as readonly string[] | undefined)?.includes(operation[1]))) {
+    throw capabilityUnsupported();
+  }
   const unsupported = (() => {
     switch (action) {
-      case "list-files": return os !== "ios" && !(guestAccess === true && (os === "linux" || os === "macos"));
-      case "pull": case "push": return os !== "ios" && !(guestAccess === true && os === "linux");
+      case "list-files": return os !== "ios" && !(guestAccess === true && (os === "linux" || os === "macos")) && !(os === "android" && offered?.files?.paths === "absolute");
+      case "pull": return os !== "ios" && !(guestAccess === true && os === "linux");
+      case "push": return os !== "ios" && !(guestAccess === true && os === "linux") && !(os === "android" && offered?.files?.paths === "absolute");
       case "shell": return os !== "android";
       case "tap": case "swipe": case "text": case "key": case "rotate": case "location": case "hierarchy": return !mobile;
       case "screenshot": case "accessibility-action": return !mobile && !(graphicalGuest && os === "linux");

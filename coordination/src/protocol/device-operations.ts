@@ -6,7 +6,7 @@ export const MAX_RESULT = 6 * 1048576;
 export const TERMINAL = ["succeeded", "failed", "unknown"] as const;
 export type OperationState = typeof TERMINAL[number];
 export interface OperationRequest { id: string; action: string; arguments: Record<string, unknown> }
-export interface OperationAssignment extends OperationRequest { machineId: string; expiresAt: number; leaseId?: string }
+export interface OperationAssignment extends OperationRequest { machineId: string; expiresAt: number; leaseId?: string; capabilityDispatch?: { provenance: "unified"; member?: string } }
 export interface OperationReport { state: OperationState; result: unknown }
 export interface OperationReceipt { id: string; machineId: string; hostId: string; state: string; updatedAt: number; result?: unknown }
 
