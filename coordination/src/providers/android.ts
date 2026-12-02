@@ -91,7 +91,8 @@ export class AndroidProvider extends MobileProvider {
   }
   async adb(serial: string, args: readonly string[], options: Partial<RunOptions> = {}): Promise<string> { return this.runText([this.tool("adb"), "-s", serial, ...args], options); }
   async adbBytes(serial: string, args: readonly string[]): Promise<Buffer> { return this.run([this.tool("adb"), "-s", serial, ...args]); }
-  async check(): Promise<unknown> {
+  /** Shared read-only preflight for inventory and ADB startup. */
+  checkPrerequisites(): void {
     if (!["darwin", "linux"].includes(String(this.config.hostPlatform ?? process.platform))) throw new ServiceError("Android requires native macOS or Linux.");
     const images = this.checkTemplates("android");
     for (const name of ["adb", "emulator", "avdmanager"] as const) if (!fs.statSync(this.tool(name)).isFile()) throw new ServiceError("Install Android SDK tools before offering devices.");
@@ -101,6 +102,9 @@ export class AndroidProvider extends MobileProvider {
       if (this.config.transferHelperManifest != null) loadHelper(this.config, image);
     }
     if (this.config.leaseTunnelProtocol !== undefined) { const problem = tunnelStorageProblem(text(this.config.storage, "storage")); if (problem) throw new ServiceError(problem, 400); }
+  }
+  async check(): Promise<unknown> {
+    this.checkPrerequisites();
     await this.run([this.tool("adb"), "start-server"]);
     return { ready: true, nativeAcceptance: false, androidUploadHelper: this.config.transferHelperManifest != null };
   }
@@ -967,12 +971,15 @@ export class AndroidProvider extends MobileProvider {
     if (this.config.transferHelperManifest == null) unsupported("Android durable uploads require a configured native transfer helper.");
     loadHelper(this.config, image);
   }
-  async streamUpload(machine: RecordValue, image: RecordValue, folder: string, destination: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized): Promise<RecordValue> {
+  async streamUpload(machine: RecordValue, image: RecordValue, folder: string, destination: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized, pinnedOnly = false): Promise<RecordValue> {
     this.executionAllowed(machine);
     guestPath(destination, app); integer(size, "transfer length", 0, Number.MAX_SAFE_INTEGER); await authorized(check);
     if (!this.transport?.pipe) unsupported("Android transfer pipe adapter is not configured.");
     // Consumer callers must use requireDurableUpload before accepting any bytes.
-    if (this.config.transferHelperManifest == null) return this.legacyUpload(machine, image, destination, reader, size, check);
+    if (this.config.transferHelperManifest == null) {
+      if (pinnedOnly) unsupported("Android durable uploads require a configured native transfer helper.");
+      return this.legacyUpload(machine, image, destination, reader, size, check);
+    }
     const helper = loadHelper(this.config, image); await authorized(check);
     const storage = this.storage(machine, image), serial = await this.endpoint(machine, storage, check);
     if (!serial) throw new ServiceError("Android device is not connected.");

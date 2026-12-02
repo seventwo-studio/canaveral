@@ -16,8 +16,9 @@ const screenshot = { data: png, mediaType: "image/png", width: 1, height: 1 };
 const channel = { async receive() { return null; }, async sendBytes() {}, async sendControl() {}, close() {} };
 const imageFor = (os: string) => ({ os, mode: ["android", "ios"].includes(os) ? "device" : "desktop", guestAccess: true });
 
-for (const os of ["android", "ios", "linux", "macos"] as const) {
-  displayConformance(os, () => {
+for (const runtime of ["android", "ios", "linux", "macos", "libvirt"] as const) {
+  const os = runtime === "libvirt" ? "linux" : runtime;
+  displayConformance(runtime, () => {
     const fixture = queuedFixture("display", { id: identity, ready: true }, imageFor(os));
     const key = { side: "host", message: { type: "error", code: "session_incomplete", message: "fixture", outcome: "unknown" } } as const;
     const brokers = { view: fixtureStream("display", "display", key), live: fixtureStream("display", "live", key),
@@ -50,7 +51,7 @@ for (const os of ["android", "ios", "linux", "macos"] as const) {
     };
   });
 
-  accessibilityConformance(os, () => {
+  accessibilityConformance(runtime, () => {
     const fixture = queuedFixture("accessibility", { id: identity, ready: true }, imageFor(os));
     const empty: AccessibilitySnapshot = { snapshotId: identity, capturedAt: 0, source: "fixture", coordinateSpace: "screen-points",
       nodes: [], truncated: false, coverage: "fixture" };

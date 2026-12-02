@@ -1,3 +1,5 @@
+import type { Authorization, StreamAttachment } from "./protocol/stream-attachment.ts";
+export type { Authorization, StreamAttachment } from "./protocol/stream-attachment.ts";
 import { DashboardPreviews, type PreviewConfig } from './dashboard-previews.ts';
 import { controllerPreviewReader, PrivatePreviewGateway } from "./private-preview.ts";
 /** Stateless browser gateway. Credentials and native transports never live in assets. */
@@ -40,7 +42,7 @@ const UUID = "[a-f0-9-]{36}";
 const maintenanceStatusPath = new RegExp(`^/v1/hosts/${UUID}/maintenance$`);
 const maintenanceResumePath = new RegExp(`^/v1/hosts/${UUID}/maintenance/${UUID}/resume$`);
 type Awaitable<T> = T | Promise<T>;
-export type Authorization = () => Promise<boolean>;
+
 export interface DownloadSource {
   size: number;
   read(size: number): Awaitable<Uint8Array>;
@@ -54,14 +56,6 @@ export interface UploadRequest {
 export interface ImageImportRequest {
   hostId: string; metadata: Record<string, unknown>; size: number;
   reader: AuthorizedReader; authorized: Authorization;
-}
-/** Native WebSocket adapters own protocol framing and must fence every received message
- * and every write with authorized(), including after blocking I/O; a message is fenced
- * once complete, before it is acted on. The gateway also cancels idle
- * transports on revocation. No native adapter is installed by default. */
-export interface StreamAttachment {
-  machineId: string; sessionId: string | undefined; request: IncomingMessage;
-  socket: Duplex; head: Buffer; authorized: Authorization; signal: AbortSignal;
 }
 export interface DashboardConnectors {
   upload?: { check(machineId: string): Awaitable<boolean>; write(request: UploadRequest): Awaitable<unknown> };

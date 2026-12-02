@@ -2,7 +2,8 @@ import { ServiceError } from "../../../errors.ts";
 import type { AdapterContext } from "../../../protocol/capabilities/adapters.ts";
 
 export function authorized(ctx: AdapterContext): boolean {
-  return !ctx.signal.aborted && ctx.authorized() === true;
+  try { return !ctx.signal.aborted && ctx.authorized() === true; }
+  catch { return false; }
 }
 
 export function requireAuthority(ctx: AdapterContext): void {

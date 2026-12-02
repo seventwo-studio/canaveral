@@ -7,7 +7,7 @@ import { atomicUpload, decodeData, guestPath, jsonBytes, transferSize, uuid } fr
 import type { ByteReader, PinnedDirectory, VerifiedDownload } from "../protocol/transfers.ts";
 import { operationRequest } from "../protocol/device-operations.ts";
 import type { SessionChannel, SessionMessage } from "../protocol/session-protocol.ts";
-import type { StreamAttachment } from "../dashboard.ts";
+import type { StreamAttachment } from "../protocol/stream-attachment.ts";
 import type { DisplayConnection } from "./display.ts";
 
 export interface GuestServerServices {
