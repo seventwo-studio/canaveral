@@ -35,7 +35,7 @@ import { uuid } from '../protocol/transfers.ts';
 import { TUNNEL_ATTACH_SECONDS, TUNNEL_CONNECTIONS, TUNNEL_END_REASONS, TUNNEL_IDENTITIES_PER_HOUR, TUNNEL_RESIDUE_PER_LEASE, TUNNEL_WINDOW_BYTES, TUNNELS_PER_HOST, TUNNELS_PER_LEASE_MAX, tunnelIntent } from '../tunnel-relay.ts';
 
 export type TunnelCommand =
-  | { type: 'tunnels.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
+  | { type: 'tunnels.attach'; targetRoute?: import("./targets.ts").TargetRoute; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
   | { type: 'tunnels.authorized'; sessionId: string; generation: string; ready?: boolean }
   | { type: 'tunnels.disconnect'; sessionId: string; generation: string };
 type Row = { id: string; lease: string; member: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null;
@@ -148,6 +148,7 @@ export class LeaseTunnels implements ControlModule {
         db.prepare('UPDATE lease_tunnels SET host_attached=1,host_credential=?,state=? WHERE id=?').run(machineDigest(command.token), r.consumer_attached ? 'ready' : 'attaching', r.id);
       } else {
         if (uuid(command.ownerId) !== r.lease || leaseDigest(command.token) !== r.credential || r.consumer_attached) return refuse(403);
+        if (command.targetRoute?.target.kind === "lease" && r.member !== command.targetRoute.target.member) return refuse(404);
         db.prepare('UPDATE lease_tunnels SET consumer_attached=1,state=? WHERE id=?').run(r.host_attached ? 'ready' : 'attaching', r.id);
       }
       const attached = this.row(db, r.id);
@@ -168,10 +169,10 @@ export class LeaseTunnels implements ControlModule {
       this.refresh(db);
       const owner = legacySessionLease(db, leaseId, req.token);
       // The newest 256 identities, oldest first.
-      if (p.length === 4 && req.method === 'GET') return { body: { tunnels: (db.prepare('SELECT * FROM lease_tunnels WHERE lease=? ORDER BY created DESC,id DESC LIMIT 256').all(owner.id) as unknown as Row[]).reverse().map(r => this.view(db, r)) } };
+      if (p.length === 4 && req.method === 'GET') return { body: { tunnels: (db.prepare('SELECT * FROM lease_tunnels WHERE lease=? ORDER BY created DESC,id DESC LIMIT 256').all(owner.id) as unknown as Row[]).reverse().filter(r => req.targetRoute?.target.kind !== "lease" || r.member === req.targetRoute.target.member).map(r => this.view(db, r)) } };
       if (p.length !== 4) {
         const r = db.prepare('SELECT * FROM lease_tunnels WHERE id=?').get(uuid(p[4])) as unknown as Row | undefined;
-        if (!r || r.lease !== owner.id) return refuse(404);
+        if (!r || r.lease !== owner.id || req.targetRoute?.target.kind === "lease" && r.member !== req.targetRoute.target.member) return refuse(404);
         if (p.length === 6) { exact(req.body, []); this.finish(db, r, 'closed'); }
         return { body: this.view(db, this.row(db, r.id)) };
       }

@@ -60,6 +60,9 @@ export function createLeaseAppArtifactsModule(store: SqliteStore, machines: Mach
       const lease = legacySessionLease(db, leaseId, req.token), a = db.prepare('SELECT lease FROM app_artifacts WHERE id=?').get(uuid(p[4]));
       if (!a || a.lease !== lease.id) return fail(404);
       const artifact = artifactRow(db, p[4]!);
+      if (req.targetRoute?.target.kind === "lease" && !db.prepare(
+        'SELECT 1 FROM lease_members WHERE lease=? AND name=? AND machine=?',
+      ).get(lease.id, req.targetRoute.target.member, artifact.machine)) return fail(404);
       if (read) return { body: artifactView(artifact) };
       // Chunks and publication need a live lease; deleting proven-clean bytes is always allowed.
       if (p[5] !== 'delete' && (!ACTIVE.includes(lease.state) || lease.state !== 'ready' || store.clock() >= lease.expires)) {

@@ -6,13 +6,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { serveMobileVideo, videoEncoderArguments, Mp4Envelope, MAX_VIDEO_READ_MS } from '../../src/mobile-video.ts';
-import { MobileVideoClient, VideoClient } from '../../src/video-sdk.ts';
-import { Transport } from '../../src/consumer-client.ts';
+import { MobileVideoClient, VideoClient } from '../../src/sdk/video.ts';
+import { Transport } from '../../src/sdk/consumer-client.ts';
 import { createSessionUpgradeHandler } from '../../src/control/sessions.ts';
 import { SessionConnection } from '../../src/host/session-connection.ts';
 import { validateRelayMessage } from '../../src/protocol/session-protocol.ts';
 import type { NativePipe } from '../../src/providers/mobile.ts';
-import type { SessionChannel, SessionMessage } from '../../src/sdk.ts';
+import type { SessionChannel, SessionMessage } from '../../src/sdk/index.ts';
 const options = { fps: 30, durationSeconds: 1, bitRate: 4000000 };
 function box(type: string, data = Buffer.alloc(0)): Buffer { const b = Buffer.alloc(8); b.writeUInt32BE(8 + data.length); b.write(type, 4); return Buffer.concat([b, data]); }
 // An envelope fixture only, with no claim to contain a decodable native video track.

@@ -90,8 +90,8 @@ in-place policy editor and application dashboard are not implemented yet.
 
 The [consumer SDK](consumer-sdk.md) loads private application or lease credentials,
 discovers the catalogue and manages leases with caller-owned mutation UUIDs.
-`coordination/src/sdk.ts` adds scoped sessions, terminals, display, accessibility
-and streaming files to the HTTP client in `consumer-client.ts`. No SDK method
+`coordination/src/sdk/index.ts` adds scoped sessions, terminals, display, accessibility
+and streaming files to the HTTP client in `sdk/consumer-client.ts`. No SDK method
 silently retries input, renews a lease or substitutes operator credentials.
 
 `ConsumerClient.fromCredentialFile({baseUrl, credentialFile, caFile?})` loads an

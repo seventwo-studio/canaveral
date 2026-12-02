@@ -18,7 +18,7 @@ import type { MobileProvider, RecordValue } from '../../src/providers/mobile.ts'
 import { ServiceError, object } from '../../src/errors.ts';
 import { CliClient } from '../../src/account-cli.ts';
 import { main as cli } from '../../src/cli.ts';
-import { uploadAppArtifactFile } from '../../src/app-artifact-client.ts';
+import { uploadAppArtifactFile } from '../../src/sdk/app-artifacts.ts';
 import { startController } from '../../src/main.ts';
 import { HostRunner, hostTransport } from '../../src/host.ts';
 import type { HostConfig } from '../../src/host.ts';

@@ -1,5 +1,5 @@
 /** Explicit acquisition and release. All mutation identities are caller-persisted. */
-import { ConsumerClient } from '../coordination/dist/src/sdk.js';
+import { ConsumerClient } from '../coordination/dist/src/sdk/index.js';
 import { options, failure } from './sdk-options.ts';
 try {
   const args = options('Acquire, inspect and release. Credential rotation occurs only with --rotate-credential. Persist the complete request before dispatch.', ['request-id', 'release-request-id', 'image', 'revision', 'arch'], ['rotate-credential']);
