@@ -7,7 +7,7 @@ the session UUID before dispatch. The SDK does not rotate keys, renew or release
 leases, reconnect or replay input.
 
 ```ts
-import { LeaseClient } from "../coordination/src/sdk.ts";
+import { LeaseClient } from "../coordination/src/sdk/index.ts";
 
 const lease = LeaseClient.fromCredentialFile({ baseUrl, leaseId, credentialFile });
 const terminal = await lease.terminal(sessionId);

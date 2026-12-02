@@ -2,8 +2,8 @@ import {verifyOperatorDenials} from './operator-policy.ts';
 import {proxyProbe,assertProxy} from './proxy.ts';
 import assert from 'node:assert/strict';
 import {randomUUID,createHash,randomBytes} from 'node:crypto';
-import {uploadWorkspaceFile,downloadWorkspaceFile} from '../src/linux-transfer-sdk.ts';
-import {LeaseClient} from '../src/consumer-client.ts';
+import {uploadWorkspaceFile,downloadWorkspaceFile} from '../src/sdk/linux-transfer.ts';
+import {LeaseClient} from '../src/sdk/consumer-client.ts';
 /** Public API only. The enclosing harness owns native launch and independent cleanup evidence. */
 export async function workspaceCases(o:{cfg:Record<string,any>;origin:string;ca:Buffer;app:Record<string,any>;other:Record<string,any>;api:Function;ok:Function;until:Function;save:Function;start:Function;stopped:Function}) {
   const {cfg,ok,until,save}=o;

@@ -36,7 +36,7 @@ import type { SessionSide } from '../protocol/session-protocol.ts';
 import { requireNotPooled } from './pool-ledger.ts';
 
 export type LiveViewCommand =
-  | { type: 'live-views.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
+  | { type: 'live-views.attach'; targetRoute?: import("./targets.ts").TargetRoute; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
   | { type: 'live-views.authorized'; sessionId: string; generation: string; ready?: boolean }
   | { type: 'live-views.disconnect'; sessionId: string; generation: string }
   | { type: 'live-views.renew'; sessionId: string; generation: string };
@@ -200,6 +200,8 @@ export class MobileLiveViews implements ControlModule {
         } else {
           const owner = r.lease ?? r.machine, digest = r.lease ? leaseDigest(command.token) : tokenHash(command.token);
           if (uuid(command.ownerId) !== owner || digest !== r.credential) return fail(403);
+          const target = command.targetRoute?.target;
+          if (target && (target.kind === "lease" ? r.member !== target.member : r.lease !== null)) return fail(404);
           if (typeof this.authority(db, r) === 'string') return fail(410);
         }
       }
@@ -271,7 +273,7 @@ export class MobileLiveViews implements ControlModule {
     const p = req.parts, leaseId = uuid(p[2]), lease = legacySessionLease(db, leaseId, req.token);
     if (p.length !== 4) {
       const r = this.row(db, p[4]);
-      if (!r || r.lease !== lease.id) return fail(404);
+      if (!r || r.lease !== lease.id || req.targetRoute?.target.kind === "lease" && r.member !== req.targetRoute.target.member) return fail(404);
       if (p.length === 6) { exact(req.body, []); this.end(db, r, 'closed'); this.video.refresh(db); }
       return { body: view(this.row(db, r.id)!) };
     }

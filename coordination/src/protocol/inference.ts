@@ -3,7 +3,7 @@ import type { Resources } from "../consumers.ts";
 import { object, ServiceError } from "../errors.ts";
 import { modelIdentity, parseModelJob } from "../model-job.ts";
 import type { GenerationResult, ModelJob, ModelJobState } from "../model-job.ts";
-import { resources } from "../resource-domains.ts";
+import { resources } from "./resources.ts";
 
 export const terminal = (state: string): boolean => ["succeeded", "failed", "cancelled"].includes(state);
 

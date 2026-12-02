@@ -1,6 +1,6 @@
 # TypeScript consumer HTTP SDK
 
-`coordination/src/consumer-client.ts` (export `@canaveral/coordination/consumer-client`)
+`coordination/src/sdk/consumer-client.ts` (export `@canaveral/coordination/consumer-client`)
 is a small Node 24 client for the application/lease subset of the
 [consumer HTTP contract](consumer-api.md). It uses only the Node standard library.
 
@@ -17,7 +17,7 @@ whether its device was taken over from the host's
 client sends only its own bearer. `rotateLeaseCredential` is the explicit owner-only exchange:
 it is not idempotent, is never retried, revokes the previous lease key, and its result must not
 be logged. After an unknown outcome, inspect the lease before deliberately exchanging again.
-The companion `coordination/src/sdk.ts` extends these clients with private credential
+The companion `coordination/src/sdk/index.ts` extends these clients with private credential
 file loaders, `scopedLease`, session creation/attachment, streaming files,
 lease-key app installs (`uploadApp`, `appArtifact`, `deleteAppArtifact`, `installApp`),
 MP4 recording (`video`) and live screen views (`live`) for leased Android emulators
@@ -122,7 +122,7 @@ key may submit or inspect, including old receipts after lease termination. Treat
 command arguments and returned output as private. These methods have controller
 and fake-peer fixture coverage, without native execution acceptance.
 
-The [waiting request contract](requests.md) is opt-in. Request methods use only the application key, preserve caller UUIDs, and never poll or retry. `submitRequest` accepts `kind: "model-job"` with a `ModelJobIntent` (`{adapter, model, digest, prompt, maxTokens}`) for [queued model calls](requests.md#queued-model-calls); request views of that kind return a `ModelJobRequestIntent` (`{adapter, model, digest, promptDigest, maxTokens}`), never the prompt. Types and methods are also exposed through `sdk.ts`.
+The [waiting request contract](requests.md) is opt-in. Request methods use only the application key, preserve caller UUIDs, and never poll or retry. `submitRequest` accepts `kind: "model-job"` with a `ModelJobIntent` (`{adapter, model, digest, prompt, maxTokens}`) for [queued model calls](requests.md#queued-model-calls); request views of that kind return a `ModelJobRequestIntent` (`{adapter, model, digest, promptDigest, maxTokens}`), never the prompt. Types and methods are also exposed through `sdk/index.ts`.
 
 Request views carry `position`, the request's place in the controller's attempt order while it waits, and lease views carry `name`, the caller's label. Both are optional in the SDK types because an older controller omits them. `inspectRequest(id, { waitSeconds })` asks the controller to hold one read for 1 to 15 seconds until the request's state, position or reason changes; it is a single bounded request, and it is refused when the wait does not leave five seconds inside the client's `timeoutMs`. The controller refuses a held read beyond its limits with 429 `request_wait_limit`, which the SDK reports as a retryable `ConsumerServiceError` with `retryAfterSeconds`; a controller that predates held reads answers 400. See [position and waiting](requests.md#position-and-waiting).
 
@@ -229,3 +229,83 @@ a 410 chunk_evicted means those bytes must already be in the durable sink.
 Unknown transfers hold their file lane until lease termination. Commands have a
 separate lane and workspace commands accept `arguments.timeoutMs` (1..1800000,
 default 30000). Legacy images retain the old command shape and timeout.
+
+## Target capability SDK
+
+Import `TargetClient` and `formatTarget` from
+`canaveral-machines/sdk/capabilities` (also
+`@canaveral/coordination/sdk/capabilities`). Each capability is available on
+that client or independently from `./sdk/capabilities/<name>`. These subpaths
+group the new target operations together and leave the existing SDK entry
+points available.
+
+```ts
+import { TargetClient } from "canaveral-machines/sdk/capabilities";
+
+const client = new TargetClient({ baseUrl: "https://compute.example", credential: leaseKey });
+const target = { kind: "lease", leaseId, member: "primary" } as const;
+const { capabilities } = await client.capabilities(target);
+if (capabilities.commands?.ready && capabilities.commands.operations.includes("run")) {
+  const submitted = await client.commands.run(target, { id: persistedUuid, argv: ["pwd"] });
+  const receipt = await client.operation(target, submitted.operation.id);
+}
+```
+
+A single-capability import such as `import { files } from
+"canaveral-machines/sdk/capabilities/files"` takes the same endpoint and
+credential options. Use a lowercase UUID in each target and name the lease
+member in the target rather than in the request body. Machine targets use
+`{ kind: "machine", machineId }`. The descriptor is advisory. Every call is
+authorized by the receiving endpoint, which may refuse a capability after a
+successful descriptor read.
+
+The client uses the same HTTP and WebSocket transport for any endpoint that
+serves these routes. The controller serves them today. The planned standalone
+host API uses the same target shape for its own machines and takes a host-local
+credential instead. The SDK includes no host discovery, credential conversion
+or Unix socket transport. See [standalone host](standalone-host.md).
+
+| Existing SDK call | Target capability call |
+| --- | --- |
+| `LeaseClient.createOperation` with `list-files`, `pull`, `push` | `files.list`, `files.read`, `files.write` |
+| `LeaseClient.createOperation` with `shell` | `commands.run` |
+| `LeaseClient.operation` | `client.operation(target, id)` |
+| `LeaseClient.createOperation` with `screenshot` | `display.screenshot` |
+| `LeaseClient.createOperation` with `tap`, `swipe`, `text`, `key`, `rotate`, `location` | Corresponding `input` method |
+| `LeaseClient.createOperation` with `accessibility`, `hierarchy`, `accessibility-action` | `accessibility.tree`, `accessibility.raw`, `accessibility.act` |
+| `LeaseClient.createOperation` with `apps`, `launch`, `terminate`, `uninstall`, `open-url`, `permission`, `logs` | Corresponding `apps` method, including `apps.list` and `apps.openUrl` |
+| `LeaseClient.installApp`, `appArtifact`, `deleteAppArtifact` | `apps.install`, `apps.artifacts.inspect`, `apps.artifacts.delete` |
+| `LeaseClient.uploadApp` | `apps.artifacts.create`, `write` and `complete` for callers managing their own chunks |
+| `LeaseClient.createSession` with `pty`, `display`, `upload` or `download` | `terminal.open`, `display.sessions.create` or `files.stream.create` |
+| `LeaseClient.createTransfer`, `transfer`, `createTransferStep`, `transferStep` | `files.steps.create`, `inspect`, `createStep`, `inspectStep` |
+| `LeaseClient.live` and `LeaseClient.video` session admission and receipt methods | `display.live` and `display.recordings` |
+| `LeaseTunnelClient.create`, `inspect`, `list`, `close` | `network.create`, `inspect`, `list`, `close` |
+| `Client.request` to a machine desired-state, power-off, delete or cold-storage mutation | Corresponding `lifecycle` method |
+
+Queued methods return the existing backing ledger's operation receipt with
+`created` set when the server returns 201. Machine submissions can return 200
+on first admission. Inspect the receipt state to learn whether work completed.
+Persist the UUID and full intent before calling, including when opening a
+session. Desired-state `start` and `stop` are the UUID-free lifecycle calls.
+SDK errors keep the existing request identity and uncertain-outcome rules. No
+capability method retries or polls.
+
+Session `attach` exposes the verified channel for the caller to handle that
+capability's control and data messages. For high-level terminal, display,
+file-copy, video and port-forwarding helpers, use the existing SDK entry points.
+A descriptor can advertise a narrower set of operations than a legacy route
+allowed. Use the calls supported by the target's descriptor during migration.
+Fixture parity establishes controller route and receipt behavior only.
+
+The CLI uses SDK bindings for operator device operations, machine desired
+state and app-artifact inspection and deletion. These bindings preserve
+the legacy operator routes and response formatting. The agent CLI and MCP
+use the scoped lease SDK for operations and app installs. The tunnel CLI
+uses the scoped tunnel SDK for its full attach and relay lifecycle.
+
+`canaveral-machines/sdk/browser-core` (also
+`@canaveral/coordination/sdk/browser-core`) exposes `BrowserClient` for JSON
+requests through a same-origin cookie-authenticated proxy. It uses browser
+fetch without Node dependencies. The dashboard uses it with
+`basePath: "/api/v1"` and keeps its existing response validators and UI
+error mapping.

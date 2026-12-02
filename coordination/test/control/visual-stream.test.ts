@@ -3,9 +3,9 @@ import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
-import { DisplayClient, decodePng } from '../../src/visual-sdk.ts';
-import { ConsumerConfigurationError, SessionError } from '../../src/sdk.ts';
-import type { SessionChannel, SessionMessage } from '../../src/sdk.ts';
+import { DisplayClient, decodePng } from '../../src/sdk/visual.ts';
+import { ConsumerConfigurationError, SessionError } from '../../src/sdk/index.ts';
+import type { SessionChannel, SessionMessage } from '../../src/sdk/index.ts';
 
 class ScreenWire implements SessionChannel {
   readonly sessionId = randomUUID();

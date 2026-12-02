@@ -1,3 +1,4 @@
+import { rejectTargetOperation } from "./targets.ts";
 import { requireHostAdmission } from "./maintenance.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { object, ServiceError } from "../errors.ts";
@@ -77,7 +78,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       const lease = legacySessionLease(db, leaseId, req.token);
       if (read) {
         const old = row(db, machineIdentifier(parts[4]));
-        if (!old || old.lease !== lease.id) throw new ServiceError("Unknown operation.", 404);
+        if (!old || old.lease !== lease.id || req.targetRoute?.target.kind === "lease" && old.member !== req.targetRoute.target.member) throw new ServiceError("Unknown operation.", 404);
         return { body: view(old) };
       }
       const input = object(req.body);
@@ -88,6 +89,11 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
         const old = row(db, request.id);
         if (!old || old.lease !== lease.id) throw new ServiceError("Unknown operation.", 404);
         if (old.member !== input.member || !sameJson(JSON.parse(old.request), request)) throw new ServiceError("Operation identity belongs to another request.", 409);
+        if (req.targetRoute) {
+          const image = db.prepare("SELECT template FROM machines WHERE id=?").get(old.machine);
+          if (!image) throw new ServiceError("Unknown environment member.", 404);
+          rejectTargetOperation(object(JSON.parse(String(image.template))), request.action, true, request.arguments);
+        }
         return { body: view(old) };
       }
       if (legacyTable(db, "linux_operations") && db.prepare("SELECT 1 FROM linux_operations WHERE id=?").get(request.id)) throw new ServiceError("Unknown operation.", 404);
@@ -96,6 +102,7 @@ export function createModule(store: SqliteStore, _options: ControlOptions): Cont
       if (!machine) throw new ServiceError("Unknown environment member.", 404);
       requireHostAdmission(db, String(machine.host));
       const image = object(JSON.parse(String(machine.template))), cap = actionCapability(request.action, image);
+      if (req.targetRoute) rejectTargetOperation(image, request.action, true, request.arguments);
       if (!cap || !capabilities(image)[cap as keyof ReturnType<typeof capabilities>]) throw new ServiceError("Requested operation capability is unsupported.", 409, { code: "capability_unsupported" });
       // These inputs need a mobile device. Their capabilities still gate each action.
       if (DEVICE_ONLY.has(request.action) && image.os !== "android" && image.os !== "ios") throw new ServiceError("Requested operation capability is unsupported.", 409, { code: "capability_unsupported" });

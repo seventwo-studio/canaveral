@@ -167,6 +167,7 @@ export function createAppArtifactsModule(store: SqliteStore, machines: MachineSt
         return { body: artifactView(insertArtifact(db, m, reserved, null)), status: 201 };
       }
       const a = artifactRow(db, p[2]!); current(db, a, principal);
+      if (req.targetRoute?.target.kind === "machine" && a.machine !== req.targetRoute.target.machineId) return fail(404);
       // Lease uploads belong to their lease key alone.
       if (a.lease !== null) return fail(404);
       if (req.method === 'GET') return { body: artifactView(a) };

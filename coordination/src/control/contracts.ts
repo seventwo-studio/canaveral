@@ -8,6 +8,7 @@ export interface Principal {
 }
 export interface ControlRequest {
   method: string;
+  targetRoute?: import("./targets.ts").TargetRoute;
   path: string;
   parts: string[];
   query: URLSearchParams;
