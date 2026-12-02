@@ -1,7 +1,7 @@
 /** Continuous native H.264 capture; frame acquisition never uses screenshots or input locks. */
 import { ServiceError } from "../errors.ts";
 import { authorized, idbUdid, markCaptureNotRunning, unsupported } from "./mobile.ts";
-import { MAX_VIDEO_READ_MS } from "../mobile-video.ts";
+import { MAX_VIDEO_READ_MS } from "../protocol/video.ts";
 import type { Authorized, NativePipe, RecordValue } from "./mobile.ts";
 import type { IosProvider } from "./ios.ts";
 

@@ -197,6 +197,14 @@ export function createLinuxServices(options: LinuxServiceOptions = {}): GuestSer
         }
         finally { await directory.close(); }
       },
+      async listPinned(path) {
+        alive();
+        const directory = await openDirectory(files, components(path, true));
+        try {
+          if (!directory.listPinned) throw new ServiceError("Pinned file listings are unavailable.", 409, { code: "capability_unsupported" });
+          return { path, ...await directory.listPinned() };
+        } finally { await directory.close(); }
+      },
       async parent(path) { alive(); const parts = components(path, false), name = parts.pop()!; const directory = await openDirectory(files, parts); return { directory: pinned(directory), name, close: () => directory.close() }; },
       async download(path) {
         alive(); const parts = components(path, false), name = parts.pop()!, before = await stat(path);

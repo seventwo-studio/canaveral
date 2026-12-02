@@ -10,6 +10,8 @@ export interface AdapterContext {
   machine: Readonly<Record<string, unknown>>;
   image: Readonly<Record<string, unknown>>;
   folder: string;
+  /** Identity of an already admitted queued operation, when dispatching one. */
+  operationId?: string;
   /** Must be rechecked immediately before each effect and after asynchronous preparation. */
   authorized(): boolean;
   signal: AbortSignal;

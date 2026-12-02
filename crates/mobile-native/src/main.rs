@@ -9,7 +9,7 @@ mod simulator_tree;
 mod unix {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde_json::{json, Value};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::ffi::{CStr, CString};
     use std::fs::{File, Metadata};
     use std::io::{self, BufRead, Read, Write};
@@ -265,60 +265,99 @@ mod unix {
             Ok(())
         }
     }
-    fn list(parent: &File) -> Result<Value> {
+    fn iterate_directory(parent: &File, mut visit: impl FnMut(&str) -> Result<bool>) -> Result<()> {
         let fd = unsafe { libc::dup(parent.as_raw_fd()) };
         if fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
         let dir = unsafe { libc::fdopendir(fd) };
         if dir.is_null() {
-            unsafe {
-                libc::close(fd);
-            }
+            unsafe { libc::close(fd) };
             return Err(io::Error::last_os_error().into());
         }
         struct Directory(*mut libc::DIR);
         impl Drop for Directory {
             fn drop(&mut self) {
-                unsafe {
-                    libc::closedir(self.0);
-                }
+                unsafe { libc::closedir(self.0) };
             }
         }
         let _guard = Directory(dir);
-        unsafe {
-            libc::rewinddir(dir);
-        }
-        let mut entries = vec![];
+        unsafe { libc::rewinddir(dir) };
         loop {
             let entry = unsafe { libc::readdir(dir) };
             if entry.is_null() {
-                break;
+                return Ok(());
             }
-            let n = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_str()?;
-            if n == "." || n == ".." {
-                continue;
-            }
-            let c = name(n)?;
-            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-            if unsafe {
-                libc::fstatat(
-                    parent.as_raw_fd(),
-                    c.as_ptr(),
-                    metadata.as_mut_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-            let metadata = unsafe { metadata.assume_init() };
-            entries.push(json!({"name":n,"kind":if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR {"directory"} else {"file"}}));
-            if entries.len() == 2001 {
-                break;
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_str()?;
+            if name != "." && name != ".." && !visit(name)? {
+                return Ok(());
             }
         }
+    }
+
+    fn entry_mode(parent: &File, entry: &str) -> Result<libc::mode_t> {
+        let name = name(entry)?;
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT)
+    }
+
+    fn list(parent: &File) -> Result<Value> {
+        let mut entries = vec![];
+        iterate_directory(parent, |name| {
+            let kind = if entry_mode(parent, name)? == libc::S_IFDIR {
+                "directory"
+            } else {
+                "file"
+            };
+            entries.push(json!({"name":name,"kind":kind}));
+            Ok(entries.len() < 2001)
+        })?;
         Ok(json!(entries))
+    }
+
+    fn list_pinned(parent: &File) -> Result<Value> {
+        const MAX_ENTRIES: usize = 2000;
+        // Reserve room for the RPC response envelope and the truncation flag.
+        const MAX_ENTRY_BYTES: usize = 950_000;
+        let mut names = BTreeSet::new();
+        let mut truncated = false;
+        iterate_directory(parent, |name| {
+            names.insert(name.to_owned());
+            if names.len() > MAX_ENTRIES {
+                names.pop_last();
+                truncated = true;
+            }
+            Ok(true)
+        })?;
+        let mut entries = Vec::with_capacity(names.len());
+        let mut bytes = 0;
+        for name in names {
+            let kind = match entry_mode(parent, &name)? {
+                libc::S_IFDIR => "directory",
+                libc::S_IFLNK => "symlink",
+                libc::S_IFREG => "file",
+                _ => "other",
+            };
+            let entry = json!({"name":name,"kind":kind});
+            bytes += serde_json::to_vec(&entry)?.len() + 1;
+            if bytes > MAX_ENTRY_BYTES {
+                truncated = true;
+                break;
+            }
+            entries.push(entry);
+        }
+        Ok(json!({"entries":entries,"truncated":truncated}))
     }
     struct Pty {
         master: File,
@@ -559,6 +598,7 @@ mod unix {
                     Ok(json!({}))
                 }
                 "list" => list(self.dir(v)?),
+                "listPinned" => list_pinned(self.dir(v)?),
                 "exists" => Ok(json!({"exists":exists(self.dir(v)?,field(v,"name")?)?})),
                 "syncDirectory" => {
                     self.dir(v)?.sync_all()?;

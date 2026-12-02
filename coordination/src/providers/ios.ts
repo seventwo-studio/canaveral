@@ -463,19 +463,39 @@ export class IosProvider extends MobileProvider {
       return { output: await this.runText(this.idbCommand(id, argv), { env: this.idbEnvironment(), displayInput: true }) };
     return { output: await this.idb(id, argv) };
   }
-  async streamUpload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized): Promise<RecordValue> {
+  async listPinned(machine: RecordValue, image: RecordValue, relative: string, app: string | undefined, check: Authorized) {
+    return this.within(machine, image, async () => {
+      await authorized(check);
+      const id = await this.ready(machine, image), root = await this.containerRoot(id, app);
+      return confined(this.transport?.files, root, relative, async directory => {
+        await authorized(check);
+        if (!directory.listPinned) return unsupported("The simulator file helper does not support pinned listings.");
+        const result = await directory.listPinned();
+        if (await this.ready(machine, image) !== id || await this.containerRoot(id, app) !== root) {
+          throw new ServiceError("App container identity changed.", 409);
+        }
+        await authorized(check);
+        return result;
+      }, true);
+    });
+  }
+
+  async streamUpload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized, replace = true): Promise<RecordValue> {
     return this.within(machine, image, async () => {
       await authorized(check); containerParts(relative);
       const id = await this.ready(machine, image), root = await this.containerRoot(id, app);
       const recheck = async () => { await authorized(check); if (await this.ready(machine, image) !== id || await this.containerRoot(id, app) !== root) throw new ServiceError("App container identity changed."); await authorized(check); return true; };
-      return confined(this.transport?.files, root, relative, (parent, name) => atomicUpload(parent, name, reader, size, recheck));
+      return confined(this.transport?.files, root, relative, (parent, name) => atomicUpload(parent, name, reader, size, recheck, replace));
     });
   }
-  async streamDownload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app?: string | null, check: Authorized = () => true): Promise<Download> {
+  async streamDownload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app?: string | null, check: Authorized = () => true, strictAuthority = false): Promise<Download> {
     return this.within(machine, image, async () => {
       await authorized(check); containerParts(relative);
       const id = await this.ready(machine, image), root = await this.containerRoot(id, app);
-      const source = await confined(this.transport?.files, root, relative, (parent, name) => parent.download(name));
+      const source = await confined(this.transport?.files, root, relative, async (parent, name) => {
+        if (strictAuthority) await authorized(check);
+        return parent.download(name);
+      });
       // The adapter's returned download owns its descriptor independently of the directory handle.
       // The caller reads it later, so each identity check re-enters the lease's own scope.
       return { size: source.size,
