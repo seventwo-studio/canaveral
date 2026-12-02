@@ -1,9 +1,1 @@
-[
-  "guest/server.ts -> sdk/consumer-client.ts",
-  "guest/server.ts -> sdk/linux-transfer.ts",
-  "sdk/index.ts -> guest/windows/files.ts",
-  "sdk/index.ts -> guest/windows/native.ts",
-  "sdk/index.ts -> providers/mobile-native.ts",
-  "sdk/index.ts -> providers/mobile.ts",
-  "sdk/video.ts -> providers/mobile.ts"
-]
+[]
