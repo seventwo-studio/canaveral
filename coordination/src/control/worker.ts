@@ -25,6 +25,7 @@ import { createBaselinesModule } from "./baselines.ts";
 import { createModule as updatesModule } from "./updates.ts";
 import { createModule as upkeepModule } from "./upkeep.ts";
 import { requireHostAdmission, hostAdmissionClosed } from "./maintenance.ts";
+import { createTargetModule } from "./target-descriptors.ts";
 import { Observability } from "./observability.ts";
 import { installObservability, observabilitySettings } from "../observability.ts";
 import { requireAdmin } from "./contracts.ts";
@@ -74,7 +75,7 @@ modules.push(updatesModule(store, options));
 // Runtime, storage and idle upkeep; registers its heartbeat hooks before the first request.
 modules.push(upkeepModule(store, options));
 const observability = new Observability(store, options, leases.applications);
-modules.unshift(observability);
+modules.unshift(observability, createTargetModule(store, machines, leases, sessions));
 // Every module above has created and migrated its tables; capture can now name their columns.
 observability.installCapture();
 observability.start();
@@ -136,6 +137,9 @@ async function dispatch(command: ControlCommand): Promise<unknown> {
   // The one-second timer above owns admission. Held reads only look, all of them in one transaction.
   if (command.type === "requests.read") return leases.requests.read(command.reads).map(item => "view" in item ? item : { error: described(item.error) });
   if (command.type === "events.latest") return observability.latestSequence();
+  if (command.type === "leases.usesStepTransfers") return store.transaction(db => !!db.prepare(
+    "SELECT 1 FROM linux_leases WHERE id=? AND NOT EXISTS (SELECT 1 FROM leases WHERE id=?)",
+  ).get(command.leaseId, command.leaseId));
   if (command.type === "hosts.authenticate") {
     authenticateHost(command.hostId, command.token);
     return { authenticated: true };
@@ -149,6 +153,7 @@ async function dispatch(command: ControlCommand): Promise<unknown> {
   const request: ControlRequest = {
     method: command.method, path: command.path, parts: command.path.split("/").filter(Boolean),
     query: new URLSearchParams(command.query), body: command.body, token: command.token,
+    ...(command.targetRoute ? { targetRoute: command.targetRoute } : {}),
     principal: () => principal(command.token),
   };
   for (const module of modules) {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { memberSource } from "../../src/consumer-client.ts";
+import { memberSource } from "../../src/sdk/consumer-client.ts";
 import type { RecordValue } from "../../src/providers/mobile.ts";
 import { WARM_SLOT, acquire, arch, cleaned, configurePool, harness, poolState, skip, sleep, systemImage, until, warmReady, warmTarget } from "./android-fixture.ts";
 import type { Harness } from "./android-fixture.ts";

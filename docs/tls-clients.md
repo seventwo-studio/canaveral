@@ -6,7 +6,7 @@ Node's default trust store. Chain and hostname verification remain enabled for
 HTTP and outbound WebSocket connections.
 
 ```ts
-import { ConsumerClient, LeaseClient } from "../coordination/src/sdk.ts";
+import { ConsumerClient, LeaseClient } from "../coordination/src/sdk/index.ts";
 
 const consumer = ConsumerClient.fromCredentialFile({
   baseUrl: "https://compute.example", credentialFile: applicationKeyPath, caFile,

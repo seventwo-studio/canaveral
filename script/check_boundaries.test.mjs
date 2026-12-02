@@ -9,10 +9,15 @@ test('classifies source paths into boundaries', () => {
   assert.equal(zoneOf('protocol/transfers.ts'), 'protocol');
   assert.equal(zoneOf('control/leases.ts'), 'controller');
   assert.equal(zoneOf('host.ts'), 'host');
+  assert.equal(zoneOf('canaverald.ts'), undefined);
   assert.equal(zoneOf('host/runner-sessions.ts'), 'host');
   assert.equal(zoneOf('providers/android.ts'), 'host');
   assert.equal(zoneOf('guest/windows/files.ts'), 'host');
+  assert.equal(zoneOf('sdk/visual.ts'), 'sdk');
+  assert.equal(zoneOf('sdk/nested/client.ts'), 'sdk');
   assert.equal(zoneOf('visual-sdk.ts'), 'sdk');
+  assert.equal(zoneOf('app-artifact-client.ts'), 'sdk');
+  assert.equal(zoneOf('browser-runtime.ts'), undefined);
   assert.equal(zoneOf('errors.ts'), undefined);
 });
 
@@ -36,15 +41,36 @@ test('reports forbidden crossings and ignores allowed directions', () => {
     write('control/leases.ts', 'import { x } from "../protocol/wire.ts";\nimport { h } from "../host.ts";');
     write('host.ts', 'import { x } from "./protocol/wire.ts";\nimport { l } from "./control/leases.ts";\nexport const h = 1;');
     write('providers/apple.ts', 'import { e } from "../errors.ts";');
-    write('sdk.ts', 'import type { L } from "./control/leases.ts";');
+    write('sdk.ts', 'export * from "./sdk/index.ts";');
+    write('sdk/index.ts', 'import type { L } from "../control/leases.ts";');
+    write('providers/bad.ts', 'import { sdk } from "../sdk.ts";');
     write('protocol/bad.ts', 'import { h } from "../host.ts";');
     write('host.test.ts', 'import { l } from "./control/leases.ts";');
     assert.deepEqual(crossings(root), [
       'control/leases.ts -> host.ts',
       'host.ts -> control/leases.ts',
       'protocol/bad.ts -> host.ts',
-      'sdk.ts -> control/leases.ts',
+      'providers/bad.ts -> sdk.ts',
+      'sdk/index.ts -> control/leases.ts',
     ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('follows imports through unclassified modules', () => {
+  const root = mkdtempSync(join(tmpdir(), 'boundaries-'));
+  const write = (path, text) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text); };
+  try {
+    write('protocol/wire.ts', 'import { a } from "../shared.ts";');
+    write('shared.ts', 'import { b } from "./deeper.ts";');
+    write('deeper.ts', 'import { c } from "./control/leases.ts";');
+    write('control/leases.ts', 'export const c = 1;');
+    write('sdk/index.ts', 'import { a } from "../shared-ok.ts";');
+    write('shared-ok.ts', 'import { x } from "./protocol/wire.ts";');
+    const chains = new Map();
+    assert.deepEqual(crossings(root, chains), ['protocol/wire.ts -> control/leases.ts']);
+    assert.deepEqual(chains.get('protocol/wire.ts -> control/leases.ts'), ['shared.ts', 'deeper.ts']);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

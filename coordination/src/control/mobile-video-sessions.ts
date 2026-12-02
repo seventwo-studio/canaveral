@@ -24,7 +24,7 @@ import { captureRecoveryBlocked, clearCaptureRecovery, initializeCaptureRecovery
 import { captureConflict } from '../mobile-live.ts';
 import { legacyMachineReady, leaseScopedMember, legacySessionLease, requireApplicationCapacity } from './leases.ts';
 export type VideoSessionCommand =
-  | { type: 'video-sessions.attach'; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
+  | { type: 'video-sessions.attach'; targetRoute?: import("./targets.ts").TargetRoute; sessionId: string; generation: string; side: SessionSide; ownerId: string; token: string }
   | { type: 'video-sessions.authorized'; sessionId: string; generation: string; ready?: boolean; finish?: boolean }
   | { type: 'video-sessions.disconnect'; sessionId: string; generation: string };
 type Row = { id: string; machine: string; host: string; binding: string; generation: string; credential: string; host_credential: string | null; request: string; state: string; created: number; deadline: number; host_attached: number; consumer_attached: number; cleaned: number; ack_received: number; fence_revision: number | null; finish_prepared: number; finish_accepted: number; dispatch_required: number; dispatch_granted: number; journal_state: string | null; journal_host_cleaned: number;
@@ -187,6 +187,8 @@ export class MobileVideoSessions implements ControlModule {
         } else {
           const owner = r.lease ?? r.machine, digest = r.lease ? leaseDigest(command.token) : tokenHash(command.token);
           if (uuid(command.ownerId) !== owner || digest !== r.credential) return fail(403);
+          const target = command.targetRoute?.target;
+          if (target && (target.kind === "lease" ? r.member !== target.member : r.lease !== null)) return fail(404);
           // A revoked owner must not learn the current host's recovery state.
           if (!this.currentAssignment(db, r)) return fail(410);
         }
@@ -284,7 +286,7 @@ export class MobileVideoSessions implements ControlModule {
       }
       const principal = requireScope(req, 'access'), m = this.target(db, p[2]!, principal);
       if (p.length !== 4) {
-        const r = row(db, p[4]!); if (r.machine !== m.id) return fail(404);
+        const r = row(db, p[4]!); if (r.machine !== m.id || req.targetRoute && r.lease !== null) return fail(404);
         if (p[5] === 'abandon') return { body: this.abandon(db, req, principal, r) };
         if (p.length === 6) { exact(req.body, []); this.disconnect(db, r); }
         return { body: present(db, row(db, r.id)) };
@@ -366,7 +368,7 @@ export class MobileVideoSessions implements ControlModule {
       const lease = legacySessionLease(db, leaseId, req.token);
       if (p.length !== 4) {
         const r = db.prepare('SELECT * FROM mobile_video_sessions WHERE id=?').get(uuid(p[4])) as unknown as Row | undefined;
-        if (!r || r.lease !== lease.id) return fail(404);
+        if (!r || r.lease !== lease.id || req.targetRoute?.target.kind === "lease" && r.member !== req.targetRoute.target.member) return fail(404);
         if (p.length === 6) { exact(req.body, []); if (live.includes(r.state)) this.disconnect(db, r); }
         return { body: present(db, row(db, r.id)) };
       }
