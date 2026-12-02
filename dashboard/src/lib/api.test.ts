@@ -10,6 +10,20 @@ afterEach(() => {
 const response = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
 
+test("the browser SDK retains the same-origin proxy and request options", async () => {
+  const fetch = vi.fn(async () => response({ accepted: true }));
+  vi.stubGlobal("fetch", fetch);
+  await expect(api("requests?after=one")).resolves.toEqual({ accepted: true });
+  await expect(api("requests", { id: "request" })).resolves.toEqual({ accepted: true });
+  const sameOrigin = {
+    credentials: "same-origin", cache: "no-store", redirect: "error", signal: expect.any(AbortSignal),
+  };
+  expect(fetch.mock.calls).toStrictEqual([
+    ["/api/v1/requests?after=one", { ...sameOrigin, method: "GET", headers: {} }],
+    ["/api/v1/requests", { ...sameOrigin, method: "POST", headers: { "Content-Type": "application/json" }, body: '{"id":"request"}' }],
+  ]);
+});
+
 test("failed reads offer refresh without mutation recovery instructions", async () => {
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError()));
   await expect(api("machines")).rejects.toThrow(
