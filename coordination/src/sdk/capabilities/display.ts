@@ -1,4 +1,4 @@
-import { validateVideoOptions } from "../../protocol/capabilities/video-options.ts";
+import { validateVideoOptions } from "../../protocol/capabilities/video.ts";
 import type { DisplayLiveRequest, DisplayRecordRequest, SessionOpenRequest } from "../../protocol/capabilities/adapters.ts";
 import type { TargetRef } from "../../protocol/capabilities/target.ts";
 import { sessions } from "./sessions.ts";

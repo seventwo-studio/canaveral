@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { record } from '../protocol/sdk-session.ts';
 export type FileRequest =
   | {action:'beginUpload';path:string;bytes:number;sha256:string;replace:boolean}
   | {action:'beginDownload';path:string}
@@ -11,13 +10,6 @@ export type TransferIntent = {id:string;member:'primary'} & (
   {direction:'upload';path:string;bytes:number;sha256:string;replace:boolean} | {direction:'download';path:string});
 export interface FileTransfer {id:string;leaseId:string;member:'primary';direction:'upload'|'download';state:string;offset:number;bytes:number|null;sha256:string|null;durable:boolean;updatedAt:string;error:{code:string;outcome:'failed'|'unknown'}|null}
 export interface FileStep {id:string;step:number;state:string;receipt:Record<string,unknown>|null;updatedAt:string}
-export function fileReply<T extends FileTransfer | FileStep>(value: unknown, leaseId: string, id: string, step?: number): T {
-  if (!record(value) || value.id !== id || typeof value.state !== 'string' || typeof value.updatedAt !== 'string' ||
-      !Number.isFinite(Date.parse(value.updatedAt)) || (step !== undefined ? value.step !== step : value.leaseId !== leaseId)) {
-    throw new TypeError('Transfer response');
-  }
-  return value as unknown as T;
-}
 export interface TransferClient {
   createTransfer(intent:TransferIntent):Promise<FileTransfer>;
   createTransferStep(id:string,step:number,request:FileRequest):Promise<FileStep>;

@@ -1,6 +1,6 @@
 import { captureJournalRefusal } from '../errors.ts';
 import { serverSentEvents } from "../sse.ts";
-import { fileReply } from "./linux-transfer.ts";
+import { fileReply } from "./transfer-receipt.ts";
 import type { FileTransfer, FileStep, FileRequest, TransferIntent } from "./linux-transfer.ts";
 export { uploadWorkspaceFile, downloadWorkspaceFile } from "./linux-transfer.ts";
 export type { FileTransfer, FileStep, FileRequest, TransferIntent, TransferJournal, TransferWait } from "./linux-transfer.ts";

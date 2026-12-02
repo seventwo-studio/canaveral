@@ -1,8 +1,11 @@
+import { BrowserClient } from "../../../coordination/src/sdk/browser-core";
 import type {
   HostAvailability,
   InstalledImagePlacement,
   MachineStatusInput,
 } from "./types";
+
+const client = new BrowserClient({ basePath: "/api/v1" });
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error
@@ -23,22 +26,9 @@ export async function api(
   decode?: (value: unknown) => unknown,
   method?: "DELETE",
 ): Promise<unknown> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25000);
   try {
-    const response = await fetch(`/api/v1/${path}`, {
-      method: method ?? (value === undefined ? "GET" : "POST"),
-      headers: {
-        ...(value === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: value === undefined ? undefined : JSON.stringify(value),
-      credentials: "same-origin",
-      cache: "no-store",
-      redirect: "error",
-      signal: controller.signal,
-    });
-    const result: unknown = await response.json();
-    if (!response.ok) {
+    const { json: result, ok, status } = await client.request(path, value, method);
+    if (!ok) {
       const detail =
         result !== null && typeof result === "object" && "error" in result
           ? result.error
@@ -50,8 +40,8 @@ export async function api(
             : "The request could not be completed.",
         ),
         {
-          status: response.status,
-          ...(response.status === 409 &&
+          status,
+          ...(status === 409 &&
           result &&
           typeof result === "object" &&
           "code" in result &&
@@ -96,8 +86,6 @@ export async function api(
           ? "Could not load data. Try refreshing."
           : "Connection interrupted. The outcome may be unknown. Retry the same request to check it safely.",
     );
-  } finally {
-    clearTimeout(timeout);
   }
 }
 export const title = (value?: string | null): string =>

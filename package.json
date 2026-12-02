@@ -98,6 +98,10 @@
     "./sdk/capabilities/terminal": {
       "types": "./coordination/dist/src/sdk/capabilities/terminal.d.ts",
       "default": "./coordination/dist/src/sdk/capabilities/terminal.js"
+    },
+    "./sdk/browser-core": {
+      "types": "./coordination/dist/src/sdk/browser-core.d.ts",
+      "default": "./coordination/dist/src/sdk/browser-core.js"
     }
   },
   "files": [
