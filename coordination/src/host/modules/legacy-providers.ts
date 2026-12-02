@@ -5,6 +5,7 @@ import { run } from "../../host-runtimes/core.ts";
 import type { BackendRecord, Environment } from "../../host-runtimes/core.ts";
 import { modelRecords } from "../../host-runtimes/model.ts";
 import { nativeRecord, readReceipt } from "../../host-runtimes/native.ts";
+import type { CapabilityAdapters } from "../../protocol/capabilities/adapters.ts";
 import type { Assignment, CapabilityName, HostModule, ModuleAdapters, ModuleCheck, ModuleClose, ModuleConfig, ModuleFactory, ModuleResources, ModuleSweep } from "../../protocol/host-module.ts";
 import { loadHelper, AndroidProvider } from "../../providers/android.ts";
 import { tunnelStorageProblem } from "../../providers/android-tunnels.ts";
@@ -22,6 +23,10 @@ import type { DisplaySessions } from "./adapters/display/index.ts";
 import { guestControl } from "./adapters/guest-control.ts";
 import { mobileInput } from "./adapters/input/mobile.ts";
 import { mobileControl } from "./adapters/operations.ts";
+import { mobileApps } from "./adapters/apps/mobile.ts";
+import type { AppArtifacts } from "./adapters/apps/mobile.ts";
+import { androidNetwork } from "./adapters/network/android.ts";
+import type { TunnelSessions } from "./adapters/network/android.ts";
 import { androidCommands } from "./adapters/commands/android.ts";
 import { androidTerminal } from "./adapters/terminal/android.ts";
 import { guestTerminal } from "./adapters/terminal/guest.ts";
@@ -158,47 +163,55 @@ export class LegacyProviderModule implements HostModule {
   }
 }
 
+export interface CapabilityBindings {
+  guest?: GuestAccess | GuestHelperAccess;
+  ownerTerminal?: boolean;
+  lifecycle?: LifecycleAuthority;
+  display?: DisplaySessions;
+  artifacts?: AppArtifacts;
+  tunnels?: TunnelSessions;
+}
+
 /** The daemon adds its existing capability bindings to the portable provider wrapper. */
 export class RuntimeModule extends LegacyProviderModule {
   override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
   override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
 
-  visualAdapters(guest?: GuestAccess | GuestHelperAccess, sessions?: DisplaySessions) {
-    if (this.provider instanceof AndroidProvider || this.provider instanceof IosProvider) {
-      const control = mobileControl(this.provider), os = this.provider.kind;
-      return { display: displayAdapter(os, control, sessions), input: mobileInput(os, control),
-        accessibility: accessibilityAdapter(os, control) };
-    }
-    if (guest) {
-      const os = "inspect" in guest ? "macos" : "linux";
-      if (this.kind === "apple" || this.kind === "libvirt" && os === "linux") {
-        const control = guestControl(guest);
-        return { display: displayAdapter(os, control, sessions), accessibility: accessibilityAdapter(os, control) };
+  /** Bind the new surface only to services owned by the current target's host. */
+  capabilityAdapters(bindings: CapabilityBindings): Partial<CapabilityAdapters> {
+    const { guest, ownerTerminal = false, lifecycle, display, artifacts, tunnels } = bindings;
+    const adapters: Partial<CapabilityAdapters> = {};
+    if (lifecycle) adapters.lifecycle = lifecycleAdapter(this.kind, lifecycle);
+    const provider = this.provider;
+    if (provider instanceof AndroidProvider || provider instanceof IosProvider) {
+      const control = mobileControl(provider);
+      adapters.display = displayAdapter(provider.kind, control, display);
+      adapters.input = mobileInput(provider.kind, control);
+      adapters.accessibility = accessibilityAdapter(provider.kind, control);
+      adapters.apps = mobileApps(provider.kind, control, artifacts);
+      if (provider instanceof AndroidProvider) {
+        adapters.files = androidFiles(provider);
+        adapters.commands = androidCommands(provider);
+        adapters.terminal = androidTerminal(provider, ownerTerminal);
+        if (tunnels) adapters.network = androidNetwork(provider, tunnels);
+      } else {
+        adapters.files = iosFiles(provider);
+      }
+    } else if (guest) {
+      const control = guestControl(guest);
+      if ("inspect" in guest && this.kind === "apple") {
+        adapters.files = macosFiles(guest);
+        adapters.terminal = guestTerminal("macos", guest, ownerTerminal);
+        adapters.display = displayAdapter("macos", control, display);
+        adapters.accessibility = accessibilityAdapter("macos", control);
+      } else if (!("inspect" in guest) && (this.kind === "apple" || this.kind === "libvirt")) {
+        adapters.files = linuxFiles(guest);
+        adapters.terminal = guestTerminal("linux", guest, ownerTerminal);
+        adapters.display = displayAdapter("linux", control, display);
+        adapters.accessibility = accessibilityAdapter("linux", control);
       }
     }
-    return {};
-  }
-
-  commandsAdapter() {
-    if (this.provider instanceof AndroidProvider) return androidCommands(this.provider);
-  }
-
-  terminalAdapter(guest?: GuestAccess | GuestHelperAccess, ownerOffered = false) {
-    if (this.provider instanceof AndroidProvider) return androidTerminal(this.provider, ownerOffered);
-    if (guest && this.kind === "apple" && "inspect" in guest) return guestTerminal("macos", guest, ownerOffered);
-    if (guest && (this.kind === "apple" || this.kind === "libvirt") && !("inspect" in guest)) return guestTerminal("linux", guest, ownerOffered);
-  }
-
-  filesAdapter(guest?: GuestAccess | GuestHelperAccess) {
-    if (this.provider instanceof AndroidProvider) return androidFiles(this.provider);
-    if (this.provider instanceof IosProvider) return iosFiles(this.provider);
-    if (guest && this.kind === "apple" && "inspect" in guest) return macosFiles(guest);
-    if (guest && (this.kind === "apple" || this.kind === "libvirt") && !("inspect" in guest)) return linuxFiles(guest);
-  }
-
-  /** Bind the new surface to the owner of desired state and lifecycle intents. */
-  lifecycleAdapter(authority: LifecycleAuthority) {
-    return lifecycleAdapter(this.kind, authority);
+    return adapters;
   }
 }
 
