@@ -14,6 +14,7 @@ import type { Server, Socket } from 'node:net';
 import { ConsumerConfigurationError, ConsumerProtocolError, Transport } from './consumer-client.ts';
 import type { LeaseClientOptions } from './consumer-client.ts';
 import { checked, identifier, interrupted, record, SessionConnection, SessionError, timeout } from './index.ts';
+import { tunnelReceipt } from './tunnel-receipt.ts';
 import { TunnelRelay, tunnelIntent } from '../tunnel-relay.ts';
 import type { TunnelDirection, TunnelEnd, TunnelStats } from '../tunnel-relay.ts';
 export type { TunnelDirection, TunnelStats } from '../tunnel-relay.ts';
@@ -41,7 +42,6 @@ export interface TunnelOpenOptions { timeoutMs?: number; signal?: AbortSignal }
  * still be read: `endReason` names what the runner found (`mapping_lost`, `open_rate`). */
 export interface TunnelClosed { reason: TunnelEnd['reason']; code?: string; state?: string; endReason?: string }
 
-const STATES = ['pending', 'attaching', 'ready', 'closed', 'expired', 'revoked', 'disconnected'];
 function port(value: unknown, minimum: number, label: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < minimum || value > 65535) throw new ConsumerConfigurationError(`Invalid ${label}.`);
   return value;
@@ -59,13 +59,6 @@ function listen(value: unknown): { host: string; port: number } {
   const host = input.host === undefined ? '127.0.0.1' : input.host;
   if (typeof host !== 'string' || !isIP(host)) throw new ConsumerConfigurationError('A forward tunnel listens on an IP literal; the default is 127.0.0.1.');
   return { host, port: input.port === undefined ? 0 : port(input.port, 0, 'tunnel listener port') };
-}
-function view(value: unknown): Tunnel {
-  if (!record(value) || typeof value.member !== 'string' || !value.member || !tunnelIntent(value.direction, value.devicePort, value.idleSeconds) || value.capability !== 'tunnel' ||
-      value.protocol !== 'canaveral-session-v1' || !STATES.includes(String(value.state)) || typeof value.mappingRemoved !== 'boolean' ||
-      !record(value.limits) || !Number.isSafeInteger(value.limits.connections) || !Number.isSafeInteger(value.limits.windowBytes)) throw new Error('tunnel');
-  identifier(value.id); identifier(value.leaseId); identifier(value.generation);
-  return value as unknown as Tunnel;
 }
 
 /** One open tunnel. It stays open until `close()`, until the lease ends or its key is rotated,
@@ -94,7 +87,7 @@ export class LeaseTunnelClient {
   async #call(method: 'GET' | 'POST', path: string, body: Record<string, unknown> | undefined, id: string, accepted = [200]): Promise<{ status: number; tunnel: Tunnel }> {
     const { status, json } = await this.transport.call(method, path, body, accepted, method === 'POST', method === 'POST' ? id : undefined);
     try {
-      const tunnel = view(json);
+      const tunnel = tunnelReceipt(json);
       if (tunnel.id !== id || tunnel.leaseId !== this.leaseId) throw new Error('identity');
       return { status, tunnel };
     } catch { throw new ConsumerProtocolError('Invalid tunnel receipt.', 'response_invalid', status, { requestId: id, ...(method === 'POST' ? { outcome: 'unknown' as const } : {}) }); }
@@ -115,7 +108,7 @@ export class LeaseTunnelClient {
     const { status, json } = await this.transport.call('GET', `/v1/leases/${this.leaseId}/tunnels`, undefined, [200], false);
     try {
       if (!record(json) || !Array.isArray(json.tunnels)) throw new Error('list');
-      return json.tunnels.map(item => { const tunnel = view(item); if (tunnel.leaseId !== this.leaseId) throw new Error('lease'); return tunnel; });
+      return json.tunnels.map(item => { const tunnel = tunnelReceipt(item); if (tunnel.leaseId !== this.leaseId) throw new Error('lease'); return tunnel; });
     } catch { throw new ConsumerProtocolError('Invalid tunnel list.', 'response_invalid', status, {}); }
   }
   /** Creates (or replays) the tunnel and holds it open. Resolves once the runner has installed
@@ -134,7 +127,7 @@ export class LeaseTunnelClient {
   async connect(tunnel: Tunnel, binding: TunnelBinding, options: TunnelOpenOptions = {}): Promise<LeaseTunnel> {
     const wait = timeout(options.timeoutMs ?? 30_000);
     let current: Tunnel;
-    try { current = view(tunnel); if (current.leaseId !== this.leaseId) throw new Error('lease'); } catch { throw new ConsumerConfigurationError('Tunnel must belong to this lease.'); }
+    try { current = tunnelReceipt(tunnel); if (current.leaseId !== this.leaseId) throw new Error('lease'); } catch { throw new ConsumerConfigurationError('Tunnel must belong to this lease.'); }
     const local = current.direction === 'reverse' ? target((binding as { target?: unknown }).target) : listen((binding as { listen?: unknown }).listen);
     if (options.signal !== undefined && !(options.signal instanceof AbortSignal)) throw new ConsumerConfigurationError('signal must be an AbortSignal.');
     if (options.signal?.aborted) throw new SessionError('Tunnel was cancelled before attachment.', 'tunnel_cancelled', current.id, false);
