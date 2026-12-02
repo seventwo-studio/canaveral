@@ -15,7 +15,8 @@ const SDK_SHIMS = new Set([
   'browser-sdk.ts', 'video-sdk.ts', 'tunnel-sdk.ts', 'linux-transfer-sdk.ts',
   'app-artifact-client.ts',
 ]);
-const HOST_FILES = new Set(['host.ts', 'canaverald.ts']);
+// canaverald.ts is an entry point (a wrapper around cli.ts), like cli.ts and main.ts: composition roots are not classified.
+const HOST_FILES = new Set(['host.ts']);
 const HOST_DIRECTORIES = ['host', 'providers', 'host-runtimes', 'guest', 'cold-storage', 'updates'];
 
 /** Which boundary a source path (relative to coordination/src, `/`-separated) belongs to, if any. */
@@ -54,16 +55,36 @@ function sources(directory) {
 const posix = path => path.split(sep).join('/');
 
 /** Every import that crosses a forbidden boundary, as `from -> to` source paths. */
-export function crossings(sourceRoot = SOURCE) {
-  const found = new Set();
+/** Every import that crosses a forbidden boundary, as `from -> to` source paths.
+ * Imports through unclassified modules are followed, so a zone cannot reach a forbidden zone indirectly;
+ * `paths` (when given) receives the module chain for each crossing. */
+export function crossings(sourceRoot = SOURCE, paths = new Map()) {
+  const graph = new Map();
   for (const file of sources(sourceRoot)) {
-    const from = posix(relative(sourceRoot, file)), fromZone = zoneOf(from);
+    const from = posix(relative(sourceRoot, file));
+    graph.set(from, importsOf(readFileSync(file, 'utf8')).map(specifier =>
+      posix(relative(sourceRoot, resolve(dirname(file), specifier))).replace(/\.js$/, '.ts')));
+  }
+  const found = new Set();
+  for (const [from, targets] of graph) {
+    const fromZone = zoneOf(from);
     if (!fromZone) continue;
-    for (const specifier of importsOf(readFileSync(file, 'utf8'))) {
-      const to = posix(relative(sourceRoot, resolve(dirname(file), specifier))).replace(/\.js$/, '.ts');
+    const seen = new Set();
+    const visit = (to, chain) => {
+      if (seen.has(to)) return;
+      seen.add(to);
       const toZone = zoneOf(to);
-      if (toZone && FORBIDDEN[fromZone].includes(toZone)) found.add(`${from} -> ${to}`);
-    }
+      if (toZone) {
+        if (FORBIDDEN[fromZone].includes(toZone)) {
+          const edge = `${from} -> ${to}`;
+          found.add(edge);
+          if (!paths.has(edge)) paths.set(edge, chain);
+        }
+        return;
+      }
+      for (const next of graph.get(to) ?? []) visit(next, [...chain, to]);
+    };
+    for (const to of targets) visit(to, []);
   }
   return [...found].sort();
 }
@@ -77,7 +98,8 @@ export function check(found, allowed) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const found = crossings();
+  const chains = new Map();
+  const found = crossings(SOURCE, chains);
   if (process.argv.includes('--write')) {
     const { writeFileSync } = await import('node:fs');
     writeFileSync(ALLOWLIST, `${JSON.stringify(found, null, 2)}\n`);
@@ -85,7 +107,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.exit(0);
   }
   const { added, stale } = check(found, JSON.parse(readFileSync(ALLOWLIST, 'utf8')));
-  for (const edge of added) console.error(`New boundary crossing: ${edge}`);
+  for (const edge of added) {
+    const via = chains.get(edge) ?? [];
+    console.error(`New boundary crossing: ${edge}${via.length ? ` (via ${via.join(' > ')})` : ''}`);
+  }
   for (const edge of stale) console.error(`Resolved crossing still allowlisted; remove it: ${edge}`);
   if (added.length || stale.length) {
     console.error('Move shared code into coordination/src/protocol. See docs/component-boundaries.md.');
