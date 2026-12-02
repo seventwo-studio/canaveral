@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { object, ServiceError } from "../../errors.ts";
-import { homedir } from "node:os";
+import { configuredCredentialPath, LocalCredentials } from "./credentials.ts";
 
 function expandPath(path: string): string { return path.startsWith("~/") ? resolve(homedir(), path.slice(2)) : path; }
-import { configuredCredentialPath, LocalCredentials } from "./credentials.ts";
 
 export async function credentialCommand(args: string[], print: (value: string) => void): Promise<number> {
   const [group, action, ...tail] = args;

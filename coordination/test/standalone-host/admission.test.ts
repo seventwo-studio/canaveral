@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { MachineStore } from "../../src/control/machines.ts";
 import { LocalAdmission } from "../../src/host/local-api/admission.ts";
 import { SqliteStore } from "../../src/sqlite.ts";
+import { ResourceDomains } from "../../src/resource-domains.ts";
 
 const capacity = { cpu: 2, memoryMiB: 2048, diskGiB: 16 };
 const zero = { cpu: 0, memoryMiB: 0, diskGiB: 0 };
@@ -61,4 +62,12 @@ test("authenticated heartbeat reservation reduces controller placement capacity,
   assert.deepEqual(remaining(), reservation);
   controller.heartbeat(host, credential, { offer, localReservation: zero });
   assert.deepEqual(remaining(), capacity);
+  db.transaction(sql => {
+    ResourceDomains.schema(sql);
+    const domain = randomUUID();
+    new ResourceDomains().define(sql, { id: domain, name: "fixture", capacity }, 10);
+    sql.prepare("INSERT INTO physical_domains(host,domain) VALUES (?,?)").run(host, domain);
+  });
+  controller.heartbeat(host, credential, { offer, localReservation: reservation });
+  assert.deepEqual(remaining(), reservation, "mapped placement also includes the local reservation");
 });

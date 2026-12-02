@@ -342,6 +342,7 @@ const defaults: CliRuntime = {
       ...(options.configFile ? { coldStorageConfigFile: options.configFile } : {}),
       ...(options.enrollmentToken ? { enrollmentToken: options.enrollmentToken } : {}), ...(options.caFile ? { caFile: options.caFile } : {}) };
     if (process.env.CANAVERAL_UPDATE_CANDIDATE === "1") {
+      if (options.standalone) throw new CliError("Managed candidate startup requires a controller.");
       const { startManagedHost } = await import("./updates/runtime.ts");
       return startManagedHost(config);
     }
@@ -766,6 +767,7 @@ export async function main(argv = process.argv.slice(2), overrides: Partial<CliI
     }
     if (["serve", "dashboard", "host", "local"].includes(args.command)) {
       const lifecycle = signals(io.signal); let service: CliService | undefined;
+      let listening = args.command !== "host";
       try {
         if (args.command === "local") { const { runLocal } = await import("./local.ts"); await runLocal(args, io, lifecycle.signal); return 0; }
         if (args.command === "serve") service = await io.runtime.controller(await controllerConfig(args));
@@ -778,8 +780,9 @@ export async function main(argv = process.argv.slice(2), overrides: Partial<CliI
           const options = await hostOptions(args, lifecycle.signal, argv.some(arg => arg === "--url" || arg.startsWith("--url=")));
           if (args.options.check || args.options.inventory) { const report = await io.runtime.checkHost(options); io.stdout(JSON.stringify(metadata(report), null, 2) + "\n"); return report.status === "failed" ? 1 : 0; }
           service = await io.runtime.host(options);
+          listening = options.standalone === true || options.config.localApi !== undefined;
         }
-        io.stdout(JSON.stringify({ service: daemon ? program : args.command, listening: args.command !== "host" || args.options.standalone === true }) + "\n");
+        io.stdout(JSON.stringify({ service: daemon ? program : args.command, listening }) + "\n");
         await stopped(lifecycle.signal);
       } finally { try { await service?.close(); } finally { lifecycle.dispose(); } }
       return 0;

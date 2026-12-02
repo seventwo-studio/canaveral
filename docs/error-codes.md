@@ -191,6 +191,14 @@ status.
 | `controller_restarted` | receipt | A step that was waiting for dispatch was failed when the controller restarted | Inspect the transfer, then start a new one |
 | `deadline` | receipt | A step passed its deadline or the lease authorisation expired first | Inspect the transfer, then start a new one |
 
+## Host-local transfers
+
+| Code | Status | Meaning | Retry |
+| --- | --- | --- | --- |
+| `publication_unknown` | receipt | The host could not prove whether a stepped upload was published or its staging removed | Inspect the existing transfer and destination before retrying |
+| `source_changed` | receipt | The host could not verify the identity or length of the stepped download source | Inspect the source and end the existing transfer before creating another |
+| `transport_unknown` | receipt | An interrupted local transfer step has no confirmed transport acknowledgement | Inspect the step receipt and any retained staging before retrying |
+
 ## Guest input and display
 
 | Code | Status | Meaning | Retry |

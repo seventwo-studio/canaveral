@@ -118,6 +118,60 @@ Mac does not provide the Apple backend. Add the optional dashboard with
 `docker compose --profile dashboard up -d`; bootstrap its first administrator
 using [dashboard.md](dashboard.md).
 
+## Run a standalone host
+
+Start `canaverald --standalone` to serve the host's inventory, module status
+and local machines without controller enrollment. Use an existing host config
+with installed templates and an absolute state path. Standalone operation is
+fixture-verified. Native acceptance on Apple, Linux and Windows is pending.
+
+```sh
+canaverald local-api credential create --state "$PWD/state/host" \
+  --owner build --name local-build --scope host:read --scope host:access \
+  --scope host:write --output "$PWD/local-build.token"
+canaverald --standalone --config ./host.json --state "$PWD/state/host"
+```
+
+Give each client only the scopes it needs. Keep the token file private and
+send its contents in the `Authorization: Bearer` header. The credential
+command writes the secret once and returns metadata with the credential ID.
+Use that ID with `canaverald local-api credential revoke ID --state DIR` to
+revoke it. Open sessions recheck revocation even when idle.
+
+The default endpoint is `<state>/local-api/api.sock` with owner-only
+permissions. Use a short state path to fit the operating system socket limit.
+To change the listener or credential path, add a `localApi` section. Paths
+are relative to state unless absolute. Pass the same `--config` to the
+credential commands when using a custom `credentialStore`.
+
+```json
+{
+  "localApi": {
+    "listen": { "socket": "local-api/api.sock" },
+    "credentialStore": "local-api/credentials.json"
+  }
+}
+```
+
+To opt into TCP, set `listen` to `{"host":"127.0.0.1","port":8877}` or use
+`::1`. Windows requires this explicit loopback configuration and an
+operator-private state directory and credential output location.
+
+An enrolled host enables the local API by adding `localApi` to its
+configuration. Local machine IDs and owners stay local. The host checks both
+origins and holds capacity until it can prove cleanup. The local API routes
+start at `/v1/host` and `/v1/machines`. Read
+`/v1/targets/machine:<id>/capabilities` to see which operations the installed
+module exposes. Templates that require controller preparation are unavailable
+for local creation.
+
+To turn the API off, remove the `localApi` section and `--standalone`, then
+restart with normal enrollment. Revoke any credentials that should expire
+before the API is enabled again. Local machines retain their desired state
+and capacity reservations. `canaverald --check` reports retained machines
+when the API is disabled. Start without a controller only by explicitly
+selecting `--standalone`.
+
 ## Kubernetes
 
 For node-local execution through a DaemonSet, see [Kubernetes hosts](cluster-hosts.md).
