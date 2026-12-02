@@ -5,13 +5,16 @@ import { run } from "../../host-runtimes/core.ts";
 import type { BackendRecord, Environment } from "../../host-runtimes/core.ts";
 import { modelRecords } from "../../host-runtimes/model.ts";
 import { nativeRecord, readReceipt } from "../../host-runtimes/native.ts";
-import type { Assignment, HostModule, ModuleCheck, ModuleClose, ModuleConfig, ModuleFactory, ModuleResources, ModuleSweep } from "../../protocol/host-module.ts";
+import type { Assignment, CapabilityName, HostModule, ModuleAdapters, ModuleCheck, ModuleClose, ModuleConfig, ModuleFactory, ModuleResources, ModuleSweep } from "../../protocol/host-module.ts";
 import { loadHelper, AndroidProvider } from "../../providers/android.ts";
 import { tunnelStorageProblem } from "../../providers/android-tunnels.ts";
 import { createProvider } from "../../providers/index.ts";
 import type { NativeProvider, ProviderRecord } from "../../providers/index.ts";
 import { text } from "../../providers/mobile.ts";
 import { assignmentFingerprint, readRecord } from "../../runtime-process.ts";
+
+import { createRuntimeAdapters } from "./runtime-adapters.ts";
+import type { Runtime } from "./runtime.ts";
 
 const providerKinds = ["apple", "hyperv", "libvirt", "android", "ios"] as const;
 type ProviderKind = typeof providerKinds[number];
@@ -47,8 +50,8 @@ function checkAndroid(provider: AndroidProvider): void {
 }
 
 export class LegacyProviderModule implements HostModule {
-  readonly capabilities = [];
-  readonly adapters = {};
+  readonly capabilities: readonly CapabilityName[] = [];
+  readonly adapters: ModuleAdapters = {};
   readonly resources: ModuleResources;
   private readonly working = new Set<{ id: string }>();
   private readonly state: string;
@@ -137,6 +140,12 @@ export class LegacyProviderModule implements HostModule {
   }
 }
 
+/** The daemon adds its existing capability bindings to the portable provider wrapper. */
+export class RuntimeModule extends LegacyProviderModule {
+  override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
+  override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
+}
+
 function statusCheck(backends: readonly BackendRecord[]): ModuleCheck {
   const verified = backends.filter(backend => backend.state === "verified" && !backend.blocker).length;
   return {
@@ -166,7 +175,7 @@ function statusFactory(kind: "model" | "containerd", env: Environment): ModuleFa
 }
 
 export function legacyModuleFactories(providerFactory: LegacyProviderFactory = createProvider, overrides: Partial<Environment> = {},
-  options: { injectedProvider?: boolean } = {}): ModuleFactory[] {
+  options: { injectedProvider?: boolean; bindCapabilities?: boolean } = {}): ModuleFactory[] {
   const env = { platform: process.platform, arch: process.arch, run, lstat: lstatSync, receipt: readReceipt, ...overrides };
   const providers: ModuleFactory[] = providerKinds.map(kind => ({
     kind,
@@ -174,7 +183,8 @@ export function legacyModuleFactories(providerFactory: LegacyProviderFactory = c
       if (config.provider !== undefined && config.provider !== kind) throw unavailable();
       const provider = await providerFactory(config.provider === kind ? config : { ...config, provider: kind }, state);
       if (provider.kind !== kind && !options.injectedProvider) throw unavailable();
-      return new LegacyProviderModule(kind, name, config, state, provider);
+      const Module = options.bindCapabilities ? RuntimeModule : LegacyProviderModule;
+      return new Module(kind, name, config, state, provider);
     },
   }));
   return [...providers, statusFactory("containerd", env), statusFactory("model", env)];
