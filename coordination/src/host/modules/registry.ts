@@ -26,7 +26,8 @@ export class HostModuleRegistry {
 
   private constructor(private readonly modules: ReadonlyMap<string, HostModule>) {}
 
-  static async create(registrations: readonly ModuleRegistration[], factories: readonly ModuleFactory[] = legacyModuleFactories()): Promise<HostModuleRegistry> {
+  static async create(registrations: readonly ModuleRegistration[], factories: readonly ModuleFactory[] = legacyModuleFactories(),
+    onRegistered?: (module: HostModule) => void): Promise<HostModuleRegistry> {
     const byKind = new Map<ModuleKind, ModuleFactory>();
     for (const factory of factories) {
       const kind = moduleKind(factory.kind);
@@ -51,6 +52,8 @@ export class HostModuleRegistry {
       const module = await factory.create(config, state, name);
       if (module.name !== name || module.kind !== kind) throw new ServiceError("Host module identity differs from configuration.", 400);
       modules.set(name, module);
+      // The daemon must retain each finished provider for shutdown if a later factory fails.
+      onRegistered?.(module);
     }
     return new HostModuleRegistry(modules);
   }

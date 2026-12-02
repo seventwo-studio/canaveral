@@ -14,14 +14,17 @@ export interface NativeProvider {
   reconcile(machine: ProviderRecord, image: ProviderRecord, folder: string): Promise<ProviderRecord>;
 }
 
+const providers: Record<string, (config: ProviderRecord, state: string) => NativeProvider> = {
+  apple: (config, state) => new AppleProvider(config, state),
+  hyperv: (config, state) => new HypervProvider(config, state),
+  // Lease execution binds the pinned native helper; fixtures inject their own adapters.
+  libvirt: (config, state) => new LibvirtProvider(config.adapters === undefined ? { ...config, adapters: productionLibvirtAdapters(config) } : config, state),
+  android: (config, state) => new AndroidProvider(config, state),
+  ios: (config, state) => new IosProvider(config, state),
+};
+
 export function createProvider(config: ProviderRecord, state: string): NativeProvider {
-  switch (config.provider) {
-    case "apple": return new AppleProvider(config, state);
-    case "hyperv": return new HypervProvider(config, state);
-    // Lease execution binds the pinned native helper; fixtures inject their own adapters.
-    case "libvirt": return new LibvirtProvider(config.adapters === undefined ? { ...config, adapters: productionLibvirtAdapters(config) } : config, state);
-    case "android": return new AndroidProvider(config, state);
-    case "ios": return new IosProvider(config, state);
-    default: throw new ServiceError("Configure a supported native provider.", 400);
-  }
+  const kind = config.provider;
+  if (typeof kind !== "string" || !Object.hasOwn(providers, kind)) throw new ServiceError("Configure a supported native provider.", 400);
+  return providers[kind]!(config, state);
 }

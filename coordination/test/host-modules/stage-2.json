@@ -1,0 +1,778 @@
+{
+  "host-android-leases.json": {
+    "runtimes": [
+      {
+        "name": "android",
+        "kind": "android",
+        "state": "",
+        "storage": "/var/lib/canaveral/android",
+        "templates": [
+          "android-phone-play"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "android",
+      "leaseProtocol": 1,
+      "leaseImages": [
+        {
+          "id": "android-phone-play",
+          "revision": "1",
+          "arch": "arm64",
+          "runtime": "android"
+        }
+      ],
+      "leaseTunnelProtocol": 1,
+      "mobileDisplay": [
+        "android"
+      ],
+      "remoteTerminal": [
+        "android"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "android",
+        "leaseProtocol": 1,
+        "leaseImages": [
+          {
+            "id": "android-phone-play",
+            "revision": "1",
+            "arch": "arm64",
+            "runtime": "android"
+          }
+        ],
+        "leaseTunnelProtocol": 1,
+        "mobileDisplay": [
+          "android"
+        ],
+        "remoteTerminal": [
+          "android"
+        ]
+      },
+      "upkeep": {
+        "version": 1,
+        "platforms": [
+          "android"
+        ],
+        "idleStop": {
+          "defaultSeconds": null,
+          "templates": {}
+        },
+        "busy": []
+      },
+      "hostOperationReports": {},
+      "baselines": [],
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "android",
+            "label": "android runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:android",
+      "check:android",
+      "sweep:android",
+      "close:android"
+    ]
+  },
+  "host-android-warm-pool.json": {
+    "runtimes": [
+      {
+        "name": "android",
+        "kind": "android",
+        "state": "",
+        "storage": "/var/lib/canaveral/android",
+        "templates": [
+          "android-phone-leased"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "android",
+      "leaseProtocol": 1,
+      "leaseImages": [
+        {
+          "id": "android-phone-leased",
+          "revision": "1",
+          "arch": "arm64",
+          "runtime": "android"
+        }
+      ],
+      "warmPool": {
+        "maxDevices": 1,
+        "maxAgeSeconds": 3600
+      },
+      "mobileDisplay": [
+        "android"
+      ],
+      "remoteTerminal": [
+        "android"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "android",
+        "leaseProtocol": 1,
+        "leaseImages": [
+          {
+            "id": "android-phone-leased",
+            "revision": "1",
+            "arch": "arm64",
+            "runtime": "android"
+          }
+        ],
+        "warmPool": {
+          "maxDevices": 1,
+          "maxAgeSeconds": 3600
+        },
+        "mobileDisplay": [
+          "android"
+        ],
+        "remoteTerminal": [
+          "android"
+        ]
+      },
+      "upkeep": {
+        "version": 1,
+        "platforms": [
+          "android"
+        ],
+        "idleStop": {
+          "defaultSeconds": null,
+          "templates": {}
+        },
+        "busy": []
+      },
+      "hostOperationReports": {},
+      "baselines": [],
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "android",
+            "label": "android runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:android",
+      "check:android",
+      "sweep:android",
+      "close:android"
+    ]
+  },
+  "host-android.json": {
+    "runtimes": [
+      {
+        "name": "android",
+        "kind": "android",
+        "state": "",
+        "storage": "/var/lib/canaveral/android",
+        "templates": [
+          "android-phone"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "android",
+      "mobileDisplay": [
+        "android"
+      ],
+      "remoteTerminal": [
+        "android"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "android",
+        "mobileDisplay": [
+          "android"
+        ],
+        "remoteTerminal": [
+          "android"
+        ]
+      },
+      "upkeep": {
+        "version": 1,
+        "platforms": [
+          "android"
+        ],
+        "idleStop": {
+          "defaultSeconds": null,
+          "templates": {
+            "android-phone": 3600
+          }
+        },
+        "busy": []
+      },
+      "hostOperationReports": {},
+      "baselines": [],
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "android",
+            "label": "android runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:android",
+      "check:android",
+      "sweep:android",
+      "close:android"
+    ]
+  },
+  "host-apple.json": {
+    "runtimes": [
+      {
+        "name": "apple",
+        "kind": "apple",
+        "state": "",
+        "storage": "/absolute/path/to/canaveral-disks",
+        "templates": [
+          "linux-server",
+          "linux-desktop",
+          "macos-desktop"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "apple",
+      "remoteTerminal": [
+        "linux",
+        "macos"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "apple",
+        "remoteTerminal": [
+          "linux",
+          "macos"
+        ]
+      },
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "apple",
+            "label": "apple runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:apple",
+      "check:apple",
+      "sweep:apple",
+      "close:apple"
+    ]
+  },
+  "host-hyperv.json": {
+    "runtimes": [
+      {
+        "name": "hyperv",
+        "kind": "hyperv",
+        "state": "",
+        "storage": "C:\\Canaveral\\disks",
+        "templates": [
+          "windows-desktop",
+          "linux-server"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "hyperv"
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "hyperv"
+      },
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "hyperv",
+            "label": "hyperv runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:hyperv",
+      "check:hyperv",
+      "sweep:hyperv",
+      "close:hyperv"
+    ]
+  },
+  "host-inference.json": {
+    "runtimes": [],
+    "offer": {
+      "provider": "native",
+      "inference": {
+        "runtime": "ollama",
+        "models": [
+          {
+            "id": "your-model:latest",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "capability": "generation",
+            "resources": {
+              "cpu": 2,
+              "memoryMiB": 12288,
+              "diskGiB": 1
+            }
+          }
+        ]
+      }
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "native",
+        "inference": {
+          "runtime": "ollama",
+          "models": [
+            {
+              "id": "your-model:latest",
+              "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "capability": "generation",
+              "resources": {
+                "cpu": 2,
+                "memoryMiB": 12288,
+                "diskGiB": 1
+              }
+            }
+          ]
+        }
+      },
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": []
+      }
+    },
+    "events": []
+  },
+  "host-ios.json": {
+    "runtimes": [
+      {
+        "name": "ios",
+        "kind": "ios",
+        "state": "",
+        "storage": "/Users/operator/Canaveral/ios",
+        "templates": [
+          "ios-phone"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "ios",
+      "leaseProtocol": 1,
+      "leaseImages": [
+        {
+          "id": "ios-phone",
+          "revision": "1",
+          "arch": "arm64",
+          "runtime": "ios",
+          "isolation": "shared-host"
+        }
+      ],
+      "mobileDisplay": [
+        "ios"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "ios",
+        "leaseProtocol": 1,
+        "leaseImages": [
+          {
+            "id": "ios-phone",
+            "revision": "1",
+            "arch": "arm64",
+            "runtime": "ios",
+            "isolation": "shared-host"
+          }
+        ],
+        "mobileDisplay": [
+          "ios"
+        ]
+      },
+      "upkeep": {
+        "version": 1,
+        "platforms": [
+          "ios"
+        ],
+        "idleStop": {
+          "defaultSeconds": 7200,
+          "templates": {}
+        },
+        "busy": []
+      },
+      "hostOperationReports": {},
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "ios",
+            "label": "ios runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:ios",
+      "check:ios",
+      "sweep:ios",
+      "close:ios"
+    ]
+  },
+  "host-libvirt.json": {
+    "runtimes": [
+      {
+        "name": "libvirt",
+        "kind": "libvirt",
+        "state": "",
+        "storage": "/var/lib/libvirt/images/canaveral",
+        "templates": [
+          "linux-server",
+          "linux-desktop"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "libvirt"
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "libvirt"
+      },
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "libvirt",
+            "label": "libvirt runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:libvirt",
+      "check:libvirt",
+      "sweep:libvirt",
+      "close:libvirt"
+    ]
+  },
+  "host-with-templates.json": {
+    "runtimes": [
+      {
+        "name": "libvirt",
+        "kind": "libvirt",
+        "state": "",
+        "storage": "/var/lib/libvirt/images/canaveral",
+        "templates": [
+          "linux-development",
+          "linux-desktop"
+        ]
+      }
+    ],
+    "offer": {
+      "provider": "libvirt"
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "libvirt"
+      },
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "libvirt",
+            "label": "libvirt runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:libvirt",
+      "check:libvirt",
+      "sweep:libvirt",
+      "close:libvirt"
+    ]
+  },
+  "fixture-macos": {
+    "runtimes": [
+      {
+        "name": "ios",
+        "kind": "ios",
+        "state": "",
+        "storage": "/fixture/disks/ios",
+        "templates": []
+      },
+      {
+        "name": "apple",
+        "kind": "apple",
+        "state": "apple",
+        "storage": "/fixture/disks/apple",
+        "templates": []
+      },
+      {
+        "name": "android",
+        "kind": "android",
+        "state": "",
+        "storage": "/fixture/disks/android",
+        "templates": []
+      }
+    ],
+    "offer": {
+      "provider": "macos",
+      "runtimes": [
+        "android",
+        "apple",
+        "ios"
+      ],
+      "mobileDisplay": [
+        "android",
+        "ios"
+      ],
+      "remoteTerminal": [
+        "android",
+        "linux",
+        "macos"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "macos",
+        "runtimes": [
+          "android",
+          "apple",
+          "ios"
+        ],
+        "mobileDisplay": [
+          "android",
+          "ios"
+        ],
+        "remoteTerminal": [
+          "android",
+          "linux",
+          "macos"
+        ]
+      },
+      "upkeep": {
+        "version": 1,
+        "platforms": [
+          "android",
+          "ios"
+        ],
+        "idleStop": {
+          "defaultSeconds": null,
+          "templates": {}
+        },
+        "busy": []
+      },
+      "hostOperationReports": {},
+      "baselines": [],
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "ios",
+            "label": "ios runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          },
+          {
+            "id": "apple",
+            "label": "apple runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          },
+          {
+            "id": "android",
+            "label": "android runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:ios",
+      "create:apple",
+      "create:android",
+      "check:ios",
+      "check:apple",
+      "check:android",
+      "sweep:ios",
+      "sweep:apple",
+      "sweep:android",
+      "close:ios",
+      "close:apple",
+      "close:android"
+    ]
+  },
+  "fixture-linux": {
+    "runtimes": [
+      {
+        "name": "android",
+        "kind": "android",
+        "state": "",
+        "storage": "/fixture/disks/android",
+        "templates": []
+      },
+      {
+        "name": "libvirt",
+        "kind": "libvirt",
+        "state": "",
+        "storage": "/fixture/disks/libvirt",
+        "templates": []
+      }
+    ],
+    "offer": {
+      "provider": "linux",
+      "runtimes": [
+        "android",
+        "libvirt"
+      ],
+      "mobileDisplay": [
+        "android"
+      ],
+      "remoteTerminal": [
+        "android"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "linux",
+        "runtimes": [
+          "android",
+          "libvirt"
+        ],
+        "mobileDisplay": [
+          "android"
+        ],
+        "remoteTerminal": [
+          "android"
+        ]
+      },
+      "upkeep": {
+        "version": 1,
+        "platforms": [
+          "android"
+        ],
+        "idleStop": {
+          "defaultSeconds": null,
+          "templates": {}
+        },
+        "busy": []
+      },
+      "hostOperationReports": {},
+      "baselines": [],
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "android",
+            "label": "android runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          },
+          {
+            "id": "libvirt",
+            "label": "libvirt runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:android",
+      "create:libvirt",
+      "check:android",
+      "check:libvirt",
+      "sweep:android",
+      "sweep:libvirt",
+      "close:android",
+      "close:libvirt"
+    ]
+  },
+  "fixture-windows": {
+    "runtimes": [
+      {
+        "name": "hyperv",
+        "kind": "hyperv",
+        "state": "",
+        "storage": "/fixture/disks/hyperv",
+        "templates": []
+      }
+    ],
+    "offer": {
+      "provider": "windows",
+      "runtimes": [
+        "hyperv"
+      ]
+    },
+    "heartbeat": {
+      "offer": {
+        "provider": "windows",
+        "runtimes": [
+          "hyperv"
+        ]
+      },
+      "health": {
+        "status": "passed",
+        "checkedAt": 1000,
+        "checks": [
+          {
+            "id": "hyperv",
+            "label": "hyperv runtime",
+            "detail": "Provider prerequisite validation completed.",
+            "status": "passed"
+          }
+        ]
+      }
+    },
+    "events": [
+      "create:hyperv",
+      "check:hyperv",
+      "sweep:hyperv",
+      "close:hyperv"
+    ]
+  }
+}

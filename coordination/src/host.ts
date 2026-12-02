@@ -29,7 +29,8 @@ import { enabledRuntimes, hostProvider, HOST_RUNTIMES, legacyDigest, loadHostCon
 import { credential, sshPreparation, userData } from "./host/preparation.ts";
 import { libvirtLeaseTemplate, localLibvirtUri } from "./providers/libvirt.ts";
 import { checkLibvirtLeaseHelper, libvirtLeaseHelper, libvirtLeaseKernelSupported } from "./providers/libvirt-native.ts";
-import { createProvider } from "./providers/index.ts";
+import { LegacyProviderModule, legacyModuleFactories } from "./host/modules/legacy-providers.ts";
+import { HostModuleRegistry } from "./host/modules/registry.ts";
 import { RemoteTerminals } from "./guest/remote-terminals.ts";
 import type { TerminalJob, TerminalTarget } from "./guest/remote-terminals.ts";
 import { terminalAttachments } from "./guest/terminal-attachments.ts";
@@ -731,14 +732,19 @@ export class HostRunner {
     if (this.config.enrollmentToken) await this.transport.request("POST", "/v1/hosts/enroll", { ...this.identity, offer: this.advertisedOffer(!this.pinnedLibvirtClock || this.heartbeatClock() !== undefined) }, secret(this.config.enrollmentToken), this.stopController.signal);
   }
   async initializeProviders(): Promise<void> {
-    const factory = this.dependencies.providerFactory ?? createProvider, provider = String(this.config.provider);
+    const provider = String(this.config.provider);
     const clean = Object.fromEntries(Object.entries(this.config).filter(([key]) => !PRIVATE_CONFIG.has(key)));
     // Leased Android guests must not reach the controller's port on this host; the probe needs only the number.
     try { const controller = new URL(String(this.config.url)); clean.leaseControllerPort = Number(controller.port || (controller.protocol === "https:" ? 443 : 80)); } catch { /* no controller URL */ }
-    if (Object.hasOwn(HOST_RUNTIMES, provider)) {
-      for (const [kind, options] of Object.entries(enabledRuntimes(this.config))) this.runtimes.set(kind, await factory({ ...clean, ...options, provider: kind, deployment: clean.deployment,
-        storage: options.storage ?? join(String(clean.storage), kind), templates: (clean.templates as RecordValue[]).filter(i => runtimeFor(this.config, i) === kind) }, String(options.stateDirectory ?? this.state)));
-    } else if (provider !== "native") this.runtimes.set(provider, await factory(clean, this.state));
+    const registrations = Object.hasOwn(HOST_RUNTIMES, provider) ?
+      Object.entries(enabledRuntimes(this.config)).map(([kind, options]) => ({
+        config: { ...clean, ...options, provider: kind, deployment: clean.deployment,
+          storage: options.storage ?? join(String(clean.storage), kind), templates: (clean.templates as RecordValue[]).filter(i => runtimeFor(this.config, i) === kind) },
+        state: String(options.stateDirectory ?? this.state),
+      })) : provider === "native" ? [] : [{ config: clean, state: this.state }];
+    await HostModuleRegistry.create(registrations,
+      legacyModuleFactories(this.dependencies.providerFactory, {}, { injectedProvider: !!this.dependencies.providerFactory }),
+      module => { if (module instanceof LegacyProviderModule) this.runtimes.set(module.name, module.provider as Runtime); });
     if (!this.guest && (this.config.templates as RecordValue[]).some(t => t.guestAccess)) this.guest = createGuestAccess(clean, this.state);
     if (!this.inferenceAdapter && this.config.inference) {
       const executor = createInferenceExecutor(object(this.config.inference), this.state); await executor.check();
