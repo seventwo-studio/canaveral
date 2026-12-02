@@ -47,6 +47,7 @@ import type { TerminalJob, TerminalTarget } from "./guest/remote-terminals.ts";
 import { terminalAttachments } from "./guest/terminal-attachments.ts";
 import { offersTerminal } from "./protocol/terminal-capability.ts";
 import type { NativeProvider } from "./providers/index.ts";
+import { AppleProvider } from "./providers/apple.ts";
 import { mobileDisplayBoot, sameMobileDisplayBoot, SimulatorDisplays } from "./providers/simulator-display.ts";
 import { ImageLibrary, prepareImage } from "./host/images.ts";
 import type { ImageReader } from "./host/images.ts";
@@ -2145,11 +2146,20 @@ export class HostRunner {
     this.refreshBaselines();
   }
   private moduleHealthChecks(): RecordValue[] {
-    return [...this.localChecks ?? []].flatMap(([name, result]) => {
+    const checks: RecordValue[] = [...this.localChecks ?? []].flatMap(([name, result]) => {
       const module = this.localModules.get(name);
       return module instanceof RuntimeModule ? [{ id: module.kind, label: module.kind + " runtime",
         detail: "Provider prerequisite validation completed.", status: result.state === "unavailable" ? "failed" : "passed" }] : [];
     });
+    const apple = this.config.standalone && this.runtimes.get("apple");
+    if (apple instanceof AppleProvider) {
+      const available = apple.localStorageHelperAvailable();
+      checks.push({ id: "apple-native-helper", label: "Apple native storage helper",
+        status: available ? "passed" : "failed",
+        detail: available ? "Apple native storage helper is executable."
+          : "Install an executable apple-native-helper to enable local Apple machine creation and deletion." });
+    }
+    return checks;
   }
   async collectResources(): Promise<void> {
     const cores = cpus(), cpuCount = cores.length, idle = cores.reduce((n, c) => n + c.times.idle, 0), total = cores.reduce((n, c) => n + Object.values(c.times).reduce((a, b) => a + b, 0), 0);
@@ -2700,7 +2710,8 @@ export class HostRunner {
         return { context: { machine, image, folder },
           authorized: lifecycle => this.localCapabilityAuthority(entry, folder, lifecycle),
           adapters: this.dependencies.localCapabilityAdapters?.(module!, entry.machine) ?? adapters ?? {},
-          canDelete: typeof runtime.removeOwnedStorage === "function" && (runtime.canDeleteLocal?.(image) ?? true) };
+          canDelete: typeof runtime.removeOwnedStorage === "function" && (runtime.canDeleteLocal?.(image) ?? true) &&
+            !this.appleLocalStorageHelperMissing(runtime) };
       },
       gate: cleanup => {
         if (this.closed || (!cleanup && (this.updateAdmissionBlocked || this.maintenanceFence))) {
@@ -2709,7 +2720,11 @@ export class HostRunner {
       },
       lifecycle: (entry, action, context) => this.reconcileLocal(entry, action, context),
       observe: (entry, context) => this.context(entry.machine).runtime.observeLocal?.(entry.machine, context.image, context.folder, context.authorized) ?? Promise.resolve(undefined),
-    });
+    }, this.dependencies.log ?? console.warn);
+  }
+
+  private appleLocalStorageHelperMissing(runtime: Runtime): boolean {
+    return this.config.standalone === true && runtime instanceof AppleProvider && !runtime.localStorageHelperAvailable();
   }
 
   private prepareLocalMachine(intent: RecordValue, ownerId: string): RecordValue {
@@ -2730,6 +2745,7 @@ export class HostRunner {
       resources: localPlacementSize(template, intent.resources), desired: "running" };
     const { runtime, image } = this.context(machine);
     if (!this.runtimeModules.has(runtime) || this.localChecks?.get(configuredRuntimeName(this.config, image))?.state === "unavailable" ||
+        this.appleLocalStorageHelperMissing(runtime) ||
         image.prepare || (template.preparationDriver ?? "none") !== "none" ||
         runtime.kind === "android" && this.offer.leaseTunnelProtocol === 1) throw capabilityUnsupported();
     for (const root of this.machineRoots()) {

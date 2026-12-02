@@ -13,7 +13,8 @@ import { checkHost, HostRunner, type HostConfig } from "../../src/host.ts";
 import { localApiConfig, rememberSocket, removeRememberedSocket, stageSocket } from "../../src/host/local-api/config.ts";
 import { LocalCredentials } from "../../src/host/local-api/credentials.ts";
 import { listenLocalApi } from "../../src/host/local-api/server.ts";
-import { main } from "../../src/cli.ts";
+import { main, type CliRuntime } from "../../src/cli.ts";
+import { AppleProvider } from "../../src/providers/apple.ts";
 import { LibvirtProvider } from "../../src/providers/libvirt.ts";
 import { readRecord } from "../../src/runtime-process.ts";
 
@@ -113,6 +114,71 @@ test("daemon refuses standalone enrollment flags before reading credentials", as
     assert.equal(await main([...args, ...extra], { stdout: () => {}, stderr: line => error.push(line) }, "canaverald"), 1);
   }
   assert.equal(error.length, 3);
+});
+
+test("standalone Apple checks and machine operations require the storage helper", { skip: !process.getuid }, async t => {
+  const f = fixture(t);
+  t.after(f.dispose);
+  const nativeHelper = join(f.stateDir, "apple-native-helper"), base = join(f.stateDir, "base.raw");
+  writeFileSync(base, "fixture");
+  const image = { id: "fixture", revision: "1", os: "linux", arch: "arm64", mode: "headless", image: base,
+    minimum: { cpu: 1, memoryMiB: 1024, diskGiB: 8 } };
+  const enrolled = { ...f.config, provider: "apple", templates: [image], arch: "arm64", platform: "darwin",
+    runner: join(f.stateDir, "runner"), nativeHelper };
+  const config = { ...enrolled, standalone: true as const };
+  const configFile = join(f.stateDir, "host.json");
+  writeFileSync(configFile, JSON.stringify(enrolled), { mode: 0o600 });
+  let starts = 0;
+  const dependencies = {
+    providerFactory: (options: Record<string, unknown>, state: string) => {
+      const apple = new AppleProvider({ ...options, command: async () => "" }, state);
+      apple.reconcile = async () => { starts++; return { state: "running" }; };
+      return apple;
+    },
+  };
+  const check = async () => {
+    const output: string[] = [], errors: string[] = [];
+    const exit = await main(["--standalone", "--state", f.stateDir, "--config", configFile, "--check"], {
+      stdout: line => output.push(line),
+      stderr: line => errors.push(line),
+      runtime: { checkHost: options => {
+        assert.equal(options.standalone, true);
+        return checkHost(config, dependencies);
+      } } as CliRuntime,
+    }, "canaverald");
+    assert.deepEqual(errors, []);
+    const report = JSON.parse(output.join(""));
+    return { exit, helper: report.checks.find((entry: { id: string }) => entry.id === "apple-native-helper")?.status };
+  };
+  assert.deepEqual(await check(), { exit: 1, helper: "failed" });
+  const enrolledCheck = await checkHost(enrolled, dependencies);
+  assert.equal(enrolledCheck.status, "passed");
+  assert.deepEqual((enrolledCheck.checks as { id: string }[]).map(entry => entry.id), ["apple"]);
+  writeFileSync(nativeHelper, "fixture", { mode: 0o600 });
+  assert.deepEqual(await check(), { exit: 1, helper: "failed" });
+  chmodSync(nativeHelper, 0o700);
+  assert.deepEqual(await check(), { exit: 0, helper: "passed" });
+
+  const headers = { authorization: f.authorization(["host:read", "host:write"]) };
+  const socket = join(f.stateDir, "local-api/api.sock"), id = randomUUID();
+  const create = (machineId: string) => get(socket, "/v1/machines", headers, { id: machineId, name: "fixture", templateId: image.id });
+  const target = `/v1/targets/machine:${id}`;
+  const host = new HostRunner(config, dependencies);
+  try {
+    await host.start();
+    assert.equal((await create(id)).status, 201);
+    assert.ok((await get(socket, target + "/capabilities", headers)).body.capabilities.lifecycle.operations.includes("delete"));
+    rmSync(nativeHelper);
+    const denied = await create(randomUUID());
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.code, "capability_unsupported");
+    const descriptor = (await get(socket, target + "/capabilities", headers)).body;
+    assert.deepEqual(descriptor.capabilities.lifecycle.operations, ["start", "stop"]);
+    const deletion = await get(socket, target + "/lifecycle/delete", headers, {});
+    assert.equal(deletion.status, 409);
+    assert.equal(deletion.body.code, "capability_unsupported");
+    assert.equal(starts, 1);
+  } finally { await host.close(); }
 });
 
 test("local WebSocket revocation closes an idle stream while its adapter is awaiting work", { skip: !process.getuid }, async t => {

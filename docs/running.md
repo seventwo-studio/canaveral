@@ -72,6 +72,19 @@ For Windows, enable Hyper-V on a supported host edition, install Node.js 24 or l
 
 For Apple hosts on macOS 26+, the operator-authorized native build command is `./script/build_apple_runner.sh`. It builds and signs `dist/CanaveralVMRunner` with the existing Apple Development identity; set `CANAVERAL_SIGNING_IDENTITY` if identity selection is ambiguous. Configure its absolute path and private disk storage in `host-apple.json`. macOS templates use a local compatible IPSW and Apple silicon. Linux templates use standalone raw or supported QCOW2 disks for the host architecture. The retained QCOW2 importer has its documented 16 GiB virtual-size limit; use raw images for larger templates. Whole-GiB memory is required. Increase template minimums if an IPSW requires more resources; provisioning never silently exceeds the reservation. Native runners retain their own runtime locks and keep running when the TypeScript host exits. Check a machine's `runner.log` and native status before clearing an uncertain `runner-launch.json` receipt.
 
+After building the TypeScript daemon, run the following from the repository
+root to install the storage helper for owned Apple VM deletion. The packaging
+script also requires the mobile native binary.
+
+```sh
+cargo build --locked -p canaveral-apple-native -p canaveral-mobile-native
+node script/prepare_native.mjs debug
+```
+
+The script installs `apple-native-helper` beside the compiled Apple provider.
+To use a separate installation, set `nativeHelper` to its absolute path in
+`host-apple.json`.
+
 Linux cloud-init templates can configure accounts, public SSH keys, software and workload checks during preparation. Other image types need their declared bootstrap mechanism installed or remote access configured. Disk expansion changes virtual device capacity; growing guest partitions/filesystems remains the guest's responsibility.
 
 The headless Apple runner retains the serial console's bounded tail in private
