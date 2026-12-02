@@ -8,24 +8,15 @@ import { noLinks, present } from "../runtime-process.ts";
 import { createNodeMobileTransport, nativeElapsedClock, NativeCommandNotStarted } from "./mobile-native.ts";
 import { Inspections, inspectProvider, snapshot } from "../protocol/accessibility.ts";
 
+import type { ByteReader, ContainerDirectory, ContainerFiles, Download, NativePipe, RunOptions } from "../protocol/native-file-types.ts";
+export type { ByteReader, ContainerDirectory, ContainerFiles, Download, NativePipe, RunOptions } from "../protocol/native-file-types.ts";
+
 export const MAX_OUTPUT = 4 * 1048576;
 export const MAX_RESULT = 6 * 1048576;
 export type RecordValue = Record<string, unknown>;
 export type Authorized = () => boolean | Promise<boolean>;
-export interface RunOptions { env: Record<string, string>; timeoutMs: number; maxBytes: number; input?: Uint8Array; displayInput?: boolean; waitForExit?: boolean }
 export type DisplayInput = (state: "pending" | "confirmed" | "uncertain") => void;
 export interface CommandResult { stdout: Uint8Array | string; exitCode: number }
-/** read must return at most count bytes, write may be short; implementations enforce timeoutMs. */
-export interface NativePipe {
-  read(count: number, timeoutMs: number): Promise<Uint8Array>;
-  write(data: Uint8Array, timeoutMs: number): Promise<number>;
-  end(): Promise<void>;
-  wait(timeoutMs: number): Promise<number>;
-  close(): Promise<void>;
-  /** Graceful stop of the retained direct child, with a confirmed zero exit. */
-  interrupt?(): Promise<void>;
-  resize?(rows: number, cols: number): Promise<void>;
-}
 export interface NativeChild { pid: number; processStartedAt?: number; stopped(): Promise<boolean> }
 /** The supervised child of the independent native lease supervisor: a leased emulator, or a
  * leased simulator's control companion. */
@@ -74,26 +65,6 @@ export interface MobileTransport {
   files?: ContainerFiles;
   elapsed?(): number;
   leases?: LeaseSupervisorTransport;
-}
-export interface ByteReader { read(count: number): Promise<Uint8Array> }
-export interface Download extends ByteReader { size: number; verify(): Promise<boolean>; close(): Promise<void> }
-/** Native adapter must anchor all operations to open descriptors, disallow symlink traversal,
- * reject nonregular files, and verify descriptor/path identities, including nanosecond times. */
-export interface ContainerFiles {
-  openRoot(root: string): Promise<ContainerDirectory>;
-}
-export interface ContainerDirectory {
-  directory(name: string): Promise<ContainerDirectory>;
-  exists(name: string): Promise<boolean>;
-  list(): Promise<{ name: string; kind: "file" | "directory" }[]>;
-  download(name: string): Promise<Download>;
-  createExclusive(name: string): Promise<{ write(data: Uint8Array): Promise<number>; sync(): Promise<void>; close(): Promise<void> }>;
-  /** rename must check the staged entry still identifies the exclusively created file. */
-  renameOwned(from: string, to: string): Promise<void>;
-  publishOwned(from: string, to: string, replace: boolean): Promise<"published" | "exists">;
-  removeOwned(name: string): Promise<void>;
-  sync(): Promise<void>;
-  close(): Promise<void>;
 }
 export interface ShellConnection { read(offset: number): Promise<RecordValue>; write(text: string): Promise<RecordValue>; resize(rows: number, cols: number): Promise<RecordValue>; close(): Promise<void> }
 export interface ShellAdapter { open(argv: readonly string[], env: Record<string, string>): Promise<ShellConnection> }
@@ -383,6 +354,10 @@ export class MobileProvider {
     if (machine.lease != null || machine.warm != null) unsupported("Native mobile lease fencing and cleanup acceptance are outstanding; consumer execution is disabled.");
   }
   async displayDensity(_machine: RecordValue, _image: RecordValue): Promise<number> { return 1; }
+  /** Carry assignment authority through each native command in a capability operation. */
+  withOperationAuthority<T>(check: Authorized, work: () => Promise<T>): Promise<T> {
+    return this.authorization.run({ check }, work);
+  }
   /** Recheck display authority at native command boundaries without journaling frames or input. */
   withDisplayAuthorization<T>(check: () => boolean, work: () => Promise<T>, input?: DisplayInput): Promise<T> {
     return this.authorization.run({ check, display: true, ...(input ? { input } : {}) }, work);
@@ -542,7 +517,7 @@ export async function confined<T>(files: ContainerFiles | undefined, root: strin
     return await action(parent, directory ? "." : parts.at(-1)!);
   } finally { for (const handle of opened.reverse()) await handle.close(); }
 }
-export async function atomicUpload(parent: ContainerDirectory, name: string, reader: ByteReader, size: number, check: Authorized): Promise<RecordValue> {
+export async function atomicUpload(parent: ContainerDirectory, name: string, reader: ByteReader, size: number, check: Authorized, replace = true): Promise<RecordValue> {
   await authorized(check); integer(size, "transfer length", 0, Number.MAX_SAFE_INTEGER);
   const temporary = ".canaveral-upload-" + randomUUID();
   const output = await parent.createExclusive(temporary);
@@ -553,7 +528,13 @@ export async function atomicUpload(parent: ContainerDirectory, name: string, rea
       while (at < data.length) { await authorized(check); const count = await output.write(data.subarray(at)); integer(count, "file write count", 1, data.length - at); at += count; }
     }, size, check);
     await output.sync(); await output.close(); await authorized(check);
-    commitAttempted = true; await parent.renameOwned(temporary, name); await parent.sync(); await authorized(check);
+    commitAttempted = true;
+    if (replace) await parent.renameOwned(temporary, name);
+    else if (await parent.publishOwned(temporary, name, false) === "exists") {
+      commitAttempted = false;
+      throw new ServiceError("Guest destination already exists.", 409);
+    }
+    await parent.sync(); await authorized(check);
     return { uploaded: size, durable: true };
   } catch (error) { if (commitAttempted) throw publicationUncertain(); throw error; }
   finally { await output.close().catch(() => {}); try { if (await check()) await parent.removeOwned(temporary).catch(() => {}); } catch { /* Cleanup cannot replace an uncertain-publication error. */ } }

@@ -8,7 +8,7 @@
  *
  * Only Android emulator leases execute today. Fixture-covered; no native acceptance of this module.
  */
-import { ConsumerError } from "./sdk/index.ts";
+import { ConsumerError } from "./sdk/consumer-client.ts";
 import type { DurableOperation, DurableOperationRequest, LeaseClient } from "./sdk/index.ts";
 import type { AppArtifactMetadata } from "./app-artifact-contract.ts";
 import { Cancelled, pause, transient } from "./agent-session.ts";
@@ -48,15 +48,20 @@ export async function awaitOperation(lease: LeaseClient, operation: DurableOpera
 }
 
 /** Submits once, then waits for the receipt. */
-export async function runOperation(lease: LeaseClient, request: DurableOperationRequest, options: { waitMs: number; signal?: AbortSignal }): Promise<DurableOperation> {
+export function runOperation(lease: LeaseClient, request: DurableOperationRequest, options: { waitMs: number; signal?: AbortSignal }): Promise<DurableOperation> {
+  return submitOperation(lease, request.id, () => lease.createOperation(request), options);
+}
+
+async function submitOperation(lease: LeaseClient, id: string, submit: () => Promise<{ operation: DurableOperation }>,
+  options: { waitMs: number; signal?: AbortSignal }): Promise<DurableOperation> {
   if (options.signal?.aborted) throw new Cancelled();
   let operation: DurableOperation;
-  try { operation = (await lease.createOperation(request)).operation; }
+  try { operation = (await submit()).operation; }
   catch (error) {
     if (!(error instanceof ConsumerError) || error.outcome !== "unknown") throw error;
     // The controller may have recorded it. Reading the receipt is safe; submitting again is the caller's decision.
-    try { operation = await lease.operation(request.id); }
-    catch { throw new OperationUnknown(request.id, error); }
+    try { operation = await lease.operation(id); }
+    catch { throw new OperationUnknown(id, error); }
   }
   return awaitOperation(lease, operation, options.waitMs, options.signal);
 }
@@ -79,8 +84,8 @@ export async function installBuild(lease: LeaseClient, input: {
   const artifact = await lease.uploadApp({ id: input.artifactId, member: input.member, file: input.file });
   if (input.signal?.aborted) throw new Cancelled();
   input.progress?.("installing");
-  const operation = await runOperation(lease, { id: input.installId, member: input.member, action: "install-uploaded", arguments: { artifact: artifact.id } },
-    { waitMs: input.waitMs, ...(input.signal ? { signal: input.signal } : {}) });
+  const operation = await submitOperation(lease, input.installId,
+    () => lease.installApp({ id: input.installId, member: input.member, artifact: artifact.id }), input);
   let uploadReleased = false;
   if (operation.state === "succeeded" && !input.keepUpload) {
     // Frees the application's upload budget early. The lease's end releases it otherwise.
