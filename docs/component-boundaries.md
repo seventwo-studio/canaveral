@@ -1,9 +1,12 @@
 # Component boundaries
 
 Status: proposed (1 December 2026). This document sets the target boundaries
-between Canaveral's parts and a staged route to them. Nothing here is
-implemented yet; the [current state](#current-state) section records where the
-code stands today.
+between Canaveral's parts and a staged route to them. Stage 1 and its import
+check have landed (see [migration](#migration)); everything else is proposed.
+The [current state](#current-state) section records where the code stands
+today. Stages 3, 4 and 5 have their own contracts:
+[host modules](host-modules.md), [capability contracts](capability-contracts.md)
+and [standalone host](standalone-host.md).
 
 Canaveral has four boundaries:
 
@@ -84,9 +87,13 @@ in the shared protocol:
 | --- | --- |
 | Descriptor | Capability name and version, the operations the target supports, and its limits (entry caps, chunk size, path roots, frame rates). A target advertises one descriptor per capability it offers. |
 | Operations | Request and response types for each operation, the same for every runtime. |
-| Errors | Stable codes from the [error catalogue](error-codes.md). A runtime that lacks an operation returns one shared unsupported-capability code (new; today `unsupported` exists only for upkeep receipts) and never invents its own. |
+| Errors | Stable codes from the [error catalogue](error-codes.md). A runtime that lacks an operation returns the existing `capability_unsupported` code (409, not retryable, nothing ran) and never invents its own. |
 | Receipts | Mutation identity, intent comparison, unknown-outcome rules and replay, written once for the capability. |
 | Extensions | Runtime-specific additions under a namespaced key (for example `ios.appContainer`), declared in the descriptor. The core operations never depend on them. |
+
+The full stage 4 contract, with target addressing, descriptors, every
+operation, limit and error, and the old-to-new route map, is
+[capability contracts](capability-contracts.md).
 
 One contract gives three things for free:
 
@@ -106,7 +113,7 @@ duplication this section removes.
 
 | Capability | Core operations | Today |
 | --- | --- | --- |
-| Files | list, stat, read, upload, download, delete | macOS `CanaveralGuest` `/v1/files/<operation>`; Windows `guest/windows/files.ts` and `downloads.ts`; Linux `guest/chunk-files.ts` and lease transfers (`/v1/leases/{id}/transfers`); Android `android_transfer.c`; simulator and emulator files through the `mobile-native` crate. Consumers reach these through `/v1/machines/{id}/files/...` or `/v1/leases/{id}/transfers`, depending on the runtime. |
+| Files | list, stat, read, upload, download, delete | macOS `CanaveralGuest` `/v1/files/<operation>`; Windows `guest/windows/files.ts` and `downloads.ts`; Linux `guest/chunk-files.ts` and lease transfers (`/v1/leases/{id}/transfers`); Android `android_transfer.c`; simulator and emulator files through the `mobile-native` crate. Consumers reach these through the `list-files`, `push` and `pull` operations (`/v1/machines/{id}/operations`, `/v1/leases/{id}/operations`), lease `upload` and `download` sessions, or `/v1/leases/{id}/transfers`, depending on the runtime. There is no `/v1/machines/{id}/files` route. |
 | Terminal | open, attach, resize, write, reconnect, close | macOS guest shells, Windows `guest/windows/terminal.ts`, `guest/remote-terminals.ts`, the `mobile-native` PTY adapter, and `terminal-sdk.ts` |
 | Commands | run, inspect, cancel | Linux command operations (`/v1/leases/{id}/operations`), mobile device commands |
 | Display | open view, frames, close | macOS display input, Windows guest display, `simulator-display.ts`, Android and iOS video, live views |
@@ -173,8 +180,11 @@ to the host: `RunnerSessions` and `SqliteSessionReceipts` (`sessions.ts`),
 
 ## Migration
 
-Each stage lands as its own pull request, keeps every portable check green and
-changes no wire format unless the stage says so.
+Each stage ships as one or more stacked pull requests (stage 4, for example,
+as five). Every pull request keeps every portable check green and changes no
+wire format unless its stage says so. A stage depends only on earlier stages:
+stage 3 defines the capability name union in `protocol/host-module.ts`, and
+stage 4 reuses it rather than stage 3 importing stage 4 types.
 
 Progress: stage 1 moved `session-protocol.ts`, `transfers.ts`,
 `terminal-capability.ts`, `templates.ts` and `host-deployment.ts` into
@@ -205,21 +215,98 @@ classified yet.
    resources, lifecycle, reconcile, sweep, close). Wrap existing providers and
    runtimes in it one at a time, starting with the simplest, and replace the
    `switch` with configuration-driven registration. Move the special cases out
-   of `host.ts` as each module takes them over.
-4. **Capability contracts.** Write the shared building blocks, then the
-   capability contracts one at a time, starting with files (five separate
-   implementations today), then terminals and display. For each one: define
-   the descriptor, types and errors; write the conformance suite; move the
-   adapters onto it; add the unified route and SDK call. The old routes become
-   aliases for one release.
+   of `host.ts` as each module takes them over. Contract:
+   [host modules](host-modules.md).
+4. **Capability contracts.** Write the shared building blocks, then move all
+   nine capabilities onto one contract each, in five stacked pull requests
+   (lifecycle; files; terminal and commands; display, input and
+   accessibility; apps and network). For each one: define the descriptor,
+   types and errors; write the conformance suite; move the adapters onto it;
+   add the unified route and SDK call. The old routes become aliases until at
+   least 0.12.0. Contract: [capability contracts](capability-contracts.md).
 5. **Standalone host.** Give the host a local API and host-local credential so
    it serves inventory and its modules' operations with no enrollment.
    Enrollment then adds the outbound controller link. This stage adds a wire
-   surface and needs its own contract document.
-6. **SDK package.** Move the SDK entry files into their own package with one
-   core client and one entry point per capability contract. Make the client address a
-   controller or a host. Move the CLI, MCP server and dashboard onto it. Keep
-   the current package exports as re-exports for one release.
+   surface. Contract: [standalone host](standalone-host.md).
+6. **SDK.** Keep one published package, `canaveral-machines`, with no rename.
+   Move the SDK source into `coordination/src/sdk/` with one core client and
+   one module per capability contract, published as modular subpath exports.
+   Make the client address a controller or a host. Move the CLI, MCP server
+   and dashboard onto it. New subpath exports may be added; every current
+   subpath export stays as an identical re-export until at least 0.12.0 (see
+   [SDK package](#sdk-package)).
+
+## SDK package
+
+Decision: **one published package**, `canaveral-machines`, with no rename and
+no second package. The SDK source moves out of the top level of
+`coordination/src` into `coordination/src/sdk/`, one module per capability
+contract plus a core client. The package keeps publishing modular subpath
+exports, so a consumer imports only what it uses.
+
+Every subpath in the root `package.json` `exports` at 0.9.0 stays available as
+an identical re-export (same names, same types, same behavior) until at least
+0.12.0:
+
+| Subpath (0.9.0) | Source today | After stage 6 |
+| --- | --- | --- |
+| `.` and `./consumer-client` | `consumer-client.ts` | Re-export from `sdk/` |
+| `./sdk` | `sdk.ts` | Re-export from `sdk/` |
+| `./terminal-sdk`, `./visual-sdk`, `./accessibility-sdk`, `./video-sdk`, `./tunnel-sdk`, `./browser-sdk` | The matching `*-sdk.ts` file | Re-export from `sdk/` |
+| `./app-artifacts` | `app-artifact-client.ts` | Re-export from `sdk/` |
+| `./contracts` | `contracts.ts` (packaged schema reader) | Re-export from `sdk/` |
+| `./browser-runtime` | `browser-runtime.ts` (a browser process service, not a client) | Stays where it is; it is not SDK code |
+
+Adding exports is allowed and expected: new capability entry points are added
+beside the existing ones (for example `canaveral-machines/sdk/files`), and
+each addition is listed in its pull request. Existing subpaths are preserved,
+not renamed or narrowed. The import check classifies `coordination/src/sdk/`
+as the SDK zone once it exists.
+
+## Where new code goes
+
+| You are adding | Put it in | Notes |
+| --- | --- | --- |
+| A type, constant, validator or framing used by more than one boundary | `coordination/src/protocol/` | Wire types, error vocabulary, receipts, limits. No I/O, no SQLite, no native calls |
+| Host behaviour: assignment handling, receipts on the host, guest channels, local state, the standalone API | `host.ts`, `canaverald.ts` and the host directories (`guest/`, `host-runtimes/`, `updates/`, `cold-storage/`) | Never imports `control/` or SDK files |
+| Support for a runtime, or a capability adapter for one | `coordination/src/providers/` or the module's own directory | Implements the [host module](host-modules.md) interface; never talks to the controller |
+| Controller logic: accounts, leasing, placement, capacity, routes | `coordination/src/control/` behind `createModule` | Never imports host or SDK code; reaches hosts only over the host API |
+| A client for consumers, the CLI, MCP or the dashboard | The SDK files (later `coordination/src/sdk/`) | Imports only `protocol/`; one call per capability operation |
+| A new capability or operation | First its contract in [capability contracts](capability-contracts.md), then `protocol/` types, then the conformance suite, then adapters | A runtime without it declares nothing and returns `capability_unsupported` |
+
+### Reading `check:boundaries` failures
+
+`npm run check:boundaries` (`script/check_boundaries.mjs`) prints one line per
+problem and exits non-zero:
+
+- `New boundary crossing: A -> B` means file `A` now imports file `B` across a
+  forbidden boundary. Move the shared part of `B` into `protocol/` and import
+  it from there in both places. Do not add the edge to the allowlist.
+- `Resolved crossing still allowlisted; remove it: A -> B` means a listed
+  crossing no longer exists. Delete that line from
+  `script/boundary-allowlist.json` in the same pull request.
+
+The allowlist only shrinks. To regenerate it after removing crossings, run
+`node script/check_boundaries.mjs --write` and check that the diff only
+deletes lines; a regeneration that adds a line is a new crossing and must be
+fixed instead.
+
+## Compatibility and versioning
+
+- Canaveral is pre-1.0 and follows 0.x semantic versioning: a minor release
+  (0.10.0, 0.11.0) may add and deprecate surfaces; a patch release does not
+  change wire formats or exports.
+- A replaced route stays as an alias that returns a byte-identical body, with
+  `Deprecation` and `Link: <successor>; rel="successor-version"` headers, and
+  is removed no earlier than 0.12.0 ([compatibility](capability-contracts.md#compatibility)).
+- A moved SDK module stays importable from every 0.9.0 subpath as an identical
+  re-export until at least 0.12.0. New exports are additive and may arrive in
+  any minor release.
+- Removal happens only in a minor release whose notes list each removed route
+  and export.
+- Every stage pull request lists its wire changes (routes, fields, headers,
+  codes) and package export changes in its description, or states that it has
+  none.
 
 ## Acceptance limits
 

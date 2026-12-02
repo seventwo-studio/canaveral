@@ -5,9 +5,9 @@ import { constants } from 'node:fs';
 import { open, lstat, link, rename, unlink, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join, isAbsolute, win32 } from 'node:path';
-import type { ContainerDirectory, ContainerFiles } from './providers/mobile.ts';
-import { WindowsRoot, component, directoryStamp, safeIdentity } from './guest/windows/files.ts';
-import type { FileIdentity, Handle, WindowsFileAPI } from './guest/windows/files.ts';
+import type { ContainerDirectory, ContainerFiles } from './protocol/native-file-types.ts';
+import { WindowsRoot, component, directoryStamp, safeIdentity } from './protocol/windows/files.ts';
+import type { FileIdentity, Handle, WindowsFileAPI } from './protocol/windows/files.ts';
 import { isDeepStrictEqual } from 'node:util';
 
 export type PublishResult = 'published' | 'exists';
@@ -205,12 +205,12 @@ export function scopedDownloadFiles(options: { helperPath?: string } = {}): Down
   if (options.helperPath !== undefined && !isAbsolute(options.helperPath)) throw new FilePublicationError('unavailable', 'Use an absolute filesystem-helper path.');
   if (process.platform === 'linux') return linuxDownloadFiles();
   if (process.platform === 'win32') return windowsDownloadFiles(async () => {
-    const { nativeTransport, Win32Files } = await import('./guest/windows/native.ts');
+    const { nativeTransport, Win32Files } = await import('./protocol/windows/native-files.ts');
     const worker = nativeTransport(() => true, () => true, 30_000);
     return { api: new Win32Files(worker), close: () => worker.close() };
   });
   return { async openDirectory(path) {
-    const { nativeContainerFiles, mobileNativeHelper } = await import('./providers/mobile-native.ts');
+    const { nativeContainerFiles, mobileNativeHelper } = await import('./protocol/native-files.ts');
     const helper = mobileNativeHelper(options.helperPath === undefined ? {} : { mobileNativeHelper: options.helperPath });
     return containerDownloadFiles(nativeContainerFiles(helper)).openDirectory(path);
   } };

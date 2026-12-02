@@ -4,7 +4,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { ServiceError } from '../errors.ts';
 import { authorized, canonical, integer, markCaptureNotRunning, unsupported } from './mobile.ts';
-import { MAX_VIDEO_READ_MS } from '../mobile-video.ts';
+import { MAX_VIDEO_READ_MS } from '../protocol/video.ts';
 import type { Authorized, NativePipe, RecordValue } from './mobile.ts';
 import type { AndroidProvider } from './android.ts';
 

@@ -184,11 +184,12 @@ export class GuestAccess {
     await this.control(machine, image, folder, { action: "shell-open", arguments: { session } });
     await this.control(machine, image, folder, { action: "shell-write", arguments: { session, text: "sudo -n systemctl poweroff\n" } });
   }
-  async streamUpload(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, path: string, app: string | undefined, reader: ByteReader, size: number, check: Authority): Promise<Record<string, unknown>> {
+  async streamUpload(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, path: string, app: string | undefined, reader: ByteReader, size: number, check: Authority, strictAuthority = false): Promise<Record<string, unknown>> {
     if (app !== undefined) throw new ServiceError("Linux guest files do not use app containers.", 400);
     guestPath(path, "absolute"); transferSize(size);
     if (!authorized(check)) throw new ServiceError("Upload authorization ended before opening the guest connection.", 401);
     const b = await this.binding(machine, image, folder), guard = { authorized: () => authorized(check) && authorized(b.authorized) };
+    if (strictAuthority && !guard.authorized()) throw new ServiceError("Upload authorization ended before dispatch.", 401);
     const { request, response } = this.open(b, "PUT", "/file", { "Content-Length": size, "X-Canaveral-Path": encodeURIComponent(path) });
     let sent = false;
     try {
@@ -202,10 +203,11 @@ export class GuestAccess {
     } catch { throw new ServiceError("Guest upload publication may have occurred; inspect before retrying.", 409, { code: "upload_publication_uncertain", retryable: false, ...(sent ? { outcome: "unknown" as const } : {}) }); }
     finally { request.destroy(); }
   }
-  async streamDownload(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, path: string, app?: string, check: Authority = () => true): Promise<VerifiedDownload> {
+  async streamDownload(machine: Record<string, unknown>, image: Record<string, unknown>, folder: string, path: string, app?: string, check: Authority = () => true, strictAuthority = false): Promise<VerifiedDownload> {
     if (app !== undefined) throw new ServiceError("Linux guest files do not use app containers.", 400);
     guestPath(path, "absolute"); if (!authorized(check)) throw new ServiceError("Download authorization ended.", 401);
     const b = await this.binding(machine, image, folder), live = () => authorized(check) && authorized(b.authorized);
+    if (strictAuthority && !live()) throw new ServiceError("Download authorization ended before dispatch.", 401);
     const headers = { "X-Canaveral-Path": encodeURIComponent(path) }, { request, response } = this.open(b, "GET", "/file", headers);
     request.end(); let r: IncomingMessage;
     try { r = await response; } catch (error) { request.destroy(); throw error; }

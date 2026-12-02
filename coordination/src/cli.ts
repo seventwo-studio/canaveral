@@ -8,10 +8,11 @@ import { parseArgs } from "node:util";
 import { secret, ServiceError } from "./errors.ts";
 import type { ParseArgsConfig } from "node:util";
 import {
-  CliClient, CliError, credential, expandPath, handleAccount, HOST_CONFIG_BYTES, metadata, option, positional,
+  CliError, credential, expandPath, handleAccount, HOST_CONFIG_BYTES, metadata, option, positional,
   privateInput, privateOutput, promptPassword, record, removeSameFile, uuid,
 } from "./account-cli.ts";
 import type { AccountContext, CliArguments, RequestClient } from "./account-cli.ts";
+import { OperatorClient, operatorMachines } from "./sdk/operator-client.ts";
 import { handleObservability, OBSERVABILITY_COMMANDS } from "./observability-cli.ts";
 import type { ObservabilityIO } from "./observability-cli.ts";
 
@@ -581,19 +582,17 @@ async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
     if (format !== 'apk' && format !== 'ios-app-tar') throw new CliError('Use apk or ios-app-tar.');
     result = { ...await uploadAppArtifactFile(client, { machineId: uuid(positional(args)), file: expandPath(positional(args, 1)), id: uuid(option(args, 'request-id')), format }) };
   } else if (args.command === 'app-artifact') {
-    const path = `/v1/app-artifacts/${uuid(positional(args))}`;
-    result = args.options.delete ? await client.request('POST', path + '/delete', {}) : await client.request('GET', path);
+    const id = uuid(positional(args)), machines = operatorMachines(client);
+    result = args.options.delete ? await machines.deleteArtifact(id) : await machines.artifact(id);
   } else if (args.command === "device") {
     const action = positional(args, 1); if (!deviceActions.includes(action)) throw new CliError("Unsupported device action.");
-    const { operationRequest } = await import("./protocol/device-operations.ts");
-    const validated = operationRequest({ id: uuid(option(args, "request-id")), action, arguments: args.options["arguments-file"] ? await jsonFile(option(args, "arguments-file")) : {} });
-    const body = { id: validated.id, action: validated.action, arguments: validated.arguments };
-    result = await client.request("POST", `/v1/machines/${uuid(positional(args))}/operations`, body);
+    const request = { id: uuid(option(args, "request-id")), action, arguments: args.options["arguments-file"] ? await jsonFile(option(args, "arguments-file")) : {} };
+    result = await operatorMachines(client).operate(positional(args), request);
   } else if (args.command === "operation" && args.options["resolve-file"]) {
     if (args.options.output) throw new CliError("Use --output or --resolve-file, not both.");
-    result = await client.request("POST", `/v1/operations/${uuid(positional(args))}/resolve`, await jsonFile(option(args, "resolve-file")));
+    result = await operatorMachines(client).resolveOperation(uuid(positional(args)), await jsonFile(option(args, "resolve-file")));
   } else if (args.command === "operation") {
-    result = await client.request("GET", `/v1/operations/${uuid(positional(args))}`);
+    result = await operatorMachines(client).operation(uuid(positional(args)));
     if (args.options.output) {
       const binary = record(result.result);
       if (result.state !== "succeeded" || typeof binary.data !== "string") throw new CliError("Operation has no successful binary result to save.");
@@ -602,7 +601,7 @@ async function handleRemote(args: CliArguments, io: CliIO): Promise<void> {
       if (data.toString("base64") !== binary.data) throw new CliError("Operation binary result is not canonical base64.", 502);
       await io.output(option(args, "output"), async write => write(data)); result.result = { output: option(args, "output"), mediaType: binary.mediaType };
     }
-  } else if (["start", "stop"].includes(args.command)) result = await client.request("POST", `/v1/machines/${uuid(positional(args))}/desired`, { state: args.command === "start" ? "running" : "stopped" });
+  } else if (["start", "stop"].includes(args.command)) result = await operatorMachines(client).desired(uuid(positional(args)), args.command === "start" ? "running" : "stopped");
   else if (["drain", "accept"].includes(args.command)) result = await client.request("POST", `/v1/hosts/${uuid(positional(args))}/accepting`, { enabled: args.command === "accept" });
   else if (args.command === "capture-recovery") {
     result = await client.request("POST", `/v1/hosts/${uuid(positional(args))}/capture-recovery/clear`,
@@ -731,7 +730,7 @@ export async function main(argv = process.argv.slice(2), overrides: Partial<CliI
   // The stable launcher has a fixed bootstrap argv; ordinary CLI parsing is unchanged.
   if (!daemon && process.env.CANAVERAL_UPDATE_CANDIDATE === "1" && argv.length === 4 && argv[0] === "--config" && argv[2] === "--state") argv = ["host", ...argv];
   const io: CliIO = { stdout: text => { process.stdout.write(text); }, stderr: text => { process.stderr.write(text); },
-    client: (url, token, allowHttp) => new CliClient(url, token, allowHttp), password: promptPassword, output: privateOutput, runtime: defaults, ...overrides };
+    client: (url, token, allowHttp) => new OperatorClient(url, token, allowHttp), password: promptPassword, output: privateOutput, runtime: defaults, ...overrides };
   try {
     let boundary = 0;
     while (boundary < argv.length) {
