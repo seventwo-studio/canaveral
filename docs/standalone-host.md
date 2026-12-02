@@ -1,6 +1,8 @@
 # Standalone host
 
-Status: fixture-verified (1 December 2026); native acceptance is pending. This
+Status: fixture-verified (1 December 2026); native acceptance is pending. The
+[Apple trial](#native-trial-apple) passed on one Mac on 2 December 2026; Linux
+and the enroll step are pending. This
 is the stage 5 contract of the [component boundaries](component-boundaries.md)
 plan. It adds a wire surface (the host-local API) and one additive
 heartbeat field; both are listed under [wire changes](#wire-changes).
@@ -235,3 +237,18 @@ The portable fixtures cover:
 Current limits: local creation refuses templates that need controller
 preparation, terminal reconnect is not advertised, and interrupted transfer or
 artifact handles stay fenced across a restart.
+
+### Native trial (Apple)
+
+On 2 December 2026 a standalone `canaverald` with no controller ran on one Apple
+silicon Mac with a headless Ubuntu arm64 template. It served inventory and
+module status over the owner-only socket and created, started, stopped and
+deleted local Apple VMs for two owners. Each owner got 404 on the other's
+machine, and deletion released capacity and storage. The first delete failed
+closed because the Rust `apple-native-helper` was not built in the source
+checkout. `--check` did not report the missing helper. A retry after building it
+completed the deletion. See the
+[trial record](../coordination/native-acceptance/standalone-apple-host.md).
+Status: Apple trial passed on one Mac; Linux pending. The enroll step with local
+work present did not run, and capability routes other than lifecycle need a
+guest-access template, which local creation does not yet accept.

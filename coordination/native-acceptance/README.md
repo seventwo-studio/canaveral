@@ -947,3 +947,11 @@ controller upgrade with two workloads running, and relay capability observation.
 The [trial record](cold-storage-apple-linux.md) covers park, restore, park
 abort and parked delete of one Linux desktop on one Apple silicon host with a
 directory store, and the limits of that trial. No S3 server was involved.
+
+## Standalone host Apple trial (2026-12-02)
+
+The [trial record](standalone-apple-host.md) covers a standalone `canaverald`
+with no controller on one Apple silicon host. It read inventory and module
+status, then created, started, stopped and deleted local Apple VMs through the
+host-local API with two owners. Apple trial passed on one Mac; Linux and the
+enroll step are pending.
