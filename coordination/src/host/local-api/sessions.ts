@@ -123,8 +123,8 @@ export class LocalSessions {
 
   busy(): boolean { return [...this.rows.values()].some(row => this.live(row) || row.active); }
 
-  uses(target: string): boolean {
-    return [...this.rows.values()].some(row => row.view.target === target && (this.live(row) || row.active));
+  uses(target: string, owner: string): boolean {
+    return [...this.rows.values()].some(row => row.view.target === target && row.owner === owner && (this.live(row) || row.active));
   }
 
   private end(row: SessionRow, state: StreamSessionView["state"]): void {
@@ -164,12 +164,12 @@ export class LocalSessions {
       return { status: 200, body: this.value(existing) };
     }
     const now = Date.now(), active = [...this.rows.values()].filter(row => this.current(row) || row.active);
-    const targetRows = active.filter(row => row.view.target === target);
+    const targetRows = active.filter(row => row.view.target === target && row.owner === owner);
     if (!authorized() || this.closed) throw new ServiceError("Session authorization ended.", 401);
     if (this.rows.size >= 4096 || active.length >= 16 || targetRows.length >= 4 ||
         active.filter(row => row.credential === credential).length >= 8 ||
         active.filter(row => row.owner === owner).length >= 8 ||
-        [...this.rows.values()].filter(row => row.view.target === target).length >= 64) {
+        [...this.rows.values()].filter(row => row.view.target === target && row.owner === owner).length >= 64) {
       throw new ServiceError("Host-local session limit reached.", 429);
     }
     if (spec.exclusive) {

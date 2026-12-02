@@ -3,6 +3,7 @@ import { APP_ARTIFACT_BYTES, APP_CHUNK_BYTES } from "../../app-artifact-contract
 import { ServiceError } from "../../errors.ts";
 import type { AdapterContext, AppsAdapter, ArtifactReceipt, ArtifactUpload } from "../../protocol/capabilities/adapters.ts";
 import { capabilityUnsupported } from "../../protocol/capabilities/errors.ts";
+import { relayAbort } from "./requests.ts";
 import { exact } from "../../protocol/session-protocol.ts";
 import { decodeData, uuid } from "../../protocol/transfers.ts";
 import type { LocalAdmission } from "./admission.ts";
@@ -42,9 +43,9 @@ export class LocalArtifacts {
     if (this.read(id, target, owner).state !== "ready") throw conflict();
   }
 
-  private validate(expected: ArtifactReceipt, actual: ArtifactReceipt, state: ArtifactReceipt["state"], received: number): ArtifactReceipt {
+  private validate(expected: ArtifactReceipt, actual: ArtifactReceipt, state: ArtifactReceipt["state"], received: number, nativeId: unknown): ArtifactReceipt {
     const { id, target, format, bytes, sha256, chunkBytes } = expected;
-    if (actual.id !== id || actual.target !== target || actual.format !== format || actual.bytes !== bytes || actual.sha256 !== sha256 ||
+    if (actual.id !== id || actual.target !== "machine:" + uuid(nativeId) || actual.format !== format || actual.bytes !== bytes || actual.sha256 !== sha256 ||
         actual.state !== state || actual.received !== received || actual.chunkBytes !== chunkBytes) throw uncertain();
     return { id, target, format, bytes, sha256, chunkBytes, received, state };
   }
@@ -68,18 +69,19 @@ export class LocalArtifacts {
     this.ledger.admitArtifact(id, target, owner, intent, { ...expected, uncertain: true }, 1 + Math.ceil(2 * bytes / 1024 ** 3));
     const handle: Handle = { authorized: ctx.authorized, abort: new AbortController() };
     this.handles.set(id, handle);
+    const detach = relayAbort(ctx.signal, handle.abort);
     const authorized = () => !handle.abort.signal.aborted && handle.authorized?.() === true;
     try {
       if (!authorized()) throw uncertain();
       handle.upload = await upload({ ...ctx, authorized, signal: handle.abort.signal }, intent);
       if (!authorized()) throw uncertain();
       const actual = await handle.upload.read();
-      const result = this.validate(expected, actual, "uploading", 0);
+      const result = this.validate(expected, actual, "uploading", 0, ctx.machine.id);
       if (!authorized()) throw uncertain();
       this.ledger.finishArtifact(id, result, false);
       return { status: 201, body: result };
     } catch { throw uncertain(); }
-    finally { delete handle.authorized; }
+    finally { detach(); delete handle.authorized; }
   }
 
   async change(id: string, target: string, owner: string, ctx: AdapterContext, action: string, body: Record<string, unknown>): Promise<LocalReply> {
@@ -106,14 +108,15 @@ export class LocalArtifacts {
       } else throw notFound();
     }
     const handle = this.handles.get(id);
-    if (!handle?.upload || handle.authorized || !ctx.authorized()) throw uncertain();
+    if (!handle?.upload || handle.abort.signal.aborted || handle.authorized || !ctx.authorized()) throw uncertain();
     handle.authorized = ctx.authorized;
+    const detach = relayAbort(ctx.signal, handle.abort);
     try {
       this.ledger.finishArtifact(id, { ...expected, uncertain: true }, false);
       const receipt = await operation(handle.upload);
       if (!ctx.authorized()) throw uncertain();
       // Cleanup receipts can retain the final cursor or reset it to zero.
-      const result = this.validate(expected, receipt, state, state === "deleted" && receipt.received === 0 ? 0 : received);
+      const result = this.validate(expected, receipt, state, state === "deleted" && receipt.received === 0 ? 0 : received, ctx.machine.id);
       this.ledger.finishArtifact(id, result, state === "deleted");
       if (state === "deleted") this.handles.delete(id);
       return { body: result };
@@ -121,6 +124,6 @@ export class LocalArtifacts {
       if (error instanceof ServiceError && error.status === 409 && error.outcome === undefined && action === "chunks" &&
           Number(body.offset) < expected.received) this.ledger.finishArtifact(id, expected, false);
       throw error instanceof ServiceError && error.outcome === undefined ? error : uncertain();
-    } finally { delete handle.authorized; }
+    } finally { detach(); delete handle.authorized; }
   }
 }

@@ -103,6 +103,22 @@ test("physical runtime selection and native inference enforce platform restricti
 test("a leased binding cannot be converted into unfenced administrative execution",async t=>{
   const f=fixture(t);delete f.machine.lease;await assert.rejects(f.provider.reconcile(f.machine,f.image,f.folder),/another assignment/);assert.equal(f.commands.length,0);
 });
+test("controller lease deletion still requires its terminal cleanup intent", async t => {
+  const f = fixture(t), localDeletionId = randomUUID();
+  f.machine.desired = "stopped";
+  f.machine.localDeletionId = localDeletionId;
+  const image = { ...f.image, _localAuthorized: () => true };
+  assert.equal(f.provider.canDeleteLocal(image), false);
+  const local = new LibvirtProvider({ ...f.provider.config, unfilteredDomainInventory: true,
+    adapters: { ...f.adapters, effectiveUid: () => 0 } }, f.root);
+  assert.equal(local.canDeleteLocal(image), true);
+  assert.equal(local.canDeleteLocal({ ...image, tpm: true }), false);
+  await assert.rejects(f.provider.removeOwnedStorage(f.machine, image, f.folder, localDeletionId));
+  f.terminal();
+  await assert.rejects(f.provider.removeOwnedStorage(f.machine, image, f.folder, localDeletionId), /intent differs/);
+  assert.equal(f.commands.length, 0);
+  assert.ok(fs.existsSync(f.disk));
+});
 test("administrative shutdown rechecks full metadata and uncertain calls do not replay",async t=>{
   const f=fixture(t);delete f.machine.lease;save(join(f.folder,"assignment.json"),{fingerprint:fingerprint(f.machine)});
   const b=new LibvirtLeaseBinding({...f.binding,lease_id:f.machine.id as string});f.write("libvirt-binding",{...f.spec,binding:{...b}});f.write("libvirt-execution",{...b.identity(),phase:"prepared"});f.driver.xml=bindDomainXML(domainXML(f.machine,f.image,f.disk),b);f.driver.state="running";f.machine.desired="stopped";
@@ -252,4 +268,63 @@ test("DAC label validation accepts live labels and refuses relabelling or a seco
   validateDomainXML(xml,f.binding,label);
   validateDomainXML(xml.replace(`${label}</label></seclabel>`,`${label}</label><imagelabel>${label}</imagelabel></seclabel><seclabel type="dynamic" model="apparmor" relabel="yes"><label>libvirt-a</label><imagelabel>libvirt-a</imagelabel></seclabel>`),f.binding,label);
   for(const changed of [xml.replace(`>${label}<`,">root:root<"),xml.replace('type="static"','type="dynamic"'),xml.replace('relabel="no"','relabel="yes"'),xml.replace("</seclabel>",`</seclabel><seclabel type="static" model="dac" relabel="no"><label>${label}</label></seclabel>`),xml.replace(`${label}</label>`,`${label}</label><baselabel>x</baselabel>`),bindDomainXML(domainXML(f.machine,f.image,f.disk),f.binding)])assert.throws(()=>validateDomainXML(changed,f.binding,label));
+});
+
+test("local administrative mutation rechecks authorization after native inspection", async t => {
+  for (const action of ["start", "shutdown"]) await t.test(action, async t => {
+    const f = fixture(t), run = f.adapters.run!;
+    delete f.machine.lease;
+    f.machine.desired = action === "start" ? "running" : "stopped";
+    f.driver.state = action === "start" ? "shut off" : "running";
+    const b = new LibvirtLeaseBinding({ ...f.binding, lease_id: f.machine.id as string });
+    save(join(f.folder, "assignment.json"), { fingerprint: fingerprint(f.machine) });
+    f.write("libvirt-binding", { ...f.spec, binding: { ...b } });
+    f.write("libvirt-execution", { ...b.identity(), phase: "start-requested" });
+    f.driver.xml = bindDomainXML(domainXML(f.machine, f.image, f.disk), b);
+    let allowed = true, inspections = 0;
+    f.image._localAuthorized = () => allowed;
+    f.adapters.run = async (argv, options) => {
+      if (argv[3] === "dumpxml" && ++inspections === 3) allowed = false;
+      return run(argv, options);
+    };
+    await assert.rejects(f.provider.reconcile(f.machine, f.image, f.folder), { status: 401 });
+    assert.ok(!f.commands.some(command => command[3] === action));
+    assert.equal(inspections, 3);
+  });
+});
+
+test("libvirt startup is observed without replaying the launch and absence requires storage and domain proof", async t => {
+  const f = fixture(t), run = f.adapters.run!;
+  delete f.machine.lease;
+  const b = new LibvirtLeaseBinding({ ...f.binding, lease_id: f.machine.id as string });
+  save(join(f.folder, "assignment.json"), { fingerprint: fingerprint(f.machine) });
+  f.write("libvirt-binding", { ...f.spec, binding: { ...b } });
+  f.write("libvirt-execution", { ...b.identity(), phase: "start-requested" });
+  f.driver.xml = bindDomainXML(domainXML(f.machine, f.image, f.disk), b);
+  f.image._localAuthorized = () => true;
+  let uid = 0, reportedUri = "qemu:///system";
+  f.provider.config.unfilteredDomainInventory = true;
+  f.adapters.effectiveUid = () => uid;
+  f.adapters.run = async (argv, options) => {
+    if (argv[3] === "uri") return reportedUri;
+    if (argv[3] === "list") return f.driver.present ? (argv.includes("--name") ? "cvm-" + f.machine.id : String(f.machine.id)) : "";
+    return run(argv, options);
+  };
+  assert.deepEqual(await f.provider.reconcile(f.machine, f.image, f.folder), { state: "starting" });
+  f.driver.state = "running";
+  assert.equal(await f.provider.observeLocal(f.machine, f.image, f.folder, () => true), "running");
+  assert.equal(f.commands.filter(command => command[3] === "start").length, 1);
+  assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), false);
+  fs.rmSync(f.storage, { recursive: true });
+  assert.equal(await f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder), false);
+  f.driver.present = false;
+  const gone = () => f.provider.assignmentGone(String(f.machine.id), f.machine, f.folder);
+  uid = 1234;
+  assert.equal(await gone(), false, "an empty unprivileged listing is inconclusive");
+  uid = 0; reportedUri = "qemu:///session";
+  assert.equal(await gone(), false);
+  reportedUri = "qemu:///system"; f.provider.config.unfilteredDomainInventory = false;
+  assert.equal(await gone(), false, "privileges alone cannot rule out server ACL filtering");
+  f.provider.config.unfilteredDomainInventory = true;
+  assert.equal(await gone(), true);
 });

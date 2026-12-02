@@ -24,6 +24,7 @@ Usage: canaverald [--url ORIGIN] [--allow-http] --config FILE --state DIR [optio
        canaverald runtimes install|verify|remove BACKEND --config FILE --state DIR [--version V] [--dry-run] [--json]
 
        canaverald local-api credential create|list|revoke --state DIR [options]
+       canaverald local-api reservation list|release --state DIR [options]
 
 --standalone                  Serve the host-local API without controller enrollment
 --check                       Probe runtime prerequisites without enrolling

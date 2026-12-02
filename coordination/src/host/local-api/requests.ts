@@ -72,7 +72,7 @@ function fileCall(adapter: FilesAdapter, descriptor: CapabilityDescriptor<"files
 }
 
 export function queuedCall(adapters: Partial<CapabilityAdapters>, capability: CapabilityName, operation: string,
-  descriptor: CapabilityDescriptor<CapabilityName>, body: Record<string, unknown>) {
+  descriptor: CapabilityDescriptor<CapabilityName>, body: Record<string, unknown>, publicId: string) {
   const { id, ...args } = body;
   const requestId = uuid(id);
   if (capability === "files" && adapters.files) {
@@ -112,8 +112,8 @@ export function queuedCall(adapters: Partial<CapabilityAdapters>, capability: Ca
         if (loss !== "host" && loss !== "store") throw new ServiceError("Invalid loss confirmation.", 400);
         const abandon = adapterMethod(lifecycle, "abandon");
         return { id: requestId, call: (ctx: AdapterContext) => {
-          if (ctx.machine.id !== confirmed) throw new ServiceError("Machine confirmation differs.", 400);
-          return abandon(ctx, { confirmMachineId: confirmed, loss });
+          if (publicId !== confirmed) throw new ServiceError("Machine confirmation differs.", 400);
+          return abandon(ctx, { confirmMachineId: uuid(ctx.machine.id), loss });
         } };
       }
       default: throw capabilityUnsupported();
@@ -127,4 +127,12 @@ export function queuedCall(adapters: Partial<CapabilityAdapters>, capability: Ca
   if (!adapter) throw capabilityUnsupported();
   const call = adapterMethod(adapter, operation) as (ctx: AdapterContext, request?: Record<string, unknown>) => Promise<unknown>;
   return { id: requestId, call: (ctx: AdapterContext) => Object.keys(validated).length ? call(ctx, validated) : call(ctx) };
+}
+
+/** Relay just the active request's cancellation into a retained adapter handle. */
+export function relayAbort(signal: AbortSignal, controller: AbortController): () => void {
+  const abort = () => controller.abort(signal.reason);
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  return () => signal.removeEventListener("abort", abort);
 }

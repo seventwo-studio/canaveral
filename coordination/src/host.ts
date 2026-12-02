@@ -75,6 +75,7 @@ import type { LocalMachine } from "./host/local-api/admission.ts";
 import { LocalAdmission } from "./host/local-api/admission.ts";
 import { resources as resourceVector } from "./protocol/templates.ts";
 import { localApiConfig, removeRememberedSocket, type LocalApiConfig } from "./host/local-api/config.ts";
+import { trustedPrivateDirectory } from "./host/local-api/private-path.ts";
 import { listenLocalApi } from "./host/local-api/server.ts";
 import { localHostIdentity, standaloneOptions } from "./host/local-api/startup.ts";
 import type { HostModule, ModuleCheck } from "./protocol/host-module.ts";
@@ -214,6 +215,8 @@ export class HostRunner {
   private localStartupChecks?: ReadonlyMap<string, ModuleCheck>;
   private localAdmission?: LocalAdmission;
   private localMachines?: LocalMachines;
+  private readonly localReconcileStop = new AbortController();
+  private localReconcileLoop?: Promise<void>;
   private controllerAdmissionReady = false;
   private localListener?: Awaited<ReturnType<typeof listenLocalApi>>;
   private shutdown: Promise<void> | undefined;
@@ -492,7 +495,8 @@ export class HostRunner {
       if (!info?.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o700) {
         throw new ServiceError("Pre-provision Kubernetes host state as an owned 0700 directory.", 409);
       }
-    } else privateDirectory(this.state);
+    } else if (this.localConfig) trustedPrivateDirectory(this.state);
+    else privateDirectory(this.state);
     this.library = new ImageLibrary(this.state);
     this.config.templates = [...recordsWithoutIds(config.templates), ...this.library.definitions()];
     this.offer = hostOffer(this.config, platform);
@@ -672,7 +676,21 @@ export class HostRunner {
   }
   async importImage(metadata: RecordValue, source: ImageReader, size: number, authorized: () => boolean, committed = false): Promise<RecordValue> {
     if (this.updateAdmissionBlocked) throw new ServiceError("Host update admission is fenced.", 409);
-    return this.localWork(() => this.library.importStream(metadata, source, size, authorized, imageSettings(this.config, metadata)), committed);
+    if (!this.localAdmission) return this.localWork(() => this.library.importStream(metadata, source, size, authorized, imageSettings(this.config, metadata)), committed);
+    const settings = imageSettings(this.config, metadata), key = "upload:" + identifier(metadata.id);
+    const done = this.beginLocalWork(committed);
+    const admission = this.localAdmission;
+    try {
+      return await this.library.importStream(metadata, source, size, authorized, {
+        ...settings,
+        beforeScratch: () => {
+          if (!admission.holdControllerWork(key, true)) {
+            throw new ServiceError("Local machines hold shared capacity or this upload still needs cleanup proof.", 409);
+          }
+        },
+        scratchReleased: () => admission.releaseControllerWork(key),
+      });
+    } finally { done(); }
   }
   private async imageWork(task: RecordValue, context: HostWorkContext): Promise<RecordValue> {
     if (task.kind === "registry") return { ...await this.library.registryImport(task, {
@@ -1242,8 +1260,17 @@ export class HostRunner {
       if (!task) continue;
       if (kind === "images" && task.kind === "import" && !this.library.records().some(r => r.public.id === task.id)) continue;
       const id = identifier(task.id), authorized = (): boolean => this.fresh() && this.queues[kind]!.some(t => t.id === id && t.desired !== "cancelled");
-      if (kind === "inference" && adapter) this.launch(`${kind}:${id}`, authorized, async context => this.publish(target, id, await adapter.execute(task, context)));
-      else this.launch(`${kind}:${id}`, authorized, context => this.durableWork(kind, task, target, c => adapter ? adapter.execute(task, c) : Promise.resolve({ state: "failed", result: { code: "capability_unsupported", detail: `No ${kind} execution adapter is installed; no effect was started.` } }), context));
+      const key = `${kind}:${id}`;
+      if (this.localAdmission && !this.localAdmission.holdControllerWork(key)) continue;
+      if (kind === "inference" && adapter && !this.localAdmission) {
+        this.launch(key, authorized, async context => this.publish(target, id, await adapter.execute(task, context)));
+      } else {
+        this.launch(key, authorized, async context => {
+          await this.durableWork(kind, task, target, c => adapter ? adapter.execute(task, c) :
+            Promise.resolve({ state: "failed", result: { code: "capability_unsupported", detail: `No ${kind} execution adapter is installed; no effect was started.` } }), context);
+          if (["succeeded", "failed", "cancelled"].includes(String(target.get(id)?.state))) this.localAdmission?.releaseControllerWork(key);
+        });
+      }
     }
   }
   private stepLegacyCaptureReceipts(): void {
@@ -2366,7 +2393,11 @@ export class HostRunner {
         this.localAdmission.recoverController(this.retainedAssignments([]).values());
       }
       this.captureJournals.scan();
-      removeRememberedSocket(this.state);
+      try { removeRememberedSocket(this.state); }
+      catch (error) {
+        if (this.localConfig) throw error;
+        (this.dependencies.log ?? console.warn)("Remembered local API socket could not be removed safely.");
+      }
       if (this.kubernetes) await this.connect();
       for (const image of this.config.templates as RecordValue[]) if (image.source && !image.catalogueImageId) {
         const cache = imageCache(this.config, image);
@@ -2385,7 +2416,14 @@ export class HostRunner {
       if (this.localConfig) await this.startLocalApi();
       if (!this.config.standalone) this.loops.push(this.loop(async () => { try { await this.poll(); } catch { this.log("Host heartbeat failed; enforcing retained execution deadlines."); } }, this.pollInterval * 1000));
       this.loops.push(this.loop(() => this.step(), 100));
-      if (this.localMachines) this.loops.push(this.loop(() => this.localMachines!.reconcile(this.stopController.signal), 5000));
+      if (this.localMachines) {
+        const signal = this.localReconcileStop.signal;
+        this.localReconcileLoop = this.loop(async () => {
+          await this.localMachines!.reconcile(signal);
+          await this.releaseMissingControllerReservations(signal);
+        }, 5000, signal);
+        this.loops.push(this.localReconcileLoop);
+      }
       this.loops.push(this.loop(() => this.deadlines(), 100));
       this.loops.push(this.loop(() => this.cleanupStep(), 100));
       this.loops.push(this.loop(() => this.collectResources(), 5000));
@@ -2406,7 +2444,7 @@ export class HostRunner {
         const module = this.runtimeModules.get(runtime);
         return { context: { machine: entry.machine, image, folder },
           adapters: this.dependencies.localCapabilityAdapters?.(module!, entry.machine) ?? (module?.adapters ?? {}) as unknown as Partial<CapabilityAdapters>,
-          canDelete: typeof runtime.removeOwnedStorage === "function" };
+          canDelete: typeof runtime.removeOwnedStorage === "function" && (runtime.canDeleteLocal?.(image) ?? true) };
       },
       gate: cleanup => {
         if (this.closed || (!cleanup && (this.updateAdmissionBlocked || this.maintenanceFence))) {
@@ -2414,11 +2452,17 @@ export class HostRunner {
         }
       },
       lifecycle: (entry, action, context) => this.reconcileLocal(entry, action, context),
+      observe: (entry, context) => this.context(entry.machine).runtime.observeLocal?.(entry.machine, context.image, context.folder, context.authorized) ?? Promise.resolve(undefined),
     });
   }
 
   private prepareLocalMachine(intent: RecordValue, ownerId: string): RecordValue {
     if (!this.config.standalone && !this.controllerAdmissionReady) throw new ServiceError("Awaiting the first authenticated controller assignment inventory.", 503);
+    if (this.updateExternalWork || ([["inference", this.inferenceReports], ["images", this.imageReports]] as const).some(([kind, reports]) =>
+      [...reports.values()].some(report => ["running", "unknown"].includes(String(report.state))) ||
+      this.queues[kind]?.some(task => task.desired !== "cancelled" && !TERMINAL.has(String(reports.get(String(task.id))?.state))))) {
+      throw new ServiceError("Controller work holds shared host capacity.", 409);
+    }
     const id = identifier(intent.id), hostId = localHostIdentity(this.state);
     if (intent.blueprintId || intent.hostId && intent.hostId !== hostId) throw capabilityUnsupported("Local creation needs an installed host template.");
     const templates = this.offer.templates as RecordValue[];
@@ -2445,8 +2489,28 @@ export class HostRunner {
     return machine;
   }
 
+  private async releaseMissingControllerReservations(signal: AbortSignal): Promise<void> {
+    const admission = this.localAdmission;
+    if (!admission || !this.controllerAdmissionReady || !this.fresh()) return;
+    for (const id of admission.missingControllerIds()) {
+      if (signal.aborted || !this.fresh()) return;
+      const machine = this.updateAssignments.get(id), lease = this.guard.records.get(id);
+      if (!machine || (lease && !lease.retired) || this.active.size ||
+          this.assignments.some(current => current.id === id) || this.coldFenced(machine)) continue;
+      try {
+        const { runtime, folder } = this.context(machine);
+        if (await runtime.assignmentGone?.(id, machine, folder) !== true || signal.aborted || !this.fresh() ||
+            this.active.size || this.assignments.some(current => current.id === id)) continue;
+        if (admission.releaseMissingController(id)) {
+          this.updateAssignments.delete(id);
+          saveRecord(join(this.state, "update-assignments.json"), { machines: [...this.updateAssignments.values()] });
+        }
+      } catch { /* Missing or inconclusive native evidence leaves the reservation held. */ }
+    }
+  }
+
   private async reconcileLocal(entry: LocalMachine, action: "start" | "stop" | "delete",
-    authority: AdapterContext): Promise<"running" | "stopped" | "deleted"> {
+    authority: AdapterContext): Promise<"running" | "stopped" | "starting" | "stopping" | "deleted"> {
     const { machine, owner, id } = entry, { runtime, image, folder } = this.context(machine);
     const module = this.runtimeModules.get(runtime)!;
     const authorized = () => !this.closed && !authority.signal.aborted && authority.authorized();
@@ -2464,15 +2528,17 @@ export class HostRunner {
       const requestId = identifier(machine.localDeletionId);
       if (!runtime.removeOwnedStorage) throw capabilityUnsupported();
       // The provider proves both execution closure and verified owned storage removal.
-      const proof = await runtime.removeOwnedStorage(machine, image, folder, requestId);
-      if (proof.state !== "complete" || proof.id !== requestId || proof.machineId !== id) throw unknownOutcome();
+      const proof = await runtime.removeOwnedStorage(machine, { ...image, _localAuthorized: authorized }, folder, requestId);
+      if (!authorized() || proof.state !== "complete" || proof.id !== requestId || proof.machineId !== id) throw unknownOutcome();
       return "deleted";
     }
     if (present(join(folder, "deletion.json"))) throw unknownOutcome();
     const result = await this.moduleRegistry!.reconcile(module.name, {
-      machine, image: { ...image, _coldAuthorized: authorized }, folder, authorized, signal: authority.signal,
+      machine, image: { ...image, _coldAuthorized: authorized, _localAuthorized: authorized }, folder, authorized, signal: authority.signal,
     });
     const expected = action === "start" ? "running" : "stopped";
+    const transition = action === "start" ? "starting" : "stopping";
+    if (result.state === transition) return transition;
     if (result.state !== expected) throw unknownOutcome();
     return expected;
   }
@@ -2496,10 +2562,10 @@ export class HostRunner {
       upgrade: this.localMachines!.upgrade.bind(this.localMachines),
     });
   }
-  private async loop(work: () => Promise<void>, interval: number): Promise<void> {
-    while (!this.stopController.signal.aborted) {
+  private async loop(work: () => Promise<void>, interval: number, signal = this.stopController.signal): Promise<void> {
+    while (!signal.aborted) {
       try { await work(); } catch { this.log("Host worker failed; retained state requires inspection."); }
-      await delay(interval, this.stopController.signal);
+      await delay(interval, signal);
     }
   }
   async wait(): Promise<void> { await Promise.all(this.loops); }
@@ -2547,8 +2613,10 @@ export class HostRunner {
         await bounded(operation, timeout);
       } catch { failed = true; this.log("Host cleanup was not confirmed; inspect retained state."); }
     };
+    this.localReconcileStop.abort();
     if (this.localListener || this.localMachines) await cleanup(() => Promise.all([
-      this.localListener?.close(), this.localMachines?.close(),
+      this.localListener?.close(), this.localReconcileLoop?.then(() => this.localMachines?.close()),
+      this.localReconcileLoop ? undefined : this.localMachines?.close(),
     ]));
     if (this.liveCaptures) await cleanup(() => this.liveCaptures!.close(), 20_000);
     this.stopController.abort();

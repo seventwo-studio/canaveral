@@ -9,7 +9,7 @@ import { exact } from "../../protocol/session-protocol.ts";
 import { legacyDigest } from "../../protocol/templates.ts";
 import { decodeData, type VerifiedDownload } from "../../protocol/transfers.ts";
 import type { LocalAdmission } from "./admission.ts";
-import { boundedInteger, adapterMethod } from "./requests.ts";
+import { boundedInteger, adapterMethod, relayAbort } from "./requests.ts";
 import { notFound, type LocalReply } from "./server.ts";
 import { transferIntent } from "./stream-transfers.ts";
 
@@ -54,7 +54,7 @@ export class LocalStepTransfers {
       return { status: 200, body: { created: false, transfer: saved.view } };
     }
     if (!authorized()) throw fail("unauthenticated", 401);
-    if (this.active.size >= 16 || this.ledger.hasOpenTransfer(target)) throw fail("transfer_busy", 429);
+    if (this.active.size >= 16 || this.ledger.hasOpenTransfer(target, owner)) throw fail("transfer_busy", 429);
     const view: TransferResource = { id, target, direction: intent.direction, mode: "steps", state: "created",
       offset: 0, bytes: intent.bytes ?? null, sha256: intent.sha256 ?? null, durable: false,
       error: null, updatedAt: new Date().toISOString() };
@@ -82,7 +82,7 @@ export class LocalStepTransfers {
     }
     if (!adapter || !descriptor.limits.transferModes?.includes("steps")) throw capabilityUnsupported();
     const handle = this.active.get(id);
-    if (!handle || !isOpen(view.state)) throw fail("lease_ended", 410);
+    if (!handle || handle.lifetime.signal.aborted || !isOpen(view.state)) throw fail("lease_ended", 410);
     if (handle.authorized) throw fail("step_pending", 409);
     const { action } = request;
     const maximum = descriptor.limits.transferChunkBytes ?? 65536;
@@ -152,6 +152,7 @@ export class LocalStepTransfers {
     if (!ctx.authorized()) throw fail("unauthenticated", 401);
     this.ledger.admitTransferStep(id, step, fingerprint, { id, step, state: "queued", receipt: null, updatedAt: new Date().toISOString() });
     handle.authorized = ctx.authorized;
+    const detach = relayAbort(ctx.signal, handle.lifetime);
     try {
       if (!guarded.authorized()) throw fail("authorization_lost", 401);
       const { transfer, receipt } = await effect();
@@ -167,6 +168,6 @@ export class LocalStepTransfers {
       handle.lifetime.abort();
       await Promise.resolve(handle.download?.close()).catch(() => undefined);
       return { body: { completed: true, step: result } };
-    } finally { delete handle.authorized; }
+    } finally { detach(); delete handle.authorized; }
   }
 }

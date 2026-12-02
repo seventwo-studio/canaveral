@@ -137,12 +137,21 @@ send its contents in the `Authorization: Bearer` header. The credential
 command writes the secret once and returns metadata with the credential ID.
 Use that ID with `canaverald local-api credential revoke ID --state DIR` to
 revoke it. Open sessions recheck revocation even when idle.
+In-flight HTTP requests also recheck authorization every 100 ms. The timer
+stops when the request ends or cancellation is signalled.
 
 The default endpoint is `<state>/local-api/api.sock` with owner-only
 permissions. Use a short state path to fit the operating system socket limit.
+Every socket path ancestor must be trusted. The daemon creates and verifies
+missing components one at a time with mode `0700` and accepts an inherited
+setgid bit. In a sticky shared directory such as `/tmp`, put the socket under
+an owned private subdirectory.
 To change the listener or credential path, add a `localApi` section. Paths
 are relative to state unless absolute. Pass the same `--config` to the
 credential commands when using a custom `credentialStore`.
+Each store belongs to one host identity. An existing unbound default store
+is upgraded in place. Reissue credentials when moving from an unbound
+custom store.
 
 ```json
 {
@@ -158,12 +167,40 @@ To opt into TCP, set `listen` to `{"host":"127.0.0.1","port":8877}` or use
 operator-private state directory and credential output location.
 
 An enrolled host enables the local API by adding `localApi` to its
-configuration. Local machine IDs and owners stay local. The host checks both
-origins and holds capacity until it can prove cleanup. The local API routes
-start at `/v1/host` and `/v1/machines`. Read
+configuration. Public machine UUIDs are scoped to the credential owner.
+New local machines get separate native UUIDs. Existing local machines keep
+their public and native UUIDs. The host holds capacity until it can prove
+cleanup. The local API routes start at `/v1/host` and `/v1/machines`. Read
 `/v1/targets/machine:<id>/capabilities` to see which operations the installed
 module exposes. Templates that require controller preparation are unavailable
 for local creation.
+
+When a runtime reports `starting` or `stopping`, the daemon observes native
+state until it can confirm the transition. A proven stop permits a fresh
+start while preserving the disk. Controller inference and image jobs and
+local reservations use shared capacity exclusively. Artifact staging allows
+up to 32 artifacts per owner and 128 per host. Sessions allow up to eight
+per owner and 16 per host.
+
+An interrupted image upload releases its hold once staging cleanup is durable.
+Use `canaverald local-api reservation list --state DIR` to see image holds and
+controller assignments absent from the last heartbeat. With the daemon stopped
+and filesystem authority over the host state, use
+`canaverald local-api reservation release ID --config FILE --state DIR`.
+Pass an upload's `upload:UUID` from the list. Release requires an image library
+free of partial files, locks, and artifacts without a manifest.
+An unrelated capture's quarantine can remain when its manifest accounts for
+its artifact.
+
+Libvirt assignment release requires the original binding, absent domain and
+storage, and a privileged direct `qemu:///system` connection. Set
+`unfilteredDomainInventory: true` in the libvirt configuration only after
+verifying that its domain inventory has no access filtering. Inconclusive
+evidence leaves the reservation held.
+The host advertises local libvirt deletion only with the same native
+inventory authority. Stop the machine before deleting it. Local deletion
+supports owned regular VM storage and refuses persistent TPM state or
+unexpected entries.
 
 To turn the API off, remove the `localApi` section and `--standalone`, then
 restart with normal enrollment. Revoke any credentials that should expire

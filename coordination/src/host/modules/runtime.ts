@@ -24,6 +24,8 @@ export interface GuestAccess {
 export interface Runtime extends NativeProvider, SimulatorDisplayProvider {
   guestHelperBinding?(machine: RecordValue, image: RecordValue, folder: string, authority: OwnedGuestAuthority): Promise<GuestHelperBinding>;
   closeMachine?(id: string): Promise<void>;
+  observeLocal?(machine: RecordValue, image: RecordValue, folder: string, authorized: () => boolean): Promise<"running" | "stopped" | undefined>;
+  assignmentGone?(id: string, machine?: RecordValue, folder?: string): Promise<boolean>;
   updateStopped?(machine: RecordValue, image: RecordValue, folder: string, readOnly?: boolean): Promise<boolean>;
   confirmExecutionStopped?(machine: RecordValue, folder: string, readOnly?: boolean): RecordValue | null;
   deletionFingerprint?(machine: RecordValue, image: RecordValue): string;
@@ -41,6 +43,7 @@ export interface Runtime extends NativeProvider, SimulatorDisplayProvider {
   closeTunnels?(machine: RecordValue): Promise<void>;
   refreshExecution?(machine: RecordValue, image: RecordValue, folder: string, authorization: () => LeaseAuthorization): Promise<RecordValue | undefined>;
   removeOwnedStorage?(machine: RecordValue, image: RecordValue, folder: string, requestId: string, preboot?: boolean): Promise<RecordValue>;
+  canDeleteLocal?(image: RecordValue): boolean;
   stopForCleanup?(machine: RecordValue, image: RecordValue, folder: string): Promise<RecordValue>;
   ownsStorage?(machine: RecordValue, image: RecordValue, storage: string): boolean;
   settleClaim?(machine: RecordValue, image: RecordValue, folder: string): Promise<void>;
