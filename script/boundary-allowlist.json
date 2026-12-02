@@ -1,11 +1,1 @@
-[
-  "control/sessions.ts -> guest/chunk-files.ts",
-  "control/sessions.ts -> guest/chunk-shells.ts",
-  "control/sessions.ts -> guest/display.ts",
-  "host.ts -> control/images.ts",
-  "host.ts -> control/inference.ts",
-  "host.ts -> control/infrastructure.ts",
-  "host.ts -> control/preparation.ts",
-  "host.ts -> control/sessions.ts",
-  "providers/mobile.ts -> accessibility-sdk.ts"
-]
+[]

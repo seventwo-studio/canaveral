@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
-import { encodeControl, GuestHelperBinding, MAX_CONTROL_BYTES, RunnerSession, UploadReader, validateRelayMessage, validateSnapshot, workerError } from "../../src/protocol/session-protocol.ts";
+import { encodeControl, GuestHelperBinding, MAX_CONTROL_BYTES, UploadReader, validateRelayMessage, validateSnapshot, workerError } from "../../src/protocol/session-protocol.ts";
+import { RunnerSession } from "../../src/host/runner-sessions.ts";
 import type { RunnerSessionJob, SessionChannel, SessionMessage } from "../../src/protocol/session-protocol.ts";
 import { ServiceError } from "../../src/errors.ts";
 

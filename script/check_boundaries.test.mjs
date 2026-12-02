@@ -9,6 +9,7 @@ test('classifies source paths into boundaries', () => {
   assert.equal(zoneOf('protocol/transfers.ts'), 'protocol');
   assert.equal(zoneOf('control/leases.ts'), 'controller');
   assert.equal(zoneOf('host.ts'), 'host');
+  assert.equal(zoneOf('host/runner-sessions.ts'), 'host');
   assert.equal(zoneOf('providers/android.ts'), 'host');
   assert.equal(zoneOf('guest/windows/files.ts'), 'host');
   assert.equal(zoneOf('visual-sdk.ts'), 'sdk');

@@ -43,6 +43,8 @@ export function buildGuestBundle({ nativeHelper, atspiHelper, arch }) {
     [...dependencies].sort().forEach(module);
   }
   module(join(SOURCE, 'guest/linux-services.ts'));
+  // Preserve the guest bundle's schema reader after moving provider contracts.
+  module(join(SOURCE, 'accessibility-sdk.ts'));
   put('/opt/canaveral/server.mjs', "import { startLinuxGuest } from './modules/guest/linux-services.mjs';\nawait startLinuxGuest();\n");
   // Schema readers resolve ../../canaveral/schemas from modules/*.mjs.
   for (const name of ['consumer-api.openapi.json', 'session-control.schema.json', 'accessibility-snapshot.schema.json']) {

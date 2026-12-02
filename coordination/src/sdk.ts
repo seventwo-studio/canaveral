@@ -23,6 +23,7 @@ import { appArtifactMetadata } from './app-artifact-contract.ts';
 import type { AppArtifactMetadata } from './app-artifact-contract.ts';
 import { FilePublicationError, scopedDownloadFiles } from './sdk-files.ts';
 import type { DownloadDirectory, DownloadFiles } from './sdk-files.ts';
+import { identifier, record, Serial, SessionError } from './protocol/sdk-session.ts';
 export { containerDownloadFiles, linuxDownloadFiles, scopedDownloadFiles, windowsDownloadFiles } from './sdk-files.ts';
 export type { DownloadDirectory, DownloadFiles, DownloadStage, PublishResult, WindowsPublicationAPI, WindowsPublicationBridge } from './sdk-files.ts';
 export * from './consumer-client.ts';
@@ -30,14 +31,8 @@ export { TerminalClient, DisplayClient };
 export { LeaseTunnel, LeaseTunnelClient } from './tunnel-sdk.ts';
 export type { Tunnel, TunnelBinding, TunnelClosed, TunnelListen, TunnelOpenOptions, TunnelRequest, TunnelTarget } from './tunnel-sdk.ts';
 export { validateSnapshot, snapshotSchema } from './accessibility-sdk.ts';
+export { identifier, record, Serial, SessionError } from './protocol/sdk-session.ts';
 
-export function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) && !Buffer.isBuffer(value);
-}
-export function identifier(value: unknown): string {
-  if (typeof value !== 'string' || value.length !== 36 || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)) throw new ConsumerConfigurationError('A persisted UUID is required.', 'invalid_request');
-  return value.toLowerCase();
-}
 export function timeout(value: number, zero = false): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || (zero ? value < 0 : value <= 0) || value > 300_000) throw new ConsumerConfigurationError('Choose a finite timeout in milliseconds, at most 300000.');
   return value;
@@ -54,13 +49,7 @@ function wellFormed(value: string): boolean {
   }
   return true;
 }
-export class SessionError extends ConsumerError {
-  readonly status: number;
-  constructor(message: string, code = 'session_protocol_error', requestId?: string, uncertain = true, status = 409) {
-    super('SessionError', message, code, { ...(requestId ? { requestId } : {}), ...(uncertain ? { outcome: 'unknown' as const } : {}) });
-    this.status = status;
-  }
-}
+
 export function interrupted(error: unknown, requestId: string): ConsumerError {
   return new SessionError(error instanceof ConsumerError ? error.message : 'Session completion was not confirmed. Inspect before sending more input.',
     error instanceof ConsumerError ? error.code : 'session_incomplete', requestId);
@@ -95,13 +84,7 @@ export interface SessionChannel {
   receive(timeoutMs?: number): Promise<SessionMessage | null>;
   close(): void;
 }
-/** Serializes one direction without blocking the other direction. */
-export class Serial {
-  #tail: Promise<unknown> = Promise.resolve();
-  run<T>(work: () => Promise<T>): Promise<T> {
-    const next = this.#tail.then(work); this.#tail = next.catch(() => {}); return next;
-  }
-}
+
 export function controlBytes(value: Record<string, unknown>): Buffer {
   // JSON.stringify otherwise replaces nonfinite numbers and unpaired surrogates silently.
   const text = JSON.stringify(value, (_key, item: unknown) => {

@@ -10,7 +10,7 @@ import { CliClient } from '../../src/account-cli.ts';
 import { MachineStore, machineDigest } from '../../src/control/machines.ts';
 import { MobileVideoSessions } from '../../src/control/mobile-video-sessions.ts';
 import { createModule as lifecycleModule } from '../../src/control/lifecycle.ts';
-import { SessionConnection } from '../../src/control/sessions.ts';
+import { SessionConnection } from '../../src/host/session-connection.ts';
 import type { ControlRequest, Principal } from '../../src/control/contracts.ts';
 import { object, ServiceError } from '../../src/errors.ts';
 import { startController } from '../../src/main.ts';

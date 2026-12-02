@@ -12,7 +12,7 @@ import { guestMAC } from '../coordination/dist/src/providers/guest-tls.js';
 import { dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { GuestHTTPS } from '../coordination/dist/src/guest/https.js';
-import { GuestHelperAccess } from '../coordination/dist/src/control/sessions.js';
+import { GuestHelperAccess } from '../coordination/dist/src/guest/helper-access.js';
 const watchdog = setTimeout(() => { console.error("Assigned TLS fixture exceeded its deadline"); process.exit(1); }, 30_000); watchdog.unref();
 const [storage, port] = process.argv.slice(2);
 const receipt = JSON.parse(readFileSync(join(storage, 'guest-launch.json')));

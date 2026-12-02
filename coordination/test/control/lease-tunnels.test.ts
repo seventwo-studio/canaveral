@@ -19,7 +19,8 @@ import type { CommandResult, MobileTransport, RecordValue, RunOptions } from "..
 import { MachineStore, validateOffer } from "../../src/control/machines.ts";
 import { LeaseTunnels } from "../../src/control/lease-tunnels.ts";
 import { initializeLeases } from "../../src/control/leases.ts";
-import { createSessionUpgradeHandler, SessionConnection as PeerConnection } from "../../src/control/sessions.ts";
+import { createSessionUpgradeHandler } from "../../src/control/sessions.ts";
+import { SessionConnection as PeerConnection } from "../../src/host/session-connection.ts";
 import { legacyDigest } from "../../src/protocol/templates.ts";
 import { ConsumerIdentities } from "../../src/consumers.ts";
 import { ServiceError } from "../../src/errors.ts";

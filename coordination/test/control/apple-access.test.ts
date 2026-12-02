@@ -4,7 +4,7 @@ import { appleNATAddress } from "../../src/providers/apple-nat.ts";
 import { AppleBindings, requireRunningAppleStatus, type AppleBindingEvidence } from "../../src/providers/apple-binding.ts";
 import { GuestUnavailableError, ServiceError } from "../../src/errors.ts";
 import { randomUUID, createHash } from "node:crypto";
-import { GuestHelperAccess } from "../../src/control/sessions.ts";
+import { GuestHelperAccess } from "../../src/guest/helper-access.ts";
 import { GuestHelperBinding } from "../../src/protocol/session-protocol.ts";
 const mac = "02:ab:22:33:44:55";
 const record = (extra = "", hw = `1,${mac}`, ip = "192.168.64.2", lease = "0xfffffff0") => `{\nhw_address=${hw}\nip_address=${ip}\nlease=${lease}\n${extra}\n}\n`;

@@ -11,7 +11,7 @@ import { startController } from "../../src/main.ts";
 import { startDashboard } from "../../src/dashboard.ts";
 import { LiveCaptureHub, LiveCaptureRefused } from "../../src/live-capture.ts";
 import { HostRunner } from "../../src/host.ts";
-import { SessionConnection } from "../../src/control/sessions.ts";
+import { SessionConnection } from "../../src/host/session-connection.ts";
 import { saveRecord } from "../../src/runtime-process.ts";
 import type { HostConfig, HostWorkContext } from "../../src/host.ts";
 import { MobileProvider, markCaptureNotRunning } from "../../src/providers/mobile.ts";

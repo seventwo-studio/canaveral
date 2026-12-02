@@ -7,8 +7,10 @@ import test from "node:test";
 import { SqliteStore } from "../../src/sqlite.ts";
 import { parseModelJob } from "../../src/model-job.ts";
 import type { ModelJob, ModelJobState } from "../../src/model-job.ts";
-import { GiB, InferenceRunner, MiB, ResourceGuard, inferenceRequest, linuxMemorySample, macMemorySample } from "../../src/control/inference.ts";
-import type { InferenceAssignment, InferenceExecutor, InferenceReport, MemorySample } from "../../src/control/inference.ts";
+import { GiB, MiB, InferenceRunner, ResourceGuard, linuxMemorySample, macMemorySample } from "../../src/host/inference.ts";
+import { inferenceRequest } from "../../src/protocol/inference.ts";
+import type { InferenceAssignment, InferenceReport } from "../../src/protocol/inference.ts";
+import type { InferenceExecutor, MemorySample } from "../../src/host/inference.ts";
 
 const definition = { id: "fixture:latest", digest: `sha256:${"a".repeat(64)}`, capability: "generation" as const, resources: { cpu: 2, memoryMiB: 2048, diskGiB: 1 } };
 function assignment(): InferenceAssignment {

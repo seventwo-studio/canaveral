@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ServiceError, object } from "../errors.ts";
 import { noLinks, present } from "../runtime-process.ts";
 import { createNodeMobileTransport, nativeElapsedClock, NativeCommandNotStarted } from "./mobile-native.ts";
-import { Inspections, inspectProvider, snapshot } from "../accessibility-sdk.ts";
+import { Inspections, inspectProvider, snapshot } from "../protocol/accessibility.ts";
 
 export const MAX_OUTPUT = 4 * 1048576;
 export const MAX_RESULT = 6 * 1048576;

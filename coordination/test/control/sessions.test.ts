@@ -6,7 +6,9 @@ import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { AccessSessions, createSessionUpgradeHandler, SessionConnection, SqliteSessionReceipts } from "../../src/control/sessions.ts";
+import { AccessSessions, createSessionUpgradeHandler } from "../../src/control/sessions.ts";
+import { SessionConnection } from "../../src/host/session-connection.ts";
+import { SqliteSessionReceipts } from "../../src/host/session-receipts.ts";
 import type { SessionView } from "../../src/control/sessions.ts";
 import type { RunnerSessionJob } from "../../src/protocol/session-protocol.ts";
 import { initializeMachines } from "../../src/control/machines.ts";
@@ -176,7 +178,8 @@ test("slow readers backpressure bounded uploads while controller work and close 
 });
 
 test("GuestHelperAccess requires macOS binding and preserves native inspection and shell ownership", async t => {
-  const { GuestHelperAccess, GuestHelperBinding } = await import("../../src/control/sessions.ts");
+  const { GuestHelperAccess } = await import("../../src/guest/helper-access.ts");
+  const { GuestHelperBinding } = await import("../../src/protocol/session-protocol.ts");
   const calls: string[] = [], id = randomUUID(); let allowed = true;
   const native = { snapshotId: randomUUID(), capturedAt: 1, source: "macos-accessibility", coordinateSpace: "screen-points", nodes: [], truncated: false, coverage: "fixture" };
   const binding = new GuestHelperBinding(async (path, body) => { calls.push(path); return path === "/v1/accessibility" ? native : path === "/v1/shell/open" ? { session: body!.session } : { written: Buffer.byteLength(body!.text as string) }; }, () => allowed);

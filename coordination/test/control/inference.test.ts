@@ -9,8 +9,9 @@ import { Accounts, tokenHash } from "../../src/accounts.ts";
 import { CapacityLedger } from "../../src/capacity.ts";
 import { ServiceError } from "../../src/errors.ts";
 import { SqliteStore } from "../../src/sqlite.ts";
-import { assignedInferenceJobs, createModule, inferenceOffer, inferenceRequest, inferenceUsed, initializeInference, reportInferenceJobs } from "../../src/control/inference.ts";
-import type { InferenceJob } from "../../src/control/inference.ts";
+import { assignedInferenceJobs, createModule, inferenceUsed, initializeInference, reportInferenceJobs } from "../../src/control/inference.ts";
+import { inferenceOffer, inferenceRequest } from "../../src/protocol/inference.ts";
+import type { InferenceJob } from "../../src/protocol/inference.ts";
 import type { ControlModule, ControlRequest, ControlResponse, Principal } from "../../src/control/contracts.ts";
 
 const size = { cpu: 2, memoryMiB: 2048, diskGiB: 1 };
