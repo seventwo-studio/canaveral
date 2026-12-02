@@ -23,6 +23,8 @@ Usage: canaverald [--url ORIGIN] [--allow-http] --config FILE --state DIR [optio
        canaverald runtimes list|status --config FILE --state DIR [--json]
        canaverald runtimes install|verify|remove BACKEND --config FILE --state DIR [--version V] [--dry-run] [--json]
 
+       canaverald local-api credential create|list|revoke --state DIR [options]
+
 --check                       Probe runtime prerequisites without enrolling
 --inventory                   Print hardware, configured offers and runtime checks as JSON
 --ca-file FILE                Trust the controller's private CA
@@ -733,6 +735,10 @@ export async function main(argv = process.argv.slice(2), overrides: Partial<CliI
       if (flag === "--allow-http") boundary++;
       else if (flag === "--url" || flag === "--token-file") boundary += arg.includes("=") ? 1 : 2;
       else break;
+    }
+    if (daemon && boundary === 0 && argv[0] === "local-api" && !argv.includes("--help") && !argv.includes("-h")) {
+      const { credentialCommand } = await import("./host/local-api/cli.ts");
+      return await credentialCommand(argv.slice(1), io.stdout);
     }
     if (daemon && argv[boundary] === "runtimes" && !argv.includes("--help") && !argv.includes("-h")) {
       return await daemonRuntimes(argv.slice(boundary + 1), io);
