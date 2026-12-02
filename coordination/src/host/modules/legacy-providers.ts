@@ -13,6 +13,13 @@ import type { NativeProvider, ProviderRecord } from "../../providers/index.ts";
 import { text } from "../../providers/mobile.ts";
 import { assignmentFingerprint, readRecord } from "../../runtime-process.ts";
 
+import type { GuestAccess } from "../../guest/access.ts";
+import type { GuestHelperAccess } from "../../guest/helper-access.ts";
+import { IosProvider } from "../../providers/ios.ts";
+import { androidFiles } from "./adapters/files/android.ts";
+import { iosFiles } from "./adapters/files/ios.ts";
+import { linuxFiles } from "./adapters/files/linux.ts";
+import { macosFiles } from "./adapters/files/macos.ts";
 import { createRuntimeAdapters } from "./runtime-adapters.ts";
 import { lifecycleAdapter } from "./adapters/lifecycle/index.ts";
 import type { LifecycleAuthority } from "./adapters/lifecycle/index.ts";
@@ -146,6 +153,13 @@ export class LegacyProviderModule implements HostModule {
 export class RuntimeModule extends LegacyProviderModule {
   override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
   override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
+
+  filesAdapter(guest?: GuestAccess | GuestHelperAccess) {
+    if (this.provider instanceof AndroidProvider) return androidFiles(this.provider);
+    if (this.provider instanceof IosProvider) return iosFiles(this.provider);
+    if (guest && this.kind === "apple" && "inspect" in guest) return macosFiles(guest);
+    if (guest && (this.kind === "apple" || this.kind === "libvirt") && !("inspect" in guest)) return linuxFiles(guest);
+  }
 
   /** Bind the new surface to the owner of desired state and lifecycle intents. */
   lifecycleAdapter(authority: LifecycleAuthority) {
