@@ -25,6 +25,7 @@ Usage: canaverald [--url ORIGIN] [--allow-http] --config FILE --state DIR [optio
 
        canaverald local-api credential create|list|revoke --state DIR [options]
 
+--standalone                  Serve the host-local API without controller enrollment
 --check                       Probe runtime prerequisites without enrolling
 --inventory                   Print hardware, configured offers and runtime checks as JSON
 --ca-file FILE                Trust the controller's private CA
@@ -144,7 +145,7 @@ const schemas: Record<string, Schema> = {
   serve: { values: ["config", "bind", "port", "database", "admin-token-file", "enrollment-token-file", "controller-id", "tls-cert-file", "tls-key-file", "update-trust-file", "browser-gateway-config"] },
   dashboard: { values: ["bind", "port", "bootstrap-token-file"] },
   local: { values: ["state", "api-port", "dashboard-port", "linux-image", "macos-image", "macos-restore-image", "apple-runner", "android-sdk", "guest-helper-manifest", "controller-id"] },
-  host: { flags: ["check", "inventory"], values: ["config", "setup-file", "state", "ca-file", "enrollment-token-file", "url"], required: ["state"] },
+  host: { flags: ["check", "inventory", "standalone"], values: ["config", "setup-file", "state", "ca-file", "enrollment-token-file", "url"], required: ["state"] },
   "promote-macos": { values: ["config", "state", "model-domain"], required: ["config", "state"] },
   admin: { actions: ["create", "setup-link", "recover"], values: ["username", "password-file", "user-id", "dashboard-url", "output-file"] },
   login: { values: ["username", "password-file", "output-file"], required: ["username", "output-file"] },
@@ -306,7 +307,7 @@ export interface CliService { close(): Promise<void> | void }
 export interface HostOptions {
   config: Record<string, unknown>; configDirectory: string; stateDirectory: string; configFile?: string;
   controllerUrl: string; enrollmentToken?: string; allowHttp: boolean; caFile?: string;
-  signal: AbortSignal; inventory?: boolean;
+  signal: AbortSignal; inventory?: boolean; standalone?: true;
 }
 /** Host/dashboard ports can be injected by portable fixtures; production imports their TypeScript modules. */
 export interface CliRuntime {
@@ -337,7 +338,7 @@ const defaults: CliRuntime = {
   async host(options) {
     const { loadHost } = await import("./protocol/templates.ts");
     const { startHost } = await import("./host.ts");
-    const config = { ...loadHost(options.config, options.configDirectory), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp,
+    const config = { ...loadHost(options.config, options.configDirectory), ...(options.standalone ? { standalone: true as const } : {}), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp,
       ...(options.configFile ? { coldStorageConfigFile: options.configFile } : {}),
       ...(options.enrollmentToken ? { enrollmentToken: options.enrollmentToken } : {}), ...(options.caFile ? { caFile: options.caFile } : {}) };
     if (process.env.CANAVERAL_UPDATE_CANDIDATE === "1") {
@@ -349,7 +350,7 @@ const defaults: CliRuntime = {
   async checkHost(options) {
     const { loadHost } = await import("./protocol/templates.ts");
     const { checkHost } = await import("./host.ts");
-    return checkHost({ ...loadHost(options.config, options.configDirectory), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp, ...(options.caFile ? { caFile: options.caFile } : {}) }, {}, options.inventory);
+    return checkHost({ ...loadHost(options.config, options.configDirectory), url: options.controllerUrl, stateDir: options.stateDirectory, allowHTTP: options.allowHttp, ...(options.standalone ? { standalone: true as const } : {}), ...(options.caFile ? { caFile: options.caFile } : {}) }, {}, options.inventory);
   },
   async template(value) { const { normalizeTemplate } = await import("./protocol/templates.ts"); return normalizeTemplate(value); },
   prepareImage: prepareCachedImage,
@@ -412,12 +413,13 @@ async function controllerConfig(args: CliArguments): Promise<Record<string, unkn
   if (args.options["tls-cert-file"] || args.options["tls-key-file"]) config.tls = { certFile: resolve(expandPath(option(args, "tls-cert-file"))), keyFile: resolve(expandPath(option(args, "tls-key-file"))) };
   return config;
 }
-async function hostOptions(args: CliArguments, signal: AbortSignal): Promise<HostOptions> {
+async function hostOptions(args: CliArguments, signal: AbortSignal, explicitUrl: boolean): Promise<HostOptions> {
+  const enrollmentFile = args.options["enrollment-token-file"] ?? process.env.CANAVERAL_ENROLLMENT_TOKEN_FILE;
+  const standalone = args.options.standalone ? (await import("./host/local-api/startup.ts")).standaloneOptions(true, explicitUrl, args.options["setup-file"], enrollmentFile) : {};
   const file = resolve(expandPath(option(args, args.options["setup-file"] ? "setup-file" : "config")));
   let config = await jsonFile(file, HOST_CONFIG_BYTES); let url = args.url;
   const managed = process.env.CANAVERAL_UPDATE_CANDIDATE === "1";
   if (managed && typeof config.url === "string") url = config.url;
-  const enrollmentFile = args.options["enrollment-token-file"] ?? process.env.CANAVERAL_ENROLLMENT_TOKEN_FILE;
   if (kubernetesDeployment(args.options["setup-file"] ? record(config.config) : config) && (enrollmentFile !== undefined || args.options["setup-file"])) {
     throw new ServiceError("Kubernetes enrollment requires bootstrap/enrollment-token in host state.", 409, { code: "kubernetes_bootstrap_token_invalid" });
   }
@@ -436,7 +438,8 @@ async function hostOptions(args: CliArguments, signal: AbortSignal): Promise<Hos
       } else { await fs.mkdir(dirname(saved), { recursive: true, mode: 0o700 }); await privateOutput(saved, async write => write(JSON.stringify(config) + "\n")); }
     }
   }
-  return { config, configDirectory: dirname(file), stateDirectory: resolve(expandPath(option(args, "state"))), controllerUrl: url, allowHttp: managed ? (args.allowHttp || config.allowHTTP === true) : args.allowHttp, signal,
+  if (Object.hasOwn(config, "standalone")) delete config.standalone;
+  return { ...standalone, config, configDirectory: dirname(file), stateDirectory: resolve(expandPath(option(args, "state"))), controllerUrl: url, allowHttp: managed ? (args.allowHttp || config.allowHTTP === true) : args.allowHttp, signal,
     ...(!args.options["setup-file"] ? { configFile: file } : {}),
     ...(args.options.inventory ? { inventory: true } : {}),
     ...(enrollment ? { enrollmentToken: enrollment } : {}), ...(args.options["ca-file"] ? { caFile: resolve(expandPath(option(args, "ca-file"))) } : managed && typeof config.caFile === "string" ? { caFile: config.caFile } : {}) };
@@ -772,11 +775,11 @@ export async function main(argv = process.argv.slice(2), overrides: Partial<CliI
           service = await io.runtime.dashboard({ listen: { host: option(args, "bind", "127.0.0.1"), port: numberOption(args, "port", 8766, 1, 65535) }, controllerUrl: args.url,
             allowHttp: args.allowHttp, ...(typeof bootstrap === "string" ? { bootstrapToken: await privateInput(bootstrap) } : {}) });
         } else {
-          const options = await hostOptions(args, lifecycle.signal);
+          const options = await hostOptions(args, lifecycle.signal, argv.some(arg => arg === "--url" || arg.startsWith("--url=")));
           if (args.options.check || args.options.inventory) { const report = await io.runtime.checkHost(options); io.stdout(JSON.stringify(metadata(report), null, 2) + "\n"); return report.status === "failed" ? 1 : 0; }
           service = await io.runtime.host(options);
         }
-        io.stdout(JSON.stringify({ service: daemon ? program : args.command, listening: args.command !== "host" }) + "\n");
+        io.stdout(JSON.stringify({ service: daemon ? program : args.command, listening: args.command !== "host" || args.options.standalone === true }) + "\n");
         await stopped(lifecycle.signal);
       } finally { try { await service?.close(); } finally { lifecycle.dispose(); } }
       return 0;
