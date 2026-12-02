@@ -1,5 +1,6 @@
 import { captureJournalRefusal } from '../errors.ts';
 import { serverSentEvents } from "../sse.ts";
+import { fileReply } from "./linux-transfer.ts";
 import type { FileTransfer, FileStep, FileRequest, TransferIntent } from "./linux-transfer.ts";
 export { uploadWorkspaceFile, downloadWorkspaceFile } from "./linux-transfer.ts";
 export type { FileTransfer, FileStep, FileRequest, TransferIntent, TransferJournal, TransferWait } from "./linux-transfer.ts";
@@ -308,7 +309,8 @@ export class Transport {
   }
 
   async openSession(path: string): Promise<{ socket: Duplex; head: Buffer }> {
-    if (!/^\/v1\/(?:leases\/[0-9a-f-]+\/(?:(?:video-)?sessions|live-views|tunnels)|machines\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/i.test(path)) {
+    const targetPath = /^\/v1\/targets\/(?:machine:[a-f0-9-]+|lease:[a-f0-9-]+:[a-z][a-z0-9-]{0,62})\/(?:terminal\/sessions|display\/(?:sessions|live|recordings)|files\/transfers|network\/tunnels)\/[a-f0-9-]+\/[a-f0-9-]+$/.test(path);
+    if (!targetPath && !/^\/v1\/(?:leases\/[0-9a-f-]+\/(?:(?:video-)?sessions|live-views|tunnels)|machines\/[0-9a-f-]+\/(?:video-sessions|live-views))\/[0-9a-f-]+\/[0-9a-f-]+$/i.test(path)) {
       throw new ConsumerConfigurationError("Invalid session attachment path.");
     }
     const key = randomBytes(16).toString("base64");
@@ -797,20 +799,16 @@ export class LeaseClient extends LeaseOperations {
       value => boundOperation(value, this.leaseId, id))).value;
   }
   async createTransfer(intent:TransferIntent):Promise<FileTransfer> {
-    return (await parsed(this.transport,'POST',`/v1/leases/${this.leaseId}/transfers`,intent,[200,201],true,intent.id,v=>this.fileReply<FileTransfer>(v,intent.id))).value;
+    return (await parsed(this.transport,'POST',`/v1/leases/${this.leaseId}/transfers`,intent,[200,201],true,intent.id,v=>fileReply<FileTransfer>(v,this.leaseId,intent.id))).value;
   }
   async transfer(id:string):Promise<FileTransfer> {
-    return (await parsed(this.transport,'GET',`/v1/leases/${this.leaseId}/transfers/${uuid(id,'id')}`,undefined,[200],false,undefined,v=>this.fileReply<FileTransfer>(v,id))).value;
+    return (await parsed(this.transport,'GET',`/v1/leases/${this.leaseId}/transfers/${uuid(id,'id')}`,undefined,[200],false,undefined,v=>fileReply<FileTransfer>(v,this.leaseId,id))).value;
   }
   async createTransferStep(id:string,step:number,request:FileRequest):Promise<FileStep> {
-    return (await parsed(this.transport,'POST',`/v1/leases/${this.leaseId}/transfers/${uuid(id,'id')}/steps`,{step,request},[200,202],true,id,v=>this.fileReply<FileStep>(v,id,step))).value;
+    return (await parsed(this.transport,'POST',`/v1/leases/${this.leaseId}/transfers/${uuid(id,'id')}/steps`,{step,request},[200,202],true,id,v=>fileReply<FileStep>(v,this.leaseId,id,step))).value;
   }
   async transferStep(id:string,step:number):Promise<FileStep> {
-    return (await parsed(this.transport,'GET',`/v1/leases/${this.leaseId}/transfers/${uuid(id,'id')}/steps/${step}`,undefined,[200],false,undefined,v=>this.fileReply<FileStep>(v,id,step))).value;
-  }
-  private fileReply<T>(v:unknown,id:string,step?:number):T {
-    if(!isRecord(v)||v.id!==id||typeof v.state!=='string'||typeof v.updatedAt!=='string'||!Number.isFinite(Date.parse(v.updatedAt))||(step!==undefined?v.step!==step:v.leaseId!==this.leaseId)) throw new TypeError('Transfer response');
-    return v as T;
+    return (await parsed(this.transport,'GET',`/v1/leases/${this.leaseId}/transfers/${uuid(id,'id')}/steps/${step}`,undefined,[200],false,undefined,v=>fileReply<FileStep>(v,this.leaseId,id,step))).value;
   }
   inspect(): Promise<Lease> { return this.inspectById(this.leaseId); }
   renew(request: RenewRequest): Promise<MutationResult> { return this.renewById(this.leaseId, request); }
