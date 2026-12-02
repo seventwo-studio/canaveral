@@ -14,6 +14,8 @@ import { text } from "../../providers/mobile.ts";
 import { assignmentFingerprint, readRecord } from "../../runtime-process.ts";
 
 import { createRuntimeAdapters } from "./runtime-adapters.ts";
+import { lifecycleAdapter } from "./adapters/lifecycle/index.ts";
+import type { LifecycleAuthority } from "./adapters/lifecycle/index.ts";
 import type { Runtime } from "./runtime.ts";
 
 const providerKinds = ["apple", "hyperv", "libvirt", "android", "ios"] as const;
@@ -144,6 +146,11 @@ export class LegacyProviderModule implements HostModule {
 export class RuntimeModule extends LegacyProviderModule {
   override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
   override readonly capabilities = Object.keys(this.adapters) as CapabilityName[];
+
+  /** Bind the new surface to the owner of desired state and lifecycle intents. */
+  lifecycleAdapter(authority: LifecycleAuthority) {
+    return lifecycleAdapter(this.kind, authority);
+  }
 }
 
 function statusCheck(backends: readonly BackendRecord[]): ModuleCheck {
