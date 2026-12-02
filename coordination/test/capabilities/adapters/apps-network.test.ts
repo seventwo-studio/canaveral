@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { mobileControl } from "../../../src/host/modules/adapters/operations.ts";
+import { mobileProvider, mobileRecords } from "./mobile-fixture.ts";
 import { mobileApps } from "../../../src/host/modules/adapters/apps/mobile.ts";
 import { androidNetwork } from "../../../src/host/modules/adapters/network/android.ts";
 import type { ArtifactReceipt } from "../../../src/protocol/capabilities/adapters.ts";
@@ -12,13 +16,18 @@ const digest = "f".repeat(64), artifactId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb
 const channel = { async receive() { return null; }, async sendBytes() {}, async sendControl() {}, close() {} };
 for (const os of ["android", "ios"] as const) {
   appsConformance(os, () => {
-    const fixture = queuedFixture("apps", { id: identity, ready: true }, { os, mode: "device" });
-    const adapter = mobileApps(os, async (_ctx, action, args) => {
-      if (action === "apps") return { output: os === "android" ? "package:fixture.app\n" : "{ fixture.app = { }; }" };
-      if (action === "logs") return { output: "fixture log" };
-      fixture.effect({ action, args });
-      return {};
-    }, {
+    const { machine, image } = mobileRecords(os);
+    const fixture = queuedFixture("apps", machine, image);
+    const { folder } = fixture.context();
+    const provider = mobileProvider(os, folder, machine, image, argv => {
+      if (argv.at(-1)?.includes("list") && argv.at(-1)?.includes("packages")) return "package:fixture.app\n";
+      if (argv.includes("listapps")) return "{ fixture.app = { }; }";
+      if (argv.includes("logcat") || argv.includes("log")) return "fixture log";
+      fixture.effect(argv);
+      return "";
+    });
+    mkdirSync(join(provider.storage(machine, image), "operations"));
+    const adapter = mobileApps(os, mobileControl(provider), {
       async upload(_ctx, request) {
         fixture.effect(request);
         const receipt: ArtifactReceipt = { ...request, target: `machine:${identity}`, received: 0, state: "uploading", chunkBytes: 524288 };
@@ -29,12 +38,12 @@ for (const os of ["android", "ios"] as const) {
         };
       },
       async installUploaded(_ctx, request) { fixture.effect(request); },
-      async "inspect-install"(_ctx, request) { return { ...request }; },
+      async "inspect-install"(ctx, request) { return provider.inspectInstall(ctx.machine, ctx.image, { ...request }); },
     });
     const format = os === "android" ? "apk" : "ios-app-tar";
     const upload = { format, bytes: 1, sha256: digest };
-    const installed = { artifact: artifactId };
-    const inspect = { ...installed, operation: identity };
+    const installed = { artifact: "fixture" };
+    const inspect = { artifact: artifactId, operation: identity };
     const paths = (body: Record<string, unknown>) => ({
       traversal: { body: { ...body, artifact: "../artifact" } },
       link: { body: { ...body, artifact: "/linked/artifact" } },
@@ -49,8 +58,8 @@ for (const os of ["android", "ios"] as const) {
       list: [{ request: { body: {} }, assertResult: reply => assert.deepEqual(reply.result, { apps: [{ app: "fixture.app" }] }) }],
       logs: [{ request: { body: {} }, assertResult: reply => assert.deepEqual(reply.result, { output: "fixture log" }) }],
       upload: [mutate(upload, { ...upload, bytes: 2 })],
-      install: [{ ...mutate(installed, { artifact: identity }), paths: paths(installed) }],
-      "inspect-install": [{ request: { body: inspect }, paths: paths(inspect), assertResult: reply => assert.deepEqual(reply.result, inspect) }],
+      install: [{ ...mutate(installed, { artifact: "alternate" }), paths: paths(installed) }],
+      "inspect-install": [{ request: { body: inspect }, paths: paths(inspect), assertResult: reply => assert.deepEqual(reply.result, { ...inspect, providerReceipt: "absent", stagedArtifacts: os === "ios" ? "absent" : "not-inspectable", artifactCleaned: true }) }],
       launch: [mutate({ app: "fixture.app" }, { app: "other.app" })],
       terminate: [mutate({ app: "fixture.app" }, { app: "other.app" })],
       uninstall: [mutate({ app: "fixture.app" }, { app: "other.app" })],
@@ -60,15 +69,15 @@ for (const os of ["android", "ios"] as const) {
     return {
       ...fixture, adapter, cases, limits: {}, boundaries: {}, seed() {},
       invoke(op, req, ctx) {
-        return fixture.invoke(op, req, ctx, adapter.descriptor(ctx).operations, async () => {
+        return fixture.invoke(op, req, ctx, adapter.descriptor(ctx).operations, async operationContext => {
           if (op === "upload") {
-            const handle = await adapter.upload!(ctx, { id: identity, ...req.body } as never);
+            const handle = await adapter.upload!(operationContext, { id: identity, ...req.body } as never);
             await handle.write(0, Uint8Array.of(1));
             const ready = await handle.complete();
             assert.equal(ready.state, "ready");
             return handle.read();
           }
-          return adapter[op]!(ctx, req.body as never);
+          return adapter[op]!(operationContext, req.body as never);
         });
       },
     };

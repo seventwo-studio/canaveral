@@ -452,6 +452,23 @@ export class IosProvider extends MobileProvider {
       return { output: await this.runText(this.idbCommand(id, argv), { env: this.idbEnvironment(), displayInput: true }) };
     return { output: await this.idb(id, argv) };
   }
+  async listPinned(machine: RecordValue, image: RecordValue, relative: string, app: string | undefined, check: Authorized) {
+    return this.within(machine, image, async () => {
+      await authorized(check);
+      const id = await this.ready(machine, image), root = await this.containerRoot(id, app);
+      return confined(this.transport?.files, root, relative, async directory => {
+        await authorized(check);
+        if (!directory.listPinned) return unsupported("The simulator file helper does not support pinned listings.");
+        const result = await directory.listPinned();
+        if (await this.ready(machine, image) !== id || await this.containerRoot(id, app) !== root) {
+          throw new ServiceError("App container identity changed.", 409);
+        }
+        await authorized(check);
+        return result;
+      }, true);
+    });
+  }
+
   async streamUpload(machine: RecordValue, image: RecordValue, _folder: string, relative: string, app: string | null | undefined, reader: ByteReader, size: number, check: Authorized, replace = true): Promise<RecordValue> {
     return this.within(machine, image, async () => {
       await authorized(check); containerParts(relative);

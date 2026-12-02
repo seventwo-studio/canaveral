@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ServiceError, object } from "../errors.ts";
+import { pinnedFileList } from "./capabilities/file-list.ts";
 import type { ContainerDirectory, ContainerFiles, Download, NativePipe, RunOptions } from "./native-file-types.ts";
 
 export function command(argv: readonly string[]): [string, string[]] {
@@ -173,6 +174,7 @@ class NativeDirectory implements ContainerDirectory {
     if (!Array.isArray(entries) || entries.length > 2001) throw new ServiceError("Invalid bounded container listing.");
     return entries.map(entry => { const v = object(entry); if (typeof v.name !== "string" || (v.kind !== "file" && v.kind !== "directory")) throw new ServiceError("Invalid container entry."); return { name: v.name, kind: v.kind }; });
   }
+  async listPinned() { return pinnedFileList(await this.rpc.call("listPinned", this.args())); }
   async createExclusive(name: string) {
     const stage = resultId(await this.rpc.call("create", this.args(name))); this.stages.set(name, stage);
     return {

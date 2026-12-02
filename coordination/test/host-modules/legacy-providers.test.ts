@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { createProvider } from "../../src/providers/index.ts";
 import { assignmentFingerprint, saveRecord } from "../../src/runtime-process.ts";
-import { legacyModuleFactories, LegacyProviderModule } from "../../src/host/modules/legacy-providers.ts";
+import { legacyModuleFactories, LegacyProviderModule, RuntimeModule } from "../../src/host/modules/legacy-providers.ts";
 import { HostModuleRegistry } from "../../src/host/modules/registry.ts";
 import { arch, systemImage } from "../control/android-fixture.ts";
 
@@ -112,4 +112,19 @@ test("containerd and model modules report detection status without offering exec
     await assert.rejects(module.reconcile({ machine: {}, image: {}, folder: "", authorized: () => true, signal: new AbortController().signal }),
       { code: "capability_unsupported", retryable: false });
   }
+});
+
+test("runtime modules retain legacy capability declarations and bound methods", () => {
+  const closeTunnels = async () => {};
+  const provider = {
+    kind: "android", async check() {}, async reconcile() { return {}; }, closeTunnels,
+  };
+  const module = new RuntimeModule("android", "android", {}, "/fixture", provider);
+  const adapters = module.adapters, capabilities = module.capabilities;
+  const originalClose = adapters.network?.close;
+  assert.ok(originalClose);
+  provider.closeTunnels = async () => assert.fail("construction-time binding changed");
+  assert.equal(module.adapters, adapters);
+  assert.equal(module.capabilities, capabilities);
+  assert.equal(module.adapters.network?.close, originalClose);
 });

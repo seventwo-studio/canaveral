@@ -52,8 +52,8 @@ function unavailable(): ServiceError {
 }
 
 export class LegacyProviderModule implements HostModule {
-  get capabilities(): readonly CapabilityName[] { return []; }
-  get adapters(): ModuleAdapters { return {}; }
+  readonly capabilities: readonly CapabilityName[] = [];
+  readonly adapters: ModuleAdapters = {};
   readonly resources: ModuleResources;
   private readonly working = new Set<{ id: string }>();
   private readonly state: string;
@@ -153,10 +153,9 @@ export interface CapabilityBindings {
 
 /** The daemon adds its existing capability bindings to the portable provider wrapper. */
 export class RuntimeModule extends LegacyProviderModule {
-  // Legacy routing probes current provider methods, including tunnel methods
-  // replaced during native helper recovery. Only provider identity is fixed at construction.
-  override get adapters() { return createRuntimeAdapters(this.provider as Runtime, this.name); }
-  override get capabilities(): readonly CapabilityName[] { return Object.keys(this.adapters) as CapabilityName[]; }
+  // Legacy capability declarations and bound methods are selected when the module is constructed.
+  override readonly adapters = createRuntimeAdapters(this.provider as Runtime, this.name);
+  override readonly capabilities: readonly CapabilityName[] = Object.keys(this.adapters) as CapabilityName[];
 
   /** Bind the new surface only to services owned by the current target's host. */
   capabilityAdapters(bindings: CapabilityBindings): Partial<CapabilityAdapters> {

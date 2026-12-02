@@ -1,14 +1,14 @@
 import type { AndroidProvider } from "../../../../providers/android.ts";
-import { capabilityUnsupported } from "../../../../protocol/capabilities/errors.ts";
+import { authorized } from "../authority.ts";
 import { pinnedFiles } from "./index.ts";
 
-export function androidFiles(provider: Pick<AndroidProvider, "config" | "transport" | "requireDurableUpload" | "streamUpload">) {
+export function androidFiles(provider: Pick<AndroidProvider, "hasPinnedUpload" | "streamUpload" | "hasPinnedList" | "listPinned">) {
   return pinnedFiles("absolute", {
     available: ({ image }) => image.os === "android" && image.mode === "device",
-    canUpload: () => provider.config.transferHelperManifest != null && !!provider.transport?.pipe,
+    canList: ({ image }) => provider.hasPinnedList(image),
+    list: (ctx, path) => provider.listPinned(ctx.machine, ctx.image, ctx.folder, path, () => authorized(ctx)),
+    canUpload: ({ image }) => provider.hasPinnedUpload(image),
     upload(machine, image, folder, path, app, reader, size, authorized) {
-      if (provider.config.transferHelperManifest == null) throw capabilityUnsupported();
-      provider.requireDurableUpload(image);
       return provider.streamUpload(machine, image, folder, path, app, { read: async count => reader.read(count) }, size, authorized, true);
     },
   });
