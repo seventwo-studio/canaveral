@@ -11,7 +11,7 @@ export const exception = Object.freeze({
   source: 1247710,
   approvedAt: Date.parse('2026-11-17T00:00:00Z'),
   expiresAt: Date.parse('2026-11-24T00:00:00Z'),
-  lockSha256: 'c3d49e7b1d9abddff2c9dbff3b717e0aa3a39c7abee1d2518bd9b04354a3176b',
+  lockSha256: '28bbd3b8d4e91778b0c6bb1bf4055722614cc8a3b6ce6ef6c199be50c27d8b0a',
 });
 export const reviewedChain = Object.freeze({
   picomatch: { version: '4.0.7', via: [] },
