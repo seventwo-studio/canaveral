@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
+import { LeaseSession } from "../../src/agent-session.ts";
+import { McpServer } from "../../src/mcp.ts";
 import { McpClient, PNG, agentFixture, cli, sleep, until } from "./agent-fixture.ts";
 import type { Fixture } from "./agent-fixture.ts";
 
@@ -9,6 +11,18 @@ import type { Fixture } from "./agent-fixture.ts";
 const skip = process.platform === "win32" ? "relies on POSIX signals and private file modes" : false;
 const leaseState = async (f: Fixture, key: string, id: string) => (await f.api("GET", `/v1/leases/${id}`, undefined, key)).body.state as string;
 const requestState = async (f: Fixture, key: string, id: string) => (await f.api("GET", `/v1/requests/${id}`, undefined, key)).body.state as string;
+
+test("MCP tools/list keeps the published JSON-RPC bytes", () => {
+  const session = new LeaseSession({ baseUrl: "https://fixture.invalid", applicationKey: "a".repeat(43) });
+  const lines: string[] = [];
+  const server = new McpServer(session, line => lines.push(line));
+  server.receive('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}');
+  server.receive('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
+  assert.equal(lines.length, 2);
+  // Captured from the emitted d52e0c5 server using the same two messages.
+  assert.equal(createHash("sha256").update(lines[1]!).digest("hex"),
+    "8c3f422c1f87711fdb9f27da78481578459c3a7e37fce7eb374cd9b270233b04");
+});
 
 test("MCP handshake, tool and resource listing, and JSON-RPC errors", { skip, timeout: 60000 }, async t => {
   const f = await agentFixture(t), app = await f.application(), client = new McpClient(f.url, app.keyFile, t);
