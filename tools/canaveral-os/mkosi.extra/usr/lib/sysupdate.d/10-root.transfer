@@ -1,0 +1,15 @@
+[Transfer]
+ProtectVersion=%A
+
+[Source]
+Type=url-file
+Path=http://10.0.2.2:8080/
+MatchPattern=canaveral_@v.root-arm64.raw
+
+[Target]
+Type=partition
+Path=auto
+MatchPattern=canaveral_@v
+MatchPartitionType=root
+InstancesMax=2
+ReadOnly=yes

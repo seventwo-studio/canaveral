@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs on the build host after packages are installed.
+set -eu
+# Mount point for the ESP on the read-only root.
+mkdir -p "$BUILDROOT/efi"
