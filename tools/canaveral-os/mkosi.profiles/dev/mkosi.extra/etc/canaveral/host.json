@@ -1,0 +1,12 @@
+{
+  "name": "canaveral-os-dev",
+  "provider": "libvirt",
+  "uri": "qemu:///system",
+  "storage": "/var/lib/libvirt/images/canaveral",
+  "capacity": { "cpu": 2, "memoryMiB": 2048, "diskGiB": 20 },
+  "templates": [],
+  "localApi": {
+    "listen": { "socket": "local-api/api.sock" },
+    "credentialStore": "local-api/credentials.json"
+  }
+}
