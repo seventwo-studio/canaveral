@@ -12,14 +12,24 @@
 #   dev sh CMD...       run a command in the container
 #   dev logs [N]        canaverald's journal
 #   dev api [PATH]      GET a local API path (default /v1/host)
-#   dev lab             create the lab VM if it does not exist
+#   dev lab             create the lab VM, or update an existing one's packages
 #   dev vm              full lane: build releases 1-3 and run the A/B scenario
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 lab=${CANAVERAL_OS_LAB:-canaveral-os-lab}
+
+# The lab must mount this checkout at /src, or the dev loop runs other code.
+check_lab() {
+  mounted=$(limactl list "$lab" --json | jq -r '.config.mounts[0].location // empty')
+  [ "$mounted" = "$repo" ] || {
+    echo "$lab mounts ${mounted:-nothing} at /src, not $repo." >&2
+    echo "Recreate it: $here/lab/lab-vm.sh delete && $0 lab" >&2
+    exit 1
+  }
+}
 in_lab() { limactl shell "$lab" -- "$@"; }
-lab_dev() { in_lab sh /src/tools/canaveral-os/lab/dev.sh "$@"; }
+lab_dev() { check_lab; in_lab sh /src/tools/canaveral-os/lab/dev.sh "$@"; }
 
 build_canaverald() {
   [ -d "$repo/coordination/node_modules" ] || npm --prefix "$repo/coordination" ci --ignore-scripts
@@ -30,13 +40,17 @@ build_canaverald() {
 cmd=${1:-canaverald}; [ $# -eq 0 ] || shift
 case $cmd in
 canaverald) build_canaverald; lab_dev restart ;;
-os|up|down|reset|logs|api|post|image|template) lab_dev "$cmd" "$@" ;;
-sh) lab_dev sh "$@" ;;
+os|up|down|reset|logs|api|post|image|template|sh) lab_dev "$cmd" "$@" ;;
 lab)
-  if limactl list -q 2>/dev/null | grep -qx "$lab"; then echo "$lab exists"; else "$here/lab/lab-vm.sh" create; fi ;;
+  if limactl list -q 2>/dev/null | grep -qx "$lab"; then
+    check_lab; "$here/lab/lab-vm.sh" provision
+  else
+    "$here/lab/lab-vm.sh" create
+  fi ;;
 vm)
-  in_lab sh -c 'for v in 1 2; do sh /src/tools/canaveral-os/lab/build.sh $v >/dev/null; done
+  check_lab
+  in_lab sh -ec 'for v in 1 2; do sh /src/tools/canaveral-os/lab/build.sh $v >/dev/null; done
     sh /src/tools/canaveral-os/lab/build.sh 3 --broken >/dev/null
     sh /src/tools/canaveral-os/lab/scenario.sh' ;;
-*) sed -n '2,18p' "$0" >&2; exit 2 ;;
+*) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac

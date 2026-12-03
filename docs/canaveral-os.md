@@ -110,8 +110,11 @@ profile as a `systemd-nspawn` container inside the lab VM:
 
 - canaverald runs from the source checkout, which is bind-mounted read-only at
   `/src`, in [standalone mode](standalone-host.md) with an owner-only local API.
-- `/dev/kvm` is passed through, so canaverald's libvirt module can boot real
-  VMs.
+- The container creates its own `/dev/kvm` and `/dev/vhost-net` nodes, so
+  canaverald's libvirt module can boot real VMs. Bind-mounting the lab's nodes
+  is not safe: the image's `static-nodes-permissions.conf` chgrps `/dev/kvm`
+  to the container's `kvm` group, which changed the shared node's group in the
+  lab VM and locked the VM lane out of KVM.
 - The image stays read-only under a throwaway overlay (`--volatile=overlay`).
   canaverald state and VM disks are bind mounts on the lab disk.
 
@@ -127,7 +130,11 @@ following to the product image. It is never shipped.
 - **VM storage:** the group and directory required by
   [libvirt VM storage](running.md#libvirt-vm-storage).
 
-From the Mac, with the lab VM created once (`tools/canaveral-os/dev lab`):
+From the Mac, with the lab VM created once (`tools/canaveral-os/dev lab`, which
+also updates an existing lab's packages). The wrapper refuses a lab VM that
+mounts a different checkout at `/src`. The local API credential stays inside
+the container as a mode 0600 header file, and API paths are checked before
+they reach the container.
 
 ```sh
 tools/canaveral-os/dev                # build canaverald, restart it, print /v1/host
@@ -170,7 +177,7 @@ In the container, canaverald's libvirt module reported `ready`. A
   minutes. Local libvirt machines offer only `start` and `stop`, not `delete`.
   Both are for the pending Linux trial of the standalone host.
 
-The dev container runs canaverald as root with `/dev/kvm` passed through. It
+The dev container runs canaverald as root with KVM access. It
 does not test the service account, the systemd hardening or the product
 image's boot, so it is not acceptance evidence.
 
