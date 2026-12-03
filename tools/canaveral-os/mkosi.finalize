@@ -1,6 +1,12 @@
 #!/bin/sh
-# Runs after mkosi applies presets, which it does in enable-only mode.
-# The controller decides when a node updates and reboots, after a drain, so
-# the sysupdate timers Debian enables stay off.
+# Runs after mkosi applies presets, which it does in enable-only mode, so it
+# cannot undo what Debian package scripts enabled on install.
 set -eu
-systemctl --root="$BUILDROOT" disable systemd-sysupdate.timer systemd-sysupdate-reboot.timer
+off() { systemctl --root="$BUILDROOT" disable "$@"; }
+# The controller decides when a node updates and reboots, after a drain.
+off systemd-sysupdate.timer systemd-sysupdate-reboot.timer
+# No network listeners beyond canaverald's own. libvirt's package enables its
+# TCP and TLS sockets; libvirt stays reachable on its local Unix sockets.
+if [ -e "$BUILDROOT/usr/lib/systemd/system/libvirtd-tcp.socket" ]; then
+  off libvirtd-tcp.socket libvirtd-tls.socket
+fi

@@ -1,3 +1,9 @@
 enable canaveral-health.service
 enable systemd-networkd.service
 enable systemd-networkd-wait-online.service
+# Also disabled in mkosi.finalize: the build applies presets in enable-only
+# mode, but a first boot applies them fully and would re-enable these.
+disable systemd-sysupdate.timer
+disable systemd-sysupdate-reboot.timer
+disable libvirtd-tcp.socket
+disable libvirtd-tls.socket

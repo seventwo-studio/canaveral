@@ -1,0 +1,18 @@
+# Dev only: canaverald from the source checkout bind-mounted at /src, in
+# standalone mode with an owner-only local API. Runs as root for the lab.
+[Unit]
+Description=canaverald (dev, from /src)
+After=network-online.target libvirtd.socket canaveral-dev-network.service
+Wants=network-online.target libvirtd.socket canaveral-dev-network.service
+ConditionPathExists=/src/coordination/dist/src/canaverald.js
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/node /src/coordination/dist/src/canaverald.js --standalone --config /etc/canaveral/host.json --state /var/lib/canaveral/agent
+Restart=on-failure
+RestartSec=2
+OOMPolicy=continue
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

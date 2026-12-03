@@ -1,0 +1,15 @@
+# Dev only: libvirt's default NAT network, which the dev host.json templates
+# use. libvirt defines it on first start but does not start it.
+[Unit]
+Description=Start libvirt's default network (dev)
+After=libvirtd.socket
+Wants=libvirtd.socket
+Before=canaverald-dev.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'virsh -q -c qemu:///system net-info default >/dev/null 2>&1 || virsh -q -c qemu:///system net-define /usr/share/libvirt/networks/default.xml; virsh -q -c qemu:///system net-start default 2>/dev/null || virsh -q -c qemu:///system net-info default | grep -q "Active: *yes"'
+
+[Install]
+WantedBy=multi-user.target

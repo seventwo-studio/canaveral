@@ -19,7 +19,8 @@ create)
     apt-get update -qq
     apt-get install -y -qq mkosi qemu-system-arm qemu-efi-aarch64 \
       systemd-boot systemd-boot-efi systemd-ukify systemd-repart \
-      dosfstools mtools erofs-utils busybox-static socat rsync >/dev/null
+      dosfstools mtools erofs-utils busybox-static socat rsync \
+      systemd-container curl jq >/dev/null
     usermod -aG kvm "$SUDO_USER"'
   # Restart so the kvm group applies to the lab user.
   limactl stop "$name" && limactl start --tty=false "$name"
