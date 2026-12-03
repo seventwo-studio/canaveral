@@ -4,6 +4,7 @@
 # Output: ~/canaveral-os/releases/VERSION/
 set -eu
 version=$1
+case $version in ''|*[!A-Za-z0-9-]*) echo "invalid version: $version" >&2; exit 2 ;; esac
 broken=${2:-}
 src=${CANAVERAL_OS_SRC:-/src/tools/canaveral-os}
 work=${CANAVERAL_OS_WORK:-$HOME/canaveral-os}

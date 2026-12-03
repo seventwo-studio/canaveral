@@ -4,14 +4,14 @@ Documentation=https://github.com/seventwo-studio/canaveral/blob/main/docs/canave
 After=local-fs.target network-online.target
 Wants=network-online.target
 Before=boot-complete.target
+# A failed probe reboots. systemd-boot counts the attempt and falls back to
+# the previous release once the tries run out.
+FailureAction=reboot
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/lib/canaveral-os/health
-# A failed probe reboots. systemd-boot counts the attempt and falls back to
-# the previous release once the tries run out.
-FailureAction=reboot
 
 [Install]
 RequiredBy=boot-complete.target

@@ -83,8 +83,9 @@ decides when a node updates and reboots, after a drain, following the
 ## Lab
 
 The lab runs nodes as QEMU/KVM virtual machines inside a Debian 13 Lima VM
-with nested virtualization, so it works on an Apple silicon Mac with an M3 or
-later chip and on any Linux host with KVM.
+with nested virtualization. It runs on an Apple silicon Mac with an M3 or
+later chip; the scripts inside the lab VM also run on any arm64 Linux host
+with KVM.
 
 ```sh
 tools/canaveral-os/lab/lab-vm.sh create          # on the Mac
@@ -110,8 +111,8 @@ node. `scenario.sh` passed:
 | Step | Observed |
 | --- | --- |
 | Install release 1 | Booted from `canaveral_1`, `/var` on `canaveral-var`, root read-only, health probe passed, sysupdate timers disabled |
-| Update to 2 | sysupdate wrote slot B and `canaveral_2+3-0.efi`; the trial boot passed its probe and `systemd-bless-boot` renamed it to `canaveral_2.efi`; the `/var` marker survived |
-| Update to broken 3 | sysupdate replaced release 1 in slot A, protecting the running 2. Release 3 failed its probe on 3 consecutive boots, systemd-boot then booted release 2 by itself, the entry was left as `canaveral_3+0-3.efi`, and the `/var` marker survived |
+| Update to 2 | sysupdate wrote slot B and staged `canaveral_2+3-0.efi` (checked before the reboot); the trial boot passed its probe and `systemd-bless-boot` renamed it to `canaveral_2.efi`; the `/var` marker survived |
+| Update to broken 3 | sysupdate replaced release 1 in slot A, protecting the running 2. Release 3 was staged as `canaveral_3+3-0.efi`, booted 3 times (counted from its kernel command line) and failed its probe each time; systemd-boot then booted release 2 by itself, the entry was left as `canaveral_3+0-3.efi`, and the `/var` marker survived |
 
 Sizes: the root slot is 2 GiB with about 200 MB of erofs data, and the UKI is
 147 MB. The prototype downloads the full uncompressed slot image on update;
@@ -136,6 +137,9 @@ None of the following is implemented or verified:
   reconciliation or admission fence. Updates are started by hand in the lab.
 - **Installer:** no installer or disk confirmation; the lab copies the built
   disk image.
+- **Untested failure paths:** an update interrupted mid-write, a kernel or
+  initrd that hangs or panics before the health probe, a full ESP, and power
+  loss during the blessing rename. Only a probe that fails cleanly was tested.
 - **Platforms:** arm64 in a VM only. x86_64, real firmware, GPUs, NICs and
   disks are untested.
 - **Efficiency:** uncompressed downloads, no delta updates, a 147 MB UKI with
