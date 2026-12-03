@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs after mkosi applies presets, which it does in enable-only mode.
+# The controller decides when a node updates and reboots, after a drain, so
+# the sysupdate timers Debian enables stay off.
+set -eu
+systemctl --root="$BUILDROOT" disable systemd-sysupdate.timer systemd-sysupdate-reboot.timer

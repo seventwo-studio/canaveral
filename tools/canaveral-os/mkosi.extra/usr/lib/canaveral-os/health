@@ -1,0 +1,14 @@
+#!/bin/sh
+# Release health probe, ordered before boot-complete.target. The prototype
+# checks the slot layout only; workload probes come with canaverald.
+set -u
+fail() { echo "canaveral-health: FAIL: $*" >/dev/console; exit 1; }
+
+. /usr/lib/os-release
+[ -n "${IMAGE_VERSION:-}" ] || fail "no IMAGE_VERSION"
+findmnt -n -o OPTIONS / | grep -qw ro || fail "root is writable"
+[ "$(findmnt -n -o PARTLABEL /)" = "canaveral_$IMAGE_VERSION" ] || fail "root is not slot canaveral_$IMAGE_VERSION"
+[ "$(findmnt -n -o PARTLABEL /var)" = "canaveral-var" ] || fail "/var is not the state partition"
+[ -e /usr/lib/canaveral-os/break-health ] && fail "release $IMAGE_VERSION was built to fail its probe"
+
+echo "canaveral-health: OK release $IMAGE_VERSION" >/dev/console

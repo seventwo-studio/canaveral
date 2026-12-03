@@ -22,6 +22,9 @@ See [runner onboarding](infrastructure.md#connect-a-runner) and
 [managed runtime updates](runtime-updates.md) for current implementation and
 platform acceptance limits.
 
+The [Canaveral OS prototype](canaveral-os.md) records the base distribution
+decision and verifies the slot update and rollback mechanism in a lab.
+
 ## Automatic OS rollout proposal
 
 Use two boot slots for signed releases. Preserve node identity, credentials,

@@ -1,0 +1,18 @@
+[Unit]
+Description=Canaveral OS release health probe
+Documentation=https://github.com/seventwo-studio/canaveral/blob/main/docs/canaveral-os.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+Before=boot-complete.target
+# A failed probe reboots. systemd-boot counts the attempt and falls back to
+# the previous release once the tries run out.
+FailureAction=reboot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/canaveral-os/health
+
+[Install]
+RequiredBy=boot-complete.target
+WantedBy=multi-user.target
