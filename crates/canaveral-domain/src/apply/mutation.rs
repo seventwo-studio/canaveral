@@ -1,0 +1,1146 @@
+use super::*;
+
+pub(super) struct Access {
+    pub action: Action,
+    pub target: Target,
+    pub method: Option<&'static str>,
+    pub path: String,
+}
+
+pub(super) struct Plan {
+    pub outcome: Applied,
+    pub writes: Vec<(RecordKey, Record)>,
+    pub events: Vec<(Subject, Change)>,
+}
+
+impl Plan {
+    pub fn new(outcome: Applied) -> Self {
+        Self {
+            outcome,
+            writes: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, key: RecordKey, row: Record) {
+        self.writes.push((key, row));
+    }
+
+    fn upsert(&mut self, subject: Subject, value: Resource) {
+        self.put(RecordKey::Subject(subject), Record::Resource(value.clone()));
+        if !matches!(subject, Subject::Account(_)) {
+            self.events
+                .push((subject, Change::Upsert { resource: value }));
+        }
+    }
+
+    fn returning(subject: Subject, value: Resource) -> Self {
+        let mut plan = Self::new(Applied::Resource(value.clone()));
+        plan.upsert(subject, value);
+        plan
+    }
+
+    fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
+        let subject = Subject::Object(object);
+        self.put(RecordKey::Subject(subject), Record::Tombstone);
+        let version = version.checked_add(1).ok_or(StoreError::Corrupt)?;
+        self.events.push((subject, Change::Delete { version }));
+        Ok(())
+    }
+}
+
+fn object_path(object: Object) -> String {
+    let id = object.id;
+    match object.collection {
+        Collection::Nodes => format!("/nodes/{id}"),
+        Collection::Organisations => format!("/organisations/{id}"),
+        Collection::OrganisationMembers { organisation_id } => {
+            format!("/organisations/{organisation_id}/members/{id}")
+        }
+        Collection::Projects { organisation_id } => {
+            format!("/organisations/{organisation_id}/projects/{id}")
+        }
+        Collection::ProjectMembers { project } => {
+            format!("{}/members/{id}", object_path(project_object(project)))
+        }
+        Collection::ProjectKeys { project } => {
+            format!("{}/keys/{id}", object_path(project_object(project)))
+        }
+        Collection::SetupCredentials { organisation_id } => {
+            format!("/organisations/{organisation_id}/setup-credentials/{id}")
+        }
+    }
+}
+
+pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
+    use Action::*;
+    use Mutation::*;
+    let (action, target, method, path) = match *mutation {
+        Initialise { .. } | RefreshOperatorSetup { .. } | ReportInventory { .. } => {
+            (Internal, Target::Public, None, String::new())
+        }
+        Mutation::EditInstallation { .. } => (
+            Action::EditInstallation,
+            Target::Installation,
+            Some("PATCH"),
+            "/installation".to_owned(),
+        ),
+        Mutation::EditNode { node_id, .. } => {
+            object_access(Action::EditNode, "PATCH", obj(Collection::Nodes, node_id))
+        }
+        Mutation::CreateOrganisation {
+            organisation_id, ..
+        } => (
+            Action::CreateOrganisation,
+            Target::Installation,
+            Some("PUT"),
+            object_path(obj(Collection::Organisations, organisation_id)),
+        ),
+        Mutation::EditOrganisation {
+            organisation_id, ..
+        } => object_access(
+            Action::EditOrganisation,
+            "PATCH",
+            obj(Collection::Organisations, organisation_id),
+        ),
+        CreateOrganisationMember {
+            organisation_id,
+            member_id,
+            ..
+        } => (
+            ManageOrganisationMembers,
+            Target::Organisation(organisation_id),
+            Some("PUT"),
+            object_path(obj(
+                Collection::OrganisationMembers { organisation_id },
+                member_id,
+            )),
+        ),
+        EditOrganisationMember {
+            organisation_id,
+            member_id,
+            ..
+        } => object_access(
+            ManageOrganisationMembers,
+            "PATCH",
+            obj(
+                Collection::OrganisationMembers { organisation_id },
+                member_id,
+            ),
+        ),
+        Mutation::IssueSetup {
+            organisation_id,
+            member_id,
+            ref setup,
+        } => (
+            Action::IssueSetup,
+            Target::Object(obj(
+                Collection::OrganisationMembers { organisation_id },
+                member_id,
+            )),
+            Some("PUT"),
+            object_path(obj(
+                Collection::SetupCredentials { organisation_id },
+                setup.id,
+            )),
+        ),
+        CreateProject { project, .. } => (
+            ManageProjects,
+            Target::Organisation(project.organisation_id),
+            Some("PUT"),
+            object_path(project_object(project)),
+        ),
+        EditProject { project, .. } => {
+            object_access(ManageProjects, "PATCH", project_object(project))
+        }
+        CreateProjectMember {
+            project, member_id, ..
+        } => (
+            ManageProjectMembers,
+            Target::Project(project),
+            Some("PUT"),
+            object_path(obj(Collection::ProjectMembers { project }, member_id)),
+        ),
+        EditProjectMember {
+            project, member_id, ..
+        } => object_access(
+            ManageProjectMembers,
+            "PATCH",
+            obj(Collection::ProjectMembers { project }, member_id),
+        ),
+        CreateProjectKey {
+            project, key_id, ..
+        } => (
+            ManageProjectKeys,
+            Target::Project(project),
+            Some("PUT"),
+            object_path(obj(Collection::ProjectKeys { project }, key_id)),
+        ),
+        Delete { object } => object_access(
+            match object.collection {
+                Collection::Projects { .. } => ManageProjects,
+                Collection::OrganisationMembers { .. } => ManageOrganisationMembers,
+                Collection::ProjectMembers { .. } => ManageProjectMembers,
+                Collection::ProjectKeys { .. } => ManageProjectKeys,
+                _ => return Err(ErrorCode::NotFound.into()),
+            },
+            "DELETE",
+            object,
+        ),
+        Mutation::EditMe { .. } => (
+            Action::EditMe,
+            Target::Public,
+            Some("PATCH"),
+            "/me".to_owned(),
+        ),
+        Mutation::RedeemSetup { .. } => (
+            Action::RedeemSetup,
+            Target::Public,
+            Some("PUT"),
+            "/auth/setup".to_owned(),
+        ),
+        Mutation::SignIn { session_id, .. } => (
+            Action::Internal,
+            Target::Public,
+            Some("PUT"),
+            format!("/auth/sessions/{session_id}"),
+        ),
+        Mutation::SignOut => (
+            Action::SignOut,
+            Target::Public,
+            Some("DELETE"),
+            "/auth/sessions/current".to_owned(),
+        ),
+    };
+    Ok(Access {
+        action,
+        target,
+        method,
+        path,
+    })
+}
+
+fn object_access(
+    action: Action,
+    method: &'static str,
+    object: Object,
+) -> (Action, Target, Option<&'static str>, String) {
+    (
+        action,
+        Target::Object(object),
+        Some(method),
+        object_path(object),
+    )
+}
+
+pub(super) fn prepare(
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV1,
+) -> Decision<Plan> {
+    let at = command.at;
+    let version = command.if_match;
+    match &command.mutation {
+        Mutation::Initialise {
+            installation_id,
+            node_id,
+            installation_name,
+            node_name,
+            inventory,
+            operator_setup,
+        } => {
+            if resource(reader, Subject::Installation)?.is_some() {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            name(installation_name)?;
+            name(node_name)?;
+            expiry(at, operator_setup.expires_at, MAX_SETUP_LIFETIME)?;
+            let mut plan = Plan::new(Applied::Empty);
+            plan.upsert(
+                Subject::Installation,
+                Resource::Installation(Installation {
+                    id: *installation_id,
+                    name: installation_name.clone(),
+                    created_at: at,
+                    version: 1,
+                }),
+            );
+            let node = obj(Collection::Nodes, *node_id);
+            plan.upsert(
+                Subject::Object(node),
+                Resource::Node(Node {
+                    id: *node_id,
+                    name: node_name.clone(),
+                    created_at: at,
+                    version: 1,
+                    inventory: inventory.clone(),
+                }),
+            );
+            put_bootstrap_setup(&mut plan, operator_setup);
+            Ok(plan)
+        }
+        Mutation::RefreshOperatorSetup { setup } => {
+            if !matches!(
+                reader.get(&RecordKey::BootstrapSetup)?,
+                Some(Record::PendingSetup(_))
+            ) {
+                return Err(ErrorCode::Forbidden.into());
+            }
+            expiry(at, setup.expires_at, MAX_SETUP_LIFETIME)?;
+            if reader.get(&RecordKey::Setup(setup.verifier))?.is_some() {
+                return Err(ErrorCode::AlreadyExists.into());
+            }
+            let mut plan = Plan::new(Applied::Empty);
+            put_bootstrap_setup(&mut plan, setup);
+            Ok(plan)
+        }
+        Mutation::ReportInventory { node_id, inventory } => {
+            let object = obj(Collection::Nodes, *node_id);
+            let Resource::Node(mut node) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            if inventory.reported_at <= node.inventory.reported_at {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            node.inventory = inventory.clone();
+            Ok(Plan::returning(
+                Subject::Object(object),
+                bumped(Resource::Node(node))?,
+            ))
+        }
+        Mutation::EditInstallation { name: new_name } => {
+            name(new_name)?;
+            let Some(Resource::Installation(mut value)) = resource(reader, Subject::Installation)?
+            else {
+                return Err(ErrorCode::NotFound.into());
+            };
+            expect_version(value.version, version)?;
+            value.name.clone_from(new_name);
+            Ok(Plan::returning(
+                Subject::Installation,
+                bumped(Resource::Installation(value))?,
+            ))
+        }
+        Mutation::EditNode {
+            node_id,
+            name: new_name,
+        } => {
+            name(new_name)?;
+            let object = obj(Collection::Nodes, *node_id);
+            let Resource::Node(mut value) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            expect_version(value.version, version)?;
+            value.name.clone_from(new_name);
+            Ok(Plan::returning(
+                Subject::Object(object),
+                bumped(Resource::Node(value))?,
+            ))
+        }
+        Mutation::CreateOrganisation {
+            organisation_id,
+            name: new_name,
+            first_owner_id,
+            setup,
+        } => {
+            name(new_name)?;
+            let org = obj(Collection::Organisations, *organisation_id);
+            free(reader, org)?;
+            let mut plan = Plan::returning(
+                Subject::Object(org),
+                Resource::Organisation(Organisation {
+                    id: *organisation_id,
+                    name: new_name.clone(),
+                    state: OrganisationState::Active,
+                    created_at: at,
+                    version: 1,
+                    member_count: 1,
+                    project_count: 0,
+                }),
+            );
+            let member = new_org_member(
+                *organisation_id,
+                *first_owner_id,
+                OrganisationRole::Owner,
+                at,
+            );
+            let object = obj(
+                Collection::OrganisationMembers {
+                    organisation_id: *organisation_id,
+                },
+                *first_owner_id,
+            );
+            plan.upsert(
+                Subject::Object(object),
+                Resource::OrganisationMember(member),
+            );
+            add_setup(reader, &mut plan, object, setup, person(identity)?, at)?;
+            Ok(plan)
+        }
+        Mutation::EditOrganisation {
+            organisation_id,
+            state,
+        } => {
+            let mut org = live_organisation(reader, *organisation_id)?;
+            expect_version(org.version, version)?;
+            let state_changed = org.state != *state;
+            org.state = *state;
+            let subject = Subject::Object(obj(Collection::Organisations, org.id));
+            let mut plan = Plan::returning(subject, bumped(Resource::Organisation(org))?);
+            if state_changed {
+                bump_access(
+                    reader,
+                    &mut plan,
+                    RecordKey::OrganisationRevision(*organisation_id),
+                )?;
+            }
+            Ok(plan)
+        }
+        Mutation::CreateOrganisationMember {
+            organisation_id,
+            member_id,
+            role,
+            setup,
+        } => {
+            let org = live_organisation(reader, *organisation_id)?;
+            let object = obj(
+                Collection::OrganisationMembers {
+                    organisation_id: *organisation_id,
+                },
+                *member_id,
+            );
+            free(reader, object)?;
+            let mut plan = Plan::returning(
+                Subject::Object(object),
+                Resource::OrganisationMember(new_org_member(
+                    *organisation_id,
+                    *member_id,
+                    *role,
+                    at,
+                )),
+            );
+            add_setup(reader, &mut plan, object, setup, person(identity)?, at)?;
+            change_org_count(&mut plan, org, 1, 0)?;
+            Ok(plan)
+        }
+        Mutation::EditOrganisationMember {
+            organisation_id,
+            member_id,
+            role,
+        } => {
+            let object = obj(
+                Collection::OrganisationMembers {
+                    organisation_id: *organisation_id,
+                },
+                *member_id,
+            );
+            let Resource::OrganisationMember(mut member) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            expect_version(member.version, version)?;
+            if *role != OrganisationRole::Owner {
+                other_org_owner(reader, object, &member)?;
+            }
+            let account = if member.role != *role {
+                member.account_id
+            } else {
+                None
+            };
+            member.role = *role;
+            let mut plan = Plan::returning(
+                Subject::Object(object),
+                bumped(Resource::OrganisationMember(member))?,
+            );
+            if let Some(account) = account {
+                bump_access(reader, &mut plan, RecordKey::AccountRevision(account))?;
+            }
+            Ok(plan)
+        }
+        Mutation::IssueSetup {
+            organisation_id,
+            member_id,
+            setup,
+        } => {
+            let object = obj(
+                Collection::OrganisationMembers {
+                    organisation_id: *organisation_id,
+                },
+                *member_id,
+            );
+            let Resource::OrganisationMember(member) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            if member.account_id.is_some() {
+                return Err(ErrorCode::AlreadyExists.into());
+            }
+            let mut plan = Plan::new(Applied::Empty);
+            add_setup(reader, &mut plan, object, setup, person(identity)?, at)?;
+            Ok(plan)
+        }
+        Mutation::CreateProject {
+            project,
+            name: new_name,
+            first_owner_id,
+        } => {
+            name(new_name)?;
+            let org = live_organisation(reader, project.organisation_id)?;
+            let object = project_object(*project);
+            free(reader, object)?;
+            let Some(Resource::OrganisationMember(owner)) = grant(
+                reader,
+                RecordKey::OrganisationGrant(project.organisation_id, person(identity)?),
+            )?
+            else {
+                return Err(StoreError::Corrupt.into());
+            };
+            let mut plan = Plan::returning(
+                Subject::Object(object),
+                Resource::Project(Project {
+                    id: project.project_id,
+                    organisation_id: project.organisation_id,
+                    name: new_name.clone(),
+                    created_at: at,
+                    version: 1,
+                }),
+            );
+            let first_owner =
+                new_project_member(*project, *first_owner_id, owner.id, ProjectRole::Owner, at);
+            put_project_member(&mut plan, first_owner);
+            touch_project_member(reader, &mut plan, *project, owner.id)?;
+            change_org_count(&mut plan, org, 0, 1)?;
+            Ok(plan)
+        }
+        Mutation::EditProject {
+            project,
+            name: new_name,
+        } => {
+            name(new_name)?;
+            let object = project_object(*project);
+            let Resource::Project(mut value) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            expect_version(value.version, version)?;
+            value.name.clone_from(new_name);
+            Ok(Plan::returning(
+                Subject::Object(object),
+                bumped(Resource::Project(value))?,
+            ))
+        }
+        Mutation::CreateProjectMember {
+            project,
+            member_id,
+            organisation_member_id,
+            role,
+        } => {
+            required(reader, project_object(*project))?;
+            let membership = obj(
+                Collection::OrganisationMembers {
+                    organisation_id: project.organisation_id,
+                },
+                *organisation_member_id,
+            );
+            if !matches!(
+                required(reader, membership)?,
+                Resource::OrganisationMember(OrganisationMember {
+                    account_id: Some(_),
+                    ..
+                })
+            ) {
+                return Err(ErrorCode::NotFound.into());
+            }
+            let object = obj(Collection::ProjectMembers { project: *project }, *member_id);
+            free(reader, object)?;
+            if grant(
+                reader,
+                RecordKey::ProjectGrant(*project, *organisation_member_id),
+            )?
+            .is_some()
+            {
+                return Err(ErrorCode::AlreadyExists.into());
+            }
+            let value =
+                new_project_member(*project, *member_id, *organisation_member_id, *role, at);
+            let mut plan = Plan::new(Applied::Resource(Resource::ProjectMember(value.clone())));
+            put_project_member(&mut plan, value);
+            touch_project_member(reader, &mut plan, *project, *organisation_member_id)?;
+            Ok(plan)
+        }
+        Mutation::EditProjectMember {
+            project,
+            member_id,
+            role,
+        } => {
+            let object = obj(Collection::ProjectMembers { project: *project }, *member_id);
+            let Resource::ProjectMember(mut value) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            expect_version(value.version, version)?;
+            if *role != ProjectRole::Owner {
+                other_project_owner(reader, object, &value)?;
+            }
+            let changed = value.role != *role;
+            let membership = value.organisation_member_id;
+            value.role = *role;
+            let mut plan = Plan::returning(
+                Subject::Object(object),
+                bumped(Resource::ProjectMember(value))?,
+            );
+            if changed {
+                touch_project_member(reader, &mut plan, *project, membership)?;
+            }
+            Ok(plan)
+        }
+        Mutation::CreateProjectKey {
+            project,
+            key_id,
+            name: new_name,
+            actions,
+            verifier,
+        } => {
+            name(new_name)?;
+            if actions.len() > 1 {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            required(reader, project_object(*project))?;
+            let object = obj(Collection::ProjectKeys { project: *project }, *key_id);
+            free(reader, object)?;
+            let binding = RecordKey::ProjectKey(*verifier);
+            if reader.get(&binding)?.is_some() {
+                return Err(ErrorCode::AlreadyExists.into());
+            }
+            let mut plan = Plan::returning(
+                Subject::Object(object),
+                Resource::ProjectKey(ProjectKey {
+                    id: *key_id,
+                    project: *project,
+                    name: new_name.clone(),
+                    actions: actions.clone(),
+                    created_at: at,
+                    version: 1,
+                }),
+            );
+            plan.put(binding, Record::Grant(object));
+            Ok(plan)
+        }
+        Mutation::Delete { object } => delete(reader, *object, version),
+        Mutation::EditMe { display_name } => {
+            name(display_name)?;
+            let subject = Subject::Account(person(identity)?);
+            let Some(Resource::Account(mut account)) = resource(reader, subject)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            expect_version(account.version, version)?;
+            account.display_name.clone_from(display_name);
+            Ok(Plan::returning(
+                subject,
+                bumped(Resource::Account(account))?,
+            ))
+        }
+        Mutation::RedeemSetup {
+            display_name,
+            password,
+        } => {
+            let Identity::Setup {
+                verifier,
+                usable: true,
+            } = identity
+            else {
+                return Err(StoreError::Corrupt.into());
+            };
+            redeem(
+                reader,
+                at,
+                verifier,
+                verifier.setup_account_id(),
+                display_name,
+                password,
+            )
+        }
+        Mutation::SignIn {
+            account_id,
+            checked_version,
+            session_id,
+            verifier,
+            expires_at,
+        } => {
+            expiry(at, *expires_at, MAX_SESSION_LIFETIME)?;
+            let account = resource(reader, Subject::Account(*account_id))?;
+            if !matches!(account, Some(Resource::Account(account)) if account.version == *checked_version)
+            {
+                return Err(ErrorCode::InvalidCredentials.into());
+            }
+            let key = RecordKey::Session(*verifier);
+            let index = RecordKey::SessionId(*account_id, *session_id);
+            if reader.get(&key)?.is_some() || reader.get(&index)?.is_some() {
+                return Err(ErrorCode::AlreadyExists.into());
+            }
+            let session = Session {
+                id: *session_id,
+                account_id: *account_id,
+                created_at: at,
+                expires_at: *expires_at,
+            };
+            let mut plan = Plan::new(Applied::Session(session.clone()));
+            plan.put(
+                key,
+                Record::Session {
+                    session,
+                    revoked: false,
+                },
+            );
+            plan.put(index, Record::Tombstone);
+            Ok(plan)
+        }
+        Mutation::SignOut => {
+            let Actor::Session(verifier) = command.actor else {
+                return Err(StoreError::Corrupt.into());
+            };
+            let key = RecordKey::Session(verifier);
+            let Some(Record::Session { session, .. }) = reader.get(&key)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            let mut plan = Plan::new(Applied::Empty);
+            plan.put(
+                key,
+                Record::Session {
+                    session,
+                    revoked: true,
+                },
+            );
+            Ok(plan)
+        }
+    }
+}
+
+fn name(name: &str) -> Decision<()> {
+    if name.trim().is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    Ok(())
+}
+
+fn expiry(at: Timestamp, expires_at: Timestamp, max_lifetime: u64) -> Decision<()> {
+    if expires_at <= at || expires_at - at > max_lifetime {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    Ok(())
+}
+
+fn free(reader: &impl Reader, object: Object) -> Decision<()> {
+    if reader
+        .get(&RecordKey::Subject(Subject::Object(object)))?
+        .is_some()
+    {
+        return Err(ErrorCode::AlreadyExists.into());
+    }
+    Ok(())
+}
+
+fn person(identity: Identity) -> Decision<Uuid> {
+    match identity {
+        Identity::Person { account, .. } => Ok(account),
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
+    match given {
+        None => Err(ErrorCode::PreconditionRequired.into()),
+        Some(expected) if expected != actual => Err(ErrorCode::VersionConflict.into()),
+        Some(_) => Ok(()),
+    }
+}
+
+fn bumped(mut value: Resource) -> Decision<Resource> {
+    let version = value.version().checked_add(1).ok_or(StoreError::Corrupt)?;
+    value.set_version(version);
+    Ok(value)
+}
+
+fn live_organisation(reader: &impl Reader, id: Uuid) -> Decision<Organisation> {
+    organisation(reader, id)?.ok_or(ErrorCode::NotFound.into())
+}
+
+fn change_org_count(
+    plan: &mut Plan,
+    mut org: Organisation,
+    members: i64,
+    projects: i64,
+) -> Decision<()> {
+    org.member_count = org
+        .member_count
+        .checked_add_signed(members)
+        .ok_or(StoreError::Corrupt)?;
+    org.project_count = org
+        .project_count
+        .checked_add_signed(projects)
+        .ok_or(StoreError::Corrupt)?;
+    let subject = Subject::Object(obj(Collection::Organisations, org.id));
+    plan.upsert(subject, bumped(Resource::Organisation(org))?);
+    Ok(())
+}
+
+fn new_org_member(
+    organisation_id: Uuid,
+    id: Uuid,
+    role: OrganisationRole,
+    at: Timestamp,
+) -> OrganisationMember {
+    OrganisationMember {
+        id,
+        organisation_id,
+        account_id: None,
+        role,
+        created_at: at,
+        version: 1,
+    }
+}
+
+fn new_project_member(
+    project: ProjectScope,
+    id: Uuid,
+    organisation_member_id: Uuid,
+    role: ProjectRole,
+    at: Timestamp,
+) -> ProjectMember {
+    ProjectMember {
+        id,
+        project,
+        organisation_member_id,
+        role,
+        created_at: at,
+        version: 1,
+    }
+}
+
+fn bump_access(reader: &impl Reader, plan: &mut Plan, key: RecordKey) -> Decision<()> {
+    let next = reader
+        .change_bounds()?
+        .1
+         .0
+        .checked_add(1)
+        .ok_or(StoreError::Corrupt)?;
+    plan.put(key, Record::AccessRevision(Cursor(next)));
+    Ok(())
+}
+
+fn touch_project_member(
+    reader: &impl Reader,
+    plan: &mut Plan,
+    project: ProjectScope,
+    member_id: Uuid,
+) -> Decision<()> {
+    let membership = obj(
+        Collection::OrganisationMembers {
+            organisation_id: project.organisation_id,
+        },
+        member_id,
+    );
+    let Resource::OrganisationMember(OrganisationMember {
+        account_id: Some(account),
+        ..
+    }) = required(reader, membership)?
+    else {
+        return Err(StoreError::Corrupt.into());
+    };
+    bump_access(reader, plan, RecordKey::AccountRevision(account))
+}
+
+fn put_project_member(plan: &mut Plan, value: ProjectMember) {
+    let object = obj(
+        Collection::ProjectMembers {
+            project: value.project,
+        },
+        value.id,
+    );
+    plan.put(
+        RecordKey::ProjectGrant(value.project, value.organisation_member_id),
+        Record::Grant(object),
+    );
+    plan.upsert(Subject::Object(object), Resource::ProjectMember(value));
+}
+
+fn add_setup(
+    reader: &impl Reader,
+    plan: &mut Plan,
+    member: Object,
+    setup: &SetupGrant,
+    creator: Uuid,
+    at: Timestamp,
+) -> Decision<()> {
+    expiry(at, setup.expires_at, MAX_SETUP_LIFETIME)?;
+    let organisation_id = member
+        .collection
+        .organisation()
+        .ok_or(StoreError::Corrupt)?;
+    let audit = obj(Collection::SetupCredentials { organisation_id }, setup.id);
+    free(reader, audit)?;
+    let key = RecordKey::Setup(setup.verifier);
+    if reader.get(&key)?.is_some() {
+        return Err(ErrorCode::AlreadyExists.into());
+    }
+    plan.upsert(
+        Subject::Object(audit),
+        Resource::SetupAudit(SetupAudit {
+            id: setup.id,
+            organisation_id,
+            member_id: member.id,
+            created_by: creator,
+            redeemed_by: None,
+            created_at: at,
+            expires_at: setup.expires_at,
+            redeemed_at: None,
+            version: 1,
+        }),
+    );
+    plan.put(
+        key,
+        Record::Setup(SetupRecord {
+            expires_at: setup.expires_at,
+            member: Some(member),
+            audit: Some(audit),
+            redeemed: false,
+        }),
+    );
+    plan.put(
+        RecordKey::PendingSetup(member),
+        Record::PendingSetup(setup.verifier),
+    );
+    Ok(())
+}
+
+fn put_bootstrap_setup(plan: &mut Plan, setup: &SetupGrant) {
+    plan.put(
+        RecordKey::Setup(setup.verifier),
+        Record::Setup(SetupRecord {
+            expires_at: setup.expires_at,
+            member: None,
+            audit: None,
+            redeemed: false,
+        }),
+    );
+    plan.put(
+        RecordKey::BootstrapSetup,
+        Record::PendingSetup(setup.verifier),
+    );
+}
+
+fn redeem(
+    reader: &impl Reader,
+    at: Timestamp,
+    verifier: Verifier,
+    id: Uuid,
+    display_name: &str,
+    password: &PasswordHash,
+) -> Decision<Plan> {
+    name(display_name)?;
+    let subject = Subject::Account(id);
+    if reader.get(&RecordKey::Subject(subject))?.is_some() {
+        return Err(ErrorCode::AlreadyExists.into());
+    }
+    let key = RecordKey::Setup(verifier);
+    let Some(Record::Setup(mut setup)) = reader.get(&key)? else {
+        return Err(StoreError::Corrupt.into());
+    };
+    setup.redeemed = true;
+    let mut plan = Plan::returning(
+        subject,
+        Resource::Account(Account {
+            id,
+            display_name: display_name.to_owned(),
+            operator: setup.member.is_none(),
+            created_at: at,
+            version: 1,
+        }),
+    );
+    plan.put(RecordKey::Password(id), Record::Password(password.clone()));
+    if let (Some(member), Some(audit)) = (setup.member, setup.audit) {
+        let Resource::OrganisationMember(mut membership) = required(reader, member)? else {
+            return Err(StoreError::Corrupt.into());
+        };
+        membership.account_id = Some(id);
+        plan.put(
+            RecordKey::OrganisationGrant(membership.organisation_id, id),
+            Record::Grant(member),
+        );
+        plan.put(RecordKey::PendingSetup(member), Record::Tombstone);
+        plan.upsert(
+            Subject::Object(member),
+            bumped(Resource::OrganisationMember(membership))?,
+        );
+        let Resource::SetupAudit(mut entry) = required(reader, audit)? else {
+            return Err(StoreError::Corrupt.into());
+        };
+        entry.redeemed_by = Some(id);
+        entry.redeemed_at = Some(at);
+        plan.upsert(Subject::Object(audit), bumped(Resource::SetupAudit(entry))?);
+    } else {
+        plan.put(RecordKey::BootstrapSetup, Record::Tombstone);
+    }
+    plan.put(key, Record::Setup(setup));
+    Ok(plan)
+}
+
+fn any_object(
+    reader: &impl Reader,
+    collection: Collection,
+    mut predicate: impl FnMut(Object, Resource) -> Decision<bool>,
+) -> Decision<bool> {
+    let mut after = None;
+    loop {
+        let rows = reader.objects(collection, after, MAX_PAGE_SIZE.into())?;
+        let done = rows.len() < MAX_PAGE_SIZE.into();
+        for (object, row) in rows {
+            after = Some(object.id);
+            if let Record::Resource(resource) = row {
+                if predicate(object, resource)? {
+                    return Ok(true);
+                }
+            }
+        }
+        if done {
+            return Ok(false);
+        }
+    }
+}
+
+fn other_org_owner(
+    reader: &impl Reader,
+    object: Object,
+    member: &OrganisationMember,
+) -> Decision<()> {
+    if member.role != OrganisationRole::Owner {
+        return Ok(());
+    }
+    let active_required = member.account_id.is_some();
+    let another = any_object(reader, object.collection, |candidate, resource| {
+        Ok(candidate != object
+            && matches!(resource, Resource::OrganisationMember(value)
+            if value.role == OrganisationRole::Owner && (!active_required || value.account_id.is_some())))
+    })?;
+    if !another {
+        return Err(ErrorCode::LastOwner.into());
+    }
+    Ok(())
+}
+
+fn other_project_owner(
+    reader: &impl Reader,
+    object: Object,
+    member: &ProjectMember,
+) -> Decision<()> {
+    if member.role != ProjectRole::Owner {
+        return Ok(());
+    }
+    let another = any_object(reader, object.collection, |candidate, resource| {
+        Ok(candidate != object
+            && matches!(resource, Resource::ProjectMember(value) if value.role == ProjectRole::Owner))
+    })?;
+    if !another {
+        return Err(ErrorCode::LastOwner.into());
+    }
+    Ok(())
+}
+
+fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Decision<Plan> {
+    let value = required(reader, object)?;
+    let actual_version = value.version();
+    expect_version(actual_version, version)?;
+    let mut plan = Plan::new(Applied::Empty);
+    match value {
+        Resource::OrganisationMember(member) => {
+            other_org_owner(reader, object, &member)?;
+            let projects = Collection::Projects {
+                organisation_id: member.organisation_id,
+            };
+            if any_object(reader, projects, |project, _| {
+                let scope = ProjectScope {
+                    organisation_id: member.organisation_id,
+                    project_id: project.id,
+                };
+                Ok(grant(reader, RecordKey::ProjectGrant(scope, member.id))?.is_some())
+            })? {
+                return Err(ErrorCode::ParentNotEmpty.into());
+            }
+            if let Some(account) = member.account_id {
+                plan.put(
+                    RecordKey::OrganisationGrant(member.organisation_id, account),
+                    Record::Tombstone,
+                );
+                bump_access(reader, &mut plan, RecordKey::AccountRevision(account))?;
+            }
+            plan.put(RecordKey::PendingSetup(object), Record::Tombstone);
+            change_org_count(
+                &mut plan,
+                live_organisation(reader, member.organisation_id)?,
+                -1,
+                0,
+            )?;
+        }
+        Resource::Project(project) => {
+            let scope = ProjectScope {
+                organisation_id: project.organisation_id,
+                project_id: project.id,
+            };
+            if any_object(
+                reader,
+                Collection::ProjectKeys { project: scope },
+                |_, _| Ok(true),
+            )? {
+                return Err(ErrorCode::ParentNotEmpty.into());
+            }
+            let mut sole_owner = None;
+            let nonempty = any_object(
+                reader,
+                Collection::ProjectMembers { project: scope },
+                |object, member| {
+                    if sole_owner.is_some() {
+                        return Ok(true);
+                    }
+                    let Resource::ProjectMember(member) = member else {
+                        return Err(StoreError::Corrupt.into());
+                    };
+                    if member.role != ProjectRole::Owner {
+                        return Ok(true);
+                    }
+                    sole_owner = Some((object, member.organisation_member_id, member.version));
+                    Ok(false)
+                },
+            )?;
+            if nonempty {
+                return Err(ErrorCode::ParentNotEmpty.into());
+            }
+            if let Some((owner, organisation_member_id, version)) = sole_owner {
+                plan.put(
+                    RecordKey::ProjectGrant(scope, organisation_member_id),
+                    Record::Tombstone,
+                );
+                touch_project_member(reader, &mut plan, scope, organisation_member_id)?;
+                plan.delete(owner, version)?;
+            }
+            change_org_count(
+                &mut plan,
+                live_organisation(reader, project.organisation_id)?,
+                0,
+                -1,
+            )?;
+        }
+        Resource::ProjectMember(member) => {
+            other_project_owner(reader, object, &member)?;
+            plan.put(
+                RecordKey::ProjectGrant(member.project, member.organisation_member_id),
+                Record::Tombstone,
+            );
+            touch_project_member(
+                reader,
+                &mut plan,
+                member.project,
+                member.organisation_member_id,
+            )?;
+        }
+        Resource::ProjectKey(_) => { /* Keep the verifier index reserved permanently. */ }
+        _ => return Err(ErrorCode::NotFound.into()),
+    }
+    plan.delete(object, actual_version)?;
+    Ok(plan)
+}

@@ -1,0 +1,182 @@
+use crate::{ErrorCode, KeyAction, OrganisationRole, ProjectRole};
+use serde::{Deserialize, Serialize};
+
+/// Effective grants for the exact resource scope being evaluated. Resolve these
+/// from the same snapshot used for the operation, never from client claims.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Principal {
+    Anonymous,
+    RevokedSession,
+    Node,
+    Internal,
+    Setup {
+        usable: bool,
+    },
+    Session {
+        operator: bool,
+        organisation: Option<OrganisationRole>,
+        project: Option<ProjectRole>,
+        pending_first_owner: bool,
+    },
+    ProjectKey {
+        in_project: bool,
+        project_read: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    SignIn,
+    RedeemSetup,
+    ReadMe,
+    EditMe,
+    SignOut,
+    ReadInstallation,
+    EditInstallation,
+    ReadNode,
+    EditNode,
+    ListOrganisations,
+    ReadOrganisation,
+    CreateOrganisation,
+    EditOrganisation,
+    ReadOrganisationMembers,
+    ManageOrganisationMembers,
+    ReadSetupAudit,
+    IssueSetup,
+    ListProjects,
+    ReadProject,
+    UseProject,
+    ManageProjects,
+    ReadProjectMembers,
+    ManageProjectMembers,
+    ReadProjectKeys,
+    ManageProjectKeys,
+    WatchInstallation,
+    WatchOrganisation,
+    WatchProject,
+    Internal,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Visibility {
+    /// A route without an existing tenant object, or an already-visible object.
+    Visible,
+    /// The target is inside a tenant scope the actor cannot discover.
+    Hidden,
+}
+
+pub const OPERATOR_ORGANISATION_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "state",
+    "createdAt",
+    "memberCount",
+    "projectCount",
+];
+
+pub fn authorise(
+    principal: Principal,
+    action: Action,
+    visibility: Visibility,
+) -> Result<(), ErrorCode> {
+    use Action::*;
+    use Principal::*;
+
+    let allowed = match (principal, action) {
+        (Anonymous, SignIn)
+        | (Setup { usable: true }, RedeemSetup)
+        | (Principal::Internal, Action::Internal) => true,
+        (_, SignIn | RedeemSetup) => return Err(ErrorCode::InvalidCredentials),
+        (Anonymous | RevokedSession | Setup { .. } | Node, _) => {
+            return Err(ErrorCode::Unauthenticated)
+        }
+        (Session { .. }, ReadMe | EditMe | SignOut | ListOrganisations) => true,
+        (
+            Session { operator: true, .. },
+            ReadInstallation | EditInstallation | ReadNode | EditNode | ReadOrganisation
+            | CreateOrganisation | EditOrganisation | WatchInstallation,
+        ) => true,
+        (
+            Session {
+                operator: true,
+                pending_first_owner: true,
+                ..
+            },
+            IssueSetup,
+        ) => true,
+        (
+            Session {
+                operator: false,
+                organisation: Some(_),
+                ..
+            },
+            ReadOrganisation | WatchOrganisation | ListProjects,
+        ) => true,
+        (
+            Session {
+                operator: false,
+                organisation: Some(OrganisationRole::Owner),
+                ..
+            },
+            ReadOrganisationMembers
+            | ManageOrganisationMembers
+            | ReadSetupAudit
+            | IssueSetup
+            | ReadProject
+            | ManageProjects,
+        ) => true,
+        (
+            Session {
+                operator: false,
+                project: Some(_),
+                ..
+            },
+            ReadProject | WatchProject,
+        ) => true,
+        (
+            Session {
+                operator: false,
+                project: Some(ProjectRole::Owner | ProjectRole::Member),
+                ..
+            },
+            UseProject,
+        ) => true,
+        (
+            Session {
+                operator: false,
+                project: Some(ProjectRole::Owner),
+                ..
+            },
+            ReadProjectMembers | ManageProjectMembers | ReadProjectKeys | ManageProjectKeys,
+        ) => true,
+        (
+            ProjectKey {
+                in_project: true,
+                project_read: true,
+            },
+            ReadProject | WatchProject,
+        ) => true,
+        _ => false,
+    };
+
+    if allowed {
+        Ok(())
+    } else if visibility == Visibility::Hidden {
+        Err(ErrorCode::NotFound)
+    } else {
+        Err(ErrorCode::Forbidden)
+    }
+}
+
+impl KeyAction {
+    pub fn allows(self, action: Action) -> bool {
+        matches!(
+            (self, action),
+            (
+                Self::ProjectRead,
+                Action::ReadProject | Action::WatchProject
+            )
+        )
+    }
+}
