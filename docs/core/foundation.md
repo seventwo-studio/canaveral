@@ -1,0 +1,175 @@
+# Foundation contract
+
+Phase 0 runs one Canaveral node with both roles. The control role owns the API
+and state. The host role reports inventory. The installation ID and node ID
+are set once when the store is first initialised. The [OpenAPI description](../../api/openapi.yaml)
+defines the wire format used by the dashboard, CLI, generated SDK and reference
+docs.
+
+## HTTP and watch
+
+| Concern | Contract |
+| --- | --- |
+| Base URL | `/api/v1`. The default listener is HTTP on `127.0.0.1`. A non-loopback listener requires TLS with rustls and ring. Use an SSH port forward for remote access to a loopback listener. |
+| Creation | Use PUT with a client-chosen UUID. Setup redemption uses the singleton `PUT /auth/setup`. Session creation uses an account-scoped session UUID. |
+| Edits and deletions | Send a strong, quoted version in `If-Match` on PATCH and resource DELETE. Missing is 428 and stale is 412. Sign-out revokes the current credential and takes no version. |
+| Retries | Send a client-chosen UUID in `Operation-Id` on each mutation. Keep the same ID and request on retry. |
+| Time | UTC Unix seconds. A credential is expired at its expiry time. |
+| Errors | `application/problem+json`. The stable codes are in `components.schemas.ErrorCode` and the domain's `ErrorCode`. A missing resource and an inaccessible resource return the same 404 body. A 403 can describe a forbidden action on a resource the caller can see. |
+
+Receipts are keyed by principal, HTTP method, normalised path and operation ID.
+Account identity survives a new session. Sign-out receipts belong to the session
+because `current` changes meaning across sessions. A different principal cannot
+look up the receipt. Reusing an ID in a different receipt scope creates a
+separate operation. In the same scope, an authorised replay returns the original
+result, including committed application rejections. A different fingerprint
+returns 409. Authorization runs before receipt lookup and precondition checks run
+only for an operation without a receipt. Receipts contain a fingerprint and a
+safe outcome.
+
+The HTTP adapter builds the fingerprint from canonical validated intent. Use
+canonical serialisation of typed input, including the requested version and
+client-supplied values that affect the outcome. Replace token material with its
+verifier before hashing. Exclude timestamps, random values and hashes prepared
+by the server. Setup passwords are excluded because a used setup credential
+cannot replay. Sign-in requires an operation ID and never creates a receipt.
+After a lost sign-in reply, use new operation and session IDs. The orphaned
+session will expire. A consumed setup credential or revoked logout session also
+fails the renewed authority check. The setup client can recover the login ID
+after a lost redemption reply as described below.
+
+Lists are sorted by UUID bytes with a default page size of 50 and a maximum of
+200. `nextCursor` resumes after the last returned item in that collection.
+Each page reads the current snapshot. `watchCursor` starts the corresponding
+watch from the same snapshot as the page. A person's root organisation list
+has no cross-organisation watch and returns null for `watchCursor`. Resume from
+the first page's checkpoint after loading multiple pages so changes during
+pagination can be applied. Use each event's resource version to discard older
+state already represented by a page or a later event.
+
+The watch endpoint uses subprotocol `canaveral.watch.v1`. The client chooses
+installation, organisation or project scope. The server sends JSON text
+upserts, deletes, checkpoints and problems. Upserts carry the resource's
+version, and a delete carries the next version. On expiry, list again and
+resume from a fresh checkpoint. The daemon checks access during each change
+poll, including empty polls, and closes the stream when access expires or
+changes. A role change, grant removal or organisation disable followed by
+re-enable invalidates the old watch even if both changes happened between
+polls. Stream processing checks the current authorization of each subject.
+The installation watch carries node, installation and projected organisation
+metadata. An organisation watch carries only the tenant subjects the caller
+can read. A project watch carries readable subjects in that project. Account,
+session and credential material never appear in change rows.
+
+The daemon seals the internal list and watch cursors into distinct opaque,
+authenticated and encrypted tokens before sending them. Bind each to the
+principal and exact collection or watch scope. Bind watch cursors to the access
+revision returned by the store. A per-process sealing key is enough because
+phase 0 permits expiry on daemon restart. Raw sequence positions expose changes
+elsewhere in the installation and stay inside the daemon. The store retains
+up to 4,096 change records. The adapter may expire a token sooner.
+
+## Authorization
+
+| Actor | Access |
+| --- | --- |
+| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount and projectCount**. The resource version is transport metadata. Pending initial-owner setup can be replaced using the member UUID chosen at organisation creation. The response is empty. |
+| Organisation owner | Read organisation metadata, manage organisation members, read setup audit and manage project lifecycle. Project membership grants project-level authority separately. The project creator becomes its first project owner. |
+| Project owner | Read and use the project and manage its project members and keys. |
+| Project member | Read and use the project. |
+| Project viewer | Read the project. |
+| Project key | Read and watch its own project with `project:read`. Grants and keys are administrative objects visible only to project owners. An empty allowlist grants no access. |
+| Node identity | Internal inventory reporting. No HTTP API access. |
+
+People can read and rename their own account and sign out. Organisation
+membership is the prerequisite for project membership. People can read the
+summary of their own organisation and list the projects they can read in it.
+A disabled organisation is visible to the operator and inaccessible to its
+tenant actors. The operator has no route into its members, projects or keys.
+Counts include pending member seats and live projects.
+
+Phase 0 enrolls new local accounts with setup credentials and adds those
+activated organisation members to projects. The owning organisation can see
+the creation and redemption audit for each member setup credential. A member
+cannot be removed while it holds project grants. A project can be deleted when
+it has no keys and no memberships apart from its required sole owner. The
+deletion removes that ownership grant in the same transaction. An active last
+organisation owner cannot be removed or demoted while the replacement is still
+pending. Organisations are disabled through PATCH. Tombstones reserve deleted
+resource IDs within their parent scope.
+
+The API isolates organisations from each other and from the operator role.
+Someone with root on the node can access its state and bypass that isolation.
+
+## Credentials
+
+| Credential | Format and storage |
+| --- | --- |
+| Setup | `cnv_setup_` followed by 43 unpadded base64url characters encoding 32 random bytes. The issuer presents it once. The installer generates the first setup credential. For tenant members the client generates and submits it once. Only the SHA-256 verifier, expiry, usage and audit metadata persist. A new credential for a pending member replaces the old one. |
+| Session | `cnv_session_` plus the same encoding. The server generates it after password verification and stores the verifier. Return it via an HttpOnly SameSite=Strict cookie for the browser or a bearer response for the CLI. Set Secure under TLS and scope the cookie path to `/api/v1`. The CLI keeps the bearer token in a user-only file. |
+| Project key | `cnv_key_` plus the same encoding. The client generates and submits it once. Store only its SHA-256 verifier and the project binding and allowlist. Authenticate using `Authorization: ProjectKey <token>`. |
+| Password | 12 to 1,024 UTF-8 bytes at setup. Store an Argon2id PHC string with a random 16-byte salt, 19 MiB memory, two iterations and one lane. Do password work off the transaction path and rate-limit sign-in per account and source. |
+
+Canonical base64url and a minimum of 16 distinct decoded byte values reject
+malformed and visibly weak tokens. The server cannot measure the entropy of an
+individual token. Clients must use an operating-system CSPRNG. Check Origin on
+mutations and WebSocket upgrades. Require it for cookie authentication and
+reject a supplied foreign Origin even when a bearer or project key is used.
+Keep tokens, passwords and verifiers out of access logs and problem responses.
+Setup credentials last at most 24 hours. Sessions last at most 12 hours.
+The daemon allows at most five sign-in attempts per account and 30 per source
+in a minute, returns 429 with `Retry-After` on exhaustion, and checks a dummy
+Argon2id hash for an unknown account.
+
+The login ID is the account's UUID. Setup derives it from the SHA-256 digest
+of the full setup token, then hashes that digest prefixed with the UTF-8 bytes
+`canaveral/account/v1` and one NUL byte. Take the first 16 output bytes and set
+the RFC 9562 variant and version 8 bits. This is
+`Verifier::setup_account_id`. The client can calculate it before redemption
+and recover it without reusing the setup credential. Before the operator has
+redeemed setup, the local installer can replace that credential through an
+internal command.
+
+## Store and apply boundary
+
+| Entry point | Meaning |
+| --- | --- |
+| `Store::propose(Command) -> StorageResult<Outcome>` | Replicate a prepared command. The returned outcome is the application result, including expected rejections. An infrastructure error after proposal leaves commit status uncertain. |
+| `Store::read(Query) -> ReadResult<Versioned<View>>` | Acquire a linearizable barrier before opening a consistent read snapshot. The wrapper carries the snapshot's change position. A resource carries its own version. |
+| `Store::changes(Scope, Cursor) -> ReadResult<Batch>` | Acquire the same barrier. Validate the actor, grant revision and cursor against the read snapshot. Return the last position scanned, which can advance with no visible records. |
+
+Use the trait through a generic store parameter. The futures are `Send`.
+There are no Raft types in the interface. An adapter
+prepares IDs, timestamps, password hashes, token verifiers and request
+fingerprints before proposal. Sign-in reads the private `Login` view through
+an internal query. The daemon checks the password and sends an internal
+`SignIn` command with the account version it checked. Apply rejects it if the
+account version changed. Internal actors and private views are never mapped
+from HTTP input.
+
+Implement `Reader` with exact typed key lookups and bounded, ordered scans over
+the read snapshot. Implement `Transaction` over the same read interface plus
+row replacement and change append. For each committed entry, open one SQLite
+write transaction, call `apply`, persist the last-applied Raft position and
+commit, including on an ordinary rejected outcome. Roll back on a storage
+error. Domain validation builds the full write plan before any row changes.
+`append_change` assigns contiguous positions and updates the retained floor in
+the same transaction. The state machine performs no clock reads, crypto,
+randomness or asynchronous I/O. It orders all changes deterministically.
+Store vote and log data durably before acknowledging. The memory backend uses
+the same apply, read and change functions under one lock.
+
+Backend tests can enable the domain's `testing` feature and
+`await canaveral_domain::testing::store_conformance(&store)` with a fresh store.
+A real backend still needs restart, crash, durability and native acceptance
+tests. The version 1 command and outcome fixture in `tests/command_v1.json`
+guards the replicated wire format.
+
+## Remaining phase 0 work
+
+The SQLite and one-voter Raft backend, HTTP daemon, SDK, dashboard, CLI and
+installer are separate implementation slices. This contract does not establish
+a native installation or a working network service. Project secrets and their
+encryption key, OpenID Connect, broader invitations, durable watch replay,
+break-glass, clustering and compaction, MCP, automatic updates and Windows
+hosting are deferred.
