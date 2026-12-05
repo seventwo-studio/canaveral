@@ -7,8 +7,8 @@ import { Connection, date, Details, Empty, Field, intent, invitationExpiry, Load
 
 const organisationRoles = ["member", "owner"] as const;
 
-export function Organisation({ client, membership, checkAccount, openProject }: {
-  client: CanaveralClient; membership: Schemas["OrganisationMember"]; checkAccount(): void; openProject(id: string): void;
+export function Organisation({ client, membership, checkAccount, signedOut, openProject }: {
+  client: CanaveralClient; membership: Schemas["OrganisationMember"]; checkAccount(): void; signedOut(): void; openProject(id: string): void;
 }) {
   const { organisationId } = membership;
   const owner = membership.role === "owner";
@@ -25,7 +25,7 @@ export function Organisation({ client, membership, checkAccount, openProject }: 
       data: { organisation: organisation.data, projects: projects.items, administration },
       cursor: projects.watchCursor,
     };
-  }, checkAccount);
+  }, checkAccount, signedOut);
   const changed = () => { view.reload(); checkAccount(); };
   const administration = view.data?.administration;
   const members = Array.isArray(administration) ? administration[0].items : [];

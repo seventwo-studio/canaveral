@@ -36,7 +36,7 @@ export function watchView(client: CanaveralClient, options: WatchOptions) {
       },
       onState(state) {
         options.onState?.(state);
-        if (state === "revoked") later();
+        if (state === "access-lost") later();
       },
     });
   }

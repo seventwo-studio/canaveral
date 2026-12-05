@@ -33,6 +33,7 @@ export function App({ client }: { client: CanaveralClient }) {
     accountRead.current++;
     signedIn.current = false;
     setExpired(wasExpired);
+    setError(undefined);
     setSessionExpiry(undefined);
     setMe(null);
     setNames({});
@@ -76,6 +77,7 @@ export function App({ client }: { client: CanaveralClient }) {
     }
   }, [client, clearSession]);
 
+  const handleSignedOut = useCallback(() => clearSession(true), [clearSession]);
   const checkAccount = useCallback(() => { void loadAccount(); }, [loadAccount]);
   useEffect(() => { checkAccount(); }, [checkAccount]);
   const accountId = me?.account.id;
@@ -95,10 +97,10 @@ export function App({ client }: { client: CanaveralClient }) {
         if (message.subject.kind === "organisation" || message.subject.id === watchedMember) checkAccount();
       },
       onState(state) {
-        if (state === "live") checkAccount();
+        if (state === "signed-out") handleSignedOut();
       },
     });
-  }, [client, destination, watchedOrg, watchedMember, checkAccount]);
+  }, [client, destination, watchedOrg, watchedMember, checkAccount, handleSignedOut]);
   useEffect(() => {
     if (!accountId) return;
     const timer = setInterval(checkAccount, 30_000);
@@ -204,13 +206,13 @@ export function App({ client }: { client: CanaveralClient }) {
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
         {destination === "installation" && (me.account.operator ?
-          <Installation client={client} checkAccount={checkAccount} /> : <Empty>Installation access requires the operator role.</Empty>)}
+          <Installation client={client} checkAccount={checkAccount} signedOut={handleSignedOut} /> : <Empty>Installation access requires the operator role.</Empty>)}
         {destination === "organisation" && (membership ?
           project && active === organisationId
             ? <Project key={`${organisationId}/${project}`} client={client} organisationId={membership.organisationId}
-                projectId={project} membership={membership} checkAccount={checkAccount} onDelete={() => setProject("")} />
+                projectId={project} membership={membership} checkAccount={checkAccount} signedOut={handleSignedOut} onDelete={() => setProject("")} />
             : <Organisation key={membership.organisationId} client={client} membership={membership}
-                checkAccount={checkAccount} openProject={id => { setActive(membership.organisationId); setProject(id); }} />
+                checkAccount={checkAccount} signedOut={handleSignedOut} openProject={id => { setActive(membership.organisationId); setProject(id); }} />
           : <Empty>Join an organisation to view its projects.</Empty>)}
       </main>
     </div>

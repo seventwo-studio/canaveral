@@ -43,7 +43,6 @@ export function problem(error: unknown): string {
 }
 
 export class InputError extends Error {}
-export class ReloadRequiredError extends InputError {}
 
 export function ViewError({ error, reload }: { error: unknown; reload?: () => void }) {
   return <div role="alert" className="flex flex-wrap items-center gap-3 rounded-sm border bg-card p-4">
@@ -65,7 +64,7 @@ export function Loading() {
 export function Connection({ state }: { state: WatchState }) {
   const labels: Record<WatchState, string> = {
     connecting: "Connecting", live: "Live", reconnecting: "Reconnecting",
-    relisting: "Refreshing", revoked: "Access changed", incompatible: "Watch unavailable",
+    relisting: "Refreshing", "access-lost": "Access changed", "signed-out": "Signed out", incompatible: "Watch unavailable",
   };
   return <span role="status" className="shrink-0">
     <Badge variant={state === "live" ? "success" : "secondary"}>
@@ -168,7 +167,7 @@ export function Mutation({ title, trigger, description, children, prepare, chang
     }
   }
 
-  const stale = error instanceof ReloadRequiredError || (error instanceof ApiError && error.status === 412);
+  const stale = error instanceof ApiError && error.status === 412;
   return <Dialog open={open} onOpenChange={next => {
     if (next) {
       handedOff.current = false;

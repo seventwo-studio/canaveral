@@ -6,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { validatedFetch } from "../../../sdk/typescript/test/contract";
 import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
-import { account, diagnostics, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { account, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
 import { sockets } from "../../../sdk/typescript/test/socket";
 import { App } from "./app";
 
@@ -29,12 +29,13 @@ function baseline(call: ValidatedRequest): FakeReply {
     case "getInstallation": return ok(installation);
     case "getInstallationDiagnostics": return ok(diagnostics);
     case "listNodes": return ok(page([node]));
-    case "listOrganisations": return ok(page([organisation], null));
+    case "listOrganisations": return ok(page([listedOrganisation], null));
     case "getOrganisation": return { ...ok(organisation), headers: { ETag: '"1"' } };
     case "listOrganisationMembers": return ok(page([orgMember]));
     case "listSetupAudit": return ok(page([]));
     case "listProjects": return ok(page([project]));
     case "getProject": return ok(project);
+    case "listGrantCandidates": return ok({ items: [candidate], nextCursor: null });
     case "listProjectMembers": return ok(page([grant]));
     case "listProjectKeys": return ok(page([key]));
     default: throw new Error(`Unexpected fixture operation: ${call.operation}`);
@@ -111,18 +112,23 @@ it("loads inventory and operator metadata, retries the same create intent and ha
   let attempts = 0;
   let listed = 0;
   const client = workspace(call => {
+    if (call.operation === "getMe") return ok({ ...me, memberships: [] });
     if (call.operation === "listOrganisations") listed++;
     if (call.operation === "createOrganisation") {
       attempts++;
       return { ...created({ ...organisation, name: "New organisation" }), drop: attempts < 3 };
     }
-    if (call.operation === "editOrganisation") return issue(412, "version_conflict");
+    if (call.operation === "editOrganisation") {
+      expect(call.headers.get("If-Match")).toBe('"17"');
+      return issue(412, "version_conflict");
+    }
     return baseline(call);
   });
   const { user, button, dialogButton, validated } = client;
   await user.click(await screen.findByRole("button", { name: "Installation" }));
   expect(await screen.findByText("Local node")).toBeTruthy();
   expect(screen.getByText("8 logical · aarch64")).toBeTruthy();
+  expect(screen.getByText("Health report stale")).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Atlas" })).toBeTruthy();
   await user.click(button("Create organisation"));
   await user.type(screen.getByLabelText("Organisation name"), "New organisation");
@@ -138,6 +144,7 @@ it("loads inventory and operator metadata, retries the same create intent and ha
   const previous = listed;
   await user.click(dialogButton("Reload"));
   await waitFor(() => expect(listed).toBeGreaterThan(previous));
+  expect(validated.calls.some(call => call.operation === "getOrganisation")).toBe(false);
   validated.assertValid();
 });
 
@@ -225,7 +232,7 @@ it("shows restricted project access and updates inventory from a watch frame", a
   expect(await screen.findByText(nodeName)).toBeTruthy();
   expect(screen.getByText("Live")).toBeTruthy();
   authenticated = false;
-  socket.close(4403);
+  socket.refuse(4401);
   expect(await screen.findByText(/Your session has ended/)).toBeTruthy();
   validated.assertValid();
 });
@@ -248,11 +255,17 @@ it("issues a first-owner invitation when the operator chooses another owner", as
   validated.assertValid();
 });
 
-it("grants project access and changes the granted role", async () => {
+it("searches across grant candidate pages, selects a display name, and changes the granted role", async () => {
   let added: Schemas["ProjectMember"] | undefined;
   const { user, button, dialogButton, validated } = workspace(call => {
     if (call.operation === "listProjectMembers") return ok(page(added ? [grant, added] : [grant]));
+    if (call.operation === "listGrantCandidates") {
+      expect(call.url.searchParams.get("organisationId")).toBe(scope.organisationId);
+      return call.url.searchParams.has("cursor") ? ok({ items: [candidate], nextCursor: null })
+        : ok({ items: [{ membershipId: id(450), displayName: "Sasha" }], nextCursor: "candidate-two" });
+    }
     if (call.operation === "createProjectMember") {
+      expect((call.body as Schemas["ProjectMemberPut"]).organisationMemberId).toBe(candidate.membershipId);
       added = { ...grant, id: call.params.projectMemberId!, organisationMemberId: id(451), role: "viewer" };
       return created(added);
     }
@@ -265,7 +278,14 @@ it("grants project access and changes the granted role", async () => {
   await user.click(await screen.findByRole("button", { name: "Organisation" }));
   await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
   await user.click(await screen.findByRole("button", { name: "Grant access" }));
-  await user.type(screen.getByLabelText("Organisation membership ID"), id(451));
+  expect(await screen.findByRole("option", { name: "Riley" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "Sasha" })).toBeTruthy();
+  await user.type(screen.getByRole("searchbox", { name: "Search members" }), "Ril");
+  expect(screen.queryByRole("option", { name: "Sasha" })).toBeNull();
+  expect(screen.queryByRole("option", { name: candidate.membershipId })).toBeNull();
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Member" }));
+  await user.selectOptions(screen.getByRole("combobox", { name: "Member" }), candidate.membershipId);
   await user.click(dialogButton("Grant access"));
   expect(await screen.findByText("viewer")).toBeTruthy();
   await user.click(button("Edit grant"));
@@ -292,7 +312,7 @@ it("keeps a displayed project key after the watch is revoked and the project vie
   fireEvent.pointerDown(document.body);
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
   access = false;
-  act(() => connections.at(-1)!.socket.close(4403));
+  act(() => connections.at(-1)!.socket.refuse(4403));
   expect(await screen.findByText(/You don’t have permission/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
@@ -309,14 +329,14 @@ it("reauthorizes the account watch with exponentially increasing backoff after g
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
 
-  act(() => connections[0]!.socket.close(4403));
+  act(() => connections[0]!.socket.refuse(4403));
   await act(() => vi.advanceTimersByTimeAsync(249));
   expect(connections).toHaveLength(1);
   await act(() => vi.advanceTimersByTimeAsync(1));
   expect(connections).toHaveLength(2);
   expect(connections[1]!.url.searchParams.get("cursor")).toBe("checkpoint");
 
-  act(() => connections[1]!.socket.close(4403));
+  act(() => connections[1]!.socket.refuse(4403));
   await act(() => vi.advanceTimersByTimeAsync(499));
   expect(connections).toHaveLength(2);
   await act(() => vi.advanceTimersByTimeAsync(1));
@@ -351,4 +371,52 @@ it("shows answering-node diagnostics only on the operator installation screen", 
   expect(screen.queryByRole("button", { name: "Installation" })).toBeNull();
   expect(member.validated.calls.some(call => call.operation === "getInstallationDiagnostics")).toBe(false);
   member.validated.assertValid();
+});
+
+it("explains when grant candidates are hidden and does not submit without a candidate", async () => {
+  const { user, dialogButton, validated } = workspace(call => call.operation === "listGrantCandidates"
+    ? issue(404, "not_found") : baseline(call));
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  await user.click(await screen.findByRole("button", { name: "Grant access" }));
+  expect(await screen.findByText("You don’t have access to list eligible members for this project.")).toBeTruthy();
+  expect(screen.queryByRole("searchbox", { name: "Search members" })).toBeNull();
+  await user.click(dialogButton("Grant access"));
+  expect(validated.calls.some(call => call.operation === "createProjectMember")).toBe(false);
+  validated.assertValid();
+});
+
+it.each([false, true])("shows the setup Retry-After wait time with signedIn=%s", async signedIn => {
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getMe" && !signedIn) return issue(401, "unauthenticated");
+    if (call.operation === "redeemSetup") return { ...issue(429, "rate_limited"), headers: { "Retry-After": "42" } };
+    return baseline(call);
+  });
+  const submit = signedIn ? "Accept invitation" : "Create account";
+  await user.click(await screen.findByRole("button", {
+    name: signedIn ? "Accept invitation" : "New account with a setup credential or invitation",
+  }));
+  await user.type(screen.getByLabelText(signedIn ? "Invitation credential" : "Setup credential"), generateCredential("setup"));
+  if (!signedIn) {
+    await user.type(screen.getByLabelText("Display name"), account.displayName);
+    await user.type(screen.getByLabelText("Password"), "test-only password");
+  }
+  await user.click(signedIn ? dialogButton(submit) : button(submit));
+  expect(await screen.findByText("Too many setup attempts. Try again in 42 seconds.")).toBeTruthy();
+  expect(validated.calls.filter(call => call.operation === "redeemSetup")).toHaveLength(1);
+  validated.assertValid();
+});
+
+it("prevents granting access when the candidate's display name is ambiguous", async () => {
+  const { user, validated } = workspace(call => call.operation === "listGrantCandidates"
+    ? ok({ items: [candidate, { ...candidate, membershipId: id(452) }], nextCursor: null })
+    : baseline(call));
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  await user.click(await screen.findByRole("button", { name: "Grant access" }));
+  const options = await screen.findAllByRole<HTMLOptionElement>("option", { name: candidate.displayName });
+  expect(options).toHaveLength(2);
+  expect(options.every(option => option.disabled)).toBe(true);
+  expect(screen.getByText(/Some members share a display name/)).toBeTruthy();
+  validated.assertValid();
 });

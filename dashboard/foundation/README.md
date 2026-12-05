@@ -38,10 +38,11 @@ test organisation. Browser tests were enumerated with `npm run test:browser --
 
 The active organisation's watch and focus-triggered refresh update the account
 screen, with a periodic account read to discover membership changes outside
-that scope. Installation health summarises node reports. Tenant-managed
-credentials expire in 23 hours to allow for modest clock skew. Project owners
-grant access using an organisation membership ID supplied by the member or
-organisation owner.
+that scope. Installation health treats reports older than 60 seconds as stale
+and checks freshness every 15 seconds. Tenant-managed credentials expire in
+23 hours to allow for modest clock skew. The grant picker searches display names
+across the candidate pages. Duplicate names are unavailable for selection until
+the intended member has a distinct display name.
 
 The operator-only diagnostics panel reads the answering node directly. Use
 “Refresh diagnostics” to update uptime and local store counters.

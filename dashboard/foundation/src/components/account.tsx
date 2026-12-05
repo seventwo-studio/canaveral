@@ -12,6 +12,14 @@ export function Brand() {
   </div>;
 }
 
+function setupRateLimit(error: unknown) {
+  if (!(error instanceof ApiError) || error.code !== "rate_limited") return error;
+  const seconds = Number(error.retryAfter);
+  return new InputError(Number.isFinite(seconds) && seconds > 0
+    ? `Too many setup attempts. Try again in ${seconds} ${seconds === 1 ? "second" : "seconds"}.`
+    : "Too many setup attempts. Wait a moment and try again.");
+}
+
 export function Auth({ client, onSignIn, expired }: {
   client: CanaveralClient; onSignIn(expiresAt: number): Promise<void>; expired: boolean;
 }) {
@@ -61,7 +69,7 @@ export function Auth({ client, onSignIn, expired }: {
     } catch (failure) {
       setError(failure instanceof UncertainMutationError
         ? new InputError("The sign-in response was lost. Submit again to create a fresh session.")
-        : failure);
+        : setup ? setupRateLimit(failure) : failure);
     } finally {
       pending.current = false;
       setBusy(false);
@@ -121,7 +129,7 @@ export function Account({ client, me, names, openOrganisation, reload }: {
           try {
             await client.redeemSetup(request);
           } catch (error) {
-            if (!(error instanceof UncertainMutationError)) throw error;
+            if (!(error instanceof UncertainMutationError)) throw setupRateLimit(error);
             await reload();
             throw new InputError("The response was lost. Check your memberships before submitting the invitation again.");
           }

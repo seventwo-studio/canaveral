@@ -1,14 +1,15 @@
 import { ApiError, collectPages, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { useLiveView } from "../lib/live";
+import { GrantCandidatePicker } from "./grant-candidates";
 import { Badge } from "./ui/badge";
-import { Connection, date, Details, Empty, Field, intent, Loading, Mutation, Picker, Section, uuidPattern, value, ViewError } from "./shared";
+import { Connection, date, Details, Empty, Field, InputError, intent, Loading, Mutation, Picker, Section, value, ViewError } from "./shared";
 
 const roles = ["viewer", "member", "owner"] as const;
 
-export function Project({ client, organisationId, projectId, membership, checkAccount, onDelete }: {
+export function Project({ client, organisationId, projectId, membership, checkAccount, signedOut, onDelete }: {
   client: CanaveralClient; organisationId: string; projectId: string; membership: Schemas["OrganisationMember"];
-  checkAccount(): void; onDelete(): void;
+  checkAccount(): void; signedOut(): void; onDelete(): void;
 }) {
   const path = { organisationId, projectId };
   // An organisation owner can see project metadata without holding a project grant.
@@ -23,7 +24,7 @@ export function Project({ client, organisationId, projectId, membership, checkAc
       ]).catch((error: unknown) => ({ error })),
     ]);
     return { cursor: first.watchCursor, data: { project: project.data, administration } };
-  }, checkAccount);
+  }, checkAccount, signedOut);
   const admin = view.data?.administration;
   const grants = Array.isArray(admin) ? admin[0].items : [];
   const keys = Array.isArray(admin) ? admin[1].items : [];
@@ -52,13 +53,15 @@ export function Project({ client, organisationId, projectId, membership, checkAc
       admin && !Array.isArray(admin) && <ViewError error={admin.error} reload={view.reload} />}
     {Array.isArray(admin) && <>
       <Section title="Project grants" action={<Mutation title="Grant access" primary changed={view.reload}
-        description="Use a membership ID from this organisation to grant project access." prepare={form => {
+        description="Choose a member and a role for this project." prepare={form => {
+          const membershipId = value(form, "memberId");
+          if (!membershipId) throw new InputError("Select an eligible member before granting access.");
           const request = { ...path, ...intent(), projectMemberId: crypto.randomUUID(), body: {
-            organisationMemberId: value(form, "memberId"), role: value(form, "role") as Schemas["ProjectRole"],
+            organisationMemberId: membershipId, role: value(form, "role") as Schemas["ProjectRole"],
           } };
           return async () => { await client.createProjectMember(request); };
         }}>
-        <Field label="Organisation membership ID" name="memberId" pattern={uuidPattern} required />
+        <GrantCandidatePicker client={client} scope={path} grants={grants} />
         <Picker label="Project role" name="role" options={roles} />
       </Mutation>}>
         {grants.length ? <ul className="divide-y border-y">{grants.map(grant => {

@@ -7,13 +7,13 @@ interface Snapshot<T> { data: T; cursor: string | null }
 type Read<T> = (signal: AbortSignal) => Promise<Snapshot<T>>;
 type View<T> = { data?: T; error?: unknown; connection: WatchState };
 
-export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read: Read<T>, checkAccount: () => void) {
+export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read: Read<T>, checkAccount: () => void, signedOut: () => void) {
   const [view, setView] = useState<View<T>>({ connection: "connecting" });
   const refresh = useRef<() => void>(() => {});
   // The keyed screen owns a fixed scope. Keep the latest callbacks without
   // reconnecting when account data refreshes or a dialog changes state.
-  const inputs = useRef({ scope, read, checkAccount });
-  useEffect(() => { inputs.current = { scope, read, checkAccount }; }, [scope, read, checkAccount]);
+  const inputs = useRef({ scope, read, checkAccount, signedOut });
+  useEffect(() => { inputs.current = { scope, read, checkAccount, signedOut }; }, [scope, read, checkAccount, signedOut]);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -54,15 +54,17 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
       try {
         const cursor = await readSnapshot();
         if (!signal.aborted && !stop) {
+          let bridgeSnapshot = cursor === null;
           stop = watchView(client, {
             ...inputs.current.scope,
             cursor,
             relist: readSnapshot,
+            onCheckpoint() { if (bridgeSnapshot) { bridgeSnapshot = false; schedule(); } },
             onChange: schedule,
             onState(connection) {
               setView(previous => ({ ...previous, connection }));
-              if (connection === "live") schedule(); // Also bridge reads without a scope checkpoint.
-              if (connection === "revoked") {
+              if (connection === "signed-out") inputs.current.signedOut();
+              if (connection === "access-lost") {
                 request++;
                 clearTimeout(timer);
                 dirty = false;

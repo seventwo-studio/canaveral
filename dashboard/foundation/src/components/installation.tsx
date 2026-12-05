@@ -1,9 +1,10 @@
 import { collectPages, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
+import { useEffect, useState } from "react";
 import { useLiveView } from "../lib/live";
 import { Badge } from "./ui/badge";
 import { Diagnostics } from "./diagnostics";
-import { Connection, date, Details, Empty, Field, InputError, intent, invitationExpiry, Loading, Mutation, ReloadRequiredError, Section, value, ViewError } from "./shared";
+import { Connection, date, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, Section, value, ViewError } from "./shared";
 
 function bytes(value: number) {
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
@@ -12,15 +13,26 @@ function bytes(value: number) {
   return `${format.format(value)} B`;
 }
 
-function Inventory({ node }: { node: Schemas["Node"] }) {
+// The daemon normally reports inventory every 15 seconds. Allow four intervals.
+const maxReportAge = 60;
+type NodeHealth = "Unreported" | "Stale" | "Healthy" | "Unhealthy";
+
+function nodeHealth(node: Schemas["Node"], now: number): NodeHealth {
+  const health = node.inventory.health;
+  if (!health) return "Unreported";
+  if (now - Math.min(node.inventory.reportedAt, health.reportedAt) > maxReportAge) return "Stale";
+  return health.healthy ? "Healthy" : "Unhealthy";
+}
+
+function Inventory({ node, health }: { node: Schemas["Node"]; health: NodeHealth }) {
   const inv = node.inventory;
   const virt = inv.virtualisation;
   const flag = (value: boolean | undefined) => value === undefined ? "Unreported" : value ? "Available" : "Unavailable";
   return <li className="grid gap-3 p-4">
     <div className="flex flex-wrap items-center gap-2">
       <h3 className="font-semibold">{node.name}</h3>
-      <Badge variant={inv.health ? inv.health.healthy ? "success" : "destructive" : "secondary"}>
-        {inv.health ? inv.health.healthy ? "Healthy" : "Unhealthy" : "Health unreported"}
+      <Badge variant={health === "Healthy" ? "success" : health === "Unhealthy" ? "destructive" : "secondary"}>
+        {health === "Stale" ? "Health report stale" : health === "Unreported" ? "Health unreported" : health}
       </Badge>
     </div>
     <Details entries={[
@@ -34,7 +46,7 @@ function Inventory({ node }: { node: Schemas["Node"] }) {
   </li>;
 }
 
-export function Installation({ client, checkAccount }: { client: CanaveralClient; checkAccount(): void }) {
+export function Installation({ client, checkAccount, signedOut }: { client: CanaveralClient; checkAccount(): void; signedOut(): void }) {
   const view = useLiveView(client, { scope: "installation" }, async signal => {
     const nodes = await collectPages(cursor => client.listNodes({ cursor, signal }));
     const [installation, organisations] = await Promise.all([
@@ -44,7 +56,16 @@ export function Installation({ client, checkAccount }: { client: CanaveralClient
     return { cursor: nodes.watchCursor ?? organisations.watchCursor, data: {
       installation: installation.data, nodes: nodes.items, organisations: organisations.items,
     } };
-  }, checkAccount);
+  }, checkAccount, signedOut);
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now() / 1000), 15_000);
+    return () => clearInterval(timer);
+  }, []);
+  const nodes = view.data?.nodes.map(node => ({ node, health: nodeHealth(node, now) })) ?? [];
+  const healthSummary = (["Healthy", "Unhealthy", "Stale", "Unreported"] as const)
+    .map(state => `${nodes.filter(item => item.health === state).length} ${state.toLowerCase()}`)
+    .join(" · ");
   const changed = () => { view.reload(); checkAccount(); };
 
   return <>
@@ -58,12 +79,12 @@ export function Installation({ client, checkAccount }: { client: CanaveralClient
       <div className="rounded-sm border p-4">
         <Details entries={[
           ["Installation ID", <code>{view.data.installation.id}</code>], ["Created", date(view.data.installation.createdAt)],
-          ["Node health", `${view.data.nodes.filter(node => node.inventory.health?.healthy).length} healthy · ${view.data.nodes.filter(node => node.inventory.health?.healthy === false).length} unhealthy · ${view.data.nodes.filter(node => !node.inventory.health).length} unreported`],
+          ["Node health", healthSummary],
         ]} />
       </div>
       <Diagnostics client={client} />
       <Section title="Nodes">
-        {view.data.nodes.length ? <ul className="divide-y rounded-sm border">{view.data.nodes.map(node => <Inventory key={node.id} node={node} />)}</ul> :
+        {nodes.length ? <ul className="divide-y rounded-sm border">{nodes.map(({ node, health }) => <Inventory key={node.id} node={node} health={health} />)}</ul> :
           <Empty>No nodes have reported inventory.</Empty>}
       </Section>
       <Section title="Organisations" action={<Mutation title="Create organisation" primary changed={changed}
@@ -83,7 +104,7 @@ export function Installation({ client, checkAccount }: { client: CanaveralClient
         <label className="flex items-center gap-2"><input name="firstOwner" type="checkbox" defaultChecked /> Make me the first owner</label>
       </Mutation>}>
         {view.data.organisations.length ? <ul className="divide-y border-y">{view.data.organisations.map(org => {
-          const state = org.state === "active" ? "disabled" : "active";
+          const state: Schemas["OrganisationState"] = org.state === "active" ? "disabled" : "active";
           const title = state === "disabled" ? "Disable organisation" : "Re-enable organisation";
           return <li key={org.id} className="grid gap-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -91,17 +112,8 @@ export function Installation({ client, checkAccount }: { client: CanaveralClient
               <Mutation title={title} trigger={`${state === "disabled" ? "Disable" : "Re-enable"} ${org.name}`}
                 description={state === "disabled" ? `Disabling ${org.name} blocks tenant access.` : `Restore tenant access to ${org.name}.`}
                 rowAction danger={state === "disabled"} changed={changed} prepare={() => {
-                  const operation = intent();
-                  let version: number | undefined;
-                  return async () => {
-                    if (version === undefined) {
-                      const latest = await client.getOrganisation({ organisationId: org.id });
-                      if (latest.data.state !== org.state) throw new ReloadRequiredError("The organisation state changed. Reload the latest version before trying again.");
-                      if (latest.version === undefined) throw new InputError("The server did not include an organisation version.");
-                      version = latest.version;
-                    }
-                    await client.editOrganisation({ ...operation, organisationId: org.id, body: { state }, version });
-                  };
+                  const request = { ...intent(), organisationId: org.id, body: { state }, version: org.version };
+                  return async () => { await client.editOrganisation(request); };
                 }} />
             </div>
             <Details entries={[
