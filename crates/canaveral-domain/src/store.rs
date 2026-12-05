@@ -33,7 +33,8 @@ pub enum WatchScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchGrant {
-    pub account_revision: Cursor,
+    pub membership_revision: Cursor,
+    pub scope_revision: Cursor,
     pub organisation_revision: Cursor,
 }
 
@@ -110,6 +111,7 @@ pub struct Page {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
     Resource(Resource),
+    Me(Me),
     Page(Page),
     Login {
         account_id: Uuid,
@@ -118,6 +120,13 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Me {
+    pub account: crate::Account,
+    pub memberships: Vec<crate::OrganisationMember>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,7 +218,11 @@ impl Reader for MemoryTransaction {
 
 impl crate::Transaction for MemoryTransaction {
     fn put(&mut self, key: RecordKey, record: Record) -> StorageResult<()> {
-        self.rows.insert(key, record);
+        if record == Record::Pruned {
+            self.rows.remove(&key);
+        } else {
+            self.rows.insert(key, record);
+        }
         Ok(())
     }
 

@@ -85,7 +85,7 @@ pub fn authorise(
 
     let allowed = match (principal, action) {
         (Anonymous, SignIn)
-        | (Setup { usable: true }, RedeemSetup)
+        | (Setup { usable: true } | Session { .. }, RedeemSetup)
         | (Principal::Internal, Action::Internal) => true,
         (_, SignIn | RedeemSetup) => return Err(ErrorCode::InvalidCredentials),
         (Anonymous | RevokedSession | Setup { .. } | Node, _) => {
@@ -107,7 +107,6 @@ pub fn authorise(
         ) => true,
         (
             Session {
-                operator: false,
                 organisation: Some(_),
                 ..
             },
@@ -115,7 +114,6 @@ pub fn authorise(
         ) => true,
         (
             Session {
-                operator: false,
                 organisation: Some(OrganisationRole::Owner),
                 ..
             },
@@ -128,15 +126,12 @@ pub fn authorise(
         ) => true,
         (
             Session {
-                operator: false,
-                project: Some(_),
-                ..
+                project: Some(_), ..
             },
             ReadProject | WatchProject,
         ) => true,
         (
             Session {
-                operator: false,
                 project: Some(ProjectRole::Owner | ProjectRole::Member),
                 ..
             },
@@ -144,7 +139,6 @@ pub fn authorise(
         ) => true,
         (
             Session {
-                operator: false,
                 project: Some(ProjectRole::Owner),
                 ..
             },

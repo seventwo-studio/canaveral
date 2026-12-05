@@ -16,6 +16,7 @@ paths:
   /installation:
     get:
       operationId: getInstallation
+      x-domain-binding: "QueryKind::Get(Installation)"
       summary: Read installation settings
       x-authorization:
         - action: read_installation
@@ -46,6 +47,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editInstallation
+      x-domain-binding: "Mutation::EditInstallation"
       summary: Rename the installation
       x-authorization:
         - action: edit_installation
@@ -85,11 +87,13 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /nodes:
     get:
       operationId: listNodes
+      x-domain-binding: "QueryKind::List(Nodes)"
       summary: List nodes
       x-authorization:
         - action: read_node
@@ -121,6 +125,7 @@ paths:
       - {$ref: '#/components/parameters/nodeId'}
     get:
       operationId: getNode
+      x-domain-binding: "QueryKind::Get(Nodes)"
       summary: Read a node
       x-authorization:
         - action: read_node
@@ -151,6 +156,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editNode
+      x-domain-binding: "Mutation::EditNode"
       summary: Rename a node
       x-authorization:
         - action: edit_node
@@ -190,11 +196,13 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations:
     get:
       operationId: listOrganisations
+      x-domain-binding: "QueryKind::List(Organisations)"
       summary: List visible organisations
       x-authorization:
         - action: list_organisations
@@ -231,6 +239,7 @@ paths:
       - {$ref: '#/components/parameters/organisationId'}
     get:
       operationId: getOrganisation
+      x-domain-binding: "QueryKind::Get(Organisations)"
       summary: Read organisation metadata
       x-authorization:
         - action: read_organisation
@@ -265,6 +274,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: createOrganisation
+      x-domain-binding: "Mutation::CreateOrganisation"
       summary: Create an organisation and provision its first owner
       x-authorization:
         - action: create_organisation
@@ -301,10 +311,12 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editOrganisation
+      x-domain-binding: "Mutation::EditOrganisation"
       summary: Disable or re-enable an organisation
       x-authorization:
         - action: edit_organisation
@@ -344,6 +356,7 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/members:
@@ -351,6 +364,7 @@ paths:
       - {$ref: '#/components/parameters/organisationId'}
     get:
       operationId: listOrganisationMembers
+      x-domain-binding: "QueryKind::List(OrganisationMembers)"
       summary: List organisation members
       x-authorization:
         - action: read_organisation_members
@@ -383,6 +397,7 @@ paths:
       - {$ref: '#/components/parameters/organisationMemberId'}
     get:
       operationId: getOrganisationMember
+      x-domain-binding: "QueryKind::Get(OrganisationMembers)"
       summary: Read an organisation member
       x-authorization:
         - action: read_organisation_members
@@ -413,6 +428,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: createOrganisationMember
+      x-domain-binding: "Mutation::CreateOrganisationMember"
       summary: Provision an organisation member with a setup credential
       x-authorization:
         - action: manage_organisation_members
@@ -449,10 +465,12 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editOrganisationMember
+      x-domain-binding: "Mutation::EditOrganisationMember"
       summary: Change an organisation member role
       x-authorization:
         - action: manage_organisation_members
@@ -492,10 +510,12 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     delete:
       operationId: deleteOrganisationMember
+      x-domain-binding: "Mutation::Delete(OrganisationMembers)"
       summary: Remove an organisation member
       x-authorization:
         - action: manage_organisation_members
@@ -519,6 +539,7 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/setup-credentials:
@@ -526,6 +547,7 @@ paths:
       - {$ref: '#/components/parameters/organisationId'}
     get:
       operationId: listSetupAudit
+      x-domain-binding: "QueryKind::List(SetupCredentials)"
       summary: List setup credential audit records
       x-authorization:
         - action: read_setup_audit
@@ -558,6 +580,7 @@ paths:
       - {$ref: '#/components/parameters/setupId'}
     get:
       operationId: getSetupAudit
+      x-domain-binding: "QueryKind::Get(SetupCredentials)"
       summary: Read a setup credential audit record
       x-authorization:
         - action: read_setup_audit
@@ -588,6 +611,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: issueSetupCredential
+      x-domain-binding: "Mutation::IssueSetup"
       summary: Replace a pending member setup credential
       description: Replaces any unredeemed credential for the member. An operator can act only for a pending first owner and receives an empty response.
       x-authorization:
@@ -617,6 +641,7 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects:
@@ -624,6 +649,7 @@ paths:
       - {$ref: '#/components/parameters/organisationId'}
     get:
       operationId: listProjects
+      x-domain-binding: "QueryKind::List(Projects)"
       summary: List visible projects in an organisation
       x-authorization:
         - action: list_projects
@@ -659,6 +685,7 @@ paths:
       - {$ref: '#/components/parameters/projectId'}
     get:
       operationId: getProject
+      x-domain-binding: "QueryKind::Get(Projects)"
       summary: Read a project
       x-authorization:
         - action: read_project
@@ -694,6 +721,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: createProject
+      x-domain-binding: "Mutation::CreateProject"
       summary: Create a project with the caller as first owner
       x-authorization:
         - action: manage_projects
@@ -730,10 +758,12 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editProject
+      x-domain-binding: "Mutation::EditProject"
       summary: Rename a project
       x-authorization:
         - action: manage_projects
@@ -773,10 +803,12 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     delete:
       operationId: deleteProject
+      x-domain-binding: "Mutation::Delete(Projects)"
       summary: Delete an empty project
       x-authorization:
         - action: manage_projects
@@ -800,6 +832,7 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects/{projectId}/members:
@@ -808,6 +841,7 @@ paths:
       - {$ref: '#/components/parameters/projectId'}
     get:
       operationId: listProjectMembers
+      x-domain-binding: "QueryKind::List(ProjectMembers)"
       summary: List project members
       x-authorization:
         - action: read_project_members
@@ -841,6 +875,7 @@ paths:
       - {$ref: '#/components/parameters/projectMemberId'}
     get:
       operationId: getProjectMember
+      x-domain-binding: "QueryKind::Get(ProjectMembers)"
       summary: Read a project member
       x-authorization:
         - action: read_project_members
@@ -871,6 +906,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: createProjectMember
+      x-domain-binding: "Mutation::CreateProjectMember"
       summary: Grant project access to an organisation member
       x-authorization:
         - action: manage_project_members
@@ -907,10 +943,12 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editProjectMember
+      x-domain-binding: "Mutation::EditProjectMember"
       summary: Change a project member role
       x-authorization:
         - action: manage_project_members
@@ -950,10 +988,12 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     delete:
       operationId: deleteProjectMember
+      x-domain-binding: "Mutation::Delete(ProjectMembers)"
       summary: Remove a project membership
       x-authorization:
         - action: manage_project_members
@@ -977,6 +1017,7 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects/{projectId}/keys:
@@ -985,6 +1026,7 @@ paths:
       - {$ref: '#/components/parameters/projectId'}
     get:
       operationId: listProjectKeys
+      x-domain-binding: "QueryKind::List(ProjectKeys)"
       summary: List project key metadata
       x-authorization:
         - action: read_project_keys
@@ -1018,6 +1060,7 @@ paths:
       - {$ref: '#/components/parameters/keyId'}
     get:
       operationId: getProjectKey
+      x-domain-binding: "QueryKind::Get(ProjectKeys)"
       summary: Read project key metadata
       x-authorization:
         - action: read_project_keys
@@ -1048,6 +1091,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: createProjectKey
+      x-domain-binding: "Mutation::CreateProjectKey"
       summary: Register a project key verifier
       x-authorization:
         - action: manage_project_keys
@@ -1084,10 +1128,12 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     delete:
       operationId: deleteProjectKey
+      x-domain-binding: "Mutation::Delete(ProjectKeys)"
       summary: Revoke a project key
       x-authorization:
         - action: manage_project_keys
@@ -1111,12 +1157,14 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /me:
     get:
       operationId: getMe
-      summary: Read the signed-in account
+      x-domain-binding: "QueryKind::Me"
+      summary: Read the signed-in account and its organisation memberships
       x-authorization:
         - action: read_me
           actors:
@@ -1135,13 +1183,7 @@ paths:
           description: Success
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/Account'}
-          headers:
-            ETag:
-              description: Strong, quoted resource version.
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
+              schema: {$ref: '#/components/schemas/Me'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -1151,6 +1193,7 @@ paths:
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editMe
+      x-domain-binding: "Mutation::EditMe"
       summary: Change the signed-in display name
       x-authorization:
         - action: edit_me
@@ -1195,19 +1238,30 @@ paths:
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "428": {$ref: '#/components/responses/Problem428'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /auth/setup:
     put:
       operationId: redeemSetup
+      x-domain-binding: "Mutation::RedeemSetup | Mutation::AcceptSetup"
       summary: Redeem an unexpired setup credential
-      description: Sets the password and consumes the credential. Used or expired credentials return the same problem as unknown credentials.
+      description: New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error.
       x-authorization:
         - action: redeem_setup
           actors:
             - usable_setup
+            - operator
+            - organisation_owner
+            - project_owner
+            - member
+            - viewer
+            - foreign_organisation_owner
           scope: visible
-      security: []
+      security:
+        - {}
+        - sessionCookie: []
+        - sessionBearer: []
       parameters:
         - {$ref: '#/components/parameters/OperationId'}
       requestBody:
@@ -1235,6 +1289,7 @@ paths:
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /auth/sessions/{sessionId}:
@@ -1242,6 +1297,7 @@ paths:
       - {$ref: '#/components/parameters/sessionId'}
     put:
       operationId: signIn
+      x-domain-binding: "Mutation::SignIn"
       summary: Sign in using an account ID and password
       description: Sign-in is rate-limited per account and per source. After a lost response, use a fresh session ID and operation ID to sign in again.
       x-authorization:
@@ -1285,6 +1341,7 @@ paths:
   /auth/sessions/current:
     delete:
       operationId: signOut
+      x-domain-binding: "Mutation::SignOut"
       summary: Revoke the current session
       x-authorization:
         - action: sign_out
@@ -1315,11 +1372,13 @@ paths:
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
         "409": {$ref: '#/components/responses/Problem409'}
+        "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /watch:
     get:
       operationId: watchResources
+      x-domain-binding: "QueryKind::WatchCheckpoint / Store::changes"
       summary: Watch resources over WebSocket
       description: |-
         Upgrade with subprotocol canaveral.watch.v1. Origin must match the configured origin when present and is required for browser cookie authentication.
@@ -1623,7 +1682,7 @@ components:
                   code:
                     enum: [precondition_required]
     Problem429:
-      description: Too many sign-in attempts
+      description: Sign-in rate or operation receipt quota exceeded
       content:
         application/problem+json:
           schema:
@@ -1633,7 +1692,7 @@ components:
                   status:
                     const: 429
                   code:
-                    enum: [rate_limited]
+                    enum: [receipt_quota_exceeded, rate_limited]
       headers:
         Retry-After:
           schema:
@@ -1708,6 +1767,7 @@ components:
         - unsupported_media_type
         - upgrade_required
         - precondition_required
+        - receipt_quota_exceeded
         - rate_limited
         - internal
         - unavailable
@@ -1838,6 +1898,7 @@ components:
         name: {$ref: '#/components/schemas/Name'}
         inventory: {$ref: '#/components/schemas/NodeInventory'}
     Organisation:
+      description: The operator sees only these six fields plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes.
       type: object
       additionalProperties: false
       required:
@@ -1887,14 +1948,15 @@ components:
         - id
         - createdAt
         - version
-        - organisationId
+        - project
         - name
       properties:
         id: {$ref: '#/components/schemas/Id'}
         createdAt: {$ref: '#/components/schemas/Timestamp'}
         version: {$ref: '#/components/schemas/Version'}
-        organisationId: {$ref: '#/components/schemas/Id'}
         name: {$ref: '#/components/schemas/Name'}
+        project:
+          $ref: '#/components/schemas/ProjectScope'
     ProjectMember:
       type: object
       additionalProperties: false
@@ -1962,6 +2024,15 @@ components:
           anyOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - type: "null"
+    Me:
+      type: object
+      additionalProperties: false
+      required: [account, memberships]
+      properties:
+        account: {$ref: "#/components/schemas/Account"}
+        memberships:
+          type: array
+          items: {$ref: "#/components/schemas/OrganisationMember"}
     Account:
       type: object
       additionalProperties: false
@@ -2031,11 +2102,14 @@ components:
       required:
         - name
         - firstOwnerId
-        - setup
       properties:
         name: {$ref: '#/components/schemas/Name'}
         firstOwnerId: {$ref: '#/components/schemas/Id'}
-        setup: {$ref: '#/components/schemas/SetupGrant'}
+        setup:
+          description: Omit or set null to make the calling operator the first owner.
+          anyOf:
+            - {$ref: "#/components/schemas/SetupGrant"}
+            - {type: "null"}
     OrganisationPatch:
       type: object
       additionalProperties: false
@@ -2125,6 +2199,16 @@ components:
       writeOnly: true
       description: Maximum 1024 UTF-8 bytes. At redemption, minimum 12 UTF-8 bytes.
     SetupRedeem:
+      oneOf:
+        - {$ref: "#/components/schemas/SetupRedeemNewAccount"}
+        - {$ref: "#/components/schemas/SetupRedeemExistingAccount"}
+    SetupRedeemExistingAccount:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: {$ref: "#/components/schemas/SetupToken"}
+    SetupRedeemNewAccount:
       type: object
       additionalProperties: false
       required:

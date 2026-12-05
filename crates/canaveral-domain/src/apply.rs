@@ -1,8 +1,12 @@
-use crate::*;
+use crate::{routes::*, *};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod maintenance;
 mod mutation;
+pub use maintenance::{
+    Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
+};
 use mutation::{mutation_access, prepare, Plan};
 
 /// Keys define the storage indexes. Scoped IDs are always looked up with their
@@ -14,7 +18,10 @@ pub enum RecordKey {
     OrganisationGrant(Uuid, Uuid),
     ProjectGrant(ProjectScope, Uuid),
     Password(Uuid),
-    AccountRevision(Uuid),
+    AccountMemberships(Uuid),
+    MembershipRevision(Uuid, Uuid),
+    OrganisationWatchRevision(Uuid, Uuid),
+    ProjectWatchRevision(Uuid, ProjectScope),
     OrganisationRevision(Uuid),
     Session(Verifier),
     SessionId(Uuid, Uuid),
@@ -23,6 +30,9 @@ pub enum RecordKey {
     Setup(Verifier),
     PendingSetup(Object),
     Receipt(ReceiptKey),
+    ReceiptCount(ReceiptPrincipal),
+    Maintenance,
+    PruneQueue(u64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -56,9 +66,17 @@ pub struct SetupRecord {
 pub enum Record {
     Resource(Resource),
     Tombstone,
+    Pruned,
+    ReceiptCount(u16),
+    Maintenance(Maintenance),
+    PruneEntry {
+        at: Timestamp,
+        target: PruneTarget,
+    },
     Grant(Object),
     Password(PasswordHash),
     AccessRevision(Cursor),
+    Memberships(Vec<Object>),
     Session {
         session: Session,
         revoked: bool,
@@ -66,6 +84,7 @@ pub enum Record {
     Setup(SetupRecord),
     PendingSetup(Verifier),
     Receipt {
+        at: Timestamp,
         fingerprint: Fingerprint,
         outcome: Outcome,
     },
@@ -93,6 +112,8 @@ pub trait Reader {
 }
 
 pub trait Transaction: Reader {
+    /// Replace a row. Record::Pruned physically removes the exact key.
+    /// Record::Tombstone persists a resource ID reservation.
     fn put(&mut self, key: RecordKey, record: Record) -> StorageResult<()>;
 
     /// Allocate the next position and apply the phase 0 retention bound, in the
@@ -183,14 +204,28 @@ impl Collection {
 
     fn read_action(self) -> Action {
         match self {
-            Self::Nodes => Action::ReadNode,
-            Self::Organisations => Action::ReadOrganisation,
-            Self::OrganisationMembers { .. } => Action::ReadOrganisationMembers,
-            Self::Projects { .. } => Action::ReadProject,
-            Self::ProjectMembers { .. } => Action::ReadProjectMembers,
-            Self::ProjectKeys { .. } => Action::ReadProjectKeys,
-            Self::SetupCredentials { .. } => Action::ReadSetupAudit,
+            Self::Nodes => GET_NODE,
+            Self::Organisations => GET_ORGANISATION,
+            Self::OrganisationMembers { .. } => GET_ORGANISATION_MEMBER,
+            Self::Projects { .. } => GET_PROJECT,
+            Self::ProjectMembers { .. } => GET_PROJECT_MEMBER,
+            Self::ProjectKeys { .. } => GET_PROJECT_KEY,
+            Self::SetupCredentials { .. } => GET_SETUP_AUDIT,
         }
+        .action()
+    }
+
+    fn list_action(self) -> Action {
+        match self {
+            Self::Nodes => LIST_NODES,
+            Self::Organisations => LIST_ORGANISATIONS,
+            Self::OrganisationMembers { .. } => LIST_ORGANISATION_MEMBERS,
+            Self::Projects { .. } => LIST_PROJECTS,
+            Self::ProjectMembers { .. } => LIST_PROJECT_MEMBERS,
+            Self::ProjectKeys { .. } => LIST_PROJECT_KEYS,
+            Self::SetupCredentials { .. } => LIST_SETUP_AUDIT,
+        }
+        .action()
     }
 }
 
@@ -331,6 +366,33 @@ fn identify(reader: &impl Reader, actor: Actor, at: Timestamp) -> StorageResult<
     })
 }
 
+fn membership_objects(reader: &impl Reader, account: Uuid) -> StorageResult<Vec<Object>> {
+    match reader.get(&RecordKey::AccountMemberships(account))? {
+        None => Ok(Vec::new()),
+        Some(Record::Memberships(objects)) => Ok(objects),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn me(reader: &impl Reader, account_id: Uuid) -> Decision<Me> {
+    let Some(Resource::Account(account)) = resource(reader, Subject::Account(account_id))? else {
+        return Err(StoreError::Corrupt.into());
+    };
+    let memberships = membership_objects(reader, account_id)?
+        .into_iter()
+        .map(|object| match object_resource(reader, object)? {
+            Some(Resource::OrganisationMember(member)) if member.account_id == Some(account_id) => {
+                Ok(member)
+            }
+            _ => Err(StoreError::Corrupt),
+        })
+        .collect::<StorageResult<_>>()?;
+    Ok(Me {
+        account,
+        memberships,
+    })
+}
+
 fn check(reader: &impl Reader, identity: Identity, action: Action, target: Target) -> Decision<()> {
     let (org, project) = target.scopes();
     let mut visible = matches!(target, Target::Public | Target::Installation);
@@ -394,7 +456,8 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                     if value.role == OrganisationRole::Owner && value.account_id.is_none());
                         }
                     }
-                } else if organisation(reader, org_id)?
+                }
+                if organisation(reader, org_id)?
                     .is_some_and(|org| org.state == OrganisationState::Active)
                 {
                     if let Some(Resource::OrganisationMember(member)) =
@@ -462,7 +525,11 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
-pub fn apply(tx: &mut impl Transaction, Command::V1(command): Command) -> StorageResult<Outcome> {
+pub fn apply(
+    tx: &mut impl Transaction,
+    Command::V1(mut command): Command,
+) -> StorageResult<Outcome> {
+    command.at = maintenance::advance(tx, command.at)?;
     let decision = apply_command(tx, &command);
     match decision {
         Ok(outcome) => Ok(outcome),
@@ -474,41 +541,55 @@ pub fn apply(tx: &mut impl Transaction, Command::V1(command): Command) -> Storag
 fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Outcome> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
+    match command.mutation {
+        Mutation::AcceptSetup { verifier } => {
+            if !matches!(identity, Identity::Person { .. })
+                || !matches!(tx.get(&RecordKey::Setup(verifier))?, Some(Record::Setup(ref setup))
+                    if setup.member.is_some() && setup_usable(tx, verifier, setup, command.at)?)
+            {
+                return Err(ErrorCode::InvalidCredentials.into());
+            }
+        }
+        Mutation::RedeemSetup { .. }
+            if !matches!(identity, Identity::Setup { usable: true, .. }) =>
+        {
+            return Err(ErrorCode::InvalidCredentials.into());
+        }
+        _ => {}
+    }
     check(tx, identity, access.action, access.target)?;
     let operation = command.operation.as_ref();
     if access.method.is_some() && operation.is_none() {
         return Err(ErrorCode::InvalidRequest.into());
     }
     let receipt_key = match (access.method, identity, operation) {
-        (Some(method), Identity::Person { account, .. }, Some(operation)) => {
-            Some(RecordKey::Receipt(ReceiptKey {
-                principal: if let (Mutation::SignOut, Actor::Session(verifier)) =
-                    (&command.mutation, command.actor)
-                {
-                    ReceiptPrincipal::Session(verifier)
-                } else {
-                    ReceiptPrincipal::Account(account)
-                },
-                method: method.to_owned(),
-                path: access.path,
-                operation_id: operation.id,
-            }))
-        }
-        (Some(method), Identity::Setup { verifier, .. }, Some(operation)) => {
-            Some(RecordKey::Receipt(ReceiptKey {
-                principal: ReceiptPrincipal::Setup(verifier),
-                method: method.to_owned(),
-                path: access.path,
-                operation_id: operation.id,
-            }))
-        }
+        (Some(method), Identity::Person { account, .. }, Some(operation)) => Some(ReceiptKey {
+            principal: if let (Mutation::SignOut, Actor::Session(verifier)) =
+                (&command.mutation, command.actor)
+            {
+                ReceiptPrincipal::Session(verifier)
+            } else {
+                ReceiptPrincipal::Account(account)
+            },
+            method: method.to_owned(),
+            path: access.path,
+            operation_id: operation.id,
+        }),
+        (Some(method), Identity::Setup { verifier, .. }, Some(operation)) => Some(ReceiptKey {
+            principal: ReceiptPrincipal::Setup(verifier),
+            method: method.to_owned(),
+            path: access.path,
+            operation_id: operation.id,
+        }),
         _ => None,
     };
+    let mut receipt_count = 0;
     if let Some(key) = &receipt_key {
-        if let Some(record) = tx.get(key)? {
+        if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
                 fingerprint,
                 outcome,
+                ..
             } = record
             else {
                 return Err(StoreError::Corrupt.into());
@@ -517,6 +598,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
                 return Ok(outcome);
             }
             return Err(ErrorCode::OperationConflict.into());
+        }
+        receipt_count = maintenance::count(tx, key.principal)?;
+        if receipt_count >= RECEIPT_QUOTA {
+            return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
     let plan = match prepare(tx, identity, command) {
@@ -531,7 +616,34 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
             .checked_add(plan.events.len() as u64)
             .ok_or(StoreError::Corrupt)?;
     }
+    let mut prune_targets = Vec::new();
     for (key, row) in plan.writes {
+        match (&key, &row) {
+            (
+                RecordKey::Setup(verifier),
+                Record::Setup(SetupRecord {
+                    redeemed: false, ..
+                }),
+            ) => {
+                prune_targets.push(PruneTarget::Setup {
+                    verifier: *verifier,
+                });
+            }
+            (
+                RecordKey::Session(verifier),
+                Record::Session {
+                    session,
+                    revoked: false,
+                },
+            ) => {
+                prune_targets.push(PruneTarget::Session {
+                    verifier: *verifier,
+                    account_id: session.account_id,
+                    session_id: session.id,
+                });
+            }
+            _ => {}
+        }
         tx.put(key, row)?;
     }
     for (subject, change) in plan.events {
@@ -539,13 +651,20 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
     }
     if let (Some(key), Some(operation)) = (receipt_key, operation) {
         tx.put(
-            key,
+            RecordKey::Receipt(key.clone()),
             Record::Receipt {
+                at: command.at,
                 fingerprint: operation.fingerprint,
                 outcome: Outcome::clone(&outcome),
             },
         )?;
+        tx.put(
+            RecordKey::ReceiptCount(key.principal),
+            Record::ReceiptCount(receipt_count + 1),
+        )?;
+        prune_targets.push(PruneTarget::Receipt { key });
     }
+    maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)
 }
 
@@ -554,13 +673,17 @@ pub fn read_view(reader: &impl Reader, query: Query) -> ReadResult<Versioned<Vie
 }
 
 fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>> {
-    let identity = identify(reader, query.actor, query.at)?;
+    let identity = identify(
+        reader,
+        query.actor,
+        query.at.max(maintenance::clock(reader)?.at),
+    )?;
     let value = match query.kind {
         QueryKind::Get(Subject::Installation) => {
             check(
                 reader,
                 identity,
-                Action::ReadInstallation,
+                GET_INSTALLATION.action(),
                 Target::Installation,
             )?;
             View::Resource(resource(reader, Subject::Installation)?.ok_or(ErrorCode::NotFound)?)
@@ -592,11 +715,11 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             }
         }
         QueryKind::Me => {
-            check(reader, identity, Action::ReadMe, Target::Public)?;
+            check(reader, identity, GET_ME.action(), Target::Public)?;
             let Identity::Person { account, .. } = identity else {
                 return Err(StoreError::Corrupt.into());
             };
-            View::Resource(resource(reader, Subject::Account(account))?.ok_or(StoreError::Corrupt)?)
+            View::Me(me(reader, account)?)
         }
         QueryKind::Login { account_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
@@ -616,7 +739,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             }
         }
         QueryKind::Session => {
-            check(reader, identity, Action::ReadMe, Target::Public)?;
+            check(reader, identity, GET_ME.action(), Target::Public)?;
             let Actor::Session(verifier) = query.actor else {
                 return Err(StoreError::Corrupt.into());
             };
@@ -653,12 +776,12 @@ fn list(
     limit: u16,
 ) -> Decision<Page> {
     let limit = page_size(limit)?;
-    let action = match collection {
-        Collection::Organisations => Action::ListOrganisations,
-        Collection::Projects { .. } => Action::ListProjects,
-        _ => collection.read_action(),
-    };
-    check(reader, identity, action, collection.target())?;
+    check(
+        reader,
+        identity,
+        collection.list_action(),
+        collection.target(),
+    )?;
     if let Some(project) = collection.project() {
         required(reader, project_object(project))?;
     } else if let Some(org) = collection.organisation() {
@@ -736,29 +859,44 @@ fn check_watch(
     scope: WatchScope,
 ) -> Decision<WatchGrant> {
     let (action, target) = match scope {
-        WatchScope::Installation => (Action::WatchInstallation, Target::Installation),
+        WatchScope::Installation => (WATCH_RESOURCES.actions[0], Target::Installation),
         WatchScope::Organisation { organisation_id } => (
-            Action::WatchOrganisation,
+            WATCH_RESOURCES.actions[1],
             Target::Organisation(organisation_id),
         ),
-        WatchScope::Project { project } => (Action::WatchProject, Target::Project(project)),
+        WatchScope::Project { project } => (WATCH_RESOURCES.actions[2], Target::Project(project)),
     };
     check(reader, identity, action, target)?;
     if let WatchScope::Project { project } = scope {
         required(reader, project_object(project))?;
     }
-    let account_revision = match identity {
-        Identity::Person { account, .. } => {
-            access_revision(reader, RecordKey::AccountRevision(account))?
-        }
-        _ => Cursor::default(),
+    let (membership_revision, scope_revision) = match (identity, scope) {
+        (Identity::Person { account, .. }, WatchScope::Organisation { organisation_id }) => (
+            access_revision(
+                reader,
+                RecordKey::MembershipRevision(organisation_id, account),
+            )?,
+            access_revision(
+                reader,
+                RecordKey::OrganisationWatchRevision(organisation_id, account),
+            )?,
+        ),
+        (Identity::Person { account, .. }, WatchScope::Project { project }) => (
+            access_revision(
+                reader,
+                RecordKey::MembershipRevision(project.organisation_id, account),
+            )?,
+            access_revision(reader, RecordKey::ProjectWatchRevision(account, project))?,
+        ),
+        _ => (Cursor::default(), Cursor::default()),
     };
     let organisation_revision = match target.scopes().0 {
         Some(id) => access_revision(reader, RecordKey::OrganisationRevision(id))?,
         None => Cursor::default(),
     };
     Ok(WatchGrant {
-        account_revision,
+        membership_revision,
+        scope_revision,
         organisation_revision,
     })
 }
@@ -776,14 +914,19 @@ pub fn scan_changes(reader: &impl Reader, scope: Scope, cursor: Cursor) -> ReadR
 }
 
 fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> Decision<Batch> {
-    let identity = identify(reader, scope.actor, scope.at)?;
+    let identity = identify(
+        reader,
+        scope.actor,
+        scope.at.max(maintenance::clock(reader)?.at),
+    )?;
     if check_watch(reader, identity, scope.watch)? != scope.grant {
         return Err(ErrorCode::Forbidden.into());
     }
     let limit = page_size(scope.limit)?;
     let (floor, high_water) = reader.change_bounds()?;
     if cursor < floor
-        || cursor < scope.grant.account_revision
+        || cursor < scope.grant.membership_revision
+        || cursor < scope.grant.scope_revision
         || cursor < scope.grant.organisation_revision
         || cursor > high_water
     {
@@ -827,7 +970,7 @@ fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> De
 fn watch_target(watch: WatchScope, subject: Subject) -> Option<(Action, Target)> {
     match (watch, subject) {
         (WatchScope::Installation, Subject::Installation) => {
-            Some((Action::ReadInstallation, Target::Installation))
+            Some((GET_INSTALLATION.action(), Target::Installation))
         }
         (_, Subject::Installation | Subject::Account(_)) => None,
         (watch, Subject::Object(object)) => {
