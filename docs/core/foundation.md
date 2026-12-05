@@ -30,15 +30,20 @@ look up the receipt. Reusing an ID in a different receipt scope creates a
 separate operation. In the same scope, an authorised replay returns the original
 result, including committed application rejections. A different fingerprint
 returns 409. Authorization runs before receipt lookup and precondition checks run
-only for an operation without a receipt. Receipts contain a fingerprint and a
-safe outcome.
+only for an operation without a receipt. Receipts contain the committed command
+time, a fingerprint and a safe outcome. The replay window is 24 hours. An
+authorised principal can store 256 receipts, including committed application
+rejections. At capacity, existing receipts still replay and a new operation
+gets 429 `receipt_quota_exceeded`. The quota response takes no receipt slot.
+After the window, an ID may be treated as new once its receipt is pruned.
 
 The HTTP adapter builds the fingerprint from canonical validated intent. Use
 canonical serialisation of typed input, including the requested version and
 client-supplied values that affect the outcome. Replace token material with its
 verifier before hashing. Exclude timestamps, random values and hashes prepared
 by the server. Setup passwords are excluded because a used setup credential
-cannot replay. Sign-in requires an operation ID and never creates a receipt.
+cannot replay. For signed-in invitation acceptance include the invitation
+verifier and the acceptance mode in the fingerprint. Sign-in requires an operation ID and never creates a receipt.
 After a lost sign-in reply, use new operation and session IDs. The orphaned
 session will expire. A consumed setup credential or revoked logout session also
 fails the renewed authority check. The setup client can recover the login ID
@@ -58,10 +63,13 @@ installation, organisation or project scope. The server sends JSON text
 upserts, deletes, checkpoints and problems. Upserts carry the resource's
 version, and a delete carries the next version. On expiry, list again and
 resume from a fresh checkpoint. The daemon checks access during each change
-poll, including empty polls, and closes the stream when access expires or
-changes. A role change, grant removal or organisation disable followed by
-re-enable invalidates the old watch even if both changes happened between
-polls. Stream processing checks the current authorization of each subject.
+poll, including empty polls, and closes the stream when access expires or its
+relevant grant changes. Membership removal invalidates only that organisation's
+streams for that account. The installation stream and streams in other
+organisations survive. Project grant changes invalidate that project's stream
+and any affected aggregate organisation stream. Creating a project leaves the
+creator's open streams running. Disable followed by re-enable invalidates old
+tenant watches even if both changes happened between polls. Stream processing checks the current authorization of each subject.
 The installation watch carries node, installation and projected organisation
 metadata. An organisation watch carries only the tenant subjects the caller
 can read. A project watch carries readable subjects in that project. Account,
@@ -79,7 +87,7 @@ up to 4,096 change records. The adapter may expire a token sooner.
 
 | Actor | Access |
 | --- | --- |
-| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount and projectCount**. The resource version is transport metadata. Pending initial-owner setup can be replaced using the member UUID chosen at organisation creation. The response is empty. |
+| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount and projectCount**. The ETag and watch metadata also expose the organisation version. It advances only when a visible field changes, so it reveals no hidden member, project or credential updates. Pending initial-owner setup can be replaced using the member UUID chosen at organisation creation. The response is empty. |
 | Organisation owner | Read organisation metadata, manage organisation members, read setup audit and manage project lifecycle. Project membership grants project-level authority separately. The project creator becomes its first project owner. |
 | Project owner | Read and use the project and manage its project members and keys. |
 | Project member | Read and use the project. |
@@ -87,16 +95,27 @@ up to 4,096 change records. The adapter may expire a token sooner.
 | Project key | Read and watch its own project with `project:read`. Grants and keys are administrative objects visible only to project owners. An empty allowlist grants no access. |
 | Node identity | Internal inventory reporting. No HTTP API access. |
 
-People can read and rename their own account and sign out. Organisation
-membership is the prerequisite for project membership. People can read the
+An account is an installation-wide sign-in and can hold memberships in several
+organisations. A project grant links an organisation membership to a project.
+An operator who is also a member acts with that membership's permissions in
+the tenant. People can read their account and memberships with GET /me, amend
+the account with PATCH /me, and sign out. GET /me has no ETag because the
+membership list can change separately. Use the quoted account version from
+the response for edits. Organisation membership is the prerequisite for
+project membership. People can read the
 summary of their own organisation and list the projects they can read in it.
 A disabled organisation is visible to the operator and inaccessible to its
-tenant actors. The operator has no route into its members, projects or keys.
+tenant actors. The installation operator role grants no access to its members, projects or keys.
 Counts include pending member seats and live projects.
 
-Phase 0 enrolls new local accounts with setup credentials and adds those
-activated organisation members to projects. The owning organisation can see
-the creation and redemption audit for each member setup credential. A member
+A new person redeems a setup credential with their display name and password.
+A signed-in person submits just the invitation token and joins under their
+existing account. Both forms use PUT /auth/setup. Bootstrap always creates an
+operator account. An operator creating an organisation can omit setup to take
+its first ownership grant directly. Everyone else joins through an invitation,
+without an installation-wide account lookup. The owning organisation sees who
+created and who redeemed its invitations. Projects, project members, and keys
+use a nested project scope containing organisationId and projectId. A member
 cannot be removed while it holds project grants. A project can be deleted when
 it has no keys and no memberships apart from its required sole owner. The
 deletion removes that ownership grant in the same transaction. An active last
@@ -111,7 +130,7 @@ Someone with root on the node can access its state and bypass that isolation.
 
 | Credential | Format and storage |
 | --- | --- |
-| Setup | `cnv_setup_` followed by 43 unpadded base64url characters encoding 32 random bytes. The issuer presents it once. The installer generates the first setup credential. For tenant members the client generates and submits it once. Only the SHA-256 verifier, expiry, usage and audit metadata persist. A new credential for a pending member replaces the old one. |
+| Setup | `cnv_setup_` followed by 43 unpadded base64url characters encoding 32 random bytes. The issuer presents it once. The installer generates the first setup credential. For tenant members the client generates and submits it once. Only the SHA-256 verifier, expiry, usage and audit metadata persist. Generate a fresh token for each issuance. A replacement invalidates the old token for that pending member. |
 | Session | `cnv_session_` plus the same encoding. The server generates it after password verification and stores the verifier. Return it via an HttpOnly SameSite=Strict cookie for the browser or a bearer response for the CLI. Set Secure under TLS and scope the cookie path to `/api/v1`. The CLI keeps the bearer token in a user-only file. |
 | Project key | `cnv_key_` plus the same encoding. The client generates and submits it once. Store only its SHA-256 verifier and the project binding and allowlist. Authenticate using `Authorization: ProjectKey <token>`. |
 | Password | 12 to 1,024 UTF-8 bytes at setup. Store an Argon2id PHC string with a random 16-byte salt, 19 MiB memory, two iterations and one lane. Do password work off the transaction path and rate-limit sign-in per account and source. |
@@ -132,7 +151,9 @@ of the full setup token, then hashes that digest prefixed with the UTF-8 bytes
 `canaveral/account/v1` and one NUL byte. Take the first 16 output bytes and set
 the RFC 9562 variant and version 8 bits. This is
 `Verifier::setup_account_id`. The client can calculate it before redemption
-and recover it without reusing the setup credential. Before the operator has
+and recover it without reusing the setup credential. The daemon derives the
+ID before proposal and includes it in RedeemSetup. AcceptSetup gets its
+account ID from the authenticated session. Before the operator has
 redeemed setup, the local installer can replace that credential through an
 internal command.
 
@@ -160,13 +181,26 @@ write transaction, call `apply`, persist the last-applied Raft position and
 commit, including on an ordinary rejected outcome. Roll back on a storage
 error. Domain validation builds the full write plan before any row changes.
 `append_change` assigns contiguous positions and updates the retained floor in
-the same transaction. The state machine performs no clock reads, crypto,
-randomness or asynchronous I/O. It orders all changes deterministically.
+the same transaction. The state machine uses prepared data and performs no clock reads,
+hashing, randomness or asynchronous I/O. It orders all changes deterministically.
 Store vote and log data durably before acknowledging. The memory backend uses
 the same apply, read and change functions under one lock.
 
+Maintenance runs inside apply, using a committed time watermark that cannot
+move backwards. Reads also respect that watermark. Each command removes at
+most 32 eligible entries from a FIFO ordered by insertion time. Receipts,
+sessions with their ID index, and setup verifier records become eligible 24
+hours after insertion. A session or setup credential stops authenticating at
+its own expiry, revocation or redemption even while its row awaits cleanup.
+This works on a quiet node as soon as the next command arrives. The permanent
+setup audit and resource tombstones are retained. The transaction's put
+operation removes keys physically when passed Record::Pruned, and persists
+Record::Tombstone as a reservation. The first implementation of the SQLite
+backend must implement both behaviours.
+
 Backend tests can enable the domain's `testing` feature and
 `await canaveral_domain::testing::store_conformance(&store)` with a fresh store.
+Use `store_conformance_at(&store, initial_time)` to choose the fixture clock.
 A real backend still needs restart, crash, durability and native acceptance
 tests. The version 1 command and outcome fixture in `tests/command_v1.json`
 guards the replicated wire format.
