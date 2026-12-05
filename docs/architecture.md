@@ -7,12 +7,17 @@ in this repository. The existing contract documents remain the authority on
 how the 0.9 code behaves and on how to maintain it.
 
 It was written from an interview with the project owner after a survey of the
-repository. Three kinds of statement appear and are kept apart:
+repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D32 and cited where it is used.
+  as D1 to D33 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
+- **Default**: a recommendation of this document, adopted as the working
+  design so that work does not wait. Not the owner's wording. Listed under
+  [adopted defaults](#adopted-defaults) as A1 to A11 and cited where it is
+  used. Work may build on a default; the owner can overturn one without
+  reopening a decision.
 - **Open**: not decided. Listed under [open decisions](#open-decisions) with a
   recommendation. Do not build on an open point as if it were settled.
 
@@ -340,8 +345,9 @@ What the intent means in practice, once the model confirms it:
   on a minority side stops its protected workloads, and the majority replaces
   them.
 
-Whether a node that reaches no control node may also rely on what its fellow
-hosts can see is [open](#open-decisions) (O16).
+A node that reaches no control node does not rely on what its fellow hosts
+can see. Phase 1 builds the strict rule above, and the gentler one is weighed
+only after the phase 1 proofs (A11).
 
 ### Recovery by approval
 
@@ -493,6 +499,9 @@ For installations with no public address, a **tunnel provider** publishes a
 route through an external edge instead. Providers are adapters behind one
 interface.
 
+The ingress engine and the first tunnel provider are
+[adopted defaults](#adopted-defaults) (A3).
+
 ## Storage
 
 Storage is a first-class resource that any node can provide, separate from
@@ -521,8 +530,9 @@ restored to a new resource.
 **Engines are pluggable** (D7). Each storage kind has one interface (create,
 attach, snapshot, replicate, back up, restore, report health) and at least one
 engine behind it that Canaveral installs and runs itself. An operator can
-choose another engine or point Canaveral at storage they already run. Which
-engine is the default for each kind is [open](#open-decisions).
+choose another engine or point Canaveral at storage they already run. The
+first engine for each kind is an [adopted default](#adopted-defaults) (A3),
+confirmed or replaced by the real-hardware trial of the phase that builds it.
 
 Macs cannot run most of these engines natively. A Mac contributes storage
 through a Linux VM that Canaveral runs for that purpose, or contributes
@@ -619,8 +629,9 @@ node is therefore a **shared-host** workload: it is offered only when the
 node's operator opts in, only for code the organisation trusts, and never as
 if it were isolated. A node that offers shared-host workloads must hold
 nothing they could use against the cluster beyond the node's own identity.
-How simulators are placed between organisations, and whether they should run
-inside macOS guests instead, is [open](#open-decisions) (O9).
+A Mac that offers simulators serves one organisation (A5). Running simulators
+inside macOS guests would isolate them properly, but Apple allows two guests
+per Mac, so it is not the default.
 
 ## The permanent bucket
 
@@ -631,7 +642,7 @@ Four kinds of workload (D3), plus the [storage](#storage) resources:
 | **Linux VM** | With or without a desktop. Any node. |
 | **macOS VM** | Macs only, at most two per Mac at a time. Apple's macOS licence sets that limit and restricts offering macOS guests to others as a service, so an operator who serves several organisations must check the licence. |
 | **Windows VM** | Linux nodes with KVM. The operator supplies the licence and install media. |
-| **Container or service** | One or more containers with ports, volumes, health checks, a restart policy and a replica count. Containers need a Linux kernel, so a Mac runs them inside a Linux VM. How containers of different organisations are kept apart on one node is [open](#open-decisions) (O8). |
+| **Container or service** | One or more containers with ports, volumes, health checks, a restart policy and a replica count. Containers need a Linux kernel, so a Mac runs them inside a Linux VM. On a node shared by several organisations, each organisation's containers run inside that organisation's own VM; on a node dedicated to one organisation they run directly (A4). |
 | **Model** | A model served as a long-lived endpoint (see [models](#models)). |
 
 Every permanent resource has a desired state in the cluster. Reconcilers keep
@@ -704,7 +715,8 @@ Canaveral places it on a node with a suitable GPU or memory budget, downloads
 and verifies the weights, keeps it running and exposes an OpenAI-compatible
 endpoint with per-project keys. A model can unload when idle and reload on
 demand so that it does not hold a GPU it is not using. Engines are pluggable
-like every other engine. There are no one-off model jobs.
+like every other engine; the first one is an
+[adopted default](#adopted-defaults) (A3). There are no one-off model jobs.
 
 ## CI/CD
 
@@ -717,7 +729,9 @@ Canaveral serves CI/CD in two ways, and the user chooses (D21):
 - **Canaveral pipelines.** A pipeline is a graph of steps. Each step runs in
   an ephemeral environment and may produce artifacts, deploy to permanent
   resources or call another pipeline. Pipelines are built visually from blocks
-  in the dashboard and stored as files, so they can also live in git. A
+  in the dashboard and stored as files, so they can also live in git. There
+  is one documented file format, which the block editor reads and writes
+  without loss (A10). A
   pipeline is triggered by a repository event, a schedule, the API or a
   person.
 
@@ -743,6 +757,15 @@ Installation
 | **Project key** | A credential for an automation: an agent, a CI job, Terraform | Scoped to one project and to named actions |
 | **Lease key** | Issued with a lease | That one environment, until the lease ends |
 | **Node identity** | Issued when a node joins | Lets the node take part in the cluster; grants nothing in the API |
+
+People sign in with local accounts first; OpenID Connect follows, so that an
+organisation can use its own identity provider (A7). An operator who needs to
+read an organisation's data takes a break-glass grant that is recorded and
+visible to that organisation (A9).
+
+Workloads and pipelines get their secrets from a **secret** resource that
+belongs to a project. Secrets are encrypted in the cluster state and injected
+when the workload starts, and no external secret manager is required (A8).
 
 A credential valid at one level grants nothing at another. Isolation between
 organisations applies to scheduling (quotas and fairness), networking
@@ -779,15 +802,16 @@ available, in the dashboard and the API.
 The daemon exposes one versioned API and nothing else (D14). It is
 resource-oriented: every kind of resource is created, read, changed, listed,
 watched and deleted the same way, and streams (terminals, display, logs,
-events) use one streaming transport. The API description is the contract from
-which the SDK and reference documentation are generated.
+events) use one streaming transport. The API is HTTP and JSON described by
+OpenAPI, with WebSocket for streams (A6). The API description is the contract
+from which the SDK and reference documentation are generated.
 
 | Client | Language | Notes |
 | --- | --- | --- |
 | **Dashboard** | TypeScript | A web application that talks only to the API. Covers both buckets, storage, nodes and budgets, the queue, live screens, pipelines (the block editor) and administration. |
 | **SDK** | TypeScript first | Generated from the API description, with hand-written helpers for streams. |
-| **CLI** | See [open decisions](#open-decisions) | `canaveral`, for operators, scripts and CI. |
-| **MCP server** | See [open decisions](#open-decisions) | Lets coding agents request and drive environments. |
+| **CLI** | Rust, in the binary (A1) | `canaveral`, for operators, scripts and CI. Every node needs it to install and join, so it needs no second runtime. |
+| **MCP server** | Rust, in the binary (A1) | Lets coding agents request and drive environments. |
 | **Terraform provider** | Go | Terraform's plugin framework is Go; this is the one component outside Rust, Swift and TypeScript. |
 
 ## Implementation
@@ -799,7 +823,9 @@ which the SDK and reference documentation are generated.
   and of the existing package that has booted real guests. A helper process
   the Apple VM driver supervises.
 - **Guest agent**: Rust, one codebase, built for Linux, macOS and Windows.
-- **Everything visual**: TypeScript.
+- **Everything visual**: TypeScript. The daemon serves the dashboard's built
+  files as static files and contains no dashboard logic, so a single machine
+  has a UI with nothing else to deploy (A2).
 - **Third-party engines** are separate processes that Canaveral downloads at
   pinned, verified versions and supervises. They are not linked into the
   binary.
@@ -860,8 +886,15 @@ itself.
 | **Reference, then delete** | Model executor (`crates/model-execution`), host installer (`crates/host-installer`), libvirt guardian (`crates/libvirt-native`), signed update code | Useful logic for engine supervision, install, the KVM driver and updates |
 | **Reference, then delete** | Windows guest worker (`coordination/src/guest/windows`) | No recorded run on real hardware; informs the agent's Windows build |
 | **Remove** | Node guest worker and `seven-agent` service; both model job APIs (`/v1/jobs` and `/v1/model-jobs`); Hyper-V provider; Kubernetes node deployment; runner enrollment; the two-ledger mapping; legacy migration fixtures; the built dashboard copy in `canaveral/web` | Duplicates, leftovers or out of scope |
-| **Pending O1** | Qualification records and tooling (`qualification/`, `script/qualification.mjs`); warm pools; recording, live view and tunnels; events, usage and alerts | Kept or dropped by open decision O1 |
+| **Reference, not ported now** | Qualification records and tooling (`qualification/`, `script/qualification.mjs`); warm pools; recording, live view and tunnels; events, usage and alerts | Set aside by the owner in favour of working VMs, containers, simulators and browsers (D33). See the note below the table. |
 | **Subsumed** | Cold storage, device baselines, private previews, dashboard builds | Become volume moves and backups, snapshots, routes and pipelines |
+
+D33 sets aside the four 0.9 features as built. It does not remove what the
+target design defines in its own terms: the display, tunnel, snapshot and
+restore capabilities of [reaching into a target](#reaching-into-a-target),
+snapshots as a storage operation, and real-hardware trials as the bar for
+"supported" all stand. Whether warm pools, recordings, usage figures and
+alerts return is asked again once every workload kind runs on real hardware.
 
 The roughly 80 contract documents under `docs/` describe 0.9. They stay as
 reference for the code they describe and are replaced area by area as the new
@@ -883,33 +916,61 @@ order of the later phases is derived and may change.
 | 6. CI/CD | GitHub runners, pipelines and the block editor | A repository built by both routes |
 | 7. Declarative | GitOps and the Terraform provider; Canaveral OS as a supported route | An installation reproduced from a repository |
 
+## Adopted defaults
+
+On 5 December 2026 the owner asked for the remaining open decisions to be
+settled. These are this document's recommendations, adopted as the working
+design. They are not the owner's wording: A1, A2 and A4 to A11 were put to the
+owner as a set and not ruled on one by one, and A3 comes from a comparison of
+candidate engines made that day. Work may build on them. The owner can
+overturn any of them, and a real-hardware trial can replace an engine.
+
+| # | Was | Topic | Default |
+| --- | --- | --- | --- |
+| A1 | O2 | CLI and MCP server | Rust, inside the one binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
+| A2 | O3 | Dashboard files | The daemon serves the dashboard's built files as static files only. No dashboard logic in the daemon. |
+| A3 | O6 | First engines | See the table below. One engine per kind; alternatives stay behind the interface. |
+| A4 | O8 | Containers on a shared node | Each organisation's containers run inside its own VM on a node shared by several organisations, and directly on a node dedicated to one. |
+| A5 | O9 | iOS simulators | One organisation per Mac, for trusted code only. macOS guests would isolate properly, but Apple allows two per Mac. |
+| A6 | O10 | API transport | HTTP and JSON described by OpenAPI, WebSocket for streams. Revisit only if generated clients prove inadequate. |
+| A7 | O11 | Sign-in for people | Local accounts first, then OpenID Connect so an organisation can use its own identity provider. |
+| A8 | O12 | Secrets | A secret resource per project, encrypted in the cluster state, injected at start. No external secret manager required. |
+| A9 | O13 | Operator access to data | None by default. A recorded, visible break-glass grant when needed. |
+| A10 | O14 | Pipeline file format | One documented format that the block editor reads and writes without loss. |
+| A11 | O16 | A node that reaches no control node | It does not rely on what fellow hosts can see, so it stops its protected workloads at the deadline. A gentler rule would spare a single-control-node installation when that node crashes, but is safe only if the node's list of hosts is provably current. It is weighed after the phase 1 proofs, not before. |
+
+The first engine for each kind (A3). Each was chosen by licence, footprint on
+one node and behaviour with two or three nodes. Licences and project status
+come from public sources read on 5 December 2026 and are checked again when
+the phase that builds the kind starts. None of these has run under Canaveral,
+so each stays a first candidate until its phase's trial passes.
+
+| Kind | First engine | Why | Watch |
+| --- | --- | --- | --- |
+| Volume, local | The node's own disk, managed by the daemon | Needs no engine | |
+| Volume, served to another node | NVMe over TCP from the Linux kernel | Already in the kernel; its reservations can exclude an old writer | Does not replicate |
+| Volume, replicated | DRBD 9 | Synchronous copies on two or three nodes; a third node without a disk can break ties | Its kernel module is not in the mainline kernel, so Canaveral OS ships it and other Linux nodes must build it. Ceph is the alternative for larger clusters. |
+| Bucket | Garage | One small process made for a few self-hosted nodes, with capacity set per node | AGPL licence, run unmodified as a separate process. SeaweedFS (Apache-2.0) is the alternative. MinIO is ruled out: its community repository was archived in 2026. |
+| Database | PostgreSQL, one instance on a volume | Availability comes from the volume's copies and ordinary failover, so no second consensus system is needed | Database-level replicas come later. Valkey is the second kind. |
+| Share | The Linux kernel's NFS server; Samba for SMB | The standard implementations | |
+| Ingress | Traefik | HTTP, TCP and UDP routes and automatic certificates in one MIT-licensed process | Caddy needs a custom build for TCP routes |
+| Tunnel provider | Cloudflare Tunnel | An open-source client and an API to create tunnels | A self-hosted provider is the second adapter, so that no installation depends on one company |
+| Model endpoint | The llama.cpp server | MIT licence; runs on Apple GPUs and on Linux GPUs; OpenAI-compatible | vLLM is the alternative for Linux GPU nodes that need more throughput |
+
 ## Open decisions
 
-None of these is settled. Each has a recommendation. O4, O5, O7 and O15 blocked
-the cluster phase and were settled on 5 December 2026 as D24 to D32; their
-numbers are not reused. Nothing open blocks phase 0 or phase 1.
+None on 5 December 2026. A new question is added here with a recommendation,
+and work does not build on it until it is settled.
 
-| # | Question | Recommendation |
-| --- | --- | --- |
-| O1 | Which built features stay: warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the formal qualification-record system. The owner was asked and did not answer. | Keep the first three, generalised to every environment kind. Replace the qualification promotion system with a plain record per hardware trial. |
-| O2 | Are the CLI and MCP server Rust, inside the one binary, or TypeScript clients? | Rust, in the binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
-| O3 | Does the daemon serve the dashboard's built files? | Yes, as static files only, so a single machine has a UI with nothing else to deploy. No dashboard logic in the daemon. |
-| O6 | Default engine per storage kind, for the model endpoint and for ingress | Choose by licence, single-node footprint and behaviour with two or three nodes. One default each; alternatives behind the interface later. |
-| O8 | Containers on a node shared by several organisations | Run each organisation's containers inside its own VM on a shared node; directly on a node dedicated to one organisation. |
-| O9 | iOS simulators are shared-host workloads. How are they placed between organisations: one organisation per Mac, or inside macOS guests? | One organisation per Mac for now, for trusted code only. Guests would isolate properly but Apple allows two per Mac. |
-| O10 | API transport and style | HTTP and JSON described by OpenAPI, WebSocket for streams. Revisit only if generated clients prove inadequate. |
-| O11 | Sign-in for people | Local accounts first, then OpenID Connect so an organisation can use its own identity provider. |
-| O12 | Secrets for workloads and pipelines | A secret resource per project, encrypted in the cluster state, injected at start. No external secret manager required. |
-| O13 | Can an operator read an organisation's data? | Not by default. A recorded, visible break-glass grant when needed. |
-| O14 | Pipeline file format | One documented format that the block editor reads and writes without loss. |
-| O16 | May a node that reaches no control node keep its protected workloads running when it can reach every other host and none of them reaches a control majority either? It would spare a single-control-node installation from stopping workloads when that node crashes. | Not in phase 1. Evaluate after the phase 1 proofs, because it is only safe if the node's list of hosts is provably current. |
+The earlier numbers are retired and not reused: O1 became D33, O4, O5, O7 and
+O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 
 ## Decision log
 
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
-the first interview and D24 to D32 from the second, which settled the four
-decisions that blocked the cluster phase. Quoted text is the owner's own
-wording where it differed from the offered options.
+the first interview, D24 to D32 from the second, which settled the four
+decisions that blocked the cluster phase, and D33 from the third. Quoted text
+is the owner's own wording where it differed from the offered options.
 
 | # | Topic | Decision |
 | --- | --- | --- |
@@ -945,3 +1006,4 @@ wording where it differed from the offered options.
 | D30 | Failover timing | About two minutes, adjustable: suspect after 15 seconds of silence, lost after 90. |
 | D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
 | D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
+| D33 | Features built in 0.9 | Asked which of four built features stay (warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the qualification-record system): "Forget about it just focus on getting working vms and containers, simulators and browsers." |
