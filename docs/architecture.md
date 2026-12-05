@@ -280,7 +280,9 @@ The rules that make this safe:
   election and acknowledge no leader, even if its connection returns. A node
   that holds, at the same moment, unexpired promises from at least half of
   the control nodes knows that no majority can act in that time, so nothing
-  can be recording it as lost, and it keeps running. Once it holds too few
+  can be recording it as lost, and it keeps running. Requiring half is a
+  derived tightening of D31, which spoke of one control node; with two control
+  nodes it is the same thing. Once it holds too few
   promises and its lease has run out, it stops its protected workloads at
   once. A promise is counted from when the node asked for it. It names the
   list of control nodes its sender knows; the node counts against the newest
@@ -905,5 +907,5 @@ wording where it differed from the offered options.
 | D28 | Sandbox monitor | Firecracker. |
 | D29 | Containers | containerd with runc. |
 | D30 | Failover timing | About two minutes, adjustable: suspect after 15 seconds of silence, lost after 90. |
-| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running; the lease rules require such reports from at least half of the control nodes, which the owner has not yet seen as a separate question. |
+| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
 | D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
