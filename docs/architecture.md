@@ -137,7 +137,7 @@ The control role owns intent and never executes workloads:
 - **Cluster state**: every resource's desired and observed state. It lives in
   a SQLite database on each control node, and changes are agreed between
   control nodes with the Raft protocol, built into the daemon (D24). A change
-  is committed once a majority has it and is then applied to every copy. One
+  is applied to the copies only after Raft has committed it. One
   control node is a cluster of one. There is no external database to install,
   and a host-only node holds no copy.
 - **Identity and tenancy**: organisations, projects, members, keys and quotas.
@@ -187,9 +187,9 @@ and they are handled separately:
 
 | Control nodes | A host-only node is lost | A control node is lost |
 | --- | --- | --- |
-| 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Other nodes keep running what they run, except that failover-protected workloads stop when their [lease](#leases-and-timing) runs out and start again on its return. If it never returns, the cluster state is restored from backup. |
-| 2 | Automatic | No majority is left. Everything keeps running where it is. The survivor proposes a [recovery](#recovery-by-approval) and waits for the operator to approve it. |
-| 3 or more | Automatic | Automatic while a majority remains. |
+| 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Other nodes keep running what they run, except that failover-protected workloads stop about 90 seconds after their last [lease](#leases-and-timing) renewal and start again on its return. If it never returns, the cluster state is restored from backup. |
+| 2 | Automatic while both control nodes are up | No majority is left. Nodes that can reach a surviving control node keep running what they run. The survivor proposes a [recovery](#recovery-by-approval) and waits for the operator to approve it. |
+| 3 or more | Automatic while a majority remains | Automatic while a majority remains. |
 
 A two-machine installation that wants failover without approval adds a
 control-only third node.
@@ -221,125 +221,181 @@ Canaveral layers three mechanisms:
    attached anywhere else, its storage engine revokes the old node's right to
    write and confirms it. An engine that cannot exclude the old writer cannot
    back a failover-protected volume.
-2. **Network exclusion.** The lost node's mesh key is revoked, which cuts it
-   and its workloads off from project networks, storage and ingress. It counts
-   as confirmed when the revocation is committed in the cluster state and
-   every node that is not itself suspect has applied it.
+2. **Network exclusion.** The lost node's mesh key is revoked, which ends its
+   existing sessions as well as new ones and cuts it and its workloads off
+   from project networks, storage and ingress. Every node fails closed: a
+   node whose own lease has run out stops acting as ingress and as a relay,
+   so a node that never heard of a revocation cannot keep carrying the lost
+   node's traffic. Exclusion counts as confirmed when the revocation is
+   committed and every other node has either applied it or run out of lease.
 3. **Self-stop.** A failover-protected workload runs under a small supervisor
    process, separate from the daemon, that stops the workload when the node's
-   lease runs out (D31). Release 0.9 supervises leased devices this way.
-   Self-stop removes the old copy before the replacement starts in the normal
-   case, including for workloads with no storage to lock. It is never relied
-   on alone.
+   lease runs out (D31). Release 0.9 supervises leased devices this way. The
+   stop is a forced power-off that completes within a fixed time, not a
+   graceful shutdown. Before a machine sleeps, its supervisors pause the
+   protected workloads, and after waking they resume them only once the lease
+   has been checked.
 
 A replacement starts only after storage and network exclusion are confirmed.
 
+Two limits remain and are stated, not hidden. A machine that is frozen with no
+warning and thawed after its deadline may run a workload for a moment before
+its supervisor acts. And network exclusion does not cover what a workload
+sends straight to the internet through its node's own connection. Storage
+exclusion bounds the damage to data in both cases; a workload whose outside
+effects must never happen twice needs its own guard.
+
 ### Leases and timing
 
-The defaults give about two minutes from a real failure to a running
-replacement (D30). An operator can change them per installation within bounds
-that keep the rules below true.
+With the defaults, a replacement runs about two minutes after a failed node's
+last heartbeat, provided exclusion is confirmed promptly (D30). A slow storage
+engine or other unreachable nodes lengthen that. An operator can change the
+figures per installation within bounds that keep the rules below true.
 
 | Moment | Default | What happens |
 | --- | --- | --- |
-| Heartbeat | every 5 s | A node reports to the control role. Each acknowledged heartbeat renews the node's lease. |
+| Heartbeat | every 5 s | A node reports to the control role. Each renewal extends the node's lease. |
 | Suspect | 15 s without a heartbeat | Nothing new is placed on the node. |
-| Lease end, on the node | 90 s after it sent its last acknowledged heartbeat | Supervisors stop the node's failover-protected workloads. |
-| Lost, in the cluster | 90 s without a heartbeat, plus a 15 s margin | The control role records the node as lost, then excludes it and starts replacements. |
+| Lease end, on the node | 90 s after it sent its last renewed heartbeat | Supervisors stop the node's failover-protected workloads. |
+| Lost, in the cluster | 90 s without a renewal, plus a 15 s margin | The control role records the node as lost, then excludes it and starts replacements. |
 
 The rules that make this safe:
 
+- **Only a leader with a current majority renews.** A heartbeat renews a lease
+  only when the leader has confirmed, after receiving it, that it still has
+  its majority. A control node that has lost its majority renews nothing.
 - **The node's clock runs out first.** The node counts from when it sent the
   heartbeat, the control role from when it received it, and the control role
-  adds a margin. Both use a clock that keeps counting while the machine
-  sleeps, and a supervisor checks its deadline the moment the machine wakes.
-- **A new leader waits.** The control role records a node as lost only after
-  it has held a majority without interruption for a full lease period plus
-  the margin and has heard nothing from the node in that time. A leader that
-  was just elected, or that just regained its majority, therefore cannot act
-  on a lease it does not know about.
-- **No majority, no stopping.** A control node that has no majority answers
-  heartbeats with a notice saying so, and each notice is valid for one lease
-  period. A node that holds current notices from at least half of all control
-  nodes keeps its workloads running: no majority can exist without one of
-  those control nodes, so nobody can be replacing its workloads. This is what
-  keeps both halves of a split two-machine installation running.
+  adds the margin. The margin covers clock drift over one period plus the
+  fixed time a forced stop takes. Both sides use a clock that keeps counting
+  while the machine sleeps.
+- **A new leader waits.** A leader records a node as lost only after it has
+  led with a majority, with no failed round, for a full lease period plus the
+  margin, and has renewed nothing for that node in that time. A leader that
+  was just elected, or that just regained its majority, starts counting
+  again, so it cannot act on a lease it does not know about.
+- **No majority, no stopping** (D31). A control node that cannot reach a
+  majority of the control nodes answers a heartbeat with a short promise
+  instead of a renewal: for the next 15 seconds it will take part in no
+  election and acknowledge no leader, even if its connection returns. A node
+  that holds, at the same moment, unexpired promises from at least half of
+  the control nodes knows that no majority can act in that time, so nothing
+  can be recording it as lost, and it keeps running. Once it holds too few
+  promises and its lease has run out, it stops its protected workloads at
+  once. A promise is counted from when the node asked for it. It names the
+  list of control nodes its sender knows; the node counts against the newest
+  list named, and against both lists while the membership is changing. The
+  price is that the control role can take up to 15 seconds longer to resume
+  after a split heals.
 - **Armed only where it matters.** Self-stop applies to workloads marked as
   protected by failover, in an installation with at least one other node. A
   single machine never stops its own workloads because its daemon restarted.
-- **Planned maintenance extends leases.** Before a control node goes down on
-  purpose and takes the majority with it, it grants the other nodes a lease
-  that covers the maintenance window, records that, and records no node as
-  lost before the window has passed.
+- **Planned maintenance extends leases.** A maintenance lease is committed in
+  the cluster state before any node is told of it. It names its end, every
+  later leader honours it, and no node is recorded as lost before it ends.
 
-One consequence needs saying plainly. A node that can reach no control node at
-all cannot tell a dead control role from its own isolation, so it stops its
-protected workloads at the deadline. In an installation with a single control
-node, an unplanned outage of that node for more than 90 seconds therefore
-stops the protected workloads on the other machines, and they are started
-again when it returns. An installation that protects workloads should run
-three control nodes. Whether a node may also rely on what its fellow hosts can
-see is [open](#open-decisions) (O16).
+These rules are small enough to check exhaustively. They are written as a
+model and checked with a model checker before they are implemented, and the
+model is kept in the repository beside the code.
+
+What this means in practice:
+
+- **One control node, and it goes down unplanned.** No other node can tell
+  that from its own isolation. Each stops its protected workloads about 90
+  seconds after its last renewal and starts them again when the control node
+  returns. An installation that protects workloads should run three control
+  nodes.
+- **Two control nodes, and they lose each other or one dies.** A node that
+  can reach either of them keeps running, because one promise is half of
+  two. A node that can reach neither stops its protected workloads.
+- **Three or more.** A node on the majority side carries on as normal. A node
+  on a minority side stops its protected workloads, and the majority replaces
+  them.
+
+Whether a node that reaches no control node may also rely on what its fellow
+hosts can see is [open](#open-decisions) (O16).
 
 ### Recovery by approval
 
 When the control role has lost its majority and cannot get it back (one of two
 control nodes is gone, or two of three), the survivors cannot commit a change
 and cannot tell a dead peer from an unreachable one. Approval is therefore not
-an ordinary change. It is a forced recovery in which the operator states that
-the missing machines are really down:
+an ordinary change. It is a forced recovery in which the operator states which
+machines are really down:
 
-- A survivor shows what it would restart and asks the operator to confirm
-  that the missing machines are powered off or disconnected.
-- On approval the survivor makes itself the only control node, starts a new
-  **recovery epoch**, revokes the mesh keys of the missing nodes and carries
-  out the failover. Other surviving control nodes rejoin it.
+- The operator approves the recovery on one surviving control node, the
+  **recovery node**. It shows what it would restart, and the approval lists
+  the machines the operator states are powered off or disconnected.
+- The recovery node acts only after every control node that is not on that
+  list has acknowledged the recovery and durably recorded that it follows the
+  recovery node. A survivor it cannot reach must come back or be added to the
+  list by the operator. A control node takes part in at most one recovery of
+  an epoch, its own included, so two survivors can never both recover.
+- The recovery node then makes itself the only control node, starts a new
+  **recovery epoch**, revokes the mesh keys of the listed nodes and carries
+  out the failover. The survivors that acknowledged join it as new members.
 - The epoch is a number kept with the cluster's identity in the cluster state
   and on every node, and every message between nodes carries it. A node from
   an older epoch is refused and told to [rejoin](#a-node-returns).
-- If the operator approves while a missing machine is in fact running and
-  only unreachable, both sides may run the same workload until they
-  reconnect, because that machine may be holding no-majority notices. Two
-  machines cannot rule this out, and the approval prompt says so. A volume
-  whose engine excludes the old writer is still protected.
+- If the operator lists a machine that is in fact running and only
+  unreachable, both sides may run the same workload until they reconnect,
+  because that machine may be holding promises. Canaveral cannot rule this
+  out, and the approval prompt says so. A volume whose engine excludes the
+  old writer is still protected.
 
 ### A node returns
 
 A node that was recorded as lost, or that comes from an older epoch, is let
 back in automatically, and its old data is kept (D32):
 
-- It stops any failover-protected workload it still runs and detaches its
-  volumes. Leftovers of ephemeral environments are swept.
-- It gets a new mesh key; the old one stays revoked.
+- It cannot use the mesh, because its key is revoked. It returns over the
+  same authenticated TLS path a joining node uses, proving its node identity.
+- It reports what it still runs. It stops every workload the cluster state
+  does not currently assign to it and detaches its volumes, and it is given a
+  new mesh key and its roles only after it has confirmed that. Until then
+  nothing found on it is treated as current. Leftovers of ephemeral
+  environments are swept.
 - A control node from the current epoch catches up from the others. A node
   from an older epoch discards its copy of the cluster state and joins as a
-  new member, and gets its roles back once it has caught up.
+  new member.
 - Its old copies of volumes are never deleted automatically. They are kept,
   marked as stale copies and left unattached, until the storage engine has
   resynchronised them from the current copy or the operator discards them.
 
 ### What phase 1 must prove
 
-Before any stateful workload is failed over, these are shown on real machines
-with a stateless VM, on both Macs and Linux, with timestamps from both sides:
+Before any stateful workload is failed over, the model of the lease rules
+passes its checks, and the following are shown on real machines with a
+stateless VM, on both Macs and Linux, with timestamps from both sides:
 
 1. Three control nodes, one host powered off: the replacement runs within the
    stated time.
 2. A host cut off from the network but still running: its supervisor stops
    the workload before the replacement starts. Repeated with the daemon
    paused and with the daemon killed.
-3. A host put to sleep past its deadline and woken: the workload is stopped
-   on waking and the node has no mesh access.
-4. Two control nodes split from each other: both keep running and nothing is
+3. A host put to sleep past its deadline and woken: the workload was paused
+   before sleep, does not run on waking, and the node has no mesh access.
+4. A deposed leader that still receives a host's heartbeats renews nothing,
+   and the host stops on time.
+5. Control nodes that lose and regain the leader in turn, and a split in
+   which messages pass in one direction only: no host keeps a workload that
+   was replaced.
+6. A leader change and a change of control membership inside one lease
+   period: no node is recorded as lost early.
+7. Two control nodes split from each other: both keep running and nothing is
    failed over. After approval on one side and reconnection, the other side
    rejoins by itself and no duplicate remains.
-5. Two of three control nodes lost: recovery by approval works, and a
-   returning node from the old epoch is refused until it has rejoined.
-6. A single control node stopped for planned maintenance: no host stops a
-   workload. Stopped without warning for longer than the lease: protected
-   workloads stop and are started again on its return.
-7. A soak test on an ordinary home network with the default timings and no
-   false failover.
+8. Two of four control nodes lost and recovery started on both survivors: at
+   most one proceeds. A returning node from the old epoch is refused until it
+   has rejoined and confirmed its cleanup.
+9. An ingress or relay node that misses a revocation stops forwarding when
+   its own lease runs out.
+10. A single control node stopped for planned maintenance: no host stops a
+    workload, including when the maintenance lease was requested just before
+    a crash. Stopped without warning for longer than the lease: protected
+    workloads stop and are started again on its return.
+11. A soak test on an ordinary home network with the default timings and no
+    false failover.
 
 Stateful failover in phase 4 additionally needs each storage engine's writer
 exclusion shown the same way.
@@ -364,8 +420,9 @@ WireGuard configuration.
 
 Nodes connect directly where they can. Each node learns its own outside
 address from a node it can reach and tries to open a direct path to its
-peers. Where that fails, a reachable node relays the encrypted packets, which
-it cannot read (D26). An installation therefore needs at least one node that
+peers. Where that fails, a reachable node relays (D26). It passes on the two
+nodes' own WireGuard packets as they are, so it cannot read them; traffic is
+not routed through the relay's own tunnel. An installation therefore needs at least one node that
 the others can reach: a public address, a forwarded port, or the same local
 network. A small control-only node on a cloud machine fills that role and is
 also the tiebreaker for a two-machine installation. Canaveral does not depend
@@ -848,5 +905,5 @@ wording where it differed from the offered options.
 | D28 | Sandbox monitor | Firecracker. |
 | D29 | Containers | containerd with runc. |
 | D30 | Failover timing | About two minutes, adjustable: suspect after 15 seconds of silence, lost after 90. |
-| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
+| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running; the lease rules require such reports from at least half of the control nodes, which the owner has not yet seen as a separate question. |
 | D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
