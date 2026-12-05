@@ -2,8 +2,9 @@
 
 Status: accepted direction, 5 December 2026. This document defines what
 Canaveral is and how it should work. It is the target design, not a description
-of release 0.9. Where another document in this repository disagrees with it,
-this one wins and the other is out of date.
+of release 0.9. For the design of new work it wins over every other document
+in this repository. The existing contract documents remain the authority on
+how the 0.9 code behaves and on how to maintain it.
 
 It was written from an interview with the project owner after a survey of the
 repository. Three kinds of statement appear and are kept apart:
@@ -169,35 +170,87 @@ join token from the dashboard or CLI. Joining enrols it in the mesh, gives it a
 node identity and adds it to the cluster state with no roles or budgets beyond
 the defaults the operator chose.
 
-### What happens when a node is lost
+### Two kinds of loss
 
 The owner chose automatic failover that works at any size, with operator
-approval where no quorum can exist (D6).
+approval where no quorum can exist (D6). Losing a node can mean two things,
+and they are handled separately:
 
-| Control nodes | What a lost node means |
-| --- | --- |
-| 1 | No failover. If the node returns, everything resumes. If it does not, the operator restores from backup. |
-| 2 | No quorum is possible. The surviving node proposes a failover and waits for the operator to approve it. The approval is the operator's statement that the other node is really down. Adding a control-only third node removes the need for approval. |
-| 3 or more | Automatic. The majority declares the node lost, fences it and restarts its failover-protected workloads elsewhere. |
+- **Losing a host**: the workloads on that machine are gone. The question is
+  whether to restart them elsewhere.
+- **Losing a control node**: a replica of the cluster state is gone. The
+  question is whether the cluster can still decide anything, which needs a
+  majority of its control nodes.
 
-A permanent workload fails over only if its data is reachable from another
-node: it is stateless, or its volumes are replicated or live on a third node.
-A workload whose only copy of its data is on the lost node waits for that node
-and is never started a second time elsewhere. Ephemeral environments are not
-failed over; their leases end and their requests may be queued again.
+| Control nodes | A host-only node is lost | A control node is lost |
+| --- | --- | --- |
+| 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Workloads on other nodes keep running. If it never returns, the cluster state is restored from backup. |
+| 2 | Automatic | No majority is left. The survivor proposes a recovery and waits for the operator to approve it. |
+| 3 or more | Automatic | Automatic while a majority remains. |
+
+A two-machine installation that wants failover without approval adds a
+control-only third node.
+
+### Recovery by approval
+
+With two control nodes and one lost, the survivor cannot commit a change by
+itself and cannot tell a dead peer from an unreachable one. Approval is
+therefore not an ordinary change. It is a forced recovery in which the
+operator states that the other machine is really down:
+
+- The survivor shows what it would restart and asks the operator to confirm
+  that the other machine is powered off or disconnected.
+- On approval the survivor starts a new **recovery epoch** as a cluster of one
+  and carries out the failover.
+- A node from an older epoch is never let back in as it is. When it
+  reconnects it stops its failover-protected workloads, detaches its volumes
+  and discards its copy of the cluster state, then joins as a new member.
+- If the operator approves while the other machine is in fact running and
+  only unreachable, both may run the same workload until they reconnect. Two
+  machines cannot rule that out, and the approval prompt says so. A volume
+  whose engine excludes the old writer is still protected.
+
+### What can fail over
+
+A permanent workload is restarted elsewhere only when both hold:
+
+- **A compatible node has room.** Compatible means the same CPU architecture
+  and a driver for the workload. A Linux VM built for Apple silicon does not
+  restart on an x86 machine, and a macOS VM restarts only on another Mac.
+- **Its data is usable there.** The workload is stateless, or each of its
+  volumes has a copy that the storage engine reports as in sync and can
+  promote, or lives on a node that is still up. A stale or read-only copy is
+  not enough.
+
+Otherwise the workload waits for its node and is never started a second time.
+Ephemeral environments are not failed over; their leases end and their
+requests may be queued again.
 
 ### Fencing
 
 Starting a workload on a second node while the first still runs it corrupts
-data. Canaveral prevents that with time-bounded leases on the cluster state:
+data. A lost node cannot be asked to stop, and its daemon may be hung while its
+workloads keep running, so fencing cannot depend on the lost node's daemon.
+Canaveral layers three mechanisms:
 
-- A node renews a lease for each failover-protected workload and volume
-  attachment it holds.
-- A node that cannot renew stops those workloads and detaches those volumes
-  when the lease expires, without being told to.
-- The control role starts a replacement only after the lease has expired, plus
-  a margin, and after the storage engine has revoked the old attachment where
-  the engine supports that.
+1. **Storage exclusion** is the authority for data. Before a volume is
+   attached anywhere else, its storage engine revokes the old node's right to
+   write and confirms it. An engine that cannot exclude the old writer cannot
+   back a failover-protected volume.
+2. **Network exclusion.** The lost node's mesh identity is revoked, which cuts
+   it and its workloads off from project networks, storage and ingress.
+3. **Self-stop.** A failover-protected workload runs under a small supervisor
+   process, separate from the daemon, that holds a time-bounded lease and
+   stops the workload when the lease is not renewed. Release 0.9 supervises
+   leased devices this way. Self-stop shortens the overlap and is never relied
+   on alone. It is armed only where another node could take the workload over,
+   so a single machine never stops its own workloads because its daemon
+   restarted.
+
+A replacement starts only after storage and network exclusion are confirmed.
+The lease timings, the epoch format, when self-stop is armed and how a stale
+node rejoins are [open](#open-decisions) (O15) and must be settled and proven
+on real machines before any stateful workload is failed over.
 
 Failover, volume attachment and the deletion of persistent data are the places
 where Canaveral stays strict and never guesses (D18).
@@ -211,7 +264,10 @@ Canaveral builds its own encrypted overlay between its nodes when they join
 it works across home networks, offices and cloud machines without the operator
 arranging a VPN. Canaveral owns the keys, their rotation and NAT traversal.
 Where two nodes cannot reach each other directly, traffic is relayed through a
-node that both can reach.
+node that both can reach. An installation therefore needs at least one node
+that the others can reach, or a relay the operator provides; Canaveral does
+not depend on a relay service run by anyone else. How nodes find each other
+and which node relays is [open](#open-decisions) (O5).
 
 ### Workload networks
 
@@ -253,7 +309,9 @@ lives elsewhere (D5).
 For each storage role the operator says which nodes contribute and how much.
 A volume has a placement policy: one copy on a named node, one copy anywhere,
 or several copies on different nodes. Only volumes with more than one copy, or
-with a copy that survives the lost node, allow failover.
+with a copy that survives the lost node, allow failover, and only when that
+copy is in sync and its engine can exclude the old writer (see
+[what can fail over](#what-can-fail-over)).
 
 **Backup** is separate from replication. Any volume, bucket or database can be
 backed up on a schedule to another node or to an external S3 target, and
@@ -298,9 +356,15 @@ memory.
   needs the capacity to fail over or when a higher-priority request arrives.
   An environment that is not preemptible keeps its allocation until its
   deadline.
+- **Failover reserve.** The two budgets are limits on one ledger, not separate
+  pools. The operator may let permanent workloads that are failing over take
+  a stated part of a node's ephemeral budget, which is what preemptible
+  environments make room for. Without a reserve, a failover needs free
+  permanent budget on the target node.
 
-GPU and unified memory are scheduled explicitly, as their own budget, not
-inferred from CPU and memory.
+CPU architecture is a hard placement constraint: a workload runs only on a
+node whose architecture matches its image. GPU and unified memory are
+scheduled explicitly, as their own budget, not inferred from CPU and memory.
 
 ## The ephemeral bucket
 
@@ -348,10 +412,14 @@ for.
 
 An environment is isolated from its node and from every other workload by a
 virtual machine boundary, not by a shared kernel. One platform cannot do this:
-an iOS simulator is an ordinary process of the Mac's user and cannot be fenced
-from the Mac. A node therefore offers iOS simulators only to one named
-organisation, and only when its operator has opted in. Whether simulators
-should instead run inside macOS guests is [open](#open-decisions).
+an iOS simulator is an ordinary process of the Mac's user, with that user's
+files and network, and cannot be fenced from the Mac. A simulator on a Mac
+node is therefore a **shared-host** workload: it is offered only when the
+node's operator opts in, only for code the organisation trusts, and never as
+if it were isolated. A node that offers shared-host workloads must hold
+nothing they could use against the cluster beyond the node's own identity.
+How simulators are placed between organisations, and whether they should run
+inside macOS guests instead, is [open](#open-decisions) (O9).
 
 ## The permanent bucket
 
@@ -362,7 +430,7 @@ Four kinds of workload (D3), plus the [storage](#storage) resources:
 | **Linux VM** | With or without a desktop. Any node. |
 | **macOS VM** | Macs only. Apple's framework runs at most two macOS guests per Mac at a time. |
 | **Windows VM** | Linux nodes with KVM. The operator supplies the licence and install media. |
-| **Container or service** | One or more containers with ports, volumes, health checks, a restart policy and a replica count. Linux nodes run them directly; a Mac runs them inside a Linux VM. |
+| **Container or service** | One or more containers with ports, volumes, health checks, a restart policy and a replica count. Containers need a Linux kernel, so a Mac runs them inside a Linux VM. How containers of different organisations are kept apart on one node is [open](#open-decisions) (O8). |
 | **Model** | A model served as a long-lived endpoint (see [models](#models)). |
 
 Every permanent resource has a desired state in the cluster. Reconcilers keep
@@ -396,7 +464,7 @@ identical for every kind of target (D15).
 | Files | list, stat, read, write, upload, download, delete |
 | Terminal | open, attach, resize, write, reconnect, close |
 | Commands | run, inspect, cancel |
-| Display | open a view, receive frames, record, close |
+| Display | open a view, receive frames, close |
 | Input | pointer, keys, text, gestures |
 | Accessibility | tree, query, act |
 | Apps | install, launch, terminate, list |
@@ -417,11 +485,16 @@ Three ways a target implements them:
    emulators, iOS simulators and browser sessions get an adapter in their
    driver that presents the same contracts.
 3. **Standard protocols as a fallback.** An image without the agent still
-   works with reduced capabilities: shell, commands and files over SSH,
-   display and input over VNC or RDP. Users can therefore bring any image.
+   works with reduced capabilities, provided it runs the standard service and
+   accepts a credential: shell, commands and files over SSH, display and input
+   over VNC or RDP. Canaveral injects the credential at first boot where the
+   image supports that, and otherwise the user supplies one. Users can
+   therefore bring most existing images without rebuilding them.
 
-All traffic to a target goes through the API and the target's node. A client
-never needs a network route to the target itself.
+Capability traffic goes through the API and the target's node, so a client
+never needs a network route to the target to use a capability. Traffic to
+what a workload serves is separate and goes through
+[workload networks and ingress](#networking).
 
 ## Models
 
@@ -482,8 +555,12 @@ Self-healing is the default (D18):
   again. A lost reply is retried, not parked for a person to resolve.
 - Reconcilers run continuously. A workload that should exist and does not is
   started; one that exists and should not is removed.
-- Each node sweeps for workloads, disks and processes that no resource in the
-  cluster state claims, and removes those it can prove it created.
+- Each node sweeps for leftovers of ephemeral environments (processes, scratch
+  disks, device instances) that no resource in the cluster state claims, and
+  removes those it can prove it created. A node sweeps only against cluster
+  state it has confirmed is current. The sweep never removes persistent data:
+  a volume, bucket or database is deleted only on a deletion recorded in the
+  cluster state.
 - Capacity is recovered automatically once a node confirms a workload is gone.
   If a node is lost, its reservations are released when the node is fenced.
 
@@ -517,8 +594,9 @@ which the SDK and reference documentation are generated.
 - **Core**: Rust, one binary, no runtime to install (D14). It contains both
   roles, the cluster state, the mesh control, the drivers and engine
   supervision.
-- **Apple virtualisation**: Swift, because Apple's framework requires it. A
-  helper process the Apple VM driver supervises.
+- **Apple virtualisation**: Swift, the native language of Apple's framework
+  and of the existing package that has booted real guests. A helper process
+  the Apple VM driver supervises.
 - **Guest agent**: Rust, one codebase, built for Linux, macOS and Windows.
 - **Everything visual**: TypeScript.
 - **Third-party engines** are separate processes that Canaveral downloads at
@@ -551,6 +629,7 @@ itself.
 | Disposition | What | Why |
 | --- | --- | --- |
 | **Port** | Swift virtualisation package (`VirtualMachines/`) | Booted Linux guests on real hardware; becomes the Apple VM driver's helper |
+| **Port** | Apple ownership helper (`crates/apple-native`, source in `coordination/src/providers/apple-native.rs`) | Used in the real-hardware Apple trials; becomes part of the Apple VM driver |
 | **Port** | Mobile lease supervisor (`crates/mobile-native`) and the Android and iOS logic in `coordination/src/providers/` | Leased real emulators and simulators; becomes the mobile drivers |
 | **Port** | Rust guest agent and wire protocol (`crates/guest-agent`, `crates/guest-protocol`) | Ran in real Linux guests; becomes the base of the single agent |
 | **Port** | Image builders (`tools/`, `crates/boot-bundle`) and Canaveral OS (`tools/canaveral-os`) | Still needed; Canaveral OS becomes first-class |
@@ -559,8 +638,9 @@ itself.
 | **Reference, then delete** | TypeScript controller, host, CLI and tests (`coordination/`) | Replaced by the Rust core; read for behaviour and edge cases |
 | **Reference, then delete** | Rust runner path (`crates/apple-satellite`, `runner-client`, `execution-core`) | Its job merges into the host role |
 | **Reference, then delete** | Model executor (`crates/model-execution`), host installer (`crates/host-installer`), libvirt guardian (`crates/libvirt-native`), signed update code | Useful logic for engine supervision, install, the KVM driver and updates |
-| **Reference, then delete** | Windows guest worker (`coordination/src/guest/windows`) | Never run; informs the agent's Windows build |
-| **Remove** | Node guest worker and `seven-agent` service; admin inference API (`/v1/jobs`); Hyper-V provider; Kubernetes node deployment; runner enrollment; the two-ledger mapping; legacy migration fixtures; the built dashboard copy in `canaveral/web` | Duplicates, leftovers or out of scope |
+| **Reference, then delete** | Windows guest worker (`coordination/src/guest/windows`) | No recorded run on real hardware; informs the agent's Windows build |
+| **Remove** | Node guest worker and `seven-agent` service; both model job APIs (`/v1/jobs` and `/v1/model-jobs`); Hyper-V provider; Kubernetes node deployment; runner enrollment; the two-ledger mapping; legacy migration fixtures; the built dashboard copy in `canaveral/web` | Duplicates, leftovers or out of scope |
+| **Pending O1** | Qualification records and tooling (`qualification/`, `script/qualification.mjs`); warm pools; recording, live view and tunnels; events, usage and alerts | Kept or dropped by open decision O1 |
 | **Subsumed** | Cold storage, device baselines, private previews, dashboard builds | Become volume moves and backups, snapshots, routes and pipelines |
 
 The roughly 80 contract documents under `docs/` describe 0.9. They stay as
@@ -575,17 +655,17 @@ order of the later phases is derived and may change.
 | Phase | Result | Proven by |
 | --- | --- | --- |
 | 0. Foundation | The Rust daemon with both roles on one node, the API, organisations, projects and keys, the dashboard on the API, the install command | One Mac and one Linux machine each run a complete single-node installation |
-| 1. Cluster | Joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM) placed, moved and failed over across three nodes, then across two |
+| 1. Cluster | Joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM) placed, moved and failed over across three nodes of one CPU architecture, then across two with approval, including a node that returns from an older epoch |
 | 2. Ephemeral | The queue, quotas, leases, preemption, the guest agent and capabilities; sandboxes, mobile devices, desktops, browsers | Each kind leased by an agent on real hardware |
 | 3. Permanent | macOS and Windows VMs, containers and services, stack files, workload networks, ingress and tunnel providers | A multi-container service reachable at a public hostname |
-| 4. Storage | Volumes (local, remote, replicated), images, buckets, databases, shares, backup; failover for stateful workloads | A VM on one node with its volume on another survives the loss of either |
+| 4. Storage | Volumes (local, remote, replicated), images, buckets, databases, shares, backup; failover for stateful workloads | A VM on one node with a replicated volume on two others survives the loss of its compute node or of one storage node, with the old writer excluded |
 | 5. Models | Managed model endpoints | A real model served and unloaded on a GPU budget |
 | 6. CI/CD | GitHub runners, pipelines and the block editor | A repository built by both routes |
 | 7. Declarative | GitOps and the Terraform provider; Canaveral OS as a supported route | An installation reproduced from a repository |
 
 ## Open decisions
 
-None of these is settled. Each has a recommendation.
+None of these is settled. Each has a recommendation. O4, O5, O7 and O15 block phase 1 and must be settled first.
 
 | # | Question | Recommendation |
 | --- | --- | --- |
@@ -593,16 +673,17 @@ None of these is settled. Each has a recommendation.
 | O2 | Are the CLI and MCP server Rust, inside the one binary, or TypeScript clients? | Rust, in the binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
 | O3 | Does the daemon serve the dashboard's built files? | Yes, as static files only, so a single machine has a UI with nothing else to deploy. No dashboard logic in the daemon. |
 | O4 | Cluster state store | An embedded consensus library with a local store, inside the binary. No external etcd or database. |
-| O5 | Mesh implementation | WireGuard: the kernel module on Linux, a userspace implementation on macOS. |
+| O5 | Mesh implementation, and how nodes find and relay for each other when none has a public address | WireGuard: the kernel module on Linux, a userspace implementation on macOS. Any node the others can reach may relay; an installation with no such node needs an operator-provided relay. Needed for phase 1. |
 | O6 | Default engine per storage kind, for the model endpoint and for ingress | Choose by licence, single-node footprint and behaviour with two or three nodes. One default each; alternatives behind the interface later. |
 | O7 | VM and microVM runtime on Linux, and the container runtime | One KVM-based runtime for both VMs and sandboxes if it can boot Windows; an OCI runtime for containers. |
 | O8 | Containers on a node shared by several organisations | Run each organisation's containers inside its own VM on a shared node; directly on a node dedicated to one organisation. |
-| O9 | iOS simulators: one organisation per Mac, or inside macOS guests | One organisation per Mac for now. Guests would isolate properly but Apple allows two per Mac. |
+| O9 | iOS simulators are shared-host workloads. How are they placed between organisations: one organisation per Mac, or inside macOS guests? | One organisation per Mac for now, for trusted code only. Guests would isolate properly but Apple allows two per Mac. |
 | O10 | API transport and style | HTTP and JSON described by OpenAPI, WebSocket for streams. Revisit only if generated clients prove inadequate. |
 | O11 | Sign-in for people | Local accounts first, then OpenID Connect so an organisation can use its own identity provider. |
 | O12 | Secrets for workloads and pipelines | A secret resource per project, encrypted in the cluster state, injected at start. No external secret manager required. |
 | O13 | Can an operator read an organisation's data? | Not by default. A recorded, visible break-glass grant when needed. |
 | O14 | Pipeline file format | One documented format that the block editor reads and writes without loss. |
+| O15 | Failover mechanics: lease timings, the recovery epoch format, when self-stop is armed, how a stale node rejoins, and what counts as confirmed storage and network exclusion | Settle in phase 1 and prove on real machines with a stateless workload before any stateful failover. Prefer storage exclusion as the authority and treat self-stop as an optimisation. |
 
 ## Decision log
 
