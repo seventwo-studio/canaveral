@@ -6,16 +6,20 @@ mod apply;
 mod authorization;
 mod credentials;
 mod model;
+mod routes;
 mod store;
+mod wire;
 
 pub use apply::{
-    apply, read_view, scan_changes, Reader, ReceiptKey, ReceiptPrincipal, Record, RecordKey,
-    SetupRecord, Transaction,
+    apply, read_view, scan_changes, Maintenance, PruneTarget, Reader, ReceiptKey, ReceiptPrincipal,
+    Record, RecordKey, SetupRecord, Transaction, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 pub use authorization::*;
 pub use credentials::*;
 pub use model::*;
+pub use routes::{HttpRoute, HTTP_ROUTES};
 pub use store::*;
+pub use wire::WatchMessage;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

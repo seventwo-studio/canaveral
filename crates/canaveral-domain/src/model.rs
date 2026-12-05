@@ -185,7 +185,7 @@ pub struct OrganisationMember {
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: Uuid,
-    pub organisation_id: Uuid,
+    pub project: ProjectScope,
     pub name: String,
     pub created_at: Timestamp,
     pub version: Version,
@@ -341,7 +341,7 @@ pub enum Mutation {
         organisation_id: Uuid,
         name: String,
         first_owner_id: Uuid,
-        setup: SetupGrant,
+        setup: Option<SetupGrant>,
     },
     EditOrganisation {
         organisation_id: Uuid,
@@ -397,8 +397,12 @@ pub enum Mutation {
         display_name: String,
     },
     RedeemSetup {
+        account_id: Uuid,
         display_name: String,
         password: PasswordHash,
+    },
+    AcceptSetup {
+        verifier: Verifier,
     },
     SignIn {
         account_id: Uuid,
@@ -481,6 +485,7 @@ errors! {
     UnsupportedMediaType => ("unsupported_media_type", 415, "Unsupported media type"),
     UpgradeRequired => ("upgrade_required", 426, "WebSocket upgrade required"),
     PreconditionRequired => ("precondition_required", 428, "If-Match required"),
+    ReceiptQuotaExceeded => ("receipt_quota_exceeded", 429, "Operation receipt quota reached"),
     RateLimited => ("rate_limited", 429, "Too many sign-in attempts"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),

@@ -15,18 +15,24 @@ fn verifier(kind: CredentialKind) -> Verifier {
         .unwrap()
 }
 
-fn setup(value: u128) -> SetupGrant {
+fn setup(at: Timestamp, value: u128) -> SetupGrant {
     SetupGrant {
         id: id(value),
         verifier: verifier(CredentialKind::Setup),
-        expires_at: AT + 100,
+        expires_at: at + 100,
     }
 }
 
-fn command(actor: Actor, seq: u128, version: Option<u64>, mutation: Mutation) -> Command {
+fn command(
+    at: Timestamp,
+    actor: Actor,
+    seq: u128,
+    version: Option<u64>,
+    mutation: Mutation,
+) -> Command {
     Command::V1(CommandV1 {
         actor,
-        at: AT,
+        at,
         operation: Some(Operation {
             id: id(seq),
             fingerprint: Fingerprint::of(&seq.to_be_bytes()),
@@ -43,25 +49,23 @@ async fn propose(store: &impl Store, command: Command) -> Applied {
 
 async fn send(
     store: &impl Store,
+    at: Timestamp,
     actor: Actor,
     seq: u128,
     version: Option<u64>,
     mutation: Mutation,
 ) -> Applied {
-    propose(store, command(actor, seq, version, mutation)).await
+    propose(store, command(at, actor, seq, version, mutation)).await
 }
 
 async fn read(
     store: &impl Store,
+    at: Timestamp,
     actor: Actor,
     kind: QueryKind,
 ) -> Result<Versioned<View>, ErrorCode> {
     store
-        .read(Query {
-            actor,
-            at: AT,
-            kind,
-        })
+        .read(Query { actor, at, kind })
         .await
         .expect("store read")
 }
@@ -70,24 +74,26 @@ fn read_object(collection: Collection, id: Uuid) -> QueryKind {
     QueryKind::Get(Subject::Object(Object { collection, id }))
 }
 
-async fn sign_in(store: &impl Store, setup: &SetupGrant, seq: u128) -> Actor {
+async fn sign_in(store: &impl Store, at: Timestamp, setup: &SetupGrant, seq: u128) -> Actor {
     let redeem = Mutation::RedeemSetup {
+        account_id: setup.verifier.setup_account_id(),
         display_name: "Test account".to_owned(),
         password: PasswordHash::prepare("fixture password, never used for login").unwrap(),
     };
     let setup_actor = Actor::Setup(setup.verifier);
     assert!(matches!(
-        send(store, setup_actor, seq, None, redeem.clone()).await,
+        send(store, at, setup_actor, seq, None, redeem.clone()).await,
         Applied::Resource(Resource::Account(_))
     ));
     assert_eq!(
-        send(store, setup_actor, seq, None, redeem).await,
+        send(store, at, setup_actor, seq, None, redeem).await,
         Applied::Rejected(ErrorCode::InvalidCredentials)
     );
     let session = verifier(CredentialKind::Session);
     assert!(matches!(
         send(
             store,
+            at,
             Actor::Internal,
             seq + 1,
             None,
@@ -96,7 +102,7 @@ async fn sign_in(store: &impl Store, setup: &SetupGrant, seq: u128) -> Actor {
                 checked_version: 1,
                 session_id: id(seq + 1),
                 verifier: session,
-                expires_at: AT + 200,
+                expires_at: at + 200,
             }
         )
         .await,
@@ -112,12 +118,18 @@ fn project(organisation_id: Uuid) -> ProjectScope {
     }
 }
 
-async fn create_org(store: &impl Store, operator: Actor, seq: u128) -> (Uuid, Actor) {
-    let credentials = setup(seq);
+async fn create_org(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    seq: u128,
+) -> (Uuid, Actor) {
+    let credentials = setup(at, seq);
     let organisation_id = id(seq);
     assert!(matches!(
         send(
             store,
+            at,
             operator,
             seq,
             None,
@@ -125,17 +137,26 @@ async fn create_org(store: &impl Store, operator: Actor, seq: u128) -> (Uuid, Ac
                 organisation_id,
                 name: "Test organisation".to_owned(),
                 first_owner_id: id(1),
-                setup: credentials.clone(),
+                setup: Some(credentials.clone()),
             }
         )
         .await,
         Applied::Resource(Resource::Organisation(_))
     ));
-    (organisation_id, sign_in(store, &credentials, seq + 1).await)
+    (
+        organisation_id,
+        sign_in(store, at, &credentials, seq + 1).await,
+    )
 }
 
-async fn watch(store: &impl Store, actor: Actor, watch: WatchScope, limit: u16) -> (Scope, Cursor) {
-    let point = read(store, actor, QueryKind::WatchCheckpoint(watch))
+async fn watch(
+    store: &impl Store,
+    at: Timestamp,
+    actor: Actor,
+    watch: WatchScope,
+    limit: u16,
+) -> (Scope, Cursor) {
+    let point = read(store, at, actor, QueryKind::WatchCheckpoint(watch))
         .await
         .unwrap();
     let View::WatchCheckpoint(grant) = point.value else {
@@ -144,7 +165,7 @@ async fn watch(store: &impl Store, actor: Actor, watch: WatchScope, limit: u16) 
     (
         Scope {
             actor,
-            at: AT,
+            at,
             watch,
             grant,
             limit,
@@ -162,7 +183,12 @@ async fn get_changes(store: &impl Store, scope: Scope, cursor: Cursor) -> Result
 ///
 /// Call once against an uninitialised store. Panics identify a contract failure.
 pub async fn store_conformance(store: &impl Store) {
-    let bootstrap = setup(1);
+    store_conformance_at(store, AT).await;
+}
+
+/// Run the suite with an explicit initial Unix timestamp.
+pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
+    let bootstrap = setup(at, 1);
     let initialise = Mutation::Initialise {
         installation_id: id(1),
         node_id: id(1),
@@ -178,41 +204,41 @@ pub async fn store_conformance(store: &impl Store) {
             os_version: None,
             virtualisation: None,
             health: None,
-            reported_at: AT,
+            reported_at: at,
         },
         operator_setup: bootstrap.clone(),
     };
     assert_eq!(
-        read(store, Actor::Internal, QueryKind::LocalNode).await,
+        read(store, at, Actor::Internal, QueryKind::LocalNode).await,
         Err(ErrorCode::NotFound)
     );
     let Applied::Resource(Resource::Node(node)) =
-        send(store, Actor::Internal, 1, None, initialise.clone()).await
+        send(store, at, Actor::Internal, 1, None, initialise.clone()).await
     else {
         panic!("initialisation did not return the local node");
     };
     assert_eq!(node.id, id(1));
     assert_eq!(
-        read(store, Actor::Internal, QueryKind::LocalNode)
+        read(store, at, Actor::Internal, QueryKind::LocalNode)
             .await
             .unwrap()
             .value,
         View::Resource(Resource::Node(node))
     );
     assert_eq!(
-        read(store, Actor::Anonymous, QueryKind::LocalNode).await,
+        read(store, at, Actor::Anonymous, QueryKind::LocalNode).await,
         Err(ErrorCode::Unauthenticated)
     );
     assert_eq!(
-        send(store, Actor::Internal, 2, None, initialise).await,
+        send(store, at, Actor::Internal, 2, None, initialise).await,
         Applied::Empty
     );
-    let operator = sign_in(store, &bootstrap, 3).await;
-    let (a, owner_a) = create_org(store, operator, 10).await;
-    let (b, owner_b) = create_org(store, operator, 20).await;
+    let operator = sign_in(store, at, &bootstrap, 3).await;
+    let (a, owner_a) = create_org(store, at, operator, 10).await;
+    let (b, owner_b) = create_org(store, at, operator, 20).await;
     for node in [id(1), id(2)] {
         assert_eq!(
-            read(store, owner_a, read_object(Collection::Nodes, node)).await,
+            read(store, at, owner_a, read_object(Collection::Nodes, node)).await,
             Err(ErrorCode::NotFound)
         );
     }
@@ -223,7 +249,7 @@ pub async fn store_conformance(store: &impl Store) {
     let owners = Collection::ProjectMembers { project: a_project };
     let keys = Collection::ProjectKeys { project: a_project };
     let a_members = Collection::OrganisationMembers { organisation_id: a };
-    let missing = read(store, owner_b, read_object(a_collection, id(51)))
+    let missing = read(store, at, owner_b, read_object(a_collection, id(51)))
         .await
         .unwrap_err();
     let edit = Mutation::EditProject {
@@ -235,19 +261,19 @@ pub async fn store_conformance(store: &impl Store) {
         name: "A project".into(),
         first_owner_id: id(1),
     };
-    let operation = command(owner_a, 100, None, first.clone());
+    let operation = command(at, owner_a, 100, None, first.clone());
     let original = propose(store, operation.clone()).await;
     assert!(matches!(
         original,
         Applied::Resource(Resource::Project(Project { version: 1, .. }))
     ));
     assert_eq!(propose(store, operation.clone()).await, original);
-    let foreign = command(owner_b, 100, None, first.clone());
+    let foreign = command(at, owner_b, 100, None, first.clone());
     assert_eq!(
         propose(store, foreign).await,
         Applied::Rejected(ErrorCode::NotFound)
     );
-    let foreign_error = read(store, owner_b, read_object(a_collection, id(50)))
+    let foreign_error = read(store, at, owner_b, read_object(a_collection, id(50)))
         .await
         .unwrap_err();
     assert_eq!(
@@ -255,7 +281,7 @@ pub async fn store_conformance(store: &impl Store) {
         serde_json::to_vec(&Problem::from(foreign_error)).unwrap()
     );
     assert_eq!(
-        read(store, operator, read_object(a_collection, id(50))).await,
+        read(store, at, operator, read_object(a_collection, id(50))).await,
         Err(ErrorCode::NotFound)
     );
 
@@ -268,10 +294,10 @@ pub async fn store_conformance(store: &impl Store) {
     );
 
     assert_eq!(
-        send(store, owner_a, 101, Some(99), edit.clone()).await,
+        send(store, at, owner_a, 101, Some(99), edit.clone()).await,
         Applied::Rejected(ErrorCode::VersionConflict)
     );
-    let update = send(store, owner_a, 102, Some(1), edit.clone()).await;
+    let update = send(store, at, owner_a, 102, Some(1), edit.clone()).await;
     assert!(matches!(
         update,
         Applied::Resource(Resource::Project(Project { version: 2, .. }))
@@ -280,6 +306,7 @@ pub async fn store_conformance(store: &impl Store) {
     assert!(matches!(
         send(
             store,
+            at,
             owner_b,
             100,
             None,
@@ -293,8 +320,8 @@ pub async fn store_conformance(store: &impl Store) {
         Applied::Resource(Resource::Project(Project { version: 1, .. }))
     ));
     assert!(
-        matches!(read(store, owner_b, read_object(b_collection, id(50))).await,
-        Ok(Versioned { value: View::Resource(Resource::Project(Project { organisation_id, .. })), .. })
+        matches!(read(store, at, owner_b, read_object(b_collection, id(50))).await,
+        Ok(Versioned { value: View::Resource(Resource::Project(Project { project: ProjectScope { organisation_id, .. }, .. })), .. })
         if organisation_id == b)
     );
 
@@ -303,7 +330,7 @@ pub async fn store_conformance(store: &impl Store) {
         after,
         limit,
     };
-    let View::Page(first_page) = read(store, operator, list_orgs(1, None))
+    let View::Page(first_page) = read(store, at, operator, list_orgs(1, None))
         .await
         .unwrap()
         .value
@@ -311,7 +338,7 @@ pub async fn store_conformance(store: &impl Store) {
         panic!("expected page")
     };
     assert_eq!(first_page.next_after, Some(a));
-    let View::Page(second_page) = read(store, operator, list_orgs(1, first_page.next_after))
+    let View::Page(second_page) = read(store, at, operator, list_orgs(1, first_page.next_after))
         .await
         .unwrap()
         .value
@@ -320,7 +347,7 @@ pub async fn store_conformance(store: &impl Store) {
     };
     assert_eq!(second_page.items.len(), 1);
     assert_eq!(second_page.next_after, None);
-    let View::Page(tenant_page) = read(store, owner_a, list_orgs(1, None))
+    let View::Page(tenant_page) = read(store, at, owner_a, list_orgs(1, None))
         .await
         .unwrap()
         .value
@@ -332,6 +359,7 @@ pub async fn store_conformance(store: &impl Store) {
 
     let (scope_a, cursor_a) = watch(
         store,
+        at,
         owner_a,
         WatchScope::Project { project: a_project },
         1,
@@ -339,6 +367,7 @@ pub async fn store_conformance(store: &impl Store) {
     .await;
     let (scope_b, cursor_b) = watch(
         store,
+        at,
         owner_b,
         WatchScope::Project { project: b_project },
         1,
@@ -353,23 +382,25 @@ pub async fn store_conformance(store: &impl Store) {
         verifier: key_verifier,
     };
     assert!(matches!(
-        send(store, owner_a, 103, None, key_put.clone()).await,
+        send(store, at, owner_a, 103, None, key_put.clone()).await,
         Applied::Resource(Resource::ProjectKey(_))
     ));
     assert!(matches!(
-        send(store, owner_a, 104, Some(2), edit).await,
+        send(store, at, owner_a, 104, Some(2), edit).await,
         Applied::Resource(Resource::Project(_))
     ));
     let project_key = Actor::ProjectKey(key_verifier);
-    assert!(read(store, project_key, read_object(a_collection, id(50)))
-        .await
-        .is_ok());
+    assert!(
+        read(store, at, project_key, read_object(a_collection, id(50)))
+            .await
+            .is_ok()
+    );
     assert_eq!(
-        read(store, project_key, read_object(b_collection, id(50))).await,
+        read(store, at, project_key, read_object(b_collection, id(50))).await,
         Err(ErrorCode::NotFound)
     );
     assert_eq!(
-        read(store, project_key, read_object(keys, id(1))).await,
+        read(store, at, project_key, read_object(keys, id(1))).await,
         Err(ErrorCode::NotFound)
     );
 
@@ -415,25 +446,33 @@ pub async fn store_conformance(store: &impl Store) {
         object: Object { collection, id },
     };
     assert_eq!(
-        send(store, owner_a, 105, Some(3), delete(a_collection, id(50))).await,
+        send(
+            store,
+            at,
+            owner_a,
+            105,
+            Some(3),
+            delete(a_collection, id(50))
+        )
+        .await,
         Applied::Rejected(ErrorCode::ParentNotEmpty)
     );
     assert_eq!(
-        send(store, owner_a, 106, Some(1), delete(owners, id(1))).await,
+        send(store, at, owner_a, 106, Some(1), delete(owners, id(1))).await,
         Applied::Rejected(ErrorCode::LastOwner)
     );
     assert_eq!(
-        send(store, owner_a, 107, Some(2), delete(a_members, id(1))).await,
+        send(store, at, owner_a, 107, Some(2), delete(a_members, id(1))).await,
         Applied::Rejected(ErrorCode::LastOwner)
     );
 
-    let (key_scope, key_cursor) = watch(store, project_key, scope_a.watch, 1).await;
+    let (key_scope, key_cursor) = watch(store, at, project_key, scope_a.watch, 1).await;
     assert_eq!(
-        send(store, owner_a, 108, Some(1), delete(keys, id(1))).await,
+        send(store, at, owner_a, 108, Some(1), delete(keys, id(1))).await,
         Applied::Empty
     );
     assert_eq!(
-        send(store, owner_a, 108, Some(1), delete(keys, id(1))).await,
+        send(store, at, owner_a, 108, Some(1), delete(keys, id(1))).await,
         Applied::Empty
     );
     assert_eq!(
@@ -441,7 +480,7 @@ pub async fn store_conformance(store: &impl Store) {
         Err(ErrorCode::Unauthenticated)
     );
     assert_eq!(
-        send(store, owner_a, 109, None, key_put).await,
+        send(store, at, owner_a, 109, None, key_put).await,
         Applied::Rejected(ErrorCode::AlreadyExists)
     );
     let deleted = get_changes(store, scope_a, next.cursor).await.unwrap();
@@ -452,21 +491,30 @@ pub async fn store_conformance(store: &impl Store) {
 
     let (org_scope, org_cursor) = watch(
         store,
+        at,
         owner_a,
         WatchScope::Organisation { organisation_id: a },
         20,
     )
     .await;
     assert_eq!(
-        send(store, owner_a, 110, Some(3), delete(a_collection, id(50))).await,
+        send(
+            store,
+            at,
+            owner_a,
+            110,
+            Some(3),
+            delete(a_collection, id(50))
+        )
+        .await,
         Applied::Empty
     );
     assert_eq!(
-        send(store, owner_a, 111, None, first).await,
+        send(store, at, owner_a, 111, None, first).await,
         Applied::Rejected(ErrorCode::AlreadyExists)
     );
     assert_eq!(
-        read(store, owner_a, read_object(a_collection, id(50))).await,
+        read(store, at, owner_a, read_object(a_collection, id(50))).await,
         Err(ErrorCode::NotFound)
     );
     assert_eq!(
@@ -474,10 +522,11 @@ pub async fn store_conformance(store: &impl Store) {
         Err(ErrorCode::Forbidden)
     );
 
-    let peer_setup = setup(120);
+    let peer_setup = setup(at, 120);
     assert!(matches!(
         send(
             store,
+            at,
             owner_a,
             120,
             None,
@@ -491,7 +540,7 @@ pub async fn store_conformance(store: &impl Store) {
         .await,
         Applied::Resource(Resource::OrganisationMember(_))
     ));
-    let peer = sign_in(store, &peer_setup, 121).await;
+    let peer = sign_in(store, at, &peer_setup, 121).await;
     let shared_project = Mutation::CreateProject {
         project: ProjectScope {
             organisation_id: a,
@@ -501,16 +550,17 @@ pub async fn store_conformance(store: &impl Store) {
         first_owner_id: id(1),
     };
     assert!(matches!(
-        send(store, owner_a, 123, None, shared_project.clone()).await,
+        send(store, at, owner_a, 123, None, shared_project.clone()).await,
         Applied::Resource(Resource::Project(_))
     ));
     assert_eq!(
-        send(store, peer, 123, None, shared_project.clone()).await,
+        send(store, at, peer, 123, None, shared_project.clone()).await,
         Applied::Rejected(ErrorCode::AlreadyExists)
     );
 
     let (active_scope, active_cursor) = watch(
         store,
+        at,
         owner_a,
         WatchScope::Organisation { organisation_id: a },
         20,
@@ -520,16 +570,22 @@ pub async fn store_conformance(store: &impl Store) {
         (124, OrganisationState::Disabled),
         (125, OrganisationState::Active),
     ] {
-        let View::Resource(org) = read(store, operator, read_object(Collection::Organisations, a))
-            .await
-            .unwrap()
-            .value
+        let View::Resource(org) = read(
+            store,
+            at,
+            operator,
+            read_object(Collection::Organisations, a),
+        )
+        .await
+        .unwrap()
+        .value
         else {
             panic!("expected organisation")
         };
         assert!(matches!(
             send(
                 store,
+                at,
                 operator,
                 seq,
                 Some(org.version()),
@@ -543,7 +599,7 @@ pub async fn store_conformance(store: &impl Store) {
         ));
         if state == OrganisationState::Disabled {
             assert_eq!(
-                send(store, owner_a, 123, None, shared_project.clone()).await,
+                send(store, at, owner_a, 123, None, shared_project.clone()).await,
                 Applied::Rejected(ErrorCode::NotFound)
             );
         }
@@ -552,9 +608,47 @@ pub async fn store_conformance(store: &impl Store) {
         get_changes(store, active_scope, active_cursor).await,
         Err(ErrorCode::Forbidden)
     );
+    let active_org = read(
+        store,
+        at,
+        operator,
+        read_object(Collection::Organisations, a),
+    )
+    .await
+    .unwrap();
+    let View::Resource(active_resource) = active_org.value else {
+        panic!("expected organisation")
+    };
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            126,
+            Some(active_resource.version()),
+            Mutation::EditOrganisation {
+                organisation_id: a,
+                state: OrganisationState::Active,
+            }
+        )
+        .await,
+        Applied::Resource(active_resource)
+    );
+    assert_eq!(
+        read(
+            store,
+            at,
+            operator,
+            read_object(Collection::Organisations, a)
+        )
+        .await
+        .unwrap()
+        .cursor,
+        active_org.cursor
+    );
 
     assert_eq!(
-        send(store, owner_b, 112, None, Mutation::SignOut).await,
+        send(store, at, owner_b, 112, None, Mutation::SignOut).await,
         Applied::Empty
     );
     assert_eq!(
@@ -564,6 +658,7 @@ pub async fn store_conformance(store: &impl Store) {
     assert_eq!(
         send(
             store,
+            at,
             owner_b,
             100,
             None,
@@ -576,6 +671,465 @@ pub async fn store_conformance(store: &impl Store) {
         .await,
         Applied::Rejected(ErrorCode::Unauthenticated)
     );
+    verify_retention(store, at, operator).await;
+    verify_scoped_memberships(store, at, operator, a, owner_a, peer).await;
+}
+
+async fn verify_scoped_memberships(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    org: Uuid,
+    owner: Actor,
+    peer: Actor,
+) {
+    let second = id(8000);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            operator,
+            8000,
+            None,
+            Mutation::CreateOrganisation {
+                organisation_id: second,
+                name: "Operator's organisation".into(),
+                first_owner_id: id(1),
+                setup: None,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Organisation(_))
+    ));
+    let invitation = setup(at, 8001);
+    let open = Mutation::CreateOrganisationMember {
+        organisation_id: org,
+        member_id: id(3),
+        role: OrganisationRole::Member,
+        setup: invitation.clone(),
+    };
+    assert!(matches!(
+        send(store, at, owner, 8001, None, open).await,
+        Applied::Resource(Resource::OrganisationMember(_))
+    ));
+    let accept = Mutation::AcceptSetup {
+        verifier: invitation.verifier,
+    };
+    assert!(matches!(
+        send(store, at, operator, 8002, None, accept.clone()).await,
+        Applied::Resource(Resource::Account(_))
+    ));
+    assert_eq!(
+        send(store, at, peer, 8003, None, accept).await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    let View::Me(me) = read(store, at, operator, QueryKind::Me)
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected me")
+    };
+    assert!(me.account.operator);
+    assert_eq!(me.memberships.len(), 2);
+
+    let (a_scope, a_cursor) = watch(
+        store,
+        at,
+        operator,
+        WatchScope::Organisation {
+            organisation_id: org,
+        },
+        200,
+    )
+    .await;
+    let (b_scope, b_cursor) = watch(
+        store,
+        at,
+        operator,
+        WatchScope::Organisation {
+            organisation_id: second,
+        },
+        200,
+    )
+    .await;
+    let (owner_scope, owner_cursor) = watch(
+        store,
+        at,
+        owner,
+        WatchScope::Organisation {
+            organisation_id: org,
+        },
+        200,
+    )
+    .await;
+    assert_eq!(
+        send(
+            store,
+            at,
+            owner,
+            8004,
+            Some(2),
+            Mutation::Delete {
+                object: Object {
+                    collection: Collection::OrganisationMembers {
+                        organisation_id: org
+                    },
+                    id: id(3)
+                },
+            }
+        )
+        .await,
+        Applied::Empty
+    );
+    assert_eq!(
+        get_changes(store, a_scope, a_cursor).await,
+        Err(ErrorCode::Forbidden)
+    );
+
+    // Operate under two receipt principals to exercise three pages while staying
+    // inside quota. Keep the unrelated stream open across the full change scan.
+    const PROJECTS: u128 = 451;
+    for offset in 0..PROJECTS {
+        let project = ProjectScope {
+            organisation_id: org,
+            project_id: id(9000 + offset),
+        };
+        let actor = if offset % 2 == 0 { owner } else { peer };
+        assert!(matches!(
+            send(
+                store,
+                at,
+                actor,
+                9000 + offset,
+                None,
+                Mutation::CreateProject {
+                    project,
+                    name: "Paging project".into(),
+                    first_owner_id: id(1),
+                }
+            )
+            .await,
+            Applied::Resource(Resource::Project(_))
+        ));
+    }
+    let invisible = get_changes(store, b_scope, b_cursor).await.unwrap();
+    assert!(invisible.records.is_empty() && invisible.cursor > b_cursor);
+    assert_eq!(
+        get_changes(store, owner_scope, owner_cursor)
+            .await
+            .unwrap()
+            .records
+            .len(),
+        200
+    );
+
+    let projects = Collection::Projects {
+        organisation_id: org,
+    };
+    let mut after = None;
+    let mut count = 0;
+    for _ in 0..3 {
+        let View::Page(page) = read(
+            store,
+            at,
+            owner,
+            QueryKind::List {
+                collection: projects,
+                after,
+                limit: MAX_PAGE_SIZE,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        else {
+            panic!("expected page")
+        };
+        count += page.items.len();
+        after = page.next_after;
+    }
+    assert_eq!(count as u128, PROJECTS + 1);
+    assert_eq!(after, None);
+
+    let expired = setup(at, 8100);
+    let member = Object {
+        collection: Collection::OrganisationMembers {
+            organisation_id: org,
+        },
+        id: id(4),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            8100,
+            None,
+            Mutation::CreateOrganisationMember {
+                organisation_id: org,
+                member_id: member.id,
+                role: OrganisationRole::Member,
+                setup: expired.clone(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::OrganisationMember(_))
+    ));
+    assert_eq!(
+        send(
+            store,
+            at,
+            owner,
+            8101,
+            Some(1),
+            Mutation::Delete { object: member }
+        )
+        .await,
+        Applied::Empty
+    );
+
+    // Duplicating an audit ID fails after both the organisation and member
+    // writes have been planned. Neither business rows nor events may escape.
+    let before = read(store, at, operator, QueryKind::Get(Subject::Installation))
+        .await
+        .unwrap()
+        .cursor;
+    let failed = id(8102);
+    let used_in_second = setup(at, 8102);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            operator,
+            8102,
+            None,
+            Mutation::CreateOrganisationMember {
+                organisation_id: second,
+                member_id: id(2),
+                role: OrganisationRole::Member,
+                setup: used_in_second.clone(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::OrganisationMember(_))
+    ));
+    let after_valid = read(store, at, operator, QueryKind::Get(Subject::Installation))
+        .await
+        .unwrap()
+        .cursor;
+    assert!(after_valid > before);
+    let duplicate = SetupGrant {
+        id: used_in_second.id,
+        ..setup(at, 8103)
+    };
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            8103,
+            None,
+            Mutation::CreateOrganisationMember {
+                organisation_id: second,
+                member_id: failed,
+                role: OrganisationRole::Member,
+                setup: duplicate,
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::AlreadyExists)
+    );
+    assert_eq!(
+        read(
+            store,
+            at,
+            operator,
+            read_object(
+                Collection::OrganisationMembers {
+                    organisation_id: second
+                },
+                failed
+            )
+        )
+        .await,
+        Err(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        read(store, at, operator, QueryKind::Get(Subject::Installation))
+            .await
+            .unwrap()
+            .cursor,
+        after_valid
+    );
+
+    assert_eq!(
+        send(
+            store,
+            at + 100,
+            operator,
+            8104,
+            None,
+            Mutation::AcceptSetup {
+                verifier: used_in_second.verifier
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(
+        read(store, at + 200, operator, QueryKind::Me).await,
+        Err(ErrorCode::Unauthenticated)
+    );
+
+    // A fresh account starts with zero account-scoped receipts.
+    let quota_setup = SetupGrant {
+        expires_at: at + 300,
+        ..setup(at, 8200)
+    };
+    assert!(matches!(
+        send(
+            store,
+            at + 100,
+            operator,
+            8200,
+            None,
+            Mutation::CreateOrganisationMember {
+                organisation_id: second,
+                member_id: id(3),
+                role: OrganisationRole::Member,
+                setup: quota_setup.clone(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::OrganisationMember(_))
+    ));
+    let quota_actor = sign_in(store, at + 100, &quota_setup, 8201).await;
+    let rejected = Mutation::EditMe {
+        display_name: String::new(),
+    };
+    for seq in 10_000..10_000 + u128::from(RECEIPT_QUOTA) {
+        assert_eq!(
+            send(store, at + 100, quota_actor, seq, Some(1), rejected.clone()).await,
+            Applied::Rejected(ErrorCode::InvalidRequest)
+        );
+    }
+    assert_eq!(
+        send(
+            store,
+            at + 100,
+            quota_actor,
+            11_000,
+            Some(1),
+            rejected.clone()
+        )
+        .await,
+        Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
+    );
+    assert_eq!(
+        send(store, at + 100, quota_actor, 10_000, Some(1), rejected).await,
+        Applied::Rejected(ErrorCode::InvalidRequest)
+    );
+    // Advance committed command time beyond the replay window. Repeating a
+    // quiet internal command drains the queue in bounded maintenance batches.
+    let later = at + 100 + RECEIPT_REPLAY_WINDOW;
+    let View::Resource(Resource::Node(node)) =
+        read(store, at, Actor::Internal, QueryKind::LocalNode)
+            .await
+            .unwrap()
+            .value
+    else {
+        panic!("expected local node")
+    };
+    for _ in 0..64 {
+        assert_eq!(
+            send(
+                store,
+                later,
+                Actor::Internal,
+                1,
+                None,
+                Mutation::ReportInventory {
+                    node_id: node.id,
+                    inventory: node.inventory.clone(),
+                }
+            )
+            .await,
+            Applied::Empty
+        );
+    }
+    let fresh_verifier = verifier(CredentialKind::Session);
+    assert!(matches!(
+        send(
+            store,
+            later,
+            Actor::Internal,
+            8202,
+            None,
+            Mutation::SignIn {
+                account_id: quota_setup.verifier.setup_account_id(),
+                checked_version: 1,
+                session_id: id(8202),
+                verifier: fresh_verifier,
+                expires_at: later + 100,
+            }
+        )
+        .await,
+        Applied::Session(_)
+    ));
+    assert!(matches!(
+        send(
+            store,
+            later,
+            Actor::Session(fresh_verifier),
+            10_000,
+            Some(1),
+            Mutation::EditMe {
+                display_name: "New intent after pruning".into(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Account(_))
+    ));
+}
+
+async fn verify_retention(store: &impl Store, at: Timestamp, operator: Actor) {
+    let View::Resource(Resource::Node(node)) =
+        read(store, at, Actor::Internal, QueryKind::LocalNode)
+            .await
+            .unwrap()
+            .value
+    else {
+        panic!("expected local node")
+    };
+    let (scope, before) = watch(store, at, operator, WatchScope::Installation, 1).await;
+    for step in 1..=PHASE_ZERO_CHANGE_RETENTION as u64 {
+        assert!(matches!(
+            send(
+                store,
+                at,
+                Actor::Internal,
+                u128::from(step),
+                None,
+                Mutation::ReportInventory {
+                    node_id: node.id,
+                    inventory: NodeInventory {
+                        reported_at: node.inventory.reported_at + step,
+                        ..node.inventory.clone()
+                    },
+                }
+            )
+            .await,
+            Applied::Resource(Resource::Node(_))
+        ));
+    }
+    assert_eq!(
+        get_changes(store, scope, Cursor(before.0 - 1)).await,
+        Err(ErrorCode::CursorExpired)
+    );
+    let batch = get_changes(store, scope, before).await.unwrap();
+    assert_eq!(batch.cursor, Cursor(before.0 + 1));
+    assert!(batch.more);
 }
 
 #[cfg(test)]
@@ -611,65 +1165,5 @@ mod tests {
     #[test]
     fn memory_store_conforms() {
         block_on(store_conformance(&MemoryStore::default()));
-    }
-
-    #[test]
-    fn retained_cursor_floor_is_exclusive() {
-        let store = MemoryStore::default();
-        block_on(async {
-            let bootstrap = setup(1);
-            let inventory = NodeInventory {
-                platform: HostPlatform::Linux,
-                architecture: "aarch64".into(),
-                logical_cpus: 1,
-                memory_bytes: 4096,
-                disk: None,
-                os_name: None,
-                os_version: None,
-                virtualisation: None,
-                health: None,
-                reported_at: AT,
-            };
-            assert!(matches!(
-                send(
-                    &store,
-                    Actor::Internal,
-                    1,
-                    None,
-                    Mutation::Initialise {
-                        installation_id: id(1),
-                        node_id: id(1),
-                        installation_name: "Test installation".into(),
-                        node_name: "Test node".into(),
-                        inventory: inventory.clone(),
-                        operator_setup: bootstrap.clone(),
-                    }
-                )
-                .await,
-                Applied::Resource(Resource::Node(_))
-            ));
-            let operator = sign_in(&store, &bootstrap, 3).await;
-            for step in 1..=PHASE_ZERO_CHANGE_RETENTION as u64 {
-                let report = Mutation::ReportInventory {
-                    node_id: id(1),
-                    inventory: NodeInventory {
-                        reported_at: AT + step,
-                        ..inventory.clone()
-                    },
-                };
-                assert!(matches!(
-                    send(&store, Actor::Internal, u128::from(step), None, report).await,
-                    Applied::Resource(Resource::Node(_))
-                ));
-            }
-            let (scope, _) = watch(&store, operator, WatchScope::Installation, 1).await;
-            assert_eq!(
-                get_changes(&store, scope, Cursor(1)).await,
-                Err(ErrorCode::CursorExpired)
-            );
-            let batch = get_changes(&store, scope, Cursor(2)).await.unwrap();
-            assert_eq!(batch.cursor, Cursor(3));
-            assert!(batch.more);
-        });
     }
 }

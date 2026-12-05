@@ -106,7 +106,16 @@ fn samples() -> Golden {
                 organisation_id: id,
                 name: name.clone(),
                 first_owner_id: id,
-                setup: setup.clone(),
+                setup: Some(setup.clone()),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::CreateOrganisation {
+                organisation_id: id,
+                name: name.clone(),
+                first_owner_id: id,
+                setup: None,
             },
         ),
         (
@@ -193,10 +202,12 @@ fn samples() -> Golden {
         (
             Actor::Setup(verifier),
             Mutation::RedeemSetup {
+                account_id: id,
                 display_name: name.clone(),
                 password,
             },
         ),
+        (Actor::Session(verifier), Mutation::AcceptSetup { verifier }),
         (
             Actor::Internal,
             Mutation::SignIn {
@@ -258,7 +269,7 @@ fn samples() -> Golden {
         }),
         Resource::Project(Project {
             id,
-            organisation_id: id,
+            project,
             name: name.clone(),
             created_at: at,
             version,
