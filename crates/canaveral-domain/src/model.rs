@@ -486,7 +486,7 @@ errors! {
     UpgradeRequired => ("upgrade_required", 426, "WebSocket upgrade required"),
     PreconditionRequired => ("precondition_required", 428, "If-Match required"),
     ReceiptQuotaExceeded => ("receipt_quota_exceeded", 429, "Operation receipt quota reached"),
-    RateLimited => ("rate_limited", 429, "Too many sign-in attempts"),
+    RateLimited => ("rate_limited", 429, "Too many requests"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

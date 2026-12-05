@@ -58,11 +58,38 @@ the first page's checkpoint after loading multiple pages so changes during
 pagination can be applied. Use each event's resource version to discard older
 state already represented by a page or a later event.
 
+Every listed resource that accepts a conditional edit or deletion includes
+its version in the list item. Use that version in the quoted `If-Match` header.
+Organisation list items include `version` alongside the six visible fields.
+The same stored version supplies the ETag and watch metadata. It advances
+only when a visible field changes. Redeeming or replacing an invitation,
+editing a member role or changing a project key does not advance it.
+
+GET /projects/{projectId}/grant-candidates requires an `organisationId` query
+parameter because project IDs are scoped to their organisation. A project
+owner or organisation owner can page through active organisation memberships.
+Each item contains only `membershipId` and `displayName`. The response has
+`items` and `nextCursor`. Grant candidates are read from the current snapshot,
+and clients refresh the list when needed. Missing projects, foreign projects
+and denied access have byte-identical 404 bodies.
+
 The watch endpoint uses subprotocol `canaveral.watch.v1`. The client chooses
 installation, organisation or project scope. The server sends JSON text
 upserts, deletes, checkpoints and problems. Upserts carry the resource's
-version, and a delete carries the next version. On expiry, list again and
-resume from a fresh checkpoint. The daemon checks access during each change
+version, and a delete carries the next version. The daemon completes a
+well-formed upgrade that offers the subprotocol and passes the Origin, Host
+and connection limit checks. It reports refusals with exactly one problem
+frame followed by a close frame.
+
+| Close code | Meaning | Client handling |
+| --- | --- | --- |
+| 4401 | No valid session or credential at upgrade. | Reauthenticate before retrying. |
+| 4403 | The requested scope is missing or foreign, or access is denied or lost. The problem frame body is byte-identical for missing and foreign scopes. | Stop the stream. |
+| 4409 | The watch cursor expired. This is the only watch cursor expiry signal. | Relist and resume from the first page's `watchCursor`. |
+| 1013 | The store is unavailable. | Retry with backoff. |
+
+Problem frames never reset client backoff. An invalid upgrade or failed
+handshake check receives an ordinary HTTP error. The daemon checks access during each change
 poll, including empty polls, and closes the stream when access expires or its
 relevant grant changes. Membership removal invalidates only that organisation's
 streams for that account. The installation stream and streams in other
@@ -218,4 +245,7 @@ installer are separate implementation slices. This contract does not establish
 a native installation or a working network service. Project secrets and their
 encryption key, OpenID Connect, broader invitations, durable watch replay,
 break-glass, clustering and compaction, MCP, automatic updates and Windows
-hosting are deferred.
+hosting are deferred. Until there is an account-scoped watch for a person's
+membership changes, clients poll GET /me. Until installation health is an API
+resource, clients derive it from node reports and apply a staleness rule to
+`reportedAt` before using a report as evidence of current health.

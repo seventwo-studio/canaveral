@@ -19,7 +19,7 @@ pub use credentials::*;
 pub use model::*;
 pub use routes::{HttpRoute, HTTP_ROUTES};
 pub use store::*;
-pub use wire::WatchMessage;
+pub use wire::{WatchMessage, WatchRefusal};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

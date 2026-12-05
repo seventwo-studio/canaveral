@@ -91,6 +91,11 @@ pub enum QueryKind {
         after: Option<Uuid>,
         limit: u16,
     },
+    GrantCandidates {
+        project: ProjectScope,
+        after: Option<Uuid>,
+        limit: u16,
+    },
     Me,
     /// Phase 0 has exactly one local node. Only internal actors may query it.
     LocalNode,
@@ -112,6 +117,19 @@ pub struct Page {
     pub watch: Option<(WatchScope, WatchGrant)>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantCandidate {
+    pub membership_id: Uuid,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrantCandidatePage {
+    pub items: Vec<GrantCandidate>,
+    pub next_after: Option<Uuid>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
     Resource(Resource),
@@ -121,6 +139,7 @@ pub enum View {
         setup_active: bool,
     },
     Page(Page),
+    GrantCandidates(GrantCandidatePage),
     Login {
         account_id: Uuid,
         version: u64,
@@ -178,7 +197,7 @@ pub struct MemoryStore {
     state: Mutex<MemoryTransaction>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct MemoryTransaction {
     rows: BTreeMap<RecordKey, Record>,
     changes: VecDeque<ChangeRecord>,
@@ -251,7 +270,10 @@ impl crate::Transaction for MemoryTransaction {
 impl Store for MemoryStore {
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
         let mut tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
-        apply(&mut *tx, command)
+        let mut candidate = tx.clone();
+        let outcome = apply(&mut candidate, command)?;
+        *tx = candidate;
+        Ok(outcome)
     }
 
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
@@ -262,5 +284,80 @@ impl Store for MemoryStore {
     async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
         let tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
         scan_changes(&*tx, scope, cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CommandV1, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
+    };
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn memory_proposal_rolls_back_after_writes() {
+        // Initialisation writes the resources and their changes before it
+        // schedules setup pruning. Force that final step to fail.
+        let mut initial = MemoryTransaction::default();
+        initial.rows.insert(
+            RecordKey::Maintenance,
+            Record::Maintenance(Maintenance {
+                at: 1,
+                head: u64::MAX,
+                tail: u64::MAX,
+            }),
+        );
+        let store = MemoryStore {
+            state: Mutex::new(initial.clone()),
+        };
+        let kind = CredentialKind::Setup;
+        let verifier = kind.verifier(&kind.generate().unwrap()).unwrap();
+        let command = Command::V1(CommandV1 {
+            actor: Actor::Internal,
+            at: 2,
+            operation: None,
+            if_match: None,
+            mutation: Mutation::Initialise {
+                installation_id: Uuid::from_u128(1),
+                node_id: Uuid::from_u128(2),
+                installation_name: "Test installation".into(),
+                node_name: "Test node".into(),
+                inventory: NodeInventory {
+                    platform: HostPlatform::Linux,
+                    architecture: "aarch64".into(),
+                    logical_cpus: 1,
+                    memory_bytes: 4096,
+                    reported_at: 2,
+                    disk: None,
+                    os_name: None,
+                    os_version: None,
+                    virtualisation: None,
+                    health: None,
+                },
+                operator_setup: SetupGrant {
+                    id: Uuid::from_u128(3),
+                    verifier,
+                    expires_at: 10,
+                },
+            },
+        });
+        let mut unprotected = initial.clone();
+        assert_eq!(
+            apply(&mut unprotected, command.clone()),
+            Err(StoreError::Corrupt)
+        );
+        assert_ne!(unprotected.rows, initial.rows);
+        assert_ne!(unprotected.changes, initial.changes);
+        assert_ne!(unprotected.cursor, initial.cursor);
+
+        let mut proposal = std::pin::pin!(store.propose(command));
+        assert_eq!(
+            proposal
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(StoreError::Corrupt))
+        );
+        assert_eq!(*store.state.lock().unwrap(), initial);
     }
 }
