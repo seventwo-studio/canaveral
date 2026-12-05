@@ -1,0 +1,576 @@
+use reqwest::{Client, Method};
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        process::ExitStatusExt,
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
+    time::timeout,
+};
+use uuid::Uuid;
+
+const BIN: &str = env!("CARGO_BIN_EXE_canaverald");
+const PASSWORD: &str = "local durable fixture password";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+struct WorkingDirectory {
+    root: tempfile::TempDir,
+    config: PathBuf,
+    password: PathBuf,
+    session: PathBuf,
+}
+
+impl WorkingDirectory {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.json");
+        std::fs::write(&config, b"{}").unwrap();
+        let password = root.path().join("password");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&password)
+            .unwrap()
+            .write_all(PASSWORD.as_bytes())
+            .unwrap();
+        let session = root.path().join("session.json");
+        Self {
+            root,
+            config,
+            password,
+            session,
+        }
+    }
+
+    async fn local_status(&self) -> Value {
+        let output = Command::new(BIN)
+            .args([
+                "--output", "json", "status", "--local", "--system", "--config",
+            ])
+            .arg(&self.config)
+            .arg("--state-dir")
+            .arg(self.path().join("state"))
+            .arg("--runtime-dir")
+            .arg(self.path().join("run"))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn path(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+struct Daemon {
+    process: Child,
+    address: SocketAddr,
+    stdout: Lines<BufReader<ChildStdout>>,
+    logs: tokio::task::JoinHandle<()>,
+}
+
+impl Daemon {
+    fn command(work: &WorkingDirectory, port: u16) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .args([
+                "--output",
+                "json",
+                "serve",
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--config",
+            ])
+            .arg(&work.config)
+            .arg("--state-dir")
+            .arg(work.path().join("state"))
+            .arg("--runtime-dir")
+            .arg(work.path().join("run"))
+            .args(["--control", "true", "--host", "false"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn start(work: &WorkingDirectory, port: u16) -> Self {
+        let process = Self::command(work, port).spawn().unwrap();
+        Self::from_child(process).await
+    }
+
+    async fn from_child(mut process: Child) -> Self {
+        let mut messages = BufReader::new(process.stderr.take().unwrap()).lines();
+        let address = timeout(TIMEOUT, async {
+            while let Some(line) = messages.next_line().await.unwrap() {
+                let Ok(log) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if log["fields"]["message"] == "control role listening" {
+                    let address: SocketAddr =
+                        log["fields"]["address"].as_str().unwrap().parse().unwrap();
+                    assert!(address.ip().is_loopback());
+                    return address;
+                }
+            }
+            panic!("daemon exited before starting its listener");
+        })
+        .await
+        .expect("daemon startup timed out");
+        let logs =
+            tokio::spawn(async move { while matches!(messages.next_line().await, Ok(Some(_))) {} });
+        let stdout = BufReader::new(process.stdout.take().unwrap()).lines();
+        Self {
+            process,
+            address,
+            stdout,
+            logs,
+        }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    async fn setup_path(&mut self) -> PathBuf {
+        let line = timeout(TIMEOUT, self.stdout.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let path = PathBuf::from(value["setupCredentialFile"].as_str().unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        path
+    }
+
+    async fn login(&mut self, work: &WorkingDirectory) {
+        let setup = self.setup_path().await;
+        let redeemed = self
+            .cli(
+                work,
+                &[
+                    "setup",
+                    "--credential-file",
+                    setup.to_str().unwrap(),
+                    "--password-file",
+                    work.password.to_str().unwrap(),
+                    "--display-name",
+                    "Local operator",
+                ],
+            )
+            .await;
+        self.cli(
+            work,
+            &[
+                "login",
+                redeemed["id"].as_str().unwrap(),
+                "--password-file",
+                work.password.to_str().unwrap(),
+            ],
+        )
+        .await;
+    }
+
+    async fn cli(&self, work: &WorkingDirectory, args: &[&str]) -> Value {
+        let output = timeout(
+            TIMEOUT,
+            Command::new(BIN)
+                .args([
+                    "--output",
+                    "json",
+                    "--api",
+                    &self.origin(),
+                    "--session-file",
+                ])
+                .arg(&work.session)
+                .args(args)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "CLI command {} failed with {}",
+            args[0],
+            output.status
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    async fn kill(&mut self) {
+        self.process.start_kill().unwrap();
+        let status = timeout(TIMEOUT, self.process.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    async fn stop(mut self, signal: &str) {
+        let pid = self.process.id().unwrap().to_string();
+        let status = Command::new("/bin/kill")
+            .args([signal, &pid])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert!(timeout(TIMEOUT, self.process.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+        assert!(
+            self.stdout.next_line().await.unwrap().is_none(),
+            "setup was published on restart"
+        );
+        self.logs.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acknowledged_cli_writes_survive_sigkill() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    daemon.login(&work).await;
+    let first = daemon.cli(&work, &["status"]).await;
+    assert!(
+        first["diagnostics"]["store"]["schemaVersion"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(first["diagnostics"]["store"]["sizeBytes"].as_u64().unwrap() > 0);
+    assert!(first["diagnostics"]["store"]["lastApplied"].is_u64());
+    assert_eq!(first["diagnostics"]["roles"], json!(["control"]));
+    let marker_path = work.path().join("state/identity.json");
+    let marker = std::fs::read(&marker_path).unwrap();
+    let identity: Value = serde_json::from_slice(&marker).unwrap();
+    assert_eq!(identity["installationId"], first["installation"]["id"]);
+    assert_eq!(identity["nodeId"], first["diagnostics"]["nodeId"]);
+    assert_eq!(
+        std::fs::metadata(marker_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let local = timeout(TIMEOUT, async {
+        loop {
+            let status = work.local_status().await;
+            if status["raftRunning"] == true {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("running daemon did not report store health");
+    assert_eq!(local["storePresent"], true);
+    assert_eq!(local["formatVersion"], 2);
+    assert_eq!(local["daemonRunning"], true);
+    assert!(local["lastApplied"].is_u64());
+    assert!(local["sizeBytes"].as_u64().unwrap() > 0);
+
+    let organisation = daemon
+        .cli(
+            &work,
+            &["org", "create", "Test organisation", "--self-owner"],
+        )
+        .await;
+    let org = organisation["organisation"]["id"].as_str().unwrap();
+    let member = organisation["firstOwnerId"].as_str().unwrap();
+    let project = daemon
+        .cli(
+            &work,
+            &["project", "--organisation", org, "create", "Test project"],
+        )
+        .await;
+    let project_id = project["project"]["projectId"].as_str().unwrap();
+    assert_eq!(project["project"]["organisationId"], org);
+    let key = daemon
+        .cli(
+            &work,
+            &[
+                "key",
+                "--organisation",
+                org,
+                "--project",
+                project_id,
+                "create",
+                "Test key",
+                "--project-read",
+            ],
+        )
+        .await;
+    let key_id = key["key"]["id"].as_str().unwrap();
+    let port = daemon.address.port();
+    let setup_files = std::fs::read_dir(work.path().join("run")).unwrap().count();
+    daemon.kill().await;
+    daemon.logs.await.unwrap();
+    let local = work.local_status().await;
+    assert_eq!(local["daemonRunning"], false);
+    assert!(local["raftRunning"].is_null());
+
+    let daemon = Daemon::start(&work, port).await;
+    let status = daemon.cli(&work, &["status"]).await;
+    assert_eq!(first["installation"], status["installation"]);
+    assert_eq!(
+        first["diagnostics"]["nodeId"],
+        status["diagnostics"]["nodeId"]
+    );
+    assert!(
+        status["diagnostics"]["store"]["lastApplied"]
+            .as_u64()
+            .unwrap()
+            > first["diagnostics"]["store"]["lastApplied"]
+                .as_u64()
+                .unwrap()
+    );
+    assert_eq!(
+        daemon.cli(&work, &["org", "list"]).await["items"][0]["id"],
+        org
+    );
+    assert_eq!(
+        daemon
+            .cli(&work, &["member", "--organisation", org, "list"])
+            .await["items"][0]["id"],
+        member
+    );
+    assert_eq!(
+        daemon
+            .cli(&work, &["project", "--organisation", org, "list"])
+            .await["items"][0]["project"]["projectId"],
+        project_id
+    );
+    assert_eq!(
+        daemon
+            .cli(
+                &work,
+                &[
+                    "key",
+                    "--organisation",
+                    org,
+                    "--project",
+                    project_id,
+                    "list"
+                ]
+            )
+            .await["items"][0]["id"],
+        key_id
+    );
+    assert_eq!(
+        std::fs::read_dir(work.path().join("run")).unwrap().count(),
+        setup_files
+    );
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+#[ignore = "run in release mode to measure durable loopback request latency"]
+async fn durable_request_latency() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    daemon.login(&work).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&work.session).unwrap()).unwrap();
+    let token = session["token"].as_str().unwrap();
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap();
+    let path = format!("{}/api/v1/installation", daemon.origin());
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    for version in 1..=35 {
+        let read = client.get(&path).bearer_auth(token);
+        let write = client
+            .request(Method::PATCH, &path)
+            .bearer_auth(token)
+            .header("Operation-Id", Uuid::new_v4().to_string())
+            .header("If-Match", format!("\"{version}\""))
+            .json(&json!({"name": "benchmark"}));
+        for (request, timings) in [(read, &mut reads), (write, &mut writes)] {
+            let at = Instant::now();
+            let response = request.send().await.unwrap();
+            assert!(response.status().is_success());
+            assert!(!response.bytes().await.unwrap().is_empty());
+            if version > 5 {
+                timings.push(at.elapsed());
+            }
+        }
+    }
+    for (operation, timings) in [("read", &mut reads), ("write", &mut writes)] {
+        timings.sort_unstable();
+        println!(
+            "{operation}: median {:?}, p95 {:?} (n={})",
+            timings[14],
+            timings[28],
+            timings.len()
+        );
+    }
+    // This first run printed the path before setup, which the test read.
+    daemon.stop("-INT").await;
+}
+
+#[tokio::test]
+async fn store_identity_is_recovered_and_missing_database_fails_closed() {
+    use canaveral_store::{OpenOptions, SqliteStore};
+
+    let work = WorkingDirectory::new();
+    let directory = work.path().join("state");
+    let database = directory.join("state.sqlite3");
+    let marker = directory.join("identity.json");
+    std::fs::create_dir(&directory).unwrap();
+    let store = SqliteStore::create(&database, OpenOptions::default())
+        .await
+        .unwrap();
+    let before = store.identity();
+    store.shutdown().await.unwrap();
+    assert!(!marker.exists());
+
+    let mut daemon = Daemon::start(&work, 0).await;
+    let restored: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(
+        restored["installationId"],
+        before.installation_id.to_string()
+    );
+    assert_eq!(restored["nodeId"], before.node_id.to_string());
+    let _ = daemon.setup_path().await;
+    daemon.stop("-TERM").await;
+
+    std::fs::remove_file(&database).unwrap();
+    let fail = |database_condition: &'static str| {
+        let mut command = Daemon::command(&work, 0);
+        async move {
+            let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty(), "failed start published setup");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(database_condition),
+                "start did not explain the database error"
+            );
+        }
+    };
+    fail("existing store database is missing").await;
+    assert!(!database.exists(), "startup recreated a missing store");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&database)
+        .unwrap();
+    fail("existing store database is empty").await;
+    assert_eq!(std::fs::metadata(&database).unwrap().len(), 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&marker).unwrap()).unwrap(),
+        restored
+    );
+}
+
+#[tokio::test]
+async fn system_install_contract() {
+    let work = WorkingDirectory::new();
+    let process = Daemon::command(&work, 0)
+        .args(["--system", "--installation-name", "Installer fixture"])
+        .spawn()
+        .unwrap();
+    let daemon = Daemon::from_child(process).await;
+    let setup = work.path().join("state/operator-setup.token");
+    let metadata = std::fs::metadata(&setup).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let status_file = work.path().join("run/status.json");
+    let status = timeout(TIMEOUT, async {
+        loop {
+            let status = work.local_status().await;
+            if status["installationName"] == "Installer fixture" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("system daemon did not publish local installation diagnostics");
+    let fields = status
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fields,
+        [
+            "daemonRunning",
+            "formatVersion",
+            "installationName",
+            "lastApplied",
+            "observedAt",
+            "raftRunning",
+            "schemaVersion",
+            "sizeBytes",
+            "storePresent",
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(status["daemonRunning"], true);
+    assert_eq!(status["raftRunning"], true);
+    assert_eq!(
+        std::fs::metadata(status_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let response = Client::builder()
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap()
+        .get(format!("{}/api/v1/installation", daemon.origin()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    daemon
+        .cli(
+            &work,
+            &[
+                "setup",
+                "--credential-file",
+                setup.to_str().unwrap(),
+                "--password-file",
+                work.password.to_str().unwrap(),
+                "--display-name",
+                "Local operator",
+            ],
+        )
+        .await;
+    timeout(TIMEOUT, async {
+        while setup.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("redeemed system setup file was not removed");
+    daemon.stop("-TERM").await;
+    let offline = work.local_status().await;
+    assert_eq!(offline["daemonRunning"], false);
+    assert!(offline["raftRunning"].is_null());
+    assert!(offline.get("installationName").is_none());
+}

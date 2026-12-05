@@ -5,13 +5,15 @@
 mod api;
 mod auth;
 mod cursor;
+mod diagnostics;
 mod host;
 mod transport;
 mod watch;
 
 pub use api::{router, ApiConfig, API_ROUTES};
-pub use host::{initialise, Bootstrap, NodeIdentity};
-pub use transport::{serve, BoundListener, ListenConfig};
+pub use diagnostics::Diagnostics;
+pub use host::{initialise, initialise_durable, Bootstrap, NodeIdentity};
+pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
 
 use axum::{
     http::{header, HeaderValue, StatusCode},

@@ -1,5 +1,8 @@
 use canaveral_domain::*;
-use canaverald::{initialise, serve, BoundListener, ListenConfig, API_ROUTES};
+use canaveral_store::StoreHealth;
+use canaverald::{
+    initialise, serve, serve_with_diagnostics, BoundListener, Diagnostics, ListenConfig, API_ROUTES,
+};
 use futures_util::StreamExt;
 use reqwest::{header::HeaderMap, Client, Method};
 use serde_json::{json, Value};
@@ -148,7 +151,10 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    assert_eq!(name, "Set-Cookie", "required response header absent");
+                    let optional = name == "Set-Cookie"
+                        || (name == "Retry-After"
+                            && self.json()["code"] == "receipt_quota_exceeded");
+                    assert!(optional, "required response header {name} absent");
                 }
             }
         }
@@ -218,12 +224,45 @@ impl Server {
         })
         .await
         .unwrap();
+        let node = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: time(),
+                kind: QueryKind::LocalNode,
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        let View::Resource(Resource::Node(node)) = node else {
+            panic!("no local fixture node")
+        };
+        let diagnostics = Diagnostics {
+            node_id: node.id,
+            started: Instant::now(),
+            host_enabled: node.inventory.health.is_some(),
+            health: |_| {
+                Box::pin(async {
+                    Ok(StoreHealth {
+                        schema_version: 0,
+                        raft_running: true,
+                        size_bytes: 0,
+                        last_applied: None,
+                    })
+                })
+            },
+        };
         let address = listener.local_addr().unwrap();
         let (shutdown, stop) = oneshot::channel();
         let task = tokio::spawn(async move {
-            serve(listener, store, async {
-                let _ = stop.await;
-            })
+            serve_with_diagnostics(
+                listener,
+                store,
+                async {
+                    let _ = stop.await;
+                },
+                Some(diagnostics),
+            )
             .await
             .unwrap();
         });
@@ -390,6 +429,7 @@ struct Fixture {
     node: Uuid,
     auth: HashMap<&'static str, Auth>,
     operator_account: Uuid,
+    operator: Actor,
     expired_setup: String,
     used_setup: String,
     valid_setup: String,
@@ -451,6 +491,7 @@ async fn person(s: &MemoryStore, setup: &str) -> Person {
         s,
         Actor::Setup(setup),
         Mutation::RedeemSetup {
+            account_id: account,
             display_name: "Test account".into(),
             password,
         },
@@ -458,6 +499,10 @@ async fn person(s: &MemoryStore, setup: &str) -> Person {
         time(),
     )
     .await;
+    session(s, account).await
+}
+
+async fn session(s: &MemoryStore, account: Uuid) -> Person {
     let token = credential(CredentialKind::Session);
     let verifier = verifier(CredentialKind::Session, &token);
     proposal(
@@ -490,7 +535,7 @@ async fn organisation(s: &MemoryStore, operator: Actor, org: Uuid, first_owner: 
             organisation_id: org,
             name: "Test organisation".into(),
             first_owner_id: first_owner,
-            setup: grant(200, &setup, time() + 1800),
+            setup: Some(grant(200, &setup, time() + 1800)),
         },
         None,
         time(),
@@ -635,6 +680,7 @@ impl Fixture {
             (2, "project_owner", ProjectRole::Owner),
             (3, "member", ProjectRole::Member),
             (4, "viewer", ProjectRole::Viewer),
+            (5, "multi_org_member", ProjectRole::Member),
         ] {
             let setup = seat(&s, owner.actor, org, i, time() + 1800, time()).await;
             let person = person(&s, &setup).await;
@@ -642,11 +688,43 @@ impl Fixture {
             auth.insert(label, person.auth);
             actors.push(person.actor);
         }
+        let foreign_membership =
+            seat(&s, foreign.actor, foreign_org, 22, time() + 1800, time()).await;
+        let operator_membership =
+            seat(&s, foreign.actor, foreign_org, 23, time() + 1800, time()).await;
+        for (actor, token) in [
+            (actors[3], foreign_membership),
+            (operator.actor, operator_membership),
+        ] {
+            proposal(
+                &s,
+                actor,
+                Mutation::AcceptSetup {
+                    verifier: verifier(CredentialKind::Setup, &token),
+                },
+                None,
+                time(),
+            )
+            .await;
+        }
+        auth.insert("operator_member", session(&s, operator.account).await.auth);
         let active = seat(&s, owner.actor, org, 6, time() + 1800, time()).await;
         let revoked = person(&s, &active).await;
         proposal(&s, revoked.actor, Mutation::SignOut, None, time()).await;
         auth.insert("revoked_session", revoked.auth);
-        let expired_setup = seat(&s, owner.actor, org, 7, time() - 1, time() - 10).await;
+        let clock = time();
+        let expired_setup = seat(&s, owner.actor, org, 7, clock + 1, clock).await;
+        proposal(
+            &s,
+            Actor::Internal,
+            Mutation::ReportInventory {
+                node_id: node.id,
+                inventory: node.inventory,
+            },
+            None,
+            clock + 2,
+        )
+        .await;
         let valid_setup = seat(&s, owner.actor, org, 8, time() + 1800, time()).await;
         let spare = seat(&s, owner.actor, org, 9, time() + 1800, time()).await;
         person(&s, &spare).await;
@@ -658,7 +736,7 @@ impl Fixture {
                 organisation_id: id(11),
                 name: "Pending organisation".into(),
                 first_owner_id: id(1),
-                setup: grant(200, &pending, time() + 1800),
+                setup: Some(grant(200, &pending, time() + 1800)),
             },
             None,
             time(),
@@ -696,6 +774,7 @@ impl Fixture {
             node: node.id,
             auth,
             operator_account: operator.account,
+            operator: operator.actor,
             expired_setup,
             used_setup,
             valid_setup,
@@ -763,7 +842,10 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     let body = match operation {
         "editInstallation" | "editNode" | "editProject" => Some(name()),
         "createOrganisation" => {
-            ids.insert("organisationId", id(902));
+            ids.insert(
+                "organisationId",
+                id(if actor == "operator_member" { 812 } else { 902 }),
+            );
             Some(json!({"name": "New organisation", "firstOwnerId": id(903), "setup": setup()}))
         }
         "editOrganisation" => Some(json!({"state": "disabled"})),
@@ -854,6 +936,11 @@ async fn openapi_conformance() {
         .map(|(method, path)| ((*method).to_owned(), *path))
         .collect();
     assert_eq!(openapi, router);
+    let domain: BTreeSet<_> = HTTP_ROUTES
+        .iter()
+        .map(|route| (route.method.to_owned(), route.template))
+        .collect();
+    assert_eq!(domain, router);
     let f = Fixture::build().await;
     let server = f.serve().await;
     let op = f.auth("operator");
@@ -900,10 +987,23 @@ async fn tenant_matrix() {
         let server = f.serve().await;
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes()).unwrap();
         let name = operation["operationId"].as_str().unwrap();
+        let signup = if name == "redeemSetup" {
+            let org = id(12);
+            Some((org, organisation(&f.s, f.operator, org, id(1)).await))
+        } else {
+            None
+        };
         for policy in operation["x-authorization"].as_array().unwrap() {
             let produces_watch = name == "watchResources";
             let accepted = policy["actors"].as_array().unwrap();
-            let is_allowed = |actor| accepted.iter().any(|entry| entry.as_str() == Some(actor));
+            let is_allowed = |actor| {
+                let role = match actor {
+                    "operator_member" => "operator",
+                    "multi_org_member" => "member",
+                    _ => actor,
+                };
+                accepted.iter().any(|entry| entry.as_str() == Some(role))
+            };
             let mut actors = f
                 .auth
                 .keys()
@@ -915,7 +1015,7 @@ async fn tenant_matrix() {
                 .collect::<Vec<_>>();
             // Failures must see the state before any allowed edit or deletion.
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
-            for actor in actors {
+            for (index, actor) in actors.into_iter().enumerate() {
                 let mut case = route_case(template, name, actor, &f);
                 if matches!(method, Method::PATCH | Method::DELETE) && name != "signOut" {
                     // Confirm the current version independently using the correct
@@ -933,14 +1033,17 @@ async fn tenant_matrix() {
                             .send(Method::GET, &case.path, reader, None, None)
                             .await;
                         current.assert_status(200);
-                        case.version = Some(
+                        case.version = Some(if name == "editMe" {
+                            assert!(!current.headers.contains_key("etag"));
+                            current.json()["account"]["version"].as_u64().unwrap()
+                        } else {
                             current.headers["etag"]
                                 .to_str()
                                 .unwrap()
                                 .trim_matches('"')
                                 .parse()
-                                .unwrap(),
-                        );
+                                .unwrap()
+                        });
                     } else {
                         case.version = Some(1);
                     }
@@ -950,11 +1053,36 @@ async fn tenant_matrix() {
                     server.watch_request(&case.path, f.auth(actor), None).await
                 } else {
                     let anonymous = Auth::default();
-                    let auth = if name == "redeemSetup" {
-                        &anonymous
-                    } else {
-                        f.auth(actor)
-                    };
+                    let mut auth = f.auth(actor);
+                    if let Some((org, issuer)) = &signup {
+                        if is_allowed(actor) && actor != "usable_setup" {
+                            // Two sessions of the operator share an account, so
+                            // put the second session's invitation in another org.
+                            let org = if actor == "operator_member" {
+                                f.org
+                            } else {
+                                *org
+                            };
+                            let owner = if actor == "operator_member" {
+                                let token = f
+                                    .auth("organisation_owner")
+                                    .0
+                                    .as_deref()
+                                    .unwrap()
+                                    .strip_prefix("Bearer ")
+                                    .unwrap();
+                                Actor::Session(verifier(CredentialKind::Session, token))
+                            } else {
+                                issuer.actor
+                            };
+                            let token =
+                                seat(&f.s, owner, org, 300 + index as u128, time() + 1800, time())
+                                    .await;
+                            case.body = Some(json!({"token": token}));
+                        } else {
+                            auth = &anonymous;
+                        }
+                    }
                     server
                         .send(
                             method.clone(),
@@ -972,6 +1100,9 @@ async fn tenant_matrix() {
                     policy["scope"],
                     reply.status,
                 );
+                if name == "getInstallationDiagnostics" && !is_allowed(actor) {
+                    reply.code(ErrorCode::NotFound);
+                }
                 if !is_allowed(actor) {
                     assert!(
                         matches!(reply.status, 401 | 403 | 404),
@@ -1878,5 +2009,208 @@ async fn tls_sets_secure_cookie() {
         .to_str()
         .unwrap()
         .ends_with("; Secure"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn existing_account_accepts_invitation() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let member = f.auth("member");
+    let before = server.send(Method::GET, "/me", member, None, None).await;
+    before.assert_status(200);
+    assert!(!before.headers.contains_key("etag"));
+    let before = before.json();
+    assert_eq!(before["memberships"].as_array().unwrap().len(), 1);
+    let owner = f.auth("foreign_organisation_owner");
+    let token = credential(CredentialKind::Setup);
+    let member_path = format!("/organisations/{}/members/{}", f.foreign_org, id(101));
+    server
+        .send(
+            Method::PUT,
+            &member_path,
+            owner,
+            Some(json!({
+                "role": "member",
+                "setup": {"id": id(101), "token": token, "expiresAt": time() + 1800}
+            })),
+            None,
+        )
+        .await
+        .assert_status(201);
+    let body = Some(json!({ "token": token }));
+    let accepted = server
+        .send(Method::PUT, "/auth/setup", member, body.clone(), None)
+        .await;
+    accepted.assert_status(201);
+    assert_eq!(accepted.json(), before["account"]);
+    server
+        .send(Method::PUT, "/auth/setup", member, body, None)
+        .await
+        .code(ErrorCode::InvalidCredentials);
+    let after = server
+        .send(Method::GET, "/me", member, None, None)
+        .await
+        .json();
+    let orgs: BTreeSet<_> = after["memberships"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|membership| membership["organisationId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        orgs,
+        BTreeSet::from([
+            f.org.to_string().as_str(),
+            f.foreign_org.to_string().as_str()
+        ])
+    );
+    assert_eq!(after["account"], before["account"]);
+
+    let op = f.auth("operator_member");
+    let response = server
+        .send(
+            Method::GET,
+            &format!("/organisations/{}", f.org),
+            op,
+            None,
+            None,
+        )
+        .await;
+    response.assert_status(200);
+    assert_eq!(response.json().as_object().unwrap().len(), 6);
+    server
+        .send(
+            Method::GET,
+            &format!("/organisations/{}/projects", f.org),
+            op,
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::Forbidden);
+    let missing_project = format!("/organisations/{}/projects/{}", f.org, id(999));
+    let hidden = server
+        .send(Method::GET, &f.project_path(), op, None, None)
+        .await;
+    hidden.identical_missing(
+        &server
+            .send(Method::GET, &missing_project, op, None, None)
+            .await,
+    );
+    let foreign_projects = format!("/organisations/{}/projects", f.foreign_org);
+    let visible = server
+        .send(Method::GET, &foreign_projects, op, None, None)
+        .await;
+    visible.assert_status(200);
+    assert_eq!(visible.json()["items"], json!([]));
+    let summary = server.send(Method::GET, "/me", op, None, None).await.json();
+    assert_eq!(summary["account"]["operator"], true);
+    assert_eq!(
+        summary["memberships"][0]["organisationId"],
+        f.foreign_org.to_string()
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn receipt_quota_still_replays() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let viewer = f.auth("viewer");
+    let operation = Uuid::new_v4();
+    let body = Some(json!({"displayName": "Test name at capacity"}));
+    let first = server
+        .send_id(
+            Method::PATCH,
+            "/me",
+            viewer,
+            body.clone(),
+            Some(1),
+            operation,
+        )
+        .await;
+    first.assert_status(200);
+    for version in 2..=u64::from(RECEIPT_QUOTA) {
+        server
+            .send(Method::PATCH, "/me", viewer, body.clone(), Some(version))
+            .await
+            .assert_status(200);
+    }
+    let version = u64::from(RECEIPT_QUOTA) + 1;
+    server
+        .send(Method::PATCH, "/me", viewer, body.clone(), Some(version))
+        .await
+        .code(ErrorCode::ReceiptQuotaExceeded);
+    let replay = server
+        .send_id(Method::PATCH, "/me", viewer, body, Some(1), operation)
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.bytes, first.bytes);
+    assert_eq!(replay.headers["etag"], first.headers["etag"]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn watch_survives_project_creation_and_unrelated_membership_removal() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let owner = f.auth("organisation_owner");
+    let mut creator_watch = server.watch(&watch_path("organisation", &f), owner).await;
+    assert_eq!(frame(&mut creator_watch).await["type"], "checkpoint");
+    let project = id(1234);
+    let path = format!("/organisations/{}/projects/{project}", f.org);
+    server
+        .send(
+            Method::PUT,
+            &path,
+            owner,
+            Some(json!({
+                "name": "New project", "firstOwnerId": id(1234),
+            })),
+            None,
+        )
+        .await
+        .assert_status(201);
+    let created = frame(&mut creator_watch).await;
+    assert_eq!(created["subject"]["id"], project.to_string());
+
+    let member = f.auth("multi_org_member");
+    let mut other = server
+        .watch(
+            &format!("/watch?scope=organisation&organisationId={}", f.foreign_org),
+            member,
+        )
+        .await;
+    let mut primary = server.watch(&watch_path("project", &f), member).await;
+    assert_eq!(frame(&mut other).await["type"], "checkpoint");
+    assert_eq!(frame(&mut primary).await["type"], "checkpoint");
+    let membership = format!("/organisations/{}/members/{}", f.foreign_org, id(22));
+    server
+        .send(
+            Method::DELETE,
+            &membership,
+            f.auth("foreign_organisation_owner"),
+            None,
+            Some(2),
+        )
+        .await
+        .assert_status(204);
+    revoked(&mut other).await;
+    server
+        .send(
+            Method::PATCH,
+            &f.project_path(),
+            owner,
+            Some(json!({"name": "Still visible"})),
+            Some(1),
+        )
+        .await
+        .assert_status(200);
+    assert_eq!(
+        frame(&mut primary).await["resource"]["name"],
+        "Still visible"
+    );
+    // Open watches must not keep the transport or store alive at shutdown.
     server.stop().await;
 }

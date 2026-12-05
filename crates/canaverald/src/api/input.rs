@@ -30,6 +30,15 @@ input!(Redeem {
     display_name: String,
     password: String
 });
+input!(Accept { token: String });
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SetupInput {
+    NewAccount(Redeem),
+    ExistingAccount(Accept),
+}
+
 input!(Grant {
     id: Uuid,
     token: String,
@@ -38,7 +47,7 @@ input!(Grant {
 input!(OrgPut {
     name: String,
     first_owner_id: Uuid,
-    setup: Grant
+    setup: Option<Grant>
 });
 input!(OrgMemberPut {
     role: OrganisationRole,
@@ -76,12 +85,21 @@ impl Grant {
 pub(super) async fn redeem<S: Store>(
     state: &State<S>,
     req: Request,
+    actor: Actor,
 ) -> ApiResult<(Actor, Mutation)> {
+    let input = body(req).await?;
     let Redeem {
         token,
         display_name,
         password,
-    } = body(req).await?;
+    } = match input {
+        SetupInput::NewAccount(input) => input,
+        SetupInput::ExistingAccount(Accept { token }) => {
+            let verifier =
+                token_verifier(CredentialKind::Setup, &token, ErrorCode::InvalidCredentials)?;
+            return Ok((actor, Mutation::AcceptSetup { verifier }));
+        }
+    };
     let verifier = token_verifier(CredentialKind::Setup, &token, ErrorCode::InvalidCredentials)?;
     if !(12..=MAX_PASSWORD_BYTES).contains(&password.len()) {
         return Err(ErrorCode::InvalidRequest.into());
@@ -100,6 +118,7 @@ pub(super) async fn redeem<S: Store>(
     Ok((
         Actor::Setup(verifier),
         Mutation::RedeemSetup {
+            account_id: verifier.setup_account_id(),
             display_name,
             password,
         },
@@ -160,7 +179,7 @@ pub(super) async fn mutation(
                 organisation_id: ids.organisation()?,
                 name: name(value)?,
                 first_owner_id,
-                setup: setup.prepare()?,
+                setup: setup.map(Grant::prepare).transpose()?,
             }
         }
         (Organisation, &Method::PATCH) => Mutation::EditOrganisation {

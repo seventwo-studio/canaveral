@@ -1,5 +1,6 @@
 use crate::{auth, now, ApiResult};
 use canaveral_domain::*;
+use canaveral_store::{Identity, SqliteStore};
 use std::{path::Path, process::Command as Process, time::Duration};
 use uuid::Uuid;
 
@@ -22,18 +23,42 @@ pub async fn initialise(
     node_name: &str,
     host_enabled: bool,
 ) -> Result<Bootstrap, ErrorCode> {
-    match initialise_inner(
+    initialise_inner(
         store,
         state_directory,
         installation_name,
         node_name,
         host_enabled,
+        Identity {
+            installation_id: Uuid::new_v4(),
+            node_id: Uuid::new_v4(),
+        },
+        |_| Ok(()),
     )
     .await
-    {
-        Ok(result) => Ok(result),
-        Err(error) => Err(error.0),
-    }
+    .map_err(|error| error.0)
+}
+
+/// Prepare delivery of the bootstrap token before committing its verifier.
+pub async fn initialise_durable(
+    store: &SqliteStore,
+    state_directory: &Path,
+    installation_name: &str,
+    node_name: &str,
+    host_enabled: bool,
+    prepare_setup: impl FnOnce(&str) -> Result<(), ErrorCode>,
+) -> Result<Bootstrap, ErrorCode> {
+    initialise_inner(
+        store,
+        state_directory,
+        installation_name,
+        node_name,
+        host_enabled,
+        store.identity(),
+        prepare_setup,
+    )
+    .await
+    .map_err(|error| error.0)
 }
 
 async fn initialise_inner(
@@ -42,6 +67,8 @@ async fn initialise_inner(
     installation_name: &str,
     node_name: &str,
     host_enabled: bool,
+    identity: Identity,
+    prepare_setup: impl FnOnce(&str) -> Result<(), ErrorCode>,
 ) -> ApiResult<Bootstrap> {
     if let Some(node) = local_node(store).await? {
         return Ok(Bootstrap {
@@ -52,11 +79,12 @@ async fn initialise_inner(
     let token = auth::generate(CredentialKind::Setup)?;
     let at = now();
     let inventory = inventory(state_directory, host_enabled).await?;
+    prepare_setup(&token)?;
     let result = propose(
         store,
         Mutation::Initialise {
-            installation_id: Uuid::new_v4(),
-            node_id: Uuid::new_v4(),
+            installation_id: identity.installation_id,
+            node_id: identity.node_id,
             installation_name: installation_name.to_owned(),
             node_name: node_name.to_owned(),
             inventory,

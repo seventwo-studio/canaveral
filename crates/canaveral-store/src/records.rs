@@ -111,6 +111,13 @@ impl Reader for Rows<'_> {
 
 impl Transaction for Rows<'_> {
     fn put(&mut self, key: RecordKey, record: Record) -> StorageResult<()> {
+        let encoded_key = encode(&key)?;
+        if record == Record::Pruned {
+            self.connection
+                .execute("DELETE FROM records WHERE key = ?1", [encoded_key])
+                .map_err(sql_error)?;
+            return Ok(());
+        }
         let (collection, object_id) = match &key {
             RecordKey::Subject(Subject::Object(object)) => (
                 Some(encode(&object.collection)?),
@@ -122,7 +129,7 @@ impl Transaction for Rows<'_> {
             .execute(
                 "INSERT INTO records (key, data, collection, object_id) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (key) DO UPDATE SET data = excluded.data",
-                params![encode(&key)?, encode(&record)?, collection, object_id],
+                params![encoded_key, encode(&record)?, collection, object_id],
             )
             .map_err(sql_error)?;
         #[cfg(test)]

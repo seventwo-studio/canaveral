@@ -9,6 +9,7 @@ publish = false
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 canaveral-domain = { path = "../canaveral-domain" }
+canaveral-store = { path = "../canaveral-store" }
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
 libc = "0.2"
@@ -18,7 +19,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ring = "0.17"
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pemfile = "2"
 serde.workspace = true
 serde_json.workspace = true
 serde_urlencoded = "0.7"
@@ -35,4 +35,5 @@ futures-util = "0.3"
 jsonschema = { version = "0.46", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 serde_yaml_ng = "0.10"
+tokio = { version = "1", features = ["io-util", "process"] }
 tokio-tungstenite = "0.29"

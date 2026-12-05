@@ -212,6 +212,11 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         read(store, at, Actor::Internal, QueryKind::LocalNode).await,
         Err(ErrorCode::NotFound)
     );
+    let status = |setup| QueryKind::LocalInstallationStatus { setup: Some(setup) };
+    assert_eq!(
+        read(store, at, Actor::Internal, status(bootstrap.verifier)).await,
+        Err(ErrorCode::NotFound),
+    );
     let Applied::Resource(Resource::Node(node)) =
         send(store, at, Actor::Internal, 1, None, initialise.clone()).await
     else {
@@ -233,7 +238,38 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         send(store, at, Actor::Internal, 2, None, initialise).await,
         Applied::Empty
     );
+    let status_shape = |setup_active| View::LocalInstallationStatus {
+        name: "Test installation".into(),
+        setup_active,
+    };
+    for (timestamp, verifier, active) in [
+        (at, bootstrap.verifier, true),
+        (bootstrap.expires_at, bootstrap.verifier, false),
+        (at, verifier(CredentialKind::Setup), false),
+    ] {
+        let reply = read(store, timestamp, Actor::Internal, status(verifier))
+            .await
+            .unwrap();
+        assert_eq!(reply.value, status_shape(active));
+    }
     let operator = sign_in(store, at, &bootstrap, 3).await;
+    assert_eq!(
+        read(store, at, Actor::Internal, status(bootstrap.verifier))
+            .await
+            .unwrap()
+            .value,
+        status_shape(false),
+    );
+    for actor in [
+        Actor::Anonymous,
+        operator,
+        Actor::Setup(bootstrap.verifier),
+        Actor::ProjectKey(verifier(CredentialKind::ProjectKey)),
+    ] {
+        assert!(read(store, at, actor, status(bootstrap.verifier))
+            .await
+            .is_err());
+    }
     let (a, owner_a) = create_org(store, at, operator, 10).await;
     let (b, owner_b) = create_org(store, at, operator, 20).await;
     for node in [id(1), id(2)] {

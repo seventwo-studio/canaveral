@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod local_status;
 mod private_file;
 
 use clap::Parser;

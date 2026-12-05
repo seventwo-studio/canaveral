@@ -12,7 +12,7 @@ use canaveral_domain::{
     read_view, scan_changes, Actor, Applied, Batch, Command, Cursor, ErrorCode, Mutation, Outcome,
     Query, ReadResult, Scope, StorageResult, Store, StoreError, Versioned, View,
 };
-use database::Database;
+use database::{Database, OpenMode};
 use std::{fmt, path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -37,17 +37,23 @@ pub struct StoreHealth {
     /// Index of the most recently applied Raft entry, including internal entries.
     pub last_applied: Option<u64>,
     pub schema_version: u32,
-    /// Length of the database and any rollback journal.
+    pub raft_running: bool,
+    /// Length of the database and any WAL and shared-memory sidecars.
     pub size_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenError {
     InUse,
+    DatabaseExists,
+    MissingDatabase,
+    EmptyDatabase,
     ForeignDatabase,
+    CorruptDatabase,
     ForeignNode { expected: Uuid, found: Uuid },
     ForeignInstallation { expected: Uuid, found: Uuid },
     NewerSchema { found: u32, supported: u32 },
+    UnsupportedRaftFormat { found: u32, supported: u32 },
     InvalidSchema,
     Storage(StoreError),
     RaftStartup,
@@ -57,7 +63,11 @@ impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InUse => f.write_str("store is already open"),
+            Self::DatabaseExists => f.write_str("store database already exists"),
+            Self::MissingDatabase => f.write_str("existing store database is missing"),
+            Self::EmptyDatabase => f.write_str("existing store database is empty"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
+            Self::CorruptDatabase => f.write_str("Canaveral store database is corrupt"),
             Self::ForeignNode { expected, found } => {
                 write!(f, "store belongs to node {found}, expected {expected}")
             }
@@ -74,6 +84,12 @@ impl fmt::Display for OpenError {
                 )
             }
             Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
+            Self::UnsupportedRaftFormat { found, supported } => {
+                write!(
+                    f,
+                    "store Raft format {found} is incompatible with supported format {supported}"
+                )
+            }
             Self::Storage(error) => write!(f, "could not open store: {error:?}"),
             Self::RaftStartup => f.write_str("single-voter Raft did not become ready"),
         }
@@ -91,11 +107,20 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Open a local database file. Its parent directory must already exist.
+    /// Create a new database. Its parent directory must already exist.
     /// Call from a Tokio runtime with time enabled.
+    pub async fn create(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, OpenError> {
+        Self::start(path.as_ref(), options, OpenMode::Create).await
+    }
+
+    /// Open an existing database. Missing and empty files are refused.
     pub async fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, OpenError> {
-        let path = path.as_ref().to_owned();
-        let database = tokio::task::spawn_blocking(move || Database::open(path, options))
+        Self::start(path.as_ref(), options, OpenMode::Existing).await
+    }
+
+    async fn start(path: &Path, options: OpenOptions, mode: OpenMode) -> Result<Self, OpenError> {
+        let path = path.to_owned();
+        let database = tokio::task::spawn_blocking(move || Database::open(path, options, mode))
             .await
             .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
         let identity = database.identity();
@@ -127,12 +152,7 @@ impl SqliteStore {
     async fn ready(&self) -> Result<(), OpenError> {
         let startup_error = |_| OpenError::RaftStartup;
         if !self.raft.is_initialized().await.map_err(startup_error)? {
-            self.raft
-                .initialize(
-                    [self.identity.node_id]
-                        .into_iter()
-                        .collect::<std::collections::BTreeSet<_>>(),
-                )
+            raft::initialize(&self.raft, self.identity.node_id)
                 .await
                 .map_err(|_| OpenError::RaftStartup)?;
         }
@@ -154,7 +174,13 @@ impl SqliteStore {
 
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
     pub async fn health(&self) -> StorageResult<StoreHealth> {
-        self.database.health().await
+        let (last_applied, schema_version, size_bytes) = self.database.health().await?;
+        Ok(StoreHealth {
+            last_applied,
+            schema_version,
+            raft_running: raft::running(&self.raft),
+            size_bytes,
+        })
     }
 
     /// Stop Raft, then close SQLite and release ownership of the file.

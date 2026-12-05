@@ -332,7 +332,16 @@ route!(
     "QueryKind::WatchCheckpoint / Store::changes",
     [WatchInstallation, WatchOrganisation, WatchProject]
 );
+route!(
+    GET_INSTALLATION_DIAGNOSTICS,
+    "GET",
+    "/installation/diagnostics",
+    "getInstallationDiagnostics",
+    "NodeLocal::InstallationDiagnostics",
+    [ReadInstallationDiagnostics]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_INSTALLATION_DIAGNOSTICS,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
     LIST_NODES,

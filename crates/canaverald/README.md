@@ -2,14 +2,15 @@
 
 `canaverald` serves the [foundation API](../../api/openapi.yaml), optionally
 hosts the built dashboard and supervises the local node's inventory reports.
-The library accepts an injected `Store`. The current development binary
-requires `serve --ephemeral-memory-store`. All state in that mode disappears
-when the process exits.
+The library accepts an injected `Store`. The daemon uses durable SQLite with
+single-voter Raft. It records the installation and node IDs in `identity.json`
+in the state directory before serving traffic. Once that marker exists,
+startup requires the matching database.
 
 ## Run locally
 
 ```sh
-canaverald serve --ephemeral-memory-store
+canaverald serve
 canaverald setup --credential-file /path/printed/by/serve --display-name "Local operator"
 canaverald login <account-id-from-setup>
 canaverald --output json status
@@ -20,7 +21,10 @@ Setup and login prompt for passwords without echo. For automation, pass
 credentials and project keys printed by provisioning commands private. Those
 commands return the credential once. `login` saves the bearer token in a
 user-only file and prints the session metadata. Use `--session-file` for
-separate sign-ins, such as an operator and a tenant owner. A session file
+separate sign-ins, such as an operator and a tenant owner. To join under an
+existing account, sign in and use `setup --accept` with the invitation token.
+Use `org create --self-owner` to take the initial ownership grant directly.
+A session file
 belongs to the exact API origin that issued it.
 
 `org` manages organisations and pending first-owner setup. `member
@@ -87,7 +91,7 @@ for API responses.
 | Mode | Configuration file | State directory | Runtime directory |
 | --- | --- | --- | --- |
 | macOS foreground | `~/Library/Application Support/Canaveral Core/config.json` | `~/Library/Application Support/Canaveral Core/state` | `~/Library/Application Support/Canaveral Core/runtime` |
-| macOS system | `/Library/Application Support/Canaveral Core/config.json` | `/Library/Application Support/Canaveral Core/state` | `/var/run/canaveral-core` |
+| macOS system | `/Library/Application Support/Canaveral Core/config.json` | `/Library/Application Support/Canaveral Core/state` | `/Library/Application Support/Canaveral Core/runtime` |
 | Linux foreground | `$XDG_CONFIG_HOME/canaveral-core/config.json` | `$XDG_STATE_HOME/canaveral-core` | `$XDG_RUNTIME_DIR/canaveral-core` |
 | Linux system | `/etc/canaveral-core/config.json` | `/var/lib/canaveral-core` | `/run/canaveral-core` |
 
@@ -95,17 +99,34 @@ Linux uses `~/.config` and `~/.local/state` when the corresponding XDG
 variables are unset. When `XDG_RUNTIME_DIR` is unset, it uses `runtime` in the
 foreground state directory. The CLI always defaults to `session.json` in the
 foreground state directory. First start prints the path to a mode-0600 setup
-file in the runtime directory. The ephemeral development mode removes its
-setup file on orderly shutdown.
+file in the runtime directory on foreground runs. In system mode the
+installer can locate it at `operator-setup.token` in the state directory.
+The daemon creates that file with mode 0600 before committing the bootstrap
+verifier, leaves stdout free of setup notices, and removes the file once
+the credential is redeemed or expires. Each installation gets one initial
+credential. Later starts reuse the persisted identity and state.
+
+`status` gets installation, node and local control diagnostics through the API.
+`status --local` uses filesystem permissions and works without a session or
+network connection. Pass the same `--system`, `--config`, `--state-dir` or
+`--runtime-dir` options as `serve` when needed. It reports store presence,
+schema version, SQLite file format, and the total size of the database and
+its sidecars. The last applied position is the daemon's latest sample with
+its observation time. Raft status comes from the live daemon's private
+runtime report and is unknown when that report is stale or absent. The
+`installationName` field comes from a committed read and is present while
+the daemon is running and that read is available.
 
 ## Tests
 
 `cargo test -p canaverald --locked` exercises the HTTP API, WebSocket and CLI
-against actual ephemeral loopback listeners and the domain's memory store.
+against ephemeral loopback listeners. HTTP contract tests use the memory store.
+The binary test covers acknowledged CLI writes across SIGKILL and restart
+against SQLite.
 The suite validates response bodies and documented headers using
 `jsonschema` (MIT) in JSON Schema Draft 2020-12 mode. The normal suite includes
 a TLS listener with a temporary self-signed fixture from `rcgen` (MIT OR
 Apache-2.0).
 
 To measure sequential read and write round trips on a warm connection, run
-`cargo test -p canaverald --release --test http request_latency -- --ignored --nocapture`.
+`cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.

@@ -90,6 +90,30 @@ paths:
         "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
+  /installation/diagnostics:
+    get:
+      operationId: getInstallationDiagnostics
+      x-domain-binding: "NodeLocal::InstallationDiagnostics"
+      summary: Read diagnostics from the answering control node
+      x-authorization:
+        - action: read_installation_diagnostics
+          actors:
+            - operator
+          scope: installation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Diagnostics for the local control node
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/InstallationDiagnostics"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
   /nodes:
     get:
       operationId: listNodes
@@ -1833,6 +1857,31 @@ components:
         createdAt: {$ref: '#/components/schemas/Timestamp'}
         version: {$ref: '#/components/schemas/Version'}
         name: {$ref: '#/components/schemas/Name'}
+    InstallationDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [nodeId, daemonVersion, uptimeSeconds, roles, store]
+      properties:
+        nodeId: {$ref: "#/components/schemas/Id"}
+        daemonVersion: {type: string}
+        uptimeSeconds: {type: integer, minimum: 0}
+        roles:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [control, host]
+        store:
+          type: object
+          additionalProperties: false
+          required: [schemaVersion, sizeBytes, lastApplied]
+          properties:
+            schemaVersion: {type: integer, minimum: 0}
+            sizeBytes: {type: integer, minimum: 0}
+            lastApplied:
+              anyOf:
+                - {type: integer, minimum: 0}
+                - {type: "null"}
     NodeInventory:
       type: object
       additionalProperties: false

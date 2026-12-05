@@ -1,5 +1,5 @@
 use crate::{
-    api::{resource_json, State},
+    api::State,
     cursor::{Owner, Position},
     now, ApiResult,
 };
@@ -13,7 +13,6 @@ use axum::{
 };
 use canaveral_domain::*;
 use serde::Deserialize;
-use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use uuid::Uuid;
@@ -92,7 +91,8 @@ pub(crate) async fn upgrade<S: Store + 'static>(
             _ => return Err(ErrorCode::CursorExpired.into()),
         },
     };
-    Ok(ws.protocols([PROTOCOL])
+    Ok(ws
+        .protocols([PROTOCOL])
         .max_message_size(1024)
         .max_frame_size(1024)
         .write_buffer_size(0)
@@ -108,12 +108,16 @@ pub(crate) async fn upgrade<S: Store + 'static>(
             if let Err(error) = result {
                 let code = match error.0 {
                     ErrorCode::CursorExpired => {
-                        let frame = json!({"version": 1, "type": "problem", "problem": Problem::from(error.0)});
-                        if !send(&mut socket, frame).await { return; }
+                        let frame = WatchMessage::problem(error.0);
+                        if !send(&mut socket, frame).await {
+                            return;
+                        }
                         4409
                     }
-                    ErrorCode::Unauthenticated | ErrorCode::InvalidCredentials
-                    | ErrorCode::NotFound | ErrorCode::Forbidden => 4403,
+                    ErrorCode::Unauthenticated
+                    | ErrorCode::InvalidCredentials
+                    | ErrorCode::NotFound
+                    | ErrorCode::Forbidden => 4403,
                     _ => 1011,
                 };
                 close(&mut socket, code).await;
@@ -170,19 +174,17 @@ async fn stream<S: Store>(
         pending = batch.more;
         cursor = batch.cursor;
         if let Some(record) = batch.records.into_iter().next() {
-            let frame = event(state, owner, scope, record)?;
-            if !send(socket, frame).await {
-                return Ok(());
+            let cursor = token(state, owner, scope, record.cursor)?;
+            let frame = WatchMessage::change(record, cursor).map_err(|_| ErrorCode::Internal)?;
+            if let Some(frame) = frame {
+                if !send(socket, frame).await {
+                    return Ok(());
+                }
+                checkpoint_due = true;
             }
-            checkpoint_due = true;
         } else if checkpoint_due {
             let token = token(state, owner, scope, cursor)?;
-            if !send(
-                socket,
-                json!({"version": 1, "type": "checkpoint", "cursor": token}),
-            )
-            .await
-            {
+            if !send(socket, WatchMessage::checkpoint(token)).await {
                 return Ok(());
             }
             checkpoint_due = false;
@@ -190,13 +192,12 @@ async fn stream<S: Store>(
     }
 }
 
-async fn send(socket: &mut WebSocket, frame: Value) -> bool {
+async fn send(socket: &mut WebSocket, frame: WatchMessage) -> bool {
+    let Ok(frame) = serde_json::to_string(&frame) else {
+        return false;
+    };
     matches!(
-        timeout(
-            SEND_LIMIT,
-            socket.send(Message::Text(frame.to_string().into()))
-        )
-        .await,
+        timeout(SEND_LIMIT, socket.send(Message::Text(frame.into()))).await,
         Ok(Ok(()))
     )
 }
@@ -210,56 +211,4 @@ fn token<S>(state: &State<S>, owner: Owner, scope: Scope, cursor: Cursor) -> Api
             cursor,
         },
     )
-}
-
-fn event<S>(
-    state: &State<S>,
-    owner: Owner,
-    scope: Scope,
-    record: ChangeRecord,
-) -> ApiResult<Value> {
-    let subject = match record.subject {
-        Subject::Installation => match &record.change {
-            Change::Upsert {
-                resource: Resource::Installation(resource),
-            } => {
-                json!({"kind": "installation", "id": resource.id})
-            }
-            _ => return Err(ErrorCode::Internal.into()),
-        },
-        Subject::Account(_) => return Err(ErrorCode::Internal.into()),
-        Subject::Object(Object { collection, id }) => match collection {
-            Collection::Nodes => json!({"kind": "node", "id": id}),
-            Collection::Organisations => json!({"kind": "organisation", "id": id}),
-            Collection::OrganisationMembers { organisation_id } => {
-                json!({"kind": "organisation_member", "id": id, "organisationId": organisation_id})
-            }
-            Collection::Projects { organisation_id } => {
-                json!({"kind": "project", "id": id, "organisationId": organisation_id})
-            }
-            Collection::SetupCredentials { organisation_id } => {
-                json!({"kind": "setup_audit", "id": id, "organisationId": organisation_id})
-            }
-            Collection::ProjectMembers { project } => {
-                json!({"kind": "project_member", "id": id, "organisationId": project.organisation_id, "projectId": project.project_id})
-            }
-            Collection::ProjectKeys { project } => {
-                json!({"kind": "project_key", "id": id, "organisationId": project.organisation_id, "projectId": project.project_id})
-            }
-        },
-    };
-    let cursor = token(state, owner, scope, record.cursor)?;
-    Ok(match record.change {
-        Change::Upsert { resource } => {
-            if matches!(resource, Resource::Account(_)) {
-                return Err(ErrorCode::Internal.into());
-            }
-            let version = resource.version();
-            json!({"version": 1, "type": "upsert", "cursor": cursor,
-                "subject": subject, "resourceVersion": version, "resource": resource_json(resource)})
-        }
-        Change::Delete { version } => {
-            json!({"version": 1, "type": "delete", "cursor": cursor, "subject": subject, "resourceVersion": version})
-        }
-    })
 }
