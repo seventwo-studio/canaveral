@@ -18,6 +18,23 @@ export interface paths {
         patch: operations["editInstallation"];
         trace?: never;
     };
+    "/installation/diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read diagnostics from the answering control node */
+        get: operations["getInstallationDiagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/nodes": {
         parameters: {
             query?: never;
@@ -448,6 +465,17 @@ export interface components {
             createdAt: components["schemas"]["Timestamp"];
             version: components["schemas"]["Version"];
             name: components["schemas"]["Name"];
+        };
+        InstallationDiagnostics: {
+            nodeId: components["schemas"]["Id"];
+            daemonVersion: string;
+            uptimeSeconds: number;
+            roles: ("control" | "host")[];
+            store: {
+                schemaVersion: number;
+                sizeBytes: number;
+                lastApplied: number | null;
+            };
         };
         NodeInventory: {
             /** @enum {string} */
@@ -1019,6 +1047,31 @@ export interface operations {
             415: components["responses"]["Problem415"];
             428: components["responses"]["Problem428"];
             429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getInstallationDiagnostics: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Diagnostics for the local control node */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstallationDiagnostics"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };

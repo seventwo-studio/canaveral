@@ -34,12 +34,14 @@ path fields by name and JSON input under `body`. HTTP methods return
 pass the numeric resource `version` (use the response's parsed ETag for
 organisations). `ApiError` exposes the status, stable code and Retry-After.
 
-Generated resource IDs and operation IDs stay fixed across the SDK's immediate
-retry. To recover after `UncertainMutationError` from a receipt-backed mutation,
-supply your own IDs before the first attempt and reuse the exact method, scope,
-IDs, version and body within the receipt window. This also applies to nested
-IDs such as `body.firstOwnerId`. `UncertainMutationError.apiError` is available
-when the server returned a problem with status 5xx.
+Generated resource and operation IDs stay fixed across automatic retries.
+On `UncertainMutationError`, check `error.canRetry` and call
+`await error.retry(signal)` with the original authenticated account. The
+error keeps the full prepared request, including generated IDs, preconditions
+and serialized input, in a private closure. The SDK protects the 24-hour
+receipt window and delays retries with capped exponential backoff and jitter.
+On 5xx it also honours `Retry-After` (seconds or an HTTP date). The original
+API problem is available as `error.apiError` when supplied.
 
 Sign-in, setup redemption and sign-out have different recovery rules. A new
 sign-in requires fresh IDs. For setup of a new account, derive the login ID

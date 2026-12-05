@@ -1,9 +1,10 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CanaveralClient } from "../src/index.js";
 import { issue, node, scope } from "./fixtures.js";
 import { sockets } from "./socket.js";
 
-afterEach(() => vi.useRealTimers());
+beforeEach(() => vi.spyOn(Math, "random").mockReturnValue(0.5));
+afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 it("resumes from checkpoints, re-lists on expiry, and closes on revocation", async () => {
   vi.useFakeTimers();
@@ -71,5 +72,45 @@ it("passes token authentication in the socket handshake headers", () => {
   const stop = client.watchResources({ scope: "project", ...scope, relist: async () => null, onChange() {} });
   expect(fake.connections[0]!.headers.Authorization?.startsWith("ProjectKey ")).toBe(true);
   expect(fake.connections[0]!.url.search).not.toContain("fixture");
+  stop();
+});
+
+it("backs off repeated problem frames and relists once per failed upgrade step", async () => {
+  vi.useFakeTimers();
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "http://127.0.0.1/api/v1", socket: fake.factory });
+  const relist = vi.fn(async () => "fresh");
+  const stop = client.watchResources({ scope: "installation", relist, onChange() {} });
+  const fatal = { version: 1, type: "problem", problem: issue(503, "unavailable").data };
+  fake.connections[0]!.socket.open();
+  fake.connections[0]!.socket.message(fatal);
+  await vi.advanceTimersByTimeAsync(250);
+  fake.connections[1]!.socket.open();
+  fake.connections[1]!.socket.message(fatal);
+  await vi.advanceTimersByTimeAsync(499);
+  expect(fake.connections).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(1);
+  fake.connections[2]!.socket.close(1006);
+  fake.connections[2]!.socket.close(1006);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(relist).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(relist).toHaveBeenCalledTimes(1);
+  expect(fake.connections).toHaveLength(4);
+  stop();
+});
+
+it("waits for the jittered reconnect deadline before relisting a failed upgrade", async () => {
+  vi.useFakeTimers();
+  vi.mocked(Math.random).mockReturnValue(0.9);
+  const fake = sockets();
+  const client = new CanaveralClient({ baseUrl: "http://127.0.0.1/api/v1", socket: fake.factory });
+  const relist = vi.fn(async () => "fresh");
+  const stop = client.watchResources({ scope: "installation", relist, onChange() {} });
+  fake.connections[0]!.socket.close(1006);
+  await vi.advanceTimersByTimeAsync(299);
+  expect(relist).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(relist).toHaveBeenCalledTimes(1);
   stop();
 });

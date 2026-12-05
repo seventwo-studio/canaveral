@@ -8,6 +8,10 @@ export const routes = {
     "method": "PATCH",
     "path": "/installation"
   },
+  "getInstallationDiagnostics": {
+    "method": "GET",
+    "path": "/installation/diagnostics"
+  },
   "listNodes": {
     "method": "GET",
     "path": "/nodes"

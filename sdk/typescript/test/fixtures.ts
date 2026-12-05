@@ -5,6 +5,10 @@ export const id = (i: number) => `00000000-0000-4000-8000-${String(i).padStart(1
 export const now = 1760000000;
 const meta = (i: number) => ({ id: id(i), createdAt: now, version: 1 });
 export const installation = { ...meta(1), name: "Canaveral One" } satisfies Schemas["Installation"];
+export const diagnostics = {
+  nodeId: id(2), daemonVersion: "1.0.0-test", uptimeSeconds: 42, roles: ["control", "host"],
+  store: { schemaVersion: 1, sizeBytes: 4096, lastApplied: null },
+} satisfies Schemas["InstallationDiagnostics"];
 export const node = { ...meta(2), name: "Local node", inventory: {
   platform: "linux", architecture: "aarch64", logicalCpus: 8, memoryBytes: 1024 ** 3,
   reportedAt: now, osName: "Linux", osVersion: "1", disk: { totalBytes: 1024 ** 3, availableBytes: 512 ** 3 },

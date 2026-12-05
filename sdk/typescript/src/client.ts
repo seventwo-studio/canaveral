@@ -1,3 +1,4 @@
+import { retryAfterDelay, retryDelay, waitForRetry } from "./backoff.js";
 import { routes } from "./routes.js";
 import type { components, operations } from "./schema.js";
 import { startWatch } from "./watch.js";
@@ -36,7 +37,7 @@ export interface ClientOptions {
   credentials?: Credentials;
   fetch?: typeof fetch;
   socket?: WatchFactory;
-  /** Number of immediate retries after an uncertain replayable mutation. Defaults to one. */
+  /** Number of automatic retries after an uncertain replayable mutation. Defaults to one. */
   mutationRetries?: number;
 }
 
@@ -62,11 +63,28 @@ export class TransportError extends Error {
   }
 }
 
-/** The request may have committed. For replayable calls keep the exact intent and IDs. */
-export class UncertainMutationError extends TransportError {
-  constructor(readonly operationId: string, readonly apiError?: ApiError) {
+/** The request may have committed. The prepared request stays private because it can contain a credential. */
+export class UncertainMutationError<T = unknown> extends TransportError {
+  readonly #replay?: (signal?: AbortSignal) => Promise<ApiResponse<T>>;
+
+  constructor(
+    readonly operationId: string,
+    readonly apiError?: ApiError,
+    replay?: (signal?: AbortSignal) => Promise<ApiResponse<T>>,
+  ) {
     super();
     this.name = "UncertainMutationError";
+    this.#replay = replay;
+  }
+
+  get canRetry() {
+    return this.#replay !== undefined;
+  }
+
+  /** Replay the exact prepared request with the original IDs and precondition. */
+  async retry(signal?: AbortSignal): Promise<ApiResponse<T>> {
+    if (!this.#replay) throw new Error("This operation cannot be replayed.");
+    return this.#replay(signal);
   }
 }
 
@@ -103,6 +121,7 @@ export class CanaveralClient {
   }
 
   getInstallation = this.bind("getInstallation");
+  getInstallationDiagnostics = this.bind("getInstallationDiagnostics");
   editInstallation = this.bind("editInstallation");
   listNodes = this.bind("listNodes");
   getNode = this.bind("getNode");
@@ -191,12 +210,17 @@ export class CanaveralClient {
     };
   }
 
-  private async send<T>(url: URL, init: RequestInit, operationId: string | undefined, replayable: boolean): Promise<ApiResponse<T>> {
+  private async send<T>(
+    url: URL, init: RequestInit, operationId: string | undefined, replayable: boolean,
+    deadline = Date.now() + 24 * 60 * 60 * 1000, priorFailures = 0,
+  ): Promise<ApiResponse<T>> {
     const retries = replayable ? this.mutationRetries : 0;
     for (let attempt = 0; ; attempt++) {
+      let retryAfter = 0;
       try {
-        const response = await this.fetcher(url, init);
+        const response = await this.fetcher(new URL(url), { ...init, headers: new Headers(init.headers) });
         if (!response.ok) {
+          if (response.status >= 500) retryAfter = retryAfterDelay(response.headers.get("retry-after"));
           if (response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/problem+json") {
             throw new TransportError();
           }
@@ -211,8 +235,21 @@ export class CanaveralClient {
       } catch (error) {
         if (init.signal?.aborted) throw init.signal.reason;
         if (error instanceof ApiError && (!operationId || error.status < 500)) throw error;
-        if (attempt < retries) continue;
-        if (operationId) throw new UncertainMutationError(operationId, error instanceof ApiError ? error : undefined);
+        const delay = Math.max(retryAfter, retryDelay(priorFailures + attempt));
+        const retryAt = Date.now() + delay;
+        if (attempt < retries && retryAt < deadline) {
+          await waitForRetry(delay, init.signal);
+          if (Date.now() < deadline) continue;
+        }
+        if (operationId) {
+          const replay = replayable && retryAt < deadline ? async (signal?: AbortSignal) => {
+            if (Date.now() >= deadline) throw new Error("The operation receipt window has ended.");
+            await waitForRetry(Math.max(0, retryAt - Date.now()), signal);
+            if (Date.now() >= deadline) throw new Error("The operation receipt window has ended.");
+            return this.send<T>(url, { ...init, signal }, operationId, true, deadline, priorFailures + attempt + 1);
+          } : undefined;
+          throw new UncertainMutationError(operationId, error instanceof ApiError ? error : undefined, replay);
+        }
         throw new TransportError();
       }
     }

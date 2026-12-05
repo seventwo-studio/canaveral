@@ -3,7 +3,7 @@ import { CanaveralClient, collectPages, generateCredential, paginate, setupAccou
 import type { Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, audit, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, audit, diagnostics, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -20,6 +20,7 @@ const empty: FakeReply = { status: 204 };
 
 const cases = {
   getInstallation: [c => c.getInstallation(), ok(installation)],
+  getInstallationDiagnostics: [c => c.getInstallationDiagnostics(), ok(diagnostics)],
   editInstallation: [c => c.editInstallation({ ...version, ...name }), ok(installation)],
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],

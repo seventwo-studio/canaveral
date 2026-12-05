@@ -1,3 +1,4 @@
+import { retryDelay } from "./backoff.js";
 import { ApiError } from "./client.js";
 import type { Schemas } from "./client.js";
 
@@ -56,7 +57,7 @@ export function startWatch(
     if (stopped()) return;
     state("reconnecting");
     // Delay even after a successful upgrade unless the stream delivered a valid frame.
-    const delay = Math.min(30_000, 250 * 2 ** Math.min(failures++, 7));
+    const delay = retryDelay(failures++);
     timer = setTimeout(() => void connect(), delay);
   }
 
@@ -103,7 +104,6 @@ export function startWatch(
         terminate("incompatible");
         return;
       }
-      failures = 0;
       if (message.type === "problem") {
         if (message.problem.code === "cursor_expired") needsRelist = true;
         else if ([401, 403, 404].includes(message.problem.status)) {
@@ -116,6 +116,7 @@ export function startWatch(
         later();
         return;
       }
+      failures = 0;
       if (message.type === "checkpoint") options.onCheckpoint?.(message.cursor);
       else options.onChange(message);
       cursor = message.cursor;
