@@ -44,6 +44,8 @@ pub(super) enum Org {
         id: Option<Uuid>,
         #[arg(long)]
         first_owner: Option<Uuid>,
+        #[arg(long)]
+        self_owner: bool,
     },
     List(Page),
     Show {
@@ -70,9 +72,21 @@ impl Org {
                 name,
                 id,
                 first_owner,
+                self_owner,
             } => {
                 let id = id.unwrap_or_else(Uuid::new_v4);
                 let owner = first_owner.unwrap_or_else(Uuid::new_v4);
+                if self_owner {
+                    let organisation = api
+                        .put(
+                            &format!("{base}/{id}"),
+                            json!({
+                                "name": name, "firstOwnerId": owner, "setup": null,
+                            }),
+                        )
+                        .await?;
+                    return Ok(json!({"organisation": organisation, "firstOwnerId": owner}));
+                }
                 let setup = token(CredentialKind::Setup)?;
                 let result = api
                     .put(

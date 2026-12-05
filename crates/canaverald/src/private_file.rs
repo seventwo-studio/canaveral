@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
@@ -9,18 +9,26 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).recursive(true).create(path)
 }
 
-pub fn read(path: &Path) -> io::Result<String> {
+pub fn open_private(path: &Path, create: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
+        .write(create)
+        .create(create)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.len() > 8192 {
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "credential file must be a regular user-only file",
+            "expected a regular user-only file",
         ));
     }
+    Ok(file)
+}
+
+pub fn read(path: &Path) -> io::Result<String> {
+    let file = open_private(path, false)?;
     let mut result = String::new();
     file.take(8193).read_to_string(&mut result)?;
     if result.len() > 8192 {
@@ -32,11 +40,19 @@ pub fn read(path: &Path) -> io::Result<String> {
     Ok(result)
 }
 
-pub fn write(path: &Path, contents: &[u8], replace: bool) -> io::Result<()> {
-    let parent = path
-        .parent()
+fn parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(Path::new("."))
+}
+
+pub fn write_durable(path: &Path, contents: &[u8], replace: bool) -> io::Result<()> {
+    write(path, contents, replace)?;
+    File::open(parent(path))?.sync_all()
+}
+
+pub fn write(path: &Path, contents: &[u8], replace: bool) -> io::Result<()> {
+    let parent = parent(path);
     private_dir(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(contents)?;

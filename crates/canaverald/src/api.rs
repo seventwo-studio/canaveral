@@ -1,6 +1,7 @@
 use crate::{
     auth::{self, RateLimit},
     cursor::{Owner, Position, Sealer},
+    diagnostics::{self, Diagnostics},
     now, watch, ApiResult,
 };
 use axum::{
@@ -14,7 +15,7 @@ use axum::{
 };
 use canaveral_domain::*;
 use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
@@ -34,6 +35,7 @@ pub struct ApiConfig {
 
 pub(crate) struct State<S> {
     pub store: Arc<S>,
+    pub diagnostics: Option<Diagnostics<S>>,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -81,6 +83,7 @@ impl<S: Store> State<S> {
 #[derive(Clone, Copy)]
 enum Endpoint {
     Installation,
+    Diagnostics,
     Nodes,
     Node,
     Organisations,
@@ -117,6 +120,7 @@ macro_rules! routes {
 
 routes! {
     GET "/installation" => Installation,
+    GET "/installation/diagnostics" => Diagnostics,
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
     GET "/nodes/{nodeId}" => Node,
@@ -160,13 +164,14 @@ pub async fn router<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
 ) -> Result<Router, ErrorCode> {
-    router_with_shutdown(store, config, None).await
+    router_with_shutdown(store, config, None, None).await
 }
 
 pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     store: Arc<S>,
     config: ApiConfig,
     shutdown: Option<tokio::sync::watch::Receiver<()>>,
+    diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
     let dummy = tokio::task::spawn_blocking(|| {
         PasswordHash::prepare("Canaveral unused dummy password for unknown accounts")
@@ -177,6 +182,7 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     let dashboard = config.dashboard.clone();
     let state = Arc::new(State {
         store,
+        diagnostics,
         config,
         dummy,
         sealer: Sealer::new().map_err(|e| e.0)?,
@@ -302,7 +308,13 @@ async fn dispatch<S: Store + 'static>(
     if protected {
         auth::origin(&parts.headers, &state.config.origin, false)?;
     }
-    let credentials = auth::authenticate(&parts.headers)?;
+    let credentials = auth::authenticate(&parts.headers).map_err(|error| {
+        if matches!(endpoint, Endpoint::Diagnostics) {
+            ErrorCode::NotFound.into()
+        } else {
+            error
+        }
+    })?;
     if protected && credentials.cookie {
         auth::origin(&parts.headers, &state.config.origin, true)?;
     }
@@ -342,7 +354,7 @@ async fn dispatch<S: Store + 'static>(
         return auth::sign_in(&state, request, ip, required(ids.session_id)?, id).await;
     }
     let (actor, mutation) = if matches!(endpoint, Endpoint::Setup) {
-        input::redeem(&state, request).await?
+        input::redeem(&state, request, credentials.actor).await?
     } else {
         (
             credentials.actor,
@@ -366,7 +378,7 @@ async fn dispatch<S: Store + 'static>(
             } else {
                 StatusCode::OK
             };
-            Ok(resource_response(status, resource))
+            resource_response(status, resource)
         }
         Applied::Empty => {
             let mut response = StatusCode::NO_CONTENT.into_response();
@@ -414,28 +426,15 @@ pub(crate) async fn body<T: DeserializeOwned>(request: Request) -> ApiResult<T> 
     serde_json::from_slice(&bytes).map_err(|_| ErrorCode::InvalidRequest.into())
 }
 
-pub(crate) fn resource_json(resource: Resource) -> Value {
-    match resource {
-        Resource::Installation(value) => json!(value),
-        Resource::Node(value) => json!(value),
-        Resource::Organisation(value) => json!(OrganisationProjection::from(value)),
-        Resource::OrganisationMember(value) => json!(value),
-        Resource::Project(value) => json!(value),
-        Resource::ProjectMember(value) => json!(value),
-        Resource::ProjectKey(value) => json!(value),
-        Resource::SetupAudit(value) => json!(value),
-        Resource::Account(value) => json!(value),
-    }
-}
-
-fn resource_response(status: StatusCode, resource: Resource) -> Response {
+fn resource_response(status: StatusCode, resource: Resource) -> ApiResult<Response> {
     let version = resource.version();
-    let mut response = (status, Json(resource_json(resource))).into_response();
+    let body = resource.api_body().map_err(|_| ErrorCode::Internal)?;
+    let mut response = (status, Json(body)).into_response();
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&format!("\"{version}\"")).expect("numeric version"),
     );
-    response
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -460,6 +459,7 @@ async fn get<S: Store>(
     let kind = match endpoint {
         Endpoint::Installation => QueryKind::Get(Subject::Installation),
         Endpoint::Me => QueryKind::Me,
+        Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::Nodes
         | Endpoint::Organisations
         | Endpoint::OrganisationMembers
@@ -472,7 +472,8 @@ async fn get<S: Store>(
         _ => QueryKind::Get(Subject::Object(endpoint.object(ids)?)),
     };
     match state.read(actor, kind).await?.value {
-        View::Resource(resource) => Ok(resource_response(StatusCode::OK, resource)),
+        View::Resource(resource) => resource_response(StatusCode::OK, resource),
+        View::Me(me) => Ok(Json(me).into_response()),
         _ => Err(ErrorCode::Internal.into()),
     }
 }
@@ -532,8 +533,9 @@ async fn list<S: Store>(
         .transpose()?;
     let items = page
         .items
-        .into_iter()
-        .map(resource_json)
-        .collect::<Vec<_>>();
+        .iter()
+        .map(Resource::api_body)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ErrorCode::Internal)?;
     Ok(Json(json!({ "items": items, "nextCursor": next, "watchCursor": watch })).into_response())
 }

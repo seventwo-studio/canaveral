@@ -1,4 +1,4 @@
-use crate::{api::router_with_shutdown, ApiConfig};
+use crate::{api::router_with_shutdown, ApiConfig, Diagnostics};
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request},
@@ -9,14 +9,7 @@ use canaveral_domain::Store;
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use std::{
-    error::Error,
-    fs::File,
-    future::Future,
-    io::{self, BufReader},
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    error::Error, future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_rustls::TlsAcceptor;
@@ -68,11 +61,10 @@ impl BoundListener {
         let origin = match config.origin {
             Some(origin) => {
                 let url = reqwest::Url::parse(&origin).map_err(|_| "invalid configured origin")?;
-                let canonical = url.origin().ascii_serialization();
-                if url.scheme() != scheme || canonical != origin {
+                if url.scheme() != scheme || url.origin().ascii_serialization() != origin {
                     return Err("origin must be an HTTP(S) origin with the listener's scheme, without a path".into());
                 }
-                canonical
+                origin
             }
             None => {
                 let url = reqwest::Url::parse(&format!("{scheme}://{}", listener.local_addr()?))?;
@@ -93,20 +85,18 @@ impl BoundListener {
 }
 
 fn load_tls(cert: PathBuf, key: PathBuf) -> Result<TlsAcceptor, ServerError> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let invalid = |_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "could not load TLS certificate or private key",
         )
     };
-    let mut cert = BufReader::new(File::open(cert).map_err(invalid)?);
-    let mut key = BufReader::new(File::open(key).map_err(invalid)?);
-    let chain = rustls_pemfile::certs(&mut cert)
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(invalid)?;
-    let key = rustls_pemfile::private_key(&mut key)
+    let chain = CertificateDer::pem_file_iter(cert)
         .map_err(invalid)?
-        .ok_or("TLS private key missing")?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(invalid)?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(invalid)?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -124,18 +114,31 @@ pub async fn serve<S: Store + 'static>(
     store: Arc<S>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    serve_with_diagnostics(listener, store, shutdown, None).await
+}
+
+/// Serve with local diagnostics supplied by the control process.
+pub async fn serve_with_diagnostics<S: Store + 'static>(
+    listener: BoundListener,
+    store: Arc<S>,
+    shutdown: impl Future<Output = ()>,
+    diagnostics: Option<Diagnostics<S>>,
+) -> Result<(), ServerError> {
     let (active, stop) = tokio::sync::watch::channel(());
-    let app = router_with_shutdown(store, listener.api, Some(stop))
+    let app = router_with_shutdown(store, listener.api, Some(stop), diagnostics)
         .await
         .map_err(|code| code.title())?;
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
-    loop {
+    let result = loop {
         tokio::select! {
-            _ = &mut shutdown => break,
+            _ = &mut shutdown => break Ok(()),
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             result = listener.listener.accept() => {
-                let (stream, peer) = result?;
+                let (stream, peer) = match result {
+                    Ok(peer) => peer,
+                    Err(error) => break Err(error.into()),
+                };
                 let service = TowerToHyperService::new(app.clone().layer(axum::Extension(ConnectInfo(peer))));
                 let tls = listener.tls.clone();
                 connections.spawn(async move {
@@ -151,10 +154,12 @@ pub async fn serve<S: Store + 'static>(
                 });
             }
         }
-    }
-    drop(active);
+    };
+    let _ = active.send(());
+    drop(app);
     connections.shutdown().await;
-    Ok(())
+    active.closed().await;
+    result
 }
 
 pub(crate) async fn static_file(directory: PathBuf, request: Request) -> Response {

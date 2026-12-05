@@ -59,10 +59,12 @@ enum Operation {
     Setup {
         #[arg(long)]
         credential_file: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "accept")]
         password_file: Option<PathBuf>,
-        #[arg(long)]
-        display_name: String,
+        #[arg(long, required_unless_present = "accept", conflicts_with = "accept")]
+        display_name: Option<String>,
+        #[arg(long, help = "Join under the account in the session file")]
+        accept: bool,
     },
     Login {
         account_id: Uuid,
@@ -71,7 +73,18 @@ enum Operation {
     },
     Logout,
     Whoami,
-    Status,
+    Status {
+        #[arg(long)]
+        local: bool,
+        #[arg(long, requires = "local")]
+        system: bool,
+        #[arg(long, requires = "local")]
+        config: Option<PathBuf>,
+        #[arg(long, requires = "local")]
+        state_dir: Option<PathBuf>,
+        #[arg(long, requires = "local")]
+        runtime_dir: Option<PathBuf>,
+    },
     Org {
         #[command(subcommand)]
         command: resources::Org,
@@ -331,6 +344,16 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         serve.run(args.output).await?;
         return Ok(None);
     }
+    if let Operation::Status {
+        local: true,
+        system,
+        config,
+        state_dir,
+        runtime_dir,
+    } = args.command
+    {
+        return config::inspect_local(system, config, state_dir, runtime_dir).map(Some);
+    }
     let file = match args.session_file {
         Some(file) => file,
         None => config::session_path()?,
@@ -342,27 +365,27 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             credential_file,
             password_file,
             display_name,
+            accept,
         } => {
             let credential = secret(credential_file.as_deref(), "Setup credential: ")?;
             let digest = CredentialKind::Setup
                 .verifier(&credential)
                 .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
-            let password = secret(password_file.as_deref(), "New password: ")?;
+            let body = if accept {
+                json!({"token": credential})
+            } else {
+                let password = secret(password_file.as_deref(), "New password: ")?;
+                json!({"token": credential, "displayName": display_name, "password": password})
+            };
             let result = api
-                .call(
-                    Method::PUT,
-                    "/auth/setup",
-                    Some(json!({
-                        "token": credential, "displayName": display_name, "password": password,
-                    })),
-                    None,
-                    false,
-                )
+                .call(Method::PUT, "/auth/setup", Some(body), None, accept)
                 .await;
-            if matches!(
-                result,
-                Err(Failure::Network | Failure::Api(ErrorCode::Unavailable))
-            ) {
+            if !accept
+                && matches!(
+                    result,
+                    Err(Failure::Network | Failure::Api(ErrorCode::Unavailable))
+                )
+            {
                 eprintln!(
                     "Setup status is uncertain. Login ID: {}",
                     digest.setup_account_id()
@@ -407,10 +430,11 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             }
         }
         Operation::Whoami => api.get("/me").await?,
-        Operation::Status => {
+        Operation::Status { .. } => {
             let installation = api.get("/installation").await?;
             let nodes = api.get("/nodes").await?;
-            json!({"installation": installation, "nodes": nodes["items"]})
+            let diagnostics = api.get("/installation/diagnostics").await?;
+            json!({"installation": installation, "nodes": nodes["items"], "diagnostics": diagnostics})
         }
         Operation::Org { command } => command.run(&api).await?,
         Operation::Member {
