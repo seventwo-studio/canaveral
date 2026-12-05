@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Three kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D23 and cited where it is used.
+  as D1 to D32 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Open**: not decided. Listed under [open decisions](#open-decisions) with a
@@ -134,9 +134,12 @@ installation (see [clustering](#clustering-and-failover)).
 The control role owns intent and never executes workloads:
 
 - **The API**, the only way in (see [clients](#clients-and-the-api)).
-- **Cluster state**: every resource's desired and observed state, replicated
-  between control nodes by consensus. One control node is a cluster of one.
-  There is no external database to install.
+- **Cluster state**: every resource's desired and observed state. It lives in
+  a SQLite database on each control node, and changes are agreed between
+  control nodes with the Raft protocol, built into the daemon (D24). A change
+  is committed once a majority has it and is then applied to every copy. One
+  control node is a cluster of one. There is no external database to install,
+  and a host-only node holds no copy.
 - **Identity and tenancy**: organisations, projects, members, keys and quotas.
 - **Scheduler and queue**: decides which node runs what, admits waiting
   requests, enforces budgets and quotas, and chooses what to preempt.
@@ -184,31 +187,12 @@ and they are handled separately:
 
 | Control nodes | A host-only node is lost | A control node is lost |
 | --- | --- | --- |
-| 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Workloads on other nodes keep running. If it never returns, the cluster state is restored from backup. |
-| 2 | Automatic | No majority is left. The survivor proposes a recovery and waits for the operator to approve it. |
+| 1 | Automatic failover of its workloads | Nothing can be decided until it returns. Other nodes keep running what they run, except that failover-protected workloads stop when their [lease](#leases-and-timing) runs out and start again on its return. If it never returns, the cluster state is restored from backup. |
+| 2 | Automatic | No majority is left. Everything keeps running where it is. The survivor proposes a [recovery](#recovery-by-approval) and waits for the operator to approve it. |
 | 3 or more | Automatic | Automatic while a majority remains. |
 
 A two-machine installation that wants failover without approval adds a
 control-only third node.
-
-### Recovery by approval
-
-With two control nodes and one lost, the survivor cannot commit a change by
-itself and cannot tell a dead peer from an unreachable one. Approval is
-therefore not an ordinary change. It is a forced recovery in which the
-operator states that the other machine is really down:
-
-- The survivor shows what it would restart and asks the operator to confirm
-  that the other machine is powered off or disconnected.
-- On approval the survivor starts a new **recovery epoch** as a cluster of one
-  and carries out the failover.
-- A node from an older epoch is never let back in as it is. When it
-  reconnects it stops its failover-protected workloads, detaches its volumes
-  and discards its copy of the cluster state, then joins as a new member.
-- If the operator approves while the other machine is in fact running and
-  only unreachable, both may run the same workload until they reconnect. Two
-  machines cannot rule that out, and the approval prompt says so. A volume
-  whose engine excludes the old writer is still protected.
 
 ### What can fail over
 
@@ -237,20 +221,128 @@ Canaveral layers three mechanisms:
    attached anywhere else, its storage engine revokes the old node's right to
    write and confirms it. An engine that cannot exclude the old writer cannot
    back a failover-protected volume.
-2. **Network exclusion.** The lost node's mesh identity is revoked, which cuts
-   it and its workloads off from project networks, storage and ingress.
+2. **Network exclusion.** The lost node's mesh key is revoked, which cuts it
+   and its workloads off from project networks, storage and ingress. It counts
+   as confirmed when the revocation is committed in the cluster state and
+   every node that is not itself suspect has applied it.
 3. **Self-stop.** A failover-protected workload runs under a small supervisor
-   process, separate from the daemon, that holds a time-bounded lease and
-   stops the workload when the lease is not renewed. Release 0.9 supervises
-   leased devices this way. Self-stop shortens the overlap and is never relied
-   on alone. It is armed only where another node could take the workload over,
-   so a single machine never stops its own workloads because its daemon
-   restarted.
+   process, separate from the daemon, that stops the workload when the node's
+   lease runs out (D31). Release 0.9 supervises leased devices this way.
+   Self-stop removes the old copy before the replacement starts in the normal
+   case, including for workloads with no storage to lock. It is never relied
+   on alone.
 
 A replacement starts only after storage and network exclusion are confirmed.
-The lease timings, the epoch format, when self-stop is armed and how a stale
-node rejoins are [open](#open-decisions) (O15) and must be settled and proven
-on real machines before any stateful workload is failed over.
+
+### Leases and timing
+
+The defaults give about two minutes from a real failure to a running
+replacement (D30). An operator can change them per installation within bounds
+that keep the rules below true.
+
+| Moment | Default | What happens |
+| --- | --- | --- |
+| Heartbeat | every 5 s | A node reports to the control role. Each acknowledged heartbeat renews the node's lease. |
+| Suspect | 15 s without a heartbeat | Nothing new is placed on the node. |
+| Lease end, on the node | 90 s after it sent its last acknowledged heartbeat | Supervisors stop the node's failover-protected workloads. |
+| Lost, in the cluster | 90 s without a heartbeat, plus a 15 s margin | The control role records the node as lost, then excludes it and starts replacements. |
+
+The rules that make this safe:
+
+- **The node's clock runs out first.** The node counts from when it sent the
+  heartbeat, the control role from when it received it, and the control role
+  adds a margin. Both use a clock that keeps counting while the machine
+  sleeps, and a supervisor checks its deadline the moment the machine wakes.
+- **A new leader waits.** The control role records a node as lost only after
+  it has held a majority without interruption for a full lease period plus
+  the margin and has heard nothing from the node in that time. A leader that
+  was just elected, or that just regained its majority, therefore cannot act
+  on a lease it does not know about.
+- **No majority, no stopping.** A control node that has no majority answers
+  heartbeats with a notice saying so, and each notice is valid for one lease
+  period. A node that holds current notices from at least half of all control
+  nodes keeps its workloads running: no majority can exist without one of
+  those control nodes, so nobody can be replacing its workloads. This is what
+  keeps both halves of a split two-machine installation running.
+- **Armed only where it matters.** Self-stop applies to workloads marked as
+  protected by failover, in an installation with at least one other node. A
+  single machine never stops its own workloads because its daemon restarted.
+- **Planned maintenance extends leases.** Before a control node goes down on
+  purpose and takes the majority with it, it grants the other nodes a lease
+  that covers the maintenance window, records that, and records no node as
+  lost before the window has passed.
+
+One consequence needs saying plainly. A node that can reach no control node at
+all cannot tell a dead control role from its own isolation, so it stops its
+protected workloads at the deadline. In an installation with a single control
+node, an unplanned outage of that node for more than 90 seconds therefore
+stops the protected workloads on the other machines, and they are started
+again when it returns. An installation that protects workloads should run
+three control nodes. Whether a node may also rely on what its fellow hosts can
+see is [open](#open-decisions) (O16).
+
+### Recovery by approval
+
+When the control role has lost its majority and cannot get it back (one of two
+control nodes is gone, or two of three), the survivors cannot commit a change
+and cannot tell a dead peer from an unreachable one. Approval is therefore not
+an ordinary change. It is a forced recovery in which the operator states that
+the missing machines are really down:
+
+- A survivor shows what it would restart and asks the operator to confirm
+  that the missing machines are powered off or disconnected.
+- On approval the survivor makes itself the only control node, starts a new
+  **recovery epoch**, revokes the mesh keys of the missing nodes and carries
+  out the failover. Other surviving control nodes rejoin it.
+- The epoch is a number kept with the cluster's identity in the cluster state
+  and on every node, and every message between nodes carries it. A node from
+  an older epoch is refused and told to [rejoin](#a-node-returns).
+- If the operator approves while a missing machine is in fact running and
+  only unreachable, both sides may run the same workload until they
+  reconnect, because that machine may be holding no-majority notices. Two
+  machines cannot rule this out, and the approval prompt says so. A volume
+  whose engine excludes the old writer is still protected.
+
+### A node returns
+
+A node that was recorded as lost, or that comes from an older epoch, is let
+back in automatically, and its old data is kept (D32):
+
+- It stops any failover-protected workload it still runs and detaches its
+  volumes. Leftovers of ephemeral environments are swept.
+- It gets a new mesh key; the old one stays revoked.
+- A control node from the current epoch catches up from the others. A node
+  from an older epoch discards its copy of the cluster state and joins as a
+  new member, and gets its roles back once it has caught up.
+- Its old copies of volumes are never deleted automatically. They are kept,
+  marked as stale copies and left unattached, until the storage engine has
+  resynchronised them from the current copy or the operator discards them.
+
+### What phase 1 must prove
+
+Before any stateful workload is failed over, these are shown on real machines
+with a stateless VM, on both Macs and Linux, with timestamps from both sides:
+
+1. Three control nodes, one host powered off: the replacement runs within the
+   stated time.
+2. A host cut off from the network but still running: its supervisor stops
+   the workload before the replacement starts. Repeated with the daemon
+   paused and with the daemon killed.
+3. A host put to sleep past its deadline and woken: the workload is stopped
+   on waking and the node has no mesh access.
+4. Two control nodes split from each other: both keep running and nothing is
+   failed over. After approval on one side and reconnection, the other side
+   rejoins by itself and no duplicate remains.
+5. Two of three control nodes lost: recovery by approval works, and a
+   returning node from the old epoch is refused until it has rejoined.
+6. A single control node stopped for planned maintenance: no host stops a
+   workload. Stopped without warning for longer than the lease: protected
+   workloads stop and are started again on its return.
+7. A soak test on an ordinary home network with the default timings and no
+   false failover.
+
+Stateful failover in phase 4 additionally needs each storage engine's writer
+exclusion shown the same way.
 
 Failover, volume attachment and the deletion of persistent data are the places
 where Canaveral stays strict and never guesses (D18).
@@ -262,12 +354,26 @@ where Canaveral stays strict and never guesses (D18).
 Canaveral builds its own encrypted overlay between its nodes when they join
 (D10). It carries control traffic, storage traffic and workload networks, and
 it works across home networks, offices and cloud machines without the operator
-arranging a VPN. Canaveral owns the keys, their rotation and NAT traversal.
-Where two nodes cannot reach each other directly, traffic is relayed through a
-node that both can reach. An installation therefore needs at least one node
-that the others can reach, or a relay the operator provides; Canaveral does
-not depend on a relay service run by anyone else. How nodes find each other
-and which node relays is [open](#open-decisions) (O5).
+arranging a VPN.
+
+The overlay is WireGuard, managed by Canaveral (D25). A Linux node uses the
+kernel's WireGuard. A Mac runs a userspace WireGuard inside the daemon. The
+control role holds every node's public key and known addresses, tells each
+node which peers to accept, and rotates and revokes keys. No operator edits a
+WireGuard configuration.
+
+Nodes connect directly where they can. Each node learns its own outside
+address from a node it can reach and tries to open a direct path to its
+peers. Where that fails, a reachable node relays the encrypted packets, which
+it cannot read (D26). An installation therefore needs at least one node that
+the others can reach: a public address, a forwarded port, or the same local
+network. A small control-only node on a cloud machine fills that role and is
+also the tiebreaker for a two-machine installation. Canaveral does not depend
+on a relay or discovery service run by anyone else.
+
+A joining node cannot use the mesh yet. Its join token names a reachable node
+and the cluster's certificate, and the first exchange runs over an ordinary
+TLS connection to that node.
 
 ### Workload networks
 
@@ -372,7 +478,7 @@ Four kinds of environment (D4):
 
 | Kind | What the holder gets | Runs on |
 | --- | --- | --- |
-| **Linux sandbox** | A disposable Linux machine with a shell, files and controlled network | A microVM on Linux or Mac nodes |
+| **Linux sandbox** | A disposable Linux machine with a shell, files and controlled network | A microVM: Firecracker on Linux nodes, Apple virtualisation on Macs (D28) |
 | **Desktop** | A Linux, macOS or Windows desktop driven by screen, input and accessibility | Linux desktops anywhere; macOS on Macs; Windows on Linux nodes |
 | **Mobile device** | An Android emulator or iOS simulator | Android on Linux or Mac nodes; iOS on Macs |
 | **Browser session** | A real browser driven through an automation API | Linux or Mac nodes |
@@ -428,7 +534,7 @@ Four kinds of workload (D3), plus the [storage](#storage) resources:
 | Kind | Notes |
 | --- | --- |
 | **Linux VM** | With or without a desktop. Any node. |
-| **macOS VM** | Macs only. Apple's framework runs at most two macOS guests per Mac at a time. |
+| **macOS VM** | Macs only, at most two per Mac at a time. Apple's macOS licence sets that limit and restricts offering macOS guests to others as a service, so an operator who serves several organisations must check the licence. |
 | **Windows VM** | Linux nodes with KVM. The operator supplies the licence and install media. |
 | **Container or service** | One or more containers with ports, volumes, health checks, a restart policy and a replica count. Containers need a Linux kernel, so a Mac runs them inside a Linux VM. How containers of different organisations are kept apart on one node is [open](#open-decisions) (O8). |
 | **Model** | A model served as a long-lived endpoint (see [models](#models)). |
@@ -603,6 +709,25 @@ which the SDK and reference documentation are generated.
   pinned, verified versions and supervises. They are not linked into the
   binary.
 
+The foundations chosen so far:
+
+| Part | Linux node | Mac node | Decision |
+| --- | --- | --- | --- |
+| Cluster state | The openraft library with SQLite, inside the daemon | The same | D24 |
+| Mesh | WireGuard in the kernel | WireGuard in userspace inside the daemon (GotaTun) | D25 |
+| VMs and desktops | QEMU with KVM, driven directly by the daemon, not through libvirt | Apple's Virtualization framework through the Swift helper | D27 |
+| Windows VMs | QEMU with UEFI firmware and a virtual TPM | Not available | D27 |
+| Linux sandboxes | Firecracker | Apple's Virtualization framework, direct kernel boot | D28 |
+| Containers | containerd with runc | containerd with runc inside a Linux VM | D29 |
+
+Two cautions follow from these choices. openraft is still before version 1.0
+and may change its interfaces between releases, so the daemon pins a version
+and keeps it behind one internal interface. Firecracker runs Linux guests
+only and has a deliberately small set of devices, so a sandbox that needs
+more than a disk, a network and the agent channel runs under QEMU instead.
+Both choices sit behind the driver interface and can be revisited with
+measurements.
+
 ## Installation and updates
 
 Two first-class routes (D22):
@@ -655,7 +780,7 @@ order of the later phases is derived and may change.
 | Phase | Result | Proven by |
 | --- | --- | --- |
 | 0. Foundation | The Rust daemon with both roles on one node, the API, organisations, projects and keys, the dashboard on the API, the install command | One Mac and one Linux machine each run a complete single-node installation |
-| 1. Cluster | Joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM) placed, moved and failed over across three nodes of one CPU architecture, then across two with approval, including a node that returns from an older epoch |
+| 1. Cluster | Joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM, under QEMU on Linux and Apple virtualisation on Macs) placed, moved and failed over, passing every item in [what phase 1 must prove](#what-phase-1-must-prove) |
 | 2. Ephemeral | The queue, quotas, leases, preemption, the guest agent and capabilities; sandboxes, mobile devices, desktops, browsers | Each kind leased by an agent on real hardware |
 | 3. Permanent | macOS and Windows VMs, containers and services, stack files, workload networks, ingress and tunnel providers | A multi-container service reachable at a public hostname |
 | 4. Storage | Volumes (local, remote, replicated), images, buckets, databases, shares, backup; failover for stateful workloads | A VM on one node with a replicated volume on two others survives the loss of its compute node or of one storage node, with the old writer excluded |
@@ -665,17 +790,16 @@ order of the later phases is derived and may change.
 
 ## Open decisions
 
-None of these is settled. Each has a recommendation. O4, O5, O7 and O15 block phase 1 and must be settled first.
+None of these is settled. Each has a recommendation. O4, O5, O7 and O15 blocked
+the cluster phase and were settled on 5 December 2026 as D24 to D32; their
+numbers are not reused. Nothing open blocks phase 0 or phase 1.
 
 | # | Question | Recommendation |
 | --- | --- | --- |
 | O1 | Which built features stay: warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the formal qualification-record system. The owner was asked and did not answer. | Keep the first three, generalised to every environment kind. Replace the qualification promotion system with a plain record per hardware trial. |
 | O2 | Are the CLI and MCP server Rust, inside the one binary, or TypeScript clients? | Rust, in the binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
 | O3 | Does the daemon serve the dashboard's built files? | Yes, as static files only, so a single machine has a UI with nothing else to deploy. No dashboard logic in the daemon. |
-| O4 | Cluster state store | An embedded consensus library with a local store, inside the binary. No external etcd or database. |
-| O5 | Mesh implementation, and how nodes find and relay for each other when none has a public address | WireGuard: the kernel module on Linux, a userspace implementation on macOS. Any node the others can reach may relay; an installation with no such node needs an operator-provided relay. Needed for phase 1. |
 | O6 | Default engine per storage kind, for the model endpoint and for ingress | Choose by licence, single-node footprint and behaviour with two or three nodes. One default each; alternatives behind the interface later. |
-| O7 | VM and microVM runtime on Linux, and the container runtime | One KVM-based runtime for both VMs and sandboxes if it can boot Windows; an OCI runtime for containers. |
 | O8 | Containers on a node shared by several organisations | Run each organisation's containers inside its own VM on a shared node; directly on a node dedicated to one organisation. |
 | O9 | iOS simulators are shared-host workloads. How are they placed between organisations: one organisation per Mac, or inside macOS guests? | One organisation per Mac for now, for trusted code only. Guests would isolate properly but Apple allows two per Mac. |
 | O10 | API transport and style | HTTP and JSON described by OpenAPI, WebSocket for streams. Revisit only if generated clients prove inadequate. |
@@ -683,12 +807,14 @@ None of these is settled. Each has a recommendation. O4, O5, O7 and O15 block ph
 | O12 | Secrets for workloads and pipelines | A secret resource per project, encrypted in the cluster state, injected at start. No external secret manager required. |
 | O13 | Can an operator read an organisation's data? | Not by default. A recorded, visible break-glass grant when needed. |
 | O14 | Pipeline file format | One documented format that the block editor reads and writes without loss. |
-| O15 | Failover mechanics: lease timings, the recovery epoch format, when self-stop is armed, how a stale node rejoins, and what counts as confirmed storage and network exclusion | Settle in phase 1 and prove on real machines with a stateless workload before any stateful failover. Prefer storage exclusion as the authority and treat self-stop as an optimisation. |
+| O16 | May a node that reaches no control node keep its protected workloads running when it can reach every other host and none of them reaches a control majority either? It would spare a single-control-node installation from stopping workloads when that node crashes. | Not in phase 1. Evaluate after the phase 1 proofs, because it is only safe if the node's list of hosts is provably current. |
 
 ## Decision log
 
-Decisions from the owner interview of 5 December 2026. Quoted text is the
-owner's own wording where it differed from the offered options.
+Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
+the first interview and D24 to D32 from the second, which settled the four
+decisions that blocked the cluster phase. Quoted text is the owner's own
+wording where it differed from the offered options.
 
 | # | Topic | Decision |
 | --- | --- | --- |
@@ -715,3 +841,12 @@ owner's own wording where it differed from the offered options.
 | D21 | CI/CD | "Integrate with GitHub but also be its own pipeline (visual blocks) so it's up to the user." |
 | D22 | Install | The install command and Canaveral OS are both first-class. |
 | D23 | Build order | Cluster first, then workload kinds one by one. |
+| D24 | State store | Raft inside the binary with SQLite state: the openraft library, each committed change applied to a SQLite database on every control node. |
+| D25 | Mesh | WireGuard, managed by Canaveral: the kernel's WireGuard on Linux, a userspace WireGuard in Rust inside the daemon on macOS. |
+| D26 | Reachability | Any reachable node relays. An installation needs at least one node the others can reach. No hosted relay service. |
+| D27 | VMs on Linux | QEMU for full VMs and desktops, plus a separate microVM monitor for sandboxes. libvirt was offered and not chosen. |
+| D28 | Sandbox monitor | Firecracker. |
+| D29 | Containers | containerd with runc. |
+| D30 | Failover timing | About two minutes, adjustable: suspect after 15 seconds of silence, lost after 90. |
+| D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
+| D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
