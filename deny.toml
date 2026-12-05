@@ -1,0 +1,18 @@
+[graph]
+# Audit the new core. The 0.9 roots retain their existing checks.
+exclude = [
+    "canaveral-apple-native",
+    "canaveral-apple-satellite",
+    "canaveral-boot-bundle",
+    "canaveral-execution-core",
+    "canaveral-guest-agent",
+    "canaveral-guest-protocol",
+    "canaveral-host-installer",
+    "canaveral-libvirt-native",
+    "canaveral-mobile-native",
+    "canaveral-model-execution",
+    "canaveral-runner-client",
+]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Unicode-3.0"]
