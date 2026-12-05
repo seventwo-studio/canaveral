@@ -9,7 +9,7 @@ export type WatchScope =
   | { scope: "organisation"; organisationId: string }
   | { scope: "project"; organisationId: string; projectId: string };
 
-export type WatchState = "connecting" | "live" | "reconnecting" | "relisting" | "revoked" | "incompatible";
+export type WatchState = "connecting" | "live" | "reconnecting" | "relisting" | "signed-out" | "access-lost" | "incompatible";
 export interface WatchSocket {
   readonly protocol: string;
   addEventListener(type: "open", handler: () => void): void;
@@ -37,7 +37,7 @@ export function startWatch(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cursor = options.cursor ?? null;
   let failures = 0;
-  let needsRelist = false;
+  let needsRelist = options.cursor === undefined;
   const controller = new AbortController();
   const stopped = () => controller.signal.aborted;
   const state = (value: WatchState) => options.onState?.(value);
@@ -48,7 +48,7 @@ export function startWatch(
     socket = undefined;
     previous?.close();
   };
-  const terminate = (value: "revoked" | "incompatible") => {
+  const terminate = (value: "signed-out" | "access-lost" | "incompatible") => {
     destroy();
     state(value);
   };
@@ -70,7 +70,8 @@ export function startWatch(
         needsRelist = false;
       } catch (error) {
         if (stopped()) return;
-        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) terminate("revoked");
+        if (error instanceof ApiError && error.status === 401) terminate("signed-out");
+        else if (error instanceof ApiError && [403, 404].includes(error.status)) terminate("access-lost");
         else later();
         return;
       }
@@ -89,13 +90,11 @@ export function startWatch(
       return;
     }
     socket = current;
-    let opened = false;
+    let live = false;
     const active = () => socket === current && !stopped();
     current.addEventListener("open", () => {
       if (!active()) return;
-      opened = true;
       if (current.protocol !== protocol) terminate("incompatible");
-      else state("live");
     });
     current.addEventListener("message", event => {
       if (!active()) return;
@@ -104,19 +103,13 @@ export function startWatch(
         terminate("incompatible");
         return;
       }
-      if (message.type === "problem") {
-        if (message.problem.code === "cursor_expired") needsRelist = true;
-        else if ([401, 403, 404].includes(message.problem.status)) {
-          terminate("revoked");
-          return;
-        }
-        // A terminal problem frame is followed by a close. Retire this socket now.
-        socket = undefined;
-        current.close();
-        later();
-        return;
-      }
+      // The server sends the refusal before closing. The close code drives recovery.
+      if (message.type === "problem") return;
       failures = 0;
+      if (!live) {
+        live = true;
+        state("live");
+      }
       if (message.type === "checkpoint") options.onCheckpoint?.(message.cursor);
       else options.onChange(message);
       cursor = message.cursor;
@@ -124,11 +117,10 @@ export function startWatch(
     current.addEventListener("close", event => {
       if (!active()) return;
       socket = undefined;
-      if (event.code === 4403) terminate("revoked");
+      if (event.code === 4401) terminate("signed-out");
+      else if (event.code === 4403) terminate("access-lost");
       else {
-        // Browsers hide HTTP handshake status (including 410). Relist on a failed
-        // upgrade with a cursor and let the authenticated read distinguish lost access.
-        needsRelist = event.code === 4409 || !opened;
+        needsRelist = event.code === 4409;
         later();
       }
     });

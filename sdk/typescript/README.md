@@ -41,12 +41,23 @@ error keeps the full prepared request, including generated IDs, preconditions
 and serialized input, in a private closure. The SDK protects the 24-hour
 receipt window and delays retries with capped exponential backoff and jitter.
 On 5xx it also honours `Retry-After` (seconds or an HTTP date). The original
-API problem is available as `error.apiError` when supplied.
+API problem is available as `error.apiError` when supplied. A 408
+`request_timeout` replays the same prepared mutation. Reads retry a timeout
+once without adding an operation ID.
 
 Sign-in, setup redemption and sign-out have different recovery rules. A new
 sign-in requires fresh IDs. For setup of a new account, derive the login ID
 with `setupAccountId` and try signing in. Check memberships after uncertain
 invitation acceptance and check `getMe` after uncertain sign-out.
+
+## Grant candidates
+
+Call `listGrantCandidates({ organisationId, projectId, cursor })` to list
+eligible organisation memberships by display name. The organisation ID is a
+required query parameter even though the project ID is in the path. Pass this
+method to `paginate` to read all candidates. Candidate pages have no watch
+checkpoint. Use the list item’s `version` for organisation updates without
+an extra GET.
 
 ## Watches
 
@@ -54,8 +65,12 @@ Use `collectPages` for the first page's watch checkpoint plus all list items.
 Pass the checkpoint, a scoped `relist` callback and an `onChange` callback to
 `watchResources`. The latter returns a function that closes the connection
 and cancels pending reconnects. Compare resource versions if applying events
-directly to cached rows. A 4403 close ends the subscription. The SDK calls
-`relist` after cursor expiry or a failed browser handshake with opaque status.
+directly to cached rows. The SDK calls `relist` at first start
+when no snapshot cursor was supplied and after close code 4409. Close code
+4401 surfaces `signed-out` and 4403 surfaces `access-lost`; both end the
+subscription. Store unavailability and failed handshakes reconnect with a
+jittered delay and resume the existing cursor. Browsers hide the failed
+upgrade status and its `Retry-After` header.
 
 Cookie watches use the browser's WebSocket automatically. In Node, bearer and
 project key watches require a `socket(url, protocol, headers)` factory capable

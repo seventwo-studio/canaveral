@@ -7,7 +7,16 @@ const document = parse(await readFile(source, "utf8"));
 const operations = Object.fromEntries(
   Object.entries(document.paths).flatMap(([path, item]) =>
     Object.entries(item).flatMap(([method, operation]) =>
-      operation.operationId ? [[operation.operationId, { method: method.toUpperCase(), path }]] : [],
+      operation.operationId ? [[operation.operationId, {
+        method: method.toUpperCase(),
+        path,
+        query: [...new Set([...item.parameters ?? [], ...operation.parameters ?? []]
+          .map(parameter => parameter.$ref
+            ? document.components.parameters[parameter.$ref.split("/").at(-1)]
+            : parameter)
+          .filter(parameter => parameter.in === "query")
+          .map(parameter => parameter.name))],
+      }]] : [],
     ),
   ),
 );

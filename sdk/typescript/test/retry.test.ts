@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { CanaveralClient, UncertainMutationError } from "../src/index.js";
+import { CanaveralClient, generateCredential, UncertainMutationError } from "../src/index.js";
 import { validatedFetch } from "./contract.js";
 import { issue, project, scope } from "./fixtures.js";
 
@@ -95,5 +95,45 @@ it("keeps increasing the delay across manual replays until the cap", async () =>
     expect(fake.calls).toHaveLength(++sent);
     error = await replay as UncertainMutationError;
   }
+  fake.assertValid();
+});
+
+it("replays the exact prepared mutation after a 408", async () => {
+  let tries = 0;
+  const fake = validatedFetch(() => ++tries === 1 ? issue(408, "request_timeout") : { status: 201, data: project });
+  const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+  const request = createProject(client);
+  await vi.advanceTimersByTimeAsync(249);
+  expect(fake.calls).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(request).resolves.toMatchObject({ data: project });
+  expect(fake.calls[1]).toEqual(fake.calls[0]);
+  fake.assertValid();
+});
+
+it("retries a timed-out read once and preserves the 408 problem if it fails again", async () => {
+  const fake = validatedFetch(() => issue(408, "request_timeout"));
+  const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+  const response = expect(client.getProject(scope)).rejects.toMatchObject({ status: 408, code: "request_timeout" });
+  await vi.advanceTimersByTimeAsync(250);
+  await response;
+  expect(fake.calls).toHaveLength(2);
+  expect(fake.calls[1]).toEqual(fake.calls[0]);
+  expect(fake.calls[0]!.headers.has("Operation-Id")).toBe(false);
+  fake.assertValid();
+});
+
+it("does not automatically retry timed-out authentication operations", async () => {
+  const fake = validatedFetch(() => issue(408, "request_timeout"));
+  const client = new CanaveralClient({ baseUrl, fetch: fake.fetch });
+  for (const response of [
+    client.signIn({ body: { accountId: scope.organisationId, password: "example password", delivery: "cookie" } }),
+    client.redeemSetup({ body: { token: generateCredential("setup") } }),
+    client.signOut(),
+  ]) {
+    await expect(response).rejects.toMatchObject({ status: 408, code: "request_timeout" });
+  }
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(fake.calls).toHaveLength(3);
   fake.assertValid();
 });

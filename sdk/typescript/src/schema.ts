@@ -324,6 +324,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects/{projectId}/grant-candidates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: components["parameters"]["projectId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List organisation memberships eligible for a project grant
+         * @description Requires grant management on the project or ownership of its organisation. Project IDs are unique within an organisation, so organisationId is required. Results contain only active memberships, ordered by membership ID. Missing projects, foreign projects and callers without access have the same 404 body.
+         */
+        get: operations["listGrantCandidates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/me": {
         parameters: {
             query?: never;
@@ -352,7 +374,7 @@ export interface paths {
         get?: never;
         /**
          * Redeem an unexpired setup credential
-         * @description New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error.
+         * @description New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error. A request exceeding the per-source setup limit gets 429 with rate_limited and Retry-After in seconds.
          */
         put: operations["redeemSetup"];
         post?: never;
@@ -416,7 +438,13 @@ export interface paths {
          *
          *     The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. A checkpoint may follow an empty batch.
          *
-         *     An expired cursor returns 410 before upgrade or a problem frame followed by close code 4409. Revoked or expired access ends the stream with code 4403. Relist and resume from the first page watchCursor after expiry. No event contains a credential.
+         *     A well-formed upgrade that offers canaveral.watch.v1 and passes the Origin, Host and connection limit checks receives 101. If the server refuses access or cannot serve the stream, it sends exactly one problem frame and then closes:
+         *     - 4401 (unauthenticated) when there is no valid session or credential.
+         *     - 4403 (forbidden) when access is denied or lost. The problem frame body is byte-identical for a missing and a foreign scope.
+         *     - 4409 (cursor_expired) when the cursor expires. This is the only watch cursor expiry signal. Relist and resume from the first page's watchCursor.
+         *     - 1013 (unavailable) when the store is unavailable. Retry with backoff.
+         *
+         *     Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, a request exceeding the per-principal stream limit or the total stream or connection limit gets 429 with rate_limited and Retry-After in seconds. No event contains a credential.
          */
         get: operations["watchResources"];
         put?: never;
@@ -440,7 +468,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "operation_conflict" | "already_exists" | "parent_not_empty" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
+        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "parent_not_empty" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
         Problem: {
             /** Format: uri */
             type: string;
@@ -509,6 +537,16 @@ export interface components {
         };
         /** @description The operator sees only these six fields plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes. */
         Organisation: {
+            id: components["schemas"]["Id"];
+            name: components["schemas"]["Name"];
+            state: components["schemas"]["OrganisationState"];
+            createdAt: components["schemas"]["Timestamp"];
+            memberCount: number;
+            projectCount: number;
+        };
+        /** @description Organisation metadata and its current version for If-Match. */
+        OrganisationListItem: {
+            version: components["schemas"]["Version"];
             id: components["schemas"]["Id"];
             name: components["schemas"]["Name"];
             state: components["schemas"]["OrganisationState"];
@@ -676,8 +714,16 @@ export interface components {
             nextCursor: components["schemas"]["Cursor"] | null;
             watchCursor: components["schemas"]["Cursor"] | null;
         };
+        GrantCandidate: {
+            membershipId: components["schemas"]["Id"];
+            displayName: components["schemas"]["Name"];
+        };
+        GrantCandidatePage: {
+            items: components["schemas"]["GrantCandidate"][];
+            nextCursor: components["schemas"]["Cursor"] | null;
+        };
         OrganisationPage: {
-            items: components["schemas"]["Organisation"][];
+            items: components["schemas"]["OrganisationListItem"][];
             nextCursor: components["schemas"]["Cursor"] | null;
             watchCursor: components["schemas"]["Cursor"] | null;
         };
@@ -737,7 +783,27 @@ export interface components {
             version: 1;
             /** @constant */
             type: "problem";
-            problem: components["schemas"]["Problem"];
+            problem: (components["schemas"]["Problem"] & {
+                /** @constant */
+                code?: "unauthenticated";
+                /** @constant */
+                status?: 401;
+            }) | (components["schemas"]["Problem"] & {
+                /** @constant */
+                code?: "forbidden";
+                /** @constant */
+                status?: 403;
+            }) | (components["schemas"]["Problem"] & {
+                /** @constant */
+                code?: "cursor_expired";
+                /** @constant */
+                status?: 410;
+            }) | (components["schemas"]["Problem"] & {
+                /** @constant */
+                code?: "unavailable";
+                /** @constant */
+                status?: 503;
+            });
         };
         WatchMessage: components["schemas"]["WatchUpsert"] | components["schemas"]["WatchDelete"] | components["schemas"]["WatchCheckpoint"] | components["schemas"]["WatchProblem"];
     };
@@ -809,6 +875,20 @@ export interface components {
                     status?: 405;
                     /** @enum {unknown} */
                     code?: "method_not_allowed";
+                };
+            };
+        };
+        /** @description Request headers or body did not arrive in time. Clients may retry with the same operation ID. */
+        Problem408: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @constant */
+                    status?: 408;
+                    /** @enum {unknown} */
+                    code?: "request_timeout";
                 };
             };
         };
@@ -910,7 +990,7 @@ export interface components {
                 };
             };
         };
-        /** @description Sign-in rate or operation receipt quota exceeded */
+        /** @description Request rate, connection limit or operation receipt quota exceeded */
         Problem429: {
             headers: {
                 /** @description Seconds before the next attempt. */
@@ -1003,6 +1083,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1041,6 +1122,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -1072,6 +1154,7 @@ export interface operations {
             400: components["responses"]["Problem400"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1103,6 +1186,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -1135,6 +1219,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1175,6 +1260,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -1212,6 +1298,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -1244,6 +1331,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1282,6 +1370,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -1326,6 +1415,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -1365,6 +1455,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -1398,6 +1489,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1437,6 +1529,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -1474,6 +1567,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             428: components["responses"]["Problem428"];
@@ -1519,6 +1613,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -1558,6 +1653,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -1591,6 +1687,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1626,6 +1723,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -1663,6 +1761,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -1696,6 +1795,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1735,6 +1835,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -1772,6 +1873,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             428: components["responses"]["Problem428"];
@@ -1817,6 +1919,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -1857,6 +1960,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -1891,6 +1995,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -1931,6 +2036,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -1969,6 +2075,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             428: components["responses"]["Problem428"];
@@ -2015,6 +2122,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -2055,6 +2163,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
@@ -2089,6 +2198,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -2129,6 +2239,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -2167,10 +2278,45 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             428: components["responses"]["Problem428"];
             429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    listGrantCandidates: {
+        parameters: {
+            query: {
+                organisationId: components["schemas"]["Id"];
+                /** @description nextCursor of the previous page, omitted for the first page. */
+                cursor?: components["parameters"]["ListCursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                projectId: components["parameters"]["projectId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of grant candidates */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GrantCandidatePage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            410: components["responses"]["Problem410"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -2198,6 +2344,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };
@@ -2236,6 +2383,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             412: components["responses"]["Problem412"];
             413: components["responses"]["Problem413"];
@@ -2278,6 +2426,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -2321,6 +2470,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             413: components["responses"]["Problem413"];
             415: components["responses"]["Problem415"];
@@ -2355,6 +2505,7 @@ export interface operations {
             403: components["responses"]["Problem403"];
             404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             409: components["responses"]["Problem409"];
             429: components["responses"]["Problem429"];
             500: components["responses"]["Problem500"];
@@ -2387,12 +2538,11 @@ export interface operations {
                 content?: never;
             };
             400: components["responses"]["Problem400"];
-            401: components["responses"]["Problem401"];
             403: components["responses"]["Problem403"];
-            404: components["responses"]["Problem404"];
             405: components["responses"]["Problem405"];
-            410: components["responses"]["Problem410"];
+            408: components["responses"]["Problem408"];
             426: components["responses"]["Problem426"];
+            429: components["responses"]["Problem429"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };

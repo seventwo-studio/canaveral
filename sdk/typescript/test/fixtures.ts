@@ -17,11 +17,13 @@ export const node = { ...meta(2), name: "Local node", inventory: {
 export const organisation = {
   id: id(3), createdAt: now, name: "Atlas", state: "active", memberCount: 1, projectCount: 1,
 } satisfies Schemas["Organisation"];
+export const listedOrganisation = { ...organisation, version: 17 } satisfies Schemas["OrganisationListItem"];
 export const account = { ...meta(4), displayName: "Casey", operator: true } satisfies Schemas["Account"];
 export const orgMember = {
   ...meta(5), organisationId: organisation.id, accountId: account.id, role: "owner",
 } satisfies Schemas["OrganisationMember"];
 export const scope = { organisationId: organisation.id, projectId: id(6) };
+export const candidate = { membershipId: id(451), displayName: "Riley" } satisfies Schemas["GrantCandidate"];
 export const project = { ...meta(6), project: scope, name: "Orbital" } satisfies Schemas["Project"];
 export const grant = { ...meta(7), project: scope, organisationMemberId: orgMember.id, role: "owner" } satisfies Schemas["ProjectMember"];
 export const key = { ...meta(8), project: scope, name: "Integration", actions: ["project:read"] } satisfies Schemas["ProjectKey"];

@@ -1,5 +1,13 @@
-import { validateWatchMessage, validateWatchUpgrade } from "./contract.js";
-import type { WatchFactory } from "../src/index.js";
+import { validateWatchHandshakeFailure, validateWatchMessage, validateWatchRefusal, validateWatchUpgrade } from "./contract.js";
+import type { Schemas, WatchFactory } from "../src/index.js";
+import type { FakeReply } from "./contract.js";
+
+const refusals = {
+  4401: { status: 401, code: "unauthenticated", title: "Unauthenticated" },
+  4403: { status: 403, code: "forbidden", title: "Forbidden" },
+  4409: { status: 410, code: "cursor_expired", title: "Cursor expired" },
+  1013: { status: 503, code: "unavailable", title: "Unavailable" },
+} as const;
 
 export class ScriptedSocket {
   private readonly events = new EventTarget();
@@ -18,6 +26,19 @@ export class ScriptedSocket {
     this.closed = true;
     this.events.dispatchEvent(Object.assign(new Event("close"), { code }));
   }
+  refuse(code: keyof typeof refusals) {
+    const reason = refusals[code];
+    const problem: Schemas["Problem"] = { ...reason, type: `urn:canaveral:problem:${reason.code}` };
+    validateWatchRefusal(code, problem);
+    this.message({ version: 1, type: "problem", problem });
+    this.close(code);
+  }
+
+  failUpgrade(reply: FakeReply) {
+    validateWatchHandshakeFailure(reply);
+    this.close(1006); // Browsers hide the handshake response and its headers.
+  }
+
   message(frame: unknown) {
     validateWatchMessage(frame);
     this.events.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));

@@ -3,7 +3,7 @@ import { CanaveralClient, collectPages, generateCredential, paginate, setupAccou
 import type { Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, audit, diagnostics, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, audit, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -25,7 +25,7 @@ const cases = {
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],
   editNode: [c => c.editNode({ nodeId: node.id, ...version, ...name }), ok(node)],
-  listOrganisations: [c => c.listOrganisations(), ok(page([organisation]))],
+  listOrganisations: [c => c.listOrganisations(), ok(page([listedOrganisation]))],
   getOrganisation: [c => c.getOrganisation(org), { ...ok(organisation), headers: { ETag: '"17"' } }],
   createOrganisation: [c => c.createOrganisation({ ...name }), created(organisation)],
   editOrganisation: [c => c.editOrganisation({ ...org, ...version, body: { state: "disabled" } }), ok(organisation)],
@@ -44,6 +44,7 @@ const cases = {
   createProject: [c => c.createProject({ ...org, ...name }), created(project)],
   editProject: [c => c.editProject({ ...scope, ...version, ...name }), ok(project)],
   deleteProject: [c => c.deleteProject({ ...scope, ...version }), empty],
+  listGrantCandidates: [c => c.listGrantCandidates({ ...scope, limit: 1, cursor: "previous" }), ok({ items: [candidate], nextCursor: null })],
   listProjectMembers: [c => c.listProjectMembers(scope), ok(page([grant]))],
   getProjectMember: [c => c.getProjectMember(projectMember), ok(grant)],
   createProjectMember: [c => c.createProjectMember({ ...scope, body: {

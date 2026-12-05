@@ -2,154 +2,227 @@
 export const routes = {
   "getInstallation": {
     "method": "GET",
-    "path": "/installation"
+    "path": "/installation",
+    "query": []
   },
   "editInstallation": {
     "method": "PATCH",
-    "path": "/installation"
+    "path": "/installation",
+    "query": []
   },
   "getInstallationDiagnostics": {
     "method": "GET",
-    "path": "/installation/diagnostics"
+    "path": "/installation/diagnostics",
+    "query": []
   },
   "listNodes": {
     "method": "GET",
-    "path": "/nodes"
+    "path": "/nodes",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getNode": {
     "method": "GET",
-    "path": "/nodes/{nodeId}"
+    "path": "/nodes/{nodeId}",
+    "query": []
   },
   "editNode": {
     "method": "PATCH",
-    "path": "/nodes/{nodeId}"
+    "path": "/nodes/{nodeId}",
+    "query": []
   },
   "listOrganisations": {
     "method": "GET",
-    "path": "/organisations"
+    "path": "/organisations",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getOrganisation": {
     "method": "GET",
-    "path": "/organisations/{organisationId}"
+    "path": "/organisations/{organisationId}",
+    "query": []
   },
   "createOrganisation": {
     "method": "PUT",
-    "path": "/organisations/{organisationId}"
+    "path": "/organisations/{organisationId}",
+    "query": []
   },
   "editOrganisation": {
     "method": "PATCH",
-    "path": "/organisations/{organisationId}"
+    "path": "/organisations/{organisationId}",
+    "query": []
   },
   "listOrganisationMembers": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/members"
+    "path": "/organisations/{organisationId}/members",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getOrganisationMember": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/members/{organisationMemberId}"
+    "path": "/organisations/{organisationId}/members/{organisationMemberId}",
+    "query": []
   },
   "createOrganisationMember": {
     "method": "PUT",
-    "path": "/organisations/{organisationId}/members/{organisationMemberId}"
+    "path": "/organisations/{organisationId}/members/{organisationMemberId}",
+    "query": []
   },
   "editOrganisationMember": {
     "method": "PATCH",
-    "path": "/organisations/{organisationId}/members/{organisationMemberId}"
+    "path": "/organisations/{organisationId}/members/{organisationMemberId}",
+    "query": []
   },
   "deleteOrganisationMember": {
     "method": "DELETE",
-    "path": "/organisations/{organisationId}/members/{organisationMemberId}"
+    "path": "/organisations/{organisationId}/members/{organisationMemberId}",
+    "query": []
   },
   "listSetupAudit": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/setup-credentials"
+    "path": "/organisations/{organisationId}/setup-credentials",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getSetupAudit": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/setup-credentials/{setupId}"
+    "path": "/organisations/{organisationId}/setup-credentials/{setupId}",
+    "query": []
   },
   "issueSetupCredential": {
     "method": "PUT",
-    "path": "/organisations/{organisationId}/setup-credentials/{setupId}"
+    "path": "/organisations/{organisationId}/setup-credentials/{setupId}",
+    "query": []
   },
   "listProjects": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/projects"
+    "path": "/organisations/{organisationId}/projects",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getProject": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/projects/{projectId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}",
+    "query": []
   },
   "createProject": {
     "method": "PUT",
-    "path": "/organisations/{organisationId}/projects/{projectId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}",
+    "query": []
   },
   "editProject": {
     "method": "PATCH",
-    "path": "/organisations/{organisationId}/projects/{projectId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}",
+    "query": []
   },
   "deleteProject": {
     "method": "DELETE",
-    "path": "/organisations/{organisationId}/projects/{projectId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}",
+    "query": []
   },
   "listProjectMembers": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/projects/{projectId}/members"
+    "path": "/organisations/{organisationId}/projects/{projectId}/members",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getProjectMember": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "query": []
   },
   "createProjectMember": {
     "method": "PUT",
-    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "query": []
   },
   "editProjectMember": {
     "method": "PATCH",
-    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "query": []
   },
   "deleteProjectMember": {
     "method": "DELETE",
-    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/members/{projectMemberId}",
+    "query": []
   },
   "listProjectKeys": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/projects/{projectId}/keys"
+    "path": "/organisations/{organisationId}/projects/{projectId}/keys",
+    "query": [
+      "cursor",
+      "limit"
+    ]
   },
   "getProjectKey": {
     "method": "GET",
-    "path": "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}",
+    "query": []
   },
   "createProjectKey": {
     "method": "PUT",
-    "path": "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}",
+    "query": []
   },
   "deleteProjectKey": {
     "method": "DELETE",
-    "path": "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}"
+    "path": "/organisations/{organisationId}/projects/{projectId}/keys/{keyId}",
+    "query": []
+  },
+  "listGrantCandidates": {
+    "method": "GET",
+    "path": "/projects/{projectId}/grant-candidates",
+    "query": [
+      "organisationId",
+      "cursor",
+      "limit"
+    ]
   },
   "getMe": {
     "method": "GET",
-    "path": "/me"
+    "path": "/me",
+    "query": []
   },
   "editMe": {
     "method": "PATCH",
-    "path": "/me"
+    "path": "/me",
+    "query": []
   },
   "redeemSetup": {
     "method": "PUT",
-    "path": "/auth/setup"
+    "path": "/auth/setup",
+    "query": []
   },
   "signIn": {
     "method": "PUT",
-    "path": "/auth/sessions/{sessionId}"
+    "path": "/auth/sessions/{sessionId}",
+    "query": []
   },
   "signOut": {
     "method": "DELETE",
-    "path": "/auth/sessions/current"
+    "path": "/auth/sessions/current",
+    "query": []
   },
   "watchResources": {
     "method": "GET",
-    "path": "/watch"
+    "path": "/watch",
+    "query": [
+      "scope",
+      "organisationId",
+      "projectId",
+      "cursor"
+    ]
   }
 } as const;

@@ -20,6 +20,7 @@ interface ResponseDoc {
 }
 interface OperationDoc {
   operationId: string;
+  "x-websocket-refusals"?: Record<string, string>;
   parameters?: Parameter[];
   requestBody?: { required?: boolean; content: Record<string, Content> };
   responses: Record<string, ResponseDoc>;
@@ -124,6 +125,24 @@ function request(input: string | URL | Request, init?: RequestInit): ValidatedRe
   return { operation, method, url, headers, params, body };
 }
 
+function validateResponse(operation: OperationDoc, reply: FakeReply) {
+  const raw = operation.responses[reply.status];
+  if (!raw) throw new ContractError(`${operation.operationId} unexpected status ${reply.status}`);
+  const doc = dereference(raw, contract.components.responses);
+  const headers = new Headers(reply.headers);
+  const contentType = reply.status < 400 ? "application/json" : "application/problem+json";
+  const content = doc.content?.[contentType];
+  if (content) {
+    headers.set("Content-Type", contentType);
+    validate(content.schema, reply.data, `${operation.operationId} response body`);
+  } else if (reply.data !== undefined) throw new ContractError(`${operation.operationId} unexpected response body`);
+  for (const [name, { schema }] of Object.entries(doc.headers ?? {})) {
+    const value = headers.get(name);
+    if (value !== null) validate(schema, schema.type === "integer" ? Number(value) : value, `${operation.operationId} response header ${name}`);
+  }
+  return headers;
+}
+
 export function validatedFetch(handler: (call: ValidatedRequest) => FakeReply | Promise<FakeReply>) {
   const violations: unknown[] = [];
   const calls: ValidatedRequest[] = [];
@@ -135,20 +154,7 @@ export function validatedFetch(handler: (call: ValidatedRequest) => FakeReply | 
       calls.push(call);
       reply = await handler(call);
       const entry = entries.find(entry => entry.operation.operationId === call.operation)!;
-      const raw = entry.operation.responses[reply.status];
-      if (!raw) throw new ContractError(`${call.operation} unexpected status ${reply.status}`);
-      const doc = dereference(raw, contract.components.responses);
-      const headers = new Headers(reply.headers);
-      const contentType = reply.status < 400 ? "application/json" : "application/problem+json";
-      const content = doc.content?.[contentType];
-      if (content) {
-        headers.set("Content-Type", contentType);
-        validate(content.schema, reply.data, `${call.operation} response body`);
-      } else if (reply.data !== undefined) throw new ContractError(`${call.operation} unexpected response body`);
-      for (const [name, { schema }] of Object.entries(doc.headers ?? {})) {
-        const value = headers.get(name);
-        if (value !== null) validate(schema, schema.type === "integer" ? Number(value) : value, `${call.operation} response header ${name}`);
-      }
+      const headers = validateResponse(entry.operation, reply);
       response = new Response(reply.data === undefined ? null : JSON.stringify(reply.data), { status: reply.status, headers });
     } catch (error) {
       violations.push(error);
@@ -169,4 +175,15 @@ export function validateWatchMessage(frame: unknown) {
 
 export function validateWatchUpgrade(url: URL, protocol: string) {
   request(url, { headers: { "Sec-WebSocket-Protocol": protocol } });
+}
+
+export function validateWatchRefusal(closeCode: number, problem: { code: string }) {
+  const operation = contract.paths["/watch"]?.get;
+  if (operation?.["x-websocket-refusals"]?.[closeCode] !== problem.code) {
+    throw new ContractError("The closing code does not match the watch refusal.");
+  }
+}
+
+export function validateWatchHandshakeFailure(reply: FakeReply) {
+  validateResponse(contract.paths["/watch"]!.get!, reply);
 }

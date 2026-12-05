@@ -143,6 +143,7 @@ export class CanaveralClient {
   createProject = this.bind("createProject", "projectId", "firstOwnerId");
   editProject = this.bind("editProject");
   deleteProject = this.bind("deleteProject");
+  listGrantCandidates = this.bind("listGrantCandidates");
   listProjectMembers = this.bind("listProjectMembers");
   getProjectMember = this.bind("getProjectMember");
   createProjectMember = this.bind("createProjectMember", "projectMemberId");
@@ -179,7 +180,7 @@ export class CanaveralClient {
     type Options = RequestOptions<K, Id, Owner>;
     return (...args: object extends Options ? [options?: Options] : [options: Options]) => {
       const options = args[0] ?? {};
-      const { method, path } = routes[key];
+      const { method, path, query } = routes[key];
       const input: Record<string, unknown> = options;
       const url = this.url(path.replace(/\{(\w+)\}/g, (_, field: string) => {
         const value = input[field] ?? (field === id ? crypto.randomUUID() : null);
@@ -189,7 +190,7 @@ export class CanaveralClient {
         }
         return value;
       }));
-      for (const field of ["cursor", "limit"] as const) {
+      for (const field of query) {
         if (input[field] != null) url.searchParams.set(field, String(input[field]));
       }
       const body = input.body as Record<string, unknown> | undefined;
@@ -220,7 +221,7 @@ export class CanaveralClient {
       try {
         const response = await this.fetcher(new URL(url), { ...init, headers: new Headers(init.headers) });
         if (!response.ok) {
-          if (response.status >= 500) retryAfter = retryAfterDelay(response.headers.get("retry-after"));
+          if (response.status >= 500 || response.status === 408) retryAfter = retryAfterDelay(response.headers.get("retry-after"));
           if (response.headers.get("content-type")?.split(";")[0]?.trim() !== "application/problem+json") {
             throw new TransportError();
           }
@@ -234,10 +235,12 @@ export class CanaveralClient {
         return { data, version: Number.isSafeInteger(version) ? version : undefined };
       } catch (error) {
         if (init.signal?.aborted) throw init.signal.reason;
-        if (error instanceof ApiError && (!operationId || error.status < 500)) throw error;
+        const timeout = error instanceof ApiError && error.status === 408 && error.code === "request_timeout";
+        if (timeout && operationId && !replayable) throw error;
+        if (error instanceof ApiError && !timeout && (!operationId || error.status < 500)) throw error;
         const delay = Math.max(retryAfter, retryDelay(priorFailures + attempt));
         const retryAt = Date.now() + delay;
-        if (attempt < retries && retryAt < deadline) {
+        if (attempt < (timeout && !operationId ? 1 : retries) && retryAt < deadline) {
           await waitForRetry(delay, init.signal);
           if (Date.now() < deadline) continue;
         }
@@ -250,16 +253,18 @@ export class CanaveralClient {
           } : undefined;
           throw new UncertainMutationError(operationId, error instanceof ApiError ? error : undefined, replay);
         }
+        if (error instanceof ApiError) throw error;
         throw new TransportError();
       }
     }
   }
 }
 
-export interface Page<T> { items: T[]; nextCursor: string | null; watchCursor: string | null }
-type ReadPage<T> = (cursor?: string) => Promise<ApiResponse<Page<T>>>;
+export interface CursorPage<T> { items: T[]; nextCursor: string | null }
+export interface Page<T> extends CursorPage<T> { watchCursor: string | null }
+type ReadPage<P> = (cursor?: string) => Promise<ApiResponse<P>>;
 
-export async function* pages<T>(read: ReadPage<T>): AsyncGenerator<Page<T>> {
+export async function* pages<P extends CursorPage<unknown>>(read: ReadPage<P>): AsyncGenerator<P> {
   let cursor: string | undefined;
   do {
     const { data } = await read(cursor);
@@ -268,16 +273,16 @@ export async function* pages<T>(read: ReadPage<T>): AsyncGenerator<Page<T>> {
   } while (cursor);
 }
 
-export async function* paginate<T>(read: ReadPage<T>): AsyncGenerator<T> {
+export async function* paginate<T>(read: ReadPage<CursorPage<T>>): AsyncGenerator<T> {
   for await (const page of pages(read)) yield* page.items;
 }
 
 /** Collect the current pages and keep the first page's checkpoint, including null. */
-export async function collectPages<T>(read: ReadPage<T>): Promise<{ items: T[]; watchCursor: string | null }> {
+export async function collectPages<T>(read: ReadPage<CursorPage<T> & { watchCursor?: string | null }>): Promise<{ items: T[]; watchCursor: string | null }> {
   const items: T[] = [];
   let watchCursor: string | null | undefined;
   for await (const page of pages(read)) {
-    if (watchCursor === undefined) watchCursor = page.watchCursor;
+    if (watchCursor === undefined) watchCursor = page.watchCursor ?? null;
     for (const item of page.items) items.push(item);
   }
   return { items, watchCursor: watchCursor ?? null };
