@@ -1,5 +1,9 @@
 # Component boundaries
 
+Superseded on 5 December 2026 by the [architecture](architecture.md), which replaces
+the controller, host and SDK split with one program and two roles. This
+document still describes the layout of the 0.9 TypeScript code.
+
 Status: proposed (1 December 2026). This document sets the target boundaries
 between Canaveral's parts and a staged route to them. Stage 1 and its import
 check have landed (see [migration](#migration)); everything else is proposed.
