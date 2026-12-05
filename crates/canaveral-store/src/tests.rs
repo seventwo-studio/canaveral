@@ -1,9 +1,11 @@
 use super::*;
 use canaveral_domain::{
-    testing::store_conformance, Actor, CredentialKind, Fingerprint, HostPlatform, Installation,
+    testing::store_conformance_at, Actor, CredentialKind, Fingerprint, HostPlatform, Installation,
     KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind, Reader, ReceiptKey,
-    ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject, Verifier,
+    ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject, Verifier, RECEIPT_QUOTA,
+    RECEIPT_REPLAY_WINDOW,
 };
+use futures_util::{stream, StreamExt};
 use records::Rows;
 use rusqlite::Connection;
 use std::{
@@ -69,6 +71,11 @@ fn initialise(identity: Identity) -> Command {
                 logical_cpus: 1,
                 memory_bytes: 4096,
                 reported_at: AT,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
             },
             operator_setup: SetupGrant {
                 id: Uuid::from_u128(10),
@@ -80,10 +87,12 @@ fn initialise(identity: Identity) -> Command {
 }
 
 async fn bootstrap(store: &SqliteStore) {
-    assert_eq!(
-        store.propose(initialise(store.identity())).await,
-        Ok(Applied::Empty.into())
-    );
+    let Outcome::V1(Applied::Resource(Resource::Node(node))) =
+        store.propose(initialise(store.identity())).await.unwrap()
+    else {
+        panic!("initialise did not return the node");
+    };
+    assert_eq!(node.id, store.identity().node_id);
     redeem(store, verifier(CredentialKind::Setup)).await;
     sign_in(store, operator_id(), verifier(CredentialKind::Session)).await;
 }
@@ -95,6 +104,7 @@ async fn redeem(store: &SqliteStore, setup: Verifier) {
             1,
             None,
             Mutation::RedeemSetup {
+                account_id: setup.setup_account_id(),
                 display_name: "Test account".into(),
                 password: PasswordHash::prepare(PASSWORD).unwrap(),
             },
@@ -164,12 +174,18 @@ async fn open(path: &Path) -> SqliteStore {
         .unwrap()
 }
 
+async fn create(path: &Path) -> SqliteStore {
+    SqliteStore::create(path, OpenOptions::default())
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn domain_conformance() {
     let directory = tempdir().unwrap();
     // The conformance fixture submits Initialise with these explicit IDs.
     let id = Uuid::from_u128(1);
-    let store = SqliteStore::open(
+    let store = SqliteStore::create(
         directory.path().join("store.db"),
         OpenOptions {
             installation_id: Some(id),
@@ -178,7 +194,7 @@ async fn domain_conformance() {
     )
     .await
     .unwrap();
-    store_conformance(&store).await;
+    store_conformance_at(&store, AT).await;
     store.shutdown().await.unwrap();
 }
 
@@ -186,13 +202,14 @@ async fn domain_conformance() {
 async fn restart_after_commit() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let store = open(&path).await;
+    let store = create(&path).await;
     let identity = store.identity();
     bootstrap(&store).await;
     assert_eq!(installed(store.propose(edit(1)).await.unwrap()).version, 2);
     let view = read_installation(&store).await;
     let health = store.health().await.unwrap();
-    assert_eq!(health.schema_version, 1);
+    assert_eq!(health.schema_version, database::SCHEMA_VERSION);
+    assert!(health.raft_running);
     assert!(health.size_bytes > 0);
     store.shutdown().await.unwrap();
 
@@ -207,7 +224,7 @@ async fn restart_after_commit() {
 async fn duplicate_command() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let store = open(&path).await;
+    let store = create(&path).await;
     bootstrap(&store).await;
 
     let first = store.propose(edit(1)).await.unwrap();
@@ -248,7 +265,7 @@ async fn duplicate_command() {
 async fn foreign_or_newer_store_refused() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let store = open(&path).await;
+    let store = create(&path).await;
     assert_eq!(
         SqliteStore::open(&path, OpenOptions::default()).await.err(),
         Some(OpenError::InUse)
@@ -278,29 +295,139 @@ async fn foreign_or_newer_store_refused() {
     );
 
     let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
+    let newer = database::SCHEMA_VERSION + 1;
+    db.pragma_update(None, "user_version", newer).unwrap();
     drop(db);
     let bytes = fs::read(&path).unwrap();
     assert_eq!(
         SqliteStore::open(&path, OpenOptions::default()).await.err(),
         Some(OpenError::NewerSchema {
-            found: 2,
-            supported: 1
+            found: newer,
+            supported: database::SCHEMA_VERSION,
         })
     );
     assert!(bytes == fs::read(&path).unwrap());
 
-    let unrelated = directory.path().join("other.db");
-    Connection::open(&unrelated)
-        .unwrap()
-        .execute("CREATE TABLE unrelated (id INTEGER)", [])
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
         .unwrap();
+    db.execute("UPDATE identity SET raft_format = 99", [])
+        .unwrap();
+    drop(db);
+    assert!(matches!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::UnsupportedRaftFormat { found: 99, .. })
+    ));
+
+    let unrelated = directory.path().join("other.db");
+    let db = Connection::open(&unrelated).unwrap();
+    db.execute("CREATE TABLE unrelated (id INTEGER)", [])
+        .unwrap();
+    db.pragma_update(None, "user_version", newer).unwrap();
+    drop(db);
     assert_eq!(
         SqliteStore::open(&unrelated, OpenOptions::default())
             .await
             .err(),
         Some(OpenError::ForeignDatabase)
     );
+}
+
+#[tokio::test]
+async fn existing_store_refuses_missing_and_empty_files() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    let identity = store.identity();
+    let known = OpenOptions {
+        installation_id: Some(identity.installation_id),
+        node_id: Some(identity.node_id),
+    };
+    store.shutdown().await.unwrap();
+
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, known).await.err(),
+        Some(OpenError::MissingDatabase)
+    );
+    assert!(!path.exists());
+    fs::File::create(&path).unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, known).await.err(),
+        Some(OpenError::EmptyDatabase)
+    );
+    assert_eq!(
+        SqliteStore::create(&path, known).await.err(),
+        Some(OpenError::DatabaseExists)
+    );
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    fs::remove_file(&path).unwrap();
+    let wal = directory.path().join("store.db-wal");
+    fs::write(&wal, b"old sidecar").unwrap();
+    assert_eq!(
+        SqliteStore::create(&path, known).await.err(),
+        Some(OpenError::DatabaseExists)
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(wal).unwrap(), b"old sidecar");
+}
+
+#[tokio::test]
+async fn corrupt_store_refused() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    bootstrap(&store).await;
+    store.shutdown().await.unwrap();
+
+    let db = Connection::open(&path).unwrap();
+    let page_size: usize = db
+        .pragma_query_value(None, "page_size", |r| r.get::<_, u32>(0))
+        .unwrap() as usize;
+    let root_page: usize = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'records'",
+            [],
+            |r| r.get::<_, u32>(0),
+        )
+        .unwrap() as usize;
+    drop(db);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[(root_page - 1) * page_size] = 0;
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::CorruptDatabase)
+    );
+}
+
+#[tokio::test]
+async fn effective_durability_settings() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    create(&path).await.shutdown().await.unwrap();
+    let store = open(&path).await;
+    store
+        .database
+        .run(|handle| {
+            let db = &handle.connection;
+            let pragma = |name| {
+                db.pragma_query_value(None, name, |row| row.get::<_, i32>(0))
+                    .unwrap()
+            };
+            assert_eq!(pragma("synchronous"), 2);
+            assert_eq!(pragma("fullfsync"), 1);
+            assert_eq!(pragma("checkpoint_fullfsync"), 1);
+            assert_eq!(pragma("secure_delete"), 1);
+            let mode: String = db
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode, "wal");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,7 +440,7 @@ pub(crate) enum Point {
 
 pub(crate) enum Fault {
     Park(Point),
-    ScanJournal {
+    ScanWal {
         directory: PathBuf,
         needles: Vec<String>,
     },
@@ -328,7 +455,7 @@ impl Fault {
                     thread::park();
                 }
             }
-            Self::ScanJournal { directory, needles } if point == Point::MidApply => {
+            Self::ScanWal { directory, needles } if point == Point::MidApply => {
                 scan_credentials(directory, needles, true);
             }
             _ => {}
@@ -336,32 +463,45 @@ impl Fault {
     }
 }
 
-fn scan_credentials(directory: &Path, needles: &[String], expect_journal: bool) {
-    let mut journal = false;
+fn scan_credentials(directory: &Path, needles: &[String], expect_wal: bool) {
+    let mut wal = false;
+    let mut shm = false;
     for file in fs::read_dir(directory).unwrap() {
         let path = file.unwrap().path();
-        journal |= path.as_os_str().to_string_lossy().ends_with("-journal");
+        let name = path.as_os_str().to_string_lossy();
+        wal |= name.ends_with("-wal");
+        shm |= name.ends_with("-shm");
         let bytes = fs::read(&path).unwrap();
         for needle in needles {
             assert!(
-                !bytes
-                    .windows(needle.len())
-                    .any(|window| window == needle.as_bytes()),
-                "plaintext credential found in a SQLite artifact",
+                !contains_bytes(&bytes, needle),
+                "unexpected bytes in a SQLite artifact"
             );
         }
     }
     assert!(
-        !expect_journal || journal,
-        "the rollback journal was not inspected"
+        !expect_wal || (wal && shm),
+        "WAL artifacts were not inspected"
     );
+}
+
+fn checkpoint(db: &Connection) {
+    let busy: i32 = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0, "test checkpoint did not complete");
+}
+fn contains_bytes(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
 }
 
 #[tokio::test]
 async fn no_plaintext_credentials() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let store = open(&path).await;
+    let store = create(&path).await;
     let kind = CredentialKind::Setup;
     let setup_token = format!("{}{TENANT_TOKEN_BODY}", kind.prefix());
     let owner_setup = kind.verifier(&setup_token).unwrap();
@@ -393,7 +533,7 @@ async fn no_plaintext_credentials() {
                 organisation_id,
                 name: "Test organisation".into(),
                 first_owner_id: Uuid::from_u128(58),
-                setup: grant,
+                setup: Some(grant),
             },
         ))
         .await;
@@ -432,7 +572,7 @@ async fn no_plaintext_credentials() {
         "{}{TENANT_TOKEN_BODY}",
         CredentialKind::Session.prefix()
     ));
-    let fault = Fault::ScanJournal {
+    let fault = Fault::ScanWal {
         directory: directory.path().into(),
         needles: needles.clone(),
     };
@@ -462,6 +602,63 @@ async fn no_plaintext_credentials() {
         result,
         Ok(Outcome::V1(Applied::Resource(Resource::ProjectKey(_))))
     ));
+    scan_credentials(directory.path(), &needles, false);
+
+    // The full encoded keys and state rows identify SQLite content distinct
+    // from the verifiers and command fields retained in the Raft log.
+    let pruned_keys = [
+        RecordKey::Setup(owner_setup),
+        RecordKey::Session(tenant_session),
+        RecordKey::Receipt(ReceiptKey {
+            principal: ReceiptPrincipal::Account(owner_setup.setup_account_id()),
+            method: "PUT".into(),
+            path: format!(
+                "/organisations/{organisation_id}/projects/{}",
+                project.project_id
+            ),
+            operation_id: Uuid::from_u128(1),
+        }),
+    ];
+    let lookup_keys = pruned_keys.clone();
+    let deleted_bytes = store
+        .database
+        .run(move |handle| {
+            checkpoint(&handle.connection);
+            let rows = Rows::new(&handle.connection, None);
+            let mut encoded = Vec::new();
+            for key in lookup_keys {
+                let record = rows.get(&key)?.expect("row must exist before pruning");
+                encoded.push(serde_json::to_string(&key).unwrap());
+                encoded.push(serde_json::to_string(&record).unwrap());
+            }
+            Ok(encoded)
+        })
+        .await
+        .unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(deleted_bytes
+        .iter()
+        .all(|encoded| contains_bytes(&bytes, encoded)));
+
+    let Command::V1(mut advance) = initialise(store.identity());
+    advance.at += RECEIPT_REPLAY_WINDOW;
+    assert_eq!(
+        store.propose(Command::V1(advance)).await,
+        Ok(Applied::Empty.into())
+    );
+    store
+        .database
+        .run(move |handle| {
+            let rows = Rows::new(&handle.connection, None);
+            for key in pruned_keys {
+                assert!(rows.get(&key)?.is_none(), "pruned key still has a row");
+            }
+            checkpoint(&handle.connection);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    needles.extend(deleted_bytes);
     scan_credentials(directory.path(), &needles, false);
     store.shutdown().await.unwrap();
     scan_credentials(directory.path(), &needles, false);
@@ -517,7 +714,7 @@ fn assert_durable_prefix(db: &Connection, count: u64) {
 async fn apply_is_atomic_on_error() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let store = open(&path).await;
+    let store = create(&path).await;
     bootstrap(&store).await;
     let rejected = command(
         operator(),
@@ -557,6 +754,13 @@ async fn apply_is_atomic_on_error() {
             .unwrap(),
         Err(StoreError::Unavailable)
     );
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while store.health().await.unwrap().raft_running {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     store
         .database
         .run(move |handle| {
@@ -625,7 +829,7 @@ async fn crash_child() {
         .await
         .unwrap();
     protocol("GO");
-    for seq in FIRST_ACKS + 1..=512 {
+    for seq in FIRST_ACKS + 1..u64::from(RECEIPT_QUOTA) {
         assert_eq!(
             installed(store.propose(edit(seq)).await.unwrap()).version,
             seq + 1
@@ -714,7 +918,7 @@ async fn kill_after_ack() {
     ] {
         let directory = tempdir().unwrap();
         let path = directory.path().join("store.db");
-        let store = open(&path).await;
+        let store = create(&path).await;
         bootstrap(&store).await;
         store.shutdown().await.unwrap();
 
@@ -769,38 +973,101 @@ async fn kill_after_ack() {
 #[tokio::test]
 #[ignore = "local durable write measurement"]
 async fn measure_durable_proposals() {
+    // Independent writes all succeed regardless of Raft ordering, and the
+    // workload stays below the operator's receipt quota.
+    const COMMANDS: u64 = 192;
+    for concurrency in [1, 8, 32] {
+        let directory = tempdir().unwrap();
+        let store = create(&directory.path().join("store.db")).await;
+        bootstrap(&store).await;
+        let proposals = stream::iter(1..=COMMANDS)
+            .map(|seq| {
+                let organisation_id = Uuid::from_u128(seq.into());
+                store.propose(command(
+                    operator(),
+                    seq,
+                    None,
+                    Mutation::CreateOrganisation {
+                        organisation_id,
+                        name: "Benchmark organisation".into(),
+                        first_owner_id: Uuid::from_u128(1),
+                        setup: None,
+                    },
+                ))
+            })
+            .buffer_unordered(concurrency);
+        let start = Instant::now();
+        proposals
+            .for_each(|outcome| async move {
+                assert!(matches!(
+                    outcome,
+                    Ok(Outcome::V1(Applied::Resource(Resource::Organisation(_))))
+                ));
+            })
+            .await;
+        let elapsed = start.elapsed().as_secs_f64();
+        println!(
+            "{concurrency} proposers: {COMMANDS} acknowledged in {elapsed:.3}s, {:.1} proposals/s",
+            COMMANDS as f64 / elapsed,
+        );
+        store.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "local open-time integrity measurement"]
+async fn measure_quick_check() {
+    const COMMANDS: u64 = 10_000;
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
-    let store = open(&path).await;
+    let store = create(&path).await;
     bootstrap(&store).await;
-    let commands = 10_000;
-    let start = Instant::now();
-    for seq in 1..=commands {
-        assert_eq!(
-            installed(store.propose(edit(seq)).await.unwrap()).version,
-            seq + 1
-        );
-        if seq % 2_500 == 0 && seq < commands {
-            println!("{seq}/{commands} proposals acknowledged");
-        }
-    }
-    let elapsed = start.elapsed().as_secs_f64();
-    let health = store.health().await.unwrap();
-    store
-        .database
-        .run(|handle| {
-            let rows = Rows::new(&handle.connection, None);
-            let (floor, latest) = rows.change_bounds()?;
-            assert_eq!(latest, Cursor(10_002));
-            assert_eq!(floor, Cursor(10_002 - 4_096));
-            Ok(())
+    let View::Resource(Resource::Node(node)) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: AT,
+            kind: QueryKind::LocalNode,
         })
         .await
-        .unwrap();
-    println!(
-        "{commands} serial mutations in {elapsed:.3}s, {:.1} proposals/s, {} bytes on disk",
-        commands as f64 / elapsed,
-        health.size_bytes
-    );
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("initialise did not create the local node");
+    };
+    for seq in 1..=COMMANDS {
+        let outcome = store
+            .propose(command(
+                Actor::Internal,
+                seq,
+                None,
+                Mutation::ReportInventory {
+                    node_id: node.id,
+                    inventory: NodeInventory {
+                        reported_at: AT + seq,
+                        ..node.inventory.clone()
+                    },
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            Outcome::V1(Applied::Resource(Resource::Node(_)))
+        ));
+    }
     store.shutdown().await.unwrap();
+
+    let db =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let _: u32 = db
+        .pragma_query_value(None, "application_id", |row| row.get(0))
+        .unwrap();
+    let start = Instant::now();
+    database::quick_check(&db).unwrap();
+    println!(
+        "quick_check after {COMMANDS} inventory reports: {:.3}ms, {} bytes on disk",
+        start.elapsed().as_secs_f64() * 1_000.0,
+        fs::metadata(&path).unwrap().len(),
+    );
 }

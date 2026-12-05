@@ -3,8 +3,9 @@ use crate::{
     records::Rows,
 };
 use canaveral_domain::{apply, Command, Outcome, StorageResult, StoreError};
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, TryStreamExt};
 use openraft::{
+    async_runtime::WatchReceiver,
     errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
     raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
@@ -12,10 +13,11 @@ use openraft::{
     type_config::alias::{
         EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
     },
-    Config, EmptyNode, EntryPayload, Raft, RaftLogReader, RaftSnapshotBuilder, SnapshotPolicy,
+    Config, EntryPayload, Raft, RaftLogReader, RaftSnapshotBuilder, SnapshotPolicy,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
+    collections::BTreeMap,
     fmt::Debug,
     future::Future,
     io,
@@ -28,7 +30,7 @@ openraft::declare_raft_types!(
         D = Prepared,
         R = Option<Outcome>,
         NodeId = Uuid,
-        Node = EmptyNode,
+        Node = Member,
 );
 
 pub(crate) type Node = Raft<Types, Backend>;
@@ -36,6 +38,54 @@ type Entry = EntryOf<Types>;
 type LogId = LogIdOf<Types>;
 type Vote = VoteOf<Types>;
 type Membership = StoredMembershipOf<Types>;
+type Voters = openraft::Membership<Uuid, Member>;
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Member {
+    node_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addresses: Option<Vec<String>>,
+}
+
+// Phase 0 membership policy. Replace this when membership changes are added.
+struct PhaseZeroVoter(Uuid);
+
+impl PhaseZeroVoter {
+    fn initial(self) -> BTreeMap<Uuid, Member> {
+        BTreeMap::from([(
+            self.0,
+            Member {
+                node_id: self.0,
+                addresses: None,
+            },
+        )])
+    }
+
+    fn check(&self, membership: &Voters, index: u64) -> StorageResult<()> {
+        if index != 0
+            || !membership.voter_ids().eq([self.0])
+            || !membership
+                .nodes()
+                .map(|(id, member)| (*id, member.node_id))
+                .eq([(self.0, self.0)])
+        {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn initialize(raft: &Node, id: Uuid) -> Result<(), crate::OpenError> {
+    raft.initialize(PhaseZeroVoter(id).initial())
+        .await
+        .map_err(|_| crate::OpenError::RaftStartup)
+}
+
+pub(crate) fn running(raft: &Node) -> bool {
+    let metrics = raft.metrics();
+    let metrics = metrics.borrow_watched();
+    metrics.running_state.is_ok() && metrics.state != openraft::ServerState::Shutdown
+}
 
 const VOTE: &str = "vote";
 const APPLIED: &str = "applied";
@@ -229,14 +279,17 @@ impl RaftStateMachine<Types> for Backend {
     type SnapshotBuilder = DisabledSnapshots;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, Membership)> {
-        let local = self.0.identity().node_id;
+        let voter = PhaseZeroVoter(self.0.identity().node_id);
         self.0
             .run(move |handle| {
                 let db = &handle.connection;
                 let position = last_applied(db)?;
                 let membership: Option<Membership> = raft_state(db, MEMBERSHIP)?;
                 match &membership {
-                    Some(stored) if stored.membership().voter_ids().eq([local]) => {}
+                    Some(stored) => {
+                        let index = stored.log_id().as_ref().ok_or(StoreError::Corrupt)?.index;
+                        voter.check(stored.membership(), index)?;
+                    }
                     None if position.is_none() => {}
                     _ => return Err(StoreError::Corrupt),
                 }
@@ -246,56 +299,60 @@ impl RaftStateMachine<Types> for Backend {
             .map_err(io_error)
     }
 
-    async fn apply<S>(&mut self, mut entries: S) -> io::Result<()>
+    async fn apply<S>(&mut self, entries: S) -> io::Result<()>
     where
         S: Stream<Item = io::Result<EntryResponder<Types>>> + Unpin + Send,
     {
-        let identity = self.0.identity();
-        while let Some(entry) = entries.next().await {
-            let (entry, responder) = entry?;
-            let outcome = self
-                .0
-                .run(move |handle| {
-                    let tx = handle.connection.transaction().map_err(sql_error)?;
-                    let previous = last_applied(&tx)?;
+        let entries: Vec<_> = entries.try_collect().await?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let voter = PhaseZeroVoter(self.0.identity().node_id);
+        let responses = self
+            .0
+            .run(move |handle| {
+                let tx = handle.connection.transaction().map_err(sql_error)?;
+                let mut previous = last_applied(&tx)?;
+                let mut responses = Vec::with_capacity(entries.len());
+                for (entry, responder) in entries {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
                         return Err(StoreError::Corrupt);
                     }
                     let outcome = match entry.payload {
-                        EntryPayload::Normal(Prepared(command)) => {
-                            if !crate::matches_identity(&command, identity) {
-                                return Err(StoreError::Corrupt);
-                            }
-                            Some(apply(
-                                &mut Rows::new(
-                                    &tx,
-                                    #[cfg(test)]
-                                    handle.fault.as_ref(),
-                                ),
-                                command,
-                            )?)
-                        }
+                        EntryPayload::Normal(Prepared(command)) => Some(apply(
+                            &mut Rows::new(
+                                &tx,
+                                #[cfg(test)]
+                                handle.fault.as_ref(),
+                            ),
+                            command,
+                        )?),
                         EntryPayload::Membership(membership) => {
-                            if previous.is_some() || !membership.voter_ids().eq([identity.node_id])
-                            {
-                                return Err(StoreError::Corrupt);
-                            }
+                            voter.check(&membership, entry.log_id.index)?;
                             let stored = Membership::new(Some(entry.log_id), membership);
                             save_raft_state(&tx, MEMBERSHIP, &stored)?;
                             None
                         }
                         EntryPayload::Blank => None,
                     };
-                    save_raft_state(&tx, APPLIED, &entry.log_id)?;
-                    tx.commit().map_err(sql_error)?;
-                    #[cfg(test)]
-                    if let Some(fault) = handle.fault.as_ref().filter(|_| outcome.is_some()) {
-                        fault.reach(crate::tests::Point::AfterApply);
-                    }
-                    Ok(outcome)
-                })
-                .await
-                .map_err(io_error)?;
+                    previous = Some(entry.log_id);
+                    responses.push((outcome, responder));
+                }
+                save_raft_state(&tx, APPLIED, &previous.ok_or(StoreError::Corrupt)?)?;
+                tx.commit().map_err(sql_error)?;
+                #[cfg(test)]
+                if let Some(fault) = handle
+                    .fault
+                    .as_ref()
+                    .filter(|_| responses.iter().any(|(outcome, _)| outcome.is_some()))
+                {
+                    fault.reach(crate::tests::Point::AfterApply);
+                }
+                Ok(responses)
+            })
+            .await
+            .map_err(io_error)?;
+        for (outcome, responder) in responses {
             if let Some(responder) = responder {
                 responder.send(outcome);
             }
@@ -335,7 +392,7 @@ pub(crate) struct NoNetwork;
 impl RaftNetworkFactory<Types> for NoNetwork {
     type Network = Self;
 
-    async fn new_client(&mut self, _: Uuid, _: &EmptyNode) -> Self {
+    async fn new_client(&mut self, _: Uuid, _: &Member) -> Self {
         Self
     }
 }
