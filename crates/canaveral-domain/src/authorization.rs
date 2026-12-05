@@ -51,6 +51,7 @@ pub enum Action {
     ManageProjects,
     ReadProjectMembers,
     ManageProjectMembers,
+    ReadGrantCandidates,
     ReadProjectKeys,
     ManageProjectKeys,
     WatchInstallation,
@@ -83,6 +84,20 @@ pub fn authorise(
 ) -> Result<(), ErrorCode> {
     use Action::*;
     use Principal::*;
+
+    if action == ReadGrantCandidates {
+        return match principal {
+            Session {
+                organisation: Some(OrganisationRole::Owner),
+                ..
+            }
+            | Session {
+                project: Some(ProjectRole::Owner),
+                ..
+            } => Ok(()),
+            _ => Err(ErrorCode::NotFound),
+        };
+    }
 
     if action == ReadInstallationDiagnostics {
         return if matches!(principal, Session { operator: true, .. }) {
