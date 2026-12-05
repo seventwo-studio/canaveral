@@ -81,10 +81,32 @@ async fn sign_in(store: &impl Store, at: Timestamp, setup: &SetupGrant, seq: u12
         password: PasswordHash::prepare("fixture password, never used for login").unwrap(),
     };
     let setup_actor = Actor::Setup(setup.verifier);
+    for (timestamp, actor) in [
+        (at, Actor::Setup(verifier(CredentialKind::Setup))),
+        (setup.expires_at, setup_actor),
+        (at, Actor::Anonymous),
+    ] {
+        assert_eq!(
+            read(store, timestamp, actor, QueryKind::CheckSetup).await,
+            Err(ErrorCode::InvalidCredentials)
+        );
+    }
+    let usable = read(store, at, setup_actor, QueryKind::CheckSetup)
+        .await
+        .unwrap();
+    assert_eq!(usable.value, View::SetupUsable);
+    assert_eq!(
+        read(store, at, setup_actor, QueryKind::CheckSetup).await,
+        Ok(usable)
+    );
     assert!(matches!(
         send(store, at, setup_actor, seq, None, redeem.clone()).await,
         Applied::Resource(Resource::Account(_))
     ));
+    assert_eq!(
+        read(store, at, setup_actor, QueryKind::CheckSetup).await,
+        Err(ErrorCode::InvalidCredentials)
+    );
     assert_eq!(
         send(store, at, setup_actor, seq, None, redeem).await,
         Applied::Rejected(ErrorCode::InvalidCredentials)

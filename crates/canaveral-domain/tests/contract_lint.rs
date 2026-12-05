@@ -187,6 +187,17 @@ fn contract_lint() {
                 "{id}"
             );
             let responses = operation["responses"].as_object().unwrap();
+            if matches!(id, "redeemSetup" | "watchResources") {
+                assert_eq!(
+                    responses["429"]["$ref"],
+                    "#/components/responses/Problem429"
+                );
+                assert_eq!(
+                    contract["components"]["responses"]["Problem429"]["headers"]["Retry-After"]
+                        ["schema"]["type"],
+                    "integer"
+                );
+            }
             assert!(
                 responses
                     .keys()
@@ -203,6 +214,7 @@ fn contract_lint() {
             } else {
                 &["400", "401", "403", "404", "500", "503"]
             };
+            assert!(responses.contains_key("408"), "{id} missing 408");
             for &status in required_statuses {
                 assert!(responses.contains_key(status), "{id} missing {status}");
             }

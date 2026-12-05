@@ -97,6 +97,8 @@ pub enum QueryKind {
         limit: u16,
     },
     Me,
+    /// Validate an Actor::Setup credential before preparing a redemption.
+    CheckSetup,
     /// Phase 0 has exactly one local node. Only internal actors may query it.
     LocalNode,
     /// Local status and bootstrap cleanup, available only to the daemon.
@@ -134,6 +136,7 @@ pub struct GrantCandidatePage {
 pub enum View {
     Resource(Resource),
     Me(Me),
+    SetupUsable,
     LocalInstallationStatus {
         name: String,
         setup_active: bool,

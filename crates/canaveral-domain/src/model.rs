@@ -475,6 +475,7 @@ errors! {
     OriginRejected => ("origin_rejected", 403, "Origin rejected"),
     NotFound => ("not_found", 404, "Not found"),
     MethodNotAllowed => ("method_not_allowed", 405, "Method not allowed"),
+    RequestTimeout => ("request_timeout", 408, "Request timeout"),
     OperationConflict => ("operation_conflict", 409, "Operation ID already used for different intent"),
     AlreadyExists => ("already_exists", 409, "Resource already exists"),
     ParentNotEmpty => ("parent_not_empty", 409, "Parent has remaining children"),

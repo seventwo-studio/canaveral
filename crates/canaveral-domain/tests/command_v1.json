@@ -42,6 +42,7 @@
     {"version":"1","outcome":{"kind":"rejected","value":"origin_rejected"}},
     {"version":"1","outcome":{"kind":"rejected","value":"not_found"}},
     {"version":"1","outcome":{"kind":"rejected","value":"method_not_allowed"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"request_timeout"}},
     {"version":"1","outcome":{"kind":"rejected","value":"operation_conflict"}},
     {"version":"1","outcome":{"kind":"rejected","value":"already_exists"}},
     {"version":"1","outcome":{"kind":"rejected","value":"parent_not_empty"}},

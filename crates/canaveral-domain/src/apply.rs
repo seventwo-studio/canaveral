@@ -745,6 +745,10 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             };
             View::Me(me(reader, account)?)
         }
+        QueryKind::CheckSetup => match identity {
+            Identity::Setup { usable: true, .. } => View::SetupUsable,
+            _ => return Err(ErrorCode::InvalidCredentials.into()),
+        },
         QueryKind::Login { account_id } => {
             check(reader, identity, Action::Internal, Target::Public)?;
             match (

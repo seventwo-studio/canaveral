@@ -43,6 +43,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
@@ -82,6 +83,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -112,6 +114,7 @@ paths:
         "400": {$ref: "#/components/responses/Problem400"}
         "404": {$ref: "#/components/responses/Problem404"}
         "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: "#/components/responses/Problem500"}
         "503": {$ref: "#/components/responses/Problem503"}
   /nodes:
@@ -141,6 +144,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -176,6 +180,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
@@ -215,6 +220,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -255,6 +261,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -294,6 +301,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -332,6 +340,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -375,6 +384,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -412,6 +422,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -448,6 +459,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -486,6 +498,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -529,6 +542,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -560,6 +574,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -595,6 +610,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -631,6 +647,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -662,6 +679,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -700,6 +718,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -741,6 +760,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -779,6 +799,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -822,6 +843,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -853,6 +875,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -889,6 +912,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -926,6 +950,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -964,6 +989,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1007,6 +1033,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -1038,6 +1065,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -1074,6 +1102,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -1111,6 +1140,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -1149,6 +1179,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1178,6 +1209,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -1219,6 +1251,7 @@ paths:
         "400": {$ref: '#/components/responses/Problem400'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -1251,6 +1284,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
@@ -1295,6 +1329,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -1308,7 +1343,7 @@ paths:
       operationId: redeemSetup
       x-domain-binding: "Mutation::RedeemSetup | Mutation::AcceptSetup"
       summary: Redeem an unexpired setup credential
-      description: New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error.
+      description: New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error. A request exceeding the per-source setup limit gets 429 with rate_limited and Retry-After in seconds.
       x-authorization:
         - action: redeem_setup
           actors:
@@ -1348,6 +1383,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1394,6 +1430,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1433,6 +1470,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
@@ -1455,7 +1493,7 @@ paths:
         - 4409 (cursor_expired) when the cursor expires. This is the only watch cursor expiry signal. Relist and resume from the first page's watchCursor.
         - 1013 (unavailable) when the store is unavailable. Retry with backoff.
 
-        Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. No event contains a credential.
+        Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, a request exceeding the per-principal stream limit or the total stream or connection limit gets 429 with rate_limited and Retry-After in seconds. No event contains a credential.
       x-authorization:
         - action: watch_installation
           actors:
@@ -1521,6 +1559,7 @@ paths:
         "400": {$ref: '#/components/responses/Problem400'}
         "403": {$ref: '#/components/responses/Problem403'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "429": {$ref: '#/components/responses/Problem429'}
         "426": {$ref: '#/components/responses/Problem426'}
         "500": {$ref: '#/components/responses/Problem500'}
@@ -1669,6 +1708,18 @@ components:
                     const: 405
                   code:
                     enum: [method_not_allowed]
+    Problem408:
+      description: Request headers or body did not arrive in time. Clients may retry with the same operation ID.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status:
+                    const: 408
+                  code:
+                    enum: [request_timeout]
     Problem409:
       description: Operation or resource conflict
       content:
@@ -1829,6 +1880,7 @@ components:
         - origin_rejected
         - not_found
         - method_not_allowed
+        - request_timeout
         - operation_conflict
         - already_exists
         - parent_not_empty

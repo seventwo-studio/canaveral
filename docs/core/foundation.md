@@ -20,6 +20,7 @@ docs.
 | Creation | Use PUT with a client-chosen UUID. Setup redemption uses the singleton `PUT /auth/setup`. Session creation uses an account-scoped session UUID. |
 | Edits and deletions | Send a strong, quoted version in `If-Match` on PATCH and resource DELETE. Missing is 428 and stale is 412. Sign-out revokes the current credential and takes no version. |
 | Retries | Send a client-chosen UUID in `Operation-Id` on each mutation. Keep the same ID and request on retry. |
+| Request timeout | Every operation can return HTTP 408 `request_timeout` when headers or the body do not arrive in time. Clients may retry the same request with the same operation ID. |
 | Time | UTC Unix seconds. A credential is expired at its expiry time. |
 | Errors | `application/problem+json`. The stable codes are in `components.schemas.ErrorCode` and the domain's `ErrorCode`. A missing resource and an inaccessible resource return the same 404 body. A 403 can describe a forbidden action on a resource the caller can see. |
 
@@ -89,7 +90,9 @@ frame followed by a close frame.
 | 1013 | The store is unavailable. | Retry with backoff. |
 
 Problem frames never reset client backoff. An invalid upgrade or failed
-handshake check receives an ordinary HTTP error. The daemon checks access during each change
+handshake check receives an ordinary HTTP error. Before upgrading, the daemon
+returns HTTP 429 `rate_limited` with `Retry-After` in seconds if the per-principal
+stream limit or total stream or connection limit is reached. The daemon checks access during each change
 poll, including empty polls, and closes the stream when access expires or its
 relevant grant changes. Membership removal invalidates only that organisation's
 streams for that account. The installation stream and streams in other
@@ -143,7 +146,15 @@ Counts include pending member seats and live projects.
 
 A new person redeems a setup credential with their display name and password.
 A signed-in person submits just the invitation token and joins under their
-existing account. Both forms use PUT /auth/setup. Bootstrap always creates an
+existing account. Both forms use PUT /auth/setup. The daemon applies a
+per-source limit and returns HTTP 429 `rate_limited` with `Retry-After` in
+seconds when that limit is reached. For new accounts, the daemon checks the
+credential with the internal `CheckSetup` query before scheduling password
+hashing. The query returns `SetupUsable` without consuming the credential or
+returning credential metadata. Unknown, used and expired credentials all
+return `invalid_credentials`. Apply checks usability again at redemption.
+`LocalInstallationStatus` serves the local bootstrap status command and
+returns the installation name and first-run credential status. Bootstrap always creates an
 operator account. An operator creating an organisation can omit setup to take
 its first ownership grant directly. Everyone else joins through an invitation,
 without an installation-wide account lookup. The owning organisation sees who
