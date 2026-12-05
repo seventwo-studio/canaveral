@@ -1,0 +1,78 @@
+# Canaveral TypeScript SDK
+
+Use the same API as the CLI and dashboard. The SDK is strict ESM and has no
+runtime dependencies. It uses standard Fetch, Web Crypto and WebSocket APIs.
+Use Node.js 22.12 or later or a browser in a secure context (including loopback).
+
+```ts
+import { CanaveralClient, paginate } from "@canaveral/sdk";
+
+// Browser: same-origin /api/v1 and the HttpOnly session cookie.
+const browser = new CanaveralClient();
+
+// Node: pass the installation URL, including /api/v1, and its credential.
+const node = new CanaveralClient({
+  baseUrl: "https://canaveral.example/api/v1",
+  credentials: { kind: "bearer", token: sessionToken },
+});
+
+for await (const organisation of paginate(cursor => node.listOrganisations({ cursor }))) {
+  // Process each visible organisation.
+}
+```
+
+For scoped project keys, use `credentials: { kind: "projectKey", token }`.
+To obtain a bearer session, call `signIn` with `delivery: "bearer"` on an
+anonymous client, then create a credentialed client with the returned token.
+In a browser use `delivery: "cookie"`.
+
+## Mutations and errors
+
+Each operation has a method named after its OpenAPI operation ID. Pass nested
+path fields by name and JSON input under `body`. HTTP methods return
+`{ data, version }`. A 204 has undefined data. When editing or deleting,
+pass the numeric resource `version` (use the response's parsed ETag for
+organisations). `ApiError` exposes the status, stable code and Retry-After.
+
+Generated resource IDs and operation IDs stay fixed across the SDK's immediate
+retry. To recover after `UncertainMutationError` from a receipt-backed mutation,
+supply your own IDs before the first attempt and reuse the exact method, scope,
+IDs, version and body within the receipt window. This also applies to nested
+IDs such as `body.firstOwnerId`. `UncertainMutationError.apiError` is available
+when the server returned a problem with status 5xx.
+
+Sign-in, setup redemption and sign-out have different recovery rules. A new
+sign-in requires fresh IDs. For setup of a new account, derive the login ID
+with `setupAccountId` and try signing in. Check memberships after uncertain
+invitation acceptance and check `getMe` after uncertain sign-out.
+
+## Watches
+
+Use `collectPages` for the first page's watch checkpoint plus all list items.
+Pass the checkpoint, a scoped `relist` callback and an `onChange` callback to
+`watchResources`. The latter returns a function that closes the connection
+and cancels pending reconnects. Compare resource versions if applying events
+directly to cached rows. A 4403 close ends the subscription. The SDK calls
+`relist` after cursor expiry or a failed browser handshake with opaque status.
+
+Cookie watches use the browser's WebSocket automatically. In Node, bearer and
+project key watches require a `socket(url, protocol, headers)` factory capable
+of adding the supplied Authorization header to the upgrade. The native
+browser-style constructor does not support custom headers. Pass credentials
+in the header, never in the URL or subprotocol.
+
+## Build and contract
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm run check:generated
+npm run typecheck
+npm test
+npm run build
+npm run docs:api
+```
+
+Run `npm run generate` after changing the root OpenAPI file. Types are generated
+with openapi-typescript 7.10.1 (MIT). The local HTML reference in `build/api/`
+uses Swagger UI Dist 5.31.0 (Apache-2.0) and includes its licence and notice.
+Serve that directory to read the reference. Build output goes to `dist/`.

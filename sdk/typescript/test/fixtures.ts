@@ -1,0 +1,37 @@
+import type { Schemas } from "../src/index.js";
+import type { FakeReply } from "./contract.js";
+
+export const id = (i: number) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+export const now = 1760000000;
+const meta = (i: number) => ({ id: id(i), createdAt: now, version: 1 });
+export const installation = { ...meta(1), name: "Canaveral One" } satisfies Schemas["Installation"];
+export const node = { ...meta(2), name: "Local node", inventory: {
+  platform: "linux", architecture: "aarch64", logicalCpus: 8, memoryBytes: 1024 ** 3,
+  reportedAt: now, osName: "Linux", osVersion: "1", disk: { totalBytes: 1024 ** 3, availableBytes: 512 ** 3 },
+  virtualisation: { kvm: true, nested: false }, health: { healthy: true, reportedAt: now },
+} } satisfies Schemas["Node"];
+export const organisation = {
+  id: id(3), createdAt: now, name: "Atlas", state: "active", memberCount: 1, projectCount: 1,
+} satisfies Schemas["Organisation"];
+export const account = { ...meta(4), displayName: "Casey", operator: true } satisfies Schemas["Account"];
+export const orgMember = {
+  ...meta(5), organisationId: organisation.id, accountId: account.id, role: "owner",
+} satisfies Schemas["OrganisationMember"];
+export const scope = { organisationId: organisation.id, projectId: id(6) };
+export const project = { ...meta(6), project: scope, name: "Orbital" } satisfies Schemas["Project"];
+export const grant = { ...meta(7), project: scope, organisationMemberId: orgMember.id, role: "owner" } satisfies Schemas["ProjectMember"];
+export const key = { ...meta(8), project: scope, name: "Integration", actions: ["project:read"] } satisfies Schemas["ProjectKey"];
+export const audit = {
+  ...meta(9), organisationId: organisation.id, memberId: orgMember.id, createdBy: account.id,
+  expiresAt: now + 60, redeemedAt: null, redeemedBy: null,
+} satisfies Schemas["SetupAudit"];
+export const session = { id: id(10), accountId: account.id, createdAt: now, expiresAt: now + 60 };
+export const me = { account, memberships: [orgMember] };
+
+export function page<T>(items: T[], watchCursor: string | null = "checkpoint", nextCursor: string | null = null) {
+  return { items, watchCursor, nextCursor };
+}
+
+export function issue(status: number, code: Schemas["ErrorCode"]): FakeReply {
+  return { status, data: { status, code, type: `urn:canaveral:problem:${code}`, title: "Test response" } };
+}
