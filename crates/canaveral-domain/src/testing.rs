@@ -81,10 +81,32 @@ async fn sign_in(store: &impl Store, at: Timestamp, setup: &SetupGrant, seq: u12
         password: PasswordHash::prepare("fixture password, never used for login").unwrap(),
     };
     let setup_actor = Actor::Setup(setup.verifier);
+    for (timestamp, actor) in [
+        (at, Actor::Setup(verifier(CredentialKind::Setup))),
+        (setup.expires_at, setup_actor),
+        (at, Actor::Anonymous),
+    ] {
+        assert_eq!(
+            read(store, timestamp, actor, QueryKind::CheckSetup).await,
+            Err(ErrorCode::InvalidCredentials)
+        );
+    }
+    let usable = read(store, at, setup_actor, QueryKind::CheckSetup)
+        .await
+        .unwrap();
+    assert_eq!(usable.value, View::SetupUsable);
+    assert_eq!(
+        read(store, at, setup_actor, QueryKind::CheckSetup).await,
+        Ok(usable)
+    );
     assert!(matches!(
         send(store, at, setup_actor, seq, None, redeem.clone()).await,
         Applied::Resource(Resource::Account(_))
     ));
+    assert_eq!(
+        read(store, at, setup_actor, QueryKind::CheckSetup).await,
+        Err(ErrorCode::InvalidCredentials)
+    );
     assert_eq!(
         send(store, at, setup_actor, seq, None, redeem).await,
         Applied::Rejected(ErrorCode::InvalidCredentials)
@@ -303,6 +325,30 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         original,
         Applied::Resource(Resource::Project(Project { version: 1, .. }))
     ));
+    for candidate_project in [
+        a_project,
+        ProjectScope {
+            project_id: id(51),
+            ..a_project
+        },
+    ] {
+        for actor in [owner_b, operator] {
+            assert_eq!(
+                read(
+                    store,
+                    at,
+                    actor,
+                    QueryKind::GrantCandidates {
+                        project: candidate_project,
+                        after: None,
+                        limit: 1,
+                    }
+                )
+                .await,
+                Err(ErrorCode::NotFound)
+            );
+        }
+    }
     assert_eq!(propose(store, operation.clone()).await, original);
     let foreign = command(at, owner_b, 100, None, first.clone());
     assert_eq!(
@@ -426,6 +472,20 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         Applied::Resource(Resource::Project(_))
     ));
     let project_key = Actor::ProjectKey(key_verifier);
+    assert_eq!(
+        read(
+            store,
+            at,
+            project_key,
+            QueryKind::GrantCandidates {
+                project: a_project,
+                after: None,
+                limit: 1,
+            }
+        )
+        .await,
+        Err(ErrorCode::NotFound)
+    );
     assert!(
         read(store, at, project_key, read_object(a_collection, id(50)))
             .await
@@ -748,6 +808,52 @@ async fn verify_scoped_memberships(
         send(store, at, owner, 8001, None, open).await,
         Applied::Resource(Resource::OrganisationMember(_))
     ));
+    let candidates = |after| QueryKind::GrantCandidates {
+        project: ProjectScope {
+            organisation_id: org,
+            project_id: id(51),
+        },
+        after,
+        limit: 1,
+    };
+    // Both the project creator and an organisation owner without a project grant
+    // have access. The pending member does not appear on the second page.
+    let View::GrantCandidates(first) = read(store, at, owner, candidates(None))
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected grant candidates")
+    };
+    assert_eq!(first.next_after, Some(id(1)));
+    assert_eq!(
+        serde_json::to_value(&first.items[0]).unwrap(),
+        serde_json::json!({
+            "membershipId": id(1), "displayName": "Test account",
+        })
+    );
+    let View::GrantCandidates(second_page) = read(store, at, peer, candidates(first.next_after))
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected grant candidates")
+    };
+    assert_eq!(second_page.items[0].membership_id, id(2));
+    assert_eq!(second_page.next_after, None);
+    assert_eq!(
+        read(store, at, operator, candidates(None)).await,
+        Err(ErrorCode::NotFound)
+    );
+
+    let org_list = || QueryKind::List {
+        collection: Collection::Organisations,
+        after: None,
+        limit: 200,
+    };
+    let View::Page(before) = read(store, at, operator, org_list()).await.unwrap().value else {
+        panic!("expected organisations")
+    };
     let accept = Mutation::AcceptSetup {
         verifier: invitation.verifier,
     };
@@ -755,6 +861,22 @@ async fn verify_scoped_memberships(
         send(store, at, operator, 8002, None, accept.clone()).await,
         Applied::Resource(Resource::Account(_))
     ));
+    assert_eq!(
+        read(store, at, operator, candidates(None)).await,
+        Err(ErrorCode::NotFound)
+    );
+    let View::Page(after) = read(store, at, operator, org_list()).await.unwrap().value else {
+        panic!("expected organisations")
+    };
+    // Redemption changes private fields and audit data, but leaves the
+    // organisation list (including its operator-visible version) identical.
+    assert_eq!(before.items, after.items);
+    let listed = after
+        .items
+        .iter()
+        .find(|item| matches!(item, Resource::Organisation(value) if value.id == org))
+        .unwrap();
+    assert_eq!(listed.api_list_body().unwrap()["version"], listed.version());
     assert_eq!(
         send(store, at, peer, 8003, None, accept).await,
         Applied::Rejected(ErrorCode::InvalidCredentials)

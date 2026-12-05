@@ -291,6 +291,14 @@ route!(
     "Mutation::Delete(ProjectKeys)",
     [ManageProjectKeys]
 );
+route!(
+    LIST_GRANT_CANDIDATES,
+    "GET",
+    "/projects/{projectId}/grant-candidates",
+    "listGrantCandidates",
+    "QueryKind::GrantCandidates",
+    [ReadGrantCandidates]
+);
 route!(GET_ME, "GET", "/me", "getMe", "QueryKind::Me", [ReadMe]);
 route!(
     EDIT_ME,
@@ -341,6 +349,7 @@ route!(
     [ReadInstallationDiagnostics]
 );
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
