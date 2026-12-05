@@ -273,58 +273,73 @@ The only exceptions are the ones this document names: an operator who lists
 a live machine as down, a machine frozen without warning, and what a
 workload sends straight to the internet.
 
-**The protocol specification** is the [checked lease model](../models/lease/README.md).
-The following rules are derived from D30 and D31 and the fencing guarantee.
-The default timing figures depend on demonstrating the clock and stop bounds
-on each supported host.
+**The protocol is a checked model, not this prose.** Three independent
+reviews of earlier wordings of these rules each found a sequence of events
+that broke the guarantee. Prose is therefore not accepted as the
+specification. The first deliverable of phase 1 is a formal model of the
+lease protocol, checked exhaustively for small clusters, kept in the
+repository beside the code, and no failover code is written before it
+passes. The model must hold the guarantee under crashes, any network split
+including one-way and flapping ones, delayed and reordered messages, a hung
+daemon, sleep, and bounded clock drift, and it must cover at least these
+cases, each of which a review raised:
 
-- **Renewals and loss require fresh authority.** A renewal uses a single-use,
-  current-term majority round opened after the heartbeat arrived. The round
-  must commit before it expires. A deposed leader's cached acknowledgements
-  cannot renew a lease. An already committed reply remains usable only for
-  its original request and incarnation, before its original send-time
-  deadline. Replaying a reply changes no deadline.
-- **The node stops first.** The supervisor measures the lease from the
-  original send time on a monotonic clock that counts through sleep. The
-  leader waits from its receipt, allowing for the slowest permitted host
-  clock, the fastest control clock, and completion of forced stop. A new
-  leader starts the full wait again, as does a leader re-establishing
-  authority after an observed majority gap. Each loss still requires a fresh
-  quorum commit. Protected workloads are armed only when another machine
-  could replace them.
-- **No majority, no stopping** (D31). A host can keep an already running
-  workload alive while one challenge has concurrent, unexpired promises
-  from at least half the voters in its view. One of two suffices. A voter
-  excludes acknowledgements for the entire promise, including the forced-stop
-  tail. A voter that acknowledged a round excludes promises until the
-  one-shot round has committed, expired, or been durably fenced. These
-  reservations survive daemon failure and cannot be shortened by delayed
-  delivery. A promise cannot start or resume a stopped workload.
-- **Membership changes fence stale views.** Joint entry, decisions during
-  joint membership, and finalisation require a majority of each list. Hosts
-  may still use the old list during the transition. A finalisation
-  acknowledgement durably seals the voter's old promise authority. A
-  majority of old voters has sealed before the new list acts alone. An
-  unsealed removed voter can still answer a stale host, but cannot help it
-  assemble an old blocking set.
-- **Maintenance holds are durable.** A maintenance request uses the same
-  round and host-side send deadline as an ordinary renewal, with a longer
-  duration. The control role persists its hold before sending a reply, and
-  planned shutdown waits for host acknowledgement. A successor restarts the
-  full conservative wait for an outstanding hold. A host that missed the
-  reply still stops at its prior deadline.
-- **Renewal alone does not readmit a node.** After lease expiry, the node
-  applies missed revocations before resuming execution or forwarding. A
-  returning incarnation also follows the [assignment checks](#a-node-returns).
-  Mesh expiry does not wait for forced power-off to complete.
+1. Acknowledgements for one majority round arriving at different moments
+   while different control nodes hold promises. A promise and an
+   acknowledgement must exclude each other for a whole round.
+2. A control node whose clock runs faster than a host's, and the time a
+   forced stop takes after a deadline.
+3. A host whose list of control nodes is out of date, a change of control
+   membership in progress (both lists count), and promises from a control
+   node that has since been removed.
+4. A renewal tied to a majority round that began after the heartbeat
+   arrived, to the heartbeat's original send time, and to the node's current
+   incarnation, so a late or repeated message renews nothing.
+5. A deposed leader that still receives heartbeats.
+6. A maintenance lease whose request is lost in a crash before it is
+   committed or before a node hears of it, and a host-side stop bound for
+   maintenance leases too.
+7. A node that ran out of lease, gets a new one, and has not yet applied a
+   revocation it missed.
 
-With one control node down, there is no promise to hold and protected
-workloads stop at their deadlines (A11). With two control nodes split,
-a host that keeps a current promise from either may continue running.
-With three, one minority voter cannot supply enough promises. The model
-covers ordinary failover authority and timing with bounded states. Recovery
-by approval and cross-epoch rejoin remain a named model follow-up before
-phase 1 acceptance.
+**Derived protocol and verification status.** The
+[lease model](../models/lease/README.md) checks the following under its stated
+finite bounds. D30 and D31 remain the timing and cut-off decisions.
+
+- **Checked in the model.** Renewals and loss consume a current-term round.
+  Voters durably record the term and their acceptance. A renewal round binds
+  the heartbeat already received when it opens. The runtime deadline uses
+  the heartbeat's original send time and rejects replies for a previous
+  incarnation or consumed request.
+- **Checked in the model.** A voter tags each promise with the challenge and
+  membership list. It excludes acknowledgements for that list until the
+  promise and forced-stop tail are over. A voted round excludes promises
+  until expiry or a committed release. The holds survive controller process
+  restart. Half the voters in one list are sufficient to continue an
+  already running workload. One promise suffices with two voters and is
+  insufficient with three. Promises cannot start a stopped workload (D31,
+  A11).
+- **Checked in the model.** Joint decisions require separate majorities of
+  both lists. A host may learn the new list before finalisation. An old-list
+  promise cannot count towards its new-list threshold. Finalisation seals
+  the old promise authority of an old majority. An unsealed removed voter
+  can still answer a stale host.
+- **Checked in the model.** Loss waits from the leader's local round cutoff
+  and from installation of a new leader, with a bound for drift and forced
+  stop. A fresh round is still required after a split. The model preserves
+  the maintenance hold across leader changes, extends the host deadline
+  only on receipt of the committed grant, and gates planned outage on an
+  installation acknowledgement. It checks missed revocations before
+  admission on a renewed lease.
+- **Assumed.** Authenticated messages, a durable serialized control log,
+  monotonic controller clocks that keep counting across process restart,
+  and a supervisor that can stop protected execution within its configured
+  time even when the daemon hangs. Real clocks and watchdog behaviour have
+  to meet these assumptions before the default timings can be used.
+- **Pending.** The bounded runs do not establish all unrestricted network
+  and crash schedules. Forced recovery and cross-epoch rejoin need a model
+  extension. Native storage exclusion, mesh enforcement and wake behaviour
+  still need acceptance on real machines.
 
 ### Recovery by approval
 

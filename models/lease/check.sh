@@ -41,15 +41,19 @@ check() {
 
     printf '\n%s (mutation=%s, expected=%s)\n' "$name" "$mutation" "$expected"
     status=0
+    set --
+    if [ "${LEASE_CONTINUE:-0}" = 1 ]; then set -- -continue; fi
     java -Djava.io.tmpdir="$run" -Xmx1g -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 2 \
-        -metadir "$run/states" -config "$cfg" -noGenerateSpecTE "$module" \
+        -metadir "$run/states" -config "$cfg" -noGenerateSpecTE "$@" "$module" \
         > "$log" 2>&1 || status=$?
     if [ "$expected" = pass ] && [ "$status" -eq 0 ] &&
         grep -q 'Model checking completed. No error has been found.' "$log"; then
         grep -E 'states generated|Finished in' "$log" | tail -n 2
-    elif [ "$status" -eq 12 ] &&
+    elif { [ "$status" -eq 12 ] ||
+           { [ "$status" -eq 0 ] && [ "${LEASE_CONTINUE:-0}" = 1 ]; }; } &&
         grep -Fq "Invariant $expected is violated." "$log"; then
         grep -E 'is violated|states generated|Finished in' "$log"
+        printf "Trace states: %s\n" "$(grep -c '^State [0-9]' "$log")"
         if [ "${LEASE_TRACE:-0}" = 1 ]; then cat "$log"; fi
     else
         cat "$log" >&2
@@ -59,43 +63,64 @@ check() {
 }
 
 fast() {
-    for name in One Two Three Joint; do check "$name" Authority none pass; done
-    for name in Timing Maintenance Return Promise; do check "$name" Timing none pass; done
-    check Three Authority release-ack QuorumExclusion
-    check Joint Authority unsealed RetiredView
-    check Three Authority deposed TermFence
-    check Timing Timing no-leader-wait NoReplacedRunner
-    check Timing Timing no-margin NoReplacedRunner
-    check Timing Timing no-stop-tail NoReplacedRunner
-    check Maintenance Timing forget-maintenance NoReplacedRunner
-    check Return Timing receipt-clock FreshReply
-    check Return Timing ignore-incarnation FreshReply
-    check Return Timing skip-revocations CurrentRevocations
-    check Three Authority none NoStagger NoStagger
-    check Joint Authority none NoJoint NoJoint
-    check Joint Authority none NoRemovedPromise NoRemovedPromise
-    check Three Authority none NoDeposedHeartbeat NoDeposedHeartbeat
-    check Two Authority none NoTwoNodePromise NoTwoNodePromise
-    check Three Authority none NoFlap NoFlap
-    check Timing Timing none NoSlowStop NoSlowStop
-    check Timing Timing none NoReplacement NoReplacement
-    check Timing Timing none NoWakeAfterDeadline NoWakeAfterDeadline
-    check Timing Timing none NoHungStop NoHungStop
-    check Timing Timing none NoHostCrash NoHostCrash
-    check Return Timing none NoLateReply NoLateReply
-    check Return Timing none NoDuplicate NoDuplicate
-    check Promise Timing none NoPromiseCarry NoPromiseCarry
-    check Return Timing none NoReincarnatedReply NoReincarnatedReply
-    check Return Timing none NoMissedRevocation NoMissedRevocation
-    check Maintenance Timing none NoUncommittedCrash NoUncommittedCrash
-    check Maintenance Timing none NoUnseenCommit NoUnseenCommit
-    check Maintenance Timing none NoMaintenanceStop NoMaintenanceStop
-    check Maintenance Timing none NoPlannedDown NoPlannedDown
+    for name in Free Core Margins StopTail WaitAfterElection OldTerm PreOpen ReleaseAck \
+        PromiseTail Volatile OnePromise JointLoss Untagged Removed Delayed OldIncarnation \
+        Readmission MaintenanceHold MaintenanceCrash Planned Stagger Expired Replay Repeat \
+        RepeatedCarry Reordered Placement SleepLoss Skew Expand; do
+        check "$name" Lease none pass
+    done
+
+    while read -r name mutation; do
+        check "$name" Lease "$mutation" Guarantee
+    done <<'MUTATIONS'
+ReleaseAck release-ack
+PromiseTail promise-no-tail
+Volatile volatile-lock
+OldTerm old-term
+WaitAfterElection no-wait
+Margins no-drift
+StopTail no-stop-tail
+Delayed receipt-clock
+OldIncarnation ignore-inc
+PreOpen pre-open
+JointLoss old-only
+Untagged untagged
+MaintenanceHold forget-maintenance
+Readmission skip-revocations
+OnePromise one-promise
+MUTATIONS
+
+    while read -r name witness; do
+        check "$name" Lease none "$witness" "$witness"
+    done <<'WITNESSES'
+Stagger NoStagger
+Skew NoSlowStop
+JointLoss NoJoint
+Removed NoRemoved
+Replay NoRenewalReplay
+OldTerm NoDeposed
+MaintenanceCrash NoMaintenanceCrash
+Planned NoPlannedStop
+Readmission NoMissed
+Expired NoExpired
+Repeat NoOneWay
+Repeat NoRepeated
+RepeatedCarry NoCarriedAgain
+Reordered NoReordered
+Placement NoPlacement
+SleepLoss NoSafeWake
+Expand NoGrowth
+WITNESSES
 }
 
 case "${1:-fast}" in
     fast) fast ;;
-    full) fast; check TimingWide Timing none pass; check MaintenanceWide Timing none pass ;;
+    full)
+        fast
+        check FreeThree Lease none pass
+        check PromiseWindow Lease none pass
+        check CoreWide12 Lease none pass
+        ;;
     one)
         [ "$#" -ge 5 ] && [ "$#" -le 6 ] || exit 2
         shift
