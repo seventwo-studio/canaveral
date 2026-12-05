@@ -91,7 +91,8 @@ export function Auth({ client, onSignIn, expired }: {
         setSetup(!setup);
         setError(undefined);
         setNotice("");
-      }}>{setup ? "Back to sign in" : "Use a setup credential or invitation"}</Button>
+      }}>{setup ? "Back to sign in" : "New account with a setup credential or invitation"}</Button>
+      {!setup && <p className="text-muted-foreground">Already have an account? Sign in first, then choose Accept invitation.</p>}
     </div>
   </main>;
 }

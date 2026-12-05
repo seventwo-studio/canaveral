@@ -22,7 +22,7 @@ npm --prefix dashboard/foundation run build
 npm --prefix dashboard/foundation run size
 ```
 
-Package the complete dashboard `dist/` directory, including its notices.
+Package the complete dashboard `dist/` directory. The production build derives `licenses.txt` from the rendered modules and bundled stylesheet assets and checks the licence allowlist. The size check enforces 512 KiB raw and 160 KiB gzip, including notices.
 Reference documentation is a separate build output in `sdk/typescript/build/api/`.
 The dashboard's 0.9 counterparts include the ported Button, Input, Badge
 and Dialog primitives (with their source licence), favicon, local Geist Mono
@@ -42,3 +42,6 @@ that scope. Installation health summarises node reports. Tenant-managed
 credentials expire in 23 hours to allow for modest clock skew. Project owners
 grant access using an organisation membership ID supplied by the member or
 organisation owner.
+
+The operator-only diagnostics panel reads the answering node directly. Use
+“Refresh diagnostics” to update uptime and local store counters.

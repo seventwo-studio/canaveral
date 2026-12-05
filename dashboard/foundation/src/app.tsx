@@ -1,8 +1,10 @@
+import { watchView } from "./lib/watch";
 import { collectPages, UncertainMutationError } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { Building2, Menu, Server, UserRound } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Account, Auth, authFailure, Brand } from "./components/account";
+import { CredentialConfirmation } from "./components/credential";
 import { Installation } from "./components/installation";
 import { Organisation } from "./components/organisation";
 import { Project } from "./components/project";
@@ -82,18 +84,18 @@ export function App({ client }: { client: CanaveralClient }) {
   const watchedMember = watchedMembership?.id;
   useEffect(() => {
     if (destination !== "account" || !watchedOrg) return;
-    return client.watchResources({
+    return watchView(client, {
       scope: "organisation", organisationId: watchedOrg,
       async relist(signal) {
-        const { data } = await client.listProjects({ organisationId: watchedOrg, limit: 1, signal });
         checkAccount();
+        const { data } = await client.listProjects({ organisationId: watchedOrg, limit: 1, signal });
         return data.watchCursor;
       },
       onChange(message) {
         if (message.subject.kind === "organisation" || message.subject.id === watchedMember) checkAccount();
       },
       onState(state) {
-        if (state === "revoked" || state === "live") checkAccount();
+        if (state === "live") checkAccount();
       },
     });
   }, [client, destination, watchedOrg, watchedMember, checkAccount]);
@@ -177,7 +179,7 @@ export function App({ client }: { client: CanaveralClient }) {
     </div>
   </div>;
 
-  return <div className="min-h-dvh text-ui md:grid md:grid-cols-[256px_minmax(0,1fr)]">
+  return <CredentialConfirmation key={me.account.id}><div className="min-h-dvh text-ui md:grid md:grid-cols-[256px_minmax(0,1fr)]">
     <a className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-card focus:p-3" href="#main">Skip to content</a>
     <aside className="sticky top-0 hidden h-dvh flex-col gap-5 overflow-y-auto border-r bg-sidebar p-3 md:flex">
       <div className="px-2"><Brand /></div>{navigation}
@@ -198,7 +200,7 @@ export function App({ client }: { client: CanaveralClient }) {
         </Button>}
         <h1 className="font-medium outline-none" ref={heading} tabIndex={-1}>{title}</h1>
       </header>
-      <main id="main" className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:px-6">
+      <main id="main" tabIndex={-1} className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:px-6">
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
         {destination === "installation" && (me.account.operator ?
@@ -212,5 +214,5 @@ export function App({ client }: { client: CanaveralClient }) {
           : <Empty>Join an organisation to view its projects.</Empty>)}
       </main>
     </div>
-  </div>;
+  </div></CredentialConfirmation>;
 }

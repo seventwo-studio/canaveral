@@ -88,10 +88,7 @@ export function Project({ client, organisationId, projectId, membership, checkAc
           const token = generateCredential("projectKey");
           const actions: Schemas["KeyAction"][] = form.get("read") === "on" ? ["project:read"] : [];
           const request = { ...path, ...intent(), keyId: crypto.randomUUID(), body: { name: value(form, "name"), token, actions } };
-          return async () => {
-            await client.createProjectKey(request);
-            return { secret: token, label: "project key" };
-          };
+          return { submit: () => client.createProjectKey(request), credential: { secret: token, label: "project key" } };
         }}>
         <Field label="Key name" name="name" maxLength={128} required />
         <label className="flex items-center gap-2">

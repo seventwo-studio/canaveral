@@ -17,3 +17,9 @@ for (const file of files.sort()) {
   console.log(`${relative(root, file)}  ${contents.length} B  gzip ${zipped} B`);
 }
 console.log(`Total  ${bytes} B  gzip ${gzip} B`);
+
+const budget = { bytes: 512 * 1024, gzip: 160 * 1024 };
+if (bytes > budget.bytes || gzip > budget.gzip) {
+  console.error(`Dashboard exceeds the size budget of ${budget.bytes} B raw or ${budget.gzip} B gzip.`);
+  process.exitCode = 1;
+}

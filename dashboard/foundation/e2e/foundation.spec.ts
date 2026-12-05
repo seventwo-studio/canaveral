@@ -19,7 +19,7 @@ test("redeems the first operator setup and signs out at 360px", async ({ page })
   test.skip(!credential || !password, "Requires a fresh daemon state and setup credential.");
   await page.setViewportSize({ width: 360, height: 800 });
   await page.goto("/");
-  await page.getByRole("button", { name: "Use a setup credential or invitation" }).click();
+  await page.getByRole("button", { name: "New account with a setup credential or invitation" }).click();
   await page.getByLabel("Setup credential").fill(credential!);
   await page.getByLabel("Display name").fill("Test operator");
   await page.getByLabel("Password", { exact: true }).fill(password!);
@@ -63,7 +63,7 @@ test("manages an organisation, project and key using the installed daemon", asyn
   await submitDialog(page, "Create key");
   // Check visibility without pulling credential material into test output.
   await expect(page.getByText("Copy this project key now.", { exact: false })).toBeVisible();
-  await submitDialog(page, "Done");
+  await submitDialog(page, "I have copied it");
   await expect(page.getByText("Copy this project key now.", { exact: false })).toHaveCount(0);
   await page.getByRole("button", { name: "Revoke key" }).click();
   await submitDialog(page, "Revoke key");

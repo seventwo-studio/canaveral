@@ -57,10 +57,7 @@ export function Organisation({ client, membership, checkAccount, openProject }: 
           const token = generateCredential("setup");
           const request = { organisationId, ...intent(), setupId: crypto.randomUUID(),
             body: { memberId: member.id, token, expiresAt: invitationExpiry() } };
-          return async () => {
-            await client.issueSetupCredential(request);
-            return { secret: token, label: "invitation credential" };
-          };
+          return { submit: () => client.issueSetupCredential(request), credential: { secret: token, label: "invitation credential" } };
         }} />}
       <Mutation title={pending ? "Revoke invitation" : "Remove member"} rowAction danger changed={changed}
         description={pending ? "Revoke the credential and remove this pending seat." : `Remove access for account ${member.accountId}.`}
@@ -124,9 +121,9 @@ export function Organisation({ client, membership, checkAccount, openProject }: 
             const request = { organisationId, ...intent(), organisationMemberId: crypto.randomUUID(), body: {
               role: value(form, "role") as Schemas["OrganisationRole"], setup,
             } };
-            return async () => {
-              await client.createOrganisationMember(request);
-              return { secret: setup.token, label: "invitation credential" };
+            return {
+              submit: () => client.createOrganisationMember(request),
+              credential: { secret: setup.token, label: "invitation credential" },
             };
           }}>
           <Picker label="Role" name="role" options={organisationRoles} />

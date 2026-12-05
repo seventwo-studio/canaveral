@@ -1,6 +1,7 @@
 import { ApiError } from "@canaveral/sdk";
 import type { CanaveralClient, WatchScope, WatchState } from "@canaveral/sdk";
 import { useEffect, useRef, useState } from "react";
+import { watchView } from "./watch";
 
 interface Snapshot<T> { data: T; cursor: string | null }
 type Read<T> = (signal: AbortSignal) => Promise<Snapshot<T>>;
@@ -53,7 +54,7 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
       try {
         const cursor = await readSnapshot();
         if (!signal.aborted && !stop) {
-          stop = client.watchResources({
+          stop = watchView(client, {
             ...inputs.current.scope,
             cursor,
             relist: readSnapshot,
@@ -63,10 +64,8 @@ export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read:
               if (connection === "live") schedule(); // Also bridge reads without a scope checkpoint.
               if (connection === "revoked") {
                 request++;
-                setView({ connection });
-                inputs.current.checkAccount();
-                stop = undefined;
-                schedule();
+                clearTimeout(timer);
+                dirty = false;
               }
             },
           });

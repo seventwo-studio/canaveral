@@ -1,12 +1,12 @@
 import { webcrypto } from "node:crypto";
 import { CanaveralClient, generateCredential } from "@canaveral/sdk";
 import type { Schemas } from "@canaveral/sdk";
-import { cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { validatedFetch } from "../../../sdk/typescript/test/contract";
 import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
-import { account, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { account, diagnostics, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
 import { sockets } from "../../../sdk/typescript/test/socket";
 import { App } from "./app";
 
@@ -15,6 +15,8 @@ beforeEach(() => vi.stubGlobal("crypto", webcrypto));
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 const ok = (data: unknown): FakeReply => ({ status: 200, data });
@@ -25,6 +27,7 @@ function baseline(call: ValidatedRequest): FakeReply {
   switch (call.operation) {
     case "getMe": return ok(me);
     case "getInstallation": return ok(installation);
+    case "getInstallationDiagnostics": return ok(diagnostics);
     case "listNodes": return ok(page([node]));
     case "listOrganisations": return ok(page([organisation], null));
     case "getOrganisation": return { ...ok(organisation), headers: { ETag: '"1"' } };
@@ -65,7 +68,7 @@ it("redeems setup with a password, signs in with an account ID, and signs out", 
       default: return baseline(call);
     }
   });
-  await user.click(await screen.findByRole("button", { name: "Use a setup credential or invitation" }));
+  await user.click(await screen.findByRole("button", { name: "New account with a setup credential or invitation" }));
   await user.type(screen.getByLabelText("Setup credential"), generateCredential("setup"));
   await user.type(screen.getByLabelText("Display name"), account.displayName);
   await user.type(screen.getByLabelText("Password"), "test-only password");
@@ -160,7 +163,7 @@ it("issues a pending invitation, shows its credential once, and revokes the seat
   await user.click(dialogButton("Create invitation"));
   expect(await screen.findByText(/^Copy this invitation credential/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
-  await user.click(dialogButton("Done"));
+  await user.click(dialogButton("I have copied it"));
   expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
   await user.click(await screen.findByRole("button", { name: "Revoke invitation" }));
   await user.click(dialogButton("Revoke invitation"));
@@ -186,7 +189,7 @@ it("shows grants, creates and revokes a one-time project key, and explains recei
   await user.click(dialogButton("Create key"));
   expect(await screen.findByText(/^Copy this project key/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
-  await user.click(dialogButton("Done"));
+  await user.click(dialogButton("I have copied it"));
   expect(screen.queryByText(/^cnv_key_/)).toBeNull();
   await user.click(button("Revoke key"));
   await user.click(dialogButton("Revoke key"));
@@ -202,7 +205,7 @@ it("shows restricted project access and updates inventory from a watch frame", a
   let nodeName = node.name;
   let authenticated = true;
   const { user, connections, validated } = workspace(call => {
-    if (call.operation === "getMe" && !authenticated) return issue(401, "unauthenticated");
+    if (!authenticated && (call.operation === "getMe" || call.operation === "listNodes")) return issue(401, "unauthenticated");
     if (call.operation === "listProjectKeys" || call.operation === "listProjectMembers") return issue(403, "forbidden");
     if (call.operation === "listNodes") return ok(page([{ ...node, name: nodeName }]));
     return baseline(call);
@@ -239,7 +242,7 @@ it("issues a first-owner invitation when the operator chooses another owner", as
   await user.click(dialogButton("Create organisation"));
   expect(await screen.findByText(/^Copy this first-owner invitation/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
-  await user.click(dialogButton("Done"));
+  await user.click(dialogButton("I have copied it"));
   expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
   expect(button("Create organisation")).toBeTruthy();
   validated.assertValid();
@@ -270,4 +273,82 @@ it("grants project access and changes the granted role", async () => {
   await user.click(dialogButton("Edit grant"));
   expect(await screen.findByText("member")).toBeTruthy();
   validated.assertValid();
+});
+
+it("keeps a displayed project key after the watch is revoked and the project view loses access", async () => {
+  let access = true;
+  const { user, button, dialogButton, connections, validated } = workspace(call => {
+    if (call.operation === "createProjectKey") return created(key);
+    if (!access && call.operation === "listProjects") return issue(403, "forbidden");
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  await user.click(await screen.findByRole("button", { name: "Create key" }));
+  await user.type(screen.getByLabelText("Key name"), "Automation");
+  await user.click(dialogButton("Create key"));
+  expect(await screen.findByText(/^Copy this project key/)).toBeTruthy();
+  await user.keyboard("{Escape}");
+  fireEvent.pointerDown(document.body);
+  expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
+  access = false;
+  act(() => connections.at(-1)!.socket.close(4403));
+  expect(await screen.findByText(/You don’t have permission/)).toBeTruthy();
+  expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
+  expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+  await user.click(dialogButton("I have copied it"));
+  expect(screen.queryByText(/^cnv_key_/)).toBeNull();
+  expect(button("Account")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("reauthorizes the account watch with exponentially increasing backoff after grant changes", async () => {
+  const { connections, validated } = workspace();
+  expect(await screen.findByRole("heading", { name: "Account" })).toBeTruthy();
+  await waitFor(() => expect(connections).toHaveLength(1));
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+
+  act(() => connections[0]!.socket.close(4403));
+  await act(() => vi.advanceTimersByTimeAsync(249));
+  expect(connections).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(connections).toHaveLength(2);
+  expect(connections[1]!.url.searchParams.get("cursor")).toBe("checkpoint");
+
+  act(() => connections[1]!.socket.close(4403));
+  await act(() => vi.advanceTimersByTimeAsync(499));
+  expect(connections).toHaveLength(2);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(connections).toHaveLength(3);
+  validated.assertValid();
+});
+
+it("gives existing invitees a sign-in path distinct from creating a new account", async () => {
+  const { user, validated } = workspace(call => call.operation === "getMe" ? issue(401, "unauthenticated") : baseline(call));
+  const setupLink = await screen.findByRole("button", { name: "New account with a setup credential or invitation" });
+  expect(screen.getByText("Already have an account? Sign in first, then choose Accept invitation.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Sign in" })).toBeTruthy();
+  await user.click(setupLink);
+  expect(screen.getByRole("heading", { name: "Set up your account" })).toBeTruthy();
+  validated.assertValid();
+});
+
+it("shows answering-node diagnostics only on the operator installation screen", async () => {
+  const operator = workspace();
+  await operator.user.click(await screen.findByRole("button", { name: "Installation" }));
+  expect(await screen.findByText(diagnostics.daemonVersion)).toBeTruthy();
+  expect(screen.getByText("These values are from the node that answered this request.")).toBeTruthy();
+  await operator.user.click(operator.button("Refresh diagnostics"));
+  await waitFor(() => expect(operator.validated.calls.filter(call => call.operation === "getInstallationDiagnostics")).toHaveLength(2));
+  operator.validated.assertValid();
+  cleanup();
+
+  const member = workspace(call => call.operation === "getMe"
+    ? ok({ ...me, account: { ...me.account, operator: false } })
+    : baseline(call));
+  expect(await screen.findByRole("heading", { name: "Account" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Installation" })).toBeNull();
+  expect(member.validated.calls.some(call => call.operation === "getInstallationDiagnostics")).toBe(false);
+  member.validated.assertValid();
 });

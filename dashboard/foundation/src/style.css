@@ -106,7 +106,7 @@
   --brand-action-hover: #a43100;
   --brand-action-foreground: #ffffff;
   --border: #e3e3e3;
-  --input: #cccccc;
+  --input: #858585;
   --ring: #616161;
   /* Edge of a selected segment, drawn in dark only. Light carries selection with tone and shadow. */
   --selected-edge: transparent;
@@ -168,6 +168,14 @@
   --sidebar-foreground: #d9d6d1;
   --sidebar-accent: #302e2c;
 }
+@media (prefers-contrast: more) {
+  :root.dark {
+    --muted-foreground: #c2beb8;
+    --border: #4d4a46;
+    --input: #9a958d;
+    --selected-edge: #b4afa7;
+  }
+}
 [data-header-primary],
 [data-slot="dialog-content"] button[type="submit"][data-slot="button"]:is(:not([data-variant]), [data-variant="default"]) {
   background-color: var(--brand-action);
@@ -192,14 +200,6 @@
   }
 }
 
-:root { --input: #858585; }
-
-@media (prefers-color-scheme: dark) {
-  :root:not(.light) {
-    color-scheme: dark;
-    --input: #8c877f;
-  }
-}
 
 :is(button, input, select, a, textarea):focus-visible {
   outline: 2px solid var(--ring);

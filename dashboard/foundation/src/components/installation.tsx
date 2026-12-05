@@ -2,6 +2,7 @@ import { collectPages, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { useLiveView } from "../lib/live";
 import { Badge } from "./ui/badge";
+import { Diagnostics } from "./diagnostics";
 import { Connection, date, Details, Empty, Field, InputError, intent, invitationExpiry, Loading, Mutation, ReloadRequiredError, Section, value, ViewError } from "./shared";
 
 function bytes(value: number) {
@@ -60,6 +61,7 @@ export function Installation({ client, checkAccount }: { client: CanaveralClient
           ["Node health", `${view.data.nodes.filter(node => node.inventory.health?.healthy).length} healthy · ${view.data.nodes.filter(node => node.inventory.health?.healthy === false).length} unhealthy · ${view.data.nodes.filter(node => !node.inventory.health).length} unreported`],
         ]} />
       </div>
+      <Diagnostics client={client} />
       <Section title="Nodes">
         {view.data.nodes.length ? <ul className="divide-y rounded-sm border">{view.data.nodes.map(node => <Inventory key={node.id} node={node} />)}</ul> :
           <Empty>No nodes have reported inventory.</Empty>}
@@ -72,9 +74,9 @@ export function Installation({ client, checkAccount }: { client: CanaveralClient
           const request = { ...intent(), organisationId: crypto.randomUUID(), body: {
             name: value(form, "name"), firstOwnerId: crypto.randomUUID(), setup,
           } };
-          return async () => {
-            await client.createOrganisation(request);
-            if (setup) return { secret: setup.token, label: "first-owner invitation" };
+          return {
+            submit: () => client.createOrganisation(request),
+            credential: setup ? { secret: setup.token, label: "first-owner invitation" } : undefined,
           };
         }}>
         <Field label="Organisation name" name="name" maxLength={128} required />

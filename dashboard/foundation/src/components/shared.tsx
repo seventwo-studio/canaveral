@@ -1,12 +1,14 @@
 import { ApiError, UncertainMutationError } from "@canaveral/sdk";
 import type { WatchState } from "@canaveral/sdk";
-import { Cable, Copy, Inbox } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { Cable, Inbox } from "lucide-react";
+import { useContext, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode, ComponentProps } from "react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "./ui/dialog";
 import { Input } from "./ui/input";
+import { ShowCredential } from "./credential";
+import type { OneTimeCredential } from "./credential";
 
 export const date = (seconds: number) => new Date(seconds * 1000).toLocaleString();
 export const uuidPattern = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
@@ -108,7 +110,10 @@ export function Picker<T extends string>({ label, name, options, defaultValue }:
   </label>;
 }
 
-type Attempt = () => Promise<void | { secret: string; label: string }>;
+
+interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeCredential }
+type Attempt = PreparedAction | (() => Promise<void>);
+
 
 export function Mutation({ title, trigger, description, children, prepare, changed, reload = changed, danger, primary, rowAction }: {
   title: string; trigger?: string; description: string; children?: ReactNode;
@@ -118,38 +123,35 @@ export function Mutation({ title, trigger, description, children, prepare, chang
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
-  const [secret, setSecret] = useState<{ secret: string; label: string }>();
-  const [copyStatus, setCopyStatus] = useState("");
-  const [retry, setRetry] = useState<{ attempt: Attempt; expires: number }>();
+  const showCredential = useContext(ShowCredential);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const handedOff = useRef(false);
+  const [retry, setRetry] = useState<PreparedAction>();
   const pending = useRef(false);
-  const secretHeading = useRef<HTMLParagraphElement>(null);
-
-  useEffect(() => { if (secret) secretHeading.current?.focus(); }, [secret]);
 
   function close() {
     setOpen(false);
     setError(undefined);
-    setSecret(undefined);
     setRetry(undefined);
-    setCopyStatus("");
   }
 
-  async function run(attempt: Attempt, expires: number) {
+  async function run(action: PreparedAction) {
     if (pending.current) return;
     pending.current = true;
     setBusy(true);
     setError(undefined);
     try {
-      const result = await attempt();
-      setRetry(undefined);
-      if (result) setSecret(result);
-      else {
-        close();
-        changed();
+      await action.submit();
+      if (action.credential) {
+        handedOff.current = true;
+        showCredential({ ...action.credential, returnTo: triggerRef.current });
       }
+      close();
+      changed();
     } catch (failure) {
       setError(failure);
-      setRetry(failure instanceof UncertainMutationError ? { attempt, expires } : undefined);
+      setRetry(failure instanceof UncertainMutationError && failure.canRetry
+        ? { ...action, submit: () => failure.retry() } : undefined);
     } finally {
       pending.current = false;
       setBusy(false);
@@ -159,64 +161,44 @@ export function Mutation({ title, trigger, description, children, prepare, chang
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     try {
-      void run(prepare(new FormData(event.currentTarget)), Date.now() + 24 * 60 * 60 * 1000);
+      const attempt = prepare(new FormData(event.currentTarget));
+      void run(typeof attempt === "function" ? { submit: attempt } : attempt);
     } catch (failure) {
       setError(failure);
     }
   }
 
-  function submitRetry() {
-    if (!retry) return;
-    if (Date.now() >= retry.expires) {
-      setRetry(undefined);
-      setError(new InputError("The safe retry window has ended. Reload and verify the outcome before issuing a new request."));
-      return;
-    }
-    void run(retry.attempt, retry.expires);
-  }
-
   const stale = error instanceof ReloadRequiredError || (error instanceof ApiError && error.status === 412);
   return <Dialog open={open} onOpenChange={next => {
-    if (next) setOpen(true);
+    if (next) {
+      handedOff.current = false;
+      setOpen(true);
+    }
     else if (!pending.current) {
       close();
-      if (secret || retry) changed();
+      if (retry) changed();
     }
   }}>
     <DialogTrigger asChild>
-      <Button variant={rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" data-header-primary={primary || undefined}>{trigger ?? title}</Button>
+      <Button ref={triggerRef} variant={rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" data-header-primary={primary || undefined}>{trigger ?? title}</Button>
     </DialogTrigger>
-    <DialogContent showCloseButton={!busy} onPointerDownOutside={event => { if (busy || secret) event.preventDefault(); }}>
+    <DialogContent showCloseButton={!busy}
+      onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
+      onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
+      onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
       <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
-      {secret ? <>
-        <p ref={secretHeading} tabIndex={-1} className="rounded-sm bg-warning-surface p-3 text-warning">
-          Copy this {secret.label} now. It cannot be shown again after you close this dialog.
-        </p>
-        <code className="rounded-sm border bg-muted p-3">{secret.secret}</code>
-        <p role="status">{copyStatus}</p>
-        <DialogFooter>
-          <Button variant="outline" onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(secret.secret);
-              setCopyStatus("Copied.");
-            } catch {
-              setCopyStatus("Clipboard unavailable. Select and copy the credential.");
-            }
-          }}><Copy aria-hidden="true" /> Copy credential</Button>
-          <DialogClose asChild><Button>Done</Button></DialogClose>
-        </DialogFooter>
-      </> : <form onSubmit={submit} className="grid gap-4">
+      <form onSubmit={submit} className="grid gap-4">
         {children && <fieldset disabled={busy || !!retry || stale} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">
           {retry ? "The response was lost. Retry sends the same request and operation ID." : problem(error)}
         </div>}
         <DialogFooter>
           <DialogClose asChild><Button disabled={busy} type="button" variant="outline">Cancel</Button></DialogClose>
-          {retry ? <Button type="button" disabled={busy} onClick={submitRetry}>{busy ? "Retrying…" : "Retry safely"}</Button> :
+          {retry ? <Button type="button" disabled={busy} onClick={() => void run(retry)}>{busy ? "Retrying…" : "Retry safely"}</Button> :
             stale ? <Button type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
             <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : title}</Button>}
         </DialogFooter>
-      </form>}
+      </form>
     </DialogContent>
   </Dialog>;
 }
