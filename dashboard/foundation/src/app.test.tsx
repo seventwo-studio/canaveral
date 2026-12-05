@@ -1,0 +1,273 @@
+import { webcrypto } from "node:crypto";
+import { CanaveralClient, generateCredential } from "@canaveral/sdk";
+import type { Schemas } from "@canaveral/sdk";
+import { cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { validatedFetch } from "../../../sdk/typescript/test/contract";
+import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
+import { account, grant, id, installation, issue, key, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { sockets } from "../../../sdk/typescript/test/socket";
+import { App } from "./app";
+
+configure({ getElementError: message => new Error(message?.split("\nHere are")[0]) });
+beforeEach(() => vi.stubGlobal("crypto", webcrypto));
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const ok = (data: unknown): FakeReply => ({ status: 200, data });
+const created = (data: unknown): FakeReply => ({ status: 201, data });
+const noContent = { status: 204 };
+
+function baseline(call: ValidatedRequest): FakeReply {
+  switch (call.operation) {
+    case "getMe": return ok(me);
+    case "getInstallation": return ok(installation);
+    case "listNodes": return ok(page([node]));
+    case "listOrganisations": return ok(page([organisation], null));
+    case "getOrganisation": return { ...ok(organisation), headers: { ETag: '"1"' } };
+    case "listOrganisationMembers": return ok(page([orgMember]));
+    case "listSetupAudit": return ok(page([]));
+    case "listProjects": return ok(page([project]));
+    case "getProject": return ok(project);
+    case "listProjectMembers": return ok(page([grant]));
+    case "listProjectKeys": return ok(page([key]));
+    default: throw new Error(`Unexpected fixture operation: ${call.operation}`);
+  }
+}
+
+function workspace(handler = baseline) {
+  const validated = validatedFetch(handler);
+  const fake = sockets();
+  const client = new CanaveralClient({ fetch: validated.fetch, socket: fake.factory });
+  const user = userEvent.setup();
+  render(<App client={client} />);
+  const button = (name: string) => screen.getByRole("button", { name });
+  const dialogButton = (name: string) => within(screen.getByRole("dialog")).getByRole("button", { name });
+  return { user, button, dialogButton, ...fake, validated };
+}
+
+it("redeems setup with a password, signs in with an account ID, and signs out", async () => {
+  let authenticated = false;
+  const { user, button, validated } = workspace(call => {
+    switch (call.operation) {
+      case "getMe": return authenticated ? ok(me) : issue(401, "unauthenticated");
+      case "redeemSetup": return created(account);
+      case "signIn":
+        authenticated = true;
+        return { ...created({ session: { ...session, expiresAt: Math.floor(Date.now() / 1000) + 360 }, delivery: "cookie" }),
+          headers: { "Cache-Control": "no-store" } };
+      case "signOut":
+        authenticated = false;
+        return noContent;
+      default: return baseline(call);
+    }
+  });
+  await user.click(await screen.findByRole("button", { name: "Use a setup credential or invitation" }));
+  await user.type(screen.getByLabelText("Setup credential"), generateCredential("setup"));
+  await user.type(screen.getByLabelText("Display name"), account.displayName);
+  await user.type(screen.getByLabelText("Password"), "test-only password");
+  await user.click(button("Create account"));
+  expect((await screen.findByLabelText<HTMLInputElement>("Account ID")).value).toBe(account.id);
+  await user.type(screen.getByLabelText("Password"), "test-only password");
+  await user.click(button("Sign in"));
+  await user.click(await screen.findByRole("button", { name: "Sign out" }));
+  expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+  validated.assertValid();
+});
+
+it("shows memberships, accepts a signed-in invitation, and switches organisations", async () => {
+  const otherOrg = { ...organisation, id: id(22), name: "Voyager" };
+  const membership = { ...orgMember, organisationId: otherOrg.id, id: id(23), role: "member" };
+  let joined = false;
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "redeemSetup") {
+      expect(Object.keys(call.body as object)).toEqual(["token"]);
+      joined = true;
+      return created(account);
+    }
+    if (call.operation === "getMe" && joined) return ok({ ...me, memberships: [...me.memberships, membership] });
+    if (call.operation === "getOrganisation" && call.params.organisationId === otherOrg.id) return ok(otherOrg);
+    if (call.operation === "listProjects") return ok(page([]));
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Accept invitation" }));
+  await user.type(screen.getByLabelText("Invitation credential"), generateCredential("setup"));
+  await user.click(dialogButton("Accept invitation"));
+  await user.click(await screen.findByRole("button", { name: "Open Voyager" }));
+  expect(await screen.findByRole("heading", { name: "Voyager" })).toBeTruthy();
+  expect(screen.getByText("No visible projects.")).toBeTruthy();
+  expect(screen.getByText("Organisation owners manage membership, invitations and project creation.")).toBeTruthy();
+  expect(button("Account")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("loads inventory and operator metadata, retries the same create intent and handles a stale state", async () => {
+  let attempts = 0;
+  let listed = 0;
+  const client = workspace(call => {
+    if (call.operation === "listOrganisations") listed++;
+    if (call.operation === "createOrganisation") {
+      attempts++;
+      return { ...created({ ...organisation, name: "New organisation" }), drop: attempts < 3 };
+    }
+    if (call.operation === "editOrganisation") return issue(412, "version_conflict");
+    return baseline(call);
+  });
+  const { user, button, dialogButton, validated } = client;
+  await user.click(await screen.findByRole("button", { name: "Installation" }));
+  expect(await screen.findByText("Local node")).toBeTruthy();
+  expect(screen.getByText("8 logical · aarch64")).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Atlas" })).toBeTruthy();
+  await user.click(button("Create organisation"));
+  await user.type(screen.getByLabelText("Organisation name"), "New organisation");
+  await user.click(dialogButton("Create organisation"));
+  await user.click(await screen.findByRole("button", { name: "Retry safely" }));
+  await waitFor(() => expect(attempts).toBe(3));
+  const retries = validated.calls.filter(call => call.operation === "createOrganisation");
+  expect(retries[0]).toEqual(retries[1]);
+  expect(retries[1]).toEqual(retries[2]);
+  await user.click(button("Disable Atlas"));
+  await user.click(dialogButton("Disable organisation"));
+  expect(await screen.findByText(/This resource changed/)).toBeTruthy();
+  const previous = listed;
+  await user.click(dialogButton("Reload"));
+  await waitFor(() => expect(listed).toBeGreaterThan(previous));
+  validated.assertValid();
+});
+
+it("issues a pending invitation, shows its credential once, and revokes the seat", async () => {
+  let pendingMember: Schemas["OrganisationMember"] | undefined;
+  let revoked = false;
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listOrganisationMembers") return ok(page(pendingMember ? [orgMember, pendingMember] : [orgMember]));
+    if (call.operation === "createOrganisationMember") {
+      pendingMember = { ...orgMember, id: call.params.organisationMemberId!, accountId: null, role: "member" };
+      return created(pendingMember);
+    }
+    if (call.operation === "deleteOrganisationMember") {
+      pendingMember = undefined;
+      revoked = true;
+      return noContent;
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  expect(await screen.findByText("Last active owner")).toBeTruthy();
+  await user.click(button("Create invitation"));
+  await user.click(dialogButton("Create invitation"));
+  expect(await screen.findByText(/^Copy this invitation credential/)).toBeTruthy();
+  expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
+  await user.click(dialogButton("Done"));
+  expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
+  await user.click(await screen.findByRole("button", { name: "Revoke invitation" }));
+  await user.click(dialogButton("Revoke invitation"));
+  await waitFor(() => expect(revoked).toBe(true));
+  expect(await screen.findByText("No pending invitations.")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("shows grants, creates and revokes a one-time project key, and explains receipt quota", async () => {
+  let hasKey = true;
+  let quota = false;
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listProjectKeys") return ok(page(hasKey ? [key] : []));
+    if (call.operation === "createProjectKey") return quota ? issue(429, "receipt_quota_exceeded") : created(key);
+    if (call.operation === "deleteProjectKey") { hasKey = false; quota = true; return noContent; }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  expect(await screen.findByText("Last project owner")).toBeTruthy();
+  await user.click(button("Create key"));
+  await user.type(screen.getByLabelText("Key name"), "Automation");
+  await user.click(dialogButton("Create key"));
+  expect(await screen.findByText(/^Copy this project key/)).toBeTruthy();
+  expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
+  await user.click(dialogButton("Done"));
+  expect(screen.queryByText(/^cnv_key_/)).toBeNull();
+  await user.click(button("Revoke key"));
+  await user.click(dialogButton("Revoke key"));
+  expect(await screen.findByText("No project keys.")).toBeTruthy();
+  await user.click(button("Create key"));
+  await user.type(screen.getByLabelText("Key name"), "Automation");
+  await user.click(dialogButton("Create key"));
+  expect(await screen.findByText(/reached its operation quota/)).toBeTruthy();
+  validated.assertValid();
+});
+
+it("shows restricted project access and updates inventory from a watch frame", async () => {
+  let nodeName = node.name;
+  let authenticated = true;
+  const { user, connections, validated } = workspace(call => {
+    if (call.operation === "getMe" && !authenticated) return issue(401, "unauthenticated");
+    if (call.operation === "listProjectKeys" || call.operation === "listProjectMembers") return issue(403, "forbidden");
+    if (call.operation === "listNodes") return ok(page([{ ...node, name: nodeName }]));
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  expect(await screen.findByText("Project owners can view and manage grants and keys.")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Installation" }));
+  expect(await screen.findByText(node.name)).toBeTruthy();
+  const socket = connections.at(-1)!.socket;
+  socket.open();
+  nodeName = "Renamed node";
+  socket.message({
+    version: 1, type: "upsert", cursor: "second", subject: { kind: "node", id: node.id },
+    resourceVersion: 2, resource: { ...node, version: 2, name: nodeName },
+  });
+  expect(await screen.findByText(nodeName)).toBeTruthy();
+  expect(screen.getByText("Live")).toBeTruthy();
+  authenticated = false;
+  socket.close(4403);
+  expect(await screen.findByText(/Your session has ended/)).toBeTruthy();
+  validated.assertValid();
+});
+
+it("issues a first-owner invitation when the operator chooses another owner", async () => {
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation !== "createOrganisation") return baseline(call);
+    return created({ ...organisation, id: call.params.organisationId, name: "External tenant" });
+  });
+  await user.click(await screen.findByRole("button", { name: "Installation" }));
+  await user.click(await screen.findByRole("button", { name: "Create organisation" }));
+  await user.type(screen.getByLabelText("Organisation name"), "External tenant");
+  await user.click(screen.getByLabelText("Make me the first owner"));
+  await user.click(dialogButton("Create organisation"));
+  expect(await screen.findByText(/^Copy this first-owner invitation/)).toBeTruthy();
+  expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
+  await user.click(dialogButton("Done"));
+  expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
+  expect(button("Create organisation")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("grants project access and changes the granted role", async () => {
+  let added: Schemas["ProjectMember"] | undefined;
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listProjectMembers") return ok(page(added ? [grant, added] : [grant]));
+    if (call.operation === "createProjectMember") {
+      added = { ...grant, id: call.params.projectMemberId!, organisationMemberId: id(451), role: "viewer" };
+      return created(added);
+    }
+    if (call.operation === "editProjectMember" && added) {
+      added = { ...added, version: 2, role: "member" };
+      return ok(added);
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  await user.click(await screen.findByRole("button", { name: "Grant access" }));
+  await user.type(screen.getByLabelText("Organisation membership ID"), id(451));
+  await user.click(dialogButton("Grant access"));
+  expect(await screen.findByText("viewer")).toBeTruthy();
+  await user.click(button("Edit grant"));
+  await user.selectOptions(screen.getByLabelText("Project role"), "member");
+  await user.click(dialogButton("Edit grant"));
+  expect(await screen.findByText("member")).toBeTruthy();
+  validated.assertValid();
+});

@@ -1,0 +1,90 @@
+import { ApiError } from "@canaveral/sdk";
+import type { CanaveralClient, WatchScope, WatchState } from "@canaveral/sdk";
+import { useEffect, useRef, useState } from "react";
+
+interface Snapshot<T> { data: T; cursor: string | null }
+type Read<T> = (signal: AbortSignal) => Promise<Snapshot<T>>;
+type View<T> = { data?: T; error?: unknown; connection: WatchState };
+
+export function useLiveView<T>(client: CanaveralClient, scope: WatchScope, read: Read<T>, checkAccount: () => void) {
+  const [view, setView] = useState<View<T>>({ connection: "connecting" });
+  const refresh = useRef<() => void>(() => {});
+  // The keyed screen owns a fixed scope. Keep the latest callbacks without
+  // reconnecting when account data refreshes or a dialog changes state.
+  const inputs = useRef({ scope, read, checkAccount });
+  useEffect(() => { inputs.current = { scope, read, checkAccount }; }, [scope, read, checkAccount]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let stop: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    let pending = false;
+    let dirty = false;
+    let request = 0;
+    async function readSnapshot(readSignal = signal) {
+      const current = ++request;
+      try {
+        const { data, cursor } = await inputs.current.read(readSignal);
+        if (!signal.aborted && !readSignal.aborted && current === request) {
+          setView(previous => ({ ...previous, data, error: undefined }));
+        }
+        return cursor;
+      } catch (error) {
+        if (!signal.aborted && !readSignal.aborted && current === request) {
+          const denied = error instanceof ApiError && [401, 403, 404].includes(error.status);
+          if (denied) inputs.current.checkAccount();
+          setView(previous => ({ ...previous, data: denied ? undefined : previous.data, error }));
+        }
+        throw error;
+      }
+    }
+    function schedule() {
+      if (signal.aborted) return;
+      dirty = true;
+      if (!pending) {
+        clearTimeout(timer);
+        timer = setTimeout(() => void update(), 100);
+      }
+    }
+    async function update() {
+      if (signal.aborted || pending) return;
+      pending = true;
+      dirty = false;
+      try {
+        const cursor = await readSnapshot();
+        if (!signal.aborted && !stop) {
+          stop = client.watchResources({
+            ...inputs.current.scope,
+            cursor,
+            relist: readSnapshot,
+            onChange: schedule,
+            onState(connection) {
+              setView(previous => ({ ...previous, connection }));
+              if (connection === "live") schedule(); // Also bridge reads without a scope checkpoint.
+              if (connection === "revoked") {
+                request++;
+                setView({ connection });
+                inputs.current.checkAccount();
+                stop = undefined;
+                schedule();
+              }
+            },
+          });
+        }
+      } catch {
+        // readSnapshot publishes the error. A user reload or watch event can retry.
+      } finally {
+        pending = false;
+        if (dirty) schedule();
+      }
+    }
+    refresh.current = schedule;
+    void update();
+    return () => {
+      controller.abort();
+      stop?.();
+      clearTimeout(timer);
+    };
+  }, [client]);
+  return { ...view, reload: () => refresh.current() };
+}
