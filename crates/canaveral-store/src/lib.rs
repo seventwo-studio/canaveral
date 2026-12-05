@@ -1,0 +1,216 @@
+#![forbid(unsafe_code)]
+#![doc = include_str!("../README.md")]
+
+mod database;
+mod raft;
+mod records;
+
+#[cfg(test)]
+mod tests;
+
+use canaveral_domain::{
+    read_view, scan_changes, Actor, Applied, Batch, Command, Cursor, ErrorCode, Mutation, Outcome,
+    Query, ReadResult, Scope, StorageResult, Store, StoreError, Versioned, View,
+};
+use database::Database;
+use std::{fmt, path::Path, sync::Arc, time::Duration};
+use uuid::Uuid;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// IDs to assign to a fresh database and require on reopen. Absent IDs are
+/// generated on first open and read from SQLite on subsequent opens.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenOptions {
+    pub installation_id: Option<Uuid>,
+    pub node_id: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub installation_id: Uuid,
+    pub node_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StoreHealth {
+    /// Index of the most recently applied Raft entry, including internal entries.
+    pub last_applied: Option<u64>,
+    pub schema_version: u32,
+    /// Length of the database and any rollback journal.
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenError {
+    InUse,
+    ForeignDatabase,
+    ForeignNode { expected: Uuid, found: Uuid },
+    ForeignInstallation { expected: Uuid, found: Uuid },
+    NewerSchema { found: u32, supported: u32 },
+    InvalidSchema,
+    Storage(StoreError),
+    RaftStartup,
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InUse => f.write_str("store is already open"),
+            Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
+            Self::ForeignNode { expected, found } => {
+                write!(f, "store belongs to node {found}, expected {expected}")
+            }
+            Self::ForeignInstallation { expected, found } => {
+                write!(
+                    f,
+                    "store belongs to installation {found}, expected {expected}"
+                )
+            }
+            Self::NewerSchema { found, supported } => {
+                write!(
+                    f,
+                    "store schema {found} is newer than supported schema {supported}"
+                )
+            }
+            Self::InvalidSchema => f.write_str("invalid Canaveral store schema"),
+            Self::Storage(error) => write!(f, "could not open store: {error:?}"),
+            Self::RaftStartup => f.write_str("single-voter Raft did not become ready"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+/// Durable implementation of the phase 0 domain store. Share it through an
+/// `Arc` when needed, and drain callers before shutting it down.
+pub struct SqliteStore {
+    raft: raft::Node,
+    database: Database,
+    identity: Identity,
+}
+
+impl SqliteStore {
+    /// Open a local database file. Its parent directory must already exist.
+    /// Call from a Tokio runtime with time enabled.
+    pub async fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, OpenError> {
+        let path = path.as_ref().to_owned();
+        let database = tokio::task::spawn_blocking(move || Database::open(path, options))
+            .await
+            .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
+        let identity = database.identity();
+        let backend = raft::Backend(database.clone());
+        let raft = raft::Node::new(
+            identity.node_id,
+            Arc::new(raft::config()),
+            raft::NoNetwork,
+            backend.clone(),
+            backend,
+        )
+        .await
+        .map_err(|_| OpenError::RaftStartup)?;
+        let store = Self {
+            raft,
+            database,
+            identity,
+        };
+        if !matches!(
+            tokio::time::timeout(STARTUP_TIMEOUT, store.ready()).await,
+            Ok(Ok(()))
+        ) {
+            let _ = store.shutdown().await;
+            return Err(OpenError::RaftStartup);
+        }
+        Ok(store)
+    }
+
+    async fn ready(&self) -> Result<(), OpenError> {
+        let startup_error = |_| OpenError::RaftStartup;
+        if !self.raft.is_initialized().await.map_err(startup_error)? {
+            self.raft
+                .initialize(
+                    [self.identity.node_id]
+                        .into_iter()
+                        .collect::<std::collections::BTreeSet<_>>(),
+                )
+                .await
+                .map_err(|_| OpenError::RaftStartup)?;
+        }
+        self.raft
+            .wait(None)
+            .current_leader(self.identity.node_id, "single voter ready")
+            .await
+            .map_err(|_| OpenError::RaftStartup)?;
+        self.raft
+            .wait_for_recovery(None)
+            .await
+            .map_err(|_| OpenError::RaftStartup)?;
+        self.barrier().await.map_err(OpenError::Storage)
+    }
+
+    pub fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
+    pub async fn health(&self) -> StorageResult<StoreHealth> {
+        self.database.health().await
+    }
+
+    /// Stop Raft, then close SQLite and release ownership of the file.
+    pub async fn shutdown(self) -> StorageResult<()> {
+        let result = self.raft.try_shutdown().await;
+        self.database.close().await?;
+        result.map_err(|_| StoreError::Unavailable)
+    }
+
+    async fn barrier(&self) -> StorageResult<()> {
+        self.raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+            .map(|_| ())
+            .map_err(|_| StoreError::Unavailable)
+    }
+}
+
+impl Store for SqliteStore {
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        if !matches_identity(&command, self.identity) {
+            return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
+        }
+        self.raft
+            .client_write(raft::Prepared(command))
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .data
+            .ok_or(StoreError::Corrupt)
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        self.barrier().await?;
+        self.database
+            .snapshot(move |rows| read_view(rows, query))
+            .await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.barrier().await?;
+        self.database
+            .snapshot(move |rows| scan_changes(rows, scope, cursor))
+            .await
+    }
+}
+
+fn matches_identity(Command::V1(command): &Command, identity: Identity) -> bool {
+    match (command.actor, &command.mutation) {
+        (
+            Actor::Internal,
+            Mutation::Initialise {
+                installation_id,
+                node_id,
+                ..
+            },
+        ) => *installation_id == identity.installation_id && *node_id == identity.node_id,
+        _ => true,
+    }
+}
