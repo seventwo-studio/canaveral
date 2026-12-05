@@ -266,16 +266,15 @@ pub(super) fn prepare(
                 }),
             );
             let node = obj(Collection::Nodes, *node_id);
-            plan.upsert(
-                Subject::Object(node),
-                Resource::Node(Node {
-                    id: *node_id,
-                    name: node_name.clone(),
-                    created_at: at,
-                    version: 1,
-                    inventory: inventory.clone(),
-                }),
-            );
+            let resource = Resource::Node(Node {
+                id: *node_id,
+                name: node_name.clone(),
+                created_at: at,
+                version: 1,
+                inventory: inventory.clone(),
+            });
+            plan.outcome = Applied::Resource(resource.clone());
+            plan.upsert(Subject::Object(node), resource);
             put_bootstrap_setup(&mut plan, operator_setup);
             Ok(plan)
         }

@@ -580,6 +580,17 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             after,
             limit,
         } => View::Page(list(reader, identity, collection, after, limit)?),
+        QueryKind::LocalNode => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            let nodes = reader.objects(Collection::Nodes, None, 2)?;
+            match nodes.as_slice() {
+                [(_, Record::Resource(Resource::Node(node)))] => {
+                    View::Resource(Resource::Node(node.clone()))
+                }
+                [] => return Err(ErrorCode::NotFound.into()),
+                _ => return Err(StoreError::Corrupt.into()),
+            }
+        }
         QueryKind::Me => {
             check(reader, identity, Action::ReadMe, Target::Public)?;
             let Identity::Person { account, .. } = identity else {

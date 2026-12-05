@@ -2,7 +2,13 @@
 
 Phase 0 runs one Canaveral node with both roles. The control role owns the API
 and state. The host role reports inventory. The installation ID and node ID
-are set once when the store is first initialised. The [OpenAPI description](../../api/openapi.yaml)
+are set once when the store is first initialised. An internal-only local-node
+query returns the persisted node, or `not_found` before initialisation. The
+first initialisation returns that node and repeats return an empty outcome,
+so only the first caller can deliver its setup credential. The host reports
+its CPU, memory and platform, and reports disk capacity on the state volume,
+OS name and version, virtualisation capability and timestamped health when
+available. The [OpenAPI description](../../api/openapi.yaml)
 defines the wire format used by the dashboard, CLI, generated SDK and reference
 docs.
 

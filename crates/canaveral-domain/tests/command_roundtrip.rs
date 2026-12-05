@@ -25,6 +25,11 @@ fn samples() -> Golden {
     let inventory = NodeInventory {
         platform: HostPlatform::Linux,
         architecture: "aarch64".to_owned(),
+        disk: None,
+        os_name: None,
+        os_version: None,
+        virtualisation: None,
+        health: None,
         logical_cpus: 2,
         memory_bytes: 4096,
         reported_at: at,
@@ -64,7 +69,24 @@ fn samples() -> Golden {
             Actor::Internal,
             Mutation::ReportInventory {
                 node_id: id,
-                inventory: inventory.clone(),
+                inventory: NodeInventory {
+                    disk: Some(DiskInventory {
+                        total_bytes: 4096,
+                        available_bytes: 2048,
+                    }),
+                    os_name: Some("Linux".to_owned()),
+                    os_version: Some("1".to_owned()),
+                    virtualisation: Some(VirtualisationInventory {
+                        kvm: Some(true),
+                        apple_virtualization: None,
+                        nested: None,
+                    }),
+                    health: Some(NodeHealth {
+                        healthy: true,
+                        reported_at: at,
+                    }),
+                    ..inventory.clone()
+                },
             },
         ),
         (

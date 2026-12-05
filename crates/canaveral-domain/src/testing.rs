@@ -173,13 +173,35 @@ pub async fn store_conformance(store: &impl Store) {
             architecture: "aarch64".into(),
             logical_cpus: 1,
             memory_bytes: 4096,
+            disk: None,
+            os_name: None,
+            os_version: None,
+            virtualisation: None,
+            health: None,
             reported_at: AT,
         },
         operator_setup: bootstrap.clone(),
     };
     assert_eq!(
-        send(store, Actor::Internal, 1, None, initialise.clone()).await,
-        Applied::Empty
+        read(store, Actor::Internal, QueryKind::LocalNode).await,
+        Err(ErrorCode::NotFound)
+    );
+    let Applied::Resource(Resource::Node(node)) =
+        send(store, Actor::Internal, 1, None, initialise.clone()).await
+    else {
+        panic!("initialisation did not return the local node");
+    };
+    assert_eq!(node.id, id(1));
+    assert_eq!(
+        read(store, Actor::Internal, QueryKind::LocalNode)
+            .await
+            .unwrap()
+            .value,
+        View::Resource(Resource::Node(node))
+    );
+    assert_eq!(
+        read(store, Actor::Anonymous, QueryKind::LocalNode).await,
+        Err(ErrorCode::Unauthenticated)
     );
     assert_eq!(
         send(store, Actor::Internal, 2, None, initialise).await,
@@ -601,9 +623,14 @@ mod tests {
                 architecture: "aarch64".into(),
                 logical_cpus: 1,
                 memory_bytes: 4096,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
                 reported_at: AT,
             };
-            assert_eq!(
+            assert!(matches!(
                 send(
                     &store,
                     Actor::Internal,
@@ -619,8 +646,8 @@ mod tests {
                     }
                 )
                 .await,
-                Applied::Empty
-            );
+                Applied::Resource(Resource::Node(_))
+            ));
             let operator = sign_in(&store, &bootstrap, 3).await;
             for step in 1..=PHASE_ZERO_CHANGE_RETENTION as u64 {
                 let report = Mutation::ReportInventory {

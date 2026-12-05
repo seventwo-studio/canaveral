@@ -91,6 +91,8 @@ pub enum QueryKind {
         limit: u16,
     },
     Me,
+    /// Phase 0 has exactly one local node. Only internal actors may query it.
+    LocalNode,
     Login {
         account_id: Uuid,
     },
