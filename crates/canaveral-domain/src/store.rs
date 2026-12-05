@@ -94,6 +94,10 @@ pub enum QueryKind {
     Me,
     /// Phase 0 has exactly one local node. Only internal actors may query it.
     LocalNode,
+    /// Local status and bootstrap cleanup, available only to the daemon.
+    LocalInstallationStatus {
+        setup: Option<crate::Verifier>,
+    },
     Login {
         account_id: Uuid,
     },
@@ -112,6 +116,10 @@ pub struct Page {
 pub enum View {
     Resource(Resource),
     Me(Me),
+    LocalInstallationStatus {
+        name: String,
+        setup_active: bool,
+    },
     Page(Page),
     Login {
         account_id: Uuid,

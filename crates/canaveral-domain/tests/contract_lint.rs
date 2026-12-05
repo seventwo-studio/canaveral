@@ -193,7 +193,12 @@ fn contract_lint() {
                     .any(|status| status.starts_with('2') || status == "101"),
                 "{id}"
             );
-            for status in ["400", "401", "403", "404", "500", "503"] {
+            let required_statuses: &[&str] = if route.binding.starts_with("NodeLocal::") {
+                &["400", "404", "500", "503"]
+            } else {
+                &["400", "401", "403", "404", "500", "503"]
+            };
+            for &status in required_statuses {
                 assert!(responses.contains_key(status), "{id} missing {status}");
             }
             for (status, response) in responses {

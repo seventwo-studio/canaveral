@@ -33,6 +33,7 @@ pub enum Action {
     EditMe,
     SignOut,
     ReadInstallation,
+    ReadInstallationDiagnostics,
     EditInstallation,
     ReadNode,
     EditNode,
@@ -82,6 +83,14 @@ pub fn authorise(
 ) -> Result<(), ErrorCode> {
     use Action::*;
     use Principal::*;
+
+    if action == ReadInstallationDiagnostics {
+        return if matches!(principal, Session { operator: true, .. }) {
+            Ok(())
+        } else {
+            Err(ErrorCode::NotFound)
+        };
+    }
 
     let allowed = match (principal, action) {
         (Anonymous, SignIn)

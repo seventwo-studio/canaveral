@@ -83,6 +83,12 @@ phase 0 permits expiry on daemon restart. Raw sequence positions expose changes
 elsewhere in the installation and stay inside the daemon. The store retains
 up to 4,096 change records. The adapter may expire a token sooner.
 
+GET /installation/diagnostics is operator-only. Its uptime, roles and store
+diagnostics describe the control node that answered. These values come from
+the local process and store and are separate from replicated cluster state.
+An internal linearizable read supplies the local status report with the
+installation name and confirms whether the first-run credential remains usable.
+
 ## Authorization
 
 | Actor | Access |

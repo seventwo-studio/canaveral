@@ -673,11 +673,8 @@ pub fn read_view(reader: &impl Reader, query: Query) -> ReadResult<Versioned<Vie
 }
 
 fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>> {
-    let identity = identify(
-        reader,
-        query.actor,
-        query.at.max(maintenance::clock(reader)?.at),
-    )?;
+    let at = query.at.max(maintenance::clock(reader)?.at);
+    let identity = identify(reader, query.actor, at)?;
     let value = match query.kind {
         QueryKind::Get(Subject::Installation) => {
             check(
@@ -712,6 +709,28 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 }
                 [] => return Err(ErrorCode::NotFound.into()),
                 _ => return Err(StoreError::Corrupt.into()),
+            }
+        }
+        QueryKind::LocalInstallationStatus { setup } => {
+            check(reader, identity, Action::Internal, Target::Public)?;
+            let Some(Resource::Installation(installation)) =
+                resource(reader, Subject::Installation)?
+            else {
+                return Err(ErrorCode::NotFound.into());
+            };
+            let setup_active = if let Some(verifier) = setup {
+                match reader.get(&RecordKey::Setup(verifier))? {
+                    Some(Record::Setup(setup)) if setup.member.is_none() => {
+                        setup_usable(reader, verifier, &setup, at)?
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            View::LocalInstallationStatus {
+                name: installation.name,
+                setup_active,
             }
         }
         QueryKind::Me => {
