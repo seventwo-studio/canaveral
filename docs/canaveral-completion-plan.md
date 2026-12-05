@@ -1,5 +1,8 @@
 # Canaveral development platform plan
 
+Superseded on 5 December 2026 by the [architecture](architecture.md), which sets the
+scope and build order. This plan is kept as the record of the 0.9 milestone.
+
 The first milestone is to start each resource type from the Canaveral dashboard and verify that it works on a compatible node. GitHub, Ambiently and other connectors are deferred until the resource workflows have been verified and the next milestone is chosen.
 
 The first dashboard acceptance target is the entire homelab. Its Mac Studio is the designated node for all macOS and iOS workloads in this milestone. The operator's infrastructure configuration supplies the node identity. Record which workload each compatible node actually runs during acceptance.

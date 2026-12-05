@@ -1,0 +1,636 @@
+# Canaveral architecture
+
+Status: accepted direction, 5 December 2026. This document defines what
+Canaveral is and how it should work. It is the target design, not a description
+of release 0.9. Where another document in this repository disagrees with it,
+this one wins and the other is out of date.
+
+It was written from an interview with the project owner after a survey of the
+repository. Three kinds of statement appear and are kept apart:
+
+- **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
+  as D1 to D23 and cited where it is used.
+- **Derived**: a consequence that follows from the decisions. Stated as plain
+  design text. A derived point can be challenged without reopening a decision.
+- **Open**: not decided. Listed under [open decisions](#open-decisions) with a
+  recommendation. Do not build on an open point as if it were settled.
+
+Nothing in this document is implemented in the new form yet. The
+[existing code](#existing-code) section says what carries over.
+
+## What Canaveral is
+
+Canaveral is a one-stop shop that links all the compute you own into one
+system (D1). You install it on one machine or on many. It forms them into a
+cluster, places work where there is room, moves storage and other resources
+between machines, and lets the operator say what each machine provides and how
+much.
+
+It offers two buckets of compute:
+
+| Bucket | What it is for | Lifetime | Defined by |
+| --- | --- | --- | --- |
+| **Permanent** | Virtual machines, containers, services, models and storage that stay until someone removes them | Indefinite; kept running and restarted or failed over when something breaks | Desired state that Canaveral reconciles |
+| **Ephemeral** | Disposable environments for agents and CI/CD | Bounded; requested, queued, leased, used and destroyed | A request with a size and a deadline |
+
+Canaveral is open source and built for anyone to self-host (D2). The owner's
+own installation is one installation among others, so nothing site-specific
+belongs in this repository, and the public interfaces must be stable enough for
+strangers to depend on once they are declared stable.
+
+### Principles
+
+1. **One machine is a complete installation.** Every feature that does not
+   need a second machine works on one. Adding machines adds capacity and
+   resilience, not a different product.
+2. **One program.** A machine runs one Canaveral binary. What that machine does
+   is a matter of roles and budgets, not of which software is installed (D9).
+3. **The core is the API.** The daemon exposes one API and nothing visual.
+   Every client, including the dashboard, the CLI and the Terraform provider,
+   uses that same API and has no private route (D14).
+4. **Orchestrate, do not reinvent.** Canaveral owns the experience: one API,
+   placement, lifecycle, credentials, backup and failover decisions. Data paths
+   are proven open-source engines that Canaveral installs and supervises behind
+   an interface, so an engine can be swapped (D7).
+5. **Self-healing by default.** Operations are idempotent and the system
+   reconciles toward the desired state by itself. It stops and asks only where
+   a wrong guess destroys data or runs something twice (D18).
+6. **Declared, then reconciled.** Every permanent resource has a desired state
+   stored in the cluster. Buttons, commands, files in git and Terraform are
+   different ways to edit that one state (D12).
+7. **Untrusted by default.** Code inside an ephemeral environment is treated as
+   hostile, and organisations sharing an installation must not be able to see
+   or affect each other (D11).
+8. **Real hardware is the bar.** A platform or engine is called supported only
+   after a recorded run on real hardware. Passing fixtures show that a contract
+   holds, not that the feature works (D18).
+
+### Not goals
+
+- Windows machines and Kubernetes nodes as hosts (D8). Windows runs as a guest.
+- Physical phones. Mobile devices are Android emulators and iOS simulators.
+- Writing a storage engine, a database, an inference engine or a container
+  runtime. Canaveral wraps existing ones (D7).
+- Compatibility with the 0.x API, SDK exports or database (D19).
+
+## Concepts
+
+| Term | Meaning |
+| --- | --- |
+| **Installation** | One Canaveral cluster: one or more nodes sharing one cluster state. |
+| **Node** | A machine running the Canaveral daemon, `canaverald`. A Mac on Apple silicon or a Linux machine with KVM (D8). |
+| **Role** | What a node does. The **control role** holds a replica of the cluster state and takes part in decisions. The **host role** runs workloads and engines. A node has either or both (D9). |
+| **Organisation** | The isolation boundary between tenants. Organisations cannot see or affect each other (D11). |
+| **Project** | A group of resources, members, keys and quotas inside an organisation. |
+| **Resource** | Anything with an identity in the API: a VM, a container, a volume, a bucket, a lease, a route. Every resource belongs to one project. |
+| **Workload** | A resource that runs: a VM, a container, a service, a model, an environment. |
+| **Environment** | An ephemeral workload: a Linux sandbox, a desktop, a mobile device or a browser session. |
+| **Request** | A project's ask for an environment. It waits in the queue until capacity is free. |
+| **Lease** | A granted request: the right to use one environment until a deadline, with its own scoped key. |
+| **Volume** | A block device or filesystem with a lifetime of its own, attachable to a workload on any node. |
+| **Managed service** | A storage or model service Canaveral runs for a project: a bucket, a database, a share, a model endpoint. |
+| **Engine** | The third-party software that implements a data path (an S3 server, PostgreSQL, a block replication layer, an inference server), installed and supervised by Canaveral. |
+| **Driver** | The part of the host role that runs one kind of workload on one kind of node (Apple virtualisation, KVM, containers, Android emulator, iOS simulator, browser). |
+| **Target** | Something a client reaches into: an environment or a permanent VM. |
+| **Capability** | One thing a client can do with a target (files, terminal, display and so on), defined once for every kind of target. |
+
+"Host" is used for the role and for a node that has it. "Controller",
+"runner", "satellite", "application" (as an identity) and "machine" (as an API
+resource) are 0.9 terms and are not part of this design.
+
+## System shape
+
+```text
+ Clients (all use the one API)
+ ┌───────────┬─────────┬──────────┬─────────────┬───────────────────┬──────────┐
+ │ Dashboard │   CLI   │   MCP    │   SDK       │ Terraform, GitOps │ CI hooks │
+ └─────┬─────┴────┬────┴────┬─────┴──────┬──────┴─────────┬─────────┴────┬─────┘
+       └──────────┴─────────┴──── API ───┴────────────────┴──────────────┘
+                                   │
+ ┌─────────────────────────────────┼────────────────────────────────────────────┐
+ │ canaverald on every node        │                                            │
+ │                                                                              │
+ │  Control role (1, or 3+ nodes)         Host role (any node)                  │
+ │  ┌──────────────────────────────┐      ┌──────────────────────────────────┐  │
+ │  │ API · identity and tenancy   │      │ node agent: inventory, budgets   │  │
+ │  │ replicated cluster state     │ ───▶ │ drivers: VMs, containers,        │  │
+ │  │ scheduler · queue · quotas   │      │   devices, browsers              │  │
+ │  │ reconcilers · failover       │ ◀─── │ engines: storage, databases,     │  │
+ │  │ pipelines · ingress config   │      │   models, ingress                │  │
+ │  └──────────────────────────────┘      │ guest channel to each target     │  │
+ │                                        └──────────────────────────────────┘  │
+ └──────────────────────────────────────────────────────────────────────────────┘
+        Encrypted mesh between all nodes: control traffic, storage, workload networks
+```
+
+A single machine runs both roles and is a full installation. A larger
+installation may add host-only nodes and control-only nodes. A control-only
+node is cheap, which makes it the natural tiebreaker for a two-machine
+installation (see [clustering](#clustering-and-failover)).
+
+### Control role
+
+The control role owns intent and never executes workloads:
+
+- **The API**, the only way in (see [clients](#clients-and-the-api)).
+- **Cluster state**: every resource's desired and observed state, replicated
+  between control nodes by consensus. One control node is a cluster of one.
+  There is no external database to install.
+- **Identity and tenancy**: organisations, projects, members, keys and quotas.
+- **Scheduler and queue**: decides which node runs what, admits waiting
+  requests, enforces budgets and quotas, and chooses what to preempt.
+- **Reconcilers**: one per resource kind, each comparing desired with observed
+  state and issuing idempotent work to nodes.
+- **Failover**: detects lost nodes, fences them and restarts their permanent
+  workloads elsewhere, or asks the operator when it cannot decide safely.
+
+### Host role
+
+The host role owns one machine's resources and executes:
+
+- **Node agent**: reports inventory and health, enforces the node's budgets and
+  carries out work issued by the control role.
+- **Drivers**: one per workload kind per platform, all behind one driver
+  interface. A driver declares what it can run and which capabilities its
+  targets support.
+- **Engines**: installs, configures, supervises and upgrades the third-party
+  engines this node has been given a role for.
+- **Guest channel**: the node's link to the agent inside each target.
+
+A node keeps running what it already runs when it cannot reach the control
+role. It takes no new work, and workloads that are protected by failover stop
+themselves when their lease on the cluster expires
+(see [fencing](#fencing)).
+
+## Clustering and failover
+
+The first node creates an installation. Another node joins with a short-lived
+join token from the dashboard or CLI. Joining enrols it in the mesh, gives it a
+node identity and adds it to the cluster state with no roles or budgets beyond
+the defaults the operator chose.
+
+### What happens when a node is lost
+
+The owner chose automatic failover that works at any size, with operator
+approval where no quorum can exist (D6).
+
+| Control nodes | What a lost node means |
+| --- | --- |
+| 1 | No failover. If the node returns, everything resumes. If it does not, the operator restores from backup. |
+| 2 | No quorum is possible. The surviving node proposes a failover and waits for the operator to approve it. The approval is the operator's statement that the other node is really down. Adding a control-only third node removes the need for approval. |
+| 3 or more | Automatic. The majority declares the node lost, fences it and restarts its failover-protected workloads elsewhere. |
+
+A permanent workload fails over only if its data is reachable from another
+node: it is stateless, or its volumes are replicated or live on a third node.
+A workload whose only copy of its data is on the lost node waits for that node
+and is never started a second time elsewhere. Ephemeral environments are not
+failed over; their leases end and their requests may be queued again.
+
+### Fencing
+
+Starting a workload on a second node while the first still runs it corrupts
+data. Canaveral prevents that with time-bounded leases on the cluster state:
+
+- A node renews a lease for each failover-protected workload and volume
+  attachment it holds.
+- A node that cannot renew stops those workloads and detaches those volumes
+  when the lease expires, without being told to.
+- The control role starts a replacement only after the lease has expired, plus
+  a margin, and after the storage engine has revoked the old attachment where
+  the engine supports that.
+
+Failover, volume attachment and the deletion of persistent data are the places
+where Canaveral stays strict and never guesses (D18).
+
+## Networking
+
+### Mesh
+
+Canaveral builds its own encrypted overlay between its nodes when they join
+(D10). It carries control traffic, storage traffic and workload networks, and
+it works across home networks, offices and cloud machines without the operator
+arranging a VPN. Canaveral owns the keys, their rotation and NAT traversal.
+Where two nodes cannot reach each other directly, traffic is relayed through a
+node that both can reach.
+
+### Workload networks
+
+Each project gets a private network that spans the cluster. Workloads in a
+project reach each other by stable name on any node. Networks of different
+projects and organisations are separate by default.
+
+An ephemeral environment starts with no route to its node, to other
+environments or to the mesh. A request states the access it needs (public
+internet, named project services, a tunnel to the lease holder), within what
+the project allows.
+
+### Ingress
+
+Canaveral runs its own ingress on the nodes the operator chooses (D16). A
+route attaches a hostname or a TCP port to a service or to a port of an
+environment, and Canaveral handles routing and TLS certificates. Every route
+has one of three audiences: public, signed-in members of the project, or
+mesh-only. A preview of an agent's work is an ordinary short-lived route.
+
+For installations with no public address, a **tunnel provider** publishes a
+route through an external edge instead. Providers are adapters behind one
+interface.
+
+## Storage
+
+Storage is a first-class resource that any node can provide, separate from
+compute, so that a workload can run wherever there is room while its data
+lives elsewhere (D5).
+
+| Resource | What it is | Notes |
+| --- | --- | --- |
+| **Volume** | A block device or filesystem for VMs and containers | Local to a node, served to another node over the mesh, or replicated between nodes |
+| **Image** | A VM disk, container image, device image or model | Stored once, distributed to the nodes that need it, cached and garbage-collected |
+| **Bucket** | S3-compatible object storage | Created per project with its own keys |
+| **Database** | A managed database instance | Created per project with credentials, backup and restore |
+| **Share** | A network filesystem (NFS, SMB) | Created per project, mountable by workloads and by devices on the mesh |
+
+For each storage role the operator says which nodes contribute and how much.
+A volume has a placement policy: one copy on a named node, one copy anywhere,
+or several copies on different nodes. Only volumes with more than one copy, or
+with a copy that survives the lost node, allow failover.
+
+**Backup** is separate from replication. Any volume, bucket or database can be
+backed up on a schedule to another node or to an external S3 target, and
+restored to a new resource.
+
+**Engines are pluggable** (D7). Each storage kind has one interface (create,
+attach, snapshot, replicate, back up, restore, report health) and at least one
+engine behind it that Canaveral installs and runs itself. An operator can
+choose another engine or point Canaveral at storage they already run. Which
+engine is the default for each kind is [open](#open-decisions).
+
+Macs cannot run most of these engines natively. A Mac contributes storage
+through a Linux VM that Canaveral runs for that purpose, or contributes
+compute only.
+
+## Capacity and scheduling
+
+The operator sets, centrally, what each node provides and how much (D1, D13):
+
+- **Roles**: which workload kinds and engines the node offers (VMs,
+  containers, mobile devices, browsers, models, each storage kind, ingress).
+- **Budgets**: how much CPU, memory, disk and GPU each bucket may use on that
+  node, and how much stays free as headroom for the machine itself.
+
+Budgets are edited from the dashboard, the CLI or config files and live in the
+cluster state. A node has no local configuration beyond its identity and how
+to reach the cluster.
+
+Each node has one capacity ledger. Every workload reserves from it before it
+starts, whatever its kind, so two workloads can never be promised the same
+memory.
+
+- **Permanent workloads** reserve from the node's permanent budget when they
+  are placed and keep the reservation while they exist.
+- **Ephemeral requests** queue for the ephemeral budget. The queue is durable,
+  ordered by priority and fair between projects, and every request has a
+  deadline and can be cancelled.
+- **Quotas** bound what an organisation and a project may hold and how much
+  they may have waiting.
+- **Preemption** (D13): a request may be marked preemptible. A preemptible
+  environment can be stopped early, with notice, when a permanent workload
+  needs the capacity to fail over or when a higher-priority request arrives.
+  An environment that is not preemptible keeps its allocation until its
+  deadline.
+
+GPU and unified memory are scheduled explicitly, as their own budget, not
+inferred from CPU and memory.
+
+## The ephemeral bucket
+
+Four kinds of environment (D4):
+
+| Kind | What the holder gets | Runs on |
+| --- | --- | --- |
+| **Linux sandbox** | A disposable Linux machine with a shell, files and controlled network | A microVM on Linux or Mac nodes |
+| **Desktop** | A Linux, macOS or Windows desktop driven by screen, input and accessibility | Linux desktops anywhere; macOS on Macs; Windows on Linux nodes |
+| **Mobile device** | An Android emulator or iOS simulator | Android on Linux or Mac nodes; iOS on Macs |
+| **Browser session** | A real browser driven through an automation API | Linux or Mac nodes |
+
+### Lifecycle
+
+```text
+request ──▶ waiting ──▶ admitted ──▶ ready ──▶ released | expired | preempted ──▶ destroyed
+   │           │
+   │           └─ cancelled | deadline passed
+   └─ refused (over quota, nothing can ever satisfy it)
+```
+
+1. A client holding a project key sends a request: the kind, what it should
+   run, its size, how long it is needed, the access it needs, a priority and
+   whether it may be preempted. The request carries a client-chosen ID, so
+   sending it twice returns the same request.
+2. The request waits until a node has room, then becomes a lease with a
+   deadline and a key valid only for that environment.
+3. The holder uses the environment through the [capabilities](#reaching-into-a-target),
+   renews the lease if it needs longer, and releases it.
+4. On release, expiry or preemption the environment is destroyed and its
+   capacity returns to the budget. If the node cannot confirm the destruction,
+   it keeps trying, and a sweep removes anything that outlives its lease.
+
+### Saying what you want
+
+A request is free-form within the project's quota (D17). It can name any
+image, device model or OS version available in the installation and any size.
+A project may also keep named templates as a convenience (a saved request with
+defaults), but a template is never required and is not a permission system.
+Organisation and project policy limits what is allowed: maximum size and
+lifetime, which image sources may be used, which network access may be asked
+for.
+
+### Isolation
+
+An environment is isolated from its node and from every other workload by a
+virtual machine boundary, not by a shared kernel. One platform cannot do this:
+an iOS simulator is an ordinary process of the Mac's user and cannot be fenced
+from the Mac. A node therefore offers iOS simulators only to one named
+organisation, and only when its operator has opted in. Whether simulators
+should instead run inside macOS guests is [open](#open-decisions).
+
+## The permanent bucket
+
+Four kinds of workload (D3), plus the [storage](#storage) resources:
+
+| Kind | Notes |
+| --- | --- |
+| **Linux VM** | With or without a desktop. Any node. |
+| **macOS VM** | Macs only. Apple's framework runs at most two macOS guests per Mac at a time. |
+| **Windows VM** | Linux nodes with KVM. The operator supplies the licence and install media. |
+| **Container or service** | One or more containers with ports, volumes, health checks, a restart policy and a replica count. Linux nodes run them directly; a Mac runs them inside a Linux VM. |
+| **Model** | A model served as a long-lived endpoint (see [models](#models)). |
+
+Every permanent resource has a desired state in the cluster. Reconcilers keep
+reality matching it: they start what should run, restart what crashed, move
+what must move and report what they cannot fix.
+
+### Three ways to edit the same state
+
+The owner asked for both imperative and declarative use, with GitOps and a
+Terraform provider (D12):
+
+- **Directly**: the dashboard, CLI and API create and change resources one at
+  a time.
+- **Stack files**: a file describes a set of resources for one project. The
+  CLI applies it and can export the current state back to a file.
+- **GitOps**: a project is linked to a repository and path. Canaveral applies
+  the stack files there when they change and reports drift.
+- **Terraform**: a provider maps Canaveral resources to Terraform resources.
+
+All four write the same resource model through the same API. A resource
+records which of them manages it, so that a change made in the dashboard to a
+resource managed from git is reported as drift, not silently overwritten.
+
+## Reaching into a target
+
+Clients reach into a target through **capabilities**: one contract each,
+identical for every kind of target (D15).
+
+| Capability | Operations |
+| --- | --- |
+| Files | list, stat, read, write, upload, download, delete |
+| Terminal | open, attach, resize, write, reconnect, close |
+| Commands | run, inspect, cancel |
+| Display | open a view, receive frames, record, close |
+| Input | pointer, keys, text, gestures |
+| Accessibility | tree, query, act |
+| Apps | install, launch, terminate, list |
+| Network | tunnel, forward |
+| Lifecycle | start, stop, restart, snapshot, restore |
+
+A target advertises which capabilities and operations it supports. A client
+uses the same call on every target, and an unsupported operation returns one
+stable error, never a platform-specific one.
+
+Three ways a target implements them:
+
+1. **The Canaveral guest agent.** One agent, written in Rust and built for
+   Linux, macOS and Windows, runs inside a VM, speaks one protocol to its node
+   and implements every capability the platform allows. This is the full
+   experience.
+2. **A host-side adapter**, for targets that cannot run an agent. Android
+   emulators, iOS simulators and browser sessions get an adapter in their
+   driver that presents the same contracts.
+3. **Standard protocols as a fallback.** An image without the agent still
+   works with reduced capabilities: shell, commands and files over SSH,
+   display and input over VNC or RDP. Users can therefore bring any image.
+
+All traffic to a target goes through the API and the target's node. A client
+never needs a network route to the target itself.
+
+## Models
+
+A model is a managed service (D20). A project picks a model and an engine.
+Canaveral places it on a node with a suitable GPU or memory budget, downloads
+and verifies the weights, keeps it running and exposes an OpenAI-compatible
+endpoint with per-project keys. A model can unload when idle and reload on
+demand so that it does not hold a GPU it is not using. Engines are pluggable
+like every other engine. There are no one-off model jobs.
+
+## CI/CD
+
+Canaveral serves CI/CD in two ways, and the user chooses (D21):
+
+- **Runners for GitHub.** Canaveral registers short-lived, single-job runners
+  with GitHub Actions. Each job gets a fresh environment that is destroyed
+  afterwards. Workflows stay in GitHub and Canaveral is the compute. The
+  integration is an adapter, so other CI systems can follow.
+- **Canaveral pipelines.** A pipeline is a graph of steps. Each step runs in
+  an ephemeral environment and may produce artifacts, deploy to permanent
+  resources or call another pipeline. Pipelines are built visually from blocks
+  in the dashboard and stored as files, so they can also live in git. A
+  pipeline is triggered by a repository event, a schedule, the API or a
+  person.
+
+Both use the same queue, quotas and environments as any other ephemeral
+request.
+
+## Identity and tenancy
+
+An installation can host several organisations that must not see or affect
+each other (D11).
+
+```text
+Installation
+└── Organisation            isolation boundary; quotas; members
+    └── Project             resources, keys, quotas, private network
+        └── Resource        VM, container, volume, bucket, lease, route, ...
+```
+
+| Identity | What it is | Authority |
+| --- | --- | --- |
+| **Operator** | A person who runs the installation | Nodes, roles, budgets, engines, organisations. No access to an organisation's data by default. |
+| **Member** | A person in an organisation | A role per project: owner, member or viewer |
+| **Project key** | A credential for an automation: an agent, a CI job, Terraform | Scoped to one project and to named actions |
+| **Lease key** | Issued with a lease | That one environment, until the lease ends |
+| **Node identity** | Issued when a node joins | Lets the node take part in the cluster; grants nothing in the API |
+
+A credential valid at one level grants nothing at another. Isolation between
+organisations applies to scheduling (quotas and fairness), networking
+(separate networks), storage (separate keys and volumes) and placement.
+
+## How Canaveral behaves under uncertainty
+
+Self-healing is the default (D18):
+
+- Every mutating API call accepts a client-chosen ID and is safe to send
+  again. A lost reply is retried, not parked for a person to resolve.
+- Reconcilers run continuously. A workload that should exist and does not is
+  started; one that exists and should not is removed.
+- Each node sweeps for workloads, disks and processes that no resource in the
+  cluster state claims, and removes those it can prove it created.
+- Capacity is recovered automatically once a node confirms a workload is gone.
+  If a node is lost, its reservations are released when the node is fenced.
+
+Canaveral stops and asks only for:
+
+- failover without quorum;
+- attaching a volume that may still be attached elsewhere;
+- deleting persistent data, or anything it cannot prove it created.
+
+Every such stop appears as a named condition on the resource with the choices
+available, in the dashboard and the API.
+
+## Clients and the API
+
+The daemon exposes one versioned API and nothing else (D14). It is
+resource-oriented: every kind of resource is created, read, changed, listed,
+watched and deleted the same way, and streams (terminals, display, logs,
+events) use one streaming transport. The API description is the contract from
+which the SDK and reference documentation are generated.
+
+| Client | Language | Notes |
+| --- | --- | --- |
+| **Dashboard** | TypeScript | A web application that talks only to the API. Covers both buckets, storage, nodes and budgets, the queue, live screens, pipelines (the block editor) and administration. |
+| **SDK** | TypeScript first | Generated from the API description, with hand-written helpers for streams. |
+| **CLI** | See [open decisions](#open-decisions) | `canaveral`, for operators, scripts and CI. |
+| **MCP server** | See [open decisions](#open-decisions) | Lets coding agents request and drive environments. |
+| **Terraform provider** | Go | Terraform's plugin framework is Go; this is the one component outside Rust, Swift and TypeScript. |
+
+## Implementation
+
+- **Core**: Rust, one binary, no runtime to install (D14). It contains both
+  roles, the cluster state, the mesh control, the drivers and engine
+  supervision.
+- **Apple virtualisation**: Swift, because Apple's framework requires it. A
+  helper process the Apple VM driver supervises.
+- **Guest agent**: Rust, one codebase, built for Linux, macOS and Windows.
+- **Everything visual**: TypeScript.
+- **Third-party engines** are separate processes that Canaveral downloads at
+  pinned, verified versions and supervises. They are not linked into the
+  binary.
+
+## Installation and updates
+
+Two first-class routes (D22):
+
+- **Install command.** One command on an existing Mac or Linux machine
+  installs the binary as a service and either creates an installation or joins
+  one.
+- **Canaveral OS.** An image that turns a spare Linux machine into a node:
+  flash it, boot it, join it. It has two system slots, updates by writing the
+  inactive slot and falls back if the new one fails to boot.
+
+In both cases the cluster updates its own nodes with signed releases, one node
+at a time. A node is drained first where its workloads allow it, and an update
+that fails its health check is rolled back. Engines are updated the same way,
+separately from the daemon.
+
+## Existing code
+
+The owner decided to start the core fresh in this repository and port what has
+proved itself, with no compatibility promise for 0.x (D19). Release 0.9 stays
+as it is until its replacement exists. This document removes nothing by
+itself.
+
+| Disposition | What | Why |
+| --- | --- | --- |
+| **Port** | Swift virtualisation package (`VirtualMachines/`) | Booted Linux guests on real hardware; becomes the Apple VM driver's helper |
+| **Port** | Mobile lease supervisor (`crates/mobile-native`) and the Android and iOS logic in `coordination/src/providers/` | Leased real emulators and simulators; becomes the mobile drivers |
+| **Port** | Rust guest agent and wire protocol (`crates/guest-agent`, `crates/guest-protocol`) | Ran in real Linux guests; becomes the base of the single agent |
+| **Port** | Image builders (`tools/`, `crates/boot-bundle`) and Canaveral OS (`tools/canaveral-os`) | Still needed; Canaveral OS becomes first-class |
+| **Port** | Capability contracts (`coordination/src/protocol/capabilities`) | The same idea, restated as part of the API |
+| **Port** | Dashboard (`dashboard/`) | Kept as the TypeScript client, reworked onto the new API. Its Node gateway (`coordination/src/dashboard.ts`) is retired. |
+| **Reference, then delete** | TypeScript controller, host, CLI and tests (`coordination/`) | Replaced by the Rust core; read for behaviour and edge cases |
+| **Reference, then delete** | Rust runner path (`crates/apple-satellite`, `runner-client`, `execution-core`) | Its job merges into the host role |
+| **Reference, then delete** | Model executor (`crates/model-execution`), host installer (`crates/host-installer`), libvirt guardian (`crates/libvirt-native`), signed update code | Useful logic for engine supervision, install, the KVM driver and updates |
+| **Reference, then delete** | Windows guest worker (`coordination/src/guest/windows`) | Never run; informs the agent's Windows build |
+| **Remove** | Node guest worker and `seven-agent` service; admin inference API (`/v1/jobs`); Hyper-V provider; Kubernetes node deployment; runner enrollment; the two-ledger mapping; legacy migration fixtures; the built dashboard copy in `canaveral/web` | Duplicates, leftovers or out of scope |
+| **Subsumed** | Cold storage, device baselines, private previews, dashboard builds | Become volume moves and backups, snapshots, routes and pipelines |
+
+The roughly 80 contract documents under `docs/` describe 0.9. They stay as
+reference for the code they describe and are replaced area by area as the new
+core lands. They do not constrain the new design.
+
+## Build order
+
+The owner chose to build the cluster before the workload features (D23). The
+order of the later phases is derived and may change.
+
+| Phase | Result | Proven by |
+| --- | --- | --- |
+| 0. Foundation | The Rust daemon with both roles on one node, the API, organisations, projects and keys, the dashboard on the API, the install command | One Mac and one Linux machine each run a complete single-node installation |
+| 1. Cluster | Joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM) placed, moved and failed over across three nodes, then across two |
+| 2. Ephemeral | The queue, quotas, leases, preemption, the guest agent and capabilities; sandboxes, mobile devices, desktops, browsers | Each kind leased by an agent on real hardware |
+| 3. Permanent | macOS and Windows VMs, containers and services, stack files, workload networks, ingress and tunnel providers | A multi-container service reachable at a public hostname |
+| 4. Storage | Volumes (local, remote, replicated), images, buckets, databases, shares, backup; failover for stateful workloads | A VM on one node with its volume on another survives the loss of either |
+| 5. Models | Managed model endpoints | A real model served and unloaded on a GPU budget |
+| 6. CI/CD | GitHub runners, pipelines and the block editor | A repository built by both routes |
+| 7. Declarative | GitOps and the Terraform provider; Canaveral OS as a supported route | An installation reproduced from a repository |
+
+## Open decisions
+
+None of these is settled. Each has a recommendation.
+
+| # | Question | Recommendation |
+| --- | --- | --- |
+| O1 | Which built features stay: warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the formal qualification-record system. The owner was asked and did not answer. | Keep the first three, generalised to every environment kind. Replace the qualification promotion system with a plain record per hardware trial. |
+| O2 | Are the CLI and MCP server Rust, inside the one binary, or TypeScript clients? | Rust, in the binary. Every node needs the CLI to install and join, and it then needs no second runtime. |
+| O3 | Does the daemon serve the dashboard's built files? | Yes, as static files only, so a single machine has a UI with nothing else to deploy. No dashboard logic in the daemon. |
+| O4 | Cluster state store | An embedded consensus library with a local store, inside the binary. No external etcd or database. |
+| O5 | Mesh implementation | WireGuard: the kernel module on Linux, a userspace implementation on macOS. |
+| O6 | Default engine per storage kind, for the model endpoint and for ingress | Choose by licence, single-node footprint and behaviour with two or three nodes. One default each; alternatives behind the interface later. |
+| O7 | VM and microVM runtime on Linux, and the container runtime | One KVM-based runtime for both VMs and sandboxes if it can boot Windows; an OCI runtime for containers. |
+| O8 | Containers on a node shared by several organisations | Run each organisation's containers inside its own VM on a shared node; directly on a node dedicated to one organisation. |
+| O9 | iOS simulators: one organisation per Mac, or inside macOS guests | One organisation per Mac for now. Guests would isolate properly but Apple allows two per Mac. |
+| O10 | API transport and style | HTTP and JSON described by OpenAPI, WebSocket for streams. Revisit only if generated clients prove inadequate. |
+| O11 | Sign-in for people | Local accounts first, then OpenID Connect so an organisation can use its own identity provider. |
+| O12 | Secrets for workloads and pipelines | A secret resource per project, encrypted in the cluster state, injected at start. No external secret manager required. |
+| O13 | Can an operator read an organisation's data? | Not by default. A recorded, visible break-glass grant when needed. |
+| O14 | Pipeline file format | One documented format that the block editor reads and writes without loss. |
+
+## Decision log
+
+Decisions from the owner interview of 5 December 2026. Quoted text is the
+owner's own wording where it differed from the offered options.
+
+| # | Topic | Decision |
+| --- | --- | --- |
+| D1 | Purpose | "A one stop shop to link all your compute together" with two buckets, "permanent virtual machines and containers" and "ephemeral compute for things like agents and ci/cd". Works "with one machine or many", handles "the clustering and distributing of storage and other resources", and "you need to be able to set what each host provides and how much". |
+| D2 | Audience | Open source for anyone to self-host. |
+| D3 | Permanent kinds | Linux VMs, macOS and Windows VMs, containers and services, model serving. |
+| D4 | Ephemeral kinds | Linux sandboxes, full desktops, mobile devices, browser sessions. |
+| D5 | Storage | "Native support for creating S3, databases, nfs and other shares from any machine", and volumes for VMs "hosted on other machines", "so the compute can run anywhere there is place while the storage is elsewhere". |
+| D6 | Host loss | Automatic failover. "Make it work anywhere so when someone has two machines it should still work but with approval from the user", "because no quorum can be achieved". |
+| D7 | Build or wrap | Orchestrate proven engines, each behind an interface so it is pluggable. |
+| D8 | Node types | Macs on Apple silicon and Linux machines with KVM. Not Windows hosts, not Kubernetes nodes. |
+| D9 | Topology | One program with a control role and a host role that can be enabled separately. |
+| D10 | Node networking | A built-in encrypted mesh. |
+| D11 | Tenancy | Multiple organisations in one installation, isolated from each other. |
+| D12 | Configuration | Imperative and declarative on one model, "with support for gitops and terraform provider". |
+| D13 | Capacity | Central budgets per node for each bucket, plus preemption of ephemeral environments marked preemptible. |
+| D14 | Language | "Rust core single binary, remove anything that is not the api and make the dashboard and all the visual stuff typescript that connects into the core." |
+| D15 | Guest access | One agent and one contract per capability, with a standard-protocol fallback for images without the agent. |
+| D16 | Exposure | Built-in ingress plus tunnel providers. |
+| D17 | Requests | Free-form within quota. |
+| D18 | Caution | Self-healing by default; strict only where a wrong guess destroys data or runs something twice. Real-hardware trials remain the bar for "supported". |
+| D19 | Existing code | A new core in this repository; port what proved itself; no 0.x compatibility. |
+| D20 | Models | Models as managed services. The two existing job paths are retired. |
+| D21 | CI/CD | "Integrate with GitHub but also be its own pipeline (visual blocks) so it's up to the user." |
+| D22 | Install | The install command and Canaveral OS are both first-class. |
+| D23 | Build order | Cluster first, then workload kinds one by one. |

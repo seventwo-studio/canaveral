@@ -1,5 +1,10 @@
 # Canaveral
 
+The [architecture](docs/architecture.md) defines what Canaveral is and the design it is
+moving to: one program that links all your machines into a cluster for permanent
+and ephemeral compute. The rest of this README describes release 0.9, which
+predates that design.
+
 [Get started](docs/getting-started.md) to run the controller from source, choose
 a host backend or install a signed release.
 
