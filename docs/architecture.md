@@ -225,9 +225,11 @@ Canaveral layers three mechanisms:
    existing sessions as well as new ones and cuts it and its workloads off
    from project networks, storage and ingress. Every node fails closed: a
    node whose own lease has run out stops acting as ingress and as a relay,
-   so a node that never heard of a revocation cannot keep carrying the lost
-   node's traffic. Exclusion counts as confirmed when the revocation is
-   committed and every other node has either applied it or run out of lease.
+   and a node that regains its lease applies every revocation it missed
+   before it carries traffic again. The check sits in the mesh layer and does
+   not depend on the daemon being responsive. Exclusion counts as confirmed
+   when the revocation is committed and every other node has either applied
+   it or run out of lease.
 3. **Self-stop.** A failover-protected workload runs under a small supervisor
    process, separate from the daemon, that stops the workload when the node's
    lease runs out (D31). Release 0.9 supervises leased devices this way. The
@@ -248,9 +250,10 @@ effects must never happen twice needs its own guard.
 ### Leases and timing
 
 With the defaults, a replacement runs about two minutes after a failed node's
-last heartbeat, provided exclusion is confirmed promptly (D30). A slow storage
-engine or other unreachable nodes lengthen that. An operator can change the
-figures per installation within bounds that keep the rules below true.
+last heartbeat (D30). That figure assumes heartbeats and control decisions
+are not themselves delayed and that exclusion is confirmed promptly; a slow
+storage engine or other unreachable nodes lengthen it. An operator can change
+the figures per installation within bounds that keep the guarantee below.
 
 | Moment | Default | What happens |
 | --- | --- | --- |
@@ -259,48 +262,70 @@ figures per installation within bounds that keep the rules below true.
 | Lease end, on the node | 90 s after it sent its last renewed heartbeat | Supervisors stop the node's failover-protected workloads. |
 | Lost, in the cluster | 90 s without a renewal, plus a 15 s margin | The control role records the node as lost, then excludes it and starts replacements. |
 
-The rules that make this safe:
+**The guarantee.** A failover-protected workload never runs on two nodes at
+once, and a node never keeps running a workload the cluster has replaced.
+The only exceptions are the ones this document names: an operator who lists
+a live machine as down, a machine frozen without warning, and what a
+workload sends straight to the internet.
 
-- **Only a leader with a current majority renews.** A heartbeat renews a lease
-  only when the leader has confirmed, after receiving it, that it still has
-  its majority. A control node that has lost its majority renews nothing.
+**The design intent.** These are the ideas the lease protocol is built from.
+They are not yet the protocol.
+
+- **Only a leader with a current majority renews.** A control node that has
+  lost its majority renews nothing.
 - **The node's clock runs out first.** The node counts from when it sent the
   heartbeat, the control role from when it received it, and the control role
-  adds the margin. The margin covers clock drift over one period plus the
-  fixed time a forced stop takes. Both sides use a clock that keeps counting
-  while the machine sleeps.
+  adds a margin that covers clock drift and the fixed time a forced stop
+  takes. Both use a clock that keeps counting while the machine sleeps.
 - **A new leader waits.** A leader records a node as lost only after it has
-  led with a majority, with no failed round, for a full lease period plus the
-  margin, and has renewed nothing for that node in that time. A leader that
-  was just elected, or that just regained its majority, starts counting
-  again, so it cannot act on a lease it does not know about.
+  led with a majority, without a gap, for a full lease period plus the
+  margin. A leader that was just elected or just regained its majority
+  starts counting again.
 - **No majority, no stopping** (D31). A control node that cannot reach a
-  majority of the control nodes answers a heartbeat with a short promise
-  instead of a renewal: for the next 15 seconds it will take part in no
-  election and acknowledge no leader, even if its connection returns. A node
-  that holds, at the same moment, unexpired promises from at least half of
-  the control nodes knows that no majority can act in that time, so nothing
-  can be recording it as lost, and it keeps running. Requiring half is a
-  derived tightening of D31, which spoke of one control node; with two control
-  nodes it is the same thing. Once it holds too few
-  promises and its lease has run out, it stops its protected workloads at
-  once. A promise is counted from when the node asked for it. It names the
-  list of control nodes its sender knows; the node counts against the newest
-  list named, and against both lists while the membership is changing. The
-  price is that the control role can take up to 15 seconds longer to resume
-  after a split heals.
+  majority answers a heartbeat with a short promise to stay out of any
+  majority for a while. A node that holds, at the same moment, unexpired
+  promises from at least half of the control nodes knows that no majority
+  can be acting, so nothing can be replacing its workloads, and it keeps
+  running for as long as it keeps receiving them. Requiring half is a
+  derived tightening of D31, which spoke of one control node; with two
+  control nodes it is the same thing.
 - **Armed only where it matters.** Self-stop applies to workloads marked as
   protected by failover, in an installation with at least one other node. A
   single machine never stops its own workloads because its daemon restarted.
 - **Planned maintenance extends leases.** A maintenance lease is committed in
-  the cluster state before any node is told of it. It names its end, every
-  later leader honours it, and no node is recorded as lost before it ends.
+  the cluster state and acknowledged by the nodes before the control node
+  goes down, and no node is recorded as lost before it ends.
 
-These rules are small enough to check exhaustively. They are written as a
-model and checked with a model checker before they are implemented, and the
-model is kept in the repository beside the code.
+**The protocol is a checked model, not this prose.** Three independent
+reviews of earlier wordings of these rules each found a sequence of events
+that broke the guarantee. Prose is therefore not accepted as the
+specification. The first deliverable of phase 1 is a formal model of the
+lease protocol, checked exhaustively for small clusters, kept in the
+repository beside the code, and no failover code is written before it
+passes. The model must hold the guarantee under crashes, any network split
+including one-way and flapping ones, delayed and reordered messages, a hung
+daemon, sleep, and bounded clock drift, and it must cover at least these
+cases, each of which a review raised:
 
-What this means in practice:
+1. Acknowledgements for one majority round arriving at different moments
+   while different control nodes hold promises. A promise and an
+   acknowledgement must exclude each other for a whole round.
+2. A control node whose clock runs faster than a host's, and the time a
+   forced stop takes after a deadline.
+3. A host whose list of control nodes is out of date, a change of control
+   membership in progress (both lists count), and promises from a control
+   node that has since been removed.
+4. A renewal tied to a majority round that began after the heartbeat
+   arrived, to the heartbeat's original send time, and to the node's current
+   incarnation, so a late or repeated message renews nothing.
+5. A deposed leader that still receives heartbeats.
+6. A maintenance lease whose request is lost in a crash before it is
+   committed or before a node hears of it, and a host-side stop bound for
+   maintenance leases too.
+7. A node that ran out of lease, gets a new one, and has not yet applied a
+   revocation it missed.
+
+What the intent means in practice, once the model confirms it:
 
 - **One control node, and it goes down unplanned.** No other node can tell
   that from its own isolation. Each stops its protected workloads about 90
@@ -308,8 +333,9 @@ What this means in practice:
   returns. An installation that protects workloads should run three control
   nodes.
 - **Two control nodes, and they lose each other or one dies.** A node that
-  can reach either of them keeps running, because one promise is half of
-  two. A node that can reach neither stops its protected workloads.
+  keeps receiving promises from either of them keeps running, because one
+  promise is half of two. A node that reaches neither stops its protected
+  workloads.
 - **Three or more.** A node on the majority side carries on as normal. A node
   on a minority side stops its protected workloads, and the majority replaces
   them.
@@ -329,10 +355,12 @@ machines are really down:
   **recovery node**. It shows what it would restart, and the approval lists
   the machines the operator states are powered off or disconnected.
 - The recovery node acts only after every control node that is not on that
-  list has acknowledged the recovery and durably recorded that it follows the
-  recovery node. A survivor it cannot reach must come back or be added to the
-  list by the operator. A control node takes part in at most one recovery of
-  an epoch, its own included, so two survivors can never both recover.
+  list has acknowledged this recovery and this list. Before it replies, a
+  survivor durably gives up its authority in the old epoch, so that it can
+  never again help form a majority there, even after a crash and restart. A
+  survivor that cannot be reached must come back or be added to the list by
+  the operator. A control node takes part in at most one recovery of an
+  epoch, its own included, so two survivors can never both recover.
 - The recovery node then makes itself the only control node, starts a new
   **recovery epoch**, revokes the mesh keys of the listed nodes and carries
   out the failover. The survivors that acknowledged join it as new members.
@@ -352,10 +380,13 @@ back in automatically, and its old data is kept (D32):
 
 - It cannot use the mesh, because its key is revoked. It returns over the
   same authenticated TLS path a joining node uses, proving its node identity.
+- It returns as a new incarnation of the node. Commands addressed to its
+  earlier incarnation are rejected, however late they arrive.
 - It reports what it still runs. It stops every workload the cluster state
   does not currently assign to it and detaches its volumes, and it is given a
-  new mesh key and its roles only after it has confirmed that. Until then
-  nothing found on it is treated as current. Leftovers of ephemeral
+  new mesh key and its roles only after it has confirmed that against the
+  current revision of the cluster state. Until then nothing found on it is
+  treated as current. Leftovers of ephemeral
   environments are swept.
 - A control node from the current epoch catches up from the others. A node
   from an older epoch discards its copy of the cluster state and joins as a
@@ -366,9 +397,10 @@ back in automatically, and its old data is kept (D32):
 
 ### What phase 1 must prove
 
-Before any stateful workload is failed over, the model of the lease rules
-passes its checks, and the following are shown on real machines with a
-stateless VM, on both Macs and Linux, with timestamps from both sides:
+Before any stateful workload is failed over, the model of the lease protocol
+passes its checks, including the forced recovery and the return of a node,
+and the following are shown on real machines with a stateless VM, on both
+Macs and Linux, with timestamps from both sides:
 
 1. Three control nodes, one host powered off: the replacement runs within the
    stated time.
@@ -385,16 +417,20 @@ stateless VM, on both Macs and Linux, with timestamps from both sides:
 6. A leader change and a change of control membership inside one lease
    period: no node is recorded as lost early.
 7. Two control nodes split from each other: both keep running and nothing is
-   failed over. After approval on one side and reconnection, the other side
-   rejoins by itself and no duplicate remains.
+   failed over. One is then powered off, recovery is approved on the other,
+   and when the first is switched on again it rejoins by itself and no
+   duplicate remains.
 8. Two of four control nodes lost and recovery started on both survivors: at
-   most one proceeds. A returning node from the old epoch is refused until it
-   has rejoined and confirmed its cleanup.
+   most one proceeds. A survivor that crashes after acknowledging a recovery
+   cannot help form a majority in the old epoch when it restarts. A returning
+   node from the old epoch is refused until it has rejoined and confirmed its
+   cleanup, and a command sent to its earlier incarnation is rejected.
 9. An ingress or relay node that misses a revocation stops forwarding when
-   its own lease runs out.
+   its own lease runs out, and applies the revocation before it forwards
+   again.
 10. A single control node stopped for planned maintenance: no host stops a
-    workload, including when the maintenance lease was requested just before
-    a crash. Stopped without warning for longer than the lease: protected
+    workload. A crash before the maintenance lease is committed, or before a
+    host has acknowledged it, leaves every lease as it was. Stopped without warning for longer than the lease: protected
     workloads stop and are started again on its return.
 11. A soak test on an ordinary home network with the default timings and no
     false failover.
@@ -839,7 +875,7 @@ order of the later phases is derived and may change.
 | Phase | Result | Proven by |
 | --- | --- | --- |
 | 0. Foundation | The Rust daemon with both roles on one node, the API, organisations, projects and keys, the dashboard on the API, the install command | One Mac and one Linux machine each run a complete single-node installation |
-| 1. Cluster | Joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM, under QEMU on Linux and Apple virtualisation on Macs) placed, moved and failed over, passing every item in [what phase 1 must prove](#what-phase-1-must-prove) |
+| 1. Cluster | A checked model of the lease protocol, then joining, replicated state, the mesh, roles and budgets, the scheduler, node loss detection, fencing and failover decisions including two-node approval | One simple workload kind (a stateless Linux VM, under QEMU on Linux and Apple virtualisation on Macs) placed, moved and failed over, passing every item in [what phase 1 must prove](#what-phase-1-must-prove) |
 | 2. Ephemeral | The queue, quotas, leases, preemption, the guest agent and capabilities; sandboxes, mobile devices, desktops, browsers | Each kind leased by an agent on real hardware |
 | 3. Permanent | macOS and Windows VMs, containers and services, stack files, workload networks, ingress and tunnel providers | A multi-container service reachable at a public hostname |
 | 4. Storage | Volumes (local, remote, replicated), images, buckets, databases, shares, backup; failover for stateful workloads | A VM on one node with a replicated volume on two others survives the loss of its compute node or of one storage node, with the old writer excluded |
