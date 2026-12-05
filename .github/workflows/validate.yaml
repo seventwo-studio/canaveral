@@ -87,14 +87,10 @@ jobs:
         run: |
           rustup target add aarch64-unknown-linux-gnu
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
-      - if: runner.os != 'Windows'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - if: runner.os != 'Windows'
-        run: cargo test --workspace --locked
-      - if: runner.os == 'Windows'
-        run: cargo clippy --workspace --exclude canaveral-domain --all-targets --locked -- -D warnings
-      - if: runner.os == 'Windows'
-        run: cargo test --workspace --exclude canaveral-domain --locked
+      # The new core crates are checked by the foundation job on the platforms
+      # that can host a node, and are not built on Windows.
+      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --locked
   foundation:
     name: Foundation (${{ matrix.os }})
     permissions:
@@ -122,9 +118,9 @@ jobs:
             ~/.cargo/git
             target
           key: foundation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo fmt -p canaveral-domain --check
-      - run: cargo clippy -p canaveral-domain --all-targets --all-features --locked -- -D warnings
-      - run: cargo test -p canaveral-domain --all-features --locked
+      - run: cargo fmt -p canaveral-domain -p canaveral-store --check
+      - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
+      - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
       - name: Install checksum-pinned cargo-deny
         env:
           DENY_TARGET: ${{ matrix.deny-target }}
