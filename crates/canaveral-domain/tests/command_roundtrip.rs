@@ -147,7 +147,16 @@ fn samples() -> Golden {
             Mutation::IssueSetup {
                 organisation_id: id,
                 member_id: id,
+                setup: setup.clone(),
+                note: Some("For a new member".into()),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::IssueFirstOwnerSetup {
+                organisation_id: id,
                 setup,
+                note: None,
             },
         ),
         (
@@ -258,11 +267,13 @@ fn samples() -> Golden {
             version,
             member_count: 2,
             project_count: 3,
+            owner_setup: OwnerSetup::Complete,
         }),
         Resource::OrganisationMember(OrganisationMember {
             id,
             organisation_id: id,
             account_id: Some(id),
+            display_name: None,
             role: OrganisationRole::Owner,
             created_at: at,
             version,
@@ -278,6 +289,7 @@ fn samples() -> Golden {
             id,
             project,
             organisation_member_id: id,
+            display_name: None,
             role: ProjectRole::Owner,
             created_at: at,
             version,
@@ -299,6 +311,7 @@ fn samples() -> Golden {
             created_at: at,
             expires_at,
             redeemed_at: Some(at + 1),
+            note: None,
             version,
         }),
         Resource::Account(Account {

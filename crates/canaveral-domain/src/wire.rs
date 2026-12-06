@@ -4,6 +4,15 @@ use serde_json::Value;
 use uuid::Uuid;
 
 impl Resource {
+    /// List items include the optimistic concurrency version when needed.
+    pub fn api_list_body(&self) -> serde_json::Result<Value> {
+        let mut body = self.api_body()?;
+        if let Self::Organisation(value) = self {
+            body["version"] = value.version.into();
+        }
+        Ok(body)
+    }
+
     /// Wire representation used by the API, without the replicated enum tag.
     pub fn api_body(&self) -> serde_json::Result<Value> {
         match self {
@@ -12,12 +21,44 @@ impl Resource {
             Self::Organisation(value) => {
                 serde_json::to_value(OrganisationProjection::from(value.clone()))
             }
-            Self::OrganisationMember(value) => serde_json::to_value(value),
+            Self::OrganisationMember(value) => {
+                let mut body = serde_json::to_value(value)?;
+                body["displayName"] = serde_json::to_value(&value.display_name)?;
+                Ok(body)
+            }
             Self::Project(value) => serde_json::to_value(value),
             Self::ProjectMember(value) => serde_json::to_value(value),
             Self::ProjectKey(value) => serde_json::to_value(value),
             Self::SetupAudit(value) => serde_json::to_value(value),
             Self::Account(value) => serde_json::to_value(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WatchRefusal {
+    Unauthenticated,
+    NoAccess,
+    CursorExpired,
+    StoreUnavailable,
+}
+
+impl WatchRefusal {
+    pub const fn close_code(self) -> u16 {
+        match self {
+            Self::Unauthenticated => 4401,
+            Self::NoAccess => 4403,
+            Self::CursorExpired => 4409,
+            Self::StoreUnavailable => 1013,
+        }
+    }
+
+    pub const fn error_code(self) -> ErrorCode {
+        match self {
+            Self::Unauthenticated => ErrorCode::Unauthenticated,
+            Self::NoAccess => ErrorCode::Forbidden,
+            Self::CursorExpired => ErrorCode::CursorExpired,
+            Self::StoreUnavailable => ErrorCode::Unavailable,
         }
     }
 }
@@ -73,9 +114,9 @@ impl WatchMessage {
         })
     }
 
-    pub fn problem(code: ErrorCode) -> Self {
+    pub fn problem(refusal: WatchRefusal) -> Self {
         Self::v1(Frame::Problem {
-            problem: code.into(),
+            problem: refusal.error_code().into(),
         })
     }
 
@@ -97,6 +138,8 @@ impl WatchMessage {
             Subject::Object(object) => WireSubject::from(object),
         };
         let frame = match record.change {
+            // The store filters and projects this internal change before delivery.
+            Change::OwnerSetupCompleted { .. } => return Ok(None),
             Change::Upsert { resource } => Frame::Upsert {
                 cursor: sealed_cursor,
                 subject,

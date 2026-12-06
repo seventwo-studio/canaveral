@@ -8,13 +8,13 @@ use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
 pub(crate) const SCHEMA_VERSION: u32 = 2;
-const RAFT_FORMAT: u32 = 1;
+const RAFT_FORMAT: u32 = 2;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum OpenMode {
@@ -37,10 +37,36 @@ struct Connections {
 pub(crate) struct Handle {
     pub(crate) connection: Connection,
     // Struct field drop order closes SQLite before releasing the file lock.
-    _lock: File,
+    lock: StoreLock,
     path: PathBuf,
     #[cfg(test)]
     pub(crate) fault: Option<crate::tests::Fault>,
+}
+
+#[cfg(test)]
+impl Handle {
+    pub(crate) fn duplicate_lock(&self) -> std::io::Result<File> {
+        self.lock.0.as_ref().unwrap().try_clone()
+    }
+}
+
+struct StoreLock(Option<File>);
+
+impl StoreLock {
+    fn release(&mut self) -> StorageResult<()> {
+        if let Some(file) = self.0.take() {
+            // A fork can retain an inherited descriptor until exec even with
+            // CLOEXEC. Closing only our descriptor would leave its flock held.
+            file.unlock().map_err(|_| StoreError::Unavailable)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 pub(crate) fn sql_error(error: rusqlite::Error) -> StoreError {
@@ -102,6 +128,7 @@ impl Database {
             Err(TryLockError::WouldBlock) => return Err(OpenError::InUse),
             Err(TryLockError::Error(_)) => return Err(unavailable()),
         }
+        let lock = StoreLock(Some(lock));
 
         if mode == OpenMode::Create {
             for suffix in ["-wal", "-shm", "-journal"] {
@@ -166,7 +193,7 @@ impl Database {
             .map_err(open_sql)?;
         let handle = Handle {
             connection,
-            _lock: lock,
+            lock,
             path,
             #[cfg(test)]
             fault: None,
@@ -209,25 +236,29 @@ impl Database {
                 .connections
                 .reader
                 .lock()
-                .map_err(|_| StoreError::Unavailable)?
+                .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            if let Some(reader) = reader {
-                reader.close().map_err(|(_, error)| sql_error(error))?;
-            }
+            let reader_closed = reader.map_or(Ok(()), |reader| {
+                reader.close().map_err(|(_, error)| sql_error(error))
+            });
             let handle = self
                 .connections
                 .writer
                 .lock()
-                .map_err(|_| StoreError::Unavailable)?
+                .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            if let Some(handle) = handle {
-                // Keep the OS lock while SQLite finishes closing.
-                handle
-                    .connection
-                    .close()
-                    .map_err(|(_, error)| sql_error(error))?;
-            }
-            Ok(())
+            let writer_closed = handle.map_or(
+                Ok(()),
+                |Handle {
+                     connection,
+                     mut lock,
+                     ..
+                 }| {
+                    let closed = connection.close().map_err(|(_, error)| sql_error(error));
+                    closed.and(lock.release())
+                },
+            );
+            reader_closed.and(writer_closed)
         })
         .await
         .map_err(|_| StoreError::Unavailable)?

@@ -6,11 +6,12 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, File, TryLockError},
     io::{self, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) const STORE_FILE: &str = "state.sqlite3";
+const STORE_FILE: &str = "state.sqlite3";
 const REPORT_FILE: &str = "status.json";
 const LOCK_FILE: &str = "status.lock";
 
@@ -90,8 +91,35 @@ impl Monitor {
     }
 }
 
+pub(crate) fn store_path(state: &Path) -> Result<PathBuf, Failure> {
+    for suffix in ["", "-wal", "-shm", "-journal", "-lock"] {
+        match fs::symlink_metadata(state.join(format!("{STORE_FILE}{suffix}"))) {
+            Ok(_) => return Err(local(
+                "old flat-layout store in state directory: use a new --state-dir for a fresh installation or reopen this state with the earlier daemon",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(local("could not check for an old flat-layout store")),
+        }
+    }
+    let directory = state.join("store");
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && metadata.uid() == rustix::process::geteuid().as_raw()
+                && metadata.mode() & 0o777 == 0o700 => {}
+        Ok(_) => {
+            return Err(local(
+                "store directory must be owned by this user with mode 0700",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(local("could not inspect the store directory")),
+    }
+    Ok(directory.join(STORE_FILE))
+}
+
 pub(crate) fn inspect(state: &Path, runtime: &Path) -> Result<Value, Failure> {
-    let path = state.join(STORE_FILE);
+    let path = store_path(state)?;
     let (main_size, sqlite_format, header_schema) = match private_file::open_private(&path, false) {
         Ok(mut file) => {
             let size = file
@@ -113,7 +141,7 @@ pub(crate) fn inspect(state: &Path, runtime: &Path) -> Result<Value, Failure> {
     let mut size = main_size.unwrap_or_default();
     if main_size.is_some() {
         for suffix in ["-wal", "-journal", "-shm"] {
-            match fs::symlink_metadata(state.join(format!("{STORE_FILE}{suffix}"))) {
+            match fs::symlink_metadata(path.with_file_name(format!("{STORE_FILE}{suffix}"))) {
                 Ok(metadata) if metadata.is_file() => size = size.saturating_add(metadata.len()),
                 Ok(_) => return Err(local("invalid local store sidecar")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -192,7 +220,7 @@ async fn installation_status(store: &SqliteStore, setup_file: Option<&Path>) -> 
     if !setup_active {
         if let Some((path, token, _)) = candidate {
             if private_file::read(path).is_ok_and(|current| current == token) {
-                let _ = private_file::remove(path);
+                let _ = private_file::remove_durable(path);
             }
         }
     }

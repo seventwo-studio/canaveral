@@ -81,10 +81,32 @@ async fn sign_in(store: &impl Store, at: Timestamp, setup: &SetupGrant, seq: u12
         password: PasswordHash::prepare("fixture password, never used for login").unwrap(),
     };
     let setup_actor = Actor::Setup(setup.verifier);
+    for (timestamp, actor) in [
+        (at, Actor::Setup(verifier(CredentialKind::Setup))),
+        (setup.expires_at, setup_actor),
+        (at, Actor::Anonymous),
+    ] {
+        assert_eq!(
+            read(store, timestamp, actor, QueryKind::CheckSetup).await,
+            Err(ErrorCode::InvalidCredentials)
+        );
+    }
+    let usable = read(store, at, setup_actor, QueryKind::CheckSetup)
+        .await
+        .unwrap();
+    assert_eq!(usable.value, View::SetupUsable);
+    assert_eq!(
+        read(store, at, setup_actor, QueryKind::CheckSetup).await,
+        Ok(usable)
+    );
     assert!(matches!(
         send(store, at, setup_actor, seq, None, redeem.clone()).await,
         Applied::Resource(Resource::Account(_))
     ));
+    assert_eq!(
+        read(store, at, setup_actor, QueryKind::CheckSetup).await,
+        Err(ErrorCode::InvalidCredentials)
+    );
     assert_eq!(
         send(store, at, setup_actor, seq, None, redeem).await,
         Applied::Rejected(ErrorCode::InvalidCredentials)
@@ -303,6 +325,30 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         original,
         Applied::Resource(Resource::Project(Project { version: 1, .. }))
     ));
+    for candidate_project in [
+        a_project,
+        ProjectScope {
+            project_id: id(51),
+            ..a_project
+        },
+    ] {
+        for actor in [owner_b, operator] {
+            assert_eq!(
+                read(
+                    store,
+                    at,
+                    actor,
+                    QueryKind::GrantCandidates {
+                        project: candidate_project,
+                        after: None,
+                        limit: 1,
+                    }
+                )
+                .await,
+                Err(ErrorCode::NotFound)
+            );
+        }
+    }
     assert_eq!(propose(store, operation.clone()).await, original);
     let foreign = command(at, owner_b, 100, None, first.clone());
     assert_eq!(
@@ -426,6 +472,20 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         Applied::Resource(Resource::Project(_))
     ));
     let project_key = Actor::ProjectKey(key_verifier);
+    assert_eq!(
+        read(
+            store,
+            at,
+            project_key,
+            QueryKind::GrantCandidates {
+                project: a_project,
+                after: None,
+                limit: 1,
+            }
+        )
+        .await,
+        Err(ErrorCode::NotFound)
+    );
     assert!(
         read(store, at, project_key, read_object(a_collection, id(50)))
             .await
@@ -683,6 +743,7 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         active_org.cursor
     );
 
+    verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
         Applied::Empty
@@ -708,7 +769,243 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         Applied::Rejected(ErrorCode::Unauthenticated)
     );
     verify_retention(store, at, operator).await;
+    verify_first_owner_setup(store, at, operator, peer).await;
     verify_scoped_memberships(store, at, operator, a, owner_a, peer).await;
+}
+
+async fn verify_first_owner_setup(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    owner: Actor,
+) {
+    let organisation_id = id(8300);
+    let organisation = read_object(Collection::Organisations, organisation_id);
+    let initial = setup(at, 8300);
+    let original_actor = Actor::Setup(initial.verifier);
+    let create = Mutation::CreateOrganisation {
+        organisation_id,
+        name: "Pending first owner".into(),
+        first_owner_id: id(1),
+        setup: Some(initial),
+    };
+    assert!(matches!(
+        send(store, at, operator, 8300, None, create).await,
+        Applied::Resource(Resource::Organisation(Organisation {
+            owner_setup: OwnerSetup::Pending,
+            version: 1,
+            ..
+        }))
+    ));
+    assert!(read(store, at, original_actor, QueryKind::CheckSetup)
+        .await
+        .is_ok());
+    let (installation, cursor) = watch(store, at, operator, WatchScope::Installation, 20).await;
+    let replacement = setup(at, 8301);
+    let replace = Mutation::IssueFirstOwnerSetup {
+        organisation_id,
+        setup: replacement.clone(),
+        note: None,
+    };
+    let operation = command(at, operator, 8301, None, replace.clone());
+    assert_eq!(propose(store, operation.clone()).await, Applied::Empty);
+    assert_eq!(
+        read(store, at, original_actor, QueryKind::CheckSetup).await,
+        Err(ErrorCode::InvalidCredentials)
+    );
+    let after_replace = get_changes(store, installation, cursor).await.unwrap();
+    assert!(after_replace.records.is_empty());
+    assert!(matches!(
+        read(store, at, operator, organisation.clone())
+            .await
+            .unwrap()
+            .value,
+        View::Resource(Resource::Organisation(Organisation { version: 1, .. }))
+    ));
+
+    let accept = Mutation::AcceptSetup {
+        verifier: replacement.verifier,
+    };
+    assert!(matches!(
+        send(store, at, owner, 8302, None, accept.clone()).await,
+        Applied::Resource(Resource::Account(_))
+    ));
+    assert_eq!(
+        send(store, at, owner, 8302, None, accept).await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    assert_eq!(propose(store, operation).await, Applied::Empty);
+    assert_eq!(
+        send(store, at, operator, 8303, None, replace).await,
+        Applied::Rejected(ErrorCode::FirstOwnerSetupComplete)
+    );
+
+    let View::Resource(
+        resource @ Resource::Organisation(Organisation {
+            owner_setup: OwnerSetup::Complete,
+            version: 2,
+            ..
+        }),
+    ) = read(store, at, operator, organisation).await.unwrap().value
+    else {
+        panic!("first-owner setup did not complete");
+    };
+    let projection = resource.api_body().unwrap();
+    let fields = projection.as_object().unwrap();
+    assert_eq!(fields.len(), 7);
+    assert!(OPERATOR_ORGANISATION_FIELDS
+        .iter()
+        .all(|field| fields.contains_key(*field)));
+    let result = get_changes(store, installation, after_replace.cursor)
+        .await
+        .unwrap();
+    assert_eq!(result.records.len(), 1);
+    assert_eq!(result.records[0].change, Change::Upsert { resource });
+
+    // The new owner can read the usual member and audit upserts, but the
+    // organisation metadata upsert is only on the installation scope.
+    let (tenant, _) = watch(
+        store,
+        at,
+        owner,
+        WatchScope::Organisation { organisation_id },
+        20,
+    )
+    .await;
+    let tenant = get_changes(store, tenant, after_replace.cursor)
+        .await
+        .unwrap();
+    assert_eq!(tenant.records.len(), 2);
+    assert!(tenant.records.iter().all(|row| matches!(
+        row.change,
+        Change::Upsert {
+            resource: Resource::OrganisationMember(_) | Resource::SetupAudit(_)
+        }
+    )));
+}
+
+async fn verify_member_names(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    foreign_owner: Actor,
+    owner: Actor,
+    project: ProjectScope,
+) {
+    let organisation_id = project.organisation_id;
+    let org_members = Collection::OrganisationMembers { organisation_id };
+    let project_members = Collection::ProjectMembers { project };
+    for collection in [org_members, project_members] {
+        let query = read_object(collection, id(1));
+        let View::Resource(member) = read(store, at, owner, query.clone()).await.unwrap().value
+        else {
+            panic!("expected member");
+        };
+        assert_eq!(member.api_body().unwrap()["displayName"], "Test account");
+        for actor in [operator, foreign_owner] {
+            assert_eq!(
+                read(store, at, actor, query.clone()).await,
+                Err(ErrorCode::NotFound)
+            );
+            assert!(matches!(
+                read(
+                    store,
+                    at,
+                    actor,
+                    QueryKind::List {
+                        collection,
+                        after: None,
+                        limit: 1,
+                    }
+                )
+                .await,
+                Err(ErrorCode::NotFound | ErrorCode::Forbidden)
+            ));
+        }
+    }
+
+    let (org_watch, org_cursor) = watch(
+        store,
+        at,
+        owner,
+        WatchScope::Organisation { organisation_id },
+        3,
+    )
+    .await;
+    let (project_watch, project_cursor) =
+        watch(store, at, owner, WatchScope::Project { project }, 3).await;
+    let (installation_watch, installation_cursor) =
+        watch(store, at, operator, WatchScope::Installation, 3).await;
+    let rename = command(
+        at,
+        owner,
+        113,
+        Some(1),
+        Mutation::EditMe {
+            display_name: "Renamed account".into(),
+        },
+    );
+    let outcome = propose(store, rename.clone()).await;
+    assert!(matches!(outcome, Applied::Resource(Resource::Account(_))));
+    assert_eq!(propose(store, rename).await, outcome);
+    let org = get_changes(store, org_watch, org_cursor).await.unwrap();
+    let project = get_changes(store, project_watch, project_cursor)
+        .await
+        .unwrap();
+    let hidden = get_changes(store, installation_watch, installation_cursor)
+        .await
+        .unwrap();
+    assert_eq!(hidden.cursor, org.cursor);
+    assert!(hidden.records.is_empty());
+    assert_eq!(org.records.len(), 2);
+    assert_eq!(project.records, org.records[1..]);
+    for (record, collection) in org.records.iter().zip([org_members, project_members]) {
+        let Change::Upsert { resource } = &record.change else {
+            panic!("expected member upsert");
+        };
+        assert_eq!(
+            record.subject,
+            Subject::Object(Object {
+                collection,
+                id: id(1)
+            })
+        );
+        assert_eq!(
+            resource.api_body().unwrap()["displayName"],
+            "Renamed account"
+        );
+        let View::Page(page) = read(
+            store,
+            at,
+            owner,
+            QueryKind::List {
+                collection,
+                after: None,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        else {
+            panic!("expected member page");
+        };
+        assert_eq!(&page.items, std::slice::from_ref(resource));
+    }
+    let edit = Mutation::EditOrganisationMember {
+        organisation_id,
+        member_id: id(1),
+        role: OrganisationRole::Owner,
+    };
+    assert_eq!(
+        send(store, at, owner, 114, Some(2), edit.clone()).await,
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert!(matches!(
+        send(store, at, owner, 115, Some(3), edit).await,
+        Applied::Resource(Resource::OrganisationMember(member))
+            if member.version == 4 && member.display_name.as_deref() == Some("Renamed account")
+    ));
 }
 
 async fn verify_scoped_memberships(
@@ -735,7 +1032,11 @@ async fn verify_scoped_memberships(
             }
         )
         .await,
-        Applied::Resource(Resource::Organisation(_))
+        Applied::Resource(Resource::Organisation(Organisation {
+            owner_setup: OwnerSetup::Complete,
+            version: 1,
+            ..
+        }))
     ));
     let invitation = setup(at, 8001);
     let open = Mutation::CreateOrganisationMember {
@@ -748,6 +1049,52 @@ async fn verify_scoped_memberships(
         send(store, at, owner, 8001, None, open).await,
         Applied::Resource(Resource::OrganisationMember(_))
     ));
+    let candidates = |after| QueryKind::GrantCandidates {
+        project: ProjectScope {
+            organisation_id: org,
+            project_id: id(51),
+        },
+        after,
+        limit: 1,
+    };
+    // Both the project creator and an organisation owner without a project grant
+    // have access. The pending member does not appear on the second page.
+    let View::GrantCandidates(first) = read(store, at, owner, candidates(None))
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected grant candidates")
+    };
+    assert_eq!(first.next_after, Some(id(1)));
+    assert_eq!(
+        serde_json::to_value(&first.items[0]).unwrap(),
+        serde_json::json!({
+            "membershipId": id(1), "displayName": "Test account",
+        })
+    );
+    let View::GrantCandidates(second_page) = read(store, at, peer, candidates(first.next_after))
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected grant candidates")
+    };
+    assert_eq!(second_page.items[0].membership_id, id(2));
+    assert_eq!(second_page.next_after, None);
+    assert_eq!(
+        read(store, at, operator, candidates(None)).await,
+        Err(ErrorCode::NotFound)
+    );
+
+    let org_list = || QueryKind::List {
+        collection: Collection::Organisations,
+        after: None,
+        limit: 200,
+    };
+    let View::Page(before) = read(store, at, operator, org_list()).await.unwrap().value else {
+        panic!("expected organisations")
+    };
     let accept = Mutation::AcceptSetup {
         verifier: invitation.verifier,
     };
@@ -755,6 +1102,22 @@ async fn verify_scoped_memberships(
         send(store, at, operator, 8002, None, accept.clone()).await,
         Applied::Resource(Resource::Account(_))
     ));
+    assert_eq!(
+        read(store, at, operator, candidates(None)).await,
+        Err(ErrorCode::NotFound)
+    );
+    let View::Page(after) = read(store, at, operator, org_list()).await.unwrap().value else {
+        panic!("expected organisations")
+    };
+    // Redemption changes private fields and audit data, but leaves the
+    // organisation list (including its operator-visible version) identical.
+    assert_eq!(before.items, after.items);
+    let listed = after
+        .items
+        .iter()
+        .find(|item| matches!(item, Resource::Organisation(value) if value.id == org))
+        .unwrap();
+    assert_eq!(listed.api_list_body().unwrap()["version"], listed.version());
     assert_eq!(
         send(store, at, peer, 8003, None, accept).await,
         Applied::Rejected(ErrorCode::InvalidCredentials)

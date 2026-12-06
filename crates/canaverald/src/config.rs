@@ -1,13 +1,13 @@
 use crate::{
     cli::{Failure, Output},
     local,
-    local_status::{self, Monitor, STORE_FILE},
+    local_status::{self, Monitor},
     private_file,
 };
 use canaveral_domain::ErrorCode;
 use canaveral_store::{OpenOptions, SqliteStore};
 use canaverald::{
-    initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, ListenConfig,
+    initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
 };
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,18 @@ pub struct Settings {
     pub installation_name: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_NAME")]
     pub node_name: Option<String>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS")]
+    pub max_connections: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS_PER_PREFIX")]
+    pub max_connections_per_prefix: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_WATCH_STREAMS")]
+    pub max_watch_streams: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_WATCHES_PER_PRINCIPAL")]
+    pub max_watches_per_principal: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_WATCH_PING_SECONDS")]
+    pub watch_ping_seconds: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_WATCH_MISSED_PONGS")]
+    pub watch_missed_pongs: Option<u32>,
 }
 
 #[derive(Args)]
@@ -61,7 +73,7 @@ pub struct Serve {
 struct Paths {
     config: PathBuf,
     state: PathBuf,
-    runtime: PathBuf,
+    runtime: Option<PathBuf>,
 }
 
 fn home() -> Result<PathBuf, Failure> {
@@ -86,7 +98,7 @@ fn paths(system: bool) -> Result<Paths, Failure> {
             home()?.join("Library")
         }
         .join("Application Support/Canaveral Core");
-        let runtime = base.join("runtime");
+        let runtime = Some(base.join("runtime"));
         return Ok(Paths {
             config: base.join("config.json"),
             state: base.join("state"),
@@ -97,7 +109,7 @@ fn paths(system: bool) -> Result<Paths, Failure> {
         return Ok(Paths {
             config: PathBuf::from("/etc").join(CORE).join("config.json"),
             state: PathBuf::from("/var/lib").join(CORE),
-            runtime: PathBuf::from("/run").join(CORE),
+            runtime: Some(PathBuf::from("/run").join(CORE)),
         });
     }
     let home = home()?;
@@ -105,12 +117,27 @@ fn paths(system: bool) -> Result<Paths, Failure> {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .map_or_else(|| state.join("runtime"), |path| path.join(CORE));
+        .map(|path| path.join(CORE));
     Ok(Paths {
         config: xdg("XDG_CONFIG_HOME", || home.join(".config")).join("config.json"),
         state,
         runtime,
     })
+}
+
+pub fn setup_credential(state: Option<PathBuf>, system: bool) -> Result<String, Failure> {
+    let state = match state {
+        Some(state) => state,
+        None => paths(system)?.state,
+    };
+    let token =
+        private_file::read_owned_credential(&state.join("operator-setup.token")).map_err(|_| {
+            local("pending setup credential is missing or is not owned by this user with mode 0600")
+        })?;
+    canaveral_domain::CredentialKind::Setup
+        .verifier(&token)
+        .map_err(|_| local("invalid pending setup credential file"))?;
+    Ok(token)
 }
 
 pub fn session_path() -> Result<PathBuf, Failure> {
@@ -129,6 +156,7 @@ impl Serve {
         if !control && !host {
             return Err(local("enable at least one role"));
         }
+        let defaults = Limits::default();
         let listen = ListenConfig {
             bind: flags
                 .bind
@@ -138,6 +166,33 @@ impl Serve {
             private_key: flags.tls_key.or(file.tls_key),
             origin: flags.origin.or(file.origin),
             dashboard: flags.dashboard.or(file.dashboard),
+            limits: Limits {
+                connections: flags
+                    .max_connections
+                    .or(file.max_connections)
+                    .unwrap_or(defaults.connections),
+                watch_streams: flags
+                    .max_watch_streams
+                    .or(file.max_watch_streams)
+                    .unwrap_or(defaults.watch_streams),
+                watches_per_principal: flags
+                    .max_watches_per_principal
+                    .or(file.max_watches_per_principal)
+                    .unwrap_or(defaults.watches_per_principal),
+                connections_per_prefix: flags
+                    .max_connections_per_prefix
+                    .or(file.max_connections_per_prefix)
+                    .unwrap_or(defaults.connections_per_prefix),
+                watch_ping_interval: flags
+                    .watch_ping_seconds
+                    .or(file.watch_ping_seconds)
+                    .map_or(defaults.watch_ping_interval, std::time::Duration::from_secs),
+                watch_missed_pongs: flags
+                    .watch_missed_pongs
+                    .or(file.watch_missed_pongs)
+                    .unwrap_or(defaults.watch_missed_pongs),
+                ..defaults
+            },
         };
         let listener = if control {
             Some(
@@ -148,22 +203,20 @@ impl Serve {
         } else {
             None
         };
+        let change_signal = listener.as_ref().map(BoundListener::change_signal);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let runtime = flags
             .runtime_dir
             .or(file.runtime_dir)
-            .unwrap_or(paths.runtime);
+            .or(paths.runtime)
+            .unwrap_or_else(|| state.join("runtime"));
         private_file::private_dir(&state).map_err(|_| local("could not create state directory"))?;
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
         let store = Arc::new(open_store(&state).await?);
         let result = async {
-            let path = if self.system {
-                state.join("operator-setup.token")
-            } else {
-                runtime.join(format!("setup-{}.token", store.identity().node_id))
-            };
+            let path = state.join("operator-setup.token");
             let bootstrap = initialise_durable(
                 &store,
                 &state,
@@ -198,7 +251,7 @@ impl Serve {
 
             let inventory = async {
                 if host {
-                    bootstrap.node.report(&*store, &state).await;
+                    bootstrap.node.report(&*store, &state, change_signal).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -224,7 +277,7 @@ impl Serve {
                 Ok(())
             };
             tokio::select! {
-                _ = monitor.run(&store, self.system.then_some(path.as_path())) => Err(local("local status monitor stopped")),
+                _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                 result = control_plane => result,
                 _ = inventory => Err(local("host role stopped")),
             }
@@ -274,12 +327,11 @@ pub fn inspect_local(
         settings.state_dir,
         defaults.state,
     );
-    let runtime = directory(
-        runtime,
-        "CANAVERAL_CORE_RUNTIME_DIR",
-        settings.runtime_dir,
-        defaults.runtime,
-    );
+    let runtime = runtime
+        .or_else(|| env::var_os("CANAVERAL_CORE_RUNTIME_DIR").map(PathBuf::from))
+        .or(settings.runtime_dir)
+        .or(defaults.runtime)
+        .unwrap_or_else(|| state.join("runtime"));
     local_status::inspect(&state, &runtime)
 }
 
@@ -291,7 +343,7 @@ struct StoreIdentity {
 }
 
 async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
-    let path = state.join(STORE_FILE);
+    let path = local_status::store_path(state)?;
     let marker = state.join("identity.json");
     let startup_error = |error: canaveral_store::OpenError| Failure::Startup(error.to_string());
     match private_file::read(&marker) {
@@ -317,6 +369,9 @@ async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
     let store = match fs::symlink_metadata(&path) {
         Ok(_) => SqliteStore::open(&path, OpenOptions::default()).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let directory = path.parent().expect("store directory");
+            private_file::private_dir(directory)
+                .map_err(|_| local("could not create the private store directory"))?;
             SqliteStore::create(&path, OpenOptions::default()).await
         }
         Err(_) => return Err(local("could not inspect the store database path")),

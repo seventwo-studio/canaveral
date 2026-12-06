@@ -43,6 +43,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
@@ -82,6 +83,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -112,6 +114,7 @@ paths:
         "400": {$ref: "#/components/responses/Problem400"}
         "404": {$ref: "#/components/responses/Problem404"}
         "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: "#/components/responses/Problem500"}
         "503": {$ref: "#/components/responses/Problem503"}
   /nodes:
@@ -141,6 +144,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -176,6 +180,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
@@ -215,6 +220,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -255,6 +261,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -294,6 +301,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -332,6 +340,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -375,6 +384,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -412,6 +422,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -448,6 +459,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -486,6 +498,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -529,6 +542,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -560,6 +574,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -595,6 +610,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -631,18 +647,18 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
       operationId: issueSetupCredential
       x-domain-binding: "Mutation::IssueSetup"
       summary: Replace a pending member setup credential
-      description: Replaces any unredeemed credential for the member. An operator can act only for a pending first owner and receives an empty response.
+      description: Replaces any unredeemed credential for the member.
       x-authorization:
         - action: issue_setup
           actors:
             - organisation_owner
-            - operator_pending_first_owner
           scope: organisation
       security:
         - sessionCookie: []
@@ -662,10 +678,49 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
         "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/first-owner-setup:
+    parameters:
+      - {$ref: '#/components/parameters/organisationId'}
+    put:
+      operationId: issueFirstOwnerSetup
+      x-domain-binding: "Mutation::IssueFirstOwnerSetup"
+      summary: Replace the pending first owner's setup credential
+      description: The operator supplies a fresh credential, replacing any unredeemed credential for the pending first owner. Once setup is complete, a new operation returns 409 with code first_owner_setup_complete.
+      x-authorization:
+        - action: issue_first_owner_setup
+          actors:
+            - operator
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/FirstOwnerSetupPut'}
+      responses:
+        "204":
+          description: Operation completed
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects:
@@ -700,6 +755,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -741,6 +797,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -779,6 +836,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -822,6 +880,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -853,6 +912,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -889,6 +949,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -926,6 +987,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -964,6 +1026,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1007,6 +1070,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -1038,6 +1102,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
@@ -1074,6 +1139,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -1111,6 +1177,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     put:
@@ -1149,6 +1216,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1178,10 +1246,50 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "428": {$ref: '#/components/responses/Problem428'}
         "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /projects/{projectId}/grant-candidates:
+    parameters:
+      - {$ref: '#/components/parameters/projectId'}
+    get:
+      operationId: listGrantCandidates
+      x-domain-binding: QueryKind::GrantCandidates
+      summary: List organisation memberships eligible for a project grant
+      description: >-
+        Requires grant management on the project or ownership of its organisation.
+        Project IDs are unique within an organisation, so organisationId is required.
+        Results contain only active memberships, ordered by membership ID.
+        Missing projects, foreign projects and callers without access have the same 404 body.
+      x-authorization:
+        - action: read_grant_candidates
+          actors: [organisation_owner, project_owner]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - name: organisationId
+          in: query
+          required: true
+          schema: {$ref: '#/components/schemas/Id'}
+        - {$ref: '#/components/parameters/ListCursor'}
+        - {$ref: '#/components/parameters/Limit'}
+      responses:
+        "200":
+          description: A page of grant candidates
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GrantCandidatePage'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "410": {$ref: '#/components/responses/Problem410'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
   /me:
@@ -1213,12 +1321,14 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
     patch:
       operationId: editMe
       x-domain-binding: "Mutation::EditMe"
       summary: Change the signed-in display name
+      description: An actual rename refreshes all the account's member rows atomically. If more than 4,096 rows would change, returns membership_fanout_exceeded.
       x-authorization:
         - action: edit_me
           actors:
@@ -1257,6 +1367,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "412": {$ref: '#/components/responses/Problem412'}
         "413": {$ref: '#/components/responses/Problem413'}
@@ -1270,7 +1381,7 @@ paths:
       operationId: redeemSetup
       x-domain-binding: "Mutation::RedeemSetup | Mutation::AcceptSetup"
       summary: Redeem an unexpired setup credential
-      description: New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error.
+      description: New accounts supply a display name and password. Signed-in accounts submit only the token to accept an organisation invitation. Bootstrap requires a new account. Used, expired and unknown tokens have the same error. A request exceeding the per-source setup limit gets 429 with rate_limited and Retry-After in seconds.
       x-authorization:
         - action: redeem_setup
           actors:
@@ -1310,6 +1421,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1323,7 +1435,7 @@ paths:
       operationId: signIn
       x-domain-binding: "Mutation::SignIn"
       summary: Sign in using an account ID and password
-      description: Sign-in is rate-limited per account and per source. After a lost response, use a fresh session ID and operation ID to sign in again.
+      description: Failed verifications are limited per account and source prefix. Distributed failures trigger account-wide pacing. After a lost response, use a fresh session ID and operation ID to sign in again.
       x-authorization:
         - action: sign_in
           actors:
@@ -1356,6 +1468,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "413": {$ref: '#/components/responses/Problem413'}
         "415": {$ref: '#/components/responses/Problem415'}
@@ -1395,6 +1508,7 @@ paths:
         "403": {$ref: '#/components/responses/Problem403'}
         "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
         "409": {$ref: '#/components/responses/Problem409'}
         "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: '#/components/responses/Problem500'}
@@ -1409,9 +1523,15 @@ paths:
 
         Use scope=installation with no IDs, scope=organisation with organisationId, or scope=project with both IDs. A cursor resumes after the point it represents. With no cursor the server starts at the current checkpoint.
 
-        The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. A checkpoint may follow an empty batch.
+        The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. The server sends a ping every 30 seconds by default and closes streams that miss two pongs. A checkpoint may follow an empty batch.
 
-        An expired cursor returns 410 before upgrade or a problem frame followed by close code 4409. Revoked or expired access ends the stream with code 4403. Relist and resume from the first page watchCursor after expiry. No event contains a credential.
+        A well-formed upgrade that offers canaveral.watch.v1 and passes the Origin, Host and connection limit checks receives 101. If the server refuses access or cannot serve the stream, it sends exactly one problem frame and then closes:
+        - 4401 (unauthenticated) when there is no valid session or credential.
+        - 4403 (forbidden) when access is denied or lost. The problem frame body is byte-identical for a missing and a foreign scope.
+        - 4409 (cursor_expired) when the cursor expires. This is the only watch cursor expiry signal. Relist and resume from the first page's watchCursor.
+        - 1013 (unavailable) when the store is unavailable. Retry with backoff.
+
+        Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, exceeding the per-principal, total stream or pending authentication limit returns 429 with rate_limited and Retry-After in seconds. At the connection limit a plaintext listener attempts a rate-limited 429 response. TLS listeners and plaintext listeners with an exhausted refusal budget close excess connections without a response. A connection with incomplete headers at the header deadline is closed without a response. No event contains a credential.
       x-authorization:
         - action: watch_installation
           actors:
@@ -1432,6 +1552,7 @@ paths:
             - project_key
           scope: project
       security:
+        - {}
         - sessionCookie: []
         - sessionBearer: []
         - projectKey: []
@@ -1460,6 +1581,11 @@ paths:
           schema:
             type: string
           description: Must offer canaveral.watch.v1.
+      x-websocket-refusals:
+        "4401": unauthenticated
+        "4403": forbidden
+        "4409": cursor_expired
+        "1013": unavailable
       x-websocket-message: {$ref: '#/components/schemas/WatchMessage'}
       responses:
         "101":
@@ -1469,11 +1595,10 @@ paths:
               schema:
                 const: canaveral.watch.v1
         "400": {$ref: '#/components/responses/Problem400'}
-        "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
-        "404": {$ref: '#/components/responses/Problem404'}
         "405": {$ref: '#/components/responses/Problem405'}
-        "410": {$ref: '#/components/responses/Problem410'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "429": {$ref: '#/components/responses/Problem429'}
         "426": {$ref: '#/components/responses/Problem426'}
         "500": {$ref: '#/components/responses/Problem500'}
         "503": {$ref: '#/components/responses/Problem503'}
@@ -1621,6 +1746,18 @@ components:
                     const: 405
                   code:
                     enum: [method_not_allowed]
+    Problem408:
+      description: Request headers or body did not arrive in time. Clients may retry with the same operation ID.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status:
+                    const: 408
+                  code:
+                    enum: [request_timeout]
     Problem409:
       description: Operation or resource conflict
       content:
@@ -1632,7 +1769,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, parent_not_empty, last_owner]
+                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner]
     Problem410:
       description: Cursor expired
       content:
@@ -1706,7 +1843,7 @@ components:
                   code:
                     enum: [precondition_required]
     Problem429:
-      description: Sign-in rate or operation receipt quota exceeded
+      description: Request rate, connection limit or operation receipt quota exceeded
       content:
         application/problem+json:
           schema:
@@ -1781,9 +1918,12 @@ components:
         - origin_rejected
         - not_found
         - method_not_allowed
+        - request_timeout
         - operation_conflict
         - already_exists
+        - first_owner_setup_complete
         - parent_not_empty
+        - membership_fanout_exceeded
         - last_owner
         - cursor_expired
         - version_conflict
@@ -1840,6 +1980,12 @@ components:
       enum:
         - active
         - disabled
+    OwnerSetup:
+      type: string
+      description: Pending until the organisation's first owner redeems setup. Complete from creation if the operator takes ownership directly.
+      enum:
+        - pending
+        - complete
     KeyAction:
       type: string
       enum:
@@ -1947,7 +2093,7 @@ components:
         name: {$ref: '#/components/schemas/Name'}
         inventory: {$ref: '#/components/schemas/NodeInventory'}
     Organisation:
-      description: The operator sees only these six fields plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes.
+      description: The operator sees seven fields (id, name, state, createdAt, memberCount, projectCount and ownerSetup) plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes.
       type: object
       additionalProperties: false
       required:
@@ -1957,7 +2103,37 @@ components:
         - createdAt
         - memberCount
         - projectCount
+        - ownerSetup
       properties:
+        ownerSetup: {$ref: '#/components/schemas/OwnerSetup'}
+        id: {$ref: '#/components/schemas/Id'}
+        name: {$ref: '#/components/schemas/Name'}
+        state: {$ref: '#/components/schemas/OrganisationState'}
+        createdAt: {$ref: '#/components/schemas/Timestamp'}
+        memberCount:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        projectCount:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+    OrganisationListItem:
+      description: Organisation metadata and its current version for If-Match.
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - state
+        - createdAt
+        - memberCount
+        - projectCount
+        - ownerSetup
+        - version
+      properties:
+        ownerSetup: {$ref: '#/components/schemas/OwnerSetup'}
+        version: {$ref: '#/components/schemas/Version'}
         id: {$ref: '#/components/schemas/Id'}
         name: {$ref: '#/components/schemas/Name'}
         state: {$ref: '#/components/schemas/OrganisationState'}
@@ -1979,6 +2155,7 @@ components:
         - version
         - organisationId
         - accountId
+        - displayName
         - role
       properties:
         id: {$ref: '#/components/schemas/Id'}
@@ -1988,6 +2165,12 @@ components:
         accountId:
           anyOf:
             - {$ref: '#/components/schemas/Id'}
+            - type: "null"
+        displayName:
+          description: The account's display name, or null for a pending seat.
+          readOnly: true
+          anyOf:
+            - {$ref: '#/components/schemas/Name'}
             - type: "null"
         role: {$ref: '#/components/schemas/OrganisationRole'}
     Project:
@@ -2015,6 +2198,7 @@ components:
         - version
         - project
         - organisationMemberId
+        - displayName
         - role
       properties:
         id: {$ref: '#/components/schemas/Id'}
@@ -2022,6 +2206,10 @@ components:
         version: {$ref: '#/components/schemas/Version'}
         project: {$ref: '#/components/schemas/ProjectScope'}
         organisationMemberId: {$ref: '#/components/schemas/Id'}
+        displayName:
+          $ref: '#/components/schemas/Name'
+          readOnly: true
+          description: The linked account's display name.
         role: {$ref: '#/components/schemas/ProjectRole'}
     ProjectKey:
       type: object
@@ -2073,6 +2261,10 @@ components:
           anyOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - type: "null"
+        note:
+          $ref: '#/components/schemas/Name'
+          readOnly: true
+          description: The issuer's label, when supplied at issuance.
     Me:
       type: object
       additionalProperties: false
@@ -2233,6 +2425,24 @@ components:
         memberId: {$ref: '#/components/schemas/Id'}
         token: {$ref: '#/components/schemas/SetupToken'}
         expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        note:
+          description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
+          anyOf:
+            - {$ref: '#/components/schemas/Name'}
+            - type: "null"
+    FirstOwnerSetupPut:
+      type: object
+      additionalProperties: false
+      required: [id, token, expiresAt]
+      properties:
+        id: {$ref: '#/components/schemas/Id', description: Client-chosen ID for the new setup audit record.}
+        token: {$ref: '#/components/schemas/SetupToken'}
+        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        note:
+          description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
+          anyOf:
+            - {$ref: '#/components/schemas/Name'}
+            - type: "null"
     AccountPatch:
       type: object
       additionalProperties: false
@@ -2349,6 +2559,25 @@ components:
           anyOf:
             - {$ref: '#/components/schemas/Cursor'}
             - type: "null"
+    GrantCandidate:
+      type: object
+      additionalProperties: false
+      required: [membershipId, displayName]
+      properties:
+        membershipId: {$ref: '#/components/schemas/Id'}
+        displayName: {$ref: '#/components/schemas/Name'}
+    GrantCandidatePage:
+      type: object
+      additionalProperties: false
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/GrantCandidate'}
+        nextCursor:
+          anyOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - type: "null"
     OrganisationPage:
       type: object
       additionalProperties: false
@@ -2359,7 +2588,7 @@ components:
       properties:
         items:
           type: array
-          items: {$ref: '#/components/schemas/Organisation'}
+          items: {$ref: '#/components/schemas/OrganisationListItem'}
         nextCursor:
           anyOf:
             - {$ref: '#/components/schemas/Cursor'}
@@ -2539,7 +2768,28 @@ components:
           const: 1
         type:
           const: problem
-        problem: {$ref: '#/components/schemas/Problem'}
+        problem:
+          oneOf:
+            - allOf:
+                - {$ref: '#/components/schemas/Problem'}
+                - properties:
+                    code: {const: unauthenticated}
+                    status: {const: 401}
+            - allOf:
+                - {$ref: '#/components/schemas/Problem'}
+                - properties:
+                    code: {const: forbidden}
+                    status: {const: 403}
+            - allOf:
+                - {$ref: '#/components/schemas/Problem'}
+                - properties:
+                    code: {const: cursor_expired}
+                    status: {const: 410}
+            - allOf:
+                - {$ref: '#/components/schemas/Problem'}
+                - properties:
+                    code: {const: unavailable}
+                    status: {const: 503}
     WatchMessage:
       oneOf:
         - {$ref: '#/components/schemas/WatchUpsert'}

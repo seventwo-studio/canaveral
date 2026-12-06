@@ -20,6 +20,7 @@ docs.
 | Creation | Use PUT with a client-chosen UUID. Setup redemption uses the singleton `PUT /auth/setup`. Session creation uses an account-scoped session UUID. |
 | Edits and deletions | Send a strong, quoted version in `If-Match` on PATCH and resource DELETE. Missing is 428 and stale is 412. Sign-out revokes the current credential and takes no version. |
 | Retries | Send a client-chosen UUID in `Operation-Id` on each mutation. Keep the same ID and request on retry. |
+| Request timeout | The listener closes the connection without a response when headers do not arrive in time. Once the headers are complete, a late body or an operation that exceeds its deadline can return HTTP 408 `request_timeout`. Clients may retry the same request with the same operation ID. |
 | Time | UTC Unix seconds. A credential is expired at its expiry time. |
 | Errors | `application/problem+json`. The stable codes are in `components.schemas.ErrorCode` and the domain's `ErrorCode`. A missing resource and an inaccessible resource return the same 404 body. A 403 can describe a forbidden action on a resource the caller can see. |
 
@@ -58,11 +59,62 @@ the first page's checkpoint after loading multiple pages so changes during
 pagination can be applied. Use each event's resource version to discard older
 state already represented by a page or a later event.
 
+Every listed resource that accepts a conditional edit or deletion includes
+its version in the list item. Use that version in the quoted `If-Match` header.
+Organisation list items include `version` alongside the seven visible fields.
+The same stored version supplies the ETag and watch metadata. It advances
+only when a visible field changes, including when first-owner setup completes.
+Replacing an invitation, redeeming a later invitation, editing a member role
+or changing a project key leaves the organisation version unchanged.
+
+Organisation and project member rows include a read-only `displayName` from
+the linked account. Pending organisation seats return null. The name is
+resolved when producing the snapshot, mutation result or watch upsert. A
+receipt replays its captured result. Member writes never accept a name.
+An account rename appends member and grant upserts in the same commit using
+their normal scopes and visibility. It advances the affected member versions
+so clients can order rename events against list snapshots with the existing
+version rule. Use the upsert's version for the next conditional edit. The
+organisation metadata version and watch access revisions stay the same.
+One rename can refresh up to 4,096 member rows, the retained change count.
+The store scans projects in pages within the account's organisations and
+rejects a larger fan-out atomically with 409 `membership_fanout_exceeded`.
+
+GET /projects/{projectId}/grant-candidates requires an `organisationId` query
+parameter because project IDs are scoped to their organisation. A project
+owner or organisation owner can page through active organisation memberships.
+Each item contains only `membershipId` and `displayName`. The response has
+`items` and `nextCursor`. Grant candidates are read from the current snapshot,
+and clients refresh the list when needed. Missing projects, foreign projects
+and denied access have byte-identical 404 bodies.
+
 The watch endpoint uses subprotocol `canaveral.watch.v1`. The client chooses
 installation, organisation or project scope. The server sends JSON text
 upserts, deletes, checkpoints and problems. Upserts carry the resource's
-version, and a delete carries the next version. On expiry, list again and
-resume from a fresh checkpoint. The daemon checks access during each change
+version, and a delete carries the next version. The daemon completes a
+well-formed upgrade that offers the subprotocol and passes the Origin, Host
+and connection limit checks. It reports refusals with exactly one problem
+frame followed by a close frame. After any close frame it sends, the daemon
+frees the stream's slots at once and keeps the connection open for up to one
+second, so a peer that is still writing reads the close code instead of a
+reset.
+
+| Close code | Meaning | Client handling |
+| --- | --- | --- |
+| 4401 | No valid session or credential at upgrade. | Reauthenticate before retrying. |
+| 4403 | The requested scope is missing or foreign, or access is denied or lost. The problem frame body is byte-identical for missing and foreign scopes. | Stop the stream. |
+| 4409 | The watch cursor expired. This is the only watch cursor expiry signal. | Relist and resume from the first page's `watchCursor`. |
+| 1013 | The store is unavailable. | Retry with backoff. |
+
+Problem frames never reset client backoff. An invalid upgrade or failed
+handshake check receives an ordinary HTTP error. Before upgrading, the daemon returns HTTP 429 `rate_limited` with
+`Retry-After` in seconds if the per-principal, total stream or pending
+authentication limit is reached. At the connection limit a plaintext
+listener sends a rate-limited 429 refusal when it can write one promptly.
+A TLS listener, or a plaintext listener that has exhausted its refusal
+budget, closes an excess connection without a response. The daemon pings
+streams every 30 seconds and closes a stream after two unanswered pings by
+default. The daemon checks access during each change
 poll, including empty polls, and closes the stream when access expires or its
 relevant grant changes. Membership removal invalidates only that organisation's
 streams for that account. The installation stream and streams in other
@@ -72,7 +124,9 @@ creator's open streams running. Disable followed by re-enable invalidates old
 tenant watches even if both changes happened between polls. Stream processing checks the current authorization of each subject.
 The installation watch carries node, installation and projected organisation
 metadata. An organisation watch carries only the tenant subjects the caller
-can read. A project watch carries readable subjects in that project. Account,
+can read. The organisation upsert produced when first-owner setup completes
+goes only to installation watches. A project watch carries readable subjects
+in that project. Account,
 session and credential material never appear in change rows.
 
 The daemon seals the internal list and watch cursors into distinct opaque,
@@ -93,7 +147,7 @@ installation name and confirms whether the first-run credential remains usable.
 
 | Actor | Access |
 | --- | --- |
-| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount and projectCount**. The ETag and watch metadata also expose the organisation version. It advances only when a visible field changes, so it reveals no hidden member, project or credential updates. Pending initial-owner setup can be replaced using the member UUID chosen at organisation creation. The response is empty. |
+| Operator | Read and rename the installation and node. Create, disable and re-enable organisations. Read an organisation's **id, name, state, createdAt, memberCount, projectCount and ownerSetup**. The ETag and watch metadata also expose the organisation version. It advances only when a visible field changes, so it reveals no hidden member, project or credential updates. Replace pending first-owner setup using the organisation ID alone. |
 | Organisation owner | Read organisation metadata, manage organisation members, read setup audit and manage project lifecycle. Project membership grants project-level authority separately. The project creator becomes its first project owner. |
 | Project owner | Read and use the project and manage its project members and keys. |
 | Project member | Read and use the project. |
@@ -116,7 +170,15 @@ Counts include pending member seats and live projects.
 
 A new person redeems a setup credential with their display name and password.
 A signed-in person submits just the invitation token and joins under their
-existing account. Both forms use PUT /auth/setup. Bootstrap always creates an
+existing account. Both forms use PUT /auth/setup. The daemon applies a
+per-source limit and returns HTTP 429 `rate_limited` with `Retry-After` in
+seconds when that limit is reached. For new accounts, the daemon checks the
+credential with the internal `CheckSetup` query before scheduling password
+hashing. The query returns `SetupUsable` without consuming the credential or
+returning credential metadata. Unknown, used and expired credentials all
+return `invalid_credentials`. Apply checks usability again at redemption.
+`LocalInstallationStatus` serves the local bootstrap status command and
+returns the installation name and first-run credential status. Bootstrap always creates an
 operator account. An operator creating an organisation can omit setup to take
 its first ownership grant directly. Everyone else joins through an invitation,
 without an installation-wide account lookup. The owning organisation sees who
@@ -128,6 +190,22 @@ deletion removes that ownership grant in the same transaction. An active last
 organisation owner cannot be removed or demoted while the replacement is still
 pending. Organisations are disabled through PATCH. Tombstones reserve deleted
 resource IDs within their parent scope.
+
+When reissuing setup for a pending seat, the issuer can supply an optional
+`note` label. The setup audit keeps it with that issuance and exposes it
+only to callers who can read the audit. It follows `Name` validation and
+rejects Canaveral credential prefixes. Omit the label or send null to leave
+the audit item without a note.
+
+`ownerSetup` is `pending` until the first owner redeems, then `complete`.
+When the operator takes ownership directly, it starts as `complete`.
+An operator replaces lost or expired first-owner setup with
+`PUT /organisations/{organisationId}/first-owner-setup`. Supply a new audit
+record ID, token and expiry with the usual operation ID. The response is 204
+and the previous credential stops working. A new replacement operation after
+completion returns 409 `first_owner_setup_complete`. Authorised replays still
+return the recorded result. Organisation owners replace their members' pending
+credentials through `PUT /organisations/{organisationId}/setup-credentials/{setupId}`.
 
 The API isolates organisations from each other and from the operator role.
 Someone with root on the node can access its state and bypass that isolation.
@@ -148,9 +226,13 @@ mutations and WebSocket upgrades. Require it for cookie authentication and
 reject a supplied foreign Origin even when a bearer or project key is used.
 Keep tokens, passwords and verifiers out of access logs and problem responses.
 Setup credentials last at most 24 hours. Sessions last at most 12 hours.
-The daemon allows at most five sign-in attempts per account and 30 per source
-in a minute, returns 429 with `Retry-After` on exhaustion, and checks a dummy
-Argon2id hash for an unknown account.
+Sign-in allows up to 30 attempts per minute per source prefix (IPv4 /24 or
+IPv6 /64) and up to five failed verifications per account and prefix in that
+window. Successful password verifications do not consume the failure budget.
+After 50 failures for one account across prefixes in a minute, the daemon
+paces that account's verifications at one every 1.2 seconds. It returns 429
+with `Retry-After` when a source or account-and-prefix budget is exhausted and
+checks a dummy Argon2id hash for an unknown account.
 
 The login ID is the account's UUID. Setup derives it from the SHA-256 digest
 of the full setup token, then hashes that digest prefixed with the UTF-8 bytes
@@ -218,4 +300,7 @@ installer are separate implementation slices. This contract does not establish
 a native installation or a working network service. Project secrets and their
 encryption key, OpenID Connect, broader invitations, durable watch replay,
 break-glass, clustering and compaction, MCP, automatic updates and Windows
-hosting are deferred.
+hosting are deferred. Until there is an account-scoped watch for a person's
+membership changes, clients poll GET /me. Until installation health is an API
+resource, clients derive it from node reports and apply a staleness rule to
+`reportedAt` before using a report as evidence of current health.

@@ -180,6 +180,14 @@ route!(
     [IssueSetup]
 );
 route!(
+    ISSUE_FIRST_OWNER_SETUP,
+    "PUT",
+    "/organisations/{organisationId}/first-owner-setup",
+    "issueFirstOwnerSetup",
+    "Mutation::IssueFirstOwnerSetup",
+    [IssueFirstOwnerSetup]
+);
+route!(
     LIST_PROJECTS,
     "GET",
     "/organisations/{organisationId}/projects",
@@ -291,6 +299,14 @@ route!(
     "Mutation::Delete(ProjectKeys)",
     [ManageProjectKeys]
 );
+route!(
+    LIST_GRANT_CANDIDATES,
+    "GET",
+    "/projects/{projectId}/grant-candidates",
+    "listGrantCandidates",
+    "QueryKind::GrantCandidates",
+    [ReadGrantCandidates]
+);
 route!(GET_ME, "GET", "/me", "getMe", "QueryKind::Me", [ReadMe]);
 route!(
     EDIT_ME,
@@ -341,6 +357,7 @@ route!(
     [ReadInstallationDiagnostics]
 );
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
@@ -359,6 +376,7 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     LIST_SETUP_AUDIT,
     GET_SETUP_AUDIT,
     ISSUE_SETUP_CREDENTIAL,
+    ISSUE_FIRST_OWNER_SETUP,
     LIST_PROJECTS,
     GET_PROJECT,
     CREATE_PROJECT,

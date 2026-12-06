@@ -65,6 +65,13 @@ pub enum OrganisationState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum OwnerSetup {
+    Pending,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HostPlatform {
     Macos,
     Linux,
@@ -144,6 +151,7 @@ pub struct Organisation {
     pub version: Version,
     pub member_count: u64,
     pub project_count: u64,
+    pub owner_setup: OwnerSetup,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -155,6 +163,7 @@ pub struct OrganisationProjection {
     pub created_at: Timestamp,
     pub member_count: u64,
     pub project_count: u64,
+    pub owner_setup: OwnerSetup,
 }
 
 impl From<Organisation> for OrganisationProjection {
@@ -166,6 +175,7 @@ impl From<Organisation> for OrganisationProjection {
             created_at: org.created_at,
             member_count: org.member_count,
             project_count: org.project_count,
+            owner_setup: org.owner_setup,
         }
     }
 }
@@ -176,6 +186,9 @@ pub struct OrganisationMember {
     pub id: Uuid,
     pub organisation_id: Uuid,
     pub account_id: Option<Uuid>,
+    /// Filled on views, outcomes and watch upserts. Absent in member records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub role: OrganisationRole,
     pub created_at: Timestamp,
     pub version: Version,
@@ -197,6 +210,9 @@ pub struct ProjectMember {
     pub id: Uuid,
     pub project: ProjectScope,
     pub organisation_member_id: Uuid,
+    /// Filled on views, outcomes and watch upserts. Absent in grant records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub role: ProjectRole,
     pub created_at: Timestamp,
     pub version: Version,
@@ -224,6 +240,8 @@ pub struct SetupAudit {
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
     pub redeemed_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub version: Version,
 }
 
@@ -362,6 +380,14 @@ pub enum Mutation {
         organisation_id: Uuid,
         member_id: Uuid,
         setup: SetupGrant,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    IssueFirstOwnerSetup {
+        organisation_id: Uuid,
+        setup: SetupGrant,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     CreateProject {
         project: ProjectScope,
@@ -475,9 +501,12 @@ errors! {
     OriginRejected => ("origin_rejected", 403, "Origin rejected"),
     NotFound => ("not_found", 404, "Not found"),
     MethodNotAllowed => ("method_not_allowed", 405, "Method not allowed"),
+    RequestTimeout => ("request_timeout", 408, "Request timeout"),
     OperationConflict => ("operation_conflict", 409, "Operation ID already used for different intent"),
     AlreadyExists => ("already_exists", 409, "Resource already exists"),
+    FirstOwnerSetupComplete => ("first_owner_setup_complete", 409, "First owner setup is complete"),
     ParentNotEmpty => ("parent_not_empty", 409, "Parent has remaining children"),
+    MembershipFanoutExceeded => ("membership_fanout_exceeded", 409, "Too many member rows to rename in one operation"),
     LastOwner => ("last_owner", 409, "At least one owner is required"),
     CursorExpired => ("cursor_expired", 410, "Cursor expired"),
     VersionConflict => ("version_conflict", 412, "Resource version changed"),
@@ -486,7 +515,7 @@ errors! {
     UpgradeRequired => ("upgrade_required", 426, "WebSocket upgrade required"),
     PreconditionRequired => ("precondition_required", 428, "If-Match required"),
     ReceiptQuotaExceeded => ("receipt_quota_exceeded", 429, "Operation receipt quota reached"),
-    RateLimited => ("rate_limited", 429, "Too many sign-in attempts"),
+    RateLimited => ("rate_limited", 429, "Too many requests"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

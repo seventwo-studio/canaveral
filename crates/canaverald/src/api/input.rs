@@ -56,7 +56,14 @@ input!(OrgMemberPut {
 input!(SetupPut {
     member_id: Uuid,
     token: String,
-    expires_at: u64
+    expires_at: u64,
+    note: Option<String>
+});
+input!(FirstOwnerSetupPut {
+    id: Uuid,
+    token: String,
+    expires_at: u64,
+    note: Option<String>
 });
 input!(ProjectPut {
     name: String,
@@ -86,7 +93,16 @@ pub(super) async fn redeem<S: Store>(
     state: &State<S>,
     req: Request,
     actor: Actor,
+    source: std::net::IpAddr,
 ) -> ApiResult<(Actor, Mutation)> {
+    if !state
+        .rate
+        .lock()
+        .map_err(|_| ErrorCode::Internal)?
+        .setup(source, std::time::Instant::now())
+    {
+        return Err(ErrorCode::RateLimited.into());
+    }
     let input = body(req).await?;
     let Redeem {
         token,
@@ -105,7 +121,14 @@ pub(super) async fn redeem<S: Store>(
         return Err(ErrorCode::InvalidRequest.into());
     }
     let display_name = name(display_name)?;
-    let permit = Arc::clone(&state.password_slots)
+    let setup_actor = Actor::Setup(verifier);
+    if !matches!(
+        state.read(setup_actor, QueryKind::CheckSetup).await?.value,
+        View::SetupUsable
+    ) {
+        return Err(ErrorCode::Internal.into());
+    }
+    let permit = Arc::clone(&state.setup_slots)
         .try_acquire_owned()
         .map_err(|_| ErrorCode::Unavailable)?;
     let password = tokio::task::spawn_blocking(move || {
@@ -116,7 +139,7 @@ pub(super) async fn redeem<S: Store>(
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
     Ok((
-        Actor::Setup(verifier),
+        setup_actor,
         Mutation::RedeemSetup {
             account_id: verifier.setup_account_id(),
             display_name,
@@ -205,7 +228,11 @@ pub(super) async fn mutation(
                 member_id,
                 token,
                 expires_at,
+                note,
             } = body(request).await?;
+            if let Some(note) = note.as_deref() {
+                validate_setup_note(note)?;
+            }
             let setup = Grant {
                 id: required(ids.setup_id)?,
                 token,
@@ -216,6 +243,28 @@ pub(super) async fn mutation(
                 organisation_id: ids.organisation()?,
                 member_id,
                 setup,
+                note,
+            }
+        }
+        (FirstOwnerSetup, &Method::PUT) => {
+            let FirstOwnerSetupPut {
+                id,
+                token,
+                expires_at,
+                note,
+            } = body(request).await?;
+            if let Some(note) = note.as_deref() {
+                validate_setup_note(note)?;
+            }
+            Mutation::IssueFirstOwnerSetup {
+                organisation_id: ids.organisation()?,
+                setup: Grant {
+                    id,
+                    token,
+                    expires_at,
+                }
+                .prepare()?,
+                note,
             }
         }
         (Project, &Method::PUT) => {

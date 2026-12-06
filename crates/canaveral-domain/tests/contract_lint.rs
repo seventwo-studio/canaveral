@@ -1,6 +1,6 @@
 use canaveral_domain::{
     authorise, Action, ErrorCode, Organisation, OrganisationProjection, OrganisationRole,
-    OrganisationState, Principal, ProjectRole, Visibility, HTTP_ROUTES,
+    OrganisationState, OwnerSetup, Principal, ProjectRole, Visibility, HTTP_ROUTES,
     OPERATOR_ORGANISATION_FIELDS,
 };
 use serde::Deserialize;
@@ -27,7 +27,6 @@ fn session(organisation: Option<OrganisationRole>, project: Option<ProjectRole>)
         operator: false,
         organisation,
         project,
-        pending_first_owner: false,
     }
 }
 
@@ -40,16 +39,6 @@ fn actors() -> Vec<Actor> {
                 operator: true,
                 organisation: None,
                 project: None,
-                pending_first_owner: false,
-            },
-        ),
-        (
-            "operator_pending_first_owner",
-            Principal::Session {
-                operator: true,
-                organisation: None,
-                project: None,
-                pending_first_owner: true,
             },
         ),
         (
@@ -187,17 +176,34 @@ fn contract_lint() {
                 "{id}"
             );
             let responses = operation["responses"].as_object().unwrap();
+            if matches!(id, "redeemSetup" | "watchResources") {
+                assert_eq!(
+                    responses["429"]["$ref"],
+                    "#/components/responses/Problem429"
+                );
+                assert_eq!(
+                    contract["components"]["responses"]["Problem429"]["headers"]["Retry-After"]
+                        ["schema"]["type"],
+                    "integer"
+                );
+            }
             assert!(
                 responses
                     .keys()
                     .any(|status| status.starts_with('2') || status == "101"),
                 "{id}"
             );
-            let required_statuses: &[&str] = if route.binding.starts_with("NodeLocal::") {
+            let required_statuses: &[&str] = if id == "watchResources" {
+                assert!(!responses.contains_key("401"));
+                assert!(!responses.contains_key("404"));
+                assert!(!responses.contains_key("410"));
+                &["400", "403", "426", "429", "500", "503"]
+            } else if route.binding.starts_with("NodeLocal::") || id == "listGrantCandidates" {
                 &["400", "404", "500", "503"]
             } else {
                 &["400", "401", "403", "404", "500", "503"]
             };
+            assert!(responses.contains_key("408"), "{id} missing 408");
             for &status in required_statuses {
                 assert!(responses.contains_key(status), "{id} missing {status}");
             }
@@ -245,13 +251,7 @@ fn contract_lint() {
                     "{id}"
                 );
                 for actor in &actors {
-                    // In this fixture, the second operator is also allowed wherever the
-                    // ordinary operator is allowed. Only setup issuance separates them.
-                    let expected = rule.actors.iter().any(|allowed| {
-                        allowed == actor.name
-                            || (allowed == "operator"
-                                && actor.name == "operator_pending_first_owner")
-                    });
+                    let expected = rule.actors.iter().any(|allowed| allowed == actor.name);
                     let visibility = if rule.scope != "visible"
                         && matches!(
                             actor.name,
@@ -304,6 +304,7 @@ fn contract_lint() {
         version: 3,
         member_count: 7,
         project_count: 2,
+        owner_setup: OwnerSetup::Pending,
     }))
     .unwrap();
     assert_eq!(
@@ -434,7 +435,7 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                     }),
                 pattern => panic!("unsupported pattern {pattern}"),
             },
-            "description" => true,
+            "description" | "readOnly" => true,
             other => panic!("unsupported schema keyword {other}"),
         };
         if !passed {
@@ -448,7 +449,7 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
 fn resource_event_and_problem_samples_match_the_contract() {
     use canaveral_domain::{
         Applied, Change, ChangeRecord, Collection, Cursor, Me, Object, Outcome, Problem, Resource,
-        Subject, WatchMessage,
+        Subject, WatchMessage, WatchRefusal,
     };
     let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
     let golden: Value = serde_json::from_str(include_str!("command_v1.json")).unwrap();
@@ -457,11 +458,25 @@ fn resource_event_and_problem_samples_match_the_contract() {
     let object = |collection, id| Subject::Object(Object { collection, id });
     let cursor = "sealed-fixture".to_owned();
     for outcome in golden["outcomes"].as_array().unwrap() {
-        let Outcome::V1(Applied::Resource(resource)) =
+        let Outcome::V1(Applied::Resource(mut resource)) =
             serde_json::from_value(outcome.clone()).unwrap()
         else {
             continue;
         };
+        match &mut resource {
+            Resource::OrganisationMember(member) => {
+                member.display_name = Some("Test account".into());
+                let mut pending = member.clone();
+                pending.account_id = None;
+                pending.display_name = None;
+                let body = Resource::OrganisationMember(pending).api_body().unwrap();
+                assert!(body["displayName"].is_null());
+                assert!(conforms(&root, &schemas["OrganisationMember"], &body));
+            }
+            Resource::ProjectMember(member) => member.display_name = Some("Test account".into()),
+            Resource::SetupAudit(audit) => audit.note = Some("For a new member".into()),
+            _ => {}
+        }
         let (schema, subject) = match &resource {
             Resource::Installation(_) => ("Installation", Subject::Installation),
             Resource::Node(value) => ("Node", object(Collection::Nodes, value.id)),
@@ -529,6 +544,33 @@ fn resource_event_and_problem_samples_match_the_contract() {
         seen.insert(schema);
         let body = resource.api_body().unwrap();
         assert!(conforms(&root, &schemas[schema], &body), "{schema}: {body}");
+        if matches!(schema, "OrganisationMember" | "ProjectMember") {
+            assert_eq!(
+                schemas[schema]["properties"]["displayName"]["readOnly"],
+                true
+            );
+            assert_eq!(body["displayName"], "Test account");
+            let mut unnamed = body.clone();
+            unnamed.as_object_mut().unwrap().remove("displayName");
+            assert!(!conforms(&root, &schemas[schema], &unnamed));
+            for suffix in ["Put", "Patch"] {
+                assert!(
+                    schemas[format!("{schema}{suffix}")]["properties"]["displayName"].is_null()
+                );
+            }
+        }
+        let list = resource.api_list_body().unwrap();
+        let list_schema = match schema {
+            "Organisation" => Some("OrganisationListItem"),
+            "Node" | "OrganisationMember" | "Project" | "ProjectMember" | "ProjectKey" => {
+                Some(schema)
+            }
+            _ => None,
+        };
+        if let Some(schema) = list_schema {
+            assert!(conforms(&root, &schemas[schema], &list), "{schema}: {list}");
+            assert_eq!(list["version"], resource.version());
+        }
         let record = ChangeRecord {
             cursor: Cursor(1),
             subject,
@@ -585,11 +627,28 @@ fn resource_event_and_problem_samples_match_the_contract() {
         let response = &root["components"]["responses"][format!("Problem{}", code.status())]
             ["content"]["application/problem+json"]["schema"];
         assert!(conforms(&root, response, &value), "{}", code.code());
-        let frame = serde_json::to_value(WatchMessage::problem(*code)).unwrap();
+    }
+    let refusals = &root["paths"]["/watch"]["get"]["x-websocket-refusals"];
+    assert_eq!(refusals.as_object().unwrap().len(), 4);
+    for refusal in [
+        WatchRefusal::Unauthenticated,
+        WatchRefusal::NoAccess,
+        WatchRefusal::CursorExpired,
+        WatchRefusal::StoreUnavailable,
+    ] {
+        let code = refusal.error_code();
+        assert_eq!(refusals[refusal.close_code().to_string()], code.code());
+        let frame = serde_json::to_value(WatchMessage::problem(refusal)).unwrap();
         assert!(
             conforms(&root, &schemas["WatchMessage"], &frame),
             "{}",
             code.code()
         );
     }
+    let candidate = canaveral_domain::GrantCandidate {
+        membership_id: Uuid::nil(),
+        display_name: "Test account".to_owned(),
+    };
+    let body = serde_json::json!({"items": [candidate], "nextCursor": null});
+    assert!(conforms(&root, &schemas["GrantCandidatePage"], &body));
 }

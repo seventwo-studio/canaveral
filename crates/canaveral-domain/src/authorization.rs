@@ -16,7 +16,6 @@ pub enum Principal {
         operator: bool,
         organisation: Option<OrganisationRole>,
         project: Option<ProjectRole>,
-        pending_first_owner: bool,
     },
     ProjectKey {
         in_project: bool,
@@ -45,12 +44,14 @@ pub enum Action {
     ManageOrganisationMembers,
     ReadSetupAudit,
     IssueSetup,
+    IssueFirstOwnerSetup,
     ListProjects,
     ReadProject,
     UseProject,
     ManageProjects,
     ReadProjectMembers,
     ManageProjectMembers,
+    ReadGrantCandidates,
     ReadProjectKeys,
     ManageProjectKeys,
     WatchInstallation,
@@ -74,6 +75,7 @@ pub const OPERATOR_ORGANISATION_FIELDS: &[&str] = &[
     "createdAt",
     "memberCount",
     "projectCount",
+    "ownerSetup",
 ];
 
 pub fn authorise(
@@ -83,6 +85,20 @@ pub fn authorise(
 ) -> Result<(), ErrorCode> {
     use Action::*;
     use Principal::*;
+
+    if action == ReadGrantCandidates {
+        return match principal {
+            Session {
+                organisation: Some(OrganisationRole::Owner),
+                ..
+            }
+            | Session {
+                project: Some(ProjectRole::Owner),
+                ..
+            } => Ok(()),
+            _ => Err(ErrorCode::NotFound),
+        };
+    }
 
     if action == ReadInstallationDiagnostics {
         return if matches!(principal, Session { operator: true, .. }) {
@@ -100,19 +116,13 @@ pub fn authorise(
         (Anonymous | RevokedSession | Setup { .. } | Node, _) => {
             return Err(ErrorCode::Unauthenticated)
         }
+        (Session { operator: true, .. }, IssueFirstOwnerSetup) => true,
+        (_, IssueFirstOwnerSetup) => return Err(ErrorCode::NotFound),
         (Session { .. }, ReadMe | EditMe | SignOut | ListOrganisations) => true,
         (
             Session { operator: true, .. },
             ReadInstallation | EditInstallation | ReadNode | EditNode | ReadOrganisation
             | CreateOrganisation | EditOrganisation | WatchInstallation,
-        ) => true,
-        (
-            Session {
-                operator: true,
-                pending_first_owner: true,
-                ..
-            },
-            IssueSetup,
         ) => true,
         (
             Session {

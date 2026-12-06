@@ -221,6 +221,32 @@ async fn restart_after_commit() {
 }
 
 #[tokio::test]
+async fn shutdown_releases_duplicated_lock() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    // dup retains the same flock owner as a descriptor inherited across fork.
+    let inherited = store
+        .database
+        .run(|handle| Ok(handle.duplicate_lock().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::InUse)
+    );
+    store.shutdown().await.unwrap();
+
+    let reopened = open(&path).await;
+    drop(inherited);
+    assert_eq!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::InUse)
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn duplicate_command() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
@@ -311,12 +337,15 @@ async fn foreign_or_newer_store_refused() {
     let db = Connection::open(&path).unwrap();
     db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
         .unwrap();
-    db.execute("UPDATE identity SET raft_format = 99", [])
+    db.execute("UPDATE identity SET raft_format = 1", [])
         .unwrap();
     drop(db);
     assert!(matches!(
         SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat { found: 99, .. })
+        Some(OpenError::UnsupportedRaftFormat {
+            found: 1,
+            supported: 2
+        })
     ));
 
     let unrelated = directory.path().join("other.db");

@@ -24,8 +24,11 @@ user-only file and prints the session metadata. Use `--session-file` for
 separate sign-ins, such as an operator and a tenant owner. To join under an
 existing account, sign in and use `setup --accept` with the invitation token.
 Use `org create --self-owner` to take the initial ownership grant directly.
-A session file
-belongs to the exact API origin that issued it.
+As an operator, use `org replace-setup <organisation-id>` while `ownerSetup`
+is `pending`. The command invalidates the previous credential and prints
+the new one once in `setupCredential`. As an organisation owner, pass the
+pending member ID as the second argument to replace that member's setup.
+A session file belongs to the exact API origin that issued it.
 
 `org` manages organisations and pending first-owner setup. `member
 --organisation UUID` manages organisation members and lists setup audit
@@ -65,6 +68,12 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 | `host` | `--host true\|false` | `HOST` |
 | `installation_name` | `--installation-name` | `INSTALLATION_NAME` |
 | `node_name` | `--node-name` | `NODE_NAME` |
+| `max_connections` | `--max-connections` | `MAX_CONNECTIONS` |
+| `max_connections_per_prefix` | `--max-connections-per-prefix` | `MAX_CONNECTIONS_PER_PREFIX` |
+| `max_watch_streams` | `--max-watch-streams` | `MAX_WATCH_STREAMS` |
+| `max_watches_per_principal` | `--max-watches-per-principal` | `MAX_WATCHES_PER_PRINCIPAL` |
+| `watch_ping_seconds` | `--watch-ping-seconds` | `WATCH_PING_SECONDS` |
+| `watch_missed_pongs` | `--watch-missed-pongs` | `WATCH_MISSED_PONGS` |
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
@@ -79,10 +88,55 @@ uses an explicit PEM trust anchor from `--ca-cert` or
 origin without the `/api/v1` path. To reach a loopback listener remotely, use
 an SSH port forward.
 
-Point `--dashboard` at a trusted directory of built dashboard files. HTML
-navigation to an extensionless path can fall back to `index.html`. Existing
-static files use conditional HTTP caching. The `/api` namespace is reserved
-for API responses.
+The defaults allow up to 512 concurrent connections, 64 per IPv4 /24 or
+IPv6 /64 (loopback is exempt from the prefix limit), 128 authenticated
+watch streams and eight streams per account or project key. Configure the
+stream limits within the connection limit. Excess watch attempts get 429
+with `Retry-After`. A separate budget covers pending authentication and
+refusals. The daemon pings streams every 30 seconds and closes them after
+two unanswered pings by default. The HTTP listener caps headers at 64
+fields and a 16 KiB read buffer and closes connections with incomplete headers
+after ten seconds. API request bodies are limited to 16 KiB and five seconds.
+An API request has a 15-second deadline. A 408 after a mutation was
+submitted can leave its result uncertain. To retry a replayable mutation,
+send the same intent and operation ID.
+
+Sign-in and setup each admit 30 attempts per minute per source prefix.
+Sign-in permits five failed verifications per account and source prefix
+per minute. After 50 failed verifications across prefixes, the daemon
+paces subsequent verifications for that account at one every 1.2 seconds.
+Setup checks the credential before using its separate password hashing pool.
+
+## Dashboard and installer builds
+
+Build the dashboard first, then embed its files in the release binary.
+
+```sh
+cargo build -p canaverald --release --locked --features embedded-dashboard
+```
+
+The feature is off by default. When enabled it reads `dashboard/foundation/dist`
+from the repository root, or the directory named by `CANAVERAL_DASHBOARD_DIST`.
+Relative values are resolved from this crate. The build requires `index.html`
+and precompresses text with gzip when that saves space. The daemon needs
+only the resulting binary. `canaverald --version --verbose` reports the
+embedded dashboard's SHA-256 digest when available.
+
+Point `serve --dashboard DIR` at a trusted build directory to override the
+embedded files. With neither source the daemon serves a small page linking
+to the API. Extensionless navigation with `Accept: text/html` can fall back
+to `index.html`. HTML is revalidated and fingerprinted assets are cached
+as immutable. The API namespace uses `no-store`. The dashboard CSP permits
+scripts, fonts, images and connections from its configured origin,
+including the WebSocket. It permits inline style elements for the dashboard's
+dialog scroll locking and disallows inline style attributes.
+
+The integration build with the `installer` feature exposes
+`install [--allow-state-format-change]` and
+`uninstall [--purge | --purge-all-state-without-confirmation]`.
+Uninstall keeps state by default. `--purge` prompts for the installation
+name. Installation reports the location of the protected setup credential
+file when one is pending.
 
 ## Paths
 
@@ -97,14 +151,28 @@ for API responses.
 
 Linux uses `~/.config` and `~/.local/state` when the corresponding XDG
 variables are unset. When `XDG_RUNTIME_DIR` is unset, it uses `runtime` in the
-foreground state directory. The CLI always defaults to `session.json` in the
-foreground state directory. First start prints the path to a mode-0600 setup
-file in the runtime directory on foreground runs. In system mode the
-installer can locate it at `operator-setup.token` in the state directory.
-The daemon creates that file with mode 0600 before committing the bootstrap
-verifier, leaves stdout free of setup notices, and removes the file once
-the credential is redeemed or expires. Each installation gets one initial
-credential. Later starts reuse the persisted identity and state.
+selected foreground state directory, including when `--state-dir` overrides
+the default. The CLI always defaults to `session.json` in the foreground
+state directory.
+
+The daemon creates the owner-only `store/` subdirectory of the state
+directory for `state.sqlite3`, its lock and its sidecars. Keep credentials,
+TLS files and runtime files outside `store/`. The installer continues to
+create the state directory and pass it as `--state-dir`. Development state
+with a flat `state.sqlite3` layout is refused. Use a new `--state-dir` for a
+fresh installation or the earlier daemon to reopen the old state. An
+`identity.json` without its matching store is a fatal startup error.
+
+The first startup writes `operator-setup.token` in the state directory
+with mode 0600 before committing the bootstrap verifier. A foreground
+daemon prints the file path on first startup. In system mode the installer
+reports that path. The file stays in persistent state across restarts and
+is removed durably once the credential is redeemed or expires. The state
+owner can explicitly read a pending credential with `setup-credential`.
+Pass `--state-dir` when the daemon uses a custom directory.
+
+`canaverald --state-format-version` prints the state's format version
+without accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or

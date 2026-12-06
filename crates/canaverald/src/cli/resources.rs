@@ -60,7 +60,8 @@ pub(super) enum Org {
     },
     ReplaceSetup {
         id: Uuid,
-        member: Uuid,
+        /// Target a pending member as an organisation owner.
+        member: Option<Uuid>,
     },
 }
 
@@ -113,13 +114,19 @@ impl Org {
             Self::ReplaceSetup { id, member } => {
                 let setup_id = Uuid::new_v4();
                 let setup = token(CredentialKind::Setup)?;
-                api.put(
-                    &format!("{base}/{id}/setup-credentials/{setup_id}"),
-                    json!({
-                        "memberId": member, "token": setup, "expiresAt": expires_at(),
-                    }),
-                )
-                .await?;
+                let expires_at = expires_at();
+                let (path, body) = if let Some(member) = member {
+                    (
+                        format!("{base}/{id}/setup-credentials/{setup_id}"),
+                        json!({"memberId": member, "token": setup, "expiresAt": expires_at}),
+                    )
+                } else {
+                    (
+                        format!("{base}/{id}/first-owner-setup"),
+                        json!({"id": setup_id, "token": setup, "expiresAt": expires_at}),
+                    )
+                };
+                api.put(&path, body).await?;
                 Ok(json!({"id": setup_id, "setupCredential": setup}))
             }
         }
