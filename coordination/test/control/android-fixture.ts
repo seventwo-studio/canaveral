@@ -269,7 +269,10 @@ export function transport(paths: { sdk: string; registry: string; events: string
     leases: fixture.leases ?? nativeLeaseSupervisor,
   };
 }
+type CleanupRecord = 'baseline-clone.json' | 'lease-stopped.json';
+
 export interface HarnessOptions {
+  captureCleanup?: readonly CleanupRecord[];
   screenshot?: Buffer;
   guest?: "isolated" | "leaky" | "debuggable"; leases?: LeaseSupervisorTransport;
   /** Host capacity beyond the emulators, for recording and upload reservations. */
@@ -303,6 +306,7 @@ export interface Harness {
   application(resources?: { cpu: number; memoryMiB: number; diskGiB: number }, templates?: RecordValue[]): Promise<string>;
   media: Media;
   storage(machineId: string): string;
+  cleanupRecord(machineId: string, file: CleanupRecord): any;
   reserved(): Promise<RecordValue>;
 }
 export async function harness(t: TestContext, capacity = 1, options: HarnessOptions = {}): Promise<Harness> {
@@ -323,8 +327,25 @@ export async function harness(t: TestContext, capacity = 1, options: HarnessOpti
     pollIntervalSeconds: .25, concurrency: 4, videoEncoder: ENCODER,
     leaseClockHelper: helper, leaseSupervisor: helper, leaseProtocol: 1, leaseImages: [image, ...(options.templates ?? [])].map(entry => ({ id: entry.id, revision: entry.revision, arch, runtime: "android" })),
     ...(options.warmPool ? { leaseWarmPool: options.warmPool } : {}) };
+  const cleanupRecords = new Map<string, unknown>();
+  class FixtureProvider extends AndroidProvider {
+    override async removeOwnedStorage(...args: Parameters<AndroidProvider["removeOwnedStorage"]>): Promise<RecordValue> {
+      // The runner has obtained stop or preboot proof before requesting removal.
+      // Capture the real records at this boundary, before owned storage disappears.
+      const machineId = String(args[0].id);
+      for (const file of options.captureCleanup ?? []) {
+        const key = join(machineId, file);
+        try {
+          cleanupRecords.set(key, JSON.parse(readFileSync(join(paths.devices, key), "utf8")));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      return super.removeOwnedStorage(...args);
+    }
+  }
   const launch = async () => {
-    runner = new HostRunner({ ...config, pressure: { enabled: false } }, { providerFactory: (settings, state) => new AndroidProvider({ ...settings, transport: transport(paths, counters, options, media) }, state),
+    runner = new HostRunner({ ...config, pressure: { enabled: false } }, { providerFactory: (settings, state) => new FixtureProvider({ ...settings, transport: transport(paths, counters, options, media) }, state),
       ...(options.liveEpochSeconds === undefined ? {} : { liveEpochSeconds: options.liveEpochSeconds }) });
     await runner.start();
   };
@@ -366,6 +387,7 @@ export async function harness(t: TestContext, capacity = 1, options: HarnessOpti
       assert.equal(created.status, 200, JSON.stringify(created.body)); return created.body.credential as string;
     },
     storage: (machineId: string) => join(root, "devices", machineId),
+    cleanupRecord: (machineId, file) => cleanupRecords.get(join(machineId, file)),
     async reserved() { const hosts = (await api("GET", "/v1/hosts")).body.hosts as RecordValue[]; return hosts[0]!.reserved as RecordValue; },
   };
 }
