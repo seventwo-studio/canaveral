@@ -96,6 +96,8 @@ fn join_string_matches_shared_wire_golden() {
     struct Fixture {
         offer: Offer,
         encoded: String,
+        #[serde(default, rename = "invalidEndpoints")]
+        invalid_endpoints: Vec<String>,
     }
 
     let fixture: Fixture =
@@ -105,6 +107,18 @@ fn join_string_matches_shared_wire_golden() {
         Offer::decode(&fixture.encoded).unwrap().encode().unwrap(),
         fixture.encoded
     );
+    for endpoint in fixture.invalid_endpoints {
+        let mut offer = serde_json::to_value(&fixture.offer).unwrap();
+        offer["endpoints"] = serde_json::json!([endpoint]);
+        let encoded = format!(
+            "cnv1.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&offer).unwrap())
+        );
+        assert!(
+            Offer::decode(&encoded).is_err(),
+            "accepted invalid endpoint {endpoint:?}"
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

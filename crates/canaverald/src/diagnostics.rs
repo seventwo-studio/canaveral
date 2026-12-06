@@ -1,4 +1,5 @@
-use crate::{api::State, ApiResult};
+use crate::{api::State, ApiError, ApiResult, ControlMembershipRequest, MembershipRefusal};
+use axum::http::HeaderValue;
 use axum::{
     response::{IntoResponse, Response},
     Json,
@@ -8,14 +9,29 @@ use canaveral_domain::{
     Principal, QueryKind, StorageResult, Store, View, Visibility,
 };
 use canaveral_store::{
-    replication::{LogPosition, MembershipChange, Revision},
+    replication::{LogPosition, MembershipChange, PromotionBlocker, Revision},
     SqliteStore, StoreHealth,
 };
 use serde::Serialize;
-use std::{future::Future, pin::Pin, time::Instant};
+use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 type Probe<S, T> = for<'a> fn(&'a S) -> Pin<Box<dyn Future<Output = StorageResult<T>> + Send + 'a>>;
+type Membership<S> = Arc<
+    dyn for<'a> Fn(
+            &'a S,
+            Uuid,
+            ControlMembershipRequest,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<serde_json::Value, MembershipRefusal>> + Send + 'a>,
+        > + Send
+        + Sync,
+>;
+type ControlProtection<S> =
+    for<'a> fn(
+        &'a S,
+        canaveral_domain::NodeActor,
+    ) -> Pin<Box<dyn Future<Output = StorageResult<bool>> + Send + 'a>>;
 
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
@@ -25,6 +41,8 @@ pub struct Diagnostics<S> {
     pub health: Probe<S, StoreHealth>,
     pub join_material: Option<Probe<S, JoinMaterial>>,
     pub control_set: Option<Probe<S, ControlSetReport>>,
+    pub membership: Option<Membership<S>>,
+    pub protects_control: Option<ControlProtection<S>>,
 }
 
 impl Diagnostics<SqliteStore> {
@@ -36,12 +54,36 @@ impl Diagnostics<SqliteStore> {
             health: |store| Box::pin(store.health()),
             join_material: None,
             control_set: None,
+            membership: None,
+            protects_control: None,
         }
     }
 
-    pub fn with_replication(mut self) -> Self {
+    pub fn with_replication(mut self, membership: Membership<SqliteStore>) -> Self {
         self.join_material = Some(|store| Box::pin(replicated_join_material(store)));
         self.control_set = Some(|store| Box::pin(replicated_control_set(store)));
+        self.membership = Some(membership);
+        self.protects_control = Some(|store, node| {
+            Box::pin(async move {
+                let snapshot = store
+                    .read_control_snapshot()
+                    .await?
+                    .ok_or(canaveral_domain::StoreError::Unavailable)?;
+                let trust = store.applied_trust();
+                let trust = trust.borrow();
+                if trust.revision != Some(snapshot.membership) {
+                    return Err(canaveral_domain::StoreError::Unavailable);
+                }
+                Ok(snapshot
+                    .voters
+                    .iter()
+                    .any(|set| set.contains(&node.node_id))
+                    || trust
+                        .issuers
+                        .get(&node.node_id)
+                        .is_some_and(|(identity, _)| identity.incarnation == node.incarnation))
+            })
+        });
         self
     }
 }
@@ -52,6 +94,17 @@ pub struct ControlSetReport {
     pub current: ControlSetConfirmation,
     pub awaiting_confirmation: Vec<UnconfirmedMember>,
     pub pending: Option<PendingChange>,
+    pub progress: Vec<ControlPeerProgress>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlPeerProgress {
+    node_id: Uuid,
+    matched: Option<LogPosition>,
+    applied: Option<LogPosition>,
+    last_contact_age_millis: Option<u64>,
+    promotion_blocker: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -61,6 +114,8 @@ pub struct PendingChange {
     intent_position: LogPosition,
     expected_revision: Revision,
     joint_revision: Option<Revision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_required: Option<LogPosition>,
     kind: &'static str,
     nodes: Vec<Uuid>,
 }
@@ -103,7 +158,13 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
             MembershipChange::RemoveLearner { identity } => {
                 ("remove_learner", vec![identity.node_id])
             }
-            MembershipChange::Transition { voters } => {
+            MembershipChange::UpdateEndpoints { identity, .. } => {
+                ("update_endpoints", vec![identity.node_id])
+            }
+            MembershipChange::RetireLeafPin { identity, .. } => {
+                ("retire_leaf_pin", vec![identity.node_id])
+            }
+            MembershipChange::Transition { voters, .. } => {
                 ("transition_voters", voters.into_iter().collect())
             }
         };
@@ -112,6 +173,7 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
             intent_position: pending.position,
             expected_revision: pending.intent.expected_revision,
             joint_revision: pending.joint,
+            checkpoint_required: view.checkpoint_blocker,
             kind,
             nodes,
         })
@@ -141,6 +203,24 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
         current,
         awaiting_confirmation,
         pending,
+        progress: view
+            .progress
+            .into_iter()
+            .map(|(node_id, progress)| ControlPeerProgress {
+                node_id,
+                matched: progress.matched,
+                applied: progress.applied,
+                last_contact_age_millis: progress
+                    .last_contact_age
+                    .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+                promotion_blocker: progress.promotion_blocker.map(|blocker| match blocker {
+                    PromotionBlocker::ConfigurationChanging => "configuration_changing",
+                    PromotionBlocker::UnknownProgress => "unknown_progress",
+                    PromotionBlocker::EnrollmentNotApplied => "enrolment_not_applied",
+                    PromotionBlocker::BehindLeader => "behind_leader",
+                }),
+            })
+            .collect(),
     })
 }
 
@@ -174,7 +254,11 @@ struct Persistence {
     last_applied: Option<u64>,
 }
 
-async fn require_operator<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<()> {
+pub(crate) async fn require_operator<S: Store>(
+    state: &State<S>,
+    actor: Actor,
+    action: Action,
+) -> ApiResult<()> {
     let identity = match state.read(actor, QueryKind::Me).await {
         Ok(snapshot) => match snapshot.value {
             View::Me(me) => Principal::Session {
@@ -189,15 +273,35 @@ async fn require_operator<S: Store>(state: &State<S>, actor: Actor) -> ApiResult
         }
         Err(error) => return Err(error),
     };
-    Ok(authorise(
-        identity,
-        Action::ReadInstallationDiagnostics,
-        Visibility::Hidden,
-    )?)
+    Ok(authorise(identity, action, Visibility::Hidden)?)
+}
+
+pub(crate) async fn membership<S: Store>(
+    state: &State<S>,
+    id: Uuid,
+    request: ControlMembershipRequest,
+) -> ApiResult<Response> {
+    let submit = state
+        .diagnostics
+        .as_ref()
+        .and_then(|config| config.membership.as_ref())
+        .ok_or(ErrorCode::Unavailable)?;
+    match submit(&state.store, id, request).await {
+        Ok(receipt) => Ok(Json(receipt).into_response()),
+        Err(refusal) => {
+            let mut response = ApiError(refusal.code).into_response();
+            if let Some(address) = refusal.leader {
+                let address =
+                    HeaderValue::from_str(&address.to_string()).map_err(|_| ErrorCode::Internal)?;
+                response.headers_mut().insert("canaveral-leader", address);
+            }
+            Ok(response)
+        }
+    }
 }
 
 pub(crate) async fn control_set<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<Response> {
-    require_operator(state, actor).await?;
+    require_operator(state, actor, Action::ReadInstallationDiagnostics).await?;
     let probe = state
         .diagnostics
         .as_ref()
@@ -207,7 +311,7 @@ pub(crate) async fn control_set<S: Store>(state: &State<S>, actor: Actor) -> Api
 }
 
 pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<Response> {
-    require_operator(state, actor).await?;
+    require_operator(state, actor, Action::ReadInstallationDiagnostics).await?;
     let config = state.diagnostics.as_ref().ok_or(ErrorCode::Unavailable)?;
     let health = (config.health)(&state.store).await?;
     let mut roles = vec!["control"];

@@ -135,6 +135,27 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
+pub(super) fn leader_test_command() -> Command {
+    let seq = 6_200;
+    command(
+        Actor::Internal,
+        seq,
+        None,
+        Mutation::SignIn {
+            account_id: operator_id(),
+            checked_version: 1,
+            session_id: Uuid::from_u128(seq.into()),
+            verifier: CredentialKind::Session
+                .verifier(&format!(
+                    "{}{TENANT_TOKEN_BODY}",
+                    CredentialKind::Session.prefix()
+                ))
+                .unwrap(),
+            expires_at: AT + 100,
+        },
+    )
+}
+
 pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
@@ -403,6 +424,11 @@ async fn foreign_or_newer_store_refused() {
         (9, 6),
         (10, 7),
         (11, 8),
+        (12, 9),
+        (13, 10),
+        (14, 11),
+        (15, 12),
+        (16, 13),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -412,6 +438,17 @@ async fn foreign_or_newer_store_refused() {
         db.execute("UPDATE identity SET raft_format = ?1", [found])
             .unwrap();
         drop(db);
+        let lock = path.with_file_name("store.db-lock");
+        if lock.exists() {
+            fs::remove_file(&lock).unwrap();
+        }
+        let directory_names = || {
+            fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let names = directory_names();
         let before = fs::read(&path).unwrap();
         assert_eq!(
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
@@ -422,7 +459,49 @@ async fn foreign_or_newer_store_refused() {
             "schema {schema}, Raft format {found}"
         );
         assert!(before == fs::read(&path).unwrap());
+        assert_eq!(names, directory_names());
     }
+
+    // Refusal must not checkpoint a prototype's WAL or recreate a missing lock.
+    let prototype = Connection::open(&path).unwrap();
+    prototype.pragma_update(None, "user_version", 12).unwrap();
+    prototype
+        .execute("UPDATE identity SET raft_format = 9", [])
+        .unwrap();
+    drop(prototype);
+    let writer = Connection::open(&path).unwrap();
+    writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    writer
+        .execute("UPDATE identity SET raft_format = 8", [])
+        .unwrap();
+    let file_bytes = || {
+        fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert!(path.with_file_name("store.db-wal").exists());
+    for has_lock in [true, false] {
+        let lock = path.with_file_name("store.db-lock");
+        if has_lock {
+            fs::write(&lock, []).unwrap();
+        } else {
+            fs::remove_file(&lock).unwrap();
+        }
+        let before = file_bytes();
+        assert_eq!(
+            SqliteStore::open(&path, OpenOptions::default()).await.err(),
+            Some(OpenError::UnsupportedRaftFormat {
+                found: 9,
+                supported: database::RAFT_FORMAT,
+            })
+        );
+        assert_eq!(before, file_bytes());
+    }
+    drop(writer);
 
     let unrelated = directory.path().join("other.db");
     let db = Connection::open(&unrelated).unwrap();
@@ -1840,7 +1919,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 12 is newer than supported schema 2"
+        "store schema 17 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();

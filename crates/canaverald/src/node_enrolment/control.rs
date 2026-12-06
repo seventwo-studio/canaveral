@@ -591,11 +591,31 @@ pub(crate) async fn listen(
                 }
                 if local.is_none() {
                     let path = directory.join(CA_FILE);
-                    if path.symlink_metadata().is_ok() && private_file::remove_durable(&path).is_err() {
+                    let trusted_locally = listener.replicated && {
+                        let trust = store.applied_trust();
+                        let trust = trust.borrow();
+                        trust.issuers.contains_key(&store.identity().node_id)
+                            || trust.pending_learner.as_ref().is_some_and(|(identity, _)| identity.node_id == store.identity().node_id)
+                    };
+                    if !trusted_locally && path.symlink_metadata().is_ok() && private_file::remove_durable(&path).is_err() {
                         tracing::error!("could not destroy the local control CA");
                     }
                 } else if enabled && authority.is_none() {
-                    match control_identity(&store, directory, true, signal.as_ref()).await {
+                    let managed = current.checkpoint.as_ref().and_then(|checkpoint| {
+                        let node_id = store.identity().node_id;
+                        checkpoint.voter_sets.iter().any(|voters| voters.contains(&node_id))
+                            .then(|| checkpoint.authorities.get(&node_id))
+                            .flatten()
+                    });
+                    if listener.replicated && managed.is_none() {
+                        continue;
+                    }
+                    let identity = if let Some(expected) = managed {
+                        managed_control_identity(&store, directory, expected, signal.as_ref()).await
+                    } else {
+                        control_identity(&store, directory, true, signal.as_ref()).await
+                    };
+                    match identity {
                         Ok(Some(ca)) => {
                             authority = Some(Arc::new(ca));
                             let Ok(updated) = cluster_for(&store, listener.replicated).await else { continue };
@@ -660,6 +680,52 @@ pub(crate) async fn listen(
             }
         }
     }
+}
+
+async fn managed_control_identity(
+    store: &SqliteStore,
+    directory: &Path,
+    expected: &PublicControlCa,
+    signal: Option<&ChangeSignal>,
+) -> Result<Option<Authority>, Failure> {
+    let local = load::<Authority>(&directory.join(CA_FILE))?.ok_or_else(crypto_error)?;
+    let identity = store.identity();
+    if local.certificate != *expected
+        || local.installation != identity.installation_id
+        || local.node.node_id != identity.node_id
+    {
+        return Err(crypto_error());
+    }
+    let snapshot = cluster(store).await?;
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|node| {
+            node.id == identity.node_id && node.cluster.incarnation == local.node.incarnation
+        })
+        .ok_or_else(crypto_error)?;
+    if let Some(ca) = &node.cluster.control_ca {
+        if *ca != local.certificate {
+            return Err(crypto_error());
+        }
+    } else {
+        propose(
+            store,
+            signal,
+            Actor::Node(local.node),
+            Mutation::PublishControlCa {
+                node: local.node,
+                ca: local.certificate.clone(),
+                enrolment_public_key: None,
+            },
+            Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(local.certificate.fingerprint().as_bytes()),
+            }),
+        )
+        .await?;
+    }
+    Ok(Some(local))
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -995,18 +1061,18 @@ async fn checkpoint_reply(
     let next = control_proof::successor(services.store, anchor)
         .await
         .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
-    let Some(checkpoint) = next else {
+    let Some(mut proof) = next else {
         return Ok(None);
     };
-    let key = key_from_base64(&services.ca.private_key)?;
-    let signer = services.ca.node.node_id;
-    let signature = control_proof::attest(services.store, &checkpoint, signer, &key)
-        .await
-        .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
-    Ok(Some(Proof {
-        checkpoint,
-        signatures: BTreeMap::from([(signer, signature)]),
-    }))
+    if proof.signatures.is_empty() {
+        let key = key_from_base64(&services.ca.private_key)?;
+        let signer = services.ca.node.node_id;
+        let signature = control_proof::attest(services.store, &proof.checkpoint, signer, &key)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+        proof.signatures.insert(signer, signature);
+    }
+    Ok(Some(proof))
 }
 
 struct ReanchorClaim<'a> {

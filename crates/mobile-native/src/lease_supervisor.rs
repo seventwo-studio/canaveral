@@ -2052,6 +2052,55 @@ mod tests {
         static START: OnceLock<Instant> = OnceLock::new();
         Ok(1000.0 + START.get_or_init(Instant::now).elapsed().as_secs_f64())
     }
+
+    /// Drive authorization time at the supervisor's clock reads. At the next read, the
+    /// previous tick has processed its authorization and finished any durable write.
+    struct ClockSteps {
+        reads: mpsc::Receiver<()>,
+        times: mpsc::Sender<f64>,
+    }
+
+    impl ClockSteps {
+        fn start(prepared: Prepared) -> (std::thread::JoinHandle<i32>, Self) {
+            type Clock = (mpsc::Sender<()>, mpsc::Receiver<f64>);
+            thread_local! {
+                static CLOCK: std::cell::OnceCell<Clock> = const { std::cell::OnceCell::new() };
+            }
+            fn next_time() -> Result<f64> {
+                CLOCK.with(|state| {
+                    let (reads, times) = state.get().unwrap();
+                    reads.send(())?;
+                    Ok(times.recv()?)
+                })
+            }
+            let (request, reads) = mpsc::channel();
+            let (times, response) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                CLOCK.with(|state| state.set((request, response)).unwrap());
+                run(prepared, next_time, |_| {})
+            });
+            let clock = Self { reads, times };
+            clock.wait_for_read();
+            (worker, clock)
+        }
+
+        fn wait_for_read(&self) {
+            self.reads
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the running supervisor requested a clock sample");
+        }
+
+        fn step(&self, now: f64) {
+            self.times.send(now).unwrap();
+            self.wait_for_read();
+        }
+
+        // Closing the channel also stops a broken supervisor via the error path if it
+        // unexpectedly asks for another sample instead of stopping on this tick.
+        fn finish(self, now: f64) {
+            self.times.send(now).unwrap();
+        }
+    }
     fn storage(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lease-supervisor-{name}-{}-{}",
@@ -2312,23 +2361,49 @@ esac
         stand: &Stand,
         announced: std::sync::mpsc::Sender<i64>,
     ) -> (std::thread::JoinHandle<i32>, i32, i32) {
-        let prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let mut prepared = prepare(&stand.path, &stand.launch, clock).unwrap();
+        let (ready, observed) = mpsc::sync_channel(1);
+        let dir = stand.dir.clone();
+        let root_pid = stand.set.join(format!("{UDID}.pid"));
+        let child_pid = stand.device().join("data/launchd_bootstrap.plist.child");
+        prepared.simulator.as_mut().unwrap().watch_tick = Some(Box::new(move || {
+            let pid = |file: &Path| {
+                std::fs::read_to_string(file)
+                    .ok()?
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+            };
+            let Some((root, child)) = pid(&root_pid).zip(pid(&child_pid)) else {
+                return;
+            };
+            let Ok(Some(tree)) = read_bounded(&dir, TREE) else {
+                return;
+            };
+            if tree["observed"] == true
+                && tree["members"].as_array().is_some_and(|members| {
+                    members.len() == 2
+                        && [root, child]
+                            .iter()
+                            .all(|pid| members.iter().any(|entry| entry[0] == *pid))
+                })
+            {
+                let _ = ready.try_send((root, child));
+            }
+        }));
         let worker = std::thread::spawn(move || {
             run(prepared, clock, |line| {
                 let _ = announced.send(line["childPid"].as_i64().unwrap());
             })
         });
-        let root = number(stand.set.join(format!("{UDID}.pid")));
-        let child = number(stand.device().join("data/launchd_bootstrap.plist.child"));
-        until("the recorded tree", 10, || {
-            read_bounded(&stand.dir, TREE).is_ok_and(|tree| {
-                tree.is_some_and(|tree| {
-                    tree["observed"] == true
-                        && tree["members"].as_array().is_some_and(|m| m.len() == 2)
-                })
-            })
-        });
-        (worker, root, child)
+        match observed.recv_timeout(Duration::from_secs(20)) {
+            Ok((root, child)) => (worker, root, child),
+            Err(error) => {
+                request(&stand.dir, 5000.0, true);
+                worker.join().unwrap();
+                panic!("the supervisor did not observe the booted simulator tree: {error}; stop receipt: {:?}", read_bounded(&stand.dir, STOPPED));
+            }
+        }
     }
 
     #[test]
@@ -3698,19 +3773,20 @@ wait
     fn a_later_deadline_published_for_a_warm_hold_does_not_keep_the_device_alive() {
         let dir = storage("warm-extend");
         let path = dir.to_str().unwrap().to_owned();
-        let start = real_clock().unwrap();
+        let start = clock().unwrap();
         publish(&dir, ("warmId", HOLD), 1, start + 0.8, false);
-        let prepared = prepare(&path, &launch(&dir, ("warmId", HOLD)), real_clock).unwrap();
-        let worker = std::thread::spawn(move || run(prepared, real_clock, |_| {}));
-        wait_for("the supervisor record", || dir.join(SUPERVISOR).exists());
+        let prepared = prepare(&path, &launch(&dir, ("warmId", HOLD)), clock).unwrap();
+        let (worker, ticks) = ClockSteps::start(prepared);
         let pid = record(&dir, SUPERVISOR)["childPid"].as_i64().unwrap() as i32;
         // Something rewrites the hold with a newer revision and a deadline a minute away.
         publish(&dir, ("warmId", HOLD), 7, start + 60.0, false);
-        assert_eq!(worker.join().unwrap(), 0);
+        ticks.step(start + 0.4);
         assert!(
-            real_clock().unwrap() < start + 10.0,
-            "stopped at the original deadline"
+            group_alive(pid),
+            "the update was processed before the original expiry"
         );
+        ticks.finish(start + 0.8);
+        assert_eq!(worker.join().unwrap(), 0);
         assert!(!group_alive(pid));
         let stopped = record(&dir, STOPPED);
         assert_eq!(stopped["reason"], "expired");
@@ -3722,11 +3798,10 @@ wait
     fn a_lease_adopts_a_warm_hold_once_and_then_only_the_lease_is_enforced() {
         let dir = storage("adopt");
         let path = dir.to_str().unwrap().to_owned();
-        let start = real_clock().unwrap();
+        let start = clock().unwrap();
         publish(&dir, ("warmId", HOLD), 1, start + 1.2, false);
-        let prepared = prepare(&path, &launch(&dir, ("warmId", HOLD)), real_clock).unwrap();
-        let worker = std::thread::spawn(move || run(prepared, real_clock, |_| {}));
-        wait_for("the supervisor record", || dir.join(SUPERVISOR).exists());
+        let prepared = prepare(&path, &launch(&dir, ("warmId", HOLD)), clock).unwrap();
+        let (worker, ticks) = ClockSteps::start(prepared);
         let warm = record(&dir, SUPERVISOR);
         assert_eq!(warm["warmId"], HOLD);
         assert!(warm.get("leaseId").is_none());
@@ -3736,10 +3811,9 @@ wait
             "adoptedFrom": HOLD, "bootSessionID": boot_session().unwrap(), "revision": 4,
             "deadline": start + 60.0, "fenced": false});
         save(&dir, AUTHORIZATION, &adoption).unwrap();
-        wait_for("the adoption record", || {
-            record(&dir, SUPERVISOR)["leaseId"] == LEASE
-        });
+        ticks.step(start + 0.5);
         let adopted = record(&dir, SUPERVISOR);
+        assert_eq!(adopted["leaseId"], LEASE);
         assert_eq!(adopted["adoptedFrom"], HOLD);
         assert!(adopted.get("warmId").is_none());
         // Same boot, same emulator, same supervisor: nothing was relaunched.
@@ -3747,9 +3821,7 @@ wait
         assert_eq!(adopted["supervisorPid"], warm["supervisorPid"]);
         assert_eq!(adopted["bootId"], BOOT);
         // The hold's deadline no longer applies; the lease's does.
-        while real_clock().unwrap() < start + 1.8 {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        ticks.step(start + 1.8);
         assert!(
             group_alive(pid),
             "the adopted device outlives the hold's deadline"
@@ -3758,14 +3830,20 @@ wait
         // An ordinary renewal of the adopting lease is accepted.
         adoption.as_object_mut().unwrap().remove("adoptedFrom");
         adoption["revision"] = json!(5);
+        adoption["deadline"] = json!(start + 120.0);
         save(&dir, AUTHORIZATION, &adoption).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(group_alive(pid));
+        ticks.step(start + 2.0);
+        ticks.step(start + 61.0);
+        assert!(
+            group_alive(pid),
+            "the renewed lease outlives its original deadline"
+        );
         // A second lease can never take the device: any further owner change is a fence.
         let mut second = adoption.clone();
         second["leaseId"] = json!("66666666-6666-4666-8666-666666666666");
         second["adoptedFrom"] = json!(HOLD);
         save(&dir, AUTHORIZATION, &second).unwrap();
+        ticks.finish(start + 62.0);
         assert_eq!(worker.join().unwrap(), 0);
         assert!(!group_alive(pid));
         let stopped = record(&dir, STOPPED);

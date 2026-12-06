@@ -388,7 +388,16 @@ route!(
     "NodeLocal::ControlSetConfirmations",
     [ReadInstallationDiagnostics]
 );
+route!(
+    CONTROL_MEMBERSHIP,
+    "PUT",
+    "/installation/control-membership",
+    "manageControlMembership",
+    "NodeLocal::ControlMembership",
+    [ManageCluster]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    CONTROL_MEMBERSHIP,
     EXPLAIN_PLACEMENT,
     DELETE_NODE,
     ROTATE_NODE_IDENTITY,

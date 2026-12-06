@@ -134,21 +134,35 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
     entries
         .iter()
         .map(|entry| {
-            let (command, voter_sets) = match &entry.payload {
+            let (command, voter_sets, leader_command) = match &entry.payload {
                 crate::raft::Payload::Normal(raft::Prepared::Command(command)) => {
-                    (Some(command.as_ref()), None)
+                    (Some(command.as_ref()), None, None)
                 }
+                crate::raft::Payload::Normal(raft::Prepared::LeaderIntent(request)) => (
+                    Some(request.command()),
+                    None,
+                    Some(super::LeaderCommandPhase::Intent),
+                ),
+                crate::raft::Payload::Normal(raft::Prepared::LeaderConfirmation {
+                    intent,
+                    request,
+                }) => (
+                    Some(request.command()),
+                    None,
+                    Some(super::LeaderCommandPhase::Confirmation { intent: *intent }),
+                ),
                 crate::raft::Payload::Membership(membership)
                 | crate::raft::Payload::Control(membership, _) => {
-                    (None, Some(membership.get_joint_config().as_slice()))
+                    (None, Some(membership.get_joint_config().as_slice()), None)
                 }
-                _ => (None, None),
+                _ => (None, None, None),
             };
             GateEntry {
                 index: Some(entry.log_id.index),
                 position: Some(LogPosition::from_log_id(&entry.log_id)),
                 command,
                 voter_sets,
+                leader_command,
             }
         })
         .collect()

@@ -61,6 +61,33 @@ impl MemberState {
     fn write(&self, directory: &Path, replace: bool) -> Result<(), Failure> {
         save(&directory.join(FILE), self, replace)
     }
+
+    pub(super) fn local_identity(&self) -> Result<(SubjectId, KeyPair), Failure> {
+        let Phase::Active { certificate } = &self.phase else {
+            return Err(local("node enrolment must finish before control admission"));
+        };
+        let key = key_from_base64(&self.private_key)?;
+        let subject = check_issued(self, &key, certificate, None)?.0;
+        Ok((subject, key))
+    }
+
+    pub(super) async fn control_admission(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Checkpoint, Failure> {
+        let (subject, key) = self.local_identity()?;
+        if !self.checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint
+                .peers
+                .get(&subject.node_id)
+                .is_some_and(|peer| peer.identity == subject.replication_identity())
+        }) {
+            contact(self, directory, &key, RENEW_BEFORE_SECONDS).await?;
+        }
+        self.checkpoint
+            .clone()
+            .ok_or_else(|| local("no verified control admission"))
+    }
 }
 
 pub(crate) fn lock_state(directory: &Path) -> Result<std::fs::File, Failure> {
@@ -324,7 +351,11 @@ async fn verify_update(
         let (_, authorities) = verified.enrolment_material();
         let mut queries = tokio::task::JoinSet::new();
         let authorities = Arc::new(authorities);
-        for endpoints in verified.voter_endpoints() {
+        let mut endpoints = verified.voter_endpoints();
+        endpoints.extend(latest.voter_endpoints());
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        for endpoints in endpoints {
             let key = Arc::clone(&key);
             let certificate = Arc::clone(&certificate);
             let authorities = Arc::clone(&authorities);
@@ -343,7 +374,8 @@ async fn verify_update(
         let mut candidates: Vec<Proof> = Vec::new();
         while let Some(reply) = queries.join_next().await {
             if let Ok(Ok(Some(proof))) = reply {
-                if proof.signatures.len() != 1
+                if proof.signatures.is_empty()
+                    || proof.signatures.len() > 32
                     || !proof
                         .signatures
                         .keys()
@@ -738,6 +770,9 @@ mod tests {
                 .into_iter()
                 .collect(),
             peers: Default::default(),
+            leaf_pins: Default::default(),
+            final_disposition: None,
+            alternate_leaf_pins: Default::default(),
         };
         let mut state = MemberState {
             installation_id: Uuid::nil(),

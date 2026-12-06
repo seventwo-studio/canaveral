@@ -27,6 +27,9 @@ const CORE: &str = "canaveral-core";
 pub struct Settings {
     #[arg(long, env = "CANAVERAL_CORE_BIND")]
     pub bind: Option<SocketAddr>,
+    /// Address other control nodes and operators use for the HTTP API.
+    #[arg(long, env = "CANAVERAL_CORE_API_ADVERTISE")]
+    pub api_advertise: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
     pub enrolment_bind: Option<SocketAddr>,
     /// Public address nodes use to reach the enrolment listener.
@@ -192,9 +195,20 @@ impl Serve {
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
+        if control {
+            canaverald::control_proof::check_signing_encoding()
+                .map_err(|_| local("control checkpoint encoding does not match the store"))?;
+        }
+        let api_advertise = flags.api_advertise.or(file.api_advertise);
+        if api_advertise
+            .is_some_and(|address| !control || address.port() == 0 || address.ip().is_unspecified())
+        {
+            return Err(local("advertised API address requires a control listener and a concrete address and port"));
+        }
         let host = flags.host.or(file.host).unwrap_or(true);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let _state_lock = node_enrolment::lock_state(&state)?;
+        let replication_bind = flags.replication_bind.or(file.replication_bind);
         let renewal = flags
             .node_renew_before_seconds
             .or(file.node_renew_before_seconds)
@@ -202,9 +216,17 @@ impl Serve {
         if !(15..=86_400).contains(&renewal) {
             return Err(local("invalid node certificate renewal interval"));
         }
-        if let Some(member) = node_enrolment::MemberState::read(&state)? {
-            return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
-        }
+        let member = node_enrolment::MemberState::read(&state)?;
+        let learner = if let Some(member) = member {
+            if replication_bind.is_none()
+                && !node_enrolment::BootstrapReplica::has_provision(&state)?
+            {
+                return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
+            }
+            Some(member)
+        } else {
+            None
+        };
         if !control {
             return Err(local("a host-only daemon must enrol before starting"));
         }
@@ -283,10 +305,20 @@ impl Serve {
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let replication_bind = flags.replication_bind.or(file.replication_bind);
         let database = local_status::store_path(&state)?;
-        let mut replica =
-            node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?;
+        let mut replica = if let Some(member) = learner {
+            Some(
+                node_enrolment::BootstrapReplica::prepare_learner(
+                    &state,
+                    &database,
+                    replication_bind,
+                    member,
+                )
+                .await?,
+            )
+        } else {
+            node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?
+        };
         let enrolment_bind = match &replica {
             Some(replica) => replica.enrolment_bind(enrolment_address, enrolment_advertise)?,
             None => enrolment_address,
@@ -307,6 +339,12 @@ impl Serve {
                         snapshot_limits,
                         certificate_seconds,
                         enrolment_endpoints,
+                        api_advertise.or_else(|| {
+                            listener
+                                .as_ref()
+                                .and_then(|listener| listener.local_addr().ok())
+                                .filter(|address| !address.ip().is_unspecified())
+                        }),
                     )
                     .await?;
                 (store, Some(transport))
@@ -377,7 +415,15 @@ impl Serve {
                     tracing::info!(%address, "control role listening");
                     let mut diagnostics = Diagnostics::sqlite(&store, host, started);
                     if replication.is_some() {
-                        diagnostics = diagnostics.with_replication();
+                        let directory = state.clone();
+                        diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
+                            let directory = directory.clone();
+                            Box::pin(async move {
+                                canaverald::control_membership::execute(store, id, request, async |position| {
+                                    node_enrolment::BootstrapReplica::collect_checkpoint(store, &directory, position).await
+                                }).await
+                            })
+                        }));
                     }
                     serve_with_diagnostics(
                         listener,

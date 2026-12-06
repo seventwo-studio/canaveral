@@ -226,8 +226,13 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 12. Raft format 9 adds
-replicated control membership intents, effects and trust evidence. The store rejects
+version 1. SQLite schema and state format are both 17. Raft format 14 adds
+fixed-roster renewal admission and durable commit attribution. Earlier
+prototype formats must be replaced with fresh stores.
+Managed snapshots need a 32 MiB frame limit for the control header.
+The membership policy screens local proposals and first-voter bootstrap.
+Inbound appends, snapshot install and empty learner startup follow the
+committed intent without running that policy. The store rejects
 the parent formats and older prototypes at open.
 For development, use a fresh state directory.
 
@@ -256,9 +261,22 @@ confirmation. The installation operator can read
 membership intent, and the last confirmed set for each host still awaiting
 confirmation. The query requires a ReadIndex barrier.
 
+Voter transitions require three durable steps. Commit the joint
+configuration, commit a majority of the predecessor voters' signatures over
+that exact checkpoint, then commit the final configuration. The operator
+resumes each step with the original operation ID. The pending intent must
+show when the joint checkpoint is waiting for signatures. Members need to
+be able to verify that archived checkpoint after the old voters leave. A
+member that cannot reach a source for the chain keeps its existing pins.
+
 Membership transitions must use one policy hook so a later package can
 refuse a transition while a lease grant is unexpired. Loss-decision commits
 remain disabled. The store boundary still requires effective configuration
 at the decision index, atomic pin retirement with domain apply, and assigned
 index admission for membership changes before a lease integration can
 enable those decisions.
+
+Replicated clock commands use the store’s leader-proven command path. A
+confirmation in the intent’s originating term establishes that the leader
+observed that intent committed and applied. Queue integration must register
+clock commands and reset the clock baseline when leadership changes.
