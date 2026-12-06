@@ -145,6 +145,24 @@ impl Identity {
         })
     }
 
+    pub(super) fn verify_namespace_init(&self) -> io::Result<()> {
+        let own = Path::new("/proc/self");
+        let captured = stat(own)?;
+        // procfs belongs to the host PID namespace, while getpid() is 1.
+        let host_pid = fs::read_link(own)?;
+        let token = std::env::var_os(PROCESS_TOKEN_ENV);
+        if process::getpid().as_raw_nonzero().get() != 1
+            || host_pid.to_str().and_then(|pid| pid.parse().ok()) != Some(self.pid)
+            || captured.exited
+            || captured.start_ticks != self.start_ticks
+            || cgroup(own)? != self.cgroup
+            || token.as_deref() != Some(std::ffi::OsStr::new(&self.token.to_string()))
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn open(&self) -> io::Result<Option<Process>> {
         let pid = Pid::from_raw(self.pid).ok_or(io::ErrorKind::InvalidData)?;
         let fd = match process::pidfd_open(pid, PidfdFlags::empty()) {
@@ -263,14 +281,23 @@ impl Process {
 }
 
 pub(super) fn configure_child(command: &mut Command) {
-    let parent = process::getpid();
+    configure_contained_child(command, Some(process::getpid()));
+}
+
+pub(super) fn configure_namespace_init(command: &mut Command) {
+    // The parent is invisible in the child namespace. The bootstrap's
+    // exec gate also requires a live parent to send the permit byte.
+    configure_contained_child(command, None);
+}
+
+fn configure_contained_child(command: &mut Command, parent: Option<Pid>) {
     command.process_group(0);
     // SAFETY: this child runs only raw process syscalls before exec. Recheck
     // PPID after setting PDEATHSIG to close the exit-before-prctl race.
     unsafe {
         command.pre_exec(move || {
             process::set_parent_process_death_signal(Some(Signal::KILL))?;
-            if process::getppid() != Some(parent) {
+            if process::getppid() != parent {
                 return Err(io::Error::from_raw_os_error(
                     rustix::io::Errno::SRCH.raw_os_error(),
                 ));
@@ -283,7 +310,12 @@ pub(super) fn configure_child(command: &mut Command) {
 const MAX_EXEC_ITEMS: usize = 128;
 
 fn native_file(path: &Path) -> io::Result<File> {
-    let mut file = File::open(path)?;
+    check_native_file(File::open(path)?)
+}
+
+fn check_native_file(mut file: File) -> io::Result<File> {
+    use std::io::Seek;
+    file.rewind()?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.mode() & 0o111 == 0 || metadata.mode() & 0o6000 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -312,7 +344,10 @@ pub(super) struct NativeExec {
 
 impl NativeExec {
     pub(super) fn new(command: &Command) -> io::Result<Self> {
-        let path = Path::new(command.get_program());
+        Self::with_file(command, File::open(Path::new(command.get_program()))?)
+    }
+
+    pub(super) fn with_file(command: &Command, file: File) -> io::Result<Self> {
         let argv = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|arg| CString::new(arg.as_bytes()))
@@ -332,7 +367,7 @@ impl NativeExec {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
-            file: native_file(path)?,
+            file: check_native_file(file)?,
             argv,
             envp,
         })
@@ -376,6 +411,15 @@ pub(super) fn spawn_with_base(
     fail_close_range: bool,
 ) -> io::Result<Child> {
     let executable = NativeExec::new(command)?;
+    spawn_executable(command, executable, base, fail_close_range)
+}
+
+pub(super) fn spawn_executable(
+    command: &mut Command,
+    executable: NativeExec,
+    base: Option<File>,
+    fail_close_range: bool,
+) -> io::Result<Child> {
     // SAFETY: this pre-exec callback uses only stack storage and async-signal-safe syscalls.
     // It never returns successfully to std's execvp shell fallback.
     unsafe {

@@ -56,6 +56,10 @@ int main(void)
 {
     check(if_nametoindex("eth0") != 0, "guest NIC missing");
     check_network();
+    int disk = open("/fixture-write", O_WRONLY);
+    check(disk >= 0, "open writable guest disk");
+    check(write(disk, "sandbox", 7) == 7 && fsync(disk) == 0, "write guest disk");
+    close(disk);
     int server = socket(AF_VSOCK, SOCK_STREAM, 0);
     check(server >= 0, "vsock");
     struct sockaddr_vm address = {

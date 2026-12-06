@@ -34,10 +34,14 @@ for tool in firecracker jailer; do
     sudo -n install -o root -g root -m 0555 "$work/$release/$tool-$version-$arch" "$store/$version/$arch/$tool"
 done
 
-# A regular but unverified executable for the driver refusal case.
-sudo -n install -d -o root -g root -m 0755 "$store/refusal/$version/$arch"
-for tool in firecracker jailer; do
-    sudo -n install -o root -g root -m 0555 /usr/bin/false "$store/refusal/$version/$arch/$tool"
+# Keep the other member valid in each case.
+for bad in firecracker jailer; do
+    sudo -n install -d -o root -g root -m 0755 "$store/refusal-$bad/$version/$arch"
+    for tool in firecracker jailer; do
+        source="$work/$release/$tool-$version-$arch"
+        if [[ $bad == "$tool" ]]; then source=/usr/bin/false; fi
+        sudo -n install -o root -g root -m 0555 "$source" "$store/refusal-$bad/$version/$arch/$tool"
+    done
 done
 
 # Firecracker CI publishes an ELF kernel on x86_64 and a bootable Image on
@@ -46,6 +50,7 @@ kernel="firecracker-ci/20261202-5d68cf7f7993-0/$arch/vmlinux-6.18.62"
 curl --fail --location --retry 3 -o "$work/kernel" "https://s3.amazonaws.com/spec.ccfc.min/$kernel"
 printf '%s  %s\n' "$kernel_sha" "$work/kernel" | sha256sum --check
 mkdir -p "$work/root/dev"
+printf default > "$work/root/fixture-write"
 cc -static -O2 -Wall -Wextra -Werror -o "$work/root/init" crates/canaveral-vm/tests/fixtures/firecracker-init.c
 truncate -s 16M "$work/root.ext4"
 mkfs.ext4 -q -F -d "$work/root" "$work/root.ext4"

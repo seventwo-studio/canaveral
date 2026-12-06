@@ -625,6 +625,9 @@ impl<B: Backend> Driver for AppleDriver<B> {
         Ok(owned)
     }
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
+        if spec.network == crate::Network::Isolated || !spec.additional_devices.is_empty() {
+            return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
+        }
         let directory = self.directory(id);
         let existing = {
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;

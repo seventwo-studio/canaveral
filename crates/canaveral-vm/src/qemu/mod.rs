@@ -6,7 +6,10 @@ use crate::{ContinuousInstant, ErrorCode, Prepared, RunRef, StopOutcome, VmState
 mod args;
 mod disk;
 mod firecracker_adapter;
+mod firecracker_ids;
+pub(crate) use firecracker_ids::FirecrackerPool;
 mod process;
+mod serial;
 mod watchdog;
 pub(crate) mod wire;
 
@@ -83,7 +86,7 @@ pub struct Config {
 
 #[derive(Clone)]
 pub struct QemuDriver {
-    firecracker: Option<crate::firecracker::Runtime>,
+    firecracker: Option<FirecrackerPool>,
     supervisor: Option<SupervisorToken>,
     config: Config,
     boot: Uuid,
@@ -314,20 +317,22 @@ impl QemuDriver {
         })
     }
 
-    pub(crate) fn firecracker(
-        config: Config,
-        runtime: crate::firecracker::Runtime,
-    ) -> Result<Self> {
-        firecracker_adapter::validate_config(&runtime)
+    pub(crate) fn firecracker(config: Config, pool: FirecrackerPool) -> Result<Self> {
+        if pool.ids.is_empty() || *pool.ids.start() == 0 || *pool.ids.end() == u32::MAX {
+            return Err(DriverError::Refused(ErrorCode::InvalidHostPath));
+        }
+        firecracker_adapter::validate_config(&pool.runtime(*pool.ids.start()))
             .map_err(|_| DriverError::Refused(ErrorCode::InvalidHostPath))?;
+        crate::engine_store::verify_host_directory(&config.root)
+            .map_err(|_| DriverError::Refused(ErrorCode::StateDirectoryMustBeOwnerOnly))?;
         let mut driver = Self::new(config)?;
-        driver.firecracker = Some(runtime);
+        driver.firecracker = Some(pool);
         Ok(driver)
     }
 
     fn verify_firecracker_engine(&self) -> Result<()> {
-        if let Some(runtime) = &self.firecracker {
-            firecracker_adapter::validate_runtime(runtime)
+        if let Some(pool) = &self.firecracker {
+            firecracker_adapter::validate_runtime(&pool.runtime(*pool.ids.start()))
                 .map_err(|_| DriverError::Refused(ErrorCode::FirecrackerEngineUnverified))?;
         }
         Ok(())
@@ -348,6 +353,15 @@ impl QemuDriver {
         self.config.root.join(id.to_string())
     }
 
+    pub(crate) fn agent_endpoint(&self, instance: &InstanceHandle) -> Result<(PathBuf, u32)> {
+        let (_lock, directory, owner) = self.lock_owned(instance)?;
+        let runtime = owner
+            .firecracker
+            .filter(|_| owner.spec.agent_channel)
+            .ok_or(DriverError::Refused(ErrorCode::InstanceNotOwned))?;
+        Ok((directory.join(firecracker_adapter::VSOCK), runtime.uid))
+    }
+
     fn lock_owned(&self, handle: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
         if handle.installation != self.config.installation {
             return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
@@ -356,7 +370,7 @@ impl QemuDriver {
         let dir = self.instance_directory(handle.id);
         let record = self
             .record(&dir)?
-            .filter(|record| record.handle == *handle && record.firecracker == self.firecracker)
+            .filter(|record| record.handle == *handle && self.runtime_matches(record))
             .ok_or(DriverError::Refused(ErrorCode::InstanceNotOwned))?;
         Ok((lock, dir, record))
     }
@@ -486,6 +500,9 @@ impl QemuDriver {
         let mut launched = false;
         while !deadline.expired() {
             let (lock, dir, record) = self.lock_owned(handle)?;
+            if self.retiring_identity(handle.id)? {
+                return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
+            }
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             if self.supervisor.is_some() && !paused {
                 return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
@@ -684,26 +701,40 @@ impl QemuDriver {
 
     fn clear_firecracker_reap(&self, id: Uuid, handle: Option<&InstanceHandle>) -> Result<()> {
         let path = self.firecracker_scratch(FIRECRACKER_REAP, id);
+        let Some(reserved) = self.identity_reservation(id)? else {
+            return if handle.is_none() && !path.exists() {
+                Ok(())
+            } else {
+                Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            };
+        };
+        if handle.is_some_and(|handle| *handle != reserved.handle) {
+            return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
+        }
+        if !reserved.retiring {
+            return if handle.is_none() && !path.exists() {
+                Ok(())
+            } else {
+                Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            };
+        }
+        authorize_supervisor(Some(reserved.verifier), self.supervisor)?;
         let record = match self.record(&path) {
             Ok(Some(record)) => record,
-            Ok(None) if handle.is_none() => return Ok(()),
+            Ok(None) => return self.release_identity(id),
             Err(DriverError::OutcomeUnknown(ErrorCode::CannotReadOwnershipRecord))
-                if handle.is_none() && disk::private_directory(&path).is_ok() =>
+                if disk::private_directory(&path).is_ok() =>
             {
-                // A crash after removing the receipt can leave an empty
-                // directory. Never recurse here without the receipt.
-                return fs::remove_dir(&path).map_err(|_| {
+                // The separate reservation proves this detached directory's
+                // ownership even after its inner receipt was unlinked.
+                fs::remove_dir(&path).map_err(|_| {
                     DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles)
-                });
+                })?;
+                return self.release_identity(id);
             }
-            Ok(None) => return Err(DriverError::Refused(ErrorCode::InstanceNotOwned)),
             Err(error) => return Err(error),
         };
-        if record.handle.installation != self.config.installation
-            || record.handle.id != id
-            || record.firecracker != self.firecracker
-            || handle.is_some_and(|handle| *handle != record.handle)
-        {
+        if record.handle != reserved.handle || !self.runtime_matches(&record) {
             return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
         }
         authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
@@ -723,10 +754,15 @@ impl QemuDriver {
             }
             disk::sync(&path)?;
             fs::remove_file(path.join(RECORD))?;
+            #[cfg(feature = "testing")]
+            if self.config.root.join("fixture-firecracker-reap").exists() {
+                std::process::exit(86);
+            }
             fs::remove_dir(&path)?;
             disk::sync(&self.config.root)
         };
-        remove().map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))
+        remove().map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))?;
+        self.release_identity(id)
     }
 
     fn stage(
@@ -736,6 +772,7 @@ impl QemuDriver {
         handle: &InstanceHandle,
         base_stamp: disk::BaseStamp,
         mut base: File,
+        runtime: Option<crate::firecracker::Runtime>,
     ) -> Result<()> {
         let mut create = || -> io::Result<()> {
             let stage = self.firecracker_scratch(FIRECRACKER_STAGE, handle.id);
@@ -772,7 +809,7 @@ impl QemuDriver {
                     .tempdir_in(&self.config.root)?;
                 temporary.path()
             };
-            if let Some(runtime) = &self.firecracker {
+            if let Some(runtime) = &runtime {
                 firecracker_adapter::stage(dir, spec, runtime, &mut base)?;
                 base_stamp.verify(&base)?;
                 #[cfg(feature = "testing")]
@@ -826,7 +863,7 @@ impl QemuDriver {
                     handle: handle.clone(),
                     firmware_code: firmware.map(|fw| fw.code.clone()),
                     base_stamp: Some(base_stamp),
-                    firecracker: self.firecracker.clone(),
+                    firecracker: runtime.clone(),
                     supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
                 },
             )?;
@@ -968,10 +1005,9 @@ impl Driver for QemuDriver {
         let accelerator_present = kvm_available();
         let available = (accelerator_present || self.software)
             && process::native_available(&self.config.qemu_system)
-            && self
-                .firecracker
-                .as_ref()
-                .is_none_or(|runtime| firecracker_adapter::validate_runtime(runtime).is_ok());
+            && self.firecracker.as_ref().is_none_or(|pool| {
+                firecracker_adapter::validate_runtime(&pool.runtime(*pool.ids.start())).is_ok()
+            });
         Ok(Probe {
             architectures: native_architecture()
                 .filter(|_| available)
@@ -994,13 +1030,16 @@ impl Driver for QemuDriver {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
                 || record.spec != *spec
-                || record.firecracker != self.firecracker
+                || !self.runtime_matches(&record)
             {
                 return Err(DriverError::Refused(
                     ErrorCode::InstanceOwnershipOrSpecDiffers,
                 ));
             }
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
+            if self.retiring_identity(id)? {
+                return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
+            }
             self.finish_firecracker_preparation(id)?;
             // Retry also completes a lost directory fsync reply.
             disk::sync(&self.config.root).map_err(|_| {
@@ -1024,7 +1063,6 @@ impl Driver for QemuDriver {
         if spec.boot == Boot::Efi && self.config.firmware.is_none() {
             return Err(DriverError::Refused(ErrorCode::UnsupportedBoot));
         }
-        let handle = InstanceHandle::issue(self.config.installation, id);
         drop(_lock);
         self.verify_firecracker_engine()?;
         let (base, stamp) = disk::open_base(&spec.disk.base, &spec.disk.sha256, None, &dir)
@@ -1034,13 +1072,16 @@ impl Driver for QemuDriver {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
                 || record.spec != *spec
-                || record.firecracker != self.firecracker
+                || !self.runtime_matches(&record)
             {
                 return Err(DriverError::Refused(
                     ErrorCode::InstanceOwnershipOrSpecDiffers,
                 ));
             }
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
+            if self.retiring_identity(id)? {
+                return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
+            }
             self.finish_firecracker_preparation(id)?;
             disk::sync(&self.config.root).map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
@@ -1051,7 +1092,13 @@ impl Driver for QemuDriver {
             self.clear_firecracker_reap(id, None)?;
         }
         base_stamp_check(stamp, &base)?;
-        self.stage(&dir, spec, &handle, stamp, base)?;
+        let (handle, runtime) = if let Some(pool) = &self.firecracker {
+            let reserved = self.reserve_identity(id, pool)?;
+            (reserved.handle, Some(pool.runtime(reserved.identity)))
+        } else {
+            (InstanceHandle::issue(self.config.installation, id), None)
+        };
+        self.stage(&dir, spec, &handle, stamp, base, runtime)?;
         Ok(self
             .record(&dir)?
             .ok_or(DriverError::OutcomeUnknown(
@@ -1076,7 +1123,7 @@ impl Driver for QemuDriver {
             if let Some(record) = self.record(&entry.path())? {
                 if record.handle.installation == self.config.installation
                     && record.handle.id == id
-                    && record.firecracker == self.firecracker
+                    && self.runtime_matches(&record)
                 {
                     owned.push(record.prepared(&entry.path()));
                 }
@@ -1232,6 +1279,7 @@ impl Driver for QemuDriver {
             }
         }
         if self.firecracker.is_some() {
+            self.retire_identity(handle.id)?;
             let detached = self.firecracker_scratch(FIRECRACKER_REAP, handle.id);
             fs::rename(&dir, detached)
                 .map_err(|_| DriverError::Failed(ErrorCode::CannotDetachInstanceDirectory))?;

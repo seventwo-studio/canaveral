@@ -38,6 +38,9 @@ fn validate_tap(name: &str) -> io::Result<()> {
 }
 
 pub(super) fn validate(spec: &VmSpec, directory: &Path) -> io::Result<()> {
+    if spec.network == Network::Isolated || !spec.additional_devices.is_empty() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     clean_path(directory)?;
     clean_path(&spec.disk.base)?;
     if spec.disk.base.starts_with(directory) {
@@ -126,10 +129,7 @@ pub(super) fn build(
     if spec.serial_log {
         arguments.extend([
             "-chardev".into(),
-            format!(
-                "file,id=serial,path={},append=on",
-                clean_path(&directory.join(super::SERIAL_LOG))?
-            ),
+            "stdio,id=serial,signal=off".into(),
             "-serial".into(),
             "chardev:serial".into(),
         ]);
@@ -212,7 +212,20 @@ mod tests {
             network: Network::NamedAttachment("tap-42".into()),
             serial_log: true,
             agent_channel: true,
+            additional_devices: Vec::new(),
         }
+    }
+
+    #[test]
+    fn rejects_isolated_network_and_unimplemented_devices() {
+        let mut request = spec();
+        request.network = Network::Isolated;
+        assert!(validate(&request, Path::new("/instance")).is_err());
+        request.network = Network::None;
+        request
+            .additional_devices
+            .push(crate::AdditionalDevice::UsbController);
+        assert!(validate(&request, Path::new("/instance")).is_err());
     }
 
     #[test]

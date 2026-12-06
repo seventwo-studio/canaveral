@@ -17,6 +17,7 @@ export const rustRuns = [
     command: 'cargo test -p canaveral-vm --features testing --test firecracker_native --locked',
     targets: ['firecracker_native'],
     customTargets: ['firecracker_native'],
+    requiredSetup: { firecracker_native: ['CNV_FC_STORE', 'CNV_FC_FIXTURE_NS'] },
     platformJob: true,
   },
   {

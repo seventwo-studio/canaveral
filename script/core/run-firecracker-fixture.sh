@@ -7,7 +7,7 @@ if [[ ${1:-} == --fixture-ns ]]; then
     shift 3
     ip link set lo up
     ip addr add 192.0.2.1/24 dev lo
-    exec env CNV_FC_STORE="$store" CNV_FC_CGROUP="$group" "$@"
+    exec env CNV_FC_STORE="$store" CNV_FC_CGROUP="$group" CNV_FC_FIXTURE_NS=1 "$@"
 fi
 
 log=$(mktemp)

@@ -31,6 +31,14 @@ use std::{
 };
 use uuid::Uuid;
 
+struct KillWorkload(File);
+
+impl Drop for KillWorkload {
+    fn drop(&mut self) {
+        let _ = (&self.0).write_all(b"1");
+    }
+}
+
 pub(super) const WATCH: &str = "__canaveral-qemu-watch";
 const BOOTSTRAP: &str = "__canaveral-qemu-exec";
 const IPC_TIMEOUT: Duration = Duration::from_millis(40);
@@ -291,13 +299,16 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         fs::create_dir(&watchdog).map_err(delegation)?;
         fs::write(watchdog.join("cgroup.procs"), b"0").map_err(delegation)?;
     }
-    if let Some(path) = &cgroup {
+    let kill_workload = if let Some(path) = &cgroup {
         fs::create_dir(path).map_err(delegation)?;
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .open(path.join("cgroup.kill"))
             .map_err(kill_interface)?;
-    }
+        Some(KillWorkload(file))
+    } else {
+        None
+    };
     let token = Uuid::new_v4();
     let mut command = quiet_command(&run.helper);
     command
@@ -315,7 +326,19 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         .current_dir(dir)
         .env(PROCESS_TOKEN_ENV, token.to_string())
         .stdin(Stdio::piped());
-    process::configure_child(&mut command);
+    if owner.firecracker.is_none() && owner.spec.serial_log {
+        command.stdout(Stdio::piped());
+    }
+    if owner.firecracker.is_some() {
+        // SAFETY: this single-purpose watchdog creates one workload child.
+        // unshare affects only the PID namespace of subsequently created children.
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        process::configure_namespace_init(&mut command);
+    } else {
+        process::configure_child(&mut command);
+    }
     let mut child = process::spawn_with_base(&mut command, Some(base), false).map_err(|error| {
         if error.raw_os_error() == Some(process::CLOSE_RANGE_FAILURE) {
             record_failure(
@@ -344,6 +367,9 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         std::process::exit(1);
     }
 
+    if let Some(stdout) = child.stdout.take() {
+        super::serial::collect(stdout, &dir.join(super::SERIAL_LOG));
+    }
     let process = match permit_exec(dir, &mut run, &mut child, token, cgroup.as_deref()) {
         Ok(process) => process,
         Err(error) => {
@@ -355,7 +381,9 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     };
     drop(lock);
     if let Err(error) = supervise(dir, root, id, &run, &process, &mut child, &listener) {
-        let _ = process.signal(Signal::KILL);
+        drop(kill_workload);
+        process.signal_group(Signal::KILL, true);
+        let _ = child.wait();
         return Err(error);
     }
     Ok(())
@@ -394,6 +422,10 @@ fn supervise(
     let mut deadline = Deadline::default();
     let mut enforcing = false;
     loop {
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-watchdog-error").exists() {
+            return Err(io::Error::other("injected watchdog error"));
+        }
         if process.exited()? {
             process.signal_group(Signal::KILL, true);
             let containment = empty_cgroup(id, run).is_ok();

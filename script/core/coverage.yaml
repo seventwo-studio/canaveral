@@ -1219,6 +1219,44 @@ coverage:
       - job: core/vm-firecracker
         tests: [firecracker_native::engine_refuses_unverified_executable]
   - capabilities:
+      - error:VmErrorCode.FirecrackerIdentityExhausted
+      - feature:firecracker-unique-jail-identities
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::identities_are_isolated, firecracker_native::directory_transaction_recovery]
+  - capabilities:
+      - feature:firecracker-pid-namespace-watchdog-containment
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::watchdog_kill_contains_guest, firecracker_native::watchdog_error_contains_guest]
+  - capabilities:
+      - feature:firecracker-agent-peer-authentication
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::rejects_untrusted_agent_socket, firecracker_native::jailed_lifecycle_and_network]
+  - capabilities:
+      - feature:firecracker-native-fixture-requires-setup
+    checks:
+      - job: validate
+        tests: [coverage-checker::native inventory rejects fixtures that silently skip missing setup]
+  - capabilities:
+      - feature:firecracker-isolation-positive-control
+      - feature:firecracker-disk-write-containment
+      - feature:firecracker-tap-has-no-addresses
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::isolation_positive_control, firecracker_native::jailed_lifecycle_and_network]
+  - capabilities:
+      - feature:vm-linux-serial-log-limit
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::serial::tests::serial_prefix_is_bounded_across_starts]
+  - capabilities:
+      - feature:vm-linux-qemu-refuses-isolated-sandbox-fallback
+    checks:
+      - job: core/vm-linux
+        tests: [canaveral_vm::qemu::args::tests::rejects_isolated_network_and_unimplemented_devices]
+  - capabilities:
       - feature:firecracker-durable-runtime-ownership
     checks:
       - job: core/vm-driver

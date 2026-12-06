@@ -1,108 +1,103 @@
 # Linux sandboxes
 
-A Linux sandbox is a disposable microVM for one ephemeral workload. On a
-Linux node the Firecracker driver supplies the requested architecture, vCPU
-count and memory, a private writable copy of one digest-checked raw root
-disk, and direct kernel boot with an optional initrd. A sandbox can have one
-isolated virtio NIC and a private agent stream.
+A Linux sandbox is a disposable microVM for one ephemeral workload.
+Firecracker gives it native KVM, the requested vCPU count and memory, a
+private writable copy of a digest-checked raw disk, and direct kernel
+boot with an optional initrd. It can also have one isolated virtio NIC
+and a private agent stream.
 
-## Engine and host requirements
+## Engine installation
 
 Firecracker and its Jailer run as separate Apache-2.0 executables. Both
-architectures use v1.18.0. The archive digests and member digests in
-`firecracker::engine_pin(Architecture)` come from the release and the
-verified archive's `SHA256SUMS`. Install the two members as `firecracker`
-and `jailer` under `<engine_store>/v1.18.0/<x86_64|aarch64>/`. The
+architectures use v1.18.0. Install the two members as `firecracker` and
+`jailer` under `<engine_store>/v1.18.0/<x86_64|aarch64>/`. The
 installer verifies the archive SHA-256 before extraction. The driver
-checks both executables before preparing a new instance and before a new
-launch. The launch helper checks them again. A supervisor can still
-recover and stop a recorded run if the engine store becomes unavailable. Store directories and executables must be
-root-owned, with group and other write permissions removed. See the
-[upstream release](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0)
-and the [example fixture installer](../../script/core/build-firecracker-fixture.sh).
-The verification code accepts a directory and an engine's compiled
-member pins, so QEMU can use it when it gains release pins.
+checks both executables before preparing and launching an instance.
+The adapter verifies the opened Jailer descriptor before exec and copies
+the verified Firecracker bytes to a root-owned path for Jailer.
 
-The Linux setup needs native KVM, a writable cgroup v2 subtree separate
-from the daemon's cgroup, a short private state path, and the trusted host
-helper with early dispatch to `qemu::run_helper`. The Jailer bootstrap
-requires root and starts Firecracker as the configured non-root UID and
-GID in a chroot with Firecracker's default seccomp filters. Use a
-dedicated UID and GID reserved for the installation. Kernel and initrd
-inputs are operator-provided host files. The helper requires root
-ownership and rejects writable-by-others or symlinked boot files. A
-state directory or engine store change calls for draining the
-installation before reconfiguration.
+To update the pins, obtain the release's asset digests from GitHub with
+`gh api repos/firecracker-microvm/firecracker/releases/tags/<version>`
+and compare the SHA-256 of each downloaded archive with its asset
+digest. Extract each verified archive's `SHA256SUMS`, hash its two
+versioned executables separately, and compare each hash with the entry
+for that architecture and executable. Update `engine_pin`, the
+portable pin test, and the fixture installer together. [Upstream release](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0)
 
-The optional TAP needs host `/dev/net/tun` and iproute2 at `/usr/sbin/ip`.
-The TAP lives in the workload's private network namespace. That
-namespace has no host network link, bridge, configured addresses or routes.
-The default request has no virtio NIC. The agent listens on guest
-AF_VSOCK port 1024. The node connects through the owner-only host Unix
-socket with `firecracker::connect_agent`, which handles the Firecracker
-handshake and returns an ordered byte stream. The TAP carries Ethernet
-traffic and has no path to either endpoint of the agent channel.
-Host root, the node's trusted helper, the selected kernel and the
-configured engine store are part of the trust boundary.
+The state root needs a short path on an executable filesystem. It and
+the engine store must have root-owned, non-writable-by-others
+ancestors with no symlinks. The state root itself is owner-only. The
+operator supplies trusted kernel and initrd paths with the same ancestor
+requirements. The optional TAP needs `/dev/net/tun` and the root-owned
+iproute2 executable at `/usr/bin/ip`. The launcher needs a dedicated
+writable cgroup v2 subtree and early helper dispatch via
+`qemu::run_helper`. Host root, the launch helper, and those host inputs
+are trusted.
 
-## Ownership and recovery
+## Isolation and recovery
 
-Prepare and every later mutation use `Driver::for_supervisor(&token)`.
-The disk copy and boot files are staged under an intent naming the
-installation, instance and owner verifier. The published owner record
-binds the instance to the engine configuration. An interrupted prepare
-can be retried by that supervisor. Destroy first proves the generation's
-processes absent, then durably detaches the instance directory. Its
-owner record stays available during cleanup, so the same handle can
-finish a partial destroy. The private root also holds a fixed set of
-hashed instance lock files shared across operations.
+Reserve a numeric ID range for each installation, exclusively for its
+sandbox UIDs and GIDs. The driver records the assigned identity and
+supervisor verifier in a durable receipt before writing any jail-owned
+file. It releases the identity only after removing the instance's
+files and confirming the generation cannot run. A retry of an interrupted
+prepare keeps its receipt. A retry of destroy can use the separate
+identity receipt after the detached directory's inner record is gone.
+Drain instances created by the earlier fixed-identity driver before
+enabling the range. [Firecracker v1.18.0 production guidance](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md)
 
-Each launch records its boot and generation before creating the watchdog
-and workload cgroups. The watchdog verifies the bootstrap process
-identity before permitting exec. The workload cgroup contains the
-adapter, Jailer and Firecracker, including any descendants. The
-instance directory holds the generation's jail, a link to the writable
-disk, kernel and initrd copies, device nodes, API and agent sockets,
-watchdog sockets and lifecycle records, plus serial and engine
-diagnostics. The TAP disappears when the workload's network namespace
-loses its final process. The workload cgroup must be empty before
-removal, and the watchdog cgroup is removed once empty. On a later
-generation, the adapter rebuilds the jail after the previous run's
-absence is established. Destroy removes the remaining instance files.
-On reboot, Linux removes process, cgroup and network namespace state.
-The boot ID in the record prevents a stale launch from identifying a
-new process.
+The watchdog admits the adapter as PID 1 of a new PID namespace.
+Jailer and Firecracker stay inside that namespace and the workload
+cgroup. Jailer switches to the assigned UID and GID, sets up the chroot,
+and leaves Firecracker's default seccomp filters enabled. The adapter
+retains its watchdog parent-death signal. Linux kills the namespace's
+remaining processes if PID 1 dies, while the watchdog writes
+`cgroup.kill` on its ordinary and error exits. The Jailer's optional
+`--new-pid-ns` is unnecessary because the namespace already includes
+the adapter and the engine. [Pinned Jailer documentation](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/jailer.md)
 
+The optional TAP has no addresses and lives in a private network
+namespace with no host link or routes. The TAP disappears when its
+namespace loses its last process. The guest agent listens on AF_VSOCK
+port 1024. The driver opens the expected Unix socket without following
+symlinks, verifies the peer UID and GID against the reservation, and
+performs the handshake before returning an ordered stream.
+
+Prepare and every mutation use `Driver::for_supervisor(&token)`.
 `start_paused` configures the microVM without executing guest
-instructions. An armed, generation-bound watchdog deadline authorizes
-the first resume. The watchdog uses a boot clock and can pause or
-kill the workload without the daemon. A stale fencing epoch cannot
-replace the deadline.
+instructions. A generation-bound watchdog deadline authorizes the first
+resume. A stale fencing epoch cannot replace it. Destroy proves the
+workload absent before removing its jail, writable disk, boot files,
+sockets, and logs. Linux removes processes, cgroups, and namespaces on
+reboot. The recorded boot ID prevents an old generation from
+identifying a new process. Linux QEMU and Firecracker retain at most
+4 MiB of each instance's serial log across launches.
 
 ## Callers and verification
 
-Call `select_engine(&VmSpec, needs_additional_devices)` once per sandbox
+Call `select_engine(&VmSpec) -> SandboxSelection` with the full device
 request. Firecracker handles direct kernel boot with the minimal device
-set and either no network or `NamedAttachment("isolated")`. QEMU handles
-requests with other boot or device requirements. A driver can still
-refuse a request it cannot realize. The Linux constructor is
-`FirecrackerDriver::new(Config) -> Result<FirecrackerDriver>`.
-Pass a resolved `LocalImage` (the `BootDisk` path and SHA-256) in the
-`VmSpec`, then use the existing `Driver` preparation and lifecycle
-methods. At agent connect time call
-`connect_agent(&Path, Duration) -> io::Result<UnixStream>` on
-`Prepared::agent_socket` for Firecracker. Apple direct kernel boot
-can use the same `VmSpec` and `Driver` contract with its own
-transport-to-stream adapter.
+set and either `Network::None` or `Network::Isolated`. Requests with
+other requirements select the `HostCredentials` boundary for QEMU.
+That QEMU path runs with the helper's host credentials and currently
+lacks a chroot, credential drop, and QEMU seccomp. It refuses
+`Network::Isolated` and additional devices it cannot provide. Using it
+for hostile sandboxes requires matching private network and agent
+transports, per-instance credentials, explicit privilege dropping, and
+testing `-sandbox on` with disk and device access under those credentials.
 
-The required `core/vm-firecracker` job uses x86-64 KVM. The same fixture
-passed on ARM64 with nested KVM in the Linux lab. It downloads checksum-pinned Linux 6.18.62 binaries
-from a fixed Firecracker CI build and compiles only the static echo init. It installs the verified engine under
-`/var/lib/canaveral-firecracker` because Ubuntu may mount `/run` with `noexec`.
-It exercises lifecycle, crash cleanup, the deadline after launcher death,
-and traffic through vsock with a TCP canary at the same port outside the
-guest's network namespace. The job fails if KVM is absent. A physical
-host reboot with persistent state and physical suspend timing require
-additional native runs. The Apple backend,
-image-store lookups, routed attachments, snapshots, warm pools and the
-ephemeral API are separate work.
+Use `FirecrackerDriver::new(Config) -> Result<FirecrackerDriver>` and
+pass a resolved `LocalImage` as the `BootDisk` in the spec. The driver
+supplies `connect_agent(&InstanceHandle, Duration) -> io::Result<UnixStream>`.
+Apple direct kernel boot can use the same `VmSpec` and `Driver` with
+its own stream adapter.
+
+The required x86-64 KVM job uses pinned Linux 6.18.62 binaries and
+builds a static echo init. It exercises lifecycle, crash recovery,
+watchdog loss, identity isolation, and the agent stream. The network
+test also places a reachable TCP canary directly on the TAP to check that
+the guest detects a broken boundary. Setup or KVM absence fails the job.
+ARM64 uses the same fixture in the nested-KVM lab. A physical host
+reboot and suspend timing require additional native runs. The Apple
+backend, image store, routed attachments, snapshots, warm pools, and
+ephemeral API remain separate work.

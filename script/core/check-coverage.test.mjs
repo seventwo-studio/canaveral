@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, rustMembers, swiftTestNames } from './check-coverage.mjs';
+import { assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, rustMembers, swiftTestNames } from './check-coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
   const inventory = [
@@ -122,4 +122,16 @@ test('supervisor registration derives the Rust surface and requires mapped proof
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
   assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+
+test('native inventory rejects fixtures that silently skip missing setup', () => {
+  const setup = 'CNV_FC_STORE';
+  assert.throws(() => assertFixtureRequiresSetup('fixture', setup, () => ({ status: 0, stderr: '' })),
+    /must refuse to run/);
+  assertFixtureRequiresSetup('fixture', setup, (file, args, options) => {
+    assert.equal(file, 'fixture');
+    assert.deepEqual(args, []);
+    assert.equal(Object.hasOwn(options.env, setup), false);
+    return { status: 2, stderr: `fixture requires ${setup}` };
+  });
 });

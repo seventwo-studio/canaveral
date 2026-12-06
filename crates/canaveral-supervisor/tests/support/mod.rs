@@ -107,6 +107,7 @@ impl TestVm {
             network: Network::None,
             serial_log: false,
             agent_channel: false,
+            additional_devices: Vec::new(),
         };
         let handle = if protected {
             memory.scoped(&fixture_owner()).prepare(workload, &spec)

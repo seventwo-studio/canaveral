@@ -10,11 +10,10 @@ pub use crate::engine_store::verify_digest as verify_engine;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{connect_agent, Config, FirecrackerDriver};
+pub use linux::{Config, FirecrackerDriver};
 
 /// Phase 4 can resolve an image reference into this digest-checked local input.
 pub type LocalImage = crate::BootDisk;
-pub const ISOLATED_NETWORK: &str = "isolated";
 pub const AGENT_PORT: u32 = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,17 +22,34 @@ pub enum SandboxEngine {
     Qemu,
 }
 
-/// An image or device that needs a fuller machine model uses QEMU. An
-/// isolated NIC is optional; a named routed attachment is a later contract.
-pub fn select_engine(spec: &VmSpec, needs_additional_devices: bool) -> SandboxEngine {
-    let supported_network = match &spec.network {
-        Network::None => true,
-        Network::NamedAttachment(name) => name == ISOLATED_NETWORK,
-    };
-    if !needs_additional_devices && matches!(spec.boot, Boot::Kernel { .. }) && supported_network {
-        SandboxEngine::Firecracker
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SandboxBoundary {
+    JailedMicroVm,
+    HostCredentials,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SandboxSelection {
+    pub engine: SandboxEngine,
+    pub boundary: SandboxBoundary,
+}
+
+/// Select using the actual request. A caller must explicitly accept the
+/// host-credential boundary before routing a sandbox to QEMU.
+pub fn select_engine(spec: &VmSpec) -> SandboxSelection {
+    if spec.additional_devices.is_empty()
+        && matches!(spec.boot, Boot::Kernel { .. })
+        && matches!(spec.network, Network::None | Network::Isolated)
+    {
+        SandboxSelection {
+            engine: SandboxEngine::Firecracker,
+            boundary: SandboxBoundary::JailedMicroVm,
+        }
     } else {
-        SandboxEngine::Qemu
+        SandboxSelection {
+            engine: SandboxEngine::Qemu,
+            boundary: SandboxBoundary::HostCredentials,
+        }
     }
 }
 
@@ -91,7 +107,7 @@ pub fn render_config(spec: &VmSpec) -> io::Result<Value> {
     else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    if select_engine(spec, false) != SandboxEngine::Firecracker
+    if select_engine(spec).engine != SandboxEngine::Firecracker
         || spec.vcpus == 0
         || spec.memory_mib == 0
     {
@@ -138,31 +154,45 @@ mod tests {
             network: Network::None,
             serial_log: false,
             agent_channel: true,
+            additional_devices: Vec::new(),
         }
     }
 
     #[test]
     fn selection_and_device_rendering_are_explicit() {
         let mut request = spec();
-        assert_eq!(select_engine(&request, false), SandboxEngine::Firecracker);
-        assert_eq!(select_engine(&request, true), SandboxEngine::Qemu);
+        assert_eq!(select_engine(&request).engine, SandboxEngine::Firecracker);
+        request
+            .additional_devices
+            .push(crate::AdditionalDevice::UsbController);
+        assert_eq!(
+            select_engine(&request),
+            SandboxSelection {
+                engine: SandboxEngine::Qemu,
+                boundary: SandboxBoundary::HostCredentials,
+            }
+        );
+        assert!(render_config(&request).is_err());
+        request.additional_devices.clear();
         let config = render_config(&request).unwrap();
         assert_eq!(config["network-interfaces"], json!([]));
         assert_eq!(config["drives"][0]["path_on_host"], "/disk");
+        assert_eq!(config["drives"][0]["is_read_only"], false);
+        assert_eq!(config["vsock"]["guest_cid"], 3);
         assert_eq!(config["vsock"]["uds_path"], "/vsock");
         assert_eq!(
             config["machine-config"],
             json!({"vcpu_count": 2, "mem_size_mib": 256})
         );
-        request.network = Network::NamedAttachment(ISOLATED_NETWORK.into());
+        request.network = Network::Isolated;
         let config = render_config(&request).unwrap();
         assert_eq!(config["network-interfaces"][0]["host_dev_name"], TAP);
         request.network = Network::NamedAttachment("routed".into());
-        assert_eq!(select_engine(&request, false), SandboxEngine::Qemu);
+        assert_eq!(select_engine(&request).engine, SandboxEngine::Qemu);
         assert!(render_config(&request).is_err());
         request.network = Network::None;
         request.boot = Boot::Efi;
-        assert_eq!(select_engine(&request, false), SandboxEngine::Qemu);
+        assert_eq!(select_engine(&request).engine, SandboxEngine::Qemu);
         assert!(render_config(&request).is_err());
         request.boot = Boot::Kernel {
             kernel: "/arbitrary/name".into(),
@@ -176,6 +206,11 @@ mod tests {
         assert_eq!(config["boot-source"]["initrd_path"], "/initrd");
         assert!(config.get("vsock").is_none());
         assert_eq!(config["machine-config"]["mem_size_mib"], 64);
+        request.vcpus = 0;
+        assert!(render_config(&request).is_err());
+        request.vcpus = 1;
+        request.memory_mib = 0;
+        assert!(render_config(&request).is_err());
     }
 
     #[test]
@@ -183,19 +218,31 @@ mod tests {
         let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         verify_engine(&b""[..], digest).unwrap();
         assert!(verify_engine(&b"modified"[..], digest).is_err());
-        let x86 = engine_pin(Architecture::X86_64);
-        let arm = engine_pin(Architecture::Aarch64);
-        assert_ne!(x86.archive_sha256, arm.archive_sha256);
-        for pin in [x86, arm] {
-            assert!(pin.archive.contains(pin.version));
-            for hash in [
-                pin.archive_sha256,
-                pin.firecracker_sha256,
-                pin.jailer_sha256,
-            ] {
-                assert_eq!(hash.len(), 64);
-                assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            }
+        let expected = [
+            (
+                Architecture::X86_64,
+                "x86_64",
+                "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd",
+                "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
+                "ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460",
+            ),
+            (
+                Architecture::Aarch64,
+                "aarch64",
+                "2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2",
+                "6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3",
+                "7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540",
+            ),
+        ];
+        for (arch, label, archive, firecracker, jailer) in expected {
+            let pin = engine_pin(arch);
+            assert!(pin.archive.ends_with(&format!(
+                "/{}/firecracker-{}-{label}.tgz",
+                pin.version, pin.version
+            )));
+            assert_eq!(pin.archive_sha256, archive, "{label} archive");
+            assert_eq!(pin.firecracker_sha256, firecracker, "{label} firecracker");
+            assert_eq!(pin.jailer_sha256, jailer, "{label} jailer");
         }
     }
 }

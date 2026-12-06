@@ -24,7 +24,7 @@ pub(super) const ENTRY: &str = "firecracker-adapter";
 const JAIL: &str = "j/firecracker/microvm/root";
 const API: &str = "j/firecracker/microvm/root/api";
 pub(super) const VSOCK: &str = "j/firecracker/microvm/root/vsock";
-const SYSTEM_IP: &str = "/usr/sbin/ip";
+const SYSTEM_IP: &str = "/usr/bin/ip";
 const HTTP_MAX: usize = 64 * 1024;
 
 fn invalid() -> io::Error {
@@ -87,6 +87,9 @@ pub(super) fn stage(
     let Boot::Kernel { kernel, initrd, .. } = &spec.boot else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
+    for path in std::iter::once(kernel).chain(initrd.iter()) {
+        crate::engine_store::verify_host_directory(path.parent().ok_or_else(invalid)?)?;
+    }
     let disk = copy(base, &directory.join("sandbox-disk"))?;
     rustix::fs::fchown(
         &disk,
@@ -147,19 +150,19 @@ fn isolated_network(spec: &VmSpec, runtime: &Runtime) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if spec.network != Network::None {
-        let entry = Path::new(SYSTEM_IP);
-        crate::engine_store::verify_host_directory(entry.parent().ok_or_else(invalid)?)?;
-        // Ubuntu ships this path as an alias. Verify the resolved tool and
-        // every parent before executing it as root.
-        let ip = entry.canonicalize()?;
+        let ip = Path::new(SYSTEM_IP);
         crate::engine_store::verify_host_directory(ip.parent().ok_or_else(invalid)?)?;
-        crate::engine_store::open_host_file(&ip)?;
         let uid = runtime.uid.to_string();
         for argv in [
             &["tuntap", "add", "dev", TAP, "mode", "tap", "user", &uid][..],
+            &["link", "set", "dev", TAP, "addrgenmode", "none"][..],
             &["link", "set", "dev", TAP, "up"][..],
         ] {
-            let child = process::spawn_native(quiet_command(&ip).args(argv))?;
+            let mut command = quiet_command(ip);
+            command.args(argv);
+            let executable =
+                process::NativeExec::with_file(&command, crate::engine_store::open_host_file(ip)?)?;
+            let child = process::spawn_executable(&mut command, executable, None, false)?;
             super::wait_tool(child)?;
         }
     }
@@ -172,10 +175,24 @@ fn spawn_jailer(spec: &VmSpec, runtime: &Runtime, cgroup: &Path) -> io::Result<C
         .map_err(io::Error::other)?;
     // The workload bootstrap has already joined the recorded leaf. The
     // jailer stays in it and keeps its default seccomp filters.
-    let mut command = quiet_command(&runtime.engine_directory.join("jailer"));
+    let pin = engine_pin(super::native_architecture().ok_or_else(invalid)?);
+    let jailer_path = runtime.engine_directory.join("jailer");
+    let mut jailer = crate::engine_store::open_host_file(&jailer_path)?;
+    crate::firecracker::verify_engine(&mut jailer, pin.jailer_sha256)?;
+    let firecracker =
+        crate::engine_store::open_host_file(&runtime.engine_directory.join("firecracker"))?;
+    fs::create_dir("j/source")?;
+    let engine = std::env::current_dir()?.join("j/source/firecracker");
+    copy(firecracker, &engine)?;
+    crate::firecracker::verify_engine(
+        crate::engine_store::open_host_file(&engine)?,
+        pin.firecracker_sha256,
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o555))?;
+    let mut command = quiet_command(&jailer_path);
     command
         .args(["--id", "microvm", "--exec-file"])
-        .arg(runtime.engine_directory.join("firecracker"))
+        .arg(engine)
         .args([
             "--uid",
             &runtime.uid.to_string(),
@@ -195,11 +212,14 @@ fn spawn_jailer(spec: &VmSpec, runtime: &Runtime, cgroup: &Path) -> io::Result<C
     writeln!(diagnostics, "starting pinned jailer for sandbox")?;
     command.stderr(Stdio::from(diagnostics));
     if spec.serial_log {
-        command.stdout(Stdio::from(
-            OpenOptions::new().append(true).open(super::SERIAL_LOG)?,
-        ));
+        command.stdout(Stdio::piped());
     }
-    process::spawn_native(&mut command)
+    let executable = process::NativeExec::with_file(&command, jailer)?;
+    let mut child = process::spawn_executable(&mut command, executable, None, false)?;
+    if let Some(stdout) = child.stdout.take() {
+        super::serial::collect(stdout, Path::new(super::SERIAL_LOG));
+    }
+    Ok(child)
 }
 
 pub(super) fn run(args: &[OsString]) -> io::Result<()> {
@@ -221,14 +241,10 @@ pub(super) fn run(args: &[OsString]) -> io::Result<()> {
         .map_err(io::Error::other)?
         .ok_or_else(invalid)?;
     let identity = run.identity.as_ref().ok_or_else(invalid)?;
-    if run.generation != generation
-        || run.boot != super::current_boot()?
-        || !run.supervised
-        || Some(identity.pid) != i32::try_from(std::process::id()).ok()
-        || identity.open()?.is_none()
-    {
+    if run.generation != generation || run.boot != super::current_boot()? || !run.supervised {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    identity.verify_namespace_init()?;
     let cgroup = run.cgroup(owner.handle.id).ok_or_else(invalid)?;
     let result = run_generation(&owner.spec, &runtime, &cgroup);
     if let Err(error) = &result {

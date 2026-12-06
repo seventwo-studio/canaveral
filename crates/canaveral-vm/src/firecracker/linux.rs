@@ -1,4 +1,4 @@
-use super::{engine_pin, Runtime, AGENT_PORT};
+use super::{engine_pin, AGENT_PORT};
 use crate::{
     qemu::{self, wire},
     Architecture, ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -22,8 +22,8 @@ pub struct Config {
     pub helper: PathBuf,
     pub cgroup_subtree: PathBuf,
     pub limits: Limits,
-    pub jail_uid: u32,
-    pub jail_gid: u32,
+    /// IDs reserved exclusively for this installation, used for both UID and GID.
+    pub jail_ids: std::ops::RangeInclusive<u32>,
 }
 
 pub struct FirecrackerDriver(qemu::QemuDriver);
@@ -35,13 +35,12 @@ impl FirecrackerDriver {
             "aarch64" => Architecture::Aarch64,
             _ => return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec)),
         };
-        let runtime = Runtime {
+        let pool = qemu::FirecrackerPool {
             engine_directory: config
                 .engine_store
                 .join(engine_pin(architecture).version)
                 .join(std::env::consts::ARCH),
-            uid: config.jail_uid,
-            gid: config.jail_gid,
+            ids: config.jail_ids,
         };
         if !config.cgroup_subtree.starts_with("/sys/fs/cgroup") {
             return Err(DriverError::Refused(ErrorCode::InvalidCgroupV2Subtree));
@@ -57,9 +56,19 @@ impl FirecrackerDriver {
                 limits: config.limits,
                 firmware: None,
             },
-            runtime,
+            pool,
         )?;
         Ok(Self(driver))
+    }
+
+    /// Connect only to this owned instance's agent socket and jail identity.
+    pub fn connect_agent(
+        &self,
+        instance: &InstanceHandle,
+        timeout: Duration,
+    ) -> io::Result<UnixStream> {
+        let (endpoint, identity) = self.0.agent_endpoint(instance).map_err(io::Error::other)?;
+        connect_agent(&endpoint, identity, timeout)
     }
 
     #[cfg(feature = "testing")]
@@ -117,11 +126,32 @@ impl Driver for FirecrackerDriver {
 }
 
 /// Adapt the Firecracker host-side vsock handshake to an ordered byte stream.
-pub fn connect_agent(endpoint: &Path, timeout: Duration) -> io::Result<UnixStream> {
+fn connect_agent(endpoint: &Path, identity: u32, timeout: Duration) -> io::Result<UnixStream> {
+    use rustix::fs::{fstat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
+    let limit = wire::BootInstant::now()
+        .checked_add(timeout)
+        .ok_or(io::ErrorKind::InvalidInput)?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut stream = wire::connect(endpoint, wire::BootInstant::after(timeout))?;
+    let socket = openat2(
+        CWD,
+        endpoint,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    if FileType::from_raw_mode(fstat(&socket)?.st_mode) != FileType::Socket {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // procfs refers to the pinned socket inode, even if the jail replaces
+    // the pathname between validation and connect.
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", socket.as_raw_fd()));
+    let mut stream = wire::connect(&pinned, limit)?;
+    let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+    if peer.uid.as_raw() != identity || peer.gid.as_raw() != identity {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     stream.set_nonblocking(false)?;
     let remaining = || {
         deadline
