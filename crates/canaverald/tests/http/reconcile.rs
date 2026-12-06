@@ -4389,7 +4389,15 @@ async fn volume_first_create_waits_for_the_whole_replica_attachment() {
             .runs
             .iter()
             .all(|run| run.first_dispatch.is_none()));
-        let attach = engine(volume, copy_id, VolumeOperation::Attach, copy.epoch).await;
+        let attach = engine(
+            volume,
+            copy_id,
+            VolumeOperation::Attach {
+                exposure: VolumeExposure::Descriptor,
+            },
+            copy.epoch,
+        )
+        .await;
         finish(volume, copy_id, attach, 2, VolumeEvent::Attached).await;
         f.passes(&mut controller, 24).await;
     }

@@ -1662,7 +1662,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 16);
+    assert_eq!(header.raft_format, 17);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,
@@ -2043,6 +2043,19 @@ async fn volume_dispatch_and_ledger_survive_restart_and_snapshot() {
     assert_eq!(dispatch.operation_id, 2);
     assert_eq!(dispatch.generation, 2);
     assert_eq!(dispatch.engine_generation, 1);
+    let volume_id = volume_engine_id(object);
+    let query_floor = || read(QueryKind::VolumeEngineFloor { volume_id });
+    let floor = VolumeEngineFloor {
+        volume_id,
+        copy_id,
+        generation: 1,
+        epoch: 1,
+        deleted: false,
+    };
+    assert_eq!(
+        store.read(query_floor()).await.unwrap().unwrap().value,
+        View::VolumeEngineFloor(Some(floor))
+    );
     let mut image = build(&store.database).await.unwrap();
     let destination = tempfile::tempdir().unwrap();
     let receiver = crate::SqliteStore::create_empty_member(
@@ -2158,6 +2171,15 @@ async fn volume_dispatch_and_ledger_survive_restart_and_snapshot() {
         panic!("no ledger");
     };
     assert!(ledger.volume_copies.is_empty());
+    store.shutdown().await.unwrap();
+    store = crate::SqliteStore::open(&path, marker).await.unwrap();
+    assert_eq!(
+        store.read(query_floor()).await.unwrap().unwrap().value,
+        View::VolumeEngineFloor(Some(VolumeEngineFloor {
+            deleted: true,
+            ..floor
+        }))
+    );
     assert_eq!(
         store
             .read(Query {

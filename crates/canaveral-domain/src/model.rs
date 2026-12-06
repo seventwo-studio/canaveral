@@ -41,6 +41,9 @@ pub enum Collection {
         project: ProjectScope,
         volume_id: Uuid,
     },
+    VolumeEngineFloors {
+        node_id: Uuid,
+    },
     PermanentReconcile,
     PermanentRuns {
         node: NodeActor,

@@ -1782,3 +1782,24 @@ coverage:
         tests:
           - http::reconcile_cases::bad_scan_page_backs_off_and_later_intent_still_runs
           - canaveral_store::records::tests::scan_cursor_reads_keys_without_decoding_a_failed_record
+
+  - capabilities:
+      - state:VolumeExposure.Descriptor
+      - state:VolumeExposure.Path
+      - feature:volume-attach-exposure-replay
+      - feature:volume-path-detach-proof
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::path_attachment_replay_and_detach_use_the_exact_committed_identity
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:VolumeEngineFloor
+      - query:VolumeEngineFloors
+      - feature:volume-engine-floors
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::engine_floors_are_scoped_paginated_and_keep_deleted_ids
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot

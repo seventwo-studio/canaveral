@@ -30,6 +30,7 @@ pub enum RecordKey {
     PermanentRuns(Object),
     VolumeCopy(Object),
     VolumeCopyIdentity(Uuid),
+    VolumeFloorRevision(Uuid),
     ExecutionVolumes(Version),
     VolumeConsumerStopped(Version),
     VolumeUsage(EphemeralScope),
@@ -167,6 +168,7 @@ pub enum Record {
     PermanentPermit(ReportPermit),
     PermanentRuns(Vec<PermanentRun>),
     VolumeCopy(Box<VolumeCopy>),
+    VolumeEngineFloor(VolumeEngineFloor),
     VolumeBytes(u64),
     VolumeObjects(Vec<Object>),
     PermanentRestart(PermanentRestart),
@@ -341,6 +343,7 @@ impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
             Self::Nodes
+            | Self::VolumeEngineFloors { .. }
             | Self::PermanentReconcile
             | Self::PermanentRuns { .. }
             | Self::Organisations
@@ -394,7 +397,9 @@ impl Collection {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
             Self::Volumes { .. } => return Action::ReadVolume,
-            Self::LiveVolumes { .. } | Self::VolumeReferences { .. } => return Action::Internal,
+            Self::LiveVolumes { .. }
+            | Self::VolumeReferences { .. }
+            | Self::VolumeEngineFloors { .. } => return Action::Internal,
             Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
                 return Action::Internal
             }
@@ -422,7 +427,9 @@ impl Collection {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
             Self::Volumes { .. } => return Action::ReadVolume,
-            Self::LiveVolumes { .. } | Self::VolumeReferences { .. } => return Action::Internal,
+            Self::LiveVolumes { .. }
+            | Self::VolumeReferences { .. }
+            | Self::VolumeEngineFloors { .. } => return Action::Internal,
             Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
                 return Action::Internal
             }
@@ -753,6 +760,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::Ephemeral { .. } => project_role.is_some(),
                                 Collection::LiveVolumes { .. }
                                 | Collection::VolumeReferences { .. }
+                                | Collection::VolumeEngineFloors { .. }
                                 | Collection::PermanentLive { .. }
                                 | Collection::PermanentReconcile
                                 | Collection::PermanentRuns { .. } => false,
@@ -1364,6 +1372,12 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         }
         QueryKind::PlanVolume { object } => storage::plan_volume(reader, identity, object)?,
         QueryKind::VolumeCopy { object } => storage::copy_view(reader, identity, object)?,
+        QueryKind::VolumeEngineFloor { volume_id } => {
+            storage::engine_floor(reader, identity, volume_id)?
+        }
+        QueryKind::VolumeEngineFloors { after, limit } => {
+            storage::engine_floors(reader, identity, after, limit)?
+        }
         QueryKind::Me => {
             check(reader, identity, GET_ME.action(), Target::Public)?;
             let Identity::Person { account, .. } = identity else {
@@ -1521,6 +1535,7 @@ fn list(
         Collection::LiveVolumes { .. }
         | Collection::VolumeReferences { .. }
         | Collection::PermanentLive { .. }
+        | Collection::VolumeEngineFloors { .. }
         | Collection::PermanentReconcile
         | Collection::PermanentRuns { .. } => None,
         Collection::Volumes { project }

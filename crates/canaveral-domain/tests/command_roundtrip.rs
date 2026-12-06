@@ -805,6 +805,7 @@ fn samples() -> Golden {
         epoch: 2,
         consumer: Some(work),
         operation: VolumeOperation::ResolveDetach { proof_id: id },
+        proof_id: Some(id),
     };
     let storage_mutations = [
         (
@@ -850,6 +851,18 @@ fn samples() -> Golden {
                 generation: 2,
                 epoch: 2,
                 operation: dispatch.operation,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::BeginVolumeOperation {
+                object: volume,
+                copy_id: id,
+                generation: 2,
+                epoch: 2,
+                operation: VolumeOperation::Attach {
+                    exposure: VolumeExposure::Path,
+                },
             },
         ),
         (

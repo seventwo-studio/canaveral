@@ -80,11 +80,19 @@ pub struct Volume {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeExposure {
+    Descriptor,
+    Path,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VolumeAttachment {
     pub work: PermanentWork,
     pub attached: bool,
     pub first_dispatch: Option<Version>,
+    pub exposure: Option<VolumeExposure>,
     pub held: bool,
 }
 
@@ -191,7 +199,7 @@ pub enum VolumeEngineState {
 pub enum VolumeOperation {
     Provision,
     Grow,
-    Attach,
+    Attach { exposure: VolumeExposure },
     Detach,
     ResolveDetach { proof_id: Uuid },
     Delete,
@@ -208,10 +216,54 @@ pub struct VolumeDispatch {
     pub epoch: Version,
     pub consumer: Option<PermanentWork>,
     pub operation: VolumeOperation,
+    pub proof_id: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeEngineFloor {
+    pub volume_id: Uuid,
+    pub copy_id: Uuid,
+    pub generation: Version,
+    pub epoch: Version,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VolumeEngineFloorPage {
+    pub revision: Version,
+    pub items: Vec<VolumeEngineFloor>,
+    pub next_after: Option<Uuid>,
+}
+
+/// The engine namespace includes the project because public volume UUIDs
+/// can repeat across projects on the same host.
+pub fn volume_engine_id(object: Object) -> Uuid {
+    engine_uuid(&("volume-engine-v1", object))
+}
+
+/// This identifies a proof; it grants no authority until BeginVolumeOperation
+/// verifies the committed stop and returns the proof ID in its dispatch.
+pub fn volume_detach_proof_id(object: Object, copy: &VolumeCopy) -> Option<Uuid> {
+    let attachment = copy.attachment?;
+    (attachment.exposure == Some(VolumeExposure::Path)).then(|| {
+        engine_uuid(&(
+            "volume-detach-v1",
+            volume_engine_id(object),
+            copy.id,
+            copy.engine_generation,
+            copy.epoch,
+            attachment.work,
+        ))
+    })
 }
 
 pub fn volume_consumer_id(work: PermanentWork) -> Uuid {
-    let identity = serde_json::to_vec(&work).expect("serializable execution identity");
+    engine_uuid(&work)
+}
+
+fn engine_uuid(identity: &impl Serialize) -> Uuid {
+    let identity = serde_json::to_vec(identity).expect("serializable engine identity");
     let hash = crate::Fingerprint::of(&identity);
     Uuid::from_bytes(hash.bytes()[..16].try_into().expect("fixed length"))
 }

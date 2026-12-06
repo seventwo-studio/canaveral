@@ -8,6 +8,7 @@ test('workload driver methods, reconciliation states and limits are derived from
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
   assert.ok(state.includes('VolumeOperation.ResolveDetach'));
+  assert.ok(state.includes('VolumeExposure.Path'));
   assert.ok(state.includes('VolumeEvent.DetachUnknown'));
   assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
   assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));

@@ -418,7 +418,12 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
         Applied::Rejected(ErrorCode::VolumeWriterBusy)
     );
 
-    let Applied::VolumeDispatch(attach) = f.begin(volume, VolumeOperation::Attach) else {
+    let Applied::VolumeDispatch(attach) = f.begin(
+        volume,
+        VolumeOperation::Attach {
+            exposure: VolumeExposure::Descriptor,
+        },
+    ) else {
         panic!("no attach dispatch");
     };
     assert_eq!(
@@ -426,7 +431,12 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
         Some(attach.operation_id)
     );
     assert_eq!(
-        f.begin(volume, VolumeOperation::Attach),
+        f.begin(
+            volume,
+            VolumeOperation::Attach {
+                exposure: VolumeExposure::Descriptor
+            }
+        ),
         Applied::VolumeDispatch(attach)
     );
     let report = f.report(volume, VolumeEvent::Attached);
@@ -635,7 +645,12 @@ fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
         f.volume(volume).conditions,
         [VolumeCondition::AttachmentPending]
     );
-    f.begin(volume, VolumeOperation::Attach);
+    f.begin(
+        volume,
+        VolumeOperation::Attach {
+            exposure: VolumeExposure::Descriptor,
+        },
+    );
     f.complete(volume, VolumeEvent::Attached);
     f.begin(volume, VolumeOperation::Observe);
     f.complete(
@@ -837,4 +852,282 @@ fn volume_parent_and_references_are_project_scoped() {
         Applied::Resource(_)
     ));
     assert_eq!(requirements(&f), expected);
+}
+
+fn engine_floor(f: &Volumes, actor: NodeActor, object: Object) -> Option<VolumeEngineFloor> {
+    let View::VolumeEngineFloor(floor) = read_as(
+        &f.tx,
+        Actor::Node(actor),
+        QueryKind::VolumeEngineFloor {
+            volume_id: volume_engine_id(object),
+        },
+    )
+    .unwrap() else {
+        panic!("no floor response")
+    };
+    floor
+}
+
+#[test]
+fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    f.allocate(volume, id(400), HOST);
+    f.begin(volume, VolumeOperation::Provision);
+    assert!(matches!(
+        f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 }),
+        Applied::Resource(_)
+    ));
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    let workload = f.workload(volume, 1);
+    let work = f.grant(workload, 0);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work }
+        ),
+        Applied::Empty
+    );
+
+    let path = VolumeOperation::Attach {
+        exposure: VolumeExposure::Path,
+    };
+    let Applied::VolumeDispatch(marked) = f.begin(volume, path) else {
+        panic!("no attach")
+    };
+    assert_eq!(f.begin(volume, path), Applied::VolumeDispatch(marked));
+    assert_eq!(
+        f.copy(volume).attachment.unwrap().exposure,
+        Some(VolumeExposure::Path)
+    );
+    assert_eq!(
+        f.begin(
+            volume,
+            VolumeOperation::Attach {
+                exposure: VolumeExposure::Descriptor
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeNotReady)
+    );
+    assert!(matches!(
+        f.complete(volume, VolumeEvent::Attached),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        f.begin(volume, VolumeOperation::Detach),
+        Applied::Rejected(ErrorCode::VolumeNotReady)
+    );
+    let copy = f.copy(volume);
+    let proof = volume_detach_proof_id(volume, &copy).unwrap();
+
+    assert!(matches!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::ReportPermanent {
+                object: workload,
+                report: ReplicaReport {
+                    permit_id: work.permit.id,
+                    replica: 0,
+                    generation: work.permit.generation,
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: ReplicaState::Stopped,
+                    stop_evidence: Some(StopEvidence::AbsenceConfirmed),
+                }
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    let Applied::VolumeDispatch(detach) = f.begin(volume, VolumeOperation::Detach) else {
+        panic!("no detach")
+    };
+    assert_eq!(detach.proof_id, Some(proof));
+    assert_eq!(detach.consumer, Some(work));
+    let other_execution = VolumeAttachment {
+        work: PermanentWork {
+            permit: ReportPermit {
+                id: work.permit.id + 1,
+                ..work.permit
+            },
+            ..work
+        },
+        ..copy.attachment.unwrap()
+    };
+    for wrong_proof in [
+        None,
+        volume_detach_proof_id(
+            volume,
+            &VolumeCopy {
+                id: id(401),
+                ..copy
+            },
+        ),
+        volume_detach_proof_id(
+            volume,
+            &VolumeCopy {
+                engine_generation: copy.engine_generation + 1,
+                ..copy
+            },
+        ),
+        volume_detach_proof_id(
+            volume,
+            &VolumeCopy {
+                epoch: copy.epoch + 1,
+                ..copy
+            },
+        ),
+        volume_detach_proof_id(
+            volume,
+            &VolumeCopy {
+                attachment: Some(other_execution),
+                ..copy
+            },
+        ),
+    ] {
+        assert_eq!(
+            f.complete(
+                volume,
+                VolumeEvent::Detached {
+                    proof_id: wrong_proof
+                }
+            ),
+            Applied::Rejected(ErrorCode::VolumeReportStale)
+        );
+        assert!(f.copy(volume).attachment.is_some());
+    }
+    assert!(matches!(
+        f.complete(
+            volume,
+            VolumeEvent::Detached {
+                proof_id: Some(proof)
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(f.copy(volume).attachment.is_none());
+}
+
+#[test]
+fn engine_floors_are_scoped_paginated_and_keep_deleted_ids() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    let (retired, _) = f.create(301, 4096);
+    let (remote, _) = f.create(302, 4096);
+    assert!(matches!(
+        f.allocate(volume, id(400), HOST),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        f.allocate(retired, id(401), HOST),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        f.allocate(remote, id(402), SECOND),
+        Applied::Resource(_)
+    ));
+    assert!(engine_floor(&f, HOST, remote).is_none());
+    assert!(engine_floor(&f, SECOND, volume).is_none());
+    assert_eq!(
+        read_as(
+            &f.tx,
+            Actor::Node(NodeActor {
+                incarnation: HOST.incarnation + 1,
+                ..HOST
+            }),
+            QueryKind::VolumeEngineFloors {
+                after: None,
+                limit: 1
+            }
+        ),
+        Err(ErrorCode::VolumeReportAuthority)
+    );
+
+    let page = |f: &Volumes, after| {
+        let View::VolumeEngineFloors(page) = read_as(
+            &f.tx,
+            Actor::Node(HOST),
+            QueryKind::VolumeEngineFloors { after, limit: 1 },
+        )
+        .unwrap() else {
+            panic!("no floors")
+        };
+        page
+    };
+    let first = page(&f, None);
+    let second = page(&f, first.next_after);
+    assert_eq!(first.revision, second.revision);
+    assert!(second.next_after.is_none());
+    assert!(first.items[0].volume_id < second.items[0].volume_id);
+    assert_eq!(
+        [first.items[0].volume_id, second.items[0].volume_id]
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        [volume_engine_id(volume), volume_engine_id(retired)]
+            .into_iter()
+            .collect()
+    );
+    let same_public_id = volume_object(
+        ProjectScope {
+            project_id: id(999),
+            ..f.project
+        },
+        volume.id,
+    );
+    assert_ne!(volume_engine_id(same_public_id), volume_engine_id(volume));
+
+    let old = engine_floor(&f, HOST, volume).unwrap();
+    f.begin(volume, VolumeOperation::Provision);
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    assert!(matches!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::GrowVolume {
+                object: volume,
+                size_bytes: 8192
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert_eq!(f.volume(volume).generation, 2);
+    assert_eq!(engine_floor(&f, HOST, volume), Some(old));
+    f.begin(volume, VolumeOperation::Grow);
+    f.complete(volume, VolumeEvent::Grown { size_bytes: 8192 });
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    let workload = f.workload(volume, 1);
+    let work = f.grant(workload, 0);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work }
+        ),
+        Applied::Empty
+    );
+    assert_eq!(
+        engine_floor(&f, HOST, volume),
+        Some(VolumeEngineFloor {
+            epoch: old.epoch + 1,
+            ..old
+        })
+    );
+    assert_eq!(page(&f, None).revision, first.revision + 1);
+
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(f.volume(retired).version),
+            Mutation::DeleteVolume { object: retired }
+        ),
+        Applied::Empty
+    );
+    assert!(engine_floor(&f, HOST, retired).unwrap().deleted);
+    assert_eq!(page(&f, None).revision, first.revision + 2);
 }

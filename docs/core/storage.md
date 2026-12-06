@@ -54,15 +54,19 @@ generation and consumer UUID. The engine generation is fixed for the copy.
 It is distinct from the desired generation used to refuse stale reports.
 Engine epochs start at one. Use the copy UUID for the initial non-workload
 consumer and `volume_consumer_id(work)` for a writer. Preserve the most recent
-engine consumer for detached metadata operations. One private engine root
+engine consumer for detached metadata operations. Use `volume_engine_id(object)`
+as the engine's volume UUID. It includes the project scope, so a deletion in
+one project cannot retire a volume with the same public UUID in another.
+One private engine root
 per node uses the committed increasing operation sequence.
 
-A new attachment has no first-dispatch ID. Attach commits that ID before
-the adapter calls the engine. Recovery uses the same operation and identity. The adapter checks the current
-committed execution and attachment before every attach call. A receipt proves
-an operation was recorded and may outlive that execution's authority. If a replay returns no owned handle, report uncertainty. An ambiguous
-result records a hold. An unstarted claim can be discarded
-using committed evidence after its execution loses start authority.
+A new attachment has no first-dispatch ID. `Attach { exposure }` commits that
+ID and the exposure mode before the engine call. Use `descriptor` for an
+inherited locked descriptor and `path` for an adapter that opens the disk
+by path. A retry uses the same dispatch ID and mode. The adapter checks the
+current committed execution and attachment before every attach call. If
+replay yields no owned handle, report uncertainty and retain the claim. An
+unstarted claim can be discarded after its execution loses start authority.
 
 `ReportVolume { object, report }` carries the operation ID, copy ID, desired
 generation, attachment epoch, strictly increasing sample sequence, optional
@@ -75,12 +79,33 @@ OwnershipMismatch, Unowned and Deleted results.
 
 An uncertain detach keeps the writer claim and the bytes. A recorded
 operator clear removes the hold display and preserves writer ownership.
-A normal detach reports the engine's successful close, exclusive lock and
-flush for the exact holder. Resolving a lost handle requires committed
-stop evidence, an exact proof ID and the engine's successful lock and flush.
-A ready observation, expired lease or missing process cannot substitute for
-this proof. Observing an unowned copy stops provisioning and preserves its
-reservation while the engine resolves ownership. The public view exposes no engine paths or handles.
+Detach requires committed stop evidence for the exact consumer execution.
+For path exposure, the dispatch also carries a proof ID bound to that
+execution, the engine volume ID, the copy ID, the fixed engine generation
+and the attachment epoch. Pass the attestation to the engine and echo the
+ID in the detached report. A descriptor detach still reports successful
+close, exclusive lock and flush with no proof ID. Resolving a lost handle
+also requires the engine's successful exclusive lock and flush. Path
+resolution uses the same proof identity as normal path detach. The helper
+`volume_detach_proof_id` computes the identity. Only a committed dispatch
+authorizes its use. A ready observation, expired lease or missing process
+cannot substitute for stop evidence. Observing an unowned copy stops
+provisioning and preserves its reservation while the engine resolves
+ownership. The public view exposes no engine paths or handles.
+
+Before opening the engine, read every page of `VolumeEngineFloors` as the
+assigned active node. Pages contain that node's fixed engine generation
+and minimum attachment epoch for each copy, plus tombstones for its deleted
+volume IDs. Use one floor revision across all pages and restart the scan
+if the revision changes. Before each engine call, read `VolumeEngineFloor`
+by engine volume ID and pass the current floor. Refuse the call if the floor
+is missing. A recorded dispatch or
+receipt supplies the operation identity. A current floor supplies the
+generation, epoch and deletion constraints. Deleted IDs remain retired
+across inventory changes, node incarnation changes and snapshots.
+
+Volume attachment exposure, dispatch proofs and engine floor records use
+SQLite schema and state format 20 and Raft format 17.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

@@ -93,6 +93,92 @@ pub(super) fn copy_view(
     })
 }
 
+fn floor_collection(node_id: Uuid) -> Collection {
+    Collection::VolumeEngineFloors { node_id }
+}
+
+fn floor_key(node_id: Uuid, volume_id: Uuid) -> RecordKey {
+    RecordKey::Subject(Subject::Object(obj(floor_collection(node_id), volume_id)))
+}
+
+pub(super) fn engine_floor(
+    reader: &impl Reader,
+    identity: Identity,
+    volume_id: Uuid,
+) -> Decision<View> {
+    let node = host(reader, identity)?;
+    match reader.get(&floor_key(node.node_id, volume_id))? {
+        None => Ok(View::VolumeEngineFloor(None)),
+        Some(Record::VolumeEngineFloor(floor)) if floor.volume_id == volume_id => {
+            Ok(View::VolumeEngineFloor(Some(floor)))
+        }
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+pub(super) fn engine_floors(
+    reader: &impl Reader,
+    identity: Identity,
+    after: Option<Uuid>,
+    limit: u16,
+) -> Decision<View> {
+    let node = host(reader, identity)?;
+    let limit = page_size(limit)?;
+    let rows = reader.objects(floor_collection(node.node_id), after, limit + 1)?;
+    let more = rows.len() > limit;
+    let items = rows
+        .into_iter()
+        .take(limit)
+        .map(|(index, record)| match record {
+            Record::VolumeEngineFloor(floor) if floor.volume_id == index.id => Ok(floor),
+            _ => Err(StoreError::Corrupt),
+        })
+        .collect::<StorageResult<Vec<_>>>()?;
+    let next_after = if more {
+        items.last().map(|floor| floor.volume_id)
+    } else {
+        None
+    };
+    Ok(View::VolumeEngineFloors(VolumeEngineFloorPage {
+        revision: floor_revision(reader, node.node_id)?,
+        items,
+        next_after,
+    }))
+}
+
+fn floor_revision(reader: &impl Reader, node_id: Uuid) -> StorageResult<Version> {
+    match reader.get(&RecordKey::VolumeFloorRevision(node_id))? {
+        None => Ok(0),
+        Some(Record::ExecutionRevision(revision)) => Ok(revision),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn bump_floor_revision(plan: &mut Plan, reader: &impl Reader, node_id: Uuid) -> StorageResult<()> {
+    let revision = floor_revision(reader, node_id)?
+        .checked_add(1)
+        .ok_or(StoreError::Corrupt)?;
+    plan.put(
+        RecordKey::VolumeFloorRevision(node_id),
+        Record::ExecutionRevision(revision),
+    );
+    Ok(())
+}
+
+fn write_floor(plan: &mut Plan, object: Object, copy: VolumeCopy, deleted: bool) {
+    let volume_id = volume_engine_id(object);
+    plan.put(
+        floor_key(copy.node.node_id, volume_id),
+        Record::VolumeEngineFloor(VolumeEngineFloor {
+            volume_id,
+            copy_id: copy.id,
+            generation: copy.engine_generation,
+            epoch: copy.epoch,
+            deleted,
+        }),
+    );
+}
+
 fn live_key(object: Object, project: ProjectScope) -> RecordKey {
     RecordKey::Subject(Subject::Object(obj(
         Collection::LiveVolumes { project },
@@ -425,6 +511,7 @@ fn grant_attachments(
     }
     let mut plan = Plan::new(Applied::Empty);
     let mut objects = execution_volumes(reader, work)?;
+    let mut advanced_floor = false;
     for id in view.resource.spec.volume_ids() {
         let volume = volume_object(view.resource.project, id);
         let mut copy = copy(reader, volume)?.ok_or(StoreError::Corrupt)?;
@@ -446,10 +533,16 @@ fn grant_attachments(
             work,
             attached: false,
             first_dispatch: None,
+            exposure: None,
             held: false,
         });
         objects.push(volume);
+        write_floor(&mut plan, volume, copy, false);
+        advanced_floor = true;
         publish(&mut plan, volume, row(reader, volume)?, Some(copy))?;
+    }
+    if advanced_floor {
+        bump_floor_revision(&mut plan, reader, work.node().node_id)?;
     }
     if !objects.is_empty() {
         plan.put(
@@ -469,6 +562,10 @@ fn finish_delete(
 ) -> Decision<()> {
     quota(plan, reader, value.project, value.spec.size_bytes, 0)?;
     plan.put(live_key(object, value.project), Record::Pruned);
+    if let Some(copy) = copy(reader, object)? {
+        write_floor(plan, object, copy, true);
+        bump_floor_revision(plan, reader, copy.node.node_id)?;
+    }
     plan.put(RecordKey::VolumeCopy(object), Record::Pruned);
     plan.delete(object, value.version)?;
     plan.outcome = Applied::Empty;
@@ -607,29 +704,27 @@ pub(super) fn prepare(
             plan.put(RecordKey::VolumeCopyIdentity(copy_id), Record::Tombstone);
             let bytes = value.spec.size_bytes;
             let engine_generation = value.generation;
-            publish(
-                &mut plan,
-                object,
-                value,
-                Some(VolumeCopy {
-                    id: copy_id,
-                    node: NodeActor {
-                        node_id: node.id,
-                        incarnation: node.cluster.incarnation,
-                    },
-                    reserved_bytes: bytes,
-                    engine_generation,
-                    engine_consumer: copy_id,
-                    provision_started: false,
-                    provisioned: false,
-                    ownership_uncertain: false,
-                    observed_bytes: None,
-                    observed_sequence: 0,
-                    epoch: 1,
-                    attachment: None,
-                    dispatch: None,
-                }),
-            )?;
+            let copy = VolumeCopy {
+                id: copy_id,
+                node: NodeActor {
+                    node_id: node.id,
+                    incarnation: node.cluster.incarnation,
+                },
+                reserved_bytes: bytes,
+                engine_generation,
+                engine_consumer: copy_id,
+                provision_started: false,
+                provisioned: false,
+                ownership_uncertain: false,
+                observed_bytes: None,
+                observed_sequence: 0,
+                epoch: 1,
+                attachment: None,
+                dispatch: None,
+            };
+            write_floor(&mut plan, object, copy, false);
+            bump_floor_revision(&mut plan, reader, copy.node.node_id)?;
+            publish(&mut plan, object, value, Some(copy))?;
         }
         GrowVolume { size_bytes, .. } => {
             validate_size(size_bytes)?;
@@ -731,7 +826,7 @@ pub(super) fn prepare(
             }
             if let Some(dispatch) = copy.dispatch {
                 if dispatch.operation == operation {
-                    if operation == VolumeOperation::Attach {
+                    if matches!(operation, VolumeOperation::Attach { .. }) {
                         attach_authority(reader, &copy)?;
                     }
                     return Ok(Plan::new(Applied::VolumeDispatch(dispatch)));
@@ -778,6 +873,7 @@ fn begin(
 ) -> Decision<VolumeDispatch> {
     use VolumeOperation::*;
     let attachment = copy.attachment;
+    let path_proof = volume_detach_proof_id(volume_object(value.project, value.id), copy);
     let allowed = match operation {
         Provision => {
             value.state == VolumeState::Desired
@@ -792,14 +888,14 @@ fn begin(
                     .observed_bytes
                     .is_some_and(|bytes| bytes < value.spec.size_bytes)
         }
-        Attach => {
+        Attach { .. } => {
             value.state == VolumeState::Desired
                 && copy.observed_bytes == Some(value.spec.size_bytes)
                 && attachment.is_some_and(|a| a.first_dispatch.is_none() && !a.held)
         }
         Detach | ResolveDetach { .. } => {
             if let Some(attachment) = attachment {
-                !matches!(operation, ResolveDetach { proof_id } if proof_id.is_nil())
+                !matches!(operation, ResolveDetach { proof_id } if proof_id.is_nil() || path_proof.is_some_and(|expected| proof_id != expected))
                     && attachment.first_dispatch.is_some()
                     && reader.get(&RecordKey::VolumeConsumerStopped(attachment.work.permit.id))?
                         == Some(Record::ExecutionRevision(attachment.work.permit.id))
@@ -826,8 +922,11 @@ fn begin(
     if operation == Provision {
         copy.provision_started = true;
     }
-    if operation == Attach {
+    if let Attach { exposure } = operation {
         copy.engine_consumer = volume_consumer_id(attach_authority(reader, copy)?);
+        let attachment = copy.attachment.as_mut().ok_or(StoreError::Corrupt)?;
+        attachment.exposure = Some(exposure);
+        attachment.first_dispatch = Some(operation_id);
     }
     let dispatch = VolumeDispatch {
         engine_generation: copy.engine_generation,
@@ -837,6 +936,11 @@ fn begin(
         epoch: copy.epoch,
         consumer: attachment.map(|a| a.work),
         operation,
+        proof_id: match operation {
+            Detach => path_proof,
+            ResolveDetach { proof_id } => Some(proof_id),
+            _ => None,
+        },
     };
     copy.dispatch = Some(dispatch);
     if matches!(operation, Detach | ResolveDetach { .. }) {
@@ -844,12 +948,6 @@ fn begin(
             .as_mut()
             .ok_or(StoreError::Corrupt)?
             .attached = false;
-    }
-    if operation == Attach {
-        copy.attachment
-            .as_mut()
-            .ok_or(StoreError::Corrupt)?
-            .first_dispatch = Some(operation_id);
     }
     plan.put(key, Record::ExecutionRevision(operation_id));
     Ok(dispatch)
@@ -924,29 +1022,22 @@ fn apply_report(
             copy.ownership_uncertain = false;
             false
         }
-        (VolumeOperation::Attach, VolumeEvent::Attached) => {
+        (VolumeOperation::Attach { .. }, VolumeEvent::Attached) => {
             copy.attachment
                 .as_mut()
                 .ok_or(StoreError::Corrupt)?
                 .attached = true;
             false
         }
-        (VolumeOperation::Detach, VolumeEvent::Detached { proof_id: None })
-        | (VolumeOperation::ResolveDetach { .. }, VolumeEvent::Detached { proof_id: Some(_) }) => {
-            if let VolumeOperation::ResolveDetach { proof_id } = dispatch.operation {
-                if report.event
-                    != (VolumeEvent::Detached {
-                        proof_id: Some(proof_id),
-                    })
-                {
-                    return Err(ErrorCode::VolumeReportStale.into());
-                }
-            }
+        (
+            VolumeOperation::Detach | VolumeOperation::ResolveDetach { .. },
+            VolumeEvent::Detached { proof_id },
+        ) if proof_id == dispatch.proof_id => {
             detach(plan, reader, object, copy)?;
             false
         }
         (
-            VolumeOperation::Attach
+            VolumeOperation::Attach { .. }
             | VolumeOperation::Detach
             | VolumeOperation::ResolveDetach { .. },
             VolumeEvent::DetachUnknown,

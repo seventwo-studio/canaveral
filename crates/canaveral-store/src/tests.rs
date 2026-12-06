@@ -2034,7 +2034,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 19 is newer than supported schema 2"
+        "store schema 20 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2967,6 +2967,8 @@ async fn permanent_format_refuses_all_predecessor_layouts_before_replay() {
         (18, 14, true),
         (18, 15, true),
         (19, 15, true),
+        (19, 16, true),
+        (20, 16, true),
         (15, 11, true),
     ] {
         let directory = tempdir().unwrap();
@@ -3007,7 +3009,7 @@ async fn permanent_format_refuses_all_predecessor_layouts_before_replay() {
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
                 found: format,
-                supported: 16
+                supported: 17
             })
         );
         assert!(fs::read(&path).unwrap() == before);

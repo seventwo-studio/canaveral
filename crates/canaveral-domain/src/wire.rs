@@ -196,6 +196,7 @@ impl From<Object> for WireSubject {
             Collection::Ephemeral { .. } => "ephemeral",
             Collection::LiveVolumes { .. }
             | Collection::VolumeReferences { .. }
+            | Collection::VolumeEngineFloors { .. }
             | Collection::PermanentLive { .. }
             | Collection::PermanentRuns { .. }
             | Collection::PermanentReconcile
