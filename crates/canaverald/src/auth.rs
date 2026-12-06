@@ -12,7 +12,7 @@ use canaveral_domain::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     hash::Hash,
     net::IpAddr,
     sync::Arc,
@@ -104,47 +104,104 @@ pub(crate) fn cookie(value: &str, age: u64, secure: bool) -> HeaderValue {
 
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_BUCKETS: usize = 4096;
+const SOURCE_ATTEMPTS: usize = 30;
+const ACCOUNT_ATTEMPTS: usize = 5;
+pub(crate) const SIGN_IN_SLOTS: usize = 4;
+pub(crate) const SETUP_SLOTS: usize = 2;
+
+// Keep the exact account window bounded even when every attempt names a
+// different account. Four slots at 64ms admit at most 3,756 verifications
+// per minute, including unknown accounts and jobs whose requester left.
+const VERIFY_INTERVAL: Duration = Duration::from_millis(64);
+
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum Prefix {
+    V4(u32),
+    V6(u64),
+}
+
+impl From<IpAddr> for Prefix {
+    fn from(address: IpAddr) -> Self {
+        match address.to_canonical() {
+            IpAddr::V4(address) => Self::V4(u32::from(address) >> 8),
+            IpAddr::V6(address) => Self::V6((u128::from(address) >> 64) as u64),
+        }
+    }
+}
+
+struct Buckets<K> {
+    entries: HashMap<K, VecDeque<Instant>>,
+    activity: BTreeSet<(Instant, K)>,
+}
+
+impl<K> Default for Buckets<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            activity: BTreeSet::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + Ord + Hash> Buckets<K> {
+    fn take(&mut self, key: K, at: Instant, max: usize) -> bool {
+        while let Some(&(last, oldest)) = self.activity.first() {
+            let expired = at.saturating_duration_since(last) >= WINDOW;
+            let full = self.entries.len() >= MAX_BUCKETS && !self.entries.contains_key(&key);
+            if !expired && !full {
+                break;
+            }
+            self.activity.pop_first();
+            self.entries.remove(&oldest);
+        }
+        let bucket = self.entries.entry(key).or_default();
+        while bucket
+            .front()
+            .is_some_and(|first| at.saturating_duration_since(*first) >= WINDOW)
+        {
+            bucket.pop_front();
+        }
+        if bucket.len() >= max {
+            return false;
+        }
+        if let Some(last) = bucket.back() {
+            self.activity.remove(&(*last, key));
+        }
+        bucket.push_back(at);
+        self.activity.insert((at, key));
+        true
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct RateLimit {
-    accounts: HashMap<Uuid, VecDeque<Instant>>,
-    sources: HashMap<IpAddr, VecDeque<Instant>>,
+    accounts: Buckets<Uuid>,
+    sign_in: Buckets<Prefix>,
+    setup: Buckets<Prefix>,
 }
 
 impl RateLimit {
-    fn take(&mut self, account: Uuid, source: IpAddr, at: Instant) -> bool {
-        reserve(&mut self.sources, source, at, 30) && reserve(&mut self.accounts, account, at, 5)
+    pub fn setup(&mut self, source: IpAddr, at: Instant) -> bool {
+        self.setup.take(source.into(), at, SOURCE_ATTEMPTS)
+    }
+
+    fn source(&mut self, source: IpAddr, at: Instant) -> bool {
+        self.sign_in.take(source.into(), at, SOURCE_ATTEMPTS)
+    }
+
+    fn account(&mut self, account: Uuid, at: Instant) -> bool {
+        self.accounts.take(account, at, ACCOUNT_ATTEMPTS)
     }
 }
 
-fn reserve<K: Eq + Hash>(
-    buckets: &mut HashMap<K, VecDeque<Instant>>,
-    key: K,
-    at: Instant,
-    max: usize,
-) -> bool {
-    if buckets.len() == MAX_BUCKETS && !buckets.contains_key(&key) {
-        buckets.retain(|_, bucket| {
-            bucket
-                .back()
-                .is_some_and(|last| at.duration_since(*last) < WINDOW)
-        });
-        if buckets.len() == MAX_BUCKETS {
-            return false;
-        }
-    }
-    let bucket = buckets.entry(key).or_default();
-    while bucket
-        .front()
-        .is_some_and(|first| at.duration_since(*first) >= WINDOW)
-    {
-        bucket.pop_front();
-    }
-    if bucket.len() >= max {
-        return false;
-    }
-    bucket.push_back(at);
-    true
+pub(crate) fn browser_cookie(headers: &HeaderMap) -> bool {
+    !headers.contains_key(header::AUTHORIZATION)
+        && headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .any(|value| value.trim().starts_with("cnv_session="))
 }
 
 #[derive(Deserialize)]
@@ -162,8 +219,8 @@ enum Delivery {
     Bearer,
 }
 
-pub(crate) async fn sign_in<S: Store>(
-    state: &State<S>,
+pub(crate) async fn sign_in<S: Store + 'static>(
+    state: &Arc<State<S>>,
     req: Request,
     source: IpAddr,
     session_id: Uuid,
@@ -177,12 +234,7 @@ pub(crate) async fn sign_in<S: Store>(
     if input.password.is_empty() || input.password.len() > MAX_PASSWORD_BYTES {
         return Err(ErrorCode::InvalidRequest.into());
     }
-    if !state
-        .rate
-        .lock()
-        .await
-        .take(input.account_id, source, Instant::now())
-    {
+    if !state.rate.lock().await.source(source, Instant::now()) {
         return Err(ErrorCode::RateLimited.into());
     }
     let login = state
@@ -204,13 +256,24 @@ pub(crate) async fn sign_in<S: Store>(
         Err(error) => return Err(error),
         Ok(_) => return Err(ErrorCode::Internal.into()),
     };
-    let permit = Arc::clone(&state.password_slots)
+    let permit = Arc::clone(&state.sign_in_slots)
         .try_acquire_owned()
         .map_err(|_| ErrorCode::Unavailable)?;
+    if !state
+        .rate
+        .lock()
+        .await
+        .account(input.account_id, Instant::now())
+    {
+        return Err(ErrorCode::RateLimited.into());
+    }
     let password = input.password;
     let valid = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        hash.verifies(&password)
+        let started = Instant::now();
+        let valid = hash.verifies(&password);
+        std::thread::sleep(VERIFY_INTERVAL.saturating_sub(started.elapsed()));
+        valid
     })
     .await
     .map_err(|_| ErrorCode::Internal)?;
@@ -277,4 +340,46 @@ pub(crate) fn token_verifier(
     bad: ErrorCode,
 ) -> ApiResult<Verifier> {
     kind.verifier(token).map_err(|_| bad.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_windows_are_shared_by_prefix() {
+        let at = Instant::now();
+        for (one, same_prefix, different_prefix) in [
+            ("192.0.2.1", "192.0.2.250", "192.0.3.1"),
+            ("2001:db8:0:1::1", "2001:db8:0:1::32", "2001:db8:0:2::1"),
+        ] {
+            let mut limits = RateLimit::default();
+            for _ in 0..SOURCE_ATTEMPTS {
+                assert!(limits.source(one.parse().unwrap(), at));
+            }
+            assert!(!limits.source(same_prefix.parse().unwrap(), at));
+            assert!(limits.source(different_prefix.parse().unwrap(), at));
+            // Setup and sign-in source budgets are independent.
+            assert!(limits.setup(same_prefix.parse().unwrap(), at));
+        }
+    }
+
+    #[test]
+    fn full_source_table_evicts_its_oldest_bucket() {
+        let at = Instant::now();
+        let mut sources = Buckets::<Prefix>::default();
+        for n in 0..MAX_BUCKETS {
+            assert!(sources.take(
+                Prefix::V4(n as u32),
+                at + Duration::from_micros(n as u64),
+                1
+            ));
+        }
+        let fresh = at + Duration::from_millis(5);
+        assert!(sources.take(Prefix::V4(MAX_BUCKETS as u32), fresh, 1));
+        assert_eq!(sources.entries.len(), MAX_BUCKETS);
+        assert!(!sources.entries.contains_key(&Prefix::V4(0)));
+        assert!(!sources.take(Prefix::V4(1), fresh, 1));
+        assert!(sources.take(Prefix::V4(0), fresh, 1));
+    }
 }

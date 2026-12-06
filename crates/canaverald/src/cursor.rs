@@ -1,11 +1,13 @@
 use crate::{ApiError, ApiResult};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use canaveral_domain::{Collection, Cursor, ErrorCode, Verifier, WatchGrant, WatchScope};
+use canaveral_domain::{
+    Collection, Cursor, ErrorCode, ProjectScope, Verifier, WatchGrant, WatchScope,
+};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub(crate) enum Owner {
     Account(Uuid),
     Key(Verifier),
@@ -15,6 +17,10 @@ pub(crate) enum Owner {
 pub(crate) enum Position {
     List {
         collection: Collection,
+        after: Uuid,
+    },
+    GrantCandidates {
+        project: ProjectScope,
         after: Uuid,
     },
     Watch {

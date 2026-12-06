@@ -65,6 +65,9 @@ Use `serve --config PATH` or `CANAVERAL_CORE_CONFIG` to select the file.
 | `host` | `--host true\|false` | `HOST` |
 | `installation_name` | `--installation-name` | `INSTALLATION_NAME` |
 | `node_name` | `--node-name` | `NODE_NAME` |
+| `max_connections` | `--max-connections` | `MAX_CONNECTIONS` |
+| `max_watch_streams` | `--max-watch-streams` | `MAX_WATCH_STREAMS` |
+| `max_watches_per_principal` | `--max-watches-per-principal` | `MAX_WATCHES_PER_PRINCIPAL` |
 
 Both roles default to enabled. The host collects inventory without starting
 workloads and reports it using the local node identity. The control role
@@ -78,6 +81,24 @@ uses an explicit PEM trust anchor from `--ca-cert` or
 `CANAVERAL_CORE_CA_CERT`. The CLI's `--api` or `CANAVERAL_CORE_API` takes the
 origin without the `/api/v1` path. To reach a loopback listener remotely, use
 an SSH port forward.
+
+The defaults allow up to 512 concurrent connections, 128 watch streams
+and eight watch streams per account or project key. Configure the stream
+limits within the connection limit. An excess watch attempt gets 429 with
+`Retry-After`. The HTTP listener caps headers at 64 fields and a 16 KiB
+read buffer. API request bodies are limited to 16 KiB and five seconds.
+An API request has a 15-second deadline. A 408 after a mutation was
+submitted can leave its result uncertain. To retry a replayable mutation,
+send the same intent and operation ID.
+
+Sign-in and setup each admit 30 attempts per minute per source prefix
+(IPv4 /24, IPv6 /64). Sign-in also admits five password verifications per
+account ID per minute, including unknown IDs. Only attempts entering
+password verification spend that account budget. A caller who knows a
+login ID can temporarily fill its five-attempt window. An attempt made
+while the hashing pool is full does not fill the account window. Setup
+checks that the credential is usable before entering its separate hashing
+pool.
 
 Point `--dashboard` at a trusted directory of built dashboard files. HTML
 navigation to an extensionless path can fall back to `index.html`. Existing
@@ -98,13 +119,16 @@ for API responses.
 Linux uses `~/.config` and `~/.local/state` when the corresponding XDG
 variables are unset. When `XDG_RUNTIME_DIR` is unset, it uses `runtime` in the
 foreground state directory. The CLI always defaults to `session.json` in the
-foreground state directory. First start prints the path to a mode-0600 setup
-file in the runtime directory on foreground runs. In system mode the
-installer can locate it at `operator-setup.token` in the state directory.
-The daemon creates that file with mode 0600 before committing the bootstrap
-verifier, leaves stdout free of setup notices, and removes the file once
-the credential is redeemed or expires. Each installation gets one initial
-credential. Later starts reuse the persisted identity and state.
+foreground state directory. The first startup writes `operator-setup.token` in the state directory
+with mode 0600 before committing the bootstrap verifier. A foreground
+daemon prints the file path on first startup. In system mode the installer
+reports that path. The file stays in persistent state across restarts and
+is removed durably once the credential is redeemed or expires. The state
+owner can explicitly read a pending credential with `setup-credential`.
+Pass `--state-dir` when the daemon uses a custom directory.
+
+`canaverald --state-format-version` prints the state's format version
+without accessing state or configuration.
 
 `status` gets installation, node and local control diagnostics through the API.
 `status --local` uses filesystem permissions and works without a session or

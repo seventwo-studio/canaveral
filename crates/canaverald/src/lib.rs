@@ -7,13 +7,16 @@ mod auth;
 mod cursor;
 mod diagnostics;
 mod host;
+mod limits;
 mod transport;
 mod watch;
 
 pub use api::{router, ApiConfig, API_ROUTES};
 pub use diagnostics::Diagnostics;
 pub use host::{initialise, initialise_durable, Bootstrap, NodeIdentity};
+pub use limits::Limits;
 pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
+pub use watch::ChangeSignal;
 
 use axum::{
     http::{header, HeaderValue, StatusCode},
