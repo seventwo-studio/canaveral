@@ -40,6 +40,22 @@ const nodeRuns = [
     target: 'coverage-checker',
   },
 ];
+const webJobs = ['core/foundation-web', 'core/foundation-web-portable'];
+const webRuns = [
+  { jobs: webJobs, command: 'npm --prefix sdk/typescript test', target: 'sdk-unit', format: 'vitest' },
+  { jobs: webJobs, command: 'npm --prefix dashboard/foundation test', target: 'dashboard-unit', format: 'vitest' },
+  { jobs: ['core/foundation-browser'], command: 'npm --prefix dashboard/foundation run test:browser', format: 'playwright' },
+];
+
+function httpOperations(contract) {
+  return Object.values(contract.paths).flatMap(path => Object.entries(path)
+    .filter(([method]) => /^(get|put|post|patch|delete|options|head|trace)$/.test(method))
+    .map(([, operation]) => operation.operationId));
+}
+
+export function sdkCapabilities(contract) {
+  return httpOperations(contract).map(name => `sdk-method:${name}`);
+}
 
 function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -62,12 +78,9 @@ function deriveCapabilities(contract, cli) {
     sources[kind] = ids;
   };
 
-  const operations = Object.values(contract.paths).flatMap(path =>
-    Object.entries(path)
-      .filter(([method]) => /^(get|put|post|patch|delete|options|head|trace)$/.test(method))
-      .map(([, operation]) => operation.operationId),
-  );
+  const operations = httpOperations(contract);
   add('api', operations);
+  add('sdk-method', sdkCapabilities(contract).map(id => id.slice('sdk-method:'.length)));
   const schemas = contract.components.schemas;
   add('error', schemas.ErrorCode.enum);
   add('state', Object.entries(schemas)
@@ -140,9 +153,14 @@ export function checkRegistry({ map, sources, inventories, validate, core }) {
         issues.push(`Unknown derived capability ${capability}`);
       }
     }
-    for (const { job, tests } of group.checks) {
+    for (const { job, tests, commands } of group.checks) {
       checkJob(job);
-      if (!tests?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
+      if (!tests?.length && !commands?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
+      for (const command of commands ?? []) {
+        if (!workflowCommands(workflows[job]).includes(command)) {
+          issues.push(`Proof command ${command} is absent or conditional in hosted job ${job}`);
+        }
+      }
       for (const test of tests ?? []) {
         if (!inventories[job]?.tests.has(test)) {
           issues.push(`Unknown or ignored test ${test} in hosted job ${job}`);
@@ -244,6 +262,32 @@ export function checkSkippedTests({ quarantine, extended }, skipped, today) {
   }
 }
 
+export function webInventory(report, format, target) {
+  const names = new Set();
+  const skipped = new Set();
+  if (format === 'vitest') {
+    if (!report.success) throw new Error(`Vitest failed for ${target}`);
+    for (const file of report.testResults) {
+      for (const entry of file.assertionResults) {
+        (entry.status === 'passed' ? names : skipped).add(`${target}::${entry.fullName}`);
+      }
+    }
+  } else {
+    function visit(suite, parents) {
+      for (const spec of suite.specs ?? []) {
+        for (const test of spec.tests) {
+          const title = [...parents, spec.title].join(' ');
+          (test.expectedStatus === 'passed' ? names : skipped).add(`browser-${test.projectName}::${title}`);
+        }
+      }
+      for (const nested of suite.suites ?? []) visit(nested, [...parents, nested.title]);
+    }
+    for (const suite of report.suites) visit(suite, []);
+  }
+  if (!names.size) throw new Error(`Empty ${format} inventory`);
+  return { names, skipped };
+}
+
 async function main() {
   const inventories = {};
   const skipped = new Set();
@@ -256,6 +300,19 @@ async function main() {
   };
   for (const run of rustRuns) add(run, rustInventory(run, cli));
   for (const run of nodeRuns) add(run, await nodeInventory(run));
+  for (const { jobs, command, target, format } of webRuns) {
+    const args = ['--silent', ...command.split(' ').slice(1), '--', '--reporter=json'];
+    if (format === 'playwright') args.push('--list');
+    let report;
+    try {
+      report = JSON.parse(invoke('npm', args));
+    } catch {
+      // Do not echo runner output that could include an assertion's sensitive input.
+      throw new Error(`Could not collect the ${format} inventory for ${command}`);
+    }
+    const results = webInventory(report, format, target);
+    for (const job of jobs) add({ job, command }, results);
+  }
   checkSkippedTests(readYaml('script/core/quarantine.yaml'), skipped, new Date().toISOString().slice(0, 10));
   const sources = deriveCapabilities(readYaml('api/openapi.yaml'), [...cli]);
   const map = readYaml(process.argv[2] ?? 'script/core/coverage.yaml');
