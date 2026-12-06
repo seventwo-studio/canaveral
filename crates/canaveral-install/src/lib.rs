@@ -3,6 +3,8 @@
 //! Install the running Canaveral binary as a single-node system service.
 
 mod account;
+#[cfg(any(unix, test))]
+mod directory_plist;
 mod host;
 mod layout;
 mod ledger;

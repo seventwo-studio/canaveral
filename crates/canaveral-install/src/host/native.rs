@@ -321,44 +321,27 @@ impl Host for NativeHost {
         run_command(program, args, Some(owner), timeout, None)
     }
 
-    fn plist_json(&self, bytes: &[u8], attributes: &[&str]) -> Result<Vec<u8>> {
-        let plutil = |args: &[&str]| {
-            run_command(
+    fn plist_json(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        // dscl normally emits XML. Normalize binary plists with one whole-file
+        // conversion rather than relying on plutil's key extraction or JSON
+        // handling of opaque Directory Services attributes.
+        let record = if bytes.starts_with(b"bplist00") {
+            let output = run_command(
                 "/usr/bin/plutil",
-                args,
+                &["-convert", "xml1", "-o", "-", "--", "-"],
                 None,
                 Duration::from_secs(5),
                 Some(bytes),
-            )
-        };
-        let output = plutil(&["-convert", "json", "-o", "-", "--", "-"])?;
-        if output.success() {
-            return Ok(output.stdout);
-        }
-        // Directory Services may include binary policy attributes. Decode the
-        // fields the ownership check uses even when unrelated values are opaque.
-        if !plutil(&["-lint", "--", "-"])?.success() {
-            return Err(Error::Invalid(
-                "could not decode the Directory Services plist",
-            ));
-        }
-        let mut record = serde_json::Map::new();
-        for attribute in attributes {
-            for prefix in ["dsAttrTypeStandard:", "dsAttrTypeNative:", ""] {
-                let key = format!("{prefix}{attribute}");
-                let result = plutil(&["-extract", &key, "json", "-o", "-", "--", "-"])?;
-                if result.success() {
-                    let value = serde_json::from_slice(&result.stdout).map_err(|_| {
-                        Error::Invalid("could not decode the Directory Services attribute")
-                    })?;
-                    record.insert(key, value);
-                } else if ![&result.stdout, &result.stderr].into_iter().any(|message| {
-                    String::from_utf8_lossy(message).contains("No value at that key path")
-                }) {
-                    record.insert(key, serde_json::Value::Null);
-                }
+            )?;
+            if !output.success() {
+                return Err(Error::Invalid(
+                    "could not decode the Directory Services plist",
+                ));
             }
-        }
+            crate::directory_plist::parse(&output.stdout)?
+        } else {
+            crate::directory_plist::parse(bytes)?
+        };
         serde_json::to_vec(&record)
             .map_err(|_| Error::Invalid("could not encode the Directory Services record"))
     }
@@ -762,38 +745,17 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn captured_format_directory_services_plist_preserves_values() {
+    fn binary_directory_services_plist_matches_captured_xml() {
         let (_temp, host) = fixture();
-        let mut attributes = crate::account::MAC_ATTRIBUTES.to_vec();
-        attributes.push("recordtype");
-        let bytes = host
-            .plist_json(
-                include_bytes!("../../fixtures/dscl-user.plist"),
-                &attributes,
-            )
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let xml = include_bytes!("../../fixtures/dscl-user.plist");
+        // The same captured record encoded by plutil -convert binary1.
+        let binary = include_bytes!("../../fixtures/dscl-user.binary.plist");
+        let expected = crate::directory_plist::parse(xml).unwrap();
+        let result = host.plist_json(binary).unwrap();
         assert_eq!(
-            parsed["dsAttrTypeStandard:RealName"][0],
-            "Canaveral Core 1e1394fc-1558-478a-939c-457a9c5e0cb9"
+            serde_json::from_slice::<serde_json::Value>(&result).unwrap(),
+            expected
         );
-        assert_eq!(
-            parsed["dsAttrTypeStandard:GeneratedUID"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            parsed["dsAttrTypeNative:recordtype"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(parsed
-            .get("dsAttrTypeStandard:AuthenticationAuthority")
-            .is_none());
     }
 }
 

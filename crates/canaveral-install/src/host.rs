@@ -64,7 +64,7 @@ pub trait Host {
         owner: (u32, u32),
         timeout: Duration,
     ) -> Result<Output>;
-    fn plist_json(&self, bytes: &[u8], attributes: &[&str]) -> Result<Vec<u8>>;
+    fn plist_json(&self, bytes: &[u8]) -> Result<Vec<u8>>;
     fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32>;
     fn source_image(&self) -> Result<Vec<u8>>;
     fn new_marker(&self) -> String;

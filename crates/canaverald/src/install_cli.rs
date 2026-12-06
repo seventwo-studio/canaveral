@@ -123,4 +123,44 @@ mod tests {
             .unwrap();
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
+
+    #[cfg(feature = "installer")]
+    #[test]
+    fn dispatch_preserves_the_explicit_install_and_removal_choices() {
+        use canaveral_install::{Error, Removal};
+
+        for (flag, allow) in [(None, false), (Some("--allow-state-format-change"), true)] {
+            let args =
+                Grammar::try_parse_from(["canaverald", "install"].into_iter().chain(flag)).unwrap();
+            let result = args.command.run_with(
+                |version, options| {
+                    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+                    assert_eq!(options.allow_state_format_change, allow);
+                    Err(Error::StateFormatChange)
+                },
+                |_| unreachable!("install dispatched to uninstall"),
+            );
+            assert!(matches!(result, Err(Error::StateFormatChange)));
+        }
+
+        for (flag, expected) in [
+            (None, Removal::KeepState),
+            (Some("--purge"), Removal::ConfirmName),
+            (
+                Some("--purge-all-state-without-confirmation"),
+                Removal::DeleteAllState,
+            ),
+        ] {
+            let args = Grammar::try_parse_from(["canaverald", "uninstall"].into_iter().chain(flag))
+                .unwrap();
+            let result = args.command.run_with(
+                |_, _| unreachable!("uninstall dispatched to install"),
+                |removal| {
+                    assert_eq!(removal, expected);
+                    Ok(())
+                },
+            );
+            assert!(result.unwrap().is_none());
+        }
+    }
 }

@@ -13,22 +13,6 @@ const ID: &str = "/usr/bin/id";
 const HOME: &str = "/nonexistent";
 const LINUX_SHELL: &str = "/usr/sbin/nologin";
 const MAC_SHELL: &str = "/usr/bin/false";
-pub(crate) const MAC_ATTRIBUTES: &[&str] = &[
-    "RecordName",
-    "GeneratedUID",
-    "UniqueID",
-    "PrimaryGroupID",
-    "RealName",
-    "NFSHomeDirectory",
-    "UserShell",
-    "Password",
-    "IsHidden",
-    "AuthenticationAuthority",
-    "GroupMembership",
-    "GroupMembers",
-    "NestedGroups",
-];
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Account {
@@ -169,7 +153,7 @@ fn mac_record(host: &impl Host, path: &str) -> Result<Option<Record>> {
         }
         return Err(Error::Command(format!("{DSCL} -read")));
     }
-    let bytes = host.plist_json(&output.stdout, MAC_ATTRIBUTES)?;
+    let bytes = host.plist_json(&output.stdout)?;
     serde_json::from_slice(&bytes)
         .map(Record)
         .map(Some)

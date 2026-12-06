@@ -87,10 +87,15 @@ jobs:
         run: |
           rustup target add aarch64-unknown-linux-gnu
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
-      # The new core crates are checked by the foundation job on the platforms
-      # that can host a node, and are not built on Windows.
+      # Foundation tests the daemon on platforms that can host a node.
       - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --all-targets --locked -- -D warnings
       - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --locked
+      - name: Check installer commands on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p canaverald --bin canaverald --test install_commands --locked
+      - name: Check the installer-free CLI on Windows
+        if: runner.os == 'Windows'
+        run: cargo test -p canaverald --test install_commands --no-default-features --locked
   foundation:
     name: Foundation (${{ matrix.os }})
     permissions:

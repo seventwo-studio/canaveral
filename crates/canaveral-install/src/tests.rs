@@ -631,7 +631,7 @@ impl Host for Fake {
         })).unwrap()))
     }
 
-    fn plist_json(&self, bytes: &[u8], _attributes: &[&str]) -> Result<Vec<u8>> {
+    fn plist_json(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         Ok(bytes.into())
     }
 
@@ -720,9 +720,13 @@ fn fresh_install() {
             Some(Path::new(l.state).join(SETUP_FILE))
         );
         let unit = match platform {
-            Platform::Linux => include_bytes!("../fixtures/canaveral-core.service").as_slice(),
-            Platform::MacOs => include_bytes!("../fixtures/com.canaveral.core.plist").as_slice(),
+            Platform::Linux => include_str!("../fixtures/canaveral-core.service"),
+            Platform::MacOs => include_str!("../fixtures/com.canaveral.core.plist"),
         };
+        // Git may check out the fixture with CRLF on Windows. The installer
+        // must always write canonical LF bytes.
+        let unit = unit.replace("\r\n", "\n");
+        let unit = unit.as_bytes();
         let mut expected = BTreeMap::new();
         for (path, data, mode, uid, gid) in [
             (l.binary, OLD, 0o755, 0, 0),
