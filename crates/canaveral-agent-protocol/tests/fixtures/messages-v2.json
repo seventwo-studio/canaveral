@@ -2,7 +2,7 @@
   {
     "type": "hello",
     "versions": [
-      1
+      2
     ],
     "binding": {
       "target": "00000000-0000-0000-0000-000000000001",
@@ -15,7 +15,7 @@
   },
   {
     "type": "ready",
-    "version": 1,
+    "version": 2,
     "binding": {
       "target": "00000000-0000-0000-0000-000000000001",
       "generation": 7,
@@ -114,6 +114,10 @@
   },
   {
     "type": "stream_end",
+    "id": 1
+  },
+  {
+    "type": "stream_write_drained",
     "id": 1
   },
   {

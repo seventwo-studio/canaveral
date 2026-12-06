@@ -352,13 +352,19 @@ async fn network_has_independent_directions_and_half_closes() {
         .await
         .unwrap();
     driver.next().await.unwrap();
+    assert!(driver.has_stream(1));
+
+    let ack = Message::StreamWriteDrained { id: 1 };
+    send(&mut peer, &ack, IO_TIMEOUT).await.unwrap();
+    assert_eq!(driver.next().await.unwrap(), ack);
+    assert!(!driver.has_stream(1));
 }
 
 #[test]
 fn handshake_negotiates_contract_separately_and_preserves_strict_v1() {
     let mut node = Session::new(Side::Node, binding()).unwrap();
     let hello = Message::Hello {
-        versions: vec![1],
+        versions: vec![VERSION],
         contract_versions: vec![2, 1],
         binding: binding(),
     };

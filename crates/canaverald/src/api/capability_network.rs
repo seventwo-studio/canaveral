@@ -82,7 +82,12 @@ pub(super) async fn serve<S: Store>(
                         match serde_json::from_str(&text) {
                             Ok(Control::HalfClose) => handle.half_close().await,
                             Ok(Control::Reject { ticket }) => handle.reject(ticket).await,
-                            Ok(Control::Close) => { finish(socket).await; return None; }
+                            Ok(Control::Close) => {
+                                return match handle.close().await {
+                                    Ok(()) => { finish(socket).await; None }
+                                    Err(error) => Some(channel_error(state, caller, error).await),
+                                }
+                            }
                             Err(_) => return Some(ErrorCode::InvalidRequest),
                         }
                     }

@@ -184,28 +184,7 @@ fn valid_limits(limits: &Limits) -> bool {
         reconnect_ms,
         receipts,
     ) && limits.idle_ms <= limits.absolute_ms
-        && limits.network.is_none_or(valid_network_limits)
-}
-
-fn valid_network_limits(limits: NetworkLimits) -> bool {
-    let defaults = NetworkLimits::default();
-    macro_rules! bounded {
-        ($($field:ident),+ $(,)?) => {
-            $(limits.$field > 0 && limits.$field <= defaults.$field)&&+
-        };
-    }
-    bounded!(
-        listeners,
-        streams,
-        window_bytes,
-        connect_ms,
-        accept_ms,
-        idle_ms,
-        lifetime_ms
-    ) && limits.listeners <= limits.streams
-        && limits.idle_ms <= limits.lifetime_ms
-        && limits.accept_ms <= limits.lifetime_ms
-        && limits.connect_ms <= limits.lifetime_ms
+        && limits.network.is_none_or(NetworkLimits::is_valid)
 }
 
 impl Target for Agent {

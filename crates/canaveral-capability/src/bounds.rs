@@ -42,6 +42,42 @@ impl Default for NetworkLimits {
     }
 }
 
+impl NetworkLimits {
+    pub fn is_valid(self) -> bool {
+        let defaults = Self::default();
+        macro_rules! bounded {
+            ($($field:ident),+ $(,)?) => {
+                $(self.$field > 0 && self.$field <= defaults.$field)&&+
+            };
+        }
+        bounded!(
+            listeners,
+            streams,
+            window_bytes,
+            connect_ms,
+            accept_ms,
+            idle_ms,
+            lifetime_ms
+        ) && self.listeners <= self.streams
+            && self.connect_ms <= self.lifetime_ms
+            && self.accept_ms <= self.lifetime_ms
+            && self.idle_ms <= self.lifetime_ms
+    }
+}
+
+fn deserialize_network_limits<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<NetworkLimits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let limits = NetworkLimits::deserialize(deserializer)?;
+    if !limits.is_valid() {
+        return Err(serde::de::Error::custom("invalid Network limits"));
+    }
+    Ok(Some(limits))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
     pub list_entries: u32,
@@ -63,7 +99,11 @@ pub struct Limits {
     pub stdin_bytes: u32,
     pub reconnect_ms: u32,
     pub receipts: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_network_limits"
+    )]
     pub network: Option<NetworkLimits>,
 }
 

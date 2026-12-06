@@ -113,7 +113,16 @@ type MemoryClient = Client<
 >;
 
 async fn memory(agent: Agent, binding: Binding) -> (MemoryClient, JoinHandle<Agent>) {
-    let (a, b) = tokio::io::duplex(8192);
+    memory_with_buffer(agent, binding, 8192, Fault::Disconnected).await
+}
+
+async fn memory_with_buffer(
+    agent: Agent,
+    binding: Binding,
+    buffer: usize,
+    expected: Fault,
+) -> (MemoryClient, JoinHandle<Agent>) {
+    let (a, b) = tokio::io::duplex(buffer);
     let (a_read, a_write) = tokio::io::split(a);
     let (b_read, b_write) = tokio::io::split(b);
     let agent_binding = binding.clone();
@@ -128,7 +137,7 @@ async fn memory(agent: Agent, binding: Binding) -> (MemoryClient, JoinHandle<Age
                 Duration::from_millis(1)
             )
             .await,
-            Err(Fault::Disconnected),
+            Err(expected),
         );
         agent
     });
@@ -1072,7 +1081,7 @@ async fn broker_reconnect_preserves_terminals_transfers_and_receipts() {
     wire::send(
         &mut node,
         &Message::Hello {
-            versions: vec![1],
+            versions: vec![wire::VERSION],
             contract_versions: vec![1],
             binding: stale,
         },

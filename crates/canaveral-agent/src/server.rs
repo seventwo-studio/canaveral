@@ -11,6 +11,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 pub const TICK: Duration = Duration::from_millis(20);
+const FRAME_QUEUE_DEPTH: usize = protocol::MAX_PENDING + protocol::MAX_STREAMS * 3;
+const FRAME_QUEUE_STALL: Duration = Duration::from_secs(1);
+const MAX_INPUT_BEFORE_DISPATCH: usize = 8;
 
 pub trait ServedTarget: Target {
     fn accepts(&self, binding: &Binding) -> bool;
@@ -94,15 +97,32 @@ pub async fn serve_with_tick(
     session.outgoing(&ready)?;
     protocol::send(&mut writer, &ready, IO_TIMEOUT).await?;
 
-    // Keep reading while sending a frame. Both peers can have bytes to send
-    // when the transport buffer is smaller than one encoded data frame.
-    let (outbound, frames) = mpsc::channel(protocol::MAX_PENDING + protocol::MAX_STREAMS * 3);
+    // EOF must be observable while dispatch is parked on a full output queue.
+    let (incoming, mut input) = mpsc::channel(FRAME_QUEUE_DEPTH);
+    let (outbound, frames) = mpsc::channel(FRAME_QUEUE_DEPTH);
     let result = tokio::select! {
-        result = active(target, &mut session, &mut reader, &outbound, tick) => result,
+        biased;
+        result = read_frames(&mut reader, incoming) => result,
+        result = active(target, &mut session, &mut input, &outbound, tick) => result,
         result = write_frames(&mut writer, frames) => result,
     };
     target.disconnected();
     result
+}
+
+async fn read_frames(
+    reader: &mut (impl AsyncRead + Unpin),
+    incoming: mpsc::Sender<Message>,
+) -> protocol::Result<()> {
+    let mut last_input = tokio::time::Instant::now();
+    loop {
+        let message = protocol::receive_active(reader, last_input).await?;
+        last_input = tokio::time::Instant::now();
+        tokio::time::timeout(FRAME_QUEUE_STALL, incoming.send(message))
+            .await
+            .map_err(|_| Fault::Deadline)?
+            .map_err(|_| Fault::Disconnected)?;
+    }
 }
 
 async fn write_frames(
@@ -133,7 +153,7 @@ enum Event {
 async fn active(
     target: &mut impl ServedTarget,
     session: &mut Session,
-    reader: &mut (impl AsyncRead + Unpin),
+    incoming: &mut mpsc::Receiver<Message>,
     writer: &mpsc::Sender<Message>,
     mut tick: tokio::time::Interval,
 ) -> protocol::Result<()> {
@@ -145,17 +165,14 @@ async fn active(
         .limits
         .network
         .map(crate::network::Network::new);
-    let mut last_input = tokio::time::Instant::now();
+    let mut input_while_pending = 0;
     loop {
-        // Keep the frame future alive over ticks and dispatch so an interrupted
-        // read can never make a payload look like a subsequent frame header.
-        let input = protocol::receive_active(reader, last_input);
-        tokio::pin!(input);
         let message = loop {
             let event = tokio::select! {
                 biased;
                 _ = tick.tick() => Event::Tick,
-                result = &mut input => Event::Message(result?),
+                _ = std::future::ready(()), if input_while_pending >= MAX_INPUT_BEFORE_DISPATCH => Event::Dispatch,
+                result = incoming.recv() => Event::Message(result.ok_or(Fault::Disconnected)?),
                 _ = std::future::ready(()), if !pending.is_empty() => Event::Dispatch,
             };
             match event {
@@ -168,6 +185,7 @@ async fn active(
                     }
                 }
                 Event::Dispatch => {
+                    input_while_pending = 0;
                     let Some((id, request)) = pending.pop_first() else {
                         return Err(Fault::Unexpected);
                     };
@@ -191,7 +209,9 @@ async fn active(
             }
         };
         session.incoming(&message)?;
-        last_input = tokio::time::Instant::now();
+        if !pending.is_empty() {
+            input_while_pending += 1;
+        }
         match message {
             Message::Request { id, request } => {
                 pending.insert(id, Some(request));

@@ -1744,6 +1744,12 @@ async fn network_websockets_route_duplex_and_isolate_tickets() {
         ad_a.advertisement.limits.network,
         Some(cap::NetworkLimits::default())
     );
+    let advertisement = schema(&json!({"$ref":"#/components/schemas/TargetCapabilities"}));
+    let mut extended = serde_json::to_value(&ad_a).unwrap();
+    extended["advertisement"]["limits"]["future_limit"] = json!(1);
+    assert!(advertisement.is_valid(&extended));
+    extended["advertisement"]["limits"]["network"]["window_bytes"] = json!(0);
+    assert!(!advertisement.is_valid(&extended));
 
     let service = loopback().await;
     let port = service.local_addr().unwrap().port();
@@ -1863,6 +1869,9 @@ async fn network_websockets_route_duplex_and_isolate_tickets() {
         matches!(next_network(&mut reverse).await, Message::Binary(data) if data.as_ref() == b"tail")
     );
 
+    let mut pending = TcpStream::connect(addr).await.unwrap();
+    let pending_ticket = network_event(&mut listening).await;
+    assert_eq!(pending_ticket["type"], "incoming");
     send_network(&mut listening, json!({"type":"close"})).await;
     assert_eq!(network_event(&mut listening).await, json!({"type":"close"}));
     assert!(
@@ -1870,6 +1879,22 @@ async fn network_websockets_route_duplex_and_isolate_tickets() {
     );
     assert_eq!(
         timeout(WAIT, reverse_peer.read(&mut [0u8; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let mut closed_ticket = network_ws(
+        &server,
+        &a,
+        &key_a,
+        ad_a.channel,
+        json!({"operation":"accept", "ticket":pending_ticket["ticket"]}),
+    )
+    .await;
+    network_problem(&mut closed_ticket, ErrorCode::NotFound, 4404).await;
+    assert_eq!(
+        timeout(WAIT, pending.read(&mut [0u8; 1]))
             .await
             .unwrap()
             .unwrap(),
@@ -2023,10 +2048,14 @@ async fn network_streams_end_on_live_revocation() {
         let request =
             json!({"operation":"network.tunnel","port":service.local_addr().unwrap().port()});
         let mut streams = Vec::new();
-        for _ in 0..4 {
+        for marker in 1..=4 {
             let mut socket = network_ws(&server, &path, &key, ad.channel, request.clone()).await;
             network_opened(&mut socket, true).await;
-            let peer = timeout(WAIT, service.accept()).await.unwrap().unwrap().0;
+            let mut peer = timeout(WAIT, service.accept()).await.unwrap().unwrap().0;
+            peer.write_u8(marker).await.unwrap();
+            assert!(
+                matches!(next_network(&mut socket).await, Message::Binary(bytes) if bytes.as_ref() == [marker])
+            );
             streams.push((socket, peer));
         }
         let Err(tokio_tungstenite::tungstenite::Error::Http(refused)) =
@@ -2042,28 +2071,29 @@ async fn network_streams_end_on_live_revocation() {
                 .replaced
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let started = tokio::time::Instant::now();
         let (error, code) = if matches!(case, Some(End::StopClock)) {
             (ErrorCode::EphemeralClockUnavailable, 1013)
         } else {
             (ErrorCode::CapabilityLeaseEnded, 4410)
         };
-        for (mut socket, mut peer) in streams {
-            network_problem(&mut socket, error, code).await;
-            assert_eq!(
-                timeout(WAIT, peer.read(&mut [0u8; 1]))
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                0
+        let peer_closes = futures_util::future::join_all(streams.into_iter().map(
+            |(mut socket, mut peer)| async move {
+                tokio::join!(network_problem(&mut socket, error, code), async {
+                    assert_eq!(peer.read(&mut [0u8; 1]).await.unwrap(), 0);
+                },);
+            },
+        ));
+        timeout(WAIT, async {
+            let ((), exit) = tokio::join!(
+                async {
+                    peer_closes.await;
+                },
+                exits.recv()
             );
-        }
-        assert!(started.elapsed() < WAIT);
-        assert!(timeout(WAIT, exits.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .success());
+            assert!(exit.unwrap().success());
+        })
+        .await
+        .unwrap();
         timeout(WAIT, server.stop()).await.unwrap();
     }
 }
@@ -2433,5 +2463,154 @@ async fn changed_local_incarnation_is_unavailable() {
     assert_eq!(refused.status(), 503);
     let problem: Value = serde_json::from_slice(refused.body().as_ref().unwrap()).unwrap();
     assert_eq!(problem["code"], ErrorCode::CapabilityUnavailable.code());
+    timeout(WAIT, server.stop()).await.unwrap();
+}
+
+struct LateNetworkFailure {
+    half_closed: Arc<tokio::sync::Notify>,
+    fail: Arc<tokio::sync::Notify>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl TargetConnector for LateNetworkFailure {
+    fn connect(&self, _: LeaseTarget) -> CapabilityFuture<'_, AgentConnection> {
+        Box::pin(async move {
+            let (node, mut peer) = tokio::io::duplex(wire::MAX_FRAME_BYTES);
+            let half_closed = self.half_closed.clone();
+            let fail = self.fail.clone();
+            let task = tokio::spawn(async move {
+                let wire::Message::Hello { binding, .. } =
+                    wire::receive(&mut peer, WAIT).await.unwrap()
+                else {
+                    panic!("expected hello");
+                };
+                wire::send(
+                    &mut peer,
+                    &wire::Message::Ready {
+                        version: wire::VERSION,
+                        binding,
+                        advertisement: cap::Advertisement {
+                            version: cap::VERSION,
+                            operations: vec![cap::Operation::NetworkTunnel],
+                            limits: cap::Limits {
+                                network: Some(cap::NetworkLimits::default()),
+                                ..cap::Limits::default()
+                            },
+                        },
+                    },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+
+                let wire::Message::Request { id, .. } =
+                    wire::receive(&mut peer, WAIT).await.unwrap()
+                else {
+                    panic!("expected tunnel request");
+                };
+                wire::send(
+                    &mut peer,
+                    &wire::Message::Reply {
+                        id,
+                        reply: cap::Reply::Ok(json!({})),
+                    },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(wire::receive(&mut peer, WAIT).await.unwrap(), wire::Message::StreamOpen { id: stream, .. } if stream == id)
+                );
+                wire::send(&mut peer, &wire::Message::StreamReady { id }, WAIT)
+                    .await
+                    .unwrap();
+                wire::send(
+                    &mut peer,
+                    &wire::Message::StreamCredit { id, bytes: 32768 },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    matches!(wire::receive(&mut peer, WAIT).await.unwrap(), wire::Message::StreamCredit { id: stream, .. } if stream == id)
+                );
+                assert!(
+                    matches!(wire::receive(&mut peer, WAIT).await.unwrap(), wire::Message::StreamData { id: stream, data, .. } if stream == id && data.as_slice() == b"queued")
+                );
+                // TCP has produced EOF for guest-to-node bytes. The bytes
+                // just received from the node are still queued for TCP.
+                wire::send(&mut peer, &wire::Message::StreamEnd { id }, WAIT)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    wire::receive(&mut peer, WAIT).await.unwrap(),
+                    wire::Message::StreamEnd { id }
+                );
+                half_closed.notify_one();
+                fail.notified().await;
+                wire::send(
+                    &mut peer,
+                    &wire::Message::StreamAbort {
+                        id,
+                        error: cap::Error::Io,
+                    },
+                    WAIT,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    wire::receive(&mut peer, WAIT).await.unwrap(),
+                    wire::Message::StreamAborted { id }
+                );
+            });
+            self.tasks.lock().unwrap().push(task);
+            let (reader, writer) = tokio::io::split(node);
+            Ok(AgentConnection {
+                generation: NonZeroU64::MIN,
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn network_half_close_reports_late_guest_write_failure() {
+    let f = Fixture::build().await;
+    seed_ephemeral_matrix(&f, "submitEphemeral").await;
+    let (path, _) = reserve(&f, 1640, 1641, 10).await;
+    let half_closed = Arc::new(tokio::sync::Notify::new());
+    let fail = Arc::new(tokio::sync::Notify::new());
+    let tasks = Arc::new(Mutex::new(Vec::new()));
+    let connector = Arc::new(LateNetworkFailure {
+        half_closed: half_closed.clone(),
+        fail: fail.clone(),
+        tasks: tasks.clone(),
+    });
+    let server = start(f.s.clone(), f.node, connector, ChangeSignal::default()).await;
+    let key = claim(&server, &f, &path).await;
+    let ad = target(&server, &path, &key).await;
+    let mut socket = network_ws(
+        &server,
+        &path,
+        &key,
+        ad.channel,
+        json!({"operation":"network.tunnel","port":4242}),
+    )
+    .await;
+    network_opened(&mut socket, true).await;
+    socket
+        .send(Message::Binary(b"queued".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        network_event(&mut socket).await,
+        json!({"type":"half_close"})
+    );
+    send_network(&mut socket, json!({"type":"half_close"})).await;
+    timeout(WAIT, half_closed.notified()).await.unwrap();
+    fail.notify_one();
+    network_problem(&mut socket, ErrorCode::CapabilityIo, 1013).await;
+    join_peers(&tasks).await;
     timeout(WAIT, server.stop()).await.unwrap();
 }

@@ -36,11 +36,13 @@ struct Flow {
     binding: StreamBinding,
     events: BTreeMap<u64, StreamEvent>,
     closing: [bool; 2],
+    node_write_drained: bool,
 }
 
 impl Flow {
     fn drained(&self) -> bool {
         self.closing == [false, false]
+            && self.node_write_drained
             && self
                 .lanes
                 .iter()
@@ -110,6 +112,7 @@ impl Session {
             | Message::StreamEventReject { id, .. }
             | Message::StreamReady { id }
             | Message::StreamEnd { id }
+            | Message::StreamWriteDrained { id }
                 if self.locally_aborting(*id) =>
             {
                 return Err(Fault::Unexpected)
@@ -227,7 +230,12 @@ impl Session {
                 if *version != VERSION || !self.offered_contracts.contains(&advertisement.version) {
                     return Err(Fault::Version);
                 }
-                if advertisement.operations.len() > canaveral_capability::Operation::ALL.len() {
+                if advertisement.operations.len() > canaveral_capability::Operation::ALL.len()
+                    || advertisement
+                        .limits
+                        .network
+                        .is_some_and(|limits| !limits.is_valid())
+                {
                     return Err(Fault::Limit);
                 }
                 self.contract = Some(advertisement.version);
@@ -373,6 +381,19 @@ impl Session {
                 self.reserved[index] -= lane.credit;
                 lane.credit = 0;
                 lane.ended = true;
+                if flow.drained() {
+                    self.streams.remove(id);
+                }
+            }
+            (Side::Agent, Message::StreamWriteDrained { id }) => {
+                let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
+                let lane = flow.lanes[Side::Node.index()?]
+                    .as_ref()
+                    .ok_or(Fault::Flow)?;
+                if !flow.ready || flow.node_write_drained || !lane.ended || lane.buffered != 0 {
+                    return Err(Fault::Flow);
+                }
+                flow.node_write_drained = true;
                 if flow.drained() {
                     self.streams.remove(id);
                 }
@@ -562,6 +583,7 @@ impl Session {
                 binding: binding.clone(),
                 events: BTreeMap::new(),
                 closing: [false, false],
+                node_write_drained: !binding.duplex(),
             },
         );
         self.stream_watermark = id;
@@ -583,6 +605,7 @@ impl Session {
 
     fn close_lanes(&mut self, id: u64) -> Result<()> {
         let flow = self.streams.get_mut(&id).ok_or(Fault::Unexpected)?;
+        flow.node_write_drained = true;
         let agent = Side::Agent.index()?;
         let tickets = flow.events.len() as u32 * CONTROL_EVENT_CREDIT;
         flow.events.clear();

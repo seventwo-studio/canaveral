@@ -50,7 +50,13 @@ struct Output {
     ticket: Option<Uuid>,
     half_close: bool,
     end: Option<CapabilityResult<()>>,
-    dropped: bool,
+    close: Option<CloseReason>,
+}
+
+#[derive(Clone, Copy)]
+enum CloseReason {
+    Requested,
+    Dropped,
 }
 
 #[derive(Default)]
@@ -68,7 +74,26 @@ impl Mailbox {
     }
 
     fn gone(&self) -> bool {
-        self.state.lock().map_or(true, |s| s.dropped)
+        self.close_reason().is_some()
+    }
+
+    fn close_reason(&self) -> Option<CloseReason> {
+        self.state
+            .lock()
+            .map_or(Some(CloseReason::Dropped), |s| s.close)
+    }
+
+    fn request_close(&self, reason: CloseReason) {
+        self.update(|output| {
+            output.close.get_or_insert(reason);
+            output.ticket = None;
+        });
+    }
+
+    fn end(&self) -> Option<CapabilityResult<()>> {
+        self.state
+            .lock()
+            .map_or(Some(Err(ErrorCode::Internal)), |s| s.end)
     }
 
     fn event(&self) -> Option<NetworkEvent> {
@@ -138,6 +163,17 @@ impl NetworkHandle {
         self.command(Action::HalfClose).await
     }
 
+    pub async fn close(&self) -> CapabilityResult<()> {
+        self.mailbox.request_close(CloseReason::Requested);
+        loop {
+            let wake = self.mailbox.wake.notified();
+            if let Some(result) = self.mailbox.end() {
+                return result;
+            }
+            wake.await;
+        }
+    }
+
     pub async fn reject(&self, ticket: Uuid) -> CapabilityResult<()> {
         self.command(Action::Reject(ticket)).await
     }
@@ -145,7 +181,7 @@ impl NetworkHandle {
 
 impl Drop for NetworkHandle {
     fn drop(&mut self) {
-        self.mailbox.update(|output| output.dropped = true);
+        self.mailbox.request_close(CloseReason::Dropped);
     }
 }
 
@@ -243,6 +279,16 @@ struct Stream {
     buffered: u32,
     node_ends: bool,
     guest_ends: bool,
+    node_write_drained: bool,
+    waiting_for_close: bool,
+}
+
+impl Stream {
+    fn live_ticket(&self, token: Uuid, now: Instant) -> Option<Ticket> {
+        self.ticket.filter(|offered| {
+            offered.token == token && offered.expires > now && !self.mailbox.gone()
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -315,10 +361,7 @@ impl Lane {
             NetworkOperation::Accept { ticket } => {
                 let Some((&control, ticket)) = self.streams.iter().find_map(|(id, stream)| {
                     stream
-                        .ticket
-                        .filter(|offered| {
-                            offered.token == ticket && offered.expires > Instant::now()
-                        })
+                        .live_ticket(ticket, Instant::now())
                         .map(|ticket| (id, ticket))
                 }) else {
                     open.fail(ErrorCode::NotFound);
@@ -407,6 +450,8 @@ impl Lane {
                     buffered: 0,
                     node_ends: false,
                     guest_ends: false,
+                    node_write_drained: false,
+                    waiting_for_close: false,
                 },
             );
         }
@@ -441,14 +486,23 @@ impl Lane {
             match (work, event) {
                 (Wake::Command(command), _) => self.command(driver, command).await?,
                 (Wake::Tick, _) => {
-                    let dropped: Vec<_> = self
+                    let closes: Vec<_> = self
                         .streams
                         .iter()
-                        .filter_map(|(&id, s)| s.mailbox.gone().then_some(id))
+                        .filter(|(_, s)| !s.waiting_for_close)
+                        .filter_map(|(&id, s)| {
+                            s.mailbox
+                                .close_reason()
+                                .map(|reason| (id, s.listener, reason))
+                        })
                         .collect();
-                    for id in dropped {
-                        self.abort(driver, id, ErrorCode::CapabilityCancelled)
-                            .await?;
+                    for (id, listener, reason) in closes {
+                        if listener && matches!(reason, CloseReason::Requested) {
+                            self.close_listener(driver, id).await?;
+                        } else {
+                            self.abort(driver, id, ErrorCode::CapabilityCancelled)
+                                .await?;
+                        }
                     }
                     let now = Instant::now();
                     let expired: Vec<_> = self
@@ -506,13 +560,24 @@ impl Lane {
         driver: &mut Driver<R, W>,
         message: Message,
     ) -> wire::Result<Option<Message>> {
+        if let Message::StreamAborted { id } = message {
+            if self
+                .streams
+                .get(&id)
+                .is_some_and(|stream| stream.waiting_for_close)
+            {
+                self.retire(driver, id, Ok(()))?;
+            }
+            return Ok(None);
+        }
         let id = match &message {
             Message::StreamReady { id }
             | Message::StreamCredit { id, .. }
             | Message::StreamEvent { id, .. }
             | Message::StreamData { id, .. }
             | Message::StreamAbort { id, .. }
-            | Message::StreamEnd { id } => *id,
+            | Message::StreamEnd { id }
+            | Message::StreamWriteDrained { id } => *id,
             _ => return Ok(Some(message)),
         };
         let Some(stream) = self.streams.get_mut(&id) else {
@@ -573,11 +638,19 @@ impl Lane {
                     event,
                     expires: Instant::now() + Duration::from_millis(u64::from(limits.accept_ms)),
                 });
-                stream.mailbox.update(|output| output.ticket = Some(token));
+                stream.mailbox.update(|output| {
+                    if output.close.is_none() {
+                        output.ticket = Some(token);
+                    }
+                });
             }
             Message::StreamEnd { .. } => {
                 stream.guest_ends = true;
                 stream.mailbox.update(|output| output.half_close = true);
+                self.finish_if_drained(driver, id)?;
+            }
+            Message::StreamWriteDrained { .. } => {
+                stream.node_write_drained = true;
                 self.finish_if_drained(driver, id)?;
             }
             Message::StreamAbort { error, .. } => {
@@ -596,7 +669,7 @@ impl Lane {
         let Some((&id, stream)) = self
             .streams
             .iter_mut()
-            .find(|(_, stream)| stream.key == command.key)
+            .find(|(_, stream)| stream.key == command.key && !stream.waiting_for_close)
         else {
             return Ok(());
         };
@@ -674,11 +747,32 @@ impl Lane {
         if self
             .streams
             .get(&id)
-            .is_some_and(|s| s.node_ends && s.guest_ends && s.buffered == 0)
+            .is_some_and(|s| s.node_ends && s.guest_ends && s.node_write_drained && s.buffered == 0)
         {
             self.retire(driver, id, Ok(()))?;
         }
         Ok(())
+    }
+
+    async fn close_listener<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+        &mut self,
+        driver: &mut Driver<R, W>,
+        id: u64,
+    ) -> wire::Result<()> {
+        if let Some(listener) = self.streams.get_mut(&id) {
+            listener.ticket = None;
+            listener.waiting_for_close = true;
+        }
+        if driver.has_stream(id) {
+            driver
+                .send(Message::StreamAbort {
+                    id,
+                    error: Error::Cancelled,
+                })
+                .await
+        } else {
+            self.retire(driver, id, Ok(()))
+        }
     }
 
     async fn abort<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -742,5 +836,57 @@ async fn next_command(commands: &mut mpsc::Receiver<Command>) -> Command {
     match commands.recv().await {
         Some(command) => command,
         None => pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn close_invalidates_ticket_before_stream_retirement() {
+        let mailbox = Arc::new(Mailbox::default());
+        let token = Uuid::from_u128(1);
+        let id = Uuid::from_u128(2);
+        let now = Instant::now();
+        let (commands, _) = mpsc::channel(1);
+        let handle = NetworkHandle {
+            key: id,
+            mailbox: mailbox.clone(),
+            commands,
+        };
+        let listener = Stream {
+            key: id,
+            mailbox: mailbox.clone(),
+            listener: true,
+            ready: true,
+            credit: 0,
+            ticket: Some(Ticket {
+                token,
+                event: 0,
+                expires: now + Duration::from_secs(10),
+            }),
+            offset: 0,
+            buffered: 0,
+            node_ends: false,
+            guest_ends: false,
+            node_write_drained: false,
+            waiting_for_close: false,
+        };
+        mailbox.update(|output| output.ticket = Some(token));
+        assert!(listener.live_ticket(token, now).is_some());
+        let close = handle.close();
+        tokio::pin!(close);
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The serialized host lane has not yet handled the listener close.
+        assert!(listener.ticket.is_some());
+        assert!(listener.live_ticket(token, now).is_none());
+        assert!(mailbox.event().is_none());
+        mailbox.update(|output| output.end = Some(Ok(())));
+        assert_eq!(close.await, Ok(()));
     }
 }

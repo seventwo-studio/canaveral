@@ -62,6 +62,7 @@ struct Stream {
     lifetime: Instant,
     node_ends: bool,
     agent_ends: bool,
+    node_write_drained: bool,
     progress: Progress,
 }
 
@@ -87,6 +88,7 @@ impl Stream {
             lifetime: now + duration,
             node_ends: binding.source() != Side::Node && !binding.duplex(),
             agent_ends: binding.source() != Side::Agent && !binding.duplex(),
+            node_write_drained: !binding.duplex(),
             progress: if binding.duplex() {
                 Progress::NetworkIdle(now + policy.network_idle)
             } else if binding.control() {
@@ -319,11 +321,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
     }
 
     fn retire(&mut self, id: u64) {
-        if self
-            .streams
-            .get(&id)
-            .is_some_and(|stream| stream.node_ends && stream.agent_ends)
-        {
+        if self.streams.get(&id).is_some_and(|stream| {
+            stream.node_ends && stream.agent_ends && stream.node_write_drained
+        }) {
             self.streams.remove(&id);
         }
     }
@@ -344,12 +344,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
         &mut self,
         outbound: impl Future<Output = Message>,
     ) -> Result<DriverEvent> {
-        self.next_with_wakeup(async { Some(outbound.await) })
-            .await?
-            .ok_or(Fault::Unexpected)
+        tokio::pin!(outbound);
+        loop {
+            let event = self
+                .next_with_wakeup(async { Some((&mut outbound).await) })
+                .await?
+                .ok_or(Fault::Unexpected)?;
+            if !matches!(event, DriverEvent::Received(Message::StreamAborted { .. })) {
+                return Ok(event);
+            }
+        }
     }
 
     /// A local wakeup preserves partial frames and the transport.
+    /// Multiplexed callers also receive stream abort acknowledgments.
     pub async fn next_with_wakeup(
         &mut self,
         outbound: impl Future<Output = Option<Message>>,
@@ -450,7 +458,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 | Message::StreamCredit { id, .. }
                 | Message::StreamData { id, .. }
                 | Message::StreamEvent { id, .. }
-                | Message::StreamEnd { id } => Some(*id),
+                | Message::StreamEnd { id }
+                | Message::StreamWriteDrained { id } => Some(*id),
                 _ => None,
             };
             if id.is_some_and(|id| self.session.locally_aborting(id)) {
@@ -492,6 +501,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                     }
                     self.retire(*id);
                 }
+                Message::StreamWriteDrained { id } => {
+                    let stream = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
+                    stream.node_write_drained = true;
+                    self.retire(*id);
+                }
                 Message::StreamAbort { id, .. } => {
                     let was_open = self.streams.remove(id).is_some();
                     self.emit(&Message::StreamAborted { id: *id }).await?;
@@ -501,7 +515,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NodeDriver<R, W> {
                 }
                 Message::StreamAborted { id } => {
                     self.aborts.remove(id);
-                    continue;
                 }
                 Message::Ping { nonce } => {
                     self.emit(&Message::Pong { nonce: *nonce }).await?;

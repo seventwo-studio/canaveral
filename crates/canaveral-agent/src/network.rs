@@ -107,6 +107,7 @@ impl Socket {
         }
         if self.peer_ended && self.queue.is_empty() && !self.shutdown {
             self.tcp.shutdown().await.map_err(|_| Fault::Io)?;
+            emit(session, writer, Message::StreamWriteDrained { id }).await?;
             self.shutdown = true;
         }
 
@@ -489,5 +490,175 @@ mod tests {
             .await,
             Err(Fault::Io)
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tcp_tests {
+    use super::*;
+    use canaveral_agent_protocol::{Binding, VERSION};
+    use canaveral_capability::{Advertisement, Limits, NetworkTunnel, Operation, Reply, Request};
+
+    fn session_with_tunnel() -> Session {
+        let binding = Binding {
+            target: uuid::Uuid::from_u128(1),
+            generation: 1,
+            session: uuid::Uuid::from_u128(2),
+        };
+        let mut session = Session::new(Side::Agent, binding.clone()).unwrap();
+        session
+            .incoming(&Message::Hello {
+                versions: vec![VERSION],
+                contract_versions: vec![canaveral_capability::VERSION],
+                binding: binding.clone(),
+            })
+            .unwrap();
+        session
+            .outgoing(&Message::Ready {
+                version: VERSION,
+                binding,
+                advertisement: Advertisement {
+                    version: canaveral_capability::VERSION,
+                    operations: vec![Operation::NetworkTunnel],
+                    limits: Limits {
+                        network: Some(NetworkLimits::default()),
+                        ..Limits::default()
+                    },
+                },
+            })
+            .unwrap();
+        session
+            .incoming(&Message::Request {
+                id: 1,
+                request: Request::new(
+                    Operation::NetworkTunnel,
+                    None,
+                    NetworkTunnel { port: 1, stream: 1 },
+                )
+                .unwrap(),
+            })
+            .unwrap();
+        session
+            .outgoing(&Message::Reply {
+                id: 1,
+                reply: Reply::Ok(serde_json::json!({})),
+            })
+            .unwrap();
+        session
+            .incoming(&Message::StreamOpen {
+                id: 1,
+                binding: StreamBinding::Tunnel {
+                    request: 1,
+                    port: 1,
+                },
+            })
+            .unwrap();
+        session.outgoing(&Message::StreamReady { id: 1 }).unwrap();
+        session
+            .outgoing(&Message::StreamCredit {
+                id: 1,
+                bytes: CHUNK_BYTES as u32,
+            })
+            .unwrap();
+        session
+            .incoming(&Message::StreamCredit {
+                id: 1,
+                bytes: CHUNK_BYTES as u32,
+            })
+            .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn tcp_eof_while_guest_writes_are_blocked_can_end_in_io_error() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let service = TcpSocket::new_v4().unwrap();
+            service.set_recv_buffer_size(4096).unwrap();
+            service
+                .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+                .unwrap();
+            let listener = service.listen(1).unwrap();
+            let dial = TcpSocket::new_v4().unwrap();
+            dial.set_send_buffer_size(4096).unwrap();
+            let (tcp, (mut peer, _)) = tokio::try_join!(
+                dial.connect(listener.local_addr().unwrap()),
+                listener.accept(),
+            )
+            .unwrap();
+
+            let payload = vec![42; CHUNK_BYTES];
+            let limits = NetworkLimits::default();
+            let mut network = Network::new(limits);
+            network.streams.insert(
+                1,
+                Entry {
+                    parent: None,
+                    absolute: Instant::now() + duration(limits.lifetime_ms),
+                    endpoint: Endpoint::Socket(Socket::new(tcp)),
+                },
+            );
+            let mut session = session_with_tunnel();
+            let (output, mut frames) = mpsc::channel(8);
+
+            let data = Message::StreamData {
+                id: 1,
+                offset: 0,
+                data: Bytes::new(payload.clone()).unwrap(),
+            };
+            for message in [data, Message::StreamEnd { id: 1 }] {
+                session.incoming(&message).unwrap();
+                network
+                    .message(message, &mut session, &output)
+                    .await
+                    .unwrap();
+            }
+            peer.shutdown().await.unwrap();
+            let Endpoint::Socket(socket) = &network.streams.get(&1).unwrap().endpoint else {
+                panic!("expected TCP socket");
+            };
+            socket.tcp.readable().await.unwrap();
+            socket.tcp.writable().await.unwrap();
+            let mut blocked = false;
+            for _ in 0..256 {
+                match socket.tcp.try_write(&payload) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                        blocked = true;
+                        break;
+                    }
+                    Err(error) => panic!("unexpected TCP write error {error}"),
+                }
+            }
+            assert!(blocked, "the loopback TCP send buffer did not fill");
+            // No reactor poll occurs between WouldBlock and the pump. The
+            // socket remains read-ready for EOF, with its write readiness reset.
+            network.tick(&mut session, &output).await.unwrap();
+            assert_eq!(frames.recv().await, Some(Message::StreamEnd { id: 1 }));
+            assert!(frames.try_recv().is_err());
+
+            // Force the next real TCP write to fail without racing a
+            // peer reset against the local kernel's send buffer.
+            let Endpoint::Socket(socket) = &mut network.streams.get_mut(&1).unwrap().endpoint
+            else {
+                panic!("expected TCP socket awaiting a write");
+            };
+            socket.tcp.shutdown().await.unwrap();
+            while frames.is_empty() {
+                let Endpoint::Socket(socket) = &network.streams.get(&1).unwrap().endpoint else {
+                    panic!("expected TCP socket awaiting a write");
+                };
+                socket.tcp.writable().await.unwrap();
+                network.tick(&mut session, &output).await.unwrap();
+            }
+            assert_eq!(
+                frames.recv().await,
+                Some(Message::StreamAbort {
+                    id: 1,
+                    error: Error::Io
+                })
+            );
+        })
+        .await
+        .unwrap();
     }
 }

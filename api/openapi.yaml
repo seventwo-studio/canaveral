@@ -177,8 +177,10 @@ paths:
         attach an incoming connection. The listener can reject the ticket. An open event
         confirms readiness. Binary frames contain between 1 and 32768 bytes and must fit
         within available send credit. A half_close event ends only its sender's direction.
-        A close event ends the stream. Problem frames precede abnormal closes, including
-        channel loss. Tickets are single use and scoped to their live lease and channel.
+        A clean close follows delivery to both local sockets. Close on a listener invalidates
+        its tickets and waits for the guest to close the listener and its connections.
+        Close on a data stream cancels it. Problem frames precede abnormal closes, including
+        cancellation and channel loss. Tickets are single use and scoped to their live lease and channel.
         Network shares the same socket admission and live lease checks. Network streams
         have no Operation-Id, resume cursor, or replay.
       x-authorization:
@@ -3030,7 +3032,8 @@ components:
               items: {$ref: '#/components/schemas/CapabilityOperation'}
             limits:
               type: object
-              additionalProperties: false
+              description: Readers may ignore additional advertised limit fields.
+              additionalProperties: true
               properties:
                 list_entries: {type: integer, minimum: 0}
                 list_bytes: {type: integer, minimum: 0}
@@ -3055,17 +3058,18 @@ components:
               required: [list_entries, list_bytes, directory_scan_entries, file_bytes, transfer_bytes, chunk_bytes, concurrent_transfers, concurrent_commands, concurrent_terminals, process_output_bytes, terminal_replay_bytes, timeout_ms, idle_ms, absolute_ms, env_entries, env_bytes, stdin_bytes, reconnect_ms, receipts]
     NetworkLimits:
       type: object
+      description: Listener count cannot exceed stream count. Connect, accept and idle deadlines cannot exceed the absolute lifetime.
       additionalProperties: false
       required: [endpoint, listeners, streams, window_bytes, connect_ms, accept_ms, idle_ms, lifetime_ms]
       properties:
         endpoint: {const: ipv4_loopback}
-        listeners: {type: integer, minimum: 1}
-        streams: {type: integer, minimum: 1}
-        window_bytes: {type: integer, minimum: 1}
-        connect_ms: {type: integer, minimum: 1}
-        accept_ms: {type: integer, minimum: 1}
-        idle_ms: {type: integer, minimum: 1}
-        lifetime_ms: {type: integer, minimum: 1}
+        listeners: {type: integer, minimum: 1, maximum: 4}
+        streams: {type: integer, minimum: 1, maximum: 16}
+        window_bytes: {type: integer, minimum: 1, maximum: 32768}
+        connect_ms: {type: integer, minimum: 1, maximum: 5000}
+        accept_ms: {type: integer, minimum: 1, maximum: 10000}
+        idle_ms: {type: integer, minimum: 1, maximum: 900000}
+        lifetime_ms: {type: integer, minimum: 1, maximum: 3600000}
     NetworkOpen:
       type: object
       additionalProperties: false

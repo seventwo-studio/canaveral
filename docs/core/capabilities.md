@@ -101,6 +101,7 @@ node                         private ordered stream                    guest
  agent ------------ StreamEvent {id, event, notification} ---------> node
  node ------------------ StreamEventReject {id, event} -----------> agent
  producer ----------------------- StreamEnd {id} -----------------> consumer
+ agent ---------------------- StreamWriteDrained {id} -----------------> node
  either ------------------------- StreamAbort {id, error} -------> peer
  peer ------------------------- StreamAborted {id} ---------------> either
  node --------------------------- Ping {nonce} -------------------> agent
@@ -112,8 +113,10 @@ Frames carry a 4-byte big-endian JSON length followed by UTF-8 JSON.
 incarnation and one connection. Hello offers frame and contract versions
 independently. Ready chooses a frame version and carries its contract
 selection in `advertisement.version`. The selection must have been offered.
-A request's version must match that selection. The initial agent implements
-v1. Call IDs and stream IDs increase independently.
+A request's version must match that selection. The agent implements private
+frame version 2 and capability contract version 1. Frame version 2 adds the
+write completion acknowledgment for duplex streams. Call IDs and stream IDs
+increase independently.
 
 The node allocates every channel stream ID. For an outbound tunnel,
 forwarded-port subscription or display subscription it puts its chosen ID
@@ -159,12 +162,18 @@ Forwarded connections and their control streams share the default 16 live
 stream slots with all other streams on the channel. This is the current
 implementation limit, independent of the wire shape. This version has no
 runtime setting for the slot count. Raising it requires raising
-`MAX_STREAMS` on both endpoints and updating the hosted capacity conformance
-case. The byte and ticket windows remain separate.
+`MAX_STREAMS` on both endpoints and updating the Network advertisement
+bounds, OpenAPI schema and hosted capacity conformance case. The byte and
+ticket windows remain separate.
 
 A duplex stream has independent credit, cursors, and half-closes for its two
 directions. The connection reserves receive and send windows separately.
 Credit stays charged until the application consumes or discards the bytes.
+For a duplex Network stream, the agent sends `StreamWriteDrained` after
+receiving the node’s `StreamEnd`, writing all its queued bytes into the local
+TCP socket, and shutting down the socket’s write direction. The agent can
+send its own `StreamEnd` before that acknowledgment. A write failure before
+the acknowledgment aborts the stream with a typed error.
 An abort closes both directions. The peer sends `StreamAborted` after
 processing the abort. Data already in flight can use its existing credit
 until that acknowledgement. The receiver discards it while aborting.
@@ -187,6 +196,13 @@ another frame. The node also reports `Fault::Idle` if a Pong is unanswered
 for 30 seconds. Once the first byte arrives, the separate frame I/O deadline
 applies. Heartbeats keep the channel alive without refreshing a duplex
 stream's data-idle timer.
+
+The agent reads and writes frames through separate bounded queues of 64
+frames each. A full input queue that cannot accept the next frame within
+one second closes the channel. The reader can observe EOF while the writer
+is blocked. While an ordinary call is queued, the agent selects dispatch
+after at most eight input frames, so bulk Network traffic cannot continually
+take priority over pending calls.
 
 Frames, advertised limits and file metadata are peer claims. A digest
 proves consistency with a manifest. It cannot authenticate the contents of
@@ -387,8 +403,25 @@ can hold one offered socket for up to ten seconds. Expiry closes the
 pending socket and the node retires its ticket.
 Duplex sockets expire after 15 minutes without byte activity,
 and both listeners and sockets have an absolute one-hour lifetime.
-Closing a listener closes its pending and accepted connections. Closing
-the lease or losing its channel closes every socket on that channel.
+Closing a listener invalidates its tickets immediately. The node waits for
+the agent to close the listener and its pending and accepted sockets before
+acknowledging a requested close.
+
+The host checks for release, expiry, preemption, organisation disablement
+and target incarnation change on committed notifications and polls once
+per second. An authorization check has a five-second deadline. If a
+check is already in flight and saw the prior state, that check can take
+five seconds too, for a bound of 11 seconds from a committed change to
+channel closure. A live lease fails the clock check once the last
+observed progress is five seconds old. With no further clock advance,
+the same detection bound starts when that observation becomes stale.
+
+The host drops the channel as soon as a check fails. On transport EOF the
+agent discards its TCP sockets on the next reader poll, independently of
+outbound frame backpressure. If the input queue is also saturated, its
+one-second enqueue deadline closes the channel. A silent transport failure
+takes up to the existing 30-second peer-idle or frame-read deadline to
+detect. These bounds assume the host and agent runtimes are scheduled.
 
 Use the authenticated lease `capability-stream` route with WebSocket
 subprotocol `canaveral.network.v1`. The first text frame specifies the
@@ -400,6 +433,9 @@ other capability streams. A ticket can be used once on its original lease
 and channel. Write binary frames only within the send credit announced in
 `credit` events. Send `half_close` to end the write direction and continue
 reading until the peer ends its direction. A clean close sends a `close`
-event. An abnormal end sends a typed problem followed by a WebSocket close
-frame. Network uses neither Operation-Id nor replay. After channel loss,
+event after both directions finish and queued bytes have been written to
+the local TCP and WebSocket connections. The peer application consumes
+those bytes independently. A `close` command on a duplex data socket
+cancels the stream. An abnormal end sends a typed problem followed by a
+WebSocket close frame. Network uses neither Operation-Id nor replay. After channel loss,
 rediscover the channel before explicitly opening a new stream.

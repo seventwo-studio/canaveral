@@ -1393,6 +1393,37 @@ coverage:
           - http::capability_routes::network_channel_loss_is_explicit_and_closes_the_socket
           - http::capability_routes::network_shutdown_closes_socket_and_guest_connections
   - capabilities:
+      - feature:network-listener-close-invalidates-tickets
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::network::tests::close_invalidates_ticket_before_stream_retirement
+          - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
+  - capabilities:
+      - feature:network-write-drain
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_half_close_reports_late_guest_write_failure
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::network::tcp_tests::tcp_eof_while_guest_writes_are_blocked_can_end_in_io_error
+          - protocol::network_write_drain_requires_end_and_all_local_bytes_consumed
+      - job: core/capability-windows
+        tests:
+          - protocol::network_write_drain_requires_end_and_all_local_bytes_consumed
+  - capabilities:
+      - agent-protocol-limit:FRAME_QUEUE_DEPTH
+      - agent-protocol-limit:FRAME_QUEUE_STALL
+      - agent-protocol-limit:MAX_INPUT_BEFORE_DISPATCH
+      - feature:guest-network-revocation-under-backpressure
+      - feature:guest-network-dispatch-fairness
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::network::channel_eof_closes_tcp_with_blocked_protocol_output
+          - agent_conformance::network::queued_file_request_dispatches_during_network_burst
+  - capabilities:
       - capability-limit:network
       - capability-limit:network.endpoint
       - capability-limit:network.listeners
@@ -1404,7 +1435,11 @@ coverage:
       - capability-limit:network.lifetime_ms
       - feature:guest-network-duplex-and-half-close
       - feature:guest-network-credit-isolation
+      - feature:network-limit-advertisement-compatibility
     checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::network_websockets_route_duplex_and_isolate_tickets
       - job: core/capability-agent
         tests:
           - agent_conformance::in_process_conformance
@@ -1414,6 +1449,10 @@ coverage:
           - agent_conformance::network::network_listener_and_channel_stream_bounds
           - agent_conformance::network::network_tickets_idle_and_absolute_lifetimes
           - canaveral_agent::network::tests::network_connect_timeout_is_distinct_from_refusal
+          - protocol::ready_rejects_malformed_network_limits_in_both_directions
+      - job: core/capability-windows
+        tests:
+          - protocol::ready_rejects_malformed_network_limits_in_both_directions
   - capabilities:
       - feature:network-crossed-abort
     checks:
@@ -1627,6 +1666,7 @@ coverage:
       - agent-message:stream_event
       - agent-message:stream_event_reject
       - agent-message:stream_end
+      - agent-message:stream_write_drained
       - agent-message:stream_abort
       - agent-message:stream_aborted
       - agent-message:ping

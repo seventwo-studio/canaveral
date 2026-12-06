@@ -14,6 +14,7 @@ struct Stream<'a, R, W> {
     offset: u64,
     data: VecDeque<Vec<u8>>,
     ended: bool,
+    write_drained: bool,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<'_, R, W> {
@@ -24,11 +25,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Stream<'_, R, W> {
                 assert_eq!(id, self.id);
                 self.data.push_back(data.as_slice().to_vec());
             }
+            Message::StreamWriteDrained { id } => {
+                assert_eq!(id, self.id);
+                self.write_drained = true;
+            }
             Message::StreamEnd { id } => {
                 assert_eq!(id, self.id);
                 self.ended = true;
             }
             message => panic!("unexpected network frame {message:?}"),
+        }
+    }
+
+    async fn wait_until_write_drains(&mut self) {
+        while !self.write_drained {
+            self.receive_frame().await;
         }
     }
 }
@@ -208,6 +219,22 @@ pub(super) async fn conformance(
         Some(NetworkLimits::default())
     );
 
+    for (operation, args) in [
+        (
+            Operation::NetworkTunnel,
+            serde_json::json!({"port":0,"stream":1}),
+        ),
+        (
+            Operation::NetworkForward,
+            serde_json::json!({"port":0,"control":1}),
+        ),
+    ] {
+        assert_eq!(
+            invoke::<Empty>(client, operation, None, args).await,
+            Err(Error::InvalidRequest)
+        );
+    }
+
     let server = listener().await;
     tunnel(client, 1, server.local_addr().unwrap().port()).await;
     assert_eq!(client.receive().await, Message::StreamReady { id: 1 });
@@ -219,17 +246,16 @@ pub(super) async fn conformance(
             bytes: 32768,
         })
         .await;
-    network::duplex(
-        &mut Stream {
-            client,
-            id: 1,
-            offset: 0,
-            data: VecDeque::new(),
-            ended: false,
-        },
-        true,
-    )
-    .await;
+    let mut tunnel_stream = Stream {
+        client,
+        id: 1,
+        offset: 0,
+        data: VecDeque::new(),
+        ended: false,
+        write_drained: false,
+    };
+    network::duplex(&mut tunnel_stream, true).await;
+    tunnel_stream.wait_until_write_drains().await;
     guest.await.unwrap();
 
     let (control, addr) = open_listener(client, 2).await;
@@ -263,17 +289,16 @@ pub(super) async fn conformance(
             bytes: 32768,
         })
         .await;
-    network::duplex(
-        &mut Stream {
-            client,
-            id: stream,
-            offset: 0,
-            data: VecDeque::new(),
-            ended: false,
-        },
-        false,
-    )
-    .await;
+    let mut forwarded = Stream {
+        client,
+        id: stream,
+        offset: 0,
+        data: VecDeque::new(),
+        ended: false,
+        write_drained: false,
+    };
+    network::duplex(&mut forwarded, false).await;
+    forwarded.wait_until_write_drains().await;
     guest.await.unwrap();
     client
         .send(Message::StreamAbort {
@@ -384,6 +409,7 @@ async fn network_window_stalls_only_the_uncredited_stream() {
         offset: 0,
         data: VecDeque::new(),
         ended: false,
+        write_drained: false,
     };
     duplex
         .client
@@ -607,4 +633,107 @@ async fn network_tickets_idle_and_absolute_lifetimes() {
     assert_eq!(second.read(&mut [0u8; 1]).await.unwrap(), 0);
     drop(client);
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_file_request_dispatches_during_network_burst() {
+    let _ports = PORT_FIXTURES.lock().await;
+    let root = workspace();
+    let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
+    let service = listener().await;
+    tunnel(&mut client, 1, service.local_addr().unwrap().port()).await;
+    assert_eq!(client.receive().await, Message::StreamReady { id: 1 });
+    assert!(matches!(
+        client.receive().await,
+        Message::StreamCredit { id: 1, .. }
+    ));
+    let _peer = service.accept().await.unwrap().0;
+    let id = client.last + 1;
+    let request = Message::Request {
+        id,
+        request: Request::new(
+            Operation::FilesWrite,
+            Some(1),
+            Write {
+                path: "dispatch-proof".into(),
+                data: Bytes::new(vec![42]).unwrap(),
+                replace: false,
+                mode: 0o600,
+            },
+        )
+        .unwrap(),
+    };
+    let messages = std::iter::once(request)
+        .chain((0..8).map(|offset| Message::StreamData {
+            id: 1,
+            offset,
+            data: Bytes::new(vec![42]).unwrap(),
+        }))
+        .chain([Message::Cancel { id }]);
+    let mut batch = Vec::new();
+    for message in messages {
+        client.session.outgoing(&message).unwrap();
+        batch.extend(wire::encode(&message).unwrap());
+    }
+    client.session.consumed(1, Side::Node, 8).unwrap();
+    client.writer.write_all(&batch).await.unwrap();
+    loop {
+        match client.receive().await {
+            Message::Reply {
+                id: reply,
+                reply: Reply::Ok(_),
+            } if reply == id => break,
+            Message::StreamCredit { id: 1, .. } => {}
+            other => panic!("file request failed during the burst: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(root.path().join("dispatch-proof")).unwrap(),
+        [42]
+    );
+    drop(client);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn channel_eof_closes_tcp_with_blocked_protocol_output() {
+    let _ports = PORT_FIXTURES.lock().await;
+    let depth = wire::MAX_PENDING + wire::MAX_STREAMS * 3;
+    for (pings, expected) in [
+        (depth + 2, Fault::Disconnected),
+        (depth * 2 + 3, Fault::Deadline),
+    ] {
+        let root = workspace();
+        let (mut client, task) = memory_with_buffer(
+            agent(root.path(), Limits::default()),
+            binding(),
+            1,
+            expected,
+        )
+        .await;
+        let service = listener().await;
+        tunnel(&mut client, 1, service.local_addr().unwrap().port()).await;
+        assert_eq!(client.receive().await, Message::StreamReady { id: 1 });
+        assert!(matches!(
+            client.receive().await,
+            Message::StreamCredit { id: 1, .. }
+        ));
+        let (mut peer, _) = service.accept().await.unwrap();
+
+        // One partial Pong plus a full reply queue parks dispatch. In the
+        // second case a second queue fills too, while the link stays open.
+        let batch: Vec<_> = (1..=pings as u64)
+            .flat_map(|nonce| wire::encode(&Message::Ping { nonce }).unwrap())
+            .collect();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            client.writer.write_all(&batch).await.unwrap();
+            if expected == Fault::Disconnected {
+                client.writer.shutdown().await.unwrap();
+            }
+            assert_eq!(peer.read(&mut [0u8; 1]).await.unwrap(), 0);
+            task.await.unwrap();
+        })
+        .await
+        .expect("guest socket did not close while protocol output was blocked");
+    }
 }

@@ -87,7 +87,7 @@ fn stream(id: u64, manifest: Option<Manifest>) -> Message {
 #[test]
 fn message_goldens() {
     let golden: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/messages-v1.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/messages-v2.json")).unwrap();
     let messages = vec![
         hello(),
         ready(),
@@ -112,6 +112,7 @@ fn message_goldens() {
         },
         Message::StreamEventReject { id: 1, event: 0 },
         Message::StreamEnd { id: 1 },
+        Message::StreamWriteDrained { id: 1 },
         Message::StreamAbort {
             id: 1,
             error: Error::Cancelled,
@@ -483,7 +484,7 @@ fn seeded_fragmentation_properties() {
 #[test]
 fn bidirectional_network_goldens() {
     let golden: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/network-v1.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/network-v2.json")).unwrap();
     let mut node = active(Side::Node);
     let mut agent = active(Side::Agent);
     let mut data_directions = Vec::new();
@@ -1012,4 +1013,108 @@ fn ticket_open_crossing_listener_abort_keeps_the_channel() {
         }),
         Err(Fault::Unexpected)
     );
+}
+
+#[test]
+fn ready_rejects_malformed_network_limits_in_both_directions() {
+    use canaveral_capability::NetworkLimits;
+    let defaults = serde_json::to_value(NetworkLimits::default()).unwrap();
+
+    let mut invalid = Vec::new();
+    for field in [
+        "listeners",
+        "streams",
+        "window_bytes",
+        "connect_ms",
+        "accept_ms",
+        "idle_ms",
+        "lifetime_ms",
+    ] {
+        for value in [0, defaults[field].as_u64().unwrap() + 1] {
+            let mut limits = defaults.clone();
+            limits[field] = json!(value);
+            invalid.push(limits);
+        }
+    }
+    let mut listeners_exceed_streams = defaults.clone();
+    listeners_exceed_streams["streams"] = json!(1);
+    invalid.push(listeners_exceed_streams);
+    let mut deadlines_exceed_lifetime = defaults.clone();
+    deadlines_exceed_lifetime["lifetime_ms"] = json!(1);
+    invalid.push(deadlines_exceed_lifetime);
+
+    for limits in invalid {
+        let typed_limits = serde_json::from_value::<NetworkLimits>(limits.clone()).unwrap();
+        let mut advertisement = advertisement();
+        advertisement.limits.network = Some(typed_limits);
+        let ready = Message::Ready {
+            version: VERSION,
+            binding: binding(),
+            advertisement,
+        };
+        let mut node = Session::new(Side::Node, binding()).unwrap();
+        let mut agent = Session::new(Side::Agent, binding()).unwrap();
+        exchange(&mut node, &mut agent, Side::Node, &hello());
+        assert_eq!(agent.outgoing(&ready), Err(Fault::Limit), "{limits:?}");
+        assert_eq!(node.incoming(&ready), Err(Fault::Limit), "{limits:?}");
+        assert!(serde_json::from_value::<Message>(serde_json::to_value(&ready).unwrap()).is_err());
+    }
+
+    let mut ready = serde_json::to_value(ready()).unwrap();
+    ready["advertisement"]["limits"]["future_bound"] = json!(7);
+    assert!(serde_json::from_value::<Message>(ready.clone()).is_ok());
+    let mut invalid_endpoint = defaults;
+    invalid_endpoint["endpoint"] = json!("ipv6_loopback");
+    ready["advertisement"]["limits"]["network"] = invalid_endpoint;
+    assert!(serde_json::from_value::<Message>(ready.clone()).is_err());
+    ready["advertisement"]["limits"]["network"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Message>(ready).is_err());
+}
+
+#[test]
+fn network_write_drain_requires_end_and_all_local_bytes_consumed() {
+    let setup = || {
+        let mut node = active(Side::Node);
+        let mut agent = active(Side::Agent);
+        reserve_tunnel(&mut node, &mut agent, 1);
+        exchange(
+            &mut node,
+            &mut agent,
+            Side::Agent,
+            &Message::StreamCredit { id: 1, bytes: 1 },
+        );
+        exchange(
+            &mut node,
+            &mut agent,
+            Side::Node,
+            &Message::StreamData {
+                id: 1,
+                offset: 0,
+                data: Bytes::new(vec![42]).unwrap(),
+            },
+        );
+        (node, agent)
+    };
+    let (_, mut agent) = setup();
+    let ack = Message::StreamWriteDrained { id: 1 };
+    assert_eq!(agent.outgoing(&ack), Err(Fault::Flow));
+
+    let (mut node, mut agent) = setup();
+    exchange(
+        &mut node,
+        &mut agent,
+        Side::Node,
+        &Message::StreamEnd { id: 1 },
+    );
+    exchange(
+        &mut node,
+        &mut agent,
+        Side::Agent,
+        &Message::StreamEnd { id: 1 },
+    );
+    assert_eq!(agent.outgoing(&ack), Err(Fault::Flow));
+    node.consumed(1, Side::Node, 1).unwrap();
+    agent.consumed(1, Side::Node, 1).unwrap();
+    exchange(&mut node, &mut agent, Side::Agent, &ack);
+    assert_eq!(node.incoming(&ack), Err(Fault::Unexpected));
 }

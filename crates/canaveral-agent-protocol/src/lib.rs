@@ -15,7 +15,7 @@ use canaveral_capability::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +202,10 @@ pub enum Message {
         event: u64,
     },
     StreamEnd {
+        id: u64,
+    },
+    /// The agent delivered the node's bytes and shut down the TCP write half.
+    StreamWriteDrained {
         id: u64,
     },
     StreamAbort {

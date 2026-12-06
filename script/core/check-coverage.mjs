@@ -146,6 +146,10 @@ function deriveCapabilities(contract, cli) {
   add('agent-protocol-limit', ['codec.rs', 'session.rs'].flatMap(file =>
     [...read(`${protocol}/src/${file}`).matchAll(/^pub const ([A-Z_]+):/gm)].map(match => match[1]),
   ));
+  add('agent-protocol-limit',
+    [...read('crates/canaveral-agent/src/server.rs').matchAll(/^const (FRAME_QUEUE_\w+|MAX_INPUT_BEFORE_DISPATCH):/gm)]
+      .map(match => match[1]),
+  );
   const traits = [
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
