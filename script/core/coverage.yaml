@@ -6,6 +6,8 @@ coverage:
       - feature:lab_instance_lifecycle
       - feature:lab_source_snapshot
       - feature:lab_guest_command
+      - feature:lab_apple_signing_preflight
+      - feature:lab_apple_guest_readiness
     checks:
       - job: core/lab
         tests:
@@ -14,6 +16,8 @@ coverage:
           - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
           - "lab::run preserves arguments, stdout, stderr and the guest exit status"
           - "lab::sync archives source edits without Git metadata or ignored build products"
+          - "lab::Apple rehearsal requires caller-provided signing before host operations"
+          - "lab::Apple readiness requires root mount followed by guest userspace"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

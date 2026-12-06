@@ -94,6 +94,36 @@ systemd guest and the commands in `crates/canaveral-install/TRIAL.md`
 on the installer ref. An embedded dashboard build allows the installed
 binary to serve the production bundle through the same guest API listener.
 
+## Rehearse Apple virtualisation
+
+Run `script/lab/apple /path/to/worktree REF /path/to/private-evidence`
+as a non-root user in an operator-approved macOS login session. Supply
+the development identity through `CNV_APPLE_SIGN_IDENTITY` in that session.
+Use `CNV_APPLE_SIGN_KEYCHAIN` if a specific keychain is required. The command
+requires an Apple silicon Mac, Xcode, the ref's Rust toolchain, and
+`qemu-img` (or its path in `CNV_APPLE_QEMU_IMG`). It prints
+memory pressure, load, and free disk and needs normal pressure and at least
+40 GiB free. Use an empty private evidence directory outside Git worktrees.
+
+The command builds the driver and helper from an archive of the selected
+ref. It verifies the Ubuntu ARM64 disk, kernel and initrd from the same
+release pinned above, and verifies the helper's development signature and
+virtualisation entitlement. The guest has no network interface. A serial
+root mount followed by systemd or an explicit guest readiness marker
+establishes guest boot. A throwaway guest echo server tests the helper's
+local vsock relay. A missing reply fails that proof, while the command
+continues through the deadline and cleanup checks.
+
+The launcher is killed two seconds before the armed deadline. A
+generation-matched framework stop in the interval between deadline and
+reconnect-grace expiry establishes independent fencing in this trial. A fresh
+driver checks durable stop evidence before removal and checks for empty
+inventory. If framework stop cannot be proven, the command retains the runtime
+directory and reports its path. This rehearses post-deadline recovery, with the original
+launcher gone. Successful live reattachment within grace, EFI, host sleep,
+bridged networking, timing guarantees under load and independent-machine
+acceptance require other trials.
+
 ## Rehearsal map
 
 In the two-guest topology, one guest can run several daemons on separate
@@ -116,7 +146,7 @@ the exact workload and timing requirements.
 | --- | --- | --- | --- |
 | 0. Single-node install | Partly | `feat/core-installer`, dashboard bundle from `feat/typescript-sdk-dashboard` | A fresh Linux guest runs both roles under systemd. The guest CLI creates an organisation, project and key and checks them after a cold boot. The macOS half needs a separate Mac or a provisioned macOS guest for rehearsal. |
 | 1.1 Three voters, host power loss | Partly | `feat/control-replication`, `feat/scheduler`, `feat/lease-heartbeats`, `feat/vm-supervised-ownership` | Guest A holds three separate voter processes and a replacement host, guest B the original KVM VM. Stop B abruptly. Voters share a physical failure domain, and the isolated branches need the integrated placement and replacement path. |
-| 1.2 Live partition, then paused and killed daemon | Partly | `feat/mesh-macos`, `feat/lease-heartbeats`, `feat/vm-supervised-ownership` | Guest A holds control and the replacement host, B the original host and its QEMU watchdog. Drop only the link inside B, then repeat with B's daemon stopped by SIGSTOP and SIGKILL. The mesh fixture and VM tests exercise separate boundaries. End-to-end fencing before replacement needs integration. |
+| 1.2 Live partition, then paused and killed daemon | Partly | `feat/mesh-macos`, `feat/lease-heartbeats`, `feat/vm-supervised-ownership` | Guest A holds control and the replacement host, B the original host and its QEMU watchdog. Drop only the link inside B, then repeat with B's daemon stopped by SIGSTOP and SIGKILL. The Mac-native command separately tests the Apple helper's deadline after its launcher dies. End-to-end fencing before replacement needs integration. |
 | 1.3 Sleep past deadline and wake | Partly | `feat/host-supervisor`, `feat/vm-supervised-ownership`, `feat/mesh-macos` | Guest A holds control, B the VM. Exercise overdue resume with B's workload frozen and authority withdrawn. Real sleep, pre-sleep pause hooks, elapsed-time semantics and mesh re-admission need native suspend and integrated wiring. |
 | 1.4 Deposed leader still receives heartbeats | Partly | `feat/control-replication`, `feat/lease-heartbeats`, `feat/host-supervisor` | Put the old voter and host in B, two voters in A. Cut old leader quorum traffic while leaving host-to-old-leader traffic. The pieces can be exercised independently. Show both refusal and a real VM stop once the transport, grants and supervisor are wired together. |
 | 1.5 Sequential leader losses and one-way split | Partly | `feat/control-replication`, `feat/lease-loss-model`, `feat/mesh-macos` | Run at least three voter processes across A and B. Drop selected directions at guest namespace boundaries and rotate the isolated voter. The model explores safety, but this arrangement shares failure domains and needs end-to-end VM replacement wiring. |
@@ -128,7 +158,7 @@ the exact workload and timing requirements.
 | 1.11 Default timing home-network soak | No | Integrated phase 1 branches | Two guests can soak traffic and leases over user-mode networking. Shared CPU, clocks, uplink and power cannot exercise an ordinary home network across independent machines. |
 | 2. Linux sandboxes | Partly | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`, `feat/sandbox-firecracker` driver work | Linux guest can host a nested KVM microVM if the device and Firecracker kernel work. Agent lease, isolated guest access and cleanup need the Firecracker driver and end-to-end queue integration. |
 | 2. Mobile devices | No | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`; Android and iOS drivers pending | iOS needs Xcode and a bootable macOS guest with compatible Simulator. Android needs a compatible emulator and acceleration. Neither is provisioned or integrated by this Linux lab. |
-| 2. Full desktops | Partly | `feat/vm-supervised-ownership`, `feat/ephemeral-capabilities` | A Linux guest can boot a nested QEMU desktop image. The lab does not provision a desktop image or the display, lease and guest-agent path. |
+| 2. Full desktops | Partly | `feat/vm-supervised-ownership`, `feat/ephemeral-capabilities` | Nested QEMU and the signed Apple helper can boot Linux. The Mac rehearsal can probe the helper's vsock relay separately. Desktop images, display, leases and the guest-agent path need integration. |
 | 2. Browser sessions | Partly | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`; browser driver pending | A Linux guest can run an isolated browser process. The browser driver, leased target and capability integration are needed to rehearse the agent-facing proof. |
 
 A macOS rehearsal would need a separate, provisioned Apple-silicon macOS

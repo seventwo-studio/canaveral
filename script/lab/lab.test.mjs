@@ -179,3 +179,29 @@ test('sync archives source edits without Git metadata or ignored build products'
   assert.equal(members.status, 0, members.stderr);
   assert.deepEqual(members.stdout.trim().split('\n').sort(), ['./.gitignore', './source file']);
 });
+
+test('Apple rehearsal requires caller-provided signing before host operations', () => {
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  assert.match(spawnSync(apple, ['--help'], { encoding: 'utf8' }).stdout, /Usage:/);
+  assert.equal(spawnSync(apple, [], { encoding: 'utf8' }).status, 2);
+  const env = { ...process.env, CNV_APPLE_SIGN_IDENTITY: '' };
+  const missing = spawnSync(apple, ['/missing', 'HEAD', '/missing'], { env, encoding: 'utf8' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /CNV_APPLE_SIGN_IDENTITY is required/);
+  const adhoc = spawnSync(apple, ['/missing', 'HEAD', '/missing'], {
+    env: { ...env, CNV_APPLE_SIGN_IDENTITY: '-' }, encoding: 'utf8',
+  });
+  assert.equal(adhoc.status, 1);
+  assert.match(adhoc.stderr, /development signing identity is required/);
+});
+
+test('Apple readiness requires root mount followed by guest userspace', () => {
+  const rule = fileURLToPath(new URL('./apple-ready.awk', import.meta.url));
+  const check = input => spawnSync('awk', ['-f', rule], { input, encoding: 'utf8' }).status;
+  const mounted = '[1.467] EXT4-fs (vda1): mounted filesystem uuid ro\n';
+  const systemd = '[1.535] systemd[1]: systemd 255.4 running in system mode\n';
+  assert.equal(check(systemd + mounted), 1);
+  assert.equal(check(mounted + 'Linux version 6.8\n'), 1);
+  assert.equal(check(mounted + systemd), 0);
+  assert.equal(check(mounted + 'CANAVERAL_LAB_GUEST_READY\n'), 0);
+});
