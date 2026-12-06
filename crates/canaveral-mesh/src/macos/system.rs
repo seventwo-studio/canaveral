@@ -33,6 +33,7 @@ const RTA_DST: i32 = 1;
 const RTA_GATEWAY: i32 = 2;
 const RTA_NETMASK: i32 = 4;
 const RTA_IFP: i32 = 16;
+const RTA_IFA: i32 = 32;
 
 #[repr(C)]
 struct Timebase {
@@ -136,14 +137,42 @@ pub(super) fn interface_index(name: &CStr) -> io::Result<u16> {
     u16::try_from(index).map_err(|_| invalid("macOS interface index is out of range"))
 }
 
+pub(super) fn network_step<T>(
+    operation: &str,
+    interface: &str,
+    destination: impl std::fmt::Display,
+    run: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let result = run();
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    if std::env::var_os("MESH_MACOS_HOSTED").is_some() {
+        match &result {
+            Ok(_) => eprintln!("STEP {operation} interface={interface} destination={destination} errno=0"),
+            Err(error) => eprintln!("STEP {operation} interface={interface} destination={destination} errno={:?} error={error}", error.raw_os_error()),
+        }
+    }
+    result.map_err(|error| {
+        let errno = error
+            .raw_os_error()
+            .map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let detail = format!(
+            "{operation} interface={interface} destination={destination} errno={errno}: {error}"
+        );
+        io::Error::new(error.kind(), detail)
+    })
+}
+
 pub(super) fn bind_udp(address: SocketAddr, index: u16) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(address)?;
+    let interface = format!("ifindex {index}");
+    let socket = network_step("UDP bind", &interface, address, || UdpSocket::bind(address))?;
     let (level, option) = if address.is_ipv4() {
         (libc::IPPROTO_IP, libc::IP_BOUND_IF)
     } else {
         (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
     };
-    sockopt(&socket, level, option, &u32::from(index))?;
+    network_step("UDP bind to interface", &interface, address, || {
+        sockopt(&socket, level, option, &u32::from(index))
+    })?;
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
@@ -152,6 +181,7 @@ pub(super) struct Tunnel {
     file: File,
     name: CString,
     index: u16,
+    local: Vec<IpAddr>,
 }
 
 impl Tunnel {
@@ -200,6 +230,7 @@ impl Tunnel {
             file: fd.into(),
             name,
             index,
+            local: Vec::new(),
         };
         let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
         let mut request = tunnel.ifreq()?;
@@ -217,7 +248,15 @@ impl Tunnel {
         Ok(request)
     }
 
-    pub fn add_address(&self, address: IpAddr) -> io::Result<()> {
+    pub fn add_address(&mut self, address: IpAddr) -> io::Result<()> {
+        network_step("SIOCAIFADDR", &self.name.to_string_lossy(), address, || {
+            self.assign_address(address)
+        })?;
+        self.local.push(address);
+        Ok(())
+    }
+
+    fn assign_address(&self, address: IpAddr) -> io::Result<()> {
         self.ifreq()?;
         match address {
             IpAddr::V4(address) => {
@@ -251,6 +290,12 @@ impl Tunnel {
     }
 
     pub fn up(&self) -> io::Result<()> {
+        network_step("SIOCSIFFLAGS up", &self.name.to_string_lossy(), "-", || {
+            self.set_up()
+        })
+    }
+
+    fn set_up(&self) -> io::Result<()> {
         let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
         let mut request = self.ifreq()?;
         ioctl(&control, SIOCGIFFLAGS, &mut request)?;
@@ -370,6 +415,7 @@ fn aligned(length: usize) -> usize {
     length.max(1).next_multiple_of(4)
 }
 
+#[derive(Debug)]
 struct Route {
     flags: i32,
     index: u16,
@@ -466,6 +512,22 @@ fn parse_route(bytes: &[u8]) -> io::Result<Route> {
     })
 }
 
+fn append_host_route_addresses(bytes: &mut Vec<u8>, link: &[u8], local: Option<IpAddr>) -> i32 {
+    // XNU first resolves an ifaddr from the destination and gateway. It
+    // applies RTA_IFP only after the scoped lookup has succeeded. An AF_LINK
+    // gateway can resolve to the unscoped reject route instead of this utun.
+    let local_address = local.map(sockaddr);
+    let gateway = local_address.as_deref().unwrap_or(link);
+    for address in [Some(gateway), Some(link), local_address.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        bytes.extend(address);
+        bytes.resize(bytes.len() + aligned(address.len()) - address.len(), 0);
+    }
+    RTA_GATEWAY | RTA_IFP | if local.is_some() { RTA_IFA } else { 0 }
+}
+
 pub(super) struct RoutingSocket {
     file: File,
     sequence: i32,
@@ -509,12 +571,22 @@ impl RoutingSocket {
     pub fn verify_host(&mut self, tunnel: &Tunnel, address: IpAddr) -> io::Result<()> {
         tunnel.ifreq()?;
         let route = self.request(RTM_GET, address, self.scoped.then_some(tunnel))?;
-        if !parse_route(&route)?.host_on(address, tunnel) {
-            return Err(io::Error::other(
-                "owned macOS overlay host route differs at read-back",
-            ));
-        }
-        Ok(())
+        network_step(
+            "verify host route",
+            &tunnel.name.to_string_lossy(),
+            address,
+            || {
+                let route = parse_route(&route)?;
+                if !route.host_on(address, tunnel)
+                    || self.scoped != (route.flags & RTF_IFSCOPE != 0)
+                {
+                    return Err(io::Error::other(format!(
+                        "owned overlay host route differs at read-back: {route:?}"
+                    )));
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn add(&mut self, tunnel: &Tunnel, address: IpAddr) -> io::Result<()> {
@@ -528,6 +600,28 @@ impl RoutingSocket {
     }
 
     fn request(
+        &mut self,
+        kind: u8,
+        address: IpAddr,
+        tunnel: Option<&Tunnel>,
+    ) -> io::Result<Vec<u8>> {
+        let operation = match (kind, self.scoped && tunnel.is_some()) {
+            (RTM_ADD, true) => "PF_ROUTE RTM_ADD scoped",
+            (RTM_DELETE, true) => "PF_ROUTE RTM_DELETE scoped",
+            (RTM_GET, true) => "PF_ROUTE RTM_GET scoped",
+            (RTM_ADD, false) => "PF_ROUTE RTM_ADD",
+            (RTM_DELETE, false) => "PF_ROUTE RTM_DELETE",
+            _ => "PF_ROUTE RTM_GET",
+        };
+        let interface = tunnel
+            .map(|tunnel| tunnel.name.to_string_lossy())
+            .unwrap_or_else(|| "(unscoped lookup)".into());
+        network_step(operation, &interface, address, || {
+            self.exchange(kind, address, tunnel)
+        })
+    }
+
+    fn exchange(
         &mut self,
         kind: u8,
         address: IpAddr,
@@ -550,12 +644,24 @@ impl RoutingSocket {
         if let Some(tunnel) = tunnel {
             let mut flags = if self.scoped { RTF_IFSCOPE } else { 0 };
             if kind != RTM_GET {
-                let link = link_address(tunnel);
-                for bit in [RTA_GATEWAY, RTA_IFP] {
-                    bytes.extend(&link);
-                    bytes.resize(bytes.len() + aligned(link.len()) - link.len(), 0);
-                    address_bits |= bit;
-                }
+                let local = if self.scoped {
+                    Some(
+                        tunnel
+                            .local
+                            .iter()
+                            .copied()
+                            .find(|local| local.is_ipv4() == address.is_ipv4())
+                            .ok_or_else(|| {
+                                invalid(
+                                    "scoped route has no local address of its destination family",
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                address_bits |=
+                    append_host_route_addresses(&mut bytes, &link_address(tunnel), local);
                 flags |= RTF_UP | RTF_HOST | RTF_STATIC;
             }
             bytes[INDEX..INDEX + 2].copy_from_slice(&tunnel.index.to_ne_bytes());
@@ -591,5 +697,26 @@ impl RoutingSocket {
         Err(io::Error::other(
             "no matching macOS routing acknowledgement",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_host_route_uses_a_local_ip_gateway_and_explicit_interface_address() {
+        let link = [8, libc::AF_LINK as u8, 6, 0, 0, 0, 0, 0];
+        for local in [IpAddr::from([198, 18, 221, 1]), "fd42::1".parse().unwrap()] {
+            let mut fields = Vec::new();
+            let bits = append_host_route_addresses(&mut fields, &link, Some(local));
+            let address = sockaddr(local);
+            assert_eq!(bits, RTA_GATEWAY | RTA_IFP | RTA_IFA);
+            assert_eq!(fields, [&address[..], &link, &address].concat());
+        }
+        let mut fields = Vec::new();
+        let bits = append_host_route_addresses(&mut fields, &link, None);
+        assert_eq!(bits, RTA_GATEWAY | RTA_IFP);
+        assert_eq!(fields, [&link[..], &link].concat());
     }
 }

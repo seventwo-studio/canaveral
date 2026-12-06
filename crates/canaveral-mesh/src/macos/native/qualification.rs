@@ -361,6 +361,11 @@ fn privileged_runner() {
         Ok("1"),
         "run this fixture only in the privileged hosted macOS job"
     );
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("FIXTURE_PANIC {}", info.to_string().replace('\n', " "));
+        default(info);
+    }));
 }
 
 #[test]
@@ -435,7 +440,7 @@ fn macos_wire_child() {
 fn macos_wire_fixture() {
     privileged_runner();
     let _guard = RejectRoute::install();
-    let foreign = Tunnel::open().expect("macOS runner cannot allocate utun via kernel control");
+    let mut foreign = Tunnel::open().expect("macOS runner cannot allocate utun via kernel control");
     let foreign_index = system::interface_index(foreign.name()).unwrap();
     let mut routing = RoutingSocket::open().expect("macOS runner cannot open PF_ROUTE");
     routing
@@ -451,6 +456,24 @@ fn macos_wire_fixture() {
         .expect("macOS runner cannot add an unscoped utun host route");
     routing.verify_host(&foreign, foreign_host).unwrap();
     assert!(routing.verify_guard(foreign_host, prefix()).is_err());
+    {
+        println!("ASSERT preflight scoped route to a peer alias on the same host");
+        let mut peer = Tunnel::open().expect("allocate preflight peer utun");
+        peer.add_address(ip(4))
+            .expect("configure preflight peer address");
+        peer.up().expect("bring preflight peer utun up");
+        let mut scoped = RoutingSocket::open().expect("open scoped preflight routing socket");
+        scoped.scope_for_fixture();
+        scoped
+            .add(&foreign, ip(4))
+            .expect("add scoped preflight route to peer alias");
+        scoped
+            .verify_host(&foreign, ip(4))
+            .expect("read scoped preflight route");
+        scoped
+            .delete(&foreign, ip(4))
+            .expect("delete scoped preflight route");
+    }
     println!("PREFLIGHT macOS utun allocation, address ioctl, PF_ROUTE host add/read/delete, and reject route passed");
 
     let runtime = tempfile::tempdir().unwrap();

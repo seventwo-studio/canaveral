@@ -367,7 +367,7 @@ impl Adapter for MacosAdapter {
                 .verify_guard(prefix.network, prefix)?;
         }
         let udp = system::bind_udp(config.listen, self.underlay)?;
-        let tunnel = Tunnel::open()?;
+        let mut tunnel = Tunnel::open()?;
         for &address in &config.overlay_addresses {
             tunnel.add_address(address)?;
         }
