@@ -1,11 +1,9 @@
 use super::*;
 
-const MAX_PROBES: usize = 8;
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Health {
     observed_at: Timestamp,
-    probes: [Probe; MAX_PROBES],
+    probes: [Probe; MAX_SERVICE_CONTAINERS],
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -49,13 +47,38 @@ fn ready(service: &ServiceSpec, health: &Health, now: Timestamp) -> bool {
             })
 }
 
-fn running(run: &PermanentRun) -> bool {
+pub(super) fn running(run: &PermanentRun) -> bool {
     run.first_dispatch.is_some()
         && !run.retiring
         && run.hold.is_none()
         && run.sample.is_some_and(|sample| {
             sample.state == (PermanentObservationState::Running { ready: true })
         })
+}
+
+pub(super) fn require_ready(
+    reader: &impl Reader,
+    object: Object,
+    value: &PermanentResource,
+    permit: ReportPermit,
+) -> Decision<()> {
+    let PermanentConfig::Service(service) = &value.spec.workload else {
+        return Ok(());
+    };
+    if service
+        .containers
+        .iter()
+        .any(|container| container.health_check.is_some())
+        && (!runs(reader, object)?.get(&permit.id).is_some_and(running)
+            || !ready(
+                service,
+                &health(reader, permit)?,
+                maintenance::clock(reader)?.at,
+            ))
+    {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    Ok(())
 }
 
 pub(super) fn observe(

@@ -926,7 +926,10 @@ fn update_run(
             Record::PermanentRuns(runs.into_values().collect())
         },
     );
-    Ok(condition_changed || report_changed)
+    let endpoint_changed = value.spec.kind() == PermanentKind::Service
+        && before.as_ref().is_some_and(service::running)
+            != after.as_ref().is_some_and(service::running);
+    Ok(condition_changed || report_changed || endpoint_changed)
 }
 
 fn missing_exit_evidence(run: PermanentRun) -> bool {
@@ -1446,6 +1449,9 @@ pub(super) fn prepare(
         ReportPermanent { report, .. } => {
             let (actor, permit) = report_authority.ok_or(StoreError::Corrupt)?;
             validate_report(reader, object, &value, actor, permit, report)?;
+            if report.state == ReplicaState::Ready {
+                service::require_ready(reader, object, &value, permit)?;
+            }
             if report.state == ReplicaState::Stopped {
                 storage::mark_stopped(
                     &mut plan,
@@ -1467,10 +1473,14 @@ pub(super) fn prepare(
             if permit.id != *permit_id {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             }
-            plan.put(
-                RecordKey::PermanentExecutionFence(permit.id),
-                Record::ExecutionRevision(permit.id),
-            );
+            let key = RecordKey::PermanentExecutionFence(permit.id);
+            if reader.get(&key)?.is_none() {
+                plan.put(key, Record::ExecutionRevision(permit.id));
+                if kind == PermanentKind::Service {
+                    publish(&mut plan, object, value)?;
+                    plan.outcome = Applied::Empty;
+                }
+            }
             return Ok(plan);
         }
         FinishServiceScaleDown { replica, .. } => {

@@ -144,7 +144,8 @@ and a verified readiness and lease feed before enabling traffic.
 The store uses schema and state format 22 and Raft format 19. Open refuses
 earlier stores before replay. Snapshots include intent, observations, report
 permits, execution runs and restart deadlines, quota totals, live-list indexes
-and final tombstones.
+and final tombstones. This format also includes incomplete service retirements,
+per-permit probe watermarks and per-slot restart counters.
 
 Conditions are objects with a type, stable reason code, and optional message
 and choices. Reconcilers can supply detail as they learn more.
@@ -177,9 +178,14 @@ the reservation transaction and records the target incarnation. The
 reservation slot is stable across process restarts and desired revisions.
 The permit ID identifies one execution of that slot. A new desired
 generation retires the old local execution before placing its successor.
-The existing scale-down precondition requires the removed slots to stop and
-be unassigned before the conditional edit can commit. The local drain can
-stop those slots before retrying the edit.
+A service count edit preserves the generation and the permits of retained
+ordinals. Scale-up admits each new slot against the ledger. Scale-down
+withdraws the removed ordinals and retires them from highest to lowest.
+Each slot keeps its quota and capacity until its execution is excluded,
+its volumes are detached and its reservation is released. An unresolved
+slot holds its own retirement while retained replicas keep running. The
+service reports `replica_retirement_pending` and refuses scale-up until
+the trailing slots finish retiring.
 
 The host journals its pending operation and commits the first dispatch ID
 before calling the driver. A fresh permit can create when the engine reports
@@ -312,17 +318,18 @@ stay in place. The lead's reading uses `always`, `on_failure` and `never` for
 a container's confirmed exit. The whole replica is stopped and cleaned
 before an allowed restart uses a fresh permit on the same live reservation.
 Restart deadlines are 2, 4, 8, 16, 32 and 64 seconds apart, capped at 64
-seconds per consecutive exit at the same slot and generation. A lifecycle
+seconds across confirmed exits at the same slot and generation. A lifecycle
 generation change or retirement resets this count. This base has no
 permanent issuer-margin helper. The deadline uses committed logical time.
 An absence without matching exit evidence keeps `exit_evidence_missing`.
-The scheduler retains deterministic placement and explicit exclusions.
-Spread, rollouts and autoscaling remain separate.
+The lead's placement reading keeps deterministic placement with explicit
+exclusions. Automatic spread, rollouts and autoscaling remain separate.
 
 The adapter observes all members of the replica. It reports a whole-replica
 running sample only when that state is established. It schedules configured
 checks independently, with the declared interval and timeout, and returns
-at most eight completed results from `probe_service`. The control report is
+at most one new result per configured container in a `probe_service` call,
+up to eight results. The control report is
 `ReportServiceProbe { work, report: { version: 1, container, sequence, passed } }`.
 Container ordinals refer to the granted spec. Each container sequence
 increases within the exact execution and survives adapter restart. A failed
@@ -345,8 +352,10 @@ cursor is the pair of replica ordinal and port number. A page scan uses the
 same revision and clock across pages. Each row has the service ID, stable
 service and replica names derived from that ID and ordinal, the declared
 port name and number, the stable assignment ID, and the exact execution
-including node incarnation and reservation revision. Scope names to the
-project network. Keep the revision and re-read on changes and clock expiry.
+including node incarnation and reservation revision. Scope names to the project network. Keep the revision and re-read on
+changes and clock expiry. A committed fence or retirement that withdraws
+a running service advances the view's revision. The network package
+needs its own freshness check before continuing to serve a cached page.
 This package supplies endpoint intent to the network and ingress packages.
 
 Map each daemon operation ID to one increasing local engine ID in a

@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub const MAX_SERVICE_REPLICAS: u16 = 32;
+pub const MAX_SERVICE_CONTAINERS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -701,7 +702,7 @@ impl PermanentSpec {
             PermanentConfig::Service(service) => {
                 if !architecture(&service.architecture)
                     || !(1..=MAX_SERVICE_REPLICAS).contains(&service.replicas)
-                    || !(1..=8).contains(&service.containers.len())
+                    || !(1..=MAX_SERVICE_CONTAINERS).contains(&service.containers.len())
                 {
                     return Err(ErrorCode::InvalidRequest);
                 }

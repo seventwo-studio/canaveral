@@ -832,7 +832,7 @@ pub async fn store_conformance_at_with_clock<S: Store>(
     );
 
     verify_cluster(store, at, operator, owner_a, owner_b).await;
-    verify_service_receipts(store, at, operator, owner_a, a_project).await;
+    verify_service_receipts(store, at, operator).await;
     let at = at + 60;
     verify_volume_limits(store, at, operator).await;
     verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
@@ -2527,55 +2527,25 @@ async fn verify_volume_limits(store: &impl Store, at: Timestamp, operator: Actor
     );
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        future::Future,
-        sync::Arc,
-        task::{Context, Poll, Wake, Waker},
-        thread,
-    };
-
-    struct ThreadWake(thread::Thread);
-
-    impl Wake for ThreadWake {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    fn block_on<T>(future: impl Future<Output = T>) -> T {
-        let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
-        let mut context = Context::from_waker(&waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut context) {
-                Poll::Ready(value) => return value,
-                Poll::Pending => thread::park(),
+async fn verify_service_receipts(store: &impl Store, at: Timestamp, operator: Actor) {
+    let (organisation_id, owner) = create_org(store, at, operator, 89_100).await;
+    let project = project(organisation_id);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            89_101,
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Service receipts".into(),
+                first_owner_id: id(1),
             }
-        }
-    }
-
-    #[test]
-    fn memory_store_conforms() {
-        block_on(store_conformance_at_with_clock(
-            &MemoryStore::default(),
-            AT,
-            async |store, at| {
-                advance_memory_fixture_clock(store, at);
-            },
-        ));
-    }
-}
-
-async fn verify_service_receipts(
-    store: &impl Store,
-    at: Timestamp,
-    operator: Actor,
-    owner: Actor,
-    project: ProjectScope,
-) {
+        )
+        .await,
+        Applied::Resource(Resource::Project(_))
+    ));
     let get = |kind, actor| read(store, at, actor, kind);
     let local = QueryKind::LocalNode { node_id: id(1) };
     let View::Resource(Resource::Node(host)) =
@@ -2816,4 +2786,125 @@ async fn verify_service_receipts(
     };
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].execution, work);
+
+    let View::Resource(Resource::Permanent(value)) =
+        get(QueryKind::Get(Subject::Object(object)), owner)
+            .await
+            .unwrap()
+            .value
+    else {
+        panic!("no desired service");
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            90_012,
+            Some(value.version),
+            Mutation::DeletePermanent { object }
+        )
+        .await,
+        Applied::Resource(_)
+    ));
+    for (serial, update) in [
+        (90_013, PermanentRunUpdate::Track { retiring: true }),
+        (
+            90_014,
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 2,
+                exits: 0,
+                restarts: 0,
+                uncertain_if_live: false,
+                state: PermanentObservationState::Absent,
+            }),
+        ),
+        (90_015, PermanentRunUpdate::Cleaned),
+    ] {
+        let result = send(
+            store,
+            at,
+            actor,
+            serial,
+            None,
+            Mutation::UpdatePermanentRun { work, update },
+        )
+        .await;
+        assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+    }
+    let View::CapacityLedger(ledger) = get(QueryKind::CapacityLedger { node }, Actor::Internal)
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("no ledger");
+    };
+    let release = send(
+        store,
+        at,
+        actor,
+        90_016,
+        None,
+        Mutation::Unassign {
+            node,
+            expected_revision: ledger.revision,
+            workload_id: permanent_assignment(object, 0),
+        },
+    )
+    .await;
+    assert!(!matches!(release, Applied::Rejected(_)), "{release:?}");
+    assert_eq!(
+        send(
+            store,
+            at,
+            actor,
+            90_017,
+            None,
+            Mutation::ConfirmPermanentRemoval { object }
+        )
+        .await,
+        Applied::Empty
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::Future,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread,
+    };
+
+    struct ThreadWake(thread::Thread);
+
+    impl Wake for ThreadWake {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn block_on<T>(future: impl Future<Output = T>) -> T {
+        let waker = Waker::from(Arc::new(ThreadWake(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn memory_store_conforms() {
+        block_on(store_conformance_at_with_clock(
+            &MemoryStore::default(),
+            AT,
+            async |store, at| {
+                advance_memory_fixture_clock(store, at);
+            },
+        ));
+    }
 }

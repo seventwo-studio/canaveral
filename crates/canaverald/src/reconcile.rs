@@ -1142,6 +1142,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             Applied::Resource(Resource::Permanent(resource)) => Some(resource.as_ref()),
             _ => None,
         };
+        let mut changed = projected.is_some();
         if runnable && state == (PermanentObservationState::Running { ready: true }) {
             if let PermanentConfig::Service(service) = &view.resource.spec.workload {
                 if service
@@ -1159,15 +1160,23 @@ impl<D: WorkloadDriver> Reconciler<D> {
                             return Err(ReconcileError::Rejected(ErrorCode::InvalidRequest));
                         }
                         for report in reports {
-                            self.propose(
-                                store,
-                                Mutation::ReportServiceProbe {
-                                    work: execution,
-                                    report,
-                                },
-                                version,
-                            )
-                            .await?;
+                            match self
+                                .propose(
+                                    store,
+                                    Mutation::ReportServiceProbe {
+                                        work: execution,
+                                        report,
+                                    },
+                                    version,
+                                )
+                                .await
+                            {
+                                Ok(Applied::Resource(_)) => changed = true,
+                                Ok(_)
+                                | Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale)) => {
+                                }
+                                Err(error) => return Err(error),
+                            }
                         }
                     }
                 }
@@ -1184,7 +1193,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 journal.held = true;
                 save_journal(&path, &journal)?;
             }
-            return Ok(if projected.is_some() {
+            return Ok(if changed {
                 ReconcileStep::Progress
             } else {
                 held_step(&journal)
@@ -1219,7 +1228,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             }
         };
         let Some((step, restart_container)) = effect else {
-            return Ok(if projected.is_some() {
+            return Ok(if changed {
                 ReconcileStep::Progress
             } else {
                 ReconcileStep::Idle

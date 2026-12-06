@@ -828,3 +828,38 @@ fn permanent_additive_responses_and_architecture_principle() {
     assert!(architecture.contains("| D36 | Service replica"));
     assert!(architecture.contains("| D37 | Failing health checks"));
 }
+
+#[test]
+fn permanent_condition_types_match_contract() {
+    use canaveral_domain::PermanentConditionType::*;
+    let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    let schema = &root["components"]["schemas"]["PermanentCondition"];
+    let mut actual = BTreeSet::new();
+    for kind in [
+        ReferenceUnresolved,
+        VolumeNotReady,
+        VolumeWriterBusy,
+        VolumeDetachHeld,
+        PublicationPending,
+        ReadinessPending,
+        NotReady,
+        HostUncertain,
+        ManagementDrift,
+        DeletionPending,
+        ScalingDown,
+    ] {
+        let condition = serde_json::to_value(kind.condition()).unwrap();
+        assert!(conforms(&root, schema, &condition), "{condition}");
+        actual.insert(condition["type"].as_str().unwrap().to_owned());
+    }
+    let declared = root["components"]["schemas"]["PermanentConditionType"]["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        actual,
+        declared
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect()
+    );
+}

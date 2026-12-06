@@ -793,13 +793,24 @@ fn samples() -> Golden {
             },
         ),
     ];
+    let service_object = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Service,
+        },
+        ..permanent_object
+    };
+    let service_work = PermanentWork {
+        object: service_object,
+        ..work
+    };
     let service_mutations = [
         Mutation::FinishServiceScaleDown {
-            object: permanent_object,
+            object: service_object,
             replica: 2,
         },
         Mutation::ReportServiceProbe {
-            work,
+            work: service_work,
             report: ServiceProbeReport {
                 version: 1,
                 container: 0,
@@ -807,7 +818,7 @@ fn samples() -> Golden {
                 passed: true,
             },
         },
-        Mutation::RefreshServiceReadiness { work },
+        Mutation::RefreshServiceReadiness { work: service_work },
     ]
     .map(|mutation| (Actor::Node(node), mutation));
     let volume = volume_object(project, id);
