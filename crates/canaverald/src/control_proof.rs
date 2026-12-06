@@ -98,29 +98,46 @@ impl CheckpointEvidence for SqliteStore {
         let Some(evidence) = exact_evidence(self, position).await? else {
             return Ok(None);
         };
-        let predecessor = match (&evidence.predecessor, &evidence.predecessor_trust_bundle) {
-            (Some(previous), Some(authorities)) => {
-                let position = previous.revision.ok_or(Refusal::Invalid)?.into();
-                let anchor = Checkpoint {
-                    installation_id: evidence.installation_id,
-                    epoch: evidence.epoch,
-                    position,
-                    predecessor: None,
-                    voter_sets: previous.voter_sets.clone(),
-                    authorities: authorities.clone(),
-                    endpoints: previous.endpoints.clone(),
-                    peers: previous.peers.clone(),
-                    leaf_pins: previous.leaf_pins.clone(),
-                    final_disposition: evidence.predecessor_disposition.clone(),
-                    alternate_leaf_pins: previous.alternate_leaf_pins.clone(),
-                };
-                anchor.validate()?;
-                Some(anchor.id()?)
-            }
-            (None, None) => None,
-            _ => return Err(Refusal::Invalid),
-        };
-        project(evidence, predecessor).map(Some)
+        Ok(Some(proof_from_evidence(evidence)?.checkpoint))
+    }
+}
+
+pub fn proof_from_evidence(mut evidence: CommittedTrustEvidence) -> Result<Proof, Refusal> {
+    let predecessor = predecessor_checkpoint(&evidence)?
+        .map(|anchor| anchor.id())
+        .transpose()?;
+    let signatures = std::mem::take(&mut evidence.archived_signatures);
+    let checkpoint = project(evidence, predecessor)?;
+    Ok(Proof {
+        checkpoint,
+        signatures,
+    })
+}
+
+pub fn predecessor_checkpoint(
+    evidence: &CommittedTrustEvidence,
+) -> Result<Option<Checkpoint>, Refusal> {
+    match (&evidence.predecessor, &evidence.predecessor_trust_bundle) {
+        (Some(previous), Some(authorities)) => {
+            let position = previous.revision.ok_or(Refusal::Invalid)?.into();
+            let anchor = Checkpoint {
+                installation_id: evidence.installation_id,
+                epoch: evidence.epoch,
+                position,
+                predecessor: None,
+                voter_sets: previous.voter_sets.clone(),
+                authorities: authorities.clone(),
+                endpoints: previous.endpoints.clone(),
+                peers: previous.peers.clone(),
+                leaf_pins: previous.leaf_pins.clone(),
+                final_disposition: evidence.predecessor_disposition.clone(),
+                alternate_leaf_pins: previous.alternate_leaf_pins.clone(),
+            };
+            anchor.validate()?;
+            Ok(Some(anchor))
+        }
+        (None, None) => Ok(None),
+        _ => Err(Refusal::Invalid),
     }
 }
 
@@ -139,9 +156,15 @@ fn project(
     evidence: CommittedTrustEvidence,
     predecessor: Option<[u8; 32]>,
 ) -> Result<Checkpoint, Refusal> {
-    let canonical = evidence
-        .checkpoint_bytes(predecessor)
-        .map_err(|_| Refusal::Invalid)?;
+    let checkpoint = compose_checkpoint(evidence, predecessor)?;
+    checkpoint.validate()?;
+    Ok(checkpoint)
+}
+
+fn compose_checkpoint(
+    evidence: CommittedTrustEvidence,
+    predecessor: Option<[u8; 32]>,
+) -> Result<Checkpoint, Refusal> {
     let position: Position = evidence
         .configuration
         .revision
@@ -150,7 +173,7 @@ fn project(
     if LogPosition::from(position) != evidence.position {
         return Err(Refusal::Invalid);
     }
-    let checkpoint = Checkpoint {
+    Ok(Checkpoint {
         installation_id: evidence.installation_id,
         epoch: evidence.epoch,
         position,
@@ -162,12 +185,48 @@ fn project(
         leaf_pins: evidence.configuration.leaf_pins,
         final_disposition: evidence.final_disposition,
         alternate_leaf_pins: evidence.configuration.alternate_leaf_pins,
+    })
+}
+
+/// Check the canonical wire layout once before accepting membership traffic.
+pub fn check_signing_encoding() -> Result<(), Refusal> {
+    use canaveral_store::replication::{Configuration, DepartingVoter};
+    let first = Uuid::from_u128(1);
+    let next = Uuid::from_u128(2);
+    let revision = Revision {
+        term: 2,
+        leader: first,
+        index: 3,
     };
-    checkpoint.validate()?;
-    if checkpoint.message()? != canonical {
+    let configuration = Configuration {
+        revision: Some(revision),
+        voter_sets: vec![BTreeSet::from([first]), BTreeSet::from([next])],
+        learners: BTreeMap::new(),
+        peers: BTreeMap::new(),
+        endpoints: BTreeMap::from([(first, vec![SocketAddr::from(([127, 0, 0, 1], 8080))])]),
+        leaf_pins: BTreeMap::from([(first, vec![1, 2, 3])]),
+        alternate_leaf_pins: BTreeMap::from([(first, vec![4, 5, 6])]),
+    };
+    let evidence = CommittedTrustEvidence {
+        installation_id: Uuid::from_u128(3),
+        epoch: 1,
+        position: Position::from(revision).into(),
+        predecessor: Some(configuration.clone()),
+        configuration,
+        trust_bundle: BTreeMap::new(),
+        predecessor_trust_bundle: Some(BTreeMap::new()),
+        final_disposition: Some(BTreeMap::from([(first, DepartingVoter::Remove)])),
+        predecessor_disposition: None,
+        archived_signatures: BTreeMap::new(),
+    };
+    let predecessor = Some([7; 32]);
+    let canonical = evidence
+        .checkpoint_bytes(predecessor)
+        .map_err(|_| Refusal::Invalid)?;
+    if compose_checkpoint(evidence, predecessor)?.message()? != canonical {
         return Err(Refusal::Invalid);
     }
-    Ok(checkpoint)
+    Ok(())
 }
 
 pub async fn attest(
@@ -196,10 +255,7 @@ pub async fn current(store: &SqliteStore) -> Result<Checkpoint, Refusal> {
 
 /// Return the immediate successor within the bounded retained history.
 /// A claim outside the retained range must start with an independent pin.
-pub async fn successor(
-    store: &SqliteStore,
-    anchor: Position,
-) -> Result<Option<Checkpoint>, Refusal> {
+pub async fn successor(store: &SqliteStore, anchor: Position) -> Result<Option<Proof>, Refusal> {
     let mut position = current(store).await?.position;
     if position == anchor {
         return Ok(None);
@@ -215,7 +271,7 @@ pub async fn successor(
             .ok_or(Refusal::Fork)?
             .into();
         if prior == anchor {
-            return CheckpointEvidence::committed_trust_evidence(store, position).await;
+            return proof_from_evidence(evidence).map(Some);
         }
         if prior.index < anchor.index || prior.index >= position.index {
             return Err(Refusal::Fork);
@@ -518,6 +574,11 @@ fn ca_public_key(ca: &PublicControlCa) -> Result<Vec<u8>, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_checkpoint_encoding_matches_store() {
+        assert_eq!(check_signing_encoding(), Ok(()));
+    }
     use base64::{engine::general_purpose::STANDARD, Engine};
 
     fn setup() -> (Vec<KeyPair>, Checkpoint) {
@@ -582,6 +643,50 @@ mod tests {
             checkpoint,
             signatures,
         }
+    }
+
+    #[test]
+    fn archived_successor_is_verifiable_without_contacting_its_signers() {
+        use canaveral_store::replication::{Configuration, DepartingVoter};
+
+        let (keys, anchor) = setup();
+        let mut joint = update(&anchor);
+        joint
+            .voter_sets
+            .push([2, 3, 4].into_iter().map(Uuid::from_u128).collect());
+        joint.final_disposition = Some(BTreeMap::from([(
+            Uuid::from_u128(1),
+            DepartingVoter::Remove,
+        )]));
+        let signed = signed(joint.clone(), &keys, &[1, 2]);
+        let configuration = |checkpoint: &Checkpoint| Configuration {
+            revision: Some(Revision {
+                index: checkpoint.position.index,
+                term: checkpoint.position.term,
+                leader: checkpoint.position.leader,
+            }),
+            voter_sets: checkpoint.voter_sets.clone(),
+            learners: BTreeMap::new(),
+            peers: checkpoint.peers.clone(),
+            leaf_pins: checkpoint.leaf_pins.clone(),
+            alternate_leaf_pins: checkpoint.alternate_leaf_pins.clone(),
+            endpoints: checkpoint.endpoints.clone(),
+        };
+        let returned = proof_from_evidence(CommittedTrustEvidence {
+            installation_id: joint.installation_id,
+            epoch: joint.epoch,
+            position: joint.position.into(),
+            predecessor: Some(configuration(&anchor)),
+            configuration: configuration(&joint),
+            trust_bundle: joint.authorities.clone(),
+            predecessor_trust_bundle: Some(anchor.authorities.clone()),
+            final_disposition: joint.final_disposition.clone(),
+            predecessor_disposition: None,
+            archived_signatures: signed.signatures,
+        })
+        .unwrap();
+        assert_eq!(returned.checkpoint, joint);
+        assert!(returned.verify(&anchor).is_ok());
     }
 
     #[test]

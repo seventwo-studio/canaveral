@@ -1,7 +1,4 @@
-use crate::{
-    api::State, control_membership, ApiError, ApiResult, ControlMembershipRequest,
-    MembershipRefusal,
-};
+use crate::{api::State, ApiError, ApiResult, ControlMembershipRequest, MembershipRefusal};
 use axum::http::HeaderValue;
 use axum::{
     response::{IntoResponse, Response},
@@ -16,17 +13,25 @@ use canaveral_store::{
     SqliteStore, StoreHealth,
 };
 use serde::Serialize;
-use std::{future::Future, pin::Pin, time::Instant};
+use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 type Probe<S, T> = for<'a> fn(&'a S) -> Pin<Box<dyn Future<Output = StorageResult<T>> + Send + 'a>>;
-type Membership<S> = for<'a> fn(
-    &'a S,
-    Uuid,
-    ControlMembershipRequest,
-) -> Pin<
-    Box<dyn Future<Output = Result<serde_json::Value, MembershipRefusal>> + Send + 'a>,
+type Membership<S> = Arc<
+    dyn for<'a> Fn(
+            &'a S,
+            Uuid,
+            ControlMembershipRequest,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<serde_json::Value, MembershipRefusal>> + Send + 'a>,
+        > + Send
+        + Sync,
 >;
+type ControlProtection<S> =
+    for<'a> fn(
+        &'a S,
+        canaveral_domain::NodeActor,
+    ) -> Pin<Box<dyn Future<Output = StorageResult<bool>> + Send + 'a>>;
 
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
@@ -37,6 +42,7 @@ pub struct Diagnostics<S> {
     pub join_material: Option<Probe<S, JoinMaterial>>,
     pub control_set: Option<Probe<S, ControlSetReport>>,
     pub membership: Option<Membership<S>>,
+    pub protects_control: Option<ControlProtection<S>>,
 }
 
 impl Diagnostics<SqliteStore> {
@@ -49,14 +55,35 @@ impl Diagnostics<SqliteStore> {
             join_material: None,
             control_set: None,
             membership: None,
+            protects_control: None,
         }
     }
 
-    pub fn with_replication(mut self) -> Self {
+    pub fn with_replication(mut self, membership: Membership<SqliteStore>) -> Self {
         self.join_material = Some(|store| Box::pin(replicated_join_material(store)));
         self.control_set = Some(|store| Box::pin(replicated_control_set(store)));
-        self.membership =
-            Some(|store, id, request| Box::pin(control_membership::execute(store, id, request)));
+        self.membership = Some(membership);
+        self.protects_control = Some(|store, node| {
+            Box::pin(async move {
+                let snapshot = store
+                    .read_control_snapshot()
+                    .await?
+                    .ok_or(canaveral_domain::StoreError::Unavailable)?;
+                let trust = store.applied_trust();
+                let trust = trust.borrow();
+                if trust.revision != Some(snapshot.membership) {
+                    return Err(canaveral_domain::StoreError::Unavailable);
+                }
+                Ok(snapshot
+                    .voters
+                    .iter()
+                    .any(|set| set.contains(&node.node_id))
+                    || trust
+                        .issuers
+                        .get(&node.node_id)
+                        .is_some_and(|(identity, _)| identity.incarnation == node.incarnation))
+            })
+        });
         self
     }
 }
@@ -257,7 +284,7 @@ pub(crate) async fn membership<S: Store>(
     let submit = state
         .diagnostics
         .as_ref()
-        .and_then(|config| config.membership)
+        .and_then(|config| config.membership.as_ref())
         .ok_or(ErrorCode::Unavailable)?;
     match submit(&state.store, id, request).await {
         Ok(receipt) => Ok(Json(receipt).into_response()),

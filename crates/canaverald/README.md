@@ -340,7 +340,10 @@ locally and returns the public `AddLearner` change. The operator then submits
 it as a membership intent. Start the learner with its committed
 `--replication-bind` after applying the intent. The learner verifies the
 admission against its enrolled pins before opening its store. Later starts
-use the durable replica identity and require its database.
+use the durable replica identity and require its database. If the process
+crashes after sealing `identity.json` and before creating the learner
+database, the operator must withdraw or remove that admission and enrol a
+fresh incarnation. The sealed directory cannot be reused as an empty learner.
 
 `canaverald --operation-id ID node membership REQUEST.json` submits one phase.
 Use `{"action":"prepare","expectedRevision":REVISION,"change":CHANGE}` to
@@ -348,17 +351,32 @@ prepare, `{"action":"apply","expectedRevision":REVISION}` to apply and
 `{"action":"withdraw","intentPosition":POSITION}` to withdraw. Reuse
 the operation ID across phases and after a lost response. If the operation
 entered joint consensus, use the pending joint revision to resume it.
+When the pending intent shows `checkpointRequired`, submit
+`{"action":"archive","position":POSITION}` to collect and commit its quorum
+signatures. Repeat for each position shown, then apply at the joint revision.
+An archive can be replayed after its response is lost. A returning member
+can verify the retained signatures from a reachable control endpoint it can
+authenticate even after the signers leave. If it cannot reach a source for
+the retained chain, it keeps its existing pins.
 Withdrawal is available before joint consensus. A transition specifies the
 new voters and the disposition of each departing voter. Committing it clears
 the domain control role and CA for a peer that loses signing authority.
 
 Commit each learner's HTTP API address with `UpdateEndpoints` before
 promotion. The first voter uses its concrete API bind address unless
-`--api-advertise` sets a different one. Ordinary application writes use
+`--api-advertise` sets a different one. First provisioning requires one of
+these concrete addresses. Ordinary application writes use
 Raft forwarding with the original operation ID. A membership write on a
 follower returns `control_leader_required` and the committed leader's API
 address. If the leader or quorum cannot be confirmed, the membership API
 refuses the write. Reads of the control set require ReadIndex.
+A forwarded write can return 503 after it commits. Retry the same request
+with the same operation ID so the leader can return the existing receipt.
+
+Control key rotation needs a durable replacement private key before the
+overlap is committed. A restart must recover both keys during the overlap.
+Switch the local leaf to the new key and prove it is active before retiring
+the old pin. The HTTP API currently rejects both pin changes.
 
 The ephemeral queue must call `require_ephemeral_clock` before activation.
 The guard returns `ephemeral_requires_single_voter` for a joint or multi-voter

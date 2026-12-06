@@ -499,6 +499,25 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
+    let removing_authority = match &mutation {
+        Mutation::RemoveNode { node, .. } => Some(*node),
+        Mutation::ConfigureNode {
+            node,
+            roles: Some(roles),
+            ..
+        } if !roles.control => Some(*node),
+        _ => None,
+    };
+    if let Some((node, probe)) = removing_authority.zip(
+        state
+            .diagnostics
+            .as_ref()
+            .and_then(|config| config.protects_control),
+    ) {
+        if probe(&state.store, node).await? {
+            return Err(ErrorCode::ControlMembershipRequired.into());
+        }
+    }
     let outcome = state
         .propose(CommandV2 {
             actor,

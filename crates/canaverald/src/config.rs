@@ -195,6 +195,10 @@ impl Serve {
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
+        if control {
+            canaverald::control_proof::check_signing_encoding()
+                .map_err(|_| local("control checkpoint encoding does not match the store"))?;
+        }
         let api_advertise = flags.api_advertise.or(file.api_advertise);
         if api_advertise
             .is_some_and(|address| !control || address.port() == 0 || address.ip().is_unspecified())
@@ -411,7 +415,15 @@ impl Serve {
                     tracing::info!(%address, "control role listening");
                     let mut diagnostics = Diagnostics::sqlite(&store, host, started);
                     if replication.is_some() {
-                        diagnostics = diagnostics.with_replication();
+                        let directory = state.clone();
+                        diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
+                            let directory = directory.clone();
+                            Box::pin(async move {
+                                canaverald::control_membership::execute(store, id, request, async |position| {
+                                    node_enrolment::BootstrapReplica::collect_checkpoint(store, &directory, position).await
+                                }).await
+                            })
+                        }));
                     }
                     serve_with_diagnostics(
                         listener,

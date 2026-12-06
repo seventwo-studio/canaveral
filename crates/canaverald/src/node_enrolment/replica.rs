@@ -133,6 +133,113 @@ impl ReplicaTransport {
 }
 
 impl BootstrapReplica {
+    pub(crate) async fn collect_checkpoint(
+        store: &SqliteStore,
+        directory: &Path,
+        position: canaveral_store::replication::LogPosition,
+    ) -> Result<BTreeMap<Uuid, Vec<u8>>, canaverald::MembershipRefusal> {
+        use canaverald::control_proof;
+        let unavailable = ErrorCode::ControlCheckpointRequired;
+        let evidence = store
+            .committed_trust_evidence(position)
+            .await
+            .map_err(|_| unavailable)?;
+        if !evidence.archived_signatures.is_empty() {
+            return Ok(evidence.archived_signatures);
+        }
+        let anchor = control_proof::predecessor_checkpoint(&evidence)
+            .map_err(|_| unavailable)?
+            .ok_or(ErrorCode::InvalidRequest)?;
+        let mut proof = control_proof::proof_from_evidence(evidence).map_err(|_| unavailable)?;
+        let sets = if anchor.voter_sets.len() == 2 && proof.checkpoint.voter_sets.len() == 1 {
+            &proof.checkpoint.voter_sets
+        } else {
+            &anchor.voter_sets
+        };
+        let eligible: std::collections::BTreeSet<_> = sets.iter().flatten().copied().collect();
+        let authority = load::<Authority>(&directory.join(CA_FILE))
+            .map_err(|_| unavailable)?
+            .ok_or(unavailable)?;
+        let provision = load::<Provision>(&directory.join(BOOTSTRAP_FILE))
+            .map_err(|_| unavailable)?
+            .ok_or(unavailable)?;
+        let signer = authority.node.node_id;
+        if eligible.contains(&signer) {
+            let key = key_from_base64(&authority.private_key).map_err(|_| unavailable)?;
+            let signature = control_proof::attest(store, &proof.checkpoint, signer, &key)
+                .await
+                .map_err(|_| unavailable)?;
+            proof.signatures.insert(signer, signature);
+        }
+        if proof.verify(&anchor).is_ok() {
+            return Ok(proof.signatures);
+        }
+        let key = key_from_base64(&provision.node_key).map_err(|_| unavailable)?;
+        let issued = Arc::new(
+            authority
+                .issue(
+                    SubjectId {
+                        installation_id: authority.installation,
+                        node_id: signer,
+                        incarnation: authority.node.incarnation,
+                    },
+                    &key,
+                    CERTIFICATE_SECONDS,
+                )
+                .map_err(|_| unavailable)?,
+        );
+        let key = Arc::new(provision.node_key);
+        let mut queries = JoinSet::new();
+        for id in eligible.iter().copied().filter(|id| *id != signer) {
+            let (Some(addresses), Some(root)) =
+                (anchor.endpoints.get(&id), anchor.authorities.get(&id))
+            else {
+                continue;
+            };
+            let addresses = addresses.clone();
+            let root = root.clone();
+            let issued = Arc::clone(&issued);
+            let key = Arc::clone(&key);
+            let anchor = anchor.position;
+            queries.spawn(async move {
+                let key = key_from_base64(&key)?;
+                let mut stream =
+                    super::super::member::connect(&addresses, &[root], Some((&key, &issued)))
+                        .await?;
+                write_frame(&mut stream, &Request::Checkpoint { anchor }, REQUEST_LIMIT).await?;
+                match read_frame(&mut stream, REPLY_LIMIT).await? {
+                    Reply::Checkpoint { proof: Some(proof) } => Ok(proof),
+                    _ => Err(crypto_error()),
+                }
+            });
+        }
+        tokio::time::timeout(DEADLINE, async {
+            while let Some(reply) = queries.join_next().await {
+                let Ok(Ok(candidate)) = reply else {
+                    continue;
+                };
+                if candidate.checkpoint == proof.checkpoint {
+                    for signer in candidate.signatures.keys().copied() {
+                        if eligible.contains(&signer)
+                            && candidate.has_valid_signature(&anchor, signer)
+                        {
+                            proof
+                                .signatures
+                                .entry(signer)
+                                .or_insert_with(|| candidate.signatures[&signer].clone());
+                        }
+                    }
+                    if proof.verify(&anchor).is_ok() {
+                        return Ok(proof.signatures);
+                    }
+                }
+            }
+            Err(unavailable.into())
+        })
+        .await
+        .map_err(|_| unavailable)?
+    }
+
     pub(crate) fn has_provision(directory: &Path) -> Result<bool, Failure> {
         present(&directory.join(BOOTSTRAP_FILE))
     }
@@ -397,6 +504,11 @@ impl BootstrapReplica {
         enrolment_endpoints: Vec<SocketAddr>,
         api_address: Option<SocketAddr>,
     ) -> Result<(SqliteStore, ReplicaTransport), Failure> {
+        if !self.provision.ready && self.provision.admission.is_none() && api_address.is_none() {
+            return Err(local(
+                "first voter provisioning requires a concrete API address",
+            ));
+        }
         let marker = self.provision.marker;
         let identity_path = directory.join("identity.json");
         let recorded = load::<ReplicaMarker>(&identity_path)?;
@@ -615,5 +727,36 @@ fn present(path: &Path) -> Result<bool, Failure> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(_) => Err(local("could not inspect replica state")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_voter_refuses_a_missing_api_address_before_creating_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("store/state.sqlite3");
+        let mut replica = BootstrapReplica::prepare(directory.path(), &database, None)
+            .unwrap()
+            .unwrap();
+        let startup = replica
+            .open(
+                directory.path(),
+                &database,
+                SnapshotLimits::default(),
+                CERTIFICATE_SECONDS,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            startup,
+            Err(Failure::Local(
+                "first voter provisioning requires a concrete API address"
+            ))
+        ));
+        assert!(!database.exists());
     }
 }

@@ -279,13 +279,14 @@ impl Server {
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
             join_material: None,
-            membership: Some(|_, operation, _| {
+            protects_control: None,
+            membership: Some(Arc::new(|_, operation, _| {
                 Box::pin(async move {
                     Ok(
                         json!({"operationId": operation, "position": {"term":1,"index":0,"leader":id(1)}}),
                     )
                 })
-            }),
+            })),
             control_set: Some(|_| {
                 Box::pin(async {
                     Ok(ControlSetReport {

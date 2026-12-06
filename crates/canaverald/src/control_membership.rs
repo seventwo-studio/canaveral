@@ -4,8 +4,8 @@ use canaveral_domain::{
 };
 use canaveral_store::{
     replication::{
-        LeaderBarrierError, LogPosition, MembershipChange, MembershipDomainEffect, MembershipError,
-        MembershipIntent, PeerIdentity, Revision,
+        LeaderBarrier, LeaderBarrierError, LogPosition, MembershipChange, MembershipDomainEffect,
+        MembershipError, MembershipIntent, PeerIdentity, Revision, TrustCheckpointArchive,
     },
     SqliteStore,
 };
@@ -32,6 +32,9 @@ pub enum ControlMembershipRequest {
     Withdraw {
         intent_position: LogPosition,
     },
+    Archive {
+        position: LogPosition,
+    },
 }
 
 pub struct MembershipRefusal {
@@ -54,30 +57,55 @@ fn membership_error(error: MembershipError) -> MembershipRefusal {
         | MembershipError::InProgress
         | MembershipError::IntentConflict
         | MembershipError::LearnerBehind
-        | MembershipError::StaleLearner
-        | MembershipError::CheckpointRequired(_)
-        | MembershipError::LeafKeyInactive => ErrorCode::OperationConflict,
+        | MembershipError::StaleLearner => ErrorCode::OperationConflict,
+        MembershipError::CheckpointRequired(_) => ErrorCode::ControlCheckpointRequired,
+        MembershipError::LeafKeyInactive => ErrorCode::ControlLeafKeyInactive,
         MembershipError::InvalidConfiguration => ErrorCode::InvalidRequest,
         MembershipError::PolicyRefused => ErrorCode::Forbidden,
     }
     .into()
 }
 
-pub(crate) async fn execute(
+pub async fn execute(
     store: &SqliteStore,
     id: Uuid,
     request: ControlMembershipRequest,
+    collect: impl AsyncFnOnce(
+        LogPosition,
+    )
+        -> Result<std::collections::BTreeMap<Uuid, Vec<u8>>, MembershipRefusal>,
 ) -> Result<Value, MembershipRefusal> {
-    let barrier = store.leader_barrier().await.map_err(|error| match error {
-        LeaderBarrierError::QuorumUnavailable => ErrorCode::ControlQuorumUnavailable,
-        LeaderBarrierError::MissingApiAddress => ErrorCode::ControlLeaderAddressUnavailable,
-    })?;
-    if barrier.leader.node_id != store.identity().node_id {
-        return Err(MembershipRefusal {
+    local_membership_authority(store.identity().node_id, store.leader_barrier().await)?;
+    execute_local(store, id, request, collect).await
+}
+
+fn local_membership_authority(
+    local: Uuid,
+    barrier: Result<LeaderBarrier, LeaderBarrierError>,
+) -> Result<(), MembershipRefusal> {
+    match barrier {
+        Ok(barrier) if barrier.leader.node_id != local => Err(MembershipRefusal {
             code: ErrorCode::ControlLeaderRequired,
             leader: Some(barrier.api_address),
-        });
+        }),
+        Err(LeaderBarrierError::QuorumUnavailable) => {
+            Err(ErrorCode::ControlQuorumUnavailable.into())
+        }
+        // The store's local membership submit checks current leadership before
+        // appending. This also lets a leader commit its missing API address.
+        Ok(_) | Err(LeaderBarrierError::MissingApiAddress) => Ok(()),
     }
+}
+
+async fn execute_local(
+    store: &SqliteStore,
+    id: Uuid,
+    request: ControlMembershipRequest,
+    collect: impl AsyncFnOnce(
+        LogPosition,
+    )
+        -> Result<std::collections::BTreeMap<Uuid, Vec<u8>>, MembershipRefusal>,
+) -> Result<Value, MembershipRefusal> {
     match request {
         ControlMembershipRequest::Prepare {
             expected_revision,
@@ -89,7 +117,8 @@ pub(crate) async fn execute(
                     leaf_spki: Some(_),
                     ..
                 }
-            ) {
+            ) || matches!(change, MembershipChange::RetireLeafPin { .. })
+            {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             validate_learner(store, &change).await?;
@@ -104,6 +133,15 @@ pub(crate) async fn execute(
             Ok(json!({"operationId": id, "position": position}))
         }
         ControlMembershipRequest::Apply { expected_revision } => {
+            if let Some(pending) = store
+                .view()
+                .await
+                .map_err(membership_error)?
+                .pending
+                .filter(|pending| pending.intent.operation_id == id)
+            {
+                validate_learner(store, &pending.intent.change).await?;
+            }
             let receipt = store
                 .apply_membership(id, expected_revision)
                 .await
@@ -120,6 +158,17 @@ pub(crate) async fn execute(
             Ok(
                 json!({"operationId": id, "position": receipt.position, "withdrawn": receipt.withdrawn}),
             )
+        }
+        ControlMembershipRequest::Archive { position } => {
+            let signatures = collect(position).await?;
+            store
+                .archive_trust_checkpoint(TrustCheckpointArchive {
+                    position,
+                    signatures,
+                })
+                .await
+                .map_err(membership_error)?;
+            Ok(json!({"operationId": id, "position": position}))
         }
     }
 }
@@ -196,5 +245,20 @@ impl MembershipDomainEffect for ControlDomainEffect {
             None | Some(Record::Tombstone) => Ok(()),
             _ => Err(StoreError::Corrupt),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn membership_execution_maps_a_failed_quorum_barrier() {
+        let error = local_membership_authority(
+            Uuid::from_u128(42),
+            Err(LeaderBarrierError::QuorumUnavailable),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ControlQuorumUnavailable);
+        assert!(error.leader.is_none());
     }
 }

@@ -351,7 +351,11 @@ async fn verify_update(
         let (_, authorities) = verified.enrolment_material();
         let mut queries = tokio::task::JoinSet::new();
         let authorities = Arc::new(authorities);
-        for endpoints in verified.voter_endpoints() {
+        let mut endpoints = verified.voter_endpoints();
+        endpoints.extend(latest.voter_endpoints());
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        for endpoints in endpoints {
             let key = Arc::clone(&key);
             let certificate = Arc::clone(&certificate);
             let authorities = Arc::clone(&authorities);
@@ -370,7 +374,8 @@ async fn verify_update(
         let mut candidates: Vec<Proof> = Vec::new();
         while let Some(reply) = queries.join_next().await {
             if let Ok(Ok(Some(proof))) = reply {
-                if proof.signatures.len() != 1
+                if proof.signatures.is_empty()
+                    || proof.signatures.len() > 32
                     || !proof
                         .signatures
                         .keys()

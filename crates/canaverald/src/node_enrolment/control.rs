@@ -591,7 +591,13 @@ pub(crate) async fn listen(
                 }
                 if local.is_none() {
                     let path = directory.join(CA_FILE);
-                    if path.symlink_metadata().is_ok() && private_file::remove_durable(&path).is_err() {
+                    let trusted_locally = listener.replicated && {
+                        let trust = store.applied_trust();
+                        let trust = trust.borrow();
+                        trust.issuers.contains_key(&store.identity().node_id)
+                            || trust.pending_learner.as_ref().is_some_and(|(identity, _)| identity.node_id == store.identity().node_id)
+                    };
+                    if !trusted_locally && path.symlink_metadata().is_ok() && private_file::remove_durable(&path).is_err() {
                         tracing::error!("could not destroy the local control CA");
                     }
                 } else if enabled && authority.is_none() {
@@ -1055,18 +1061,18 @@ async fn checkpoint_reply(
     let next = control_proof::successor(services.store, anchor)
         .await
         .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
-    let Some(checkpoint) = next else {
+    let Some(mut proof) = next else {
         return Ok(None);
     };
-    let key = key_from_base64(&services.ca.private_key)?;
-    let signer = services.ca.node.node_id;
-    let signature = control_proof::attest(services.store, &checkpoint, signer, &key)
-        .await
-        .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
-    Ok(Some(Proof {
-        checkpoint,
-        signatures: BTreeMap::from([(signer, signature)]),
-    }))
+    if proof.signatures.is_empty() {
+        let key = key_from_base64(&services.ca.private_key)?;
+        let signer = services.ca.node.node_id;
+        let signature = control_proof::attest(services.store, &proof.checkpoint, signer, &key)
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+        proof.signatures.insert(signer, signature);
+    }
+    Ok(Some(proof))
 }
 
 struct ReanchorClaim<'a> {

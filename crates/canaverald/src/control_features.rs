@@ -20,13 +20,37 @@ impl ControlFeatureRefusal {
 /// Checks whether the daemon may activate the ephemeral queue. Its future
 /// command submission must also fence the observed membership against an
 /// intervening transition at the assigned index.
-pub async fn require_ephemeral_clock(store: &SqliteStore) -> Result<(), ControlFeatureRefusal> {
+pub struct EphemeralClockPermit {
+    revision: canaveral_store::replication::Revision,
+}
+
+impl EphemeralClockPermit {
+    pub fn revision(&self) -> canaveral_store::replication::Revision {
+        self.revision
+    }
+}
+
+pub async fn require_ephemeral_clock(
+    store: &SqliteStore,
+) -> Result<EphemeralClockPermit, ControlFeatureRefusal> {
     let snapshot = store
         .read_control_snapshot()
         .await
         .map_err(|_| ControlFeatureRefusal::ControlStateUnavailable)?
         .ok_or(ControlFeatureRefusal::ControlStateUnavailable)?;
-    check(&snapshot.voters)
+    let view = store
+        .view()
+        .await
+        .map_err(|_| ControlFeatureRefusal::ControlStateUnavailable)?;
+    check(&view.effective.voter_sets)?;
+    if view.effective.revision != Some(snapshot.membership)
+        || view.committed.revision != view.effective.revision
+    {
+        return Err(ControlFeatureRefusal::ControlStateUnavailable);
+    }
+    Ok(EphemeralClockPermit {
+        revision: snapshot.membership,
+    })
 }
 
 fn check(voters: &[BTreeSet<Uuid>]) -> Result<(), ControlFeatureRefusal> {

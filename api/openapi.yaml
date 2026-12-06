@@ -146,8 +146,8 @@ paths:
     put:
       operationId: manageControlMembership
       x-domain-binding: "NodeLocal::ControlMembership"
-      summary: Prepare, apply or withdraw a control membership intent
-      description: Reuse Operation-Id for every phase and retry of a change. Apply resumes against the pending joint revision when present. A follower returns control_leader_required with the committed leader address in Canaveral-Leader.
+      summary: Prepare, apply, archive or withdraw a control membership intent
+      description: Reuse Operation-Id for every phase and retry of a change. Apply resumes against the pending joint revision when present. If a checkpoint is required, submit an archive request for the position shown by getControlSet and retry apply. A follower returns control_leader_required with the committed leader address in Canaveral-Leader.
       x-authorization:
         - action: manage_cluster
           actors: [operator]
@@ -2115,7 +2115,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [operation_conflict, control_membership_required, control_checkpoint_required, control_leaf_key_inactive, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
     Problem410:
       description: Cursor expired
       content:
@@ -2480,6 +2480,12 @@ components:
       oneOf:
         - type: object
           additionalProperties: false
+          required: [action, position]
+          properties:
+            action: {const: archive}
+            position: {$ref: "#/components/schemas/ControlLogPosition"}
+        - type: object
+          additionalProperties: false
           required: [action, expectedRevision, change]
           properties:
             action: {const: prepare}
@@ -2751,6 +2757,9 @@ components:
         - method_not_allowed
         - request_timeout
         - operation_conflict
+        - control_membership_required
+        - control_checkpoint_required
+        - control_leaf_key_inactive
         - already_exists
         - first_owner_setup_complete
         - parent_not_empty

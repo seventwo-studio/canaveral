@@ -1300,11 +1300,25 @@ coverage:
           - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
           - http::tenant_matrix
   - capabilities:
+      - error:control_membership_required
+      - error:control_checkpoint_required
+      - error:control_leaf_key_inactive
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::three_daemons_grow_and_fence_lost_quorum
+          - durable::addressless_leader_can_commit_its_api_address
+          - canaverald::control_membership::tests::membership_execution_maps_a_failed_quorum_barrier
+          - canaverald-bin::node_enrolment::control::replica::tests::first_voter_refuses_a_missing_api_address_before_creating_store
+          - canaverald::control_proof::tests::joint_checkpoint_encoding_matches_store
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
       - api:manageControlMembership
       - cli:node membership
       - cli:control-request
       - feature:daemon-learner-admission
       - feature:daemon-control-membership
+      - feature:daemon-archived-control-proofs
       - error:control_quorum_unavailable
       - error:control_leader_required
       - error:control_leader_address_unavailable
@@ -1312,6 +1326,7 @@ coverage:
       - job: core/foundation
         tests:
           - durable::three_daemons_grow_and_fence_lost_quorum
+          - canaverald::control_proof::tests::archived_successor_is_verifiable_without_contacting_its_signers
           - http::tenant_matrix
           - contract_lint::resource_event_and_problem_samples_match_the_contract
   - capabilities:
