@@ -29,20 +29,33 @@ and Dialog primitives (with their source licence), favicon, local Geist Mono
 font, colour roles, sticky header, rail and mobile navigation dialog.
 React, Radix, Vite and Tailwind match the 0.9 stack.
 
-The Playwright specs target `CANAVERAL_E2E_URL`. Run them only against a
-disposable daemon with static files installed. Set `CANAVERAL_E2E_PASSWORD`
-and either a fresh `CANAVERAL_E2E_SETUP` or `CANAVERAL_E2E_OPERATOR_ID` in the
-process environment from protected inputs. The operator test leaves a disabled
-test organisation. Browser tests were enumerated with `npm run test:browser --
---list`. Execution requires an installed browser plus a daemon fixture.
+## Browser acceptance
+
+Build the dashboard as above and build the daemon from the repository root:
+
+```sh
+CARGO_BUILD_JOBS=6 cargo build -p canaverald --locked --offline
+npm --prefix dashboard/foundation run test:browser
+```
+
+Playwright uses its installed Chromium revision. Each viewport and theme gets
+a fresh daemon on an ephemeral loopback port, reads its local first-run
+credential, and removes the daemon's temporary state during fixture teardown.
+Set `CANAVERALD_BIN` to an alternate binary or `CANAVERAL_SHOTS_DIR` to save
+full-page review screenshots. The suite masks password fields and the
+credential confirmation. It prints first-load and watch timings without
+credential material.
+
+The dashboard accepts direct organisation and project URLs by IDs. An
+unavailable scope displays the same message for missing and foreign resources.
 
 The active organisation's watch and focus-triggered refresh update the account
 screen, with a periodic account read to discover membership changes outside
 that scope. Installation health treats reports older than 60 seconds as stale
 and checks freshness every 15 seconds. Tenant-managed credentials expire in
 23 hours to allow for modest clock skew. The grant picker searches display names
-across the candidate pages. Duplicate names are unavailable for selection until
-the intended member has a distinct display name.
+across the candidate pages. When names collide, the picker adds the first
+eight characters of each membership ID.
 
 The operator-only diagnostics panel reads the answering node directly. Use
 “Refresh diagnostics” to update uptime and local store counters.

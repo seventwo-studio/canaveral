@@ -14,6 +14,7 @@ configure({ getElementError: message => new Error(message?.split("\nHere are")[0
 beforeEach(() => vi.stubGlobal("crypto", webcrypto));
 afterEach(() => {
   cleanup();
+  history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -363,6 +364,7 @@ it("shows answering-node diagnostics only on the operator installation screen", 
   await waitFor(() => expect(operator.validated.calls.filter(call => call.operation === "getInstallationDiagnostics")).toHaveLength(2));
   operator.validated.assertValid();
   cleanup();
+  history.replaceState(null, "", "/");
 
   const member = workspace(call => call.operation === "getMe"
     ? ok({ ...me, account: { ...me.account, operator: false } })
@@ -407,16 +409,16 @@ it.each([false, true])("shows the setup Retry-After wait time with signedIn=%s",
   validated.assertValid();
 });
 
-it("prevents granting access when the candidate's display name is ambiguous", async () => {
+it("distinguishes and selects same-name candidates by short membership ID", async () => {
   const { user, validated } = workspace(call => call.operation === "listGrantCandidates"
-    ? ok({ items: [candidate, { ...candidate, membershipId: id(452) }], nextCursor: null })
+    ? ok({ items: [candidate, { ...candidate, membershipId: "cccccccc-0000-4000-8000-000000000452" }], nextCursor: null })
     : baseline(call));
   await user.click(await screen.findByRole("button", { name: "Organisation" }));
   await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
   await user.click(await screen.findByRole("button", { name: "Grant access" }));
-  const options = await screen.findAllByRole<HTMLOptionElement>("option", { name: candidate.displayName });
-  expect(options).toHaveLength(2);
-  expect(options.every(option => option.disabled)).toBe(true);
-  expect(screen.getByText(/Some members share a display name/)).toBeTruthy();
+  const options = await screen.findAllByRole<HTMLOptionElement>("option", { name: new RegExp("^" + candidate.displayName + " · ") });
+  expect(options.map(option => option.textContent?.trim())).toEqual(["Riley · 00000000", "Riley · cccccccc"]);
+  await user.selectOptions(screen.getByRole("combobox", { name: "Member" }), candidate.membershipId);
+  expect((screen.getByRole("combobox", { name: "Member" }) as HTMLSelectElement).value).toBe(candidate.membershipId);
   validated.assertValid();
 });

@@ -76,8 +76,8 @@ export function Auth({ client, onSignIn, expired }: {
     }
   }
 
-  return <main className="grid min-h-dvh place-items-center bg-sidebar px-4 py-8 text-ui">
-    <div className="grid w-full max-w-sm gap-5 rounded-sm border bg-card p-5 sm:p-6">
+  return <main className="grid min-h-dvh grid-cols-[minmax(0,1fr)] place-items-center bg-sidebar px-4 py-8 text-ui">
+    <div className="grid w-full min-w-0 max-w-sm gap-5 rounded-sm border bg-card p-5 sm:p-6">
       <Brand />
       <h1 ref={heading} tabIndex={-1} className="text-xl font-semibold">{setup ? "Set up your account" : "Sign in"}</h1>
       {expired && !notice && <p role="status">Your session has ended. Sign in again to continue.</p>}
@@ -95,7 +95,7 @@ export function Auth({ client, onSignIn, expired }: {
           {busy ? "Working…" : setup ? "Create account" : "Sign in"}
         </Button>
       </form>
-      <Button variant="link" disabled={busy} onClick={() => {
+      <Button variant="link" className="h-auto min-h-8 whitespace-normal" disabled={busy} onClick={() => {
         setSetup(!setup);
         setError(undefined);
         setNotice("");

@@ -10,9 +10,28 @@ import { Organisation } from "./components/organisation";
 import { Project } from "./components/project";
 import { Button } from "./components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "./components/ui/dialog";
-import { Empty, Loading, ViewError } from "./components/shared";
+import { Empty, Loading, ViewError, uuidPattern } from "./components/shared";
 
 type Destination = "account" | "installation" | "organisation";
+type Route = { destination: Destination; active: string; project: string };
+
+const accountRoute: Route = { destination: "account", active: "", project: "" };
+const tenantPath = new RegExp("^/organisations/(" + uuidPattern + ")(?:/projects/(" + uuidPattern + "))?/?$");
+
+function currentRoute(): Route {
+  const match = location.pathname.match(tenantPath);
+  if (match) return { destination: "organisation", active: match[1]!.toLowerCase(), project: match[2]?.toLowerCase() ?? "" };
+  if (location.pathname === "/installation") return { ...accountRoute, destination: "installation" };
+  if (location.pathname === "/organisations") return { ...accountRoute, destination: "organisation" };
+  return accountRoute;
+}
+
+function routePath({ destination, active, project }: Route) {
+  if (destination === "installation") return "/installation";
+  if (destination === "account") return "/";
+  if (!active) return "/organisations";
+  return "/organisations/" + active + (project ? "/projects/" + project : "");
+}
 
 export function App({ client }: { client: CanaveralClient }) {
   const [me, setMe] = useState<Schemas["Me"] | null>();
@@ -20,9 +39,8 @@ export function App({ client }: { client: CanaveralClient }) {
   const [error, setError] = useState<unknown>();
   const [expired, setExpired] = useState(false);
   const [sessionExpiry, setSessionExpiry] = useState<number>();
-  const [destination, setDestination] = useState<Destination>("account");
-  const [active, setActive] = useState("");
-  const [project, setProject] = useState("");
+  const [route, setRoute] = useState(currentRoute);
+  const { destination, active, project } = route;
   const [menu, setMenu] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const accountRead = useRef(0);
@@ -37,9 +55,8 @@ export function App({ client }: { client: CanaveralClient }) {
     setSessionExpiry(undefined);
     setMe(null);
     setNames({});
-    setActive("");
-    setProject("");
-    setDestination("account");
+    history.replaceState(null, "", "/");
+    setRoute(accountRoute);
   }, []);
 
   const loadAccount = useCallback(async () => {
@@ -69,7 +86,8 @@ export function App({ client }: { client: CanaveralClient }) {
     } catch (failure) {
       if (accountRead.current !== current) return;
       if (authFailure(failure)) {
-        clearSession(signedIn.current);
+        if (signedIn.current) clearSession(true);
+        else setMe(null);
         setError(undefined);
       } else {
         setError(failure);
@@ -78,6 +96,11 @@ export function App({ client }: { client: CanaveralClient }) {
   }, [client, clearSession]);
 
   const handleSignedOut = useCallback(() => clearSession(true), [clearSession]);
+  useEffect(() => {
+    const readRoute = () => { setRoute(currentRoute()); setMenu(false); };
+    window.addEventListener("popstate", readRoute);
+    return () => window.removeEventListener("popstate", readRoute);
+  }, []);
   const checkAccount = useCallback(() => { void loadAccount(); }, [loadAccount]);
   useEffect(() => { checkAccount(); }, [checkAccount]);
   const accountId = me?.account.id;
@@ -142,20 +165,24 @@ export function App({ client }: { client: CanaveralClient }) {
     await loadAccount();
   }} />;
 
-  function navigate(next: Destination) {
+  function visit(next: Route) {
+    const path = routePath(next);
+    if (location.pathname !== path) history.pushState(null, "", path);
+    setRoute(next);
     setMenu(false);
-    setProject("");
-    setDestination(next);
+  }
+  function navigate(next: Destination) {
+    const selected = me?.memberships.find(member => member.organisationId === active) ?? me?.memberships[0];
+    visit({ destination: next, active: selected?.organisationId ?? "", project: "" });
   }
   function openOrganisation(id: string) {
-    setActive(id);
-    navigate("organisation");
+    visit({ destination: "organisation", active: id, project: "" });
   }
 
-  const membership = me.memberships.find(member => member.organisationId === active) ?? me.memberships[0];
+  const membership = active ? me.memberships.find(member => member.organisationId === active) : me.memberships[0];
   const organisationId = membership?.organisationId;
   const title = destination === "installation" ? "Installation" : destination === "account" ? "Account"
-    : project && active === organisationId ? "Project" : "Organisation";
+    : project ? "Project" : "Organisation";
 
   const navigation = <div className="flex min-h-0 flex-1 flex-col gap-5">
     <nav aria-label="Workspace" className="grid gap-1">
@@ -197,7 +224,7 @@ export function App({ client }: { client: CanaveralClient }) {
             </DialogContent>
           </Dialog>
         </div>
-        {destination === "organisation" && project && <Button variant="link" className="px-0 text-muted-foreground" onClick={() => setProject("")}>
+        {destination === "organisation" && project && <Button variant="link" className="px-0 text-muted-foreground" onClick={() => openOrganisation(active)}>
           Organisation <span aria-hidden="true">/</span>
         </Button>}
         <h1 className="font-medium outline-none" ref={heading} tabIndex={-1}>{title}</h1>
@@ -210,10 +237,11 @@ export function App({ client }: { client: CanaveralClient }) {
         {destination === "organisation" && (membership ?
           project && active === organisationId
             ? <Project key={`${organisationId}/${project}`} client={client} organisationId={membership.organisationId}
-                projectId={project} membership={membership} checkAccount={checkAccount} signedOut={handleSignedOut} onDelete={() => setProject("")} />
+                projectId={project} membership={membership} checkAccount={checkAccount} signedOut={handleSignedOut} onDelete={() => openOrganisation(active)} />
             : <Organisation key={membership.organisationId} client={client} membership={membership}
-                checkAccount={checkAccount} signedOut={handleSignedOut} openProject={id => { setActive(membership.organisationId); setProject(id); }} />
-          : <Empty>Join an organisation to view its projects.</Empty>)}
+                checkAccount={checkAccount} signedOut={handleSignedOut} openProject={id => visit({ destination: "organisation", active: membership.organisationId, project: id })} />
+          : active ? <p role="alert">This resource is unavailable or you no longer have access.</p>
+            : <Empty>Join an organisation to view its projects.</Empty>)}
       </main>
     </div>
   </div></CredentialConfirmation>;

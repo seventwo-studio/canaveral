@@ -62,16 +62,15 @@ export function GrantCandidatePicker({ client, scope, grants }: {
     }} />
     <label className="grid gap-1.5 font-medium">
       Member
-      <select name="memberId" required value={matches.some(member => member.membershipId === selected && !ambiguous(member)) ? selected : ""}
+      <select name="memberId" required value={matches.some(member => member.membershipId === selected) ? selected : ""}
         onChange={event => setSelected(event.currentTarget.value)}
         className="h-8 min-w-0 rounded-md border border-input bg-card px-2.5 text-base md:text-ui">
         <option value="">Select a member</option>
-        {matches.map(candidate => <option key={candidate.membershipId} value={candidate.membershipId} disabled={ambiguous(candidate)}>
-          {candidate.displayName}
+        {matches.map(candidate => <option key={candidate.membershipId} value={candidate.membershipId}>
+          {candidate.displayName}{ambiguous(candidate) ? " · " + candidate.membershipId.slice(0, 8) : ""}
         </option>)}
       </select>
     </label>
-    {matches.some(ambiguous) && <p role="status">Some members share a display name. Ask the intended member to choose a distinct name before granting access.</p>}
     {!matches.length && <p role="status">No eligible members match your search.</p>}
   </>;
 }
