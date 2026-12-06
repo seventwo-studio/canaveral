@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { carryJobs, chooseMode, hasHistoryGap, previousCheckpoint, selectPriorRun } from './ci-history.mjs';
+import { carryJobs, chooseMode, hasHistoryGap, previousCheckpoint, readDraftHistory, selectPriorRun } from './ci-history.mjs';
 import { jobCheckpoint } from './ci-gate.mjs';
 
 const before = 'a'.repeat(40), after = 'b'.repeat(40), base = 'c'.repeat(40);
@@ -15,7 +15,7 @@ for (const [label, eventName, input, prior, ancestor, expected] of [
   ['missing before', 'pull_request', { ...event, before: undefined }, checkpoint, true, 'whole PR'],
   ['new base SHA requires whole PR scope', 'pull_request', event, { ...checkpoint, base: before }, true, 'whole PR'],
   ['base retarget with the same commit', 'pull_request', event, { ...checkpoint, branch: 'old-base' }, true, 'whole PR'],
-  ['draft becomes ready', 'pull_request', { ...event, action: 'ready_for_review', pull_request: { ...pr, draft: false } }, checkpoint, true, 'whole PR'],
+  ['draft becomes ready', 'pull_request', { ...event, action: 'ready_for_review', pull_request: { ...pr, draft: false } }, checkpoint, true, 'full'],
   ['ci:full forces full in a draft', 'pull_request', { ...event, pull_request: { ...pr, labels: [{ name: 'ci:full' }] } }, checkpoint, true, 'full'],
   ['API lookup failing falls back to the whole PR', 'pull_request', event, undefined, true, 'whole PR'],
   ['manual run', 'workflow_dispatch', {}, undefined, true, 'full'],
@@ -37,7 +37,7 @@ test('previous failure in an untouched area remains selected until it passes', (
 });
 
 test('missing history including cancellation carries uncertain jobs forward', async () => {
-  const cancelled = { id: 8, head_branch: 'feature', head_repository: pr.head.repo, status: 'completed', conclusion: 'cancelled', pull_requests: [{ number: pr.number }] };
+  const cancelled = { id: 8, run_attempt: 1, head_branch: 'feature', head_repository: pr.head.repo, status: 'completed', conclusion: 'cancelled', pull_requests: [{ number: pr.number }] };
   const ctx = { pr, repository: 'org/repo', run: 9, token: 'fixture', api: 'https://api.example.test',
     request: async url => Response.json(url.pathname.endsWith('/artifacts')
       ? { artifacts: [] } : { workflow_runs: [cancelled], total_count: 1 }) };
@@ -51,8 +51,11 @@ test('missing history including cancellation carries uncertain jobs forward', as
 
 test('an ambiguous newest run cannot be bypassed by an older known PR run', () => {
   const matching = { head_branch: 'feature', head_repository: pr.head.repo, pull_requests: [{ number: 12 }] };
-  const result = selectPriorRun([{ ...matching, id: 1 }, { ...matching, id: 2, pull_requests: [] }, { ...matching, id: 3 }], 3, pr);
-  assert.equal(result.id, 2);
+  const runs = [{ ...matching, id: 1 }, { ...matching, id: 2, pull_requests: [] },
+    { ...matching, id: 3, head_branch: 'another' },
+    { ...matching, id: 4, head_repository: { full_name: 'fork/repo' } },
+    { ...matching, id: 5, pull_requests: [{ number: pr.number + 1 }] }, { ...matching, id: 6 }];
+  assert.equal(selectPriorRun(runs, 6, pr).id, 2);
 });
 
 test('an older checkpoint cannot clear jobs in an unobserved push', () => {
@@ -84,12 +87,12 @@ test('the Actions API uses the final checkpoint when its run completed', async t
   const { join } = await import('node:path');
   const dir = mkdtempSync(join(tmpdir(), 'ci-history-fixture-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const state = { version: 1, repository: 'org/repo', pr: pr.number, run: 8, attempt: 2, ...checkpoint };
+  const state = { version: 2, fingerprints: { dashboard: 'a'.repeat(64), rust: 'b'.repeat(64) }, passed: {}, repository: 'org/repo', pr: pr.number, run: 8, attempt: 2, ...checkpoint };
   const final = { ...state, pending: ['rust'] };
   writeFileSync(join(dir, 'ci-selected.json'), JSON.stringify(state));
   writeFileSync(join(dir, 'ci-state.json'), JSON.stringify(final));
   execFileSync('zip', ['-q', 'state.zip', 'ci-selected.json', 'ci-state.json'], { cwd: dir });
-  const old = { id: 8, run_attempt: 2, head_branch: 'feature', head_repository: pr.head.repo, status: 'completed',
+  const old = { id: 8, run_attempt: 2, head_sha: before, head_branch: 'feature', head_repository: pr.head.repo, status: 'completed',
     conclusion: 'cancelled', pull_requests: [{ number: pr.number }] };
   const ctx = { pr, repository: 'org/repo', run: 9, token: 'fixture', api: 'https://api.example.test',
     request: async url => {
@@ -105,4 +108,29 @@ test('the Actions API uses the final checkpoint when its run completed', async t
   assert.deepEqual(await previousCheckpoint(ctx), state);
   old.conclusion = 'failure';
   assert.deepEqual(await previousCheckpoint(ctx), final);
+  const publish = body => {
+    writeFileSync(join(dir, 'ci-state.json'), JSON.stringify(body));
+    execFileSync('zip', ['-q', 'state.zip', 'ci-state.json'], { cwd: dir });
+  };
+  for (const change of [{ run: 7 }, { attempt: 9 }, { repository: 'other/repo' }, { pr: 11 },
+    { head: after }, { base: 'bad' }, { pending: {} }, { pending: ['unknown'] },
+    { passed: { dashboard: 'x' } }, { passed: { dashboard: 'b'.repeat(64) } }, { pending: [], fingerprints: [] }]) {
+    publish({ ...final, ...change });
+    await assert.rejects(previousCheckpoint(ctx), /Invalid previous job checkpoint/);
+  }
+  publish(final);
+  assert.equal((await readDraftHistory(ctx, event)).uncertain, false);
+  assert.equal((await readDraftHistory(ctx, { ...event, before: after })).uncertain, true);
+  old.run_attempt = 0;
+  await assert.rejects(previousCheckpoint(ctx), /Invalid previous run attempt/);
+});
+
+test('unavailable Actions history and capped inventories are cache misses', async () => {
+  const options = { pr, repository: 'org/repo', run: 9, token: 'fixture', api: 'https://api.example.test' };
+  const denial = { ...options, request: async () => new Response(null, { status: 403 }) };
+  assert.deepEqual(await readDraftHistory(denial, { ...event, action: 'opened' }), { uncertain: true });
+  const capped = { ...options, request: async () => Response.json({ workflow_runs: [], total_count: 100 }) };
+  await assert.rejects(previousCheckpoint(capped), /outside the history window/);
+  const empty = { ...options, request: async () => Response.json({ workflow_runs: [], total_count: 0 }) };
+  assert.deepEqual(await readDraftHistory(empty, event), { prior: undefined, uncertain: true });
 });

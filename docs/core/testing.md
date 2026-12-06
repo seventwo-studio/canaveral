@@ -131,120 +131,99 @@ listed in the schedule and provide additional evidence.
 | SQLite crash window sampling | Seed-derived delay follows the child's `GO` marker. Fixed crash points already park on explicit events. | Keep seeded sampling for scheduler interleavings. Convert any reproducible failure to a parked boundary test. |
 | Listener accept backoff | The unit test verifies a monotonic minimum delay inside a two-second outer timeout. | Drive the retry timer with paused Tokio time and assert the retry sequence. |
 
-## Scoped required CI
+## Required CI and draft feedback
 
-`ci-required` is the required pull-request check. The first run of a PR,
-ready-for-review runs and retargeted PRs compare the head with its merge base.
-Draft pushes use the synchronize event's before and after commits when the
-older commit is an ancestor and matches the previous run's checkpoint. A
-missing before commit, rewritten history or new merge base uses the whole PR.
-The run summary shows mode, areas, selected jobs and carried jobs.
+Ready pull requests, merge queue groups, pushes to main, release validation and
+nightly validation run the full required set on GitHub's checkout for the event.
+Required job conditions bypass the planner on these runs. The gate requires job
+success and the shard and coverage proofs. Remote TLS remains an
+operator-requested dispatch check.
 
-The detector reads prior run and artifact metadata with `actions: read`, plus
-the existing `contents: read` for checkout. Every PR run saves its selected-job
-checkpoint before scoped work starts. The gate saves any selected job that
-failed, skipped unexpectedly, or did not finish with its proof. A later push
-carries those jobs until they pass. A superseded run with only a selection
-checkpoint carries those selected jobs. If history cannot be read or an
-intervening push is missing, the run uses the whole PR and includes the jobs
-whose prior result cannot be established.
+Draft pull requests post a check named `ci-draft`. A passing draft check cannot
+satisfy `ci-required`. Adding `ci:full` widens draft validation. Removing the
+label does not schedule another check. Marking a PR ready triggers full CI.
+The same check on an older base cannot authorize merging against a newer one.
 
-Ordinary documentation changes run workflow lint, repository lint and the core
-coverage inventory. Documentation read by tests is an input to those tests.
-Changes to the coverage map select jobs from the modified capability rows.
-Changes to `script/core/check-coverage.mjs`, its test file and
-`script/core/*.coverage.mjs` inventory modules select jobs that invoke the
-checker. Its unit tests run in `validate`. Invoke inventories with
-`node script/core/check-coverage.mjs` from the repository root so the planner
-can find them. Keep inventory in a separate job when it needs to run
-independently of product tests in the same workflow.
-Edits to `core.yaml` select its jobs, and reusable workflow edits select their
-callers. Changes to `validate.yaml`, the planner, gate, shared parser packages
-or tool pins select the full suite. Unknown inputs and unavailable diffs also
-select all jobs.
+Draft detection reads run and checkpoint artifacts with `actions: read`.
+Only a successful job proof with the same fingerprint can justify skipping
+that job. The fingerprint includes the job ID, the base commit, the entire
+tested synthetic merge tree, and the workflow subtree. This deliberately
+treats every path as a possible input to every job. A content change therefore
+reruns work even if the area map predicts a narrower set. A changed base,
+uncertain history, cancelled work or a missing proof also requires execution.
+A tree containing a symlink or submodule does not qualify for reuse.
 
-Add the `ci:full` label or dispatch **Validate Canaveral** to force a full run.
-A push to `main`, release validation and the nightly soak always select the
-full suite. The remote TLS check also needs the explicit controller URL from
-manual dispatch. Browser VM boot verification needs its separate dispatch
-option. Superseded PR runs are cancelled from the caller, including its
-reusable jobs.
+The tooling suite discovers cross-area literal Rust includes, path attributes,
+build-script inputs, and repository file references in scripts and workflows.
+Btscript/core/ci-areas.json` records discovered shared paths. An undeclared
+literal edge fails the tooling suite and widens draft selection. Dynamic reads,
+generated inputs and dependencies the scanner cannot resolve are covered by
+the full-tree fingerprint. Do not treat the scanner as a complete dependency
+graph. Cargo metadata still contributes draft selection and diagnostics.
 
-The [area registry](../../script/core/ci-areas.json) records path inputs and
-Cargo build roots. Detection asks Cargo for the locked, all-features dependency
-graph, including build, dev and target-specific edges, so a change can select
-more than one area. Changes confined to the root lockfile use changed package
-identities from both graphs and scope only Rust jobs. Workspace membership
-changes use the jobs that build the affected members. Other root manifest
-changes, such as profile adjustments, run the Rust suite.
+When adding a top-level required job, update `ci-required.needs` and
+`requiredJobs` in `script/core/ci-gate.mjs`. A scoped job must use the
+planner condition only on drafts and run in full validation. For a job in
+`core.yaml`, use the empty `jobs` input to select it in full validation
+and register its draft area. Register each capability proof in the coverage
+map and run the core tooling tests before pushing.
 
-| Area | Jobs |
-| --- | --- |
-| TypeScript and SDK | Coordination shards, legacy validation, dashboard, native compile, conformance and containers |
-| Legacy Rust | The workspace Rust matrix for its selected crates and dependencies |
-| Core | Foundation matrix and Linux capability probe |
-| Mesh and VM | Linux capability probe and package jobs that register these areas |
-| Dashboard | Dashboard tests, legacy validation and container builds |
-| Swift and native inputs | First coordination shard, native compile and legacy validation |
-| Model, runner and satellite | Their conformance jobs |
-| Lease model | Lease protocol model and lease proof, projection, mutation and witness jobs, when present |
-| Lab | Lab harness tests, when present |
-| Linux capability script | Core Linux capability probe |
-| Soak script | Scheduled and manually dispatched repeat jobs |
-| Images and deployment | Container builds and deployment validation, respectively |
-| Browser | ARM64 browser disk build |
+### Repository settings this depends on
 
-New core jobs without conditions run automatically and their results are
-included in the required gate. To scope a job on another branch:
+- Apply active protection to the default branch and other merge targets.
+  Require a pull request, block direct pushes and force pushes, and avoid
+  administrator or automation bypass for this gate.
+- Require review from Code Owners for `.github/workflows/**`,
+  `.github/actions/**`, `script/core/**` and the CODEOWNERS file itself. Include the root Cargo and npm manifests
+  and lockfiles, toolchain pins, and license policy. Set
+  owners for those paths in the protected base branch's `.github/CODEOWNERS`.
+  Dismiss stale approvals when code changes and require approval of the most
+  recent reviewable push from someone other than its author.
+- Use an organization or repository ruleset that requires a full validation
+  workflow from a protected source outside the candidate branch. The trusted
+  workflow and its gate must be controlled by the protected source and use the
+  candidate tree as test input. It must not import the candidate's planner,
+  gate implementation or policy to decide what must pass. Require the exact
+  `ci-required` check from GitHub Actions. A workflow in the candidate branch
+  cannot establish its own trust boundary.
+- Either require branches to be up to date before merging or require the merge
+  queue with full validation on `merge_group`. An older green check must not
+  satisfy a check for a new merge base.
 
-1. Register `core/<job-id>` with a nonempty area list in the area registry.
-   The registry already declares the lease model and lab jobs as optional until
-   their workflows land. Add exact path inputs and Cargo build roots if the
-   job needs a new area.
-2. Add `if: fromJSON(inputs.jobs)['<job-id>'] == true` to the core job.
-   A top-level job instead uses
-   `if: fromJSON(needs.detect.outputs.plan).validate['<job-id>'] == true`,
-   `needs: detect`, and an entry in the top-level gate's `needs` list.
-3. Register the job's commands and capability proofs in the coverage checker
-   and map, then run the detector, gate and coverage tests and `actionlint`.
+See [ruleset rules](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+and [merge queue configuration](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
 
-The gate rejects missing results, failures, cancellations and skips of selected
-jobs. A skip needs a successful change-detection result that explicitly
-excluded the job. Successful coordination shards and the coverage inventory
-still publish completion proofs.
+### Replay accounting
 
-### First hosted run checklist
+The sample uses PRs 181, 182, 185–212, in the same 30-PR set as the earlier
+replay. Read `Validate Canaveral` pull-request runs from 2026-12-06 00:00:00
+through 19:50:52 UTC. Group by PR head branch and PR association when
+available. Sort by run ID and keep the last record for each consecutive
+(head, base) pair. Use the same single-commit fallback for #202. That yields
+141 observed revisions plus one fallback.
 
-`ci-required` must be a required status check in the target branch protection
-rules. When Validate fails to start, it creates no job and posts no
-`ci-required` check. A missing required check stays expected and blocks
-normal merges. Other workflows can finish green while that check is missing.
+Compute each base/head merge tree with `git merge-tree --write-tree`.
+A missing or conflicting tree is a proof miss. Only a draft synchronize
+with unchanged base, valid ancestry and matching previous merge tree can
+reuse results. There were no such pairs and 17 unavailable trees. Each of the
+142 revisions therefore selects 23 runner jobs, including the detector and
+gate, the browser image builder, all matrix runners and all jobs due from
+missing or failed proofs. The on-demand TLS job is excluded. Both modes
+total **3,266 runner jobs**. The earlier unscoped baseline of 2,840 used
+20 runner jobs per revision, with no detector, separate legacy validation
+job or required browser image builder.
 
-- [ ] Confirm GitHub starts **Validate Canaveral** on the current PR head,
-  creates its jobs, and posts a completed `ci-required` check on the commit
-  evaluated for merging. Confirm the merge box recognizes it as the required
-  check. For a startup failure, read the run page annotation. The job API
-  can return an empty list.
-- [ ] Open the CI branch as a draft. Confirm whole-PR scope and a persisted
-  selection checkpoint. Once it is green, push a checker-test-only change.
-  Confirm incremental scope, green checker tests and inventory, and planned skips
-  for product-only jobs.
-- [ ] On the draft, introduce a temporary failure in a selected shard. Push a
-  disjoint change while the failure remains. Confirm the shard is carried
-  forward and the gate stays red until the shard passes.
-- [ ] Supersede one run before the selection checkpoint uploads and another
-  afterward. Confirm the first run's successor includes jobs with unknown
-  results. Confirm the second carries the previous selection when final results
-  are missing. Verify the same whole-PR fallback when the API or artifact
-  lookup is unavailable.
-- [ ] Mark the draft ready for review, retarget its base, and rewrite its head
-  history on a disposable draft. Confirm each falls back to whole-PR scope.
-- [ ] Apply `ci:full` to a draft and dispatch **Validate Canaveral** manually.
-  Confirm both select the full suite.
+### Hosted checklist
 
-The CI branch's own PR can exercise draft open and synchronize, failure
-carry-forward, cancellation before and after checkpoint upload, ready for
-review, and `ci:full`. Use a disposable draft for base retargets, rewritten
-history and deliberately denied API access. Manual dispatch depends on the
-workflow being available on the default branch. The lease-model and lab job
-selections need a branch that includes those workflows.
+- [ ] On a draft, start `Validate Canaveral` and confirm GitHub creates
+  `ci-draft` and the job receipts. Confirm a green draft cannot satisfy the
+  required merge check.
+- [ ] Mark the PR ready and verify `ci-required` runs every required job
+  without executing the planner. Check an intentional required-job failure
+  and a newer base. Verify `merge_group` on a queue-enabled target.
+- [ ] Supersede draft runs before and after the selection upload. Check
+  that changed inputs, cancelled work and unavailable history rerun jobs.
+- [ ] Verify on the commit evaluated for merge that GitHub posts and
+  recognizes the correct required check. If workflow startup fails, GitHub
+  posts no `ci-required` check. The missing check stays expected and
+  blocks merging. The startup annotation may only appear on the run page.

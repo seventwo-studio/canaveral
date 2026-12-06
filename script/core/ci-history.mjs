@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,10 +6,10 @@ import { join } from 'node:path';
 
 export function chooseMode(eventName, event, prior, ancestor, attempt = 1, advancedBase = () => false) {
   const pr = event.pull_request;
-  if (eventName !== 'pull_request' || pr?.labels?.some(label => label.name === 'ci:full') || attempt > 1) {
+  if (eventName !== 'pull_request' || pr?.draft !== true || pr?.labels?.some(label => label.name === 'ci:full') || attempt > 1) {
     return { mode: 'full', why: 'full event, label or rerun' };
   }
-  if (!pr?.draft || event.action !== 'synchronize') return { mode: 'whole PR', why: 'review or first/event run' };
+  if (event.action !== 'synchronize') return { mode: 'whole PR', why: 'review or first/event run' };
   if (!prior || !event.before || !event.after || event.after !== pr.head.sha || prior.head !== event.before) {
     return { mode: 'whole PR', why: 'no matching previous push checkpoint' };
   }
@@ -35,7 +36,7 @@ export function selectPriorRun(runs, current, pr) {
 }
 
 export async function previousCheckpoint({ pr, repository, run, token, api, request = fetch }) {
-  if (!token || !api || !Number.isSafeInteger(run)) throw Error('Actions API context unavailable');
+  if (!token || !api || !Number.isSafeInteger(run) || run <= 0) throw Error('Actions API context unavailable');
   const endpoint = new URL(`repos/${repository}/actions/`, api.endsWith('/') ? api : api + '/');
   async function get(path) {
     const response = await request(new URL(path, endpoint), {
@@ -53,8 +54,11 @@ export async function previousCheckpoint({ pr, repository, run, token, api, requ
     if (list.total_count >= 100) throw Error('Prior run lies outside the history window');
     return undefined;
   }
+  if (previous.head_repository?.full_name !== pr.head.repo.full_name
+      || !previous.pull_requests?.some(item => item.number === pr.number)) throw Error('Ambiguous prior workflow run');
   const artifacts = await (await get(`runs/${previous.id}/artifacts?per_page=100`)).json();
   const attempt = previous.run_attempt;
+  if (!Number.isSafeInteger(attempt) || attempt <= 0) throw Error('Invalid previous run attempt');
   const find = name => artifacts.artifacts?.find(item => item.name === `${name}-${attempt}` && !item.expired);
   const completed = previous.status === 'completed' && ['success', 'failure'].includes(previous.conclusion);
   const final = completed && find('ci-state');
@@ -68,23 +72,64 @@ export async function previousCheckpoint({ pr, repository, run, token, api, requ
     const zip = await get(`artifacts/${artifact.id}/zip`);
     writeFileSync(file, Buffer.from(await zip.arrayBuffer()));
     const state = JSON.parse(execFileSync('unzip', ['-p', file, final ? 'ci-state.json' : 'ci-selected.json'], { encoding: 'utf8', maxBuffer: 128_000, timeout: 5000 }));
-    if (state.version !== 1 || state.repository !== repository || state.pr !== pr.number
-        || state.run !== previous.id || state.attempt !== previous.run_attempt
+    if (state.version !== 2 || state.repository !== repository || state.pr !== pr.number
+        || state.run !== previous.id || state.attempt !== previous.run_attempt || state.head !== previous.head_sha
         || !/^[\da-f]{40}$/i.test(state.head ?? '') || !/^[\da-f]{40}$/i.test(state.base ?? '')
         || typeof state.branch !== 'string' || !Array.isArray(state.pending)
-        || state.pending.some(id => typeof id !== 'string' || !/^(?:core\/)?[\w-]+$/.test(id))) {
+        || state.pending.some(id => !jobId(id))
+        || !validFingerprints(state.fingerprints) || !validFingerprints(state.passed)
+        || state.pending.some(id => !Object.hasOwn(state.fingerprints, id))
+        || Object.entries(state.passed).some(([id, digest]) => state.fingerprints[id] !== digest || state.pending.includes(id))) {
       throw Error('Invalid previous job checkpoint');
     }
     return state;
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
 
-export function carryJobs(plan, prior, uncertain = false) {
+export async function readDraftHistory(options, event) {
+  try {
+    const prior = await previousCheckpoint(options);
+    return { prior, uncertain: hasHistoryGap(event, prior) };
+  } catch {
+    // Network errors may include internal URLs. Do not copy them to logs.
+    return { uncertain: true };
+  }
+}
+
+const jobId = id => typeof id === 'string' && /^(?:core\/)?[\w-]+$/.test(id);
+function validFingerprints(value) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.entries(value).every(([id, hash]) => jobId(id) && typeof hash === 'string' && /^[\da-f]{64}$/.test(hash));
+}
+
+export function fingerprintJobs(cwd, base, plan) {
+  // Use the entire tested merge tree until narrower input sets are proven.
+  const rev = ref => execFileSync('git', ['rev-parse', '--verify', ref], { cwd, encoding: 'utf8' }).trim();
+  const tree = rev('HEAD^{tree}'), workflows = rev('HEAD:.github/workflows');
+  const entries = execFileSync('git', ['ls-tree', '-r', '-z', tree], { cwd, encoding: 'utf8' }).split('\0');
+  if (entries.some(entry => /^(?:120000|160000) /.test(entry))) throw Error('Merge tree contains links without an input proof');
+  const ids = [...Object.keys(plan.validate).filter(id => !['core', 'remote-tls-acceptance'].includes(id)),
+    ...Object.keys(plan.core).map(id => 'core/' + id)];
+  return Object.fromEntries(ids.map(id => [id, createHash('sha256')
+    .update(JSON.stringify([id, base, tree, workflows])).digest('hex')]));
+}
+
+export function carryJobs(plan, prior, uncertain = false, fingerprints) {
   // A missing checkpoint cannot erase a known failure beyond the current diff.
   const carry = new Set(uncertain ? [
     ...Object.keys(plan.validate).filter(id => !['core', 'remote-tls-acceptance'].includes(id)),
     ...Object.keys(plan.core).map(id => `core/${id}`),
   ] : prior?.pending ?? []);
+  const reused = {};
+  if (fingerprints) {
+    for (const [id, digest] of Object.entries(fingerprints)) {
+      if (uncertain || prior?.passed?.[id] !== digest) carry.add(id);
+      else if (!carry.has(id)) {
+        const selected = id.startsWith('core/') ? plan.core[id.slice(5)] : plan.validate[id];
+        if (!selected) reused[id] = digest;
+      }
+    }
+  }
   const carried = [];
   for (const id of carry) {
     const nested = id.startsWith('core/');
@@ -95,5 +140,5 @@ export function carryJobs(plan, prior, uncertain = false) {
     carried.push(id);
   }
   plan.validate.core = Object.values(plan.core).some(Boolean);
-  return { ...plan, carried: carried.sort() };
+  return { ...plan, ...(fingerprints && { fingerprints, reused }), carried: carried.sort() };
 }

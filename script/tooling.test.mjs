@@ -54,7 +54,7 @@ test('Validate requires coordination shard results and completion proofs for sha
   assert.match(body, new RegExp(`^      group: ${group}$`, 'm'));
   assert.match(body, new RegExp(`^      shard: ${index}/${CI_SHARD_COUNT}$`, 'm'));
   assert.doesNotMatch(body, /^    (strategy|continue-on-error):/m);
-  assert.ok(body.includes(`    if: fromJSON(needs.detect.outputs.plan).validate['${id}'] == true\n`));
+  assert.ok(body.includes(`    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || fromJSON(needs.detect.outputs.plan).validate['${id}'] == true\n`));
   assert.match(body, /^    needs: detect$/m);
  }
  const gate = jobs.get('ci-required');
@@ -64,12 +64,12 @@ test('Validate requires coordination shard results and completion proofs for sha
  const succeeded = { result: 'success', outputs: { completed: 'true' } };
  const results = Object.fromEntries(needs.map(id => [id, structuredClone(succeeded)]));
  const plan = { validate: Object.fromEntries(needs.filter(id => id !== 'detect').map(id => [id, true])),
-  core: { foundation: true } };
+  core: { foundation: true }, checkpoint: {}, fingerprints: {}, reused: {} };
  results.validate.outputs['core-coverage'] = 'true';
  results.core.outputs.results = JSON.stringify({ foundation: succeeded });
  const gateStatus = (changes = {}, selection = plan, detector = 'success') =>
   spawnSync(process.execPath, [fileURLToPath(new URL('./core/ci-gate.mjs', import.meta.url))], {
-   env: { ...process.env, RUN_CANCELLED: 'false',
+   env: { ...process.env, RUN_CANCELLED: 'false', DRAFT_FEEDBACK: 'true', GITHUB_EVENT_NAME: 'fixture',
     RESULTS: JSON.stringify({ ...results, ...changes, detect: { result: detector, outputs: { plan: JSON.stringify(selection) } } }) },
   }).status;
  assert.equal(gateStatus(), 0);
@@ -77,7 +77,9 @@ test('Validate requires coordination shard results and completion proofs for sha
  for (const result of ['failure', 'cancelled', 'skipped']) {
   assert.equal(gateStatus({ [firstShard]: { ...succeeded, result } }), 1, result);
  }
- const unselected = { ...plan, validate: { ...plan.validate, [firstShard]: false } };
+ const digest = 'a'.repeat(64);
+ const unselected = { ...plan, validate: { ...plan.validate, [firstShard]: false },
+  fingerprints: { [firstShard]: digest }, reused: { [firstShard]: digest } };
  const skipped = { [firstShard]: { result: 'skipped' } };
  assert.equal(gateStatus(skipped, unselected), 0);
  for (const detector of ['failure', 'cancelled', 'skipped']) {

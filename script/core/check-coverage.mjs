@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { condition, config, coreJobsInput, coreResultsOutput } from './ci-plan.mjs';
+import { condition, config, coreJobsInput, coreResultsOutput, gateName, draftFeedback } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -42,8 +42,8 @@ const nodeRuns = [
   },
   {
     job: 'validate',
-    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs',
-    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs', 'script/core/ci-history.test.mjs'],
+    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs script/core/ci-history.test.mjs script/core/ci-integration.test.mjs',
+    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs', 'script/core/ci-history.test.mjs', 'script/core/ci-integration.test.mjs'],
     target: 'ci-scoping',
   },
 ];
@@ -138,8 +138,8 @@ export function checkScopes(validate, core, scopes = config) {
       || core.on?.workflow_call?.outputs?.results?.value !== coreResultsOutput) {
     issues.push('The core reusable workflow must receive the plan and return all job results');
   }
-  if (gate?.if !== '${{ always() }}' || gate['continue-on-error']
-      || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs' && step.env?.RESULTS === '${{ toJSON(needs) }}'
+  if (gate?.if !== '${{ always() }}' || gate.name !== gateName || gate['continue-on-error']
+      || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs' && step.env?.RESULTS === '${{ toJSON(needs) }}' && step.env?.DRAFT_FEEDBACK === '${{ ' + draftFeedback + ' }}'
         && !step.if && !step['continue-on-error'])
       || !gate.steps?.some(step => step.if === 'cancelled()' && step.run === 'exit 1' && !step['continue-on-error'])) {
     issues.push('ci-required must run the shared gate and reject cancellation');
@@ -155,7 +155,7 @@ export function checkRegistry({ map, sources, inventories, validate, core, scope
   const mandatory = id => workflows[id] && !workflows[id]['continue-on-error']
     && (workflows[id].if === undefined || workflows[id].if === condition(id));
   const pullRequest = validate.on?.pull_request;
-  const events = ['opened', 'synchronize', 'reopened', 'labeled', 'unlabeled', 'ready_for_review', 'edited'];
+  const events = ['opened', 'synchronize', 'reopened', 'labeled', 'ready_for_review', 'converted_to_draft', 'edited'];
   if (!Array.isArray(pullRequest?.types) || !events.every(type => pullRequest.types.includes(type))
       || Object.keys(pullRequest).some(key => key !== 'types')
       || validate.jobs[caller]?.uses !== './.github/workflows/core.yaml'

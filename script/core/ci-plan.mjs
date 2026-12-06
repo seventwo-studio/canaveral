@@ -3,16 +3,22 @@ import { appendFileSync, readFileSync, realpathSync, writeFileSync } from 'node:
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { repositoryInputs, undeclaredInputs } from './ci-discovery.mjs';
 import { jobCheckpoint } from './ci-gate.mjs';
-import { carryJobs, chooseMode, hasHistoryGap, previousCheckpoint } from './ci-history.mjs';
+import { carryJobs, chooseMode, fingerprintJobs, readDraftHistory } from './ci-history.mjs';
 import { archivedMetadata, changedCoverageJobs, changedLockPackages, changedMembers, coverageCheckerInput, inventoryJobs, packageKey, workflowJobs, workflowPinsChanged } from './ci-inputs.mjs';
 
 export const config = JSON.parse(readFileSync(new URL('./ci-areas.json', import.meta.url), 'utf8'));
-export const coreJobsInput = "${{ toJSON(fromJSON(needs.detect.outputs.plan).core) }}";
+export const draftFeedback = "github.event_name == 'pull_request' && github.event.pull_request.draft == true";
+export const fullValidation = "github.event_name != 'pull_request' || github.event.pull_request.draft != true";
+export const gateName = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && 'ci-draft' || 'ci-required' }}";
+export const remoteCondition = "github.event_name == 'workflow_dispatch' && inputs.tls_controller_url != ''";
+export const coreJobsInput = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft == true && toJSON(fromJSON(needs.detect.outputs.plan).core) || '' }}";
 export const coreResultsOutput = '${{ toJSON(jobs) }}';
 export const condition = id => id.startsWith('core/')
-  ? `fromJSON(inputs.jobs)['${id.slice(5)}'] == true`
-  : `fromJSON(needs.detect.outputs.plan).validate['${id}'] == true`;
+  ? `inputs.jobs == '' || fromJSON(inputs.jobs)['${id.slice(5)}'] == true`
+  : id === 'remote-tls-acceptance' ? remoteCondition
+    : `${fullValidation} || fromJSON(needs.detect.outputs.plan).validate['${id}'] == true`;
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const run = (cwd, cmd, args) => execFileSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
@@ -50,7 +56,7 @@ export function rustAreas(metadata, cwd, selectors = config.cargo, allowMissing 
     .map(pkg => [relative(cwd, dirname(pkg.manifest_path)).replaceAll('\\', '/') + '/', dependencies.get(pkg.id)]));
 }
 
-const cargoOnly = Object.fromEntries(Object.entries(config.cargo).filter(([area]) => !['images', 'typescript'].includes(area)));
+const cargoOnly = Object.fromEntries(Object.entries(config.cargo).filter(([area]) => area !== 'images'));
 
 export function lockAreas(packages, ...graphs) {
   const areas = new Set();
@@ -126,6 +132,11 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental
   try {
     const graphDirectory = newGraph?.directory ?? realpathSync(graphRoot);
     const paths = diffPaths(cwd, base, head, incremental);
+    const missing = undeclaredInputs(repositoryInputs(cwd), config.sharedInputs);
+    if (missing.length) throw Error(missing.join('\n'));
+    if (paths.some(path => !refined(path) && config.sharedInputs.includes(path))) {
+      return { ...classify(null, new Map()), reason: 'shared job input changed' };
+    }
     const global = paths.find(globalPath);
     if (global) return classify([global], new Map());
     const start = incremental ? base : run(cwd, 'git', ['merge-base', base, head]).trim();
@@ -146,9 +157,9 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental
       const search = isReadme && path.startsWith('crates/') ? [dirname(path)]
         : ['coordination/test', 'crates', 'fixtures', ':(glob)script/*.mjs', 'tests', 'tools'];
       try {
-        const readers = run(cwd, 'git', ['grep', '-n', '-F', '-e', needle, '--', ...search])
+        const readers = run(cwd, 'git', ['grep', '-n', '-F', '-e', needle, head, '--', ...search])
           .split('\n').flatMap(line => {
-            const match = /^([^:]+):[0-9]+:(.*)$/.exec(line);
+            const match = /^[a-f0-9]{40}:([^:]+):[0-9]+:(.*)$/.exec(line);
             return match && !/^\s*(?:\/\/|#\s|\*)/.test(match[2]) ? [match[1]] : [];
           });
         return [path, readers];
@@ -210,6 +221,23 @@ export function classifyCheckout(cwd, base, head, graphRoot = cwd, { incremental
   }
 }
 
+export function comparisonAncestry(cwd, base) {
+  const ancestor = (before, after) => {
+    if (![before, after].every(sha => /^[\da-f]{40}$/i.test(sha ?? ''))) return false;
+    try {
+      run(cwd, 'git', ['merge-base', '--is-ancestor', before, after]);
+      return true;
+    } catch { return false; }
+  };
+  const advancedBase = (before, after) => {
+    try {
+      return run(cwd, 'git', ['merge-base', base, after])
+        !== run(cwd, 'git', ['merge-base', base, before]);
+    } catch { return true; }
+  };
+  return { ancestor, advancedBase };
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const readWorkflow = name => parse(readFileSync(resolve(root, '.github/workflows', name), 'utf8'));
   const [base, head] = process.argv.slice(2);
@@ -217,41 +245,36 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const validate = readWorkflow('validate.yaml'), core = readWorkflow('core.yaml');
   const pr = event.pull_request;
   const repository = process.env.GITHUB_REPOSITORY, runId = Number(process.env.GITHUB_RUN_ID), attempt = Number(process.env.GITHUB_RUN_ATTEMPT ?? 1);
-  let prior, uncertain = false;
-  if (pr && !base && !head) {
-    try {
-      prior = await previousCheckpoint({ pr, repository, run: runId, token: process.env.CI_HISTORY_TOKEN, api: process.env.GITHUB_API_URL });
-      uncertain = hasHistoryGap(event, prior);
-    } catch {
-      // Errors from network clients can include internal URLs. The summary only needs the outcome.
-      console.error('Prior job checkpoint unavailable. Carrying forward jobs with unknown results.');
-      uncertain = true;
-    }
-  }
-  const ancestor = (before, after) => {
-    if (![before, after].every(sha => /^[\da-f]{40}$/i.test(sha ?? ''))) return false;
-    try {
-      run(root, 'git', ['merge-base', '--is-ancestor', before, after]);
-      return true;
-    } catch { return false; }
-  };
-  const advancedBase = (before, after) => {
-    try {
-      return run(root, 'git', ['merge-base', pr.base.sha, after])
-        !== run(root, 'git', ['merge-base', pr.base.sha, before]);
-    } catch { return true; }
-  };
+  const { prior, uncertain: historyUncertain } = pr?.draft === true && !base && !head
+    ? await readDraftHistory({ pr, repository, run: runId, token: process.env.CI_HISTORY_TOKEN, api: process.env.GITHUB_API_URL }, event)
+    : { uncertain: false };
+  let uncertain = historyUncertain;
+  const { ancestor, advancedBase } = comparisonAncestry(root, pr?.base?.sha);
   const selection = base || head ? { mode: 'whole PR', why: 'explicit comparison' }
     : chooseMode(process.env.GITHUB_EVENT_NAME, event, prior, ancestor, attempt, advancedBase);
   const incremental = selection.mode === 'incremental';
   const scope = selection.mode === 'full' ? classify(null, new Map()) : classifyCheckout(root,
     base ?? (incremental ? event.before : pr?.base?.sha), head ?? pr?.head?.sha, root, { incremental, validate, core });
-  const plan = carryJobs(planJobs(scope, validate, core, {
+  const selected = planJobs(scope, validate, core, {
     browser: process.env.BROWSER_REQUESTED === 'true',
     tls: process.env.TLS_REQUESTED === 'true',
-  }), prior, uncertain);
+  });
+  const isDraftRun = pr?.draft === true && !base && !head;
+  let fingerprints;
+  if (isDraftRun) {
+    try {
+      const [commit, parentBase, parentHead] = run(root, 'git', ['rev-list', '--parents', '-n', '1', 'HEAD']).trim().split(' ');
+      if (commit !== process.env.GITHUB_SHA || parentBase !== pr.base.sha || parentHead !== pr.head.sha) throw Error('Unexpected checkout');
+      fingerprints = fingerprintJobs(root, pr.base.sha, selected);
+    } catch {
+      console.error('Merge-tree fingerprints unavailable, running every job.');
+      uncertain = true;
+    }
+  }
+  const reuse = selection.mode === 'incremental' && !uncertain && !scope.full;
+  const plan = carryJobs(selected, reuse ? prior : undefined, isDraftRun && !reuse || uncertain, fingerprints);
   Object.assign(plan, selection);
-  if (pr && !base && !head) plan.checkpoint = { repository, pr: pr.number, run: runId, attempt, base: pr.base.sha, branch: pr.base.ref, head: pr.head.sha };
+  if (isDraftRun) plan.checkpoint = { repository, pr: pr.number, run: runId, attempt, base: pr.base.sha, branch: pr.base.ref, head: pr.head.sha };
   const result = JSON.stringify(plan);
   if (plan.checkpoint) {
     const selected = jobCheckpoint({ detect: { result: 'success', outputs: { plan: result } } });
@@ -266,9 +289,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       '## CI selection', '',
       `- Mode: **${selection.mode}** (${selection.why})`,
       `- Scope: ${scope.full ? 'full suite; ' : ''}${reason}`,
+      `- Reused matching job proofs: ${Object.keys(plan.reused ?? {}).length}`,
       `- Changed areas: ${Object.keys(scope.areas).filter(area => scope.areas[area]).join(', ') || 'none'}`,
       `- Workflow or coverage jobs: ${plan.jobs?.join(', ') || 'none'}`,
-      `- Selected: detect, ${selected.join(', ')}, ci-required`,
+      `- Selected: detect, ${selected.join(', ')}, ${isDraftRun ? 'ci-draft' : 'ci-required'}`,
       `- Carried forward: ${plan.carried.join(', ') || 'none'}${uncertain ? ' (history could not establish prior results)' : ''}`, '',
     ].join('\n'));
   }

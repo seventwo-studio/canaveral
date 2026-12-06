@@ -144,7 +144,7 @@ test('Cargo.lock updates reach Rust roots and leave other job families alone', (
       { id: name, dependencies: [] },
     ] },
   });
-  assert.deepEqual([...lockAreas(new Set([packageKey('old', '1')]), graph('added'), graph('old'))].sort(), ['foundation', 'rust']);
+  assert.deepEqual([...lockAreas(new Set([packageKey('old', '1')]), graph('added'), graph('old'))].sort(), ['foundation', 'rust', 'typescript']);
 });
 
 test('membership-only edits are distinct from Cargo profile edits', () => {

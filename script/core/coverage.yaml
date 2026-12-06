@@ -576,6 +576,11 @@ coverage:
         tests:
           - ci-scoping::Cargo selection follows transitive, target-specific and development dependencies
           - ci-scoping::unknown input
+          - ci-scoping::input discovery requires explicit sharing for Rust, script, workflow and fixture reads
+          - ci-scoping::Git comparisons use the merge base and retain both sides of a rename
+          - ci-scoping::Git planner follows document readers, changed coverage rows and action pins
+          - ci-scoping::Git planner reads both lock and member graphs and widens on graph errors
+          - ci-scoping::Git planner runs locked all-feature Cargo metadata
           - ci-scoping::an unscoped job in a merging core branch always runs
           - coverage-checker::a registered area flag is a sanctioned hosted job condition
           - coverage-checker::scoped jobs must have at least one known area
@@ -598,6 +603,8 @@ coverage:
           - ci-scoping::unexpected nested skip
           - ci-scoping::missing proof
           - ci-scoping::missing coverage proof
+          - ci-scoping::checked-in validation separates draft feedback and cannot skip the required gate
+          - ci-scoping::the actual full gate ignores an undersized planner output and rejects skips
           - coverage-checker::a sibling job outside coverage must still be accounted for
           - coverage-checker::repository workflows use full action pins and valid reusable calls
           - coverage-checker::action pins reject a truncated SHA before GitHub loads the workflow
@@ -608,6 +615,9 @@ coverage:
       - job: validate
         tests:
           - ci-scoping::ordinary draft push
+          - ci-scoping::draft gate requires a separate fingerprint proof for each skipped core job
+          - ci-scoping::unavailable Actions history and capped inventories are cache misses
+          - ci-scoping::Git ancestry and merge-tree proofs reject rewrites, base advances and changed inputs
           - ci-scoping::a base-only merge with an unchanged base SHA uses whole PR scope
           - ci-scoping::draft becomes ready
           - coverage-checker::default pull request events omit required review and retarget runs

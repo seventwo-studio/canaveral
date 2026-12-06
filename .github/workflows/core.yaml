@@ -5,7 +5,7 @@ on:
       jobs:
         description: Job flags selected by change detection
         type: string
-        required: true
+        default: ''
     outputs:
       results:
         description: Results for all core jobs, including skipped jobs
@@ -16,7 +16,7 @@ env:
   CARGO_BUILD_JOBS: '2'
 jobs:
   foundation:
-    if: fromJSON(inputs.jobs)['foundation'] == true
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['foundation'] == true
     name: Foundation (${{ matrix.os }})
     permissions:
       contents: read
@@ -66,7 +66,7 @@ jobs:
           echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
       - run: cargo deny --locked check advisories licenses
   linux-capabilities:
-    if: fromJSON(inputs.jobs)['linux-capabilities'] == true
+    if: inputs.jobs == '' || fromJSON(inputs.jobs)['linux-capabilities'] == true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
