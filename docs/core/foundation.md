@@ -66,6 +66,19 @@ The same stored version supplies the ETag and watch metadata. It advances
 only when a visible field changes. Redeeming or replacing an invitation,
 editing a member role or changing a project key does not advance it.
 
+Organisation and project member rows include a read-only `displayName` from
+the linked account. Pending organisation seats return null. The name is
+resolved when producing the snapshot, mutation result or watch upsert. A
+receipt replays its captured result. Member writes never accept a name.
+An account rename appends member and grant upserts in the same commit using
+their normal scopes and visibility. It advances the affected member versions
+so clients can order rename events against list snapshots with the existing
+version rule. Use the upsert's version for the next conditional edit. The
+organisation metadata version and watch access revisions stay the same.
+One rename can refresh up to 4,096 member rows, the retained change count.
+The store scans projects in pages within the account's organisations and
+rejects a larger fan-out atomically with 409 `membership_fanout_exceeded`.
+
 GET /projects/{projectId}/grant-candidates requires an `organisationId` query
 parameter because project IDs are scoped to their organisation. A project
 owner or organisation owner can page through active organisation memberships.
@@ -171,6 +184,12 @@ deletion removes that ownership grant in the same transaction. An active last
 organisation owner cannot be removed or demoted while the replacement is still
 pending. Organisations are disabled through PATCH. Tombstones reserve deleted
 resource IDs within their parent scope.
+
+When reissuing setup for a pending seat, the issuer can supply an optional
+`note` label. The setup audit keeps it with that issuance and exposes it
+only to callers who can read the audit. It follows `Name` validation and
+rejects Canaveral credential prefixes. Omit the label or send null to leave
+the audit item without a note.
 
 The API isolates organisations from each other and from the operator role.
 Someone with root on the node can access its state and bypass that isolation.

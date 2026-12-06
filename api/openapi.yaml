@@ -1291,6 +1291,7 @@ paths:
       operationId: editMe
       x-domain-binding: "Mutation::EditMe"
       summary: Change the signed-in display name
+      description: An actual rename refreshes all the account's member rows atomically. If more than 4,096 rows would change, returns membership_fanout_exceeded.
       x-authorization:
         - action: edit_me
           actors:
@@ -1731,7 +1732,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, parent_not_empty, last_owner]
+                    enum: [operation_conflict, already_exists, parent_not_empty, membership_fanout_exceeded, last_owner]
     Problem410:
       description: Cursor expired
       content:
@@ -1884,6 +1885,7 @@ components:
         - operation_conflict
         - already_exists
         - parent_not_empty
+        - membership_fanout_exceeded
         - last_owner
         - cursor_expired
         - version_conflict
@@ -2105,6 +2107,7 @@ components:
         - version
         - organisationId
         - accountId
+        - displayName
         - role
       properties:
         id: {$ref: '#/components/schemas/Id'}
@@ -2114,6 +2117,12 @@ components:
         accountId:
           anyOf:
             - {$ref: '#/components/schemas/Id'}
+            - type: "null"
+        displayName:
+          description: The account's display name, or null for a pending seat.
+          readOnly: true
+          anyOf:
+            - {$ref: '#/components/schemas/Name'}
             - type: "null"
         role: {$ref: '#/components/schemas/OrganisationRole'}
     Project:
@@ -2141,6 +2150,7 @@ components:
         - version
         - project
         - organisationMemberId
+        - displayName
         - role
       properties:
         id: {$ref: '#/components/schemas/Id'}
@@ -2148,6 +2158,10 @@ components:
         version: {$ref: '#/components/schemas/Version'}
         project: {$ref: '#/components/schemas/ProjectScope'}
         organisationMemberId: {$ref: '#/components/schemas/Id'}
+        displayName:
+          $ref: '#/components/schemas/Name'
+          readOnly: true
+          description: The linked account's display name.
         role: {$ref: '#/components/schemas/ProjectRole'}
     ProjectKey:
       type: object
@@ -2199,6 +2213,10 @@ components:
           anyOf:
             - {$ref: '#/components/schemas/Timestamp'}
             - type: "null"
+        note:
+          $ref: '#/components/schemas/Name'
+          readOnly: true
+          description: The issuer's label, when supplied at issuance.
     Me:
       type: object
       additionalProperties: false
@@ -2359,6 +2377,11 @@ components:
         memberId: {$ref: '#/components/schemas/Id'}
         token: {$ref: '#/components/schemas/SetupToken'}
         expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        note:
+          description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
+          anyOf:
+            - {$ref: '#/components/schemas/Name'}
+            - type: "null"
     AccountPatch:
       type: object
       additionalProperties: false

@@ -870,7 +870,10 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             ids.insert("organisationMemberId", id(901));
             Some(json!({"role": "member", "setup": setup()}))
         }
-        "editOrganisationMember" => Some(json!({"role": "member"})),
+        "getOrganisationMember" | "editOrganisationMember" => {
+            ids.insert("organisationMemberId", id(6));
+            (operation == "editOrganisationMember").then(|| json!({"role": "member"}))
+        }
         "issueSetupCredential" => {
             ids.insert(
                 "setupId",
@@ -1153,6 +1156,33 @@ async fn tenant_matrix() {
                         policy["scope"],
                         reply.status
                     );
+                } else {
+                    match name {
+                        "getOrganisationMember"
+                        | "editOrganisationMember"
+                        | "getProjectMember"
+                        | "createProjectMember"
+                        | "editProjectMember" => {
+                            assert_eq!(reply.json()["displayName"], "Test account");
+                        }
+                        "createOrganisationMember" => {
+                            assert_eq!(reply.json()["displayName"], Value::Null);
+                        }
+                        "listOrganisationMembers" | "listProjectMembers" => {
+                            let body = reply.json();
+                            let items = body["items"].as_array().unwrap();
+                            assert!(!items.is_empty());
+                            for item in items {
+                                if name == "listOrganisationMembers" && item["accountId"].is_null()
+                                {
+                                    assert_eq!(item["displayName"], Value::Null);
+                                } else {
+                                    assert_eq!(item["displayName"], "Test account");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if reply.status == 404 && case.path.contains(&format!("/organisations/{}", f.org)) {
                     let missing = case.path.replace(
@@ -1183,6 +1213,157 @@ async fn tenant_matrix() {
         .send(Method::GET, &foreign, auth, None, None)
         .await
         .identical_missing(&server.send(Method::GET, &missing, auth, None, None).await);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn member_rename_and_invitation_note_follow_watch_visibility() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let org_owner = f.auth("organisation_owner");
+    let project_owner = f.auth("project_owner");
+    let mut org_watch = server
+        .watch(&watch_path("organisation", &f), org_owner)
+        .await;
+    let mut project_watch = server
+        .watch(&watch_path("project", &f), project_owner)
+        .await;
+    let mut viewer_watch = server
+        .watch(&watch_path("project", &f), f.auth("viewer"))
+        .await;
+    for watch in [&mut org_watch, &mut project_watch, &mut viewer_watch] {
+        assert_eq!(frame(watch).await["type"], "checkpoint");
+    }
+
+    let name = "Renamed member";
+    server
+        .send(
+            Method::PATCH,
+            "/me",
+            f.auth("member"),
+            Some(json!({"displayName": name})),
+            Some(1),
+        )
+        .await
+        .assert_status(200);
+    for (watch, kind, member, version) in [
+        (&mut org_watch, "organisation_member", id(3), 3),
+        (&mut project_watch, "project_member", id(53), 2),
+    ] {
+        let event = frame(watch).await;
+        assert_eq!(event["type"], "upsert");
+        assert_eq!(event["subject"]["kind"], kind);
+        assert_eq!(event["subject"]["id"], member.to_string());
+        assert_eq!(event["resource"]["displayName"], name);
+        assert_eq!(event["resourceVersion"], version);
+    }
+    // A public-to-the-project update provides a barrier for the viewer stream.
+    server
+        .send(
+            Method::PATCH,
+            &f.project_path(),
+            org_owner,
+            Some(json!({"name": "Project update"})),
+            Some(1),
+        )
+        .await
+        .assert_status(200);
+    assert_eq!(frame(&mut viewer_watch).await["subject"]["kind"], "project");
+    assert_eq!(frame(&mut org_watch).await["subject"]["kind"], "project");
+    let grant = format!("{}/members/{}", f.project_path(), id(53));
+    server
+        .send(
+            Method::PATCH,
+            &grant,
+            project_owner,
+            Some(json!({"role": "member"})),
+            Some(1),
+        )
+        .await
+        .code(ErrorCode::VersionConflict);
+    assert_eq!(
+        server
+            .send(
+                Method::PATCH,
+                &grant,
+                project_owner,
+                Some(json!({"role": "member"})),
+                Some(2)
+            )
+            .await
+            .json()["displayName"],
+        name
+    );
+    server
+        .send(
+            Method::PATCH,
+            &grant,
+            project_owner,
+            Some(json!({"role": "member", "displayName": name})),
+            Some(3),
+        )
+        .await
+        .code(ErrorCode::InvalidRequest);
+
+    let audit = format!("/organisations/{}/setup-credentials", f.org);
+    let invitation = format!("{audit}/{}", id(904));
+    let mut input = json!({
+        "memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800,
+    });
+    for bad_note in [" ", CredentialKind::Session.prefix()] {
+        input["note"] = json!(bad_note);
+        server
+            .send(
+                Method::PUT,
+                &invitation,
+                org_owner,
+                Some(input.clone()),
+                None,
+            )
+            .await
+            .code(ErrorCode::InvalidRequest);
+    }
+    input["note"] = json!("For a new member");
+    let operation = Uuid::new_v4();
+    server
+        .send_id(
+            Method::PUT,
+            &invitation,
+            org_owner,
+            Some(input.clone()),
+            None,
+            operation,
+        )
+        .await
+        .assert_status(204);
+    input["note"] = json!("Different label");
+    server
+        .send_id(
+            Method::PUT,
+            &invitation,
+            org_owner,
+            Some(input),
+            None,
+            operation,
+        )
+        .await
+        .code(ErrorCode::OperationConflict);
+    let event = frame(&mut org_watch).await;
+    assert_eq!(event["subject"]["kind"], "setup_audit");
+    assert_eq!(event["resource"]["note"], "For a new member");
+    let page = server
+        .send(Method::GET, &audit, org_owner, None, None)
+        .await
+        .json();
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.last().unwrap()["note"], "For a new member");
+    assert!(items.first().unwrap().get("note").is_none());
+    for actor in ["operator", "project_owner", "foreign_organisation_owner"] {
+        let response = server
+            .send(Method::GET, &audit, f.auth(actor), None, None)
+            .await;
+        assert!(matches!(response.status, 403 | 404));
+    }
     server.stop().await;
 }
 

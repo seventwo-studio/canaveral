@@ -56,7 +56,8 @@ input!(OrgMemberPut {
 input!(SetupPut {
     member_id: Uuid,
     token: String,
-    expires_at: u64
+    expires_at: u64,
+    note: Option<String>
 });
 input!(ProjectPut {
     name: String,
@@ -221,7 +222,11 @@ pub(super) async fn mutation(
                 member_id,
                 token,
                 expires_at,
+                note,
             } = body(request).await?;
+            if let Some(note) = note.as_deref() {
+                validate_setup_note(note)?;
+            }
             let setup = Grant {
                 id: required(ids.setup_id)?,
                 token,
@@ -232,6 +237,7 @@ pub(super) async fn mutation(
                 organisation_id: ids.organisation()?,
                 member_id,
                 setup,
+                note,
             }
         }
         (Project, &Method::PUT) => {
