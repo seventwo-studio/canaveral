@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, replicationCapabilities, rustMembers, swiftTestNames } from './check-coverage.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -114,6 +118,68 @@ test('test command removed from the workflow fails', () => {
   assert.throws(() => checkRegistry(data), /A test command is absent or conditional/);
 });
 
+const leaseChecks = [
+  'lease-model::full/PinInduction/none/pass',
+  'lease-model::mutations/PinInduction/volatile-pin/Retention',
+  'lease-model::witnesses/TargetPin/none/NoUnrelatedCarry/NoUnrelatedCarry',
+];
+
+function leaseFixture() {
+  const data = fixture();
+  const target = 'core/lease-protocol-model';
+  const commands = ['full', 'mutations', 'witnesses'].map(mode => `models/lease/check.sh ${mode}`);
+  data.inventories[target] = { commands, tests: parseLeaseInventory(leaseChecks.join('\n')) };
+  data.core.jobs['lease-protocol-model'] = { steps: commands.map(run => ({ run })) };
+  data.map.coverage.push({
+    capabilities: ['feature:lease-fixture'],
+    checks: [{ job: target, tests: leaseChecks }],
+  });
+  return data;
+}
+
+test('lease inventory rejects a missing suite or duplicate check', () => {
+  assert.throws(() => parseLeaseInventory(leaseChecks.slice(0, 2).join('\n')), /incomplete lease inventory/);
+  assert.throws(() => parseLeaseInventory([...leaseChecks, leaseChecks[0]].join('\n')), /Duplicate/);
+});
+
+test('lease inventory rejects a missing configuration before starting TLC', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-inventory-'));
+  try {
+    const runner = join(directory, 'check.sh');
+    copyFileSync(new URL('../../models/lease/check.sh', import.meta.url), runner);
+    const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /^Missing TLC configuration or module: \w+\.cfg \/ \w+\.tla\n$/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('removing a mapped lease mutation fails coverage', () => {
+  const data = leaseFixture();
+  data.inventories['core/lease-protocol-model'].tests.delete(leaseChecks[1]);
+  assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
+});
+
+test('a hosted lease check without a capability mapping fails coverage', () => {
+  const data = leaseFixture();
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.map.coverage.at(-1).checks[0].tests = leaseChecks.slice(0, 2);
+  assert.throws(() => checkRegistry(data), /Missing coverage mapping .*NoUnrelatedCarry/);
+});
+
+test('an uncovered capability requires a reason and cannot also be covered', () => {
+  const data = fixture();
+  const covered = data.map.coverage.pop();
+  data.map.uncovered = [{ capability: 'api:list', package: 'lease', reason: 'Requires a native host' }];
+  assert.doesNotThrow(() => checkRegistry(data));
+  data.map.uncovered[0].reason = ' ';
+  assert.throws(() => checkRegistry(data), /needs a package and reason/);
+  data.map.uncovered[0].reason = 'Requires a native host';
+  data.map.coverage.push(covered);
+  assert.throws(() => checkRegistry(data), /Duplicate capability api:list/);
+});
+
 test('undeclared skipped test fails', () => {
   const declared = { quarantine: [], extended: [] };
   assert.throws(() => checkSkippedTests(declared, new Set(['http::hidden_skip']), '2026-12-01'),
@@ -157,4 +223,31 @@ test('platform inventory must run in its job and rejects missing tests there', (
 test('platform test inventory honors the selected Swift target and filter', () => {
   const output = 'Canaveral.DriverTests/boots\nCanaveral.DriverTests/ignores\nOther.DriverTests/boots';
   assert.deepEqual(swiftTestNames(output, 'Canaveral', 'boots$'), ['Canaveral::DriverTests.boots']);
+});
+test('supervisor registration derives the Rust surface and requires mapped proofs', async () => {
+  const { derive } = await import('./supervisor.coverage.mjs');
+  const sources = {};
+  derive((kind, names) => {
+    sources[kind] = names.map(name => `${kind}:${name}`);
+  }, rustMembers);
+  assert.ok(sources['supervisor-command'].includes('supervisor-command:Arm'));
+  assert.ok(sources['supervisor-outcome'].includes('supervisor-outcome:DriverTimedOut'));
+  assert.ok(sources['supervisor-record-error'].includes('supervisor-record-error:UnsupportedVersion'));
+  assert.ok(sources.trait.includes('trait:SupervisorStore.load'));
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+test('Swift inventory selects the workflow filter within the registered target', () => {
+  const inventory = [
+    'CanaveralVMHelperTests.ProtocolTests/testWire',
+    'CanaveralVMHelperTests.WatchdogProcessTests/testProcess',
+    'CanaveralVMHelperTests.UnselectedTests/testAbsent',
+    'OtherTarget.ProtocolTests/testOtherTarget',
+    'warning: SwiftPM diagnostic',
+  ].join('\n');
+  assert.deepEqual(swiftTestNames(inventory, 'CanaveralVMHelperTests', 'ProtocolTests|WatchdogProcessTests'), [
+    'CanaveralVMHelperTests::ProtocolTests.testWire',
+    'CanaveralVMHelperTests::WatchdogProcessTests.testProcess',
+  ]);
 });
