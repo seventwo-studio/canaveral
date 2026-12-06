@@ -2471,6 +2471,17 @@ components:
                 jointRevision:
                   anyOf: [{$ref: "#/components/schemas/ControlLogPosition"}, {type: "null"}]
                 checkpointRequired: {$ref: "#/components/schemas/ControlLogPosition"}
+                archiveFailure:
+                  description: The answering node's latest failed archive attempt for this position.
+                  type: object
+                  additionalProperties: false
+                  required: [position, reason, missingSigners]
+                  properties:
+                    position: {$ref: "#/components/schemas/ControlLogPosition"}
+                    reason: {type: string}
+                    missingSigners:
+                      type: object
+                      additionalProperties: {type: string}
                 kind: {enum: [add_learner, remove_learner, transition_voters, update_endpoints, retire_leaf_pin]}
                 nodes:
                   type: array
@@ -2888,6 +2899,7 @@ components:
           maximum: 599
         code: {$ref: '#/components/schemas/ErrorCode'}
         field: {type: string, description: JSON Pointer to the invalid field when supplied.}
+        detail: {type: string, description: Operator diagnostics for a control membership request.}
     ProjectScope:
       type: object
       additionalProperties: false
