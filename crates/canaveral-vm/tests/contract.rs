@@ -46,6 +46,79 @@ fn future_wire_values_stay_unknown() {
 }
 
 #[test]
+fn apple_protocol_v1_frames() {
+    use canaveral_vm::apple_protocol::{self, Frame, Message, Reply, Request, MAX_FRAME};
+    let cases: Value = serde_json::from_str(include_str!("apple-protocol-v1.json")).unwrap();
+    fn verify<T: Message + Serialize>(
+        cases: &Value,
+        kinds: &[&str],
+        kind: impl Fn(&T) -> &'static str,
+    ) {
+        let mut missing: std::collections::BTreeSet<_> = kinds.iter().copied().collect();
+        for case in cases.as_array().unwrap() {
+            let frame: Frame<T> = serde_json::from_value(case.clone()).unwrap();
+            let tag = kind(&frame.message);
+            assert_eq!(case["message"]["kind"], tag);
+            assert!(
+                missing.remove(tag),
+                "duplicate or unexpected fixture: {tag}"
+            );
+            let mut wire = Vec::new();
+            apple_protocol::write(&mut wire, &frame).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize,
+                wire.len() - 4
+            );
+            let restored = apple_protocol::read::<_, T>(&wire[..]).unwrap();
+            assert_eq!(serde_json::to_value(restored).unwrap(), *case);
+        }
+        assert!(missing.is_empty(), "missing fixtures: {missing:?}");
+    }
+    macro_rules! verify_variants {
+        ($kind:ty, $group:literal, { $($pattern:pat => $tag:literal),+ $(,)? }) => {
+            verify::<$kind>(&cases[$group], &[$($tag),+], |value| match value {
+                $($pattern => $tag),+
+            })
+        }
+    }
+    verify_variants!(Request, "requests", {
+            Request::Hello { .. } => "hello",
+            Request::Attach { .. } => "attach",
+            Request::Configure { .. } => "configure",
+            Request::Arm { .. } => "arm",
+            Request::Start { .. } => "start",
+            Request::Pause { .. } => "pause",
+            Request::Resume { .. } => "resume",
+            Request::Stop { .. } => "stop",
+            Request::Observe { .. } => "observe",
+            Request::Unknown => "unknown",
+    });
+    verify_variants!(Reply, "replies", {
+            Reply::Hello { .. } => "hello",
+            Reply::Ack => "ack",
+            Reply::Observed(_) => "observed",
+            Reply::Stopped { .. } => "stopped",
+            Reply::Error(_) => "error",
+            Reply::Unknown => "unknown",
+    });
+    let unknown = json!({"id":22,"message":{"kind":"future","body":{"proof":"stopped"}}});
+    assert_eq!(
+        serde_json::from_value::<Frame<Request>>(unknown.clone())
+            .unwrap()
+            .message,
+        Request::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<Frame<Reply>>(unknown)
+            .unwrap()
+            .message,
+        Reply::Unknown
+    );
+    let oversize = ((MAX_FRAME + 1) as u32).to_be_bytes();
+    assert!(apple_protocol::read::<_, Request>(&oversize[..]).is_err());
+}
+
+#[test]
 fn complete_wire_vocabulary_roundtrips() {
     fn check<T: DeserializeOwned + Serialize>(golden: &Value, key: &str) {
         for value in golden[key].as_array().unwrap() {

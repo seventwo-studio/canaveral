@@ -767,9 +767,133 @@ coverage:
           - canaveral_vm::qemu::args::tests::kernel_kvm_arguments
           - canaveral_vm::qemu::args::tests::firmware_tcg_arguments
           - canaveral_vm::qemu::args::tests::rejects_options_and_artifact_collisions
+  - capabilities:
+      - apple-message:Request.Hello
+      - apple-message:Request.Attach
+      - apple-message:Request.Configure
+      - apple-message:Request.Arm
+      - apple-message:Request.Start
+      - apple-message:Request.Pause
+      - apple-message:Request.Resume
+      - apple-message:Request.Stop
+      - apple-message:Request.Observe
+      - apple-message:Request.Unknown
+      - apple-message:Reply.Hello
+      - apple-message:Reply.Ack
+      - apple-message:Reply.Observed
+      - apple-message:Reply.Stopped
+      - apple-message:Reply.Error
+      - apple-message:Reply.Unknown
+    checks:
+      - job: core/vm-driver
+        tests: [contract::apple_protocol_v1_frames]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testSharedWireFixtures
+          - CanaveralVMHelperTests::ProtocolTests.testFutureRequestAndSpecAreUnknownWithoutClosingTheChannel
+  - capabilities:
+      - apple-state:configured
+      - apple-state:running
+      - apple-state:paused
+      - apple-state:stopping
+      - apple-state:stopped
+      - apple-state:unknown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testParentDeathReportsOnlyProvedStop
+          - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
+          - CanaveralVMHelperTests::SupervisorTests.testUnknownGuestStateDoesNotProveStop
+  - capabilities:
+      - apple-refusal:staleEpoch
+      - apple-refusal:expired
+      - apple-refusal:unarmed
+      - apple-refusal:transition
+      - apple-refusal:unproven
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testStartsOnlyAfterArmingAndRejectsLowerEpoch
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+          - CanaveralVMHelperTests::SupervisorTests.testRefusesConcurrentTransitionAndUnprovedPause
+  - capabilities:
+      - feature:vm-apple-driver-lifecycle
+      - feature:vm-apple-driver-refusals
+      - feature:vm-apple-helper-exit-uncertainty
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::apple_driver_conforms
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::faults_cannot_confirm_a_running_or_stale_guest_stopped
+          - apple_driver::helper_exit_cannot_authorize_stop_acknowledgement_or_destroy
+  - capabilities:
+      - feature:vm-apple-instance-locks
+    checks:
+      - job: core/vm-driver
+        tests:
+          - apple_driver::configuring_one_instance_does_not_block_observe_or_stop_of_another
+          - apple_driver::destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance
+          - apple_driver::held_instance_lock_reports_uncertainty
+          - canaveral_vm::apple::tests::unknown_handles_do_not_allocate_locks_or_session_entries
+  - capabilities:
+      - feature:vm-apple-recovered-helper-identity
+      - feature:vm-apple-native-descriptor-cleanup
+    checks:
+      - job: core/apple-helper
+        tests:
+          - apple_native::native_recovery_and_descriptor_cleanup
+          - canaveral_vm::apple::native::tests::recovered_termination_does_not_signal_a_reused_pid
+  - capabilities:
+      - feature:vm-apple-independent-deadline
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testIndependentDeadlineAndParentFallbackWhileActorIsBlocked
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealHardExitWithBlockedActor
+  - capabilities:
+      - feature:vm-apple-parent-loss
+    checks:
+      - job: core/vm-driver
+        tests: [apple_driver::parent_loss_recovery_follows_the_helpers_proof]
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
+          - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesBlockedActorWatchdog
+  - capabilities:
+      - feature:vm-apple-sleep-wake
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testSleepAcknowledgementWaitsForPause
+          - CanaveralVMHelperTests::SupervisorTests.testUnacknowledgedWakeFencesRunningGuest
+          - CanaveralVMHelperTests::SupervisorTests.testWakeDuringPausePreventsResumeAndStopsAfterPauseCompletes
+          - CanaveralVMHelperTests::SupervisorTests.testWakeStaysPausedAndExpiredWakeStops
+  - capabilities:
+      - feature:vm-apple-attach-tickets-fifos
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testAttachTicketCanOnlyBeUsedOnce
+          - CanaveralVMHelperTests::ProtocolTests.testGarbledFIFOFrameCanBeFollowedByANewFrameAndReplacedFIFOIsRejected
+  - capabilities:
+      - feature:vm-apple-overlay-identity
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::ProtocolTests.testExistingOverlayRejectsReplacement]
+  - capabilities:
+      - feature:vm-apple-agent-relay
+    checks:
+      - job: core/apple-helper
+        tests: [CanaveralVMHelperTests::SupervisorTests.testRelaySwitchesAnInheritedNonblockingSocket]
 
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs
   - capability: vm-native-firmware-tap-cgroup
     reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
+  - capability: vm-apple-native-boot-and-guest-relay
+    reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: vm-apple-native-fencing-sleep-and-failover
+    reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial

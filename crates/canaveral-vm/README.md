@@ -97,3 +97,73 @@ cargo build --locked -p canaveral-vm --example qemu-helper
 CNV_QEMU_HELPER="$PWD/target/debug/examples/qemu-helper" \
   cargo test --locked -p canaveral-vm --test native real_qemu_kvm_boot -- --ignored
 ```
+
+## Apple helper protocol
+
+The initial control channel uses inherited stdin and stdout. Each direction
+sends a four-byte unsigned big-endian JSON byte count followed by exactly
+that many UTF-8 bytes. The cap is 1 MiB. A frame is `{id, message}`, and
+messages use `{kind, body}` with the body omitted for unit variants. Responses
+echo the request ID. Exchange `hello {versions}` and `hello {version}` to
+negotiate version 1. Unknown messages, malformed frames, wrong generations,
+and unsupported versions cannot establish stop. See the protocol fixture
+for wire examples.
+
+| Request | Body | Reply |
+| --- | --- | --- |
+| `hello` | `versions` | `hello` with `version` |
+| `attach` | `run`, `ticket`, `parent_pid` | `ack` |
+| `configure` | `run`, `spec`, `supervised` | `ack` |
+| `arm` | `run`, `instant`, `epoch` | `ack` |
+| `start`, `pause`, `resume` | `run` | `ack` |
+| `observe` | `run` | `observed` carrying `Observation` |
+| `stop` | `run` | `stopped` with generation and `StopOutcome` |
+
+Any request can receive `error` carrying `DriverError`. The control channel
+has no listening socket. An optional parent-loss grace of up to five seconds
+allows a successor to attach over two 0600 named pipes in the 0700 instance
+directory. The helper pauses before accepting the generation-bound ticket.
+It rotates the ticket before acknowledging each attachment, checks both
+FIFO device and inode identities when opening and using them, and detaches
+after a malformed frame. A successor can retry within the grace period.
+The helper watches the successor for exit. Resuming requires an explicit
+request and the existing deadline remains effective throughout. Grace
+defaults to zero.
+
+The service UID and root are trusted. A same-UID process can read the fresh
+ticket, write or interleave frames, pass another process's PID, and tamper
+with private state. A multi-tenant Mac requires a socket that authenticates
+the peer's audit token and code signature or a dedicated service UID.
+
+The helper polls the continuous clock off the VM actor every 5 ms. It requests
+a framework stop at expiry and calls `_exit` if still alive one second after
+the deadline. The poll and one-second margin depend on host scheduling.
+The native trial measures the resulting latency. It watches parent exit off
+the actor, with a one-second fallback for stop or a verified pause before
+reconnect grace. The helper acknowledges IOKit sleep after a verified pause or stop. On wake it fences
+an expired guest or one whose sleep was never acknowledged. Resuming a
+guest after an acknowledged sleep requires an explicit request.
+
+The Virtualization framework's XPC service runs outside the helper
+process. Even a reaped helper leaves the guest and its disk writer
+indeterminate. The driver reports `OutcomeUnknown` in that case, and the
+supervisor must withhold failover and storage reuse. Recovery checks the
+helper PID and process start time again immediately before signalling a
+reattached helper. Darwin's PID-based signal leaves a scheduling window
+between the identity check and the signal. Positive stop evidence is
+a generation-matched framework stop or a recorded prior host boot. A
+missing rendezvous record provides no boot evidence. A legacy stopped
+state without corroboration may have come from acknowledging helper exit.
+Native qualification must establish service lifetime and stop latency before
+failover.
+
+Off the VM actor, the helper hashes an APFS clone of the base descriptor or the bytes
+it copies from that descriptor when cloning is unavailable. It never uses the
+original base pathname as the framework's disk. The framework's regular-file
+attachment accepts a URL. The helper holds the writable image descriptor,
+checks the named image's inode at attachment and before first start, and
+requires an existing overlay to match the recorded device, inode, size
+and base digest. Guest writes change the overlay contents. The same UID
+or root could swap a pathname to a different file for the framework's URL
+open and swap it back before the next check. That race is inside the
+trusted UID boundary.
