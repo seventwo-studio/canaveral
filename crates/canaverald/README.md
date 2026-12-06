@@ -255,14 +255,21 @@ Set the renewal window below the configured lifetime for normal operation.
 Keep clocks synchronised within 60 seconds. A certificate outside its
 validity interval produces a clock-synchronisation diagnostic.
 
-The listener permits up to 32 simultaneous TLS handshakes with a two-second
-deadline, followed by up to six seconds for a 16 KiB request and 128 KiB
+The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
+/24 or IPv6 /64, with a two-second deadline. It then allows up to six
+seconds for a 16 KiB request and 128 KiB
 reply. The post-handshake pools allow 16 visitors and 512 authenticated
 members. Join requests have a per-minute budget of 30 per IPv4 /24 or
-IPv6 /64 and 512 across all sources. Reports and valid re-anchoring
+IPv6 /64 and 512 across all sources. Before verifying a re-anchoring proof,
+the listener applies a separate budget of 64 per prefix and 256 across all
+sources per second. An available budget can admit 512 members from one
+prefix in eight windows, within the shortest renewal window of 15 seconds.
+Invalid proofs spend only that visitor budget. Reports and valid re-anchoring
 requests share a separate budget of eight per node per five seconds.
-The inventory interval is 15 seconds. A flood can still exhaust the
-shared TCP backlog or handshake bandwidth before authentication.
+The inventory interval is 15 seconds. One busy prefix can still delay
+members at that prefix. Distributed traffic can fill the global handshake
+pool, and a network-level flood can fill the shared TCP accept backlog
+before the daemon can apply its limits.
 Enrolment bind, accept and local CA failures are retried independently
 of the tenant API.
 
@@ -290,10 +297,19 @@ The member persists the committed change-stream cursor as its trust revision.
 It rejects older revisions, conflicting bundles at the same revision, and
 updates without any overlap with its existing pins. It uses committed
 control endpoints when advertised and keeps its existing endpoints otherwise.
-A compromised former control can still claim a high revision and invent
-a bundle with one overlapping CA. Replication must provide quorum-backed
-proof of the trust view before members can rely on these updates against
-a compromised signer. Store replication, workload recovery, setting
+A former control that retains its key can still claim a higher revision
+and retain itself as the overlapping CA. The replication wiring package
+must attach a verifiable proof to each trust update. The proof must bind
+the installation, committed log position, control membership, and exact
+trust bundle and endpoints. The member must verify the commit and any
+membership transition from the authorities and membership it already
+trusts, using a quorum of control signatures or equivalent verifiable
+evidence from replicated state. On a fork, the member must retain its
+current bundle and endpoints, report the conflicting update, and stay
+fenced from the forged side. The regression test
+`former_control_can_forge_a_higher_revision_until_quorum_proofs_exist`
+records today's behaviour and must be turned around in that package.
+Store replication, workload recovery, setting
 up WireGuard, and the proof-authorized TLS key replacement exchange are
 separate. The domain supports deliberate replacement of the enrolled TLS
 key independently from ordinary renewal.

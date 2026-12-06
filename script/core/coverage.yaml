@@ -736,11 +736,20 @@ coverage:
   - capabilities:
       - feature:enrolment-join-admission
       - feature:enrolment-member-admission
+      - feature:enrolment-reanchor-admission
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::tests::enrolment_admission_limits_prefixes_and_total
           - canaverald-bin::node_enrolment::control::tests::member_budgets_are_independent_of_join_prefixes_and_other_nodes
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
+  - capabilities:
+      - feature:enrolment-handshake-prefix-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::handshake_prefix_slots_are_bounded_and_released
+          - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
       - feature:enrolment-pinned-tls
       - feature:enrolment-client-cert-revocation
@@ -768,6 +777,12 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::member::tests::member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints
+  - capabilities:
+      - feature:enrolment-trust-overlap-known-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::member::tests::former_control_can_forge_a_higher_revision_until_quorum_proofs_exist
   - capabilities:
       - feature:enrolment-private-state-path
     checks:

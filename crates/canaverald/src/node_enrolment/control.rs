@@ -409,7 +409,12 @@ pub(crate) struct Listener {
     retry_at: Instant,
     #[cfg(test)]
     fail_once: bool,
+    #[cfg(test)]
+    test_peers: TestPeers,
 }
+
+#[cfg(test)]
+type TestPeers = Arc<std::sync::Mutex<BTreeMap<SocketAddr, SocketAddr>>>;
 
 impl Listener {
     pub(crate) fn new(address: Option<SocketAddr>) -> Self {
@@ -419,6 +424,8 @@ impl Listener {
             retry_at: Instant::now(),
             #[cfg(test)]
             fail_once: false,
+            #[cfg(test)]
+            test_peers: TestPeers::default(),
         }
     }
 
@@ -448,7 +455,16 @@ impl Listener {
         #[cfg(not(test))]
         let result = socket.accept().await;
         match result {
-            Ok(accepted) => Some(accepted),
+            Ok((stream, peer)) => {
+                #[cfg(test)]
+                let peer = self
+                    .test_peers
+                    .lock()
+                    .unwrap()
+                    .remove(&peer)
+                    .unwrap_or(peer);
+                Some((stream, peer))
+            }
             Err(error) => {
                 tracing::warn!(kind = ?error.kind(), "node enrolment accept failed");
                 self.retry_at = Instant::now() + Duration::from_millis(100);
@@ -472,6 +488,7 @@ pub(crate) async fn listen(
     let mut snapshot = None::<(Arc<Cluster>, tokio_rustls::TlsAcceptor)>;
     let limits = Arc::new(Admission::default());
     let handshakes = Arc::new(Semaphore::new(32));
+    let handshake_prefixes = Arc::new(HandshakePrefixes::default());
     let members = Arc::new(Semaphore::new(512));
     let visitors = Arc::new(Semaphore::new(16));
     let issuance = Arc::new(Mutex::new(()));
@@ -558,6 +575,7 @@ pub(crate) async fn listen(
                 listener.accept().await.map(|connection| (connection, slot))
             }, if snapshot.is_some() && listener.socket.is_some() => {
                 let Some(((stream, peer), slot)) = incoming else { continue; };
+                let Some(prefix_slot) = handshake_prefixes.try_acquire(Prefix::of(peer.ip())) else { continue; };
                 let (captured, acceptor) = snapshot.as_ref().expect("TLS snapshot cached").clone();
                 let store = Arc::clone(&store);
                 let ca = Arc::clone(authority.as_ref().expect("active control CA"));
@@ -567,7 +585,7 @@ pub(crate) async fn listen(
                 let slots = [Arc::clone(&visitors), Arc::clone(&members)];
                 connections.spawn(async move {
                     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
-                    drop(slot);
+                    drop((prefix_slot, slot));
                     let Ok(Ok(stream)) = tls else { return; };
                     let authenticated = stream.get_ref().1.peer_certificates().is_some();
                     let Ok(_slot) = Arc::clone(&slots[usize::from(authenticated)]).try_acquire_owned() else { return };
@@ -580,11 +598,56 @@ pub(crate) async fn listen(
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDSHAKES_PER_PREFIX: usize = 4;
 
 #[derive(Default)]
+struct HandshakePrefixes(std::sync::Mutex<BTreeMap<Prefix, usize>>);
+
+struct PrefixSlot {
+    pool: Arc<HandshakePrefixes>,
+    prefix: Prefix,
+}
+
+impl HandshakePrefixes {
+    fn try_acquire(self: &Arc<Self>, prefix: Prefix) -> Option<PrefixSlot> {
+        let mut counts = self.0.lock().expect("handshake prefix pool");
+        let count = counts.entry(prefix).or_default();
+        if *count >= HANDSHAKES_PER_PREFIX {
+            return None;
+        }
+        *count += 1;
+        Some(PrefixSlot {
+            pool: Arc::clone(self),
+            prefix,
+        })
+    }
+}
+
+impl Drop for PrefixSlot {
+    fn drop(&mut self) {
+        let mut counts = self.pool.0.lock().expect("handshake prefix pool");
+        let count = counts.get_mut(&self.prefix).expect("reserved prefix");
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.prefix);
+        }
+    }
+}
+
 struct Admission {
     joins: std::sync::Mutex<Window>,
+    reanchors: std::sync::Mutex<Window>,
     members: std::sync::Mutex<MemberWindow>,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            joins: Window::new(JOIN_QUOTA).into(),
+            reanchors: Window::new(REANCHOR_QUOTA).into(),
+            members: std::sync::Mutex::default(),
+        }
+    }
 }
 
 struct MemberWindow {
@@ -618,6 +681,18 @@ impl MemberWindow {
 }
 
 impl Admission {
+    fn visitor(budget: &std::sync::Mutex<Window>, peer: SocketAddr) -> Result<(), Failure> {
+        if budget
+            .lock()
+            .expect("visitor budget")
+            .take(peer.ip(), Instant::now())
+        {
+            Ok(())
+        } else {
+            Err(Failure::Api(ErrorCode::RateLimited))
+        }
+    }
+
     fn member(&self, node: Uuid) -> Result<(), Failure> {
         if self
             .members
@@ -633,10 +708,31 @@ impl Admission {
 }
 
 struct Window {
+    quota: Quota,
     start: Instant,
     total: usize,
     prefixes: BTreeMap<Prefix, usize>,
 }
+
+#[derive(Clone, Copy)]
+struct Quota {
+    duration: Duration,
+    per_prefix: usize,
+    total: usize,
+}
+
+const JOIN_QUOTA: Quota = Quota {
+    duration: Duration::from_secs(60),
+    per_prefix: 30,
+    total: 512,
+};
+// Give a 512-member deployment at one prefix eight seconds of capacity
+// within the shortest supported renewal window (15 seconds).
+const REANCHOR_QUOTA: Quota = Quota {
+    duration: Duration::from_secs(1),
+    per_prefix: 64,
+    total: 256,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 enum Prefix {
@@ -644,33 +740,39 @@ enum Prefix {
     V6([u8; 8]),
 }
 
-impl Default for Window {
-    fn default() -> Self {
-        Self {
-            start: Instant::now(),
-            total: 0,
-            prefixes: BTreeMap::new(),
-        }
-    }
-}
-
-impl Window {
-    fn take(&mut self, peer: std::net::IpAddr) -> bool {
-        if self.start.elapsed() >= Duration::from_secs(60) {
-            *self = Self::default();
-        }
-        if self.total >= 512 {
-            return false;
-        }
-        let prefix = match peer.to_canonical() {
+impl Prefix {
+    fn of(peer: std::net::IpAddr) -> Self {
+        match peer.to_canonical() {
             std::net::IpAddr::V4(address) => {
                 let [a, b, c, _] = address.octets();
                 Prefix::V4([a, b, c])
             }
             std::net::IpAddr::V6(address) => Prefix::V6(address.octets()[..8].try_into().unwrap()),
-        };
-        let count = self.prefixes.entry(prefix).or_default();
-        if *count >= 30 {
+        }
+    }
+}
+
+impl Window {
+    fn new(quota: Quota) -> Self {
+        Self {
+            quota,
+            start: Instant::now(),
+            total: 0,
+            prefixes: BTreeMap::new(),
+        }
+    }
+
+    fn take(&mut self, peer: std::net::IpAddr, now: Instant) -> bool {
+        if now.duration_since(self.start) >= self.quota.duration {
+            self.start = now;
+            self.total = 0;
+            self.prefixes.clear();
+        }
+        if self.total >= self.quota.total {
+            return false;
+        }
+        let count = self.prefixes.entry(Prefix::of(peer)).or_default();
+        if *count >= self.quota.per_prefix {
             return false;
         }
         *count += 1;
@@ -711,39 +813,40 @@ async fn connection(
     let request = read_frame(&mut stream, REQUEST_LIMIT).await?;
     let result = match &request {
         Request::Enrol { .. } if peer.is_none() => {
-            let admitted = limits
-                .joins
-                .lock()
-                .expect("join budget")
-                .take(peer_addr.ip());
-            if admitted {
+            if let Err(error) = Admission::visitor(&limits.joins, peer_addr) {
+                Err(error)
+            } else {
                 let _enrolment = issuance.lock().await;
                 enrol(store, ca, signal, exporter, request, lifetime)
                     .await
                     .map(Some)
-            } else {
-                Err(Failure::Api(ErrorCode::RateLimited))
             }
         }
         Request::Reanchor {
             subject,
             csr,
             proof,
-        } if peer.is_none() => reanchor(
-            captured,
-            store,
-            ca,
-            limits,
-            ReanchorClaim {
-                subject: *subject,
-                csr,
-                proof,
-                input: request.proof_bytes(&exporter)?,
-            },
-            lifetime,
-        )
-        .await
-        .map(Some),
+        } if peer.is_none() => {
+            if let Err(error) = Admission::visitor(&limits.reanchors, peer_addr) {
+                Err(error)
+            } else {
+                reanchor(
+                    captured,
+                    store,
+                    ca,
+                    limits,
+                    ReanchorClaim {
+                        subject: *subject,
+                        csr,
+                        proof,
+                        input: request.proof_bytes(&exporter)?,
+                    },
+                    lifetime,
+                )
+                .await
+                .map(Some)
+            }
+        }
         Request::Report { inventory, renew } => {
             if let Some(chain) = peer {
                 report(services, chain, inventory.clone(), *renew).await
@@ -784,12 +887,12 @@ async fn reanchor(
     let key = verify_csr(&claim.input, claim.subject.node_id, claim.csr, claim.proof)?;
     let enrolled = public_key(&key);
     captured.check_identity(claim.subject, &enrolled)?;
-    limits.member(claim.subject.node_id)?;
     let current = cluster(store).await?;
     current.check_identity(claim.subject, &enrolled)?;
     if !current.authorities().contains(&ca.certificate) {
         return Err(crypto_error());
     }
+    limits.member(claim.subject.node_id)?;
     ca.issue(claim.subject, &key, lifetime)
 }
 
@@ -964,47 +1067,183 @@ mod tests {
 
     #[test]
     fn enrolment_admission_limits_prefixes_and_total() {
-        let mut limiter = Window::default();
-        for _ in 0..30 {
-            assert!(limiter.take("192.0.2.1".parse().unwrap()));
+        let v4 = "192.0.2.1".parse().unwrap();
+        let same = "::ffff:192.0.2.2".parse().unwrap();
+        let v6 = "2001:db8:0:1::1".parse().unwrap();
+        let v6_same = "2001:db8:0:1::2".parse().unwrap();
+        for quota in [JOIN_QUOTA, REANCHOR_QUOTA] {
+            let mut limiter = Window::new(quota);
+            let start = limiter.start;
+            for round in 0..15 {
+                let tick = start + quota.duration * round;
+                for _ in 0..quota.per_prefix {
+                    assert!(limiter.take(v4, tick));
+                    assert!(limiter.take(v6, tick));
+                }
+                assert!(!limiter.take(same, tick));
+                assert!(!limiter.take(v6_same, tick));
+                for index in 0..(quota.total - 2 * quota.per_prefix) {
+                    let prefix = std::net::Ipv6Addr::new(
+                        0x2001,
+                        0xdb8,
+                        1,
+                        index.try_into().unwrap(),
+                        0,
+                        0,
+                        0,
+                        1,
+                    );
+                    assert!(limiter.take(prefix.into(), tick));
+                }
+                // Refusals hold for the rest of each saturated window.
+                for fraction in [2, 1] {
+                    let during = tick + (quota.duration - Duration::from_millis(1)) / fraction;
+                    assert!(!limiter.take("2001:db8:0:2::1".parse().unwrap(), during));
+                }
+            }
         }
-        assert!(!limiter.take("::ffff:192.0.2.2".parse().unwrap()));
-        for _ in 0..30 {
-            assert!(limiter.take("2001:db8:0:1::1".parse().unwrap()));
+        let mut recovery = Window::new(REANCHOR_QUOTA);
+        let start = recovery.start;
+        for member in 0..512 {
+            let elapsed = REANCHOR_QUOTA.duration * (member / REANCHOR_QUOTA.per_prefix as u32);
+            assert!(elapsed < Duration::from_secs(15));
+            assert!(recovery.take(v4, start + elapsed));
         }
-        assert!(!limiter.take("2001:db8:0:1::2".parse().unwrap()));
-        for index in 0..452 {
-            let address = std::net::Ipv6Addr::new(0x2001, 0xdb8, 1, index, 0, 0, 0, 1);
-            assert!(limiter.take(address.into()));
-        }
-        assert!(!limiter.take("2001:db8:0:2::1".parse().unwrap()));
     }
 
     #[test]
     fn member_budgets_are_independent_of_join_prefixes_and_other_nodes() {
-        let mut joins = Window::default();
+        let mut joins = Window::new(JOIN_QUOTA);
+        let mut recovery = Window::new(REANCHOR_QUOTA);
         let prefix = "192.0.2.1".parse().unwrap();
-        for _ in 0..30 {
-            assert!(joins.take(prefix));
-        }
-        assert!(!joins.take(prefix));
-
         let mut members = MemberWindow::default();
         let start = members.start;
-        // All 254 usable addresses in one /24, even at the target 5 s heartbeat.
+        // The entire /24 reports at every target heartbeat while both visitor
+        // budgets and the noisiest member's individual budget stay saturated.
         for round in 0..12 {
             let tick = start + MIN_HEARTBEAT * round;
-            for node in 1..=254 {
+            for (window, quota) in [(&mut joins, JOIN_QUOTA), (&mut recovery, REANCHOR_QUOTA)] {
+                while window.total < quota.per_prefix
+                    || tick.duration_since(window.start) >= quota.duration
+                {
+                    assert!(window.take(prefix, tick));
+                }
+                assert!(!window.take(prefix, tick));
+            }
+            for _ in 0..8 {
+                assert!(members.take(Uuid::from_u128(1), tick));
+            }
+            assert!(!members.take(Uuid::from_u128(1), tick + MIN_HEARTBEAT / 2));
+            for node in 2..=254 {
                 assert!(members.take(Uuid::from_u128(node), tick));
             }
         }
-        let end = members.start;
-        for _ in 1..8 {
-            assert!(members.take(Uuid::from_u128(1), end));
+    }
+
+    #[test]
+    fn handshake_prefix_slots_are_bounded_and_released() {
+        let pool = Arc::new(HandshakePrefixes::default());
+        let prefix = Prefix::of("192.0.2.1".parse().unwrap());
+        for _ in 0..15 {
+            let mut slots: Vec<_> = (0..HANDSHAKES_PER_PREFIX)
+                .map(|_| pool.try_acquire(prefix).unwrap())
+                .collect();
+            assert!(pool
+                .try_acquire(Prefix::of("::ffff:192.0.2.2".parse().unwrap()))
+                .is_none());
+            assert!(pool
+                .try_acquire(Prefix::of("198.51.100.1".parse().unwrap()))
+                .is_some());
+            slots.pop();
+            assert!(pool.try_acquire(prefix).is_some());
+            drop(slots);
+            assert!(pool.0.lock().unwrap().is_empty());
         }
-        assert!(!members.take(Uuid::from_u128(1), end));
-        assert!(members.take(Uuid::from_u128(2), end));
-        assert!(members.take(Uuid::from_u128(1), end + REPORT_INTERVAL));
+    }
+
+    async fn assert_reports_during_sustained_handshake_flood(
+        endpoint: SocketAddr,
+        peers: &TestPeers,
+        authorities: &[PublicControlCa],
+        key: &KeyPair,
+        issued: &Issued,
+        inventory: &NodeInventory,
+    ) {
+        let config = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots(authorities).unwrap())
+                .with_no_client_auth(),
+        );
+        let (ready, mut admissions) = tokio::sync::mpsc::channel(16);
+        let mut flood = JoinSet::new();
+        for worker in 0..HANDSHAKES_PER_PREFIX {
+            let peers = Arc::clone(peers);
+            let ready = ready.clone();
+            let config = Arc::clone(&config);
+            flood.spawn(async move {
+                loop {
+                    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                    let source = socket.local_addr().unwrap();
+                    // Keep the wire on loopback. Assign the load a second
+                    // prefix at accept, independent of OS loopback aliases.
+                    peers.lock().unwrap().insert(
+                        source,
+                        SocketAddr::new("192.0.2.1".parse().unwrap(), source.port()),
+                    );
+                    let mut stream = socket.connect(endpoint).await.unwrap();
+                    let mut hello = Vec::new();
+                    rustls::ClientConnection::new(
+                        Arc::clone(&config),
+                        SERVER_NAME.try_into().unwrap(),
+                    )
+                    .unwrap()
+                    .write_tls(&mut hello)
+                    .unwrap();
+                    stream.write_all(&hello).await.unwrap();
+                    // ServerHello proves this socket occupies a handshake
+                    // slot. Never finish TLS, and replace the socket on EOF.
+                    assert_eq!(stream.read_u8().await.unwrap(), 22);
+                    ready.send(worker).await.unwrap();
+                    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                }
+            });
+        }
+        drop(ready);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut active = [false; HANDSHAKES_PER_PREFIX];
+            while active.contains(&false) {
+                active[admissions.recv().await.unwrap()] = true;
+            }
+            let start = Instant::now();
+            for attempt in 0..4 {
+                if attempt != 0 {
+                    while admissions.recv().await.unwrap() != 0 {}
+                }
+                tokio::time::timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(4), async {
+                    let mut member = connect(&[endpoint], authorities, Some((key, issued)))
+                        .await
+                        .unwrap();
+                    exchange(
+                        &mut member,
+                        &Request::Report {
+                            inventory: inventory.clone(),
+                            renew: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                })
+                .await
+                .expect("sustained unauthenticated load delayed a member report");
+            }
+            assert!(start.elapsed() >= HANDSHAKE_TIMEOUT * 2);
+        })
+        .await
+        .expect("timed out waiting for initial and replacement handshake slots");
+        flood.shutdown().await;
     }
 
     fn operation(fingerprint: &[u8]) -> Option<Operation> {
@@ -1017,6 +1256,7 @@ mod tests {
     async fn test_listener(
         store: &Arc<SqliteStore>,
         directory: &Path,
+        test_peers: TestPeers,
     ) -> (
         SocketAddr,
         tokio::sync::watch::Sender<()>,
@@ -1032,6 +1272,7 @@ mod tests {
                 Listener {
                     socket: Some(listener),
                     fail_once: true,
+                    test_peers,
                     ..Listener::new(None)
                 },
                 store,
@@ -1052,6 +1293,7 @@ mod tests {
         db: &Path,
         stop: tokio::sync::watch::Sender<()>,
         transport: tokio::task::JoinHandle<()>,
+        test_peers: TestPeers,
     ) -> (
         Arc<SqliteStore>,
         SocketAddr,
@@ -1074,7 +1316,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let (endpoint, stop, transport) = test_listener(&store, directory).await;
+        let (endpoint, stop, transport) = test_listener(&store, directory, test_peers).await;
         (store, endpoint, stop, transport)
     }
 
@@ -1293,7 +1535,9 @@ mod tests {
         assert_ne!(unpublished.certificate, authority.certificate);
         let trusted = vec![authority.certificate.clone()];
         let private_value = authority.private_key.clone();
-        let (endpoint, stop, transport) = test_listener(&store, temp.path()).await;
+        let test_peers = TestPeers::default();
+        let (endpoint, stop, transport) =
+            test_listener(&store, temp.path(), Arc::clone(&test_peers)).await;
 
         let other_ca = {
             let key = key().unwrap();
@@ -1410,8 +1654,15 @@ mod tests {
         assert!(
             matches!(outcome, Applied::Resource(Resource::Node(node)) if node.cluster.state == NodeState::Joining)
         );
-        let (store, endpoint, stop, transport) =
-            restart_test_control(store, temp.path(), &db, stop, transport).await;
+        let (store, endpoint, stop, transport) = restart_test_control(
+            store,
+            temp.path(),
+            &db,
+            stop,
+            transport,
+            Arc::clone(&test_peers),
+        )
+        .await;
 
         let mut lost = connect(&[endpoint], &trusted, None).await.unwrap();
         let first = request(lost.get_ref().1, &original_key, node_id, &token);
@@ -1433,8 +1684,15 @@ mod tests {
         .await
         .expect("activation was not committed");
 
-        let (store, endpoint, stop, transport) =
-            restart_test_control(store, temp.path(), &db, stop, transport).await;
+        let (store, endpoint, stop, transport) = restart_test_control(
+            store,
+            temp.path(),
+            &db,
+            stop,
+            transport,
+            Arc::clone(&test_peers),
+        )
+        .await;
 
         let mut other = connect(&[endpoint], &trusted, None).await.unwrap();
         let replay = request(other.get_ref().1, &different_key, node_id, &token);
@@ -1567,29 +1825,29 @@ mod tests {
         }
         assert!(saturated, "join prefix never reached its admission limit");
 
-        let unauthenticated =
-            futures_util::future::join_all((0..32).map(|_| TcpStream::connect(endpoint)))
-                .await
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-        tokio::time::timeout(HANDSHAKE_TIMEOUT + Duration::from_secs(4), async {
-            let mut member = connect(&[endpoint], &trusted, Some((&original_key, &issued)))
-                .await
-                .unwrap();
-            exchange(
-                &mut member,
-                &Request::Report {
-                    inventory: inventory.clone(),
-                    renew: false,
-                },
-            )
-            .await
-            .unwrap();
-        })
-        .await
-        .expect("pre-authentication sockets delayed a member report");
-        drop(unauthenticated);
+        // More failed proofs than the entire per-member budget. None can
+        // charge the node named in the unauthenticated request.
+        for _ in 0..9 {
+            let mut visitor = connect(&[endpoint], &trusted, None).await.unwrap();
+            let mut claim = reanchor_request(visitor.get_ref().1, issued.subject, &original_key);
+            *claim.proof().unwrap() = STANDARD.encode([0u8; 64]);
+            assert!(matches!(
+                exchange(&mut visitor, &claim).await,
+                Err(Failure::Api(ErrorCode::InvalidCredentials))
+            ));
+        }
+        let mut visitor = connect(&[endpoint], &trusted, None).await.unwrap();
+        let claim = reanchor_request(visitor.get_ref().1, issued.subject, &original_key);
+        assert!(exchange(&mut visitor, &claim).await.unwrap().0.is_some());
+        assert_reports_during_sustained_handshake_flood(
+            endpoint,
+            &test_peers,
+            &trusted,
+            &original_key,
+            &issued,
+            &inventory,
+        )
+        .await;
 
         let snapshot = Arc::new(cluster(&*store).await.unwrap());
         let verifier = Verifier {
