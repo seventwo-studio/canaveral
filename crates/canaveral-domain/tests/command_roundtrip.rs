@@ -312,6 +312,7 @@ fn samples() -> Golden {
             Mutation::PublishControlCa {
                 node,
                 ca: ca.clone(),
+                enrolment_public_key: Some("bootstrap-public-key".into()),
             },
         ),
         (
@@ -320,6 +321,19 @@ fn samples() -> Golden {
                 node,
                 previous_key: "enrolled-public-key".into(),
                 replacement_key: "other-public-key".into(),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ConfirmControlSet {
+                node,
+                confirmation: ControlSetConfirmation {
+                    epoch: 1,
+                    term: 1,
+                    index: 3,
+                    leader: node.node_id,
+                    voter_sets: vec![[node.node_id].into_iter().collect()],
+                },
             },
         ),
         (

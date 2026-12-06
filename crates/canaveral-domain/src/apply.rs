@@ -625,7 +625,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     }
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
-        && !matches!(command.mutation, Mutation::ReportInventory { .. })
+        && !matches!(
+            command.mutation,
+            Mutation::ReportInventory { .. } | Mutation::ConfirmControlSet { .. }
+        )
         && !matches!(
             (&command.mutation, identity),
             (Mutation::RotateNodeIdentity { .. }, Identity::Node(_))

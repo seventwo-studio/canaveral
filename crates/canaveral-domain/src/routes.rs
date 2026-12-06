@@ -380,6 +380,14 @@ route!(
     "NodeLocal::InstallationDiagnostics",
     [ReadInstallationDiagnostics]
 );
+route!(
+    GET_CONTROL_SET,
+    "GET",
+    "/installation/control-set",
+    "getControlSet",
+    "NodeLocal::ControlSetConfirmations",
+    [ReadInstallationDiagnostics]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
     EXPLAIN_PLACEMENT,
     DELETE_NODE,
@@ -391,6 +399,7 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     REVOKE_JOIN_TOKEN,
     LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
+    GET_CONTROL_SET,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
     LIST_NODES,

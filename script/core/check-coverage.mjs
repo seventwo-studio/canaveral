@@ -78,7 +78,7 @@ function rustMembers(path, declaration, memberPattern) {
 
 export function configLimits() {
   return [
-    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+):/gm),
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+|enrolment_advertise):/gm),
     ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
       .map(name => `compaction.${name}`),
   ];
@@ -94,6 +94,8 @@ export function replicationCapabilities() {
           .map(method => `${name}.${method}`)),
       ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
         .map(method => `ConsensusGate.${method}`),
+      ...rustMembers(`${replication}/control.rs`, 'pub trait MembershipPolicy', methods)
+        .map(method => `MembershipPolicy.${method}`),
     ],
     'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
     'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),

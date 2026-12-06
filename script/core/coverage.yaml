@@ -714,6 +714,46 @@ coverage:
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
   - capabilities:
+      - membership-op:prepare_membership
+      - membership-op:apply_membership
+      - membership-error:IntentConflict
+      - feature:control-membership-atomic-trust
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+  - capabilities:
+      - membership-op:committed_trust_evidence
+      - membership-error:EvidenceUnavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+          - canaveral_store::replication::tests::uncommitted_membership_fork_never_yields_trust_evidence
+  - capabilities:
+      - trait:MembershipPolicy.allow
+      - membership-error:PolicyRefused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::membership_policy_screens_every_operation
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+  - capabilities:
+      - feature:membership-assigned-index-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::membership_admission_rechecks_tail_and_survives_cancellation
+          - canaveral_store::replication::tests::local_durable_hold_refuses_before_append_and_allows_other_writes
+  - capabilities:
+      - feature:replication-peer-progress
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
       - membership-error:Unavailable
     checks:
       - job: core/foundation
@@ -854,7 +894,7 @@ coverage:
           - coverage-checker::test commands match their effective checkout-relative working directory
           - coverage-checker::platform inventory must run in its job and rejects missing tests there
           - coverage-checker::platform test inventory honors the selected Swift target and filter
-          - coverage-checker::snapshot receiver and compaction limits are derived from Rust
+          - coverage-checker::snapshot, compaction and enrolment settings are derived from Rust
           - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
@@ -1137,11 +1177,11 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::member::tests::member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints
   - capabilities:
-      - feature:enrolment-trust-overlap-known-limit
+      - feature:enrolment-managed-checkpoint-refuses-downgrade
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::member::tests::former_control_can_forge_a_higher_revision_until_quorum_proofs_exist
+          - canaverald-bin::node_enrolment::member::tests::managed_member_does_not_replace_pins_from_a_former_control
   - capabilities:
       - feature:enrolment-private-state-path
     checks:
@@ -1176,6 +1216,25 @@ coverage:
         tests:
           - durable::joined_daemon_reports_over_mtls_and_survives_restart
   - capabilities:
+      - error:enrolment_unavailable
+      - config-limit:enrolment_advertise
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::join_material_requires_an_advertised_endpoint
+          - durable::enrolment_advertisement_requires_a_concrete_address
+  - capabilities:
+      - api:getControlSet
+      - command:ConfirmControlSet
+      - cli:node control-set
+      - feature:member-confirmed-control-set
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - http::tenant_matrix
+  - capabilities:
       - feature:shared-join-string-wire-golden
     checks:
       - job: core/foundation
@@ -1183,13 +1242,17 @@ coverage:
           - canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden
   - capabilities:
       - feature:control-checkpoint-quorum-verification
+      - feature:control-checkpoint-exchange
+      - feature:control-checkpoint-admission
     checks:
       - job: core/foundation
         tests:
           - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
-          - canaverald::control_proof::tests::verifies_both_joint_majorities_and_refuses_a_skipped_joint_step
-          - canaverald::control_proof::tests::refuses_sole_pin_expansion_and_preserves_anchor_on_a_fork
+          - canaverald::control_proof::tests::verifies_both_majorities_at_a_joint_anchor_and_refuses_a_skipped_step
+          - canaverald::control_proof::tests::sole_pin_authorizes_expansion_and_a_fork_preserves_the_anchor
           - canaverald::control_proof::tests::signer_requires_matching_evidence_at_the_requested_position
+          - canaverald-bin::node_enrolment::control::tests::checkpoint_budget_leaves_room_for_reports
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
   - capabilities:
       - feature:replication-enrolment-identity
     checks:

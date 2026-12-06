@@ -1145,6 +1145,7 @@ enum AccessCase {
     Enrol,
     Activate,
     PublishCa,
+    ConfirmSet,
     ReplaceKey,
     Remove,
     Rotate,
@@ -1165,6 +1166,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::EnrolNode { .. } => Enrol,
         Mutation::ActivateNode { .. } => Activate,
         Mutation::PublishControlCa { .. } => PublishCa,
+        Mutation::ConfirmControlSet { .. } => ConfirmSet,
         Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
@@ -1367,7 +1369,7 @@ fn http_denial(who: Who) -> ErrorCode {
 
 fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
     match (case, who) {
-        (AccessCase::Report | AccessCase::Rotate, Who::SelfNode)
+        (AccessCase::Report | AccessCase::Rotate | AccessCase::ConfirmSet, Who::SelfNode)
         | (AccessCase::Activate | AccessCase::ReplaceKey | AccessCase::PublishCa, Who::Control)
         | (AccessCase::Assign | AccessCase::Unassign | AccessCase::Hold, Who::Control)
         | (AccessCase::Enrol, Who::Join)
@@ -1381,10 +1383,12 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
             | AccessCase::EditNode,
             Who::Operator,
         ) => Ok(()),
-        (AccessCase::Report | AccessCase::Rotate, Who::StaleNode) => {
+        (AccessCase::Report | AccessCase::Rotate | AccessCase::ConfirmSet, Who::StaleNode) => {
             Err(ErrorCode::StaleIncarnation)
         }
-        (AccessCase::Report, Who::OtherNode | Who::Control) => Err(ErrorCode::NotFound),
+        (AccessCase::Report | AccessCase::ConfirmSet, Who::OtherNode | Who::Control) => {
+            Err(ErrorCode::NotFound)
+        }
         (AccessCase::PublishCa, Who::SelfNode | Who::OtherNode | Who::StaleNode) => {
             Err(ErrorCode::NotFound)
         }
@@ -1407,6 +1411,7 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
         (AccessCase::Enrol, _) => Err(ErrorCode::InvalidCredentials),
         (
             AccessCase::Report
+            | AccessCase::ConfirmSet
             | AccessCase::Activate
             | AccessCase::PublishCa
             | AccessCase::ReplaceKey
@@ -1481,6 +1486,7 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
             Mutation::PublishControlCa {
                 node: CONTROL,
                 ca: fixture_ca(1),
+                enrolment_public_key: None,
             },
             None,
         ),
@@ -1489,6 +1495,19 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
                 node,
                 previous_key: "old-enrolment-key".into(),
                 replacement_key: "replacement".into(),
+            },
+            None,
+        ),
+        (
+            Mutation::ConfirmControlSet {
+                node,
+                confirmation: ControlSetConfirmation {
+                    epoch: 1,
+                    term: 1,
+                    index: 4,
+                    leader: CONTROL.node_id,
+                    voter_sets: vec![[CONTROL.node_id].into_iter().collect()],
+                },
             },
             None,
         ),
@@ -1572,7 +1591,7 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
             .filter_map(|(mutation, _)| access_case(mutation))
             .collect::<BTreeSet<_>>()
             .len(),
-        15
+        16
     );
     let forbidden = serde_json::to_vec(&Problem::from(ErrorCode::NotFound)).unwrap();
     for (who, actor) in actors {
@@ -1893,7 +1912,8 @@ fn control_ca_follows_activation_and_control_membership() {
                     None,
                     Mutation::PublishControlCa {
                         node: CONTROL,
-                        ca: fixture_ca(1)
+                        ca: fixture_ca(1),
+                        enrolment_public_key: None,
                     }
                 )
             ),

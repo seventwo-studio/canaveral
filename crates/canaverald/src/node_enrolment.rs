@@ -5,6 +5,7 @@ use base64::{
 };
 use canaveral_domain::*;
 use canaveral_store::replication::PeerIdentity;
+use canaverald::control_proof::{Checkpoint, Position, Proof};
 use rcgen::{CertificateParams, DnType, KeyPair, PublicKeyData, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -157,11 +158,16 @@ enum Request {
     Report {
         inventory: NodeInventory,
         renew: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed: Option<Position>,
     },
     Reanchor {
         subject: SubjectId,
         csr: String,
         proof: String,
+    },
+    Checkpoint {
+        anchor: Position,
     },
 }
 
@@ -169,7 +175,7 @@ impl Request {
     fn proof(&mut self) -> Result<&mut String, Failure> {
         match self {
             Self::Enrol { proof, .. } | Self::Reanchor { proof, .. } => Ok(proof),
-            Self::Report { .. } => Err(crypto_error()),
+            Self::Report { .. } | Self::Checkpoint { .. } => Err(crypto_error()),
         }
     }
 
@@ -206,6 +212,9 @@ enum Reply {
         certificate: Option<Issued>,
         trust: Trust,
     },
+    Checkpoint {
+        proof: Option<Proof>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -214,6 +223,8 @@ struct Trust {
     revision: u64,
     authorities: Vec<PublicControlCa>,
     endpoints: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
 }
 
 fn now() -> u64 {

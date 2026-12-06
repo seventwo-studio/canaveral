@@ -106,6 +106,7 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
+    ControlSet,
     Nodes,
     Placement,
     Node,
@@ -162,6 +163,7 @@ macro_rules! routes {
 routes! {
     GET "/installation" => Installation,
     GET "/installation/diagnostics" => Diagnostics,
+    GET "/installation/control-set" => ControlSet,
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
     GET "/placement" => Placement,
@@ -406,7 +408,10 @@ async fn dispatch<S: Store + 'static>(
         auth::origin(&parts.headers, &state.config.origin, false)?;
     }
     let credentials = auth::authenticate(&parts.headers).map_err(|error| {
-        if matches!(endpoint, Endpoint::Diagnostics | Endpoint::GrantCandidates) {
+        if matches!(
+            endpoint,
+            Endpoint::Diagnostics | Endpoint::ControlSet | Endpoint::GrantCandidates
+        ) {
             ErrorCode::NotFound.into()
         } else {
             error
@@ -589,6 +594,7 @@ async fn get<S: Store>(
         },
         Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
+        Endpoint::ControlSet => return diagnostics::control_set(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
         | Endpoint::JoinTokens
@@ -607,7 +613,19 @@ async fn get<S: Store>(
         View::Me(me) => Ok(Json(me).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::NodeUsage(usage) => Ok(Json(usage).into_response()),
-        View::JoinMaterial(material) => Ok(Json(material).into_response()),
+        View::JoinMaterial(mut material) => {
+            if let Some(probe) = state
+                .diagnostics
+                .as_ref()
+                .and_then(|config| config.join_material)
+            {
+                material = probe(&state.store).await?;
+            }
+            if material.endpoints.is_empty() || material.authorities.is_empty() {
+                return Err(ErrorCode::EnrolmentUnavailable.into());
+            }
+            Ok(Json(material).into_response())
+        }
         _ => Err(ErrorCode::Internal.into()),
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use canaveral_store::{
-    replication::{EnrolledPeers, ReplicationOptions, TlsTransport},
+    replication::{EnrolledPeers, LogPosition, ReplicationOptions, TlsTransport},
     OpenError, OpenOptions, SnapshotLimits, StoreMarker,
 };
 use std::io::ErrorKind;
@@ -14,6 +14,15 @@ struct Provision {
     bind: SocketAddr,
     node_key: String,
     ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrolment: Option<EnrolmentAddresses>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EnrolmentAddresses {
+    bind: SocketAddr,
+    advertise: Option<SocketAddr>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -82,26 +91,38 @@ impl ReplicaTransport {
                     }
                 }
                 let local = applied.peers.get(&self.subject.node_id);
-                if local.is_some_and(|peer| peer.identity == self.subject.replication_identity()) {
-                    for node in applied.nodes.into_iter().filter(|node| {
-                        node.cluster.state == NodeState::Active && node.cluster.roles.control
-                    }) {
-                        let Some(peer) = applied.peers.get(&node.id) else {
-                            continue;
-                        };
-                        if peer.identity.incarnation != node.cluster.incarnation {
-                            continue;
-                        }
-                        if let Some(ca) = node.cluster.control_ca {
-                            authorities.push(ca);
-                        }
-                        if let Some(spki) = node
-                            .cluster
-                            .identity
-                            .enrolment_public_key
-                            .and_then(|encoded| STANDARD.decode(encoded).ok())
+                let revision = applied.membership;
+                let position = LogPosition {
+                    term: revision.term,
+                    leader: revision.leader,
+                    index: revision.index,
+                };
+                let evidence = store.committed_trust_evidence(position).await;
+                if let Ok(evidence) = evidence {
+                    if local
+                        .is_some_and(|peer| peer.identity == self.subject.replication_identity())
+                        && evidence.configuration.peers == applied.peers
+                    {
+                        authorities.extend(evidence.trust_bundle.into_values());
+                        for node in applied
+                            .nodes
+                            .into_iter()
+                            .filter(|node| node.cluster.state == NodeState::Active)
                         {
-                            pins.insert(peer.identity, spki);
+                            let Some(peer) = applied.peers.get(&node.id) else {
+                                continue;
+                            };
+                            if peer.identity.incarnation != node.cluster.incarnation {
+                                continue;
+                            }
+                            if let Some(spki) = node
+                                .cluster
+                                .identity
+                                .enrolment_public_key
+                                .and_then(|encoded| STANDARD.decode(encoded).ok())
+                            {
+                                pins.insert(peer.identity, spki);
+                            }
                         }
                     }
                 }
@@ -143,6 +164,47 @@ impl ReplicaTransport {
 }
 
 impl BootstrapReplica {
+    pub(crate) fn enrolment_bind(
+        &self,
+        requested: Option<SocketAddr>,
+        advertise: Option<SocketAddr>,
+    ) -> Result<Option<SocketAddr>, Failure> {
+        let Some(recorded) = self.provision.enrolment else {
+            return Ok(requested);
+        };
+        let bind_changed = requested.is_some_and(|bind| {
+            bind.ip() != recorded.bind.ip()
+                || (bind.port() != 0 && bind.port() != recorded.bind.port())
+        });
+        if bind_changed || advertise.is_some_and(|address| Some(address) != recorded.advertise) {
+            return Err(local(
+                "enrolment addresses differ from the committed configuration",
+            ));
+        }
+        Ok(Some(recorded.bind))
+    }
+
+    pub(crate) fn record_enrolment(
+        &mut self,
+        directory: &Path,
+        bound: Option<SocketAddr>,
+        advertise: Option<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, Failure> {
+        if self.provision.enrolment.is_none() && !self.provision.ready {
+            if let Some(bind) = bound {
+                let advertise = advertise.or_else(|| (!bind.ip().is_unspecified()).then_some(bind));
+                self.provision.enrolment = Some(EnrolmentAddresses { bind, advertise });
+                save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)?;
+            }
+        }
+        Ok(self
+            .provision
+            .enrolment
+            .and_then(|addresses| addresses.advertise)
+            .into_iter()
+            .collect())
+    }
+
     pub(crate) fn reopened_identity(&self) -> Option<canaverald::NodeIdentity> {
         self.provision
             .ready
@@ -182,6 +244,7 @@ impl BootstrapReplica {
                     bind: bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
                     node_key: STANDARD.encode(key()?.serialize_der()),
                     ready: false,
+                    enrolment: None,
                 };
                 save(&path, &provision, false)?;
                 provision
@@ -231,6 +294,7 @@ impl BootstrapReplica {
         database: &Path,
         snapshot_limits: SnapshotLimits,
         lifetime: u64,
+        enrolment_endpoints: Vec<SocketAddr>,
     ) -> Result<(SqliteStore, ReplicaTransport), Failure> {
         let marker = self.provision.marker;
         let identity_path = directory.join("identity.json");
@@ -271,6 +335,10 @@ impl BootstrapReplica {
                 options.advertised_addresses.push(self.provision.bind);
             }
             options.snapshot_limits = snapshot_limits;
+            options.bootstrap_ca = Some(self.authority.certificate.clone());
+            options
+                .bootstrap_control_endpoints
+                .clone_from(&enrolment_endpoints);
             options
         };
         let create = || OpenOptions {
@@ -336,25 +404,38 @@ impl BootstrapReplica {
                 node.id == ca.node.node_id && node.cluster.incarnation == ca.node.incarnation
             })
             .ok_or_else(crypto_error)?;
-        match &node.cluster.control_ca {
-            Some(published) if published != &ca.certificate => return Err(crypto_error()),
-            Some(_) => {}
-            None => {
-                propose(
-                    store,
-                    signal,
-                    Actor::Node(ca.node),
-                    Mutation::PublishControlCa {
-                        node: ca.node,
-                        ca: ca.certificate.clone(),
-                    },
-                    Some(Operation {
-                        id: Uuid::new_v4(),
-                        fingerprint: Fingerprint::of(ca.certificate.fingerprint().as_bytes()),
-                    }),
-                )
-                .await?;
-            }
+        let public = public_key(&key_from_base64(&self.provision.node_key)?);
+        if node
+            .cluster
+            .control_ca
+            .as_ref()
+            .is_some_and(|published| published != &ca.certificate)
+            || node
+                .cluster
+                .identity
+                .enrolment_public_key
+                .as_ref()
+                .is_some_and(|enrolled| enrolled != &public)
+        {
+            return Err(crypto_error());
+        }
+        if node.cluster.control_ca.is_none() || node.cluster.identity.enrolment_public_key.is_none()
+        {
+            propose(
+                store,
+                signal,
+                Actor::Node(ca.node),
+                Mutation::PublishControlCa {
+                    node: ca.node,
+                    ca: ca.certificate.clone(),
+                    enrolment_public_key: Some(public),
+                },
+                Some(Operation {
+                    id: Uuid::new_v4(),
+                    fingerprint: Fingerprint::of(ca.certificate.fingerprint().as_bytes()),
+                }),
+            )
+            .await?;
         }
         self.provision.ready = true;
         save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)

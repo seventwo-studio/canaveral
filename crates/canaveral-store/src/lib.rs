@@ -119,7 +119,7 @@ impl From<StoreMarker> for StartupOptions<OpenIdentity> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreHealth {
     /// Index of the most recently applied Raft entry, including internal entries.
     pub last_applied: Option<u64>,
@@ -134,6 +134,7 @@ pub struct StoreHealth {
     pub snapshot_build_failures: u32,
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
+    pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -429,6 +430,13 @@ impl SqliteStore {
                 .map_err(|_| OpenError::RaftStartup)?
         {
             let member = if let Some(lane) = &self.replication {
+                lane.check_membership_policy(
+                    replication::MembershipStep::Bootstrap,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|_| OpenError::RaftStartup)?;
                 lane.allow_campaign()
                     .await
                     .map_err(|_| OpenError::RaftStartup)?;
@@ -486,7 +494,19 @@ impl SqliteStore {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
+        let peer_progress = if let Some(lane) = &self.replication {
+            match lane.memberships().await {
+                Ok((committed, effective)) => lane.peer_progress(
+                    &lane.config_view(&effective),
+                    committed.log_id() != effective.log_id(),
+                ),
+                Err(_) => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
         Ok(StoreHealth {
+            peer_progress,
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),
@@ -560,7 +580,7 @@ impl Store for SqliteStore {
             .await;
         }
         self.raft
-            .client_write(raft::Prepared(command))
+            .client_write(raft::Prepared::Command(Box::new(command)))
             .await
             .map_err(|_| StoreError::Unavailable)?
             .data

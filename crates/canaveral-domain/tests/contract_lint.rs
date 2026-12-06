@@ -152,7 +152,7 @@ fn contract_lint() {
         ErrorCode::ALL.iter().map(|code| code.code()).collect()
     );
     for code in ErrorCode::ALL {
-        if internal_problem(*code).is_some() {
+        if internal_problem(*code).is_some() || *code == ErrorCode::EnrolmentUnavailable {
             continue;
         }
         let schema = &contract["components"]["responses"][format!("Problem{}", code.status())]
@@ -167,7 +167,8 @@ fn contract_lint() {
             ErrorCode::ALL
                 .iter()
                 .filter(|candidate| candidate.status() == code.status()
-                    && internal_problem(**candidate).is_none())
+                    && internal_problem(**candidate).is_none()
+                    && **candidate != ErrorCode::EnrolmentUnavailable)
                 .map(|candidate| candidate.code())
                 .collect()
         );
@@ -253,9 +254,14 @@ fn contract_lint() {
             }
             for (status, response) in responses {
                 if status.starts_with(['4', '5']) {
+                    let component = if id == "getJoinMaterial" && status == "503" {
+                        "JoinMaterialUnavailable".to_owned()
+                    } else {
+                        format!("Problem{status}")
+                    };
                     assert_eq!(
                         response["$ref"],
-                        format!("#/components/responses/Problem{status}")
+                        format!("#/components/responses/{component}")
                     );
                     covered_statuses.insert(status.parse::<u16>().unwrap());
                 }
@@ -691,6 +697,9 @@ fn resource_event_and_problem_samples_match_the_contract() {
         let value = serde_json::to_value(Problem::from(*code)).unwrap();
         let response = if let Some(schema) = internal_problem(*code) {
             &schemas[schema]
+        } else if *code == ErrorCode::EnrolmentUnavailable {
+            &root["components"]["responses"]["JoinMaterialUnavailable"]["content"]
+                ["application/problem+json"]["schema"]
         } else {
             &root["components"]["responses"][format!("Problem{}", code.status())]["content"]
                 ["application/problem+json"]["schema"]

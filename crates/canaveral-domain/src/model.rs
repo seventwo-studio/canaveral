@@ -462,11 +462,17 @@ pub enum Mutation {
     PublishControlCa {
         node: NodeActor,
         ca: PublicControlCa,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrolment_public_key: Option<String>,
     },
     ReplaceNodeEnrolmentKey {
         node: NodeActor,
         previous_key: String,
         replacement_key: String,
+    },
+    ConfirmControlSet {
+        node: NodeActor,
+        confirmation: crate::ControlSetConfirmation,
     },
     RemoveNode {
         node: NodeActor,
@@ -695,6 +701,7 @@ errors! {
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

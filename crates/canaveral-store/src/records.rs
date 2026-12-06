@@ -24,8 +24,15 @@ impl<'db> Rows<'db> {
         }
     }
 
-    pub(crate) fn connection(&self) -> &Connection {
-        self.connection
+    pub(crate) fn applied_membership(
+        &self,
+    ) -> StorageResult<Option<(crate::raft::LogId, crate::raft::Membership)>> {
+        let Some(applied) = crate::raft::last_applied(self.connection)? else {
+            return Ok(None);
+        };
+        let membership = crate::database::raft_state(self.connection, crate::raft::MEMBERSHIP)?
+            .ok_or(StoreError::Corrupt)?;
+        Ok(Some((applied, membership)))
     }
 }
 

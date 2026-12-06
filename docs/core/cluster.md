@@ -226,8 +226,8 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 10. Raft format 7 identifies
-the combined scheduler, enrolment and replication state. The store rejects
+version 1. SQLite schema and state format are both 12. Raft format 9 adds
+replicated control membership intents, effects and trust evidence. The store rejects
 the parent formats and older prototypes at open.
 For development, use a fresh state directory.
 
@@ -240,6 +240,21 @@ incarnation. Two voters require both votes for quorum and therefore
 lose write and linearizable read availability when either is unavailable.
 There is no survivor bootstrap or automatic removal. Reads and forwarded
 writes continue to use the store's ReadIndex and receipt rules.
+
+A member advances automatically when a majority of its last verified
+control set signs the next checkpoint. A sole voter is a majority of one,
+and operators can see which members have confirmed the current set.
+Someone holding the first node's CA key could mislead a member that was
+offline since before the installation grew (D35).
+A joint set requires a majority of each constituent.
+
+An enrolled host persists the verified checkpoint and then confirms its
+position over the enrolment connection. The control process resolves the
+position against exact committed evidence before it records the host's
+confirmation. The installation operator can read
+`GET /installation/control-set` to see the current voter set, pending
+membership intent, and the last confirmed set for each host still awaiting
+confirmation. The query requires a ReadIndex barrier.
 
 Membership transitions must use one policy hook so a later package can
 refuse a transition while a lease grant is unexpired. Loss-decision commits
