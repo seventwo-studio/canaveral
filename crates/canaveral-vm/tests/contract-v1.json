@@ -1,0 +1,50 @@
+{
+  "probe": {
+    "architectures": ["x86_64", "aarch64"],
+    "accelerator_present": true,
+    "limits": {"vcpus": 8, "memory_mib": 4096},
+    "supervised_deadlines": true,
+    "driver_version": "0.1.0"
+  },
+  "prepared": {
+    "instance": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "installation": "00000000-0000-0000-0000-000000000002",
+      "ownership": "00000000-0000-0000-0000-000000000003"
+    },
+    "serial_log": "/fixture/serial.log",
+    "agent_socket": "/fixture/agent.sock"
+  },
+  "observation": {"state": "suspended", "generation": "00000000-0000-0000-0000-000000000004"},
+  "vm_state": "running",
+  "stop_outcome": "exited_unverified",
+  "driver_error": {"OutcomeUnknown": "pid_namespace_unverified"},
+  "error_code": "stale_run",
+  "continuous_instant": {"secs": 42, "nanos": 3},
+  "run_ref": {
+    "instance": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "installation": "00000000-0000-0000-0000-000000000002",
+      "ownership": "00000000-0000-0000-0000-000000000003"
+    },
+    "generation": "00000000-0000-0000-0000-000000000004"
+  },
+  "instance_handle": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "installation": "00000000-0000-0000-0000-000000000002",
+    "ownership": "00000000-0000-0000-0000-000000000003"
+  },
+  "vm_spec": {
+    "architecture": "x86_64",
+    "vcpus": 2,
+    "memory_mib": 1024,
+    "disk": {
+      "base": "/fixture/base.raw",
+      "sha256": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    },
+    "boot": {"Kernel": {"kernel": "/fixture/kernel", "initrd": null, "command_line": "console=ttyS0"}},
+    "network": {"NamedAttachment": "tap-0"},
+    "serial_log": true,
+    "agent_channel": false
+  }
+}

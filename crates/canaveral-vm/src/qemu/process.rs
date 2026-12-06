@@ -12,7 +12,7 @@ use std::{
     ffi::CString,
     fs::{self, File},
     io::{self, Read},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt},
@@ -31,12 +31,20 @@ pub(super) const PROCESS_TOKEN_ENV: &str = "CANAVERAL_QEMU_PROCESS";
 pub(super) struct Identity {
     pub(super) pid: i32,
     start_ticks: u64,
+    session: i32,
+    cgroup: String,
     pub(super) token: Uuid,
 }
 
-fn stat(pid: Pid) -> io::Result<(u64, bool)> {
-    let path = format!("/proc/{}/stat", pid.as_raw_nonzero());
-    let data = fs::read(path)?;
+struct ProcStat {
+    pgid: i32,
+    session: i32,
+    start_ticks: u64,
+    exited: bool,
+}
+
+fn stat(path: &Path) -> io::Result<ProcStat> {
+    let data = fs::read(path.join("stat"))?;
     // comm can contain spaces, parentheses, or non-UTF-8 bytes.
     let end = data
         .iter()
@@ -45,26 +53,94 @@ fn stat(pid: Pid) -> io::Result<(u64, bool)> {
     let fields = std::str::from_utf8(&data[end + 1..]).map_err(|_| io::ErrorKind::InvalidData)?;
     let mut fields = fields.split_ascii_whitespace();
     let state = fields.next().ok_or(io::ErrorKind::InvalidData)?;
-    let start_ticks = fields
-        .nth(18)
+    let pgid = fields
+        .nth(1)
         .and_then(|field| field.parse().ok())
         .ok_or(io::ErrorKind::InvalidData)?;
-    Ok((start_ticks, matches!(state, "Z" | "X")))
+    let session = fields
+        .next()
+        .and_then(|field| field.parse().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let start_ticks = fields
+        .nth(15)
+        .and_then(|field| field.parse().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok(ProcStat {
+        pgid,
+        session,
+        start_ticks,
+        exited: matches!(state, "Z" | "X"),
+    })
+}
+
+fn cgroup(path: &Path) -> io::Result<String> {
+    let membership = fs::read_to_string(path.join("cgroup"))?;
+    if let Some(unified) = membership.lines().find_map(|line| line.strip_prefix("0::")) {
+        return unified
+            .starts_with('/')
+            .then(|| unified.to_owned())
+            .ok_or_else(|| io::ErrorKind::InvalidData.into());
+    }
+    // A nondelegated run can also share cgroup v1 hierarchies. Keep the
+    // complete membership comparable, and fail closed on missing data.
+    let mut groups: Vec<_> = membership.lines().collect();
+    if groups.is_empty()
+        || groups.iter().any(|entry| {
+            !entry
+                .splitn(3, ':')
+                .nth(2)
+                .is_some_and(|path| path.starts_with('/'))
+        })
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    groups.sort_unstable();
+    Ok(groups.join("\n"))
+}
+
+pub(super) fn elapsed_ticks() -> io::Result<u64> {
+    // SAFETY: sysconf reads the kernel's exported proc clock frequency.
+    let frequency = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if frequency <= 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let elapsed = BootInstant::now().portable().elapsed().as_nanos();
+    (elapsed * frequency as u128 / 1_000_000_000)
+        .try_into()
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 impl Identity {
-    pub(super) fn record(pid: u32, token: Uuid) -> io::Result<Self> {
+    pub(super) fn record(
+        pid: u32,
+        token: Uuid,
+        workload_cgroup: Option<&Path>,
+    ) -> io::Result<Self> {
         let pid = i32::try_from(pid)
             .ok()
             .and_then(Pid::from_raw)
             .ok_or(io::ErrorKind::InvalidData)?;
-        let (start_ticks, exited) = stat(pid)?;
-        if exited {
+        let procdir = std::path::PathBuf::from(format!("/proc/{}", pid.as_raw_nonzero()));
+        let captured = stat(&procdir)?;
+        if captured.exited {
             return Err(io::ErrorKind::NotFound.into());
         }
+        let group = match workload_cgroup {
+            Some(path) => format!(
+                "/{}",
+                path.canonicalize()?
+                    .strip_prefix("/sys/fs/cgroup")
+                    .map_err(|_| io::ErrorKind::InvalidInput)?
+                    .to_str()
+                    .ok_or(io::ErrorKind::InvalidInput)?
+            ),
+            None => cgroup(&procdir)?,
+        };
         Ok(Self {
             pid: pid.as_raw_nonzero().get(),
-            start_ticks,
+            start_ticks: captured.start_ticks,
+            session: captured.session,
+            cgroup: group,
             token,
         })
     }
@@ -80,12 +156,13 @@ impl Identity {
             pid,
             fd: Arc::new(fd),
         };
-        let (ticks, exited) = match stat(pid) {
+        let procdir = std::path::PathBuf::from(format!("/proc/{}", self.pid));
+        let captured = match stat(&procdir) {
             Ok(stat) => stat,
             Err(_) if process.exited()? => return Ok(None),
             Err(error) => return Err(error),
         };
-        if ticks != self.start_ticks || exited || process.exited()? {
+        if captured.start_ticks != self.start_ticks || captured.exited || process.exited()? {
             return Ok(None);
         }
         let env = fs::read(format!("/proc/{}/environ", self.pid));
@@ -168,7 +245,7 @@ impl Process {
     }
 
     pub(super) fn group_empty(&self) -> io::Result<bool> {
-        group_empty(self.pid.as_raw_nonzero().get())
+        group_empty(self.pid.as_raw_nonzero().get(), None)
     }
 
     pub(super) fn qmp(&self, dir: &Path, deadline: BootInstant) -> io::Result<Qmp> {
@@ -288,6 +365,16 @@ impl NativeExec {
 }
 
 pub(super) fn spawn_native(command: &mut Command) -> io::Result<Child> {
+    spawn_with_base(command, None, false)
+}
+
+pub(super) const CLOSE_RANGE_FAILURE: i32 = libc::ECANCELED;
+
+pub(super) fn spawn_with_base(
+    command: &mut Command,
+    base: Option<File>,
+    fail_close_range: bool,
+) -> io::Result<Child> {
     let executable = NativeExec::new(command)?;
     // SAFETY: this pre-exec callback uses only stack storage and async-signal-safe syscalls.
     // It never returns successfully to std's execvp shell fallback.
@@ -302,8 +389,15 @@ pub(super) fn spawn_native(command: &mut Command) -> io::Result<Child> {
             // Mark inherited descriptors close-on-exec, including the std
             // exec error pipe and our ELF fd. Both are needed until exec.
             const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
-            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0 {
-                return Err(io::Error::last_os_error());
+            if fail_close_range
+                || libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0
+            {
+                return Err(io::Error::from_raw_os_error(CLOSE_RANGE_FAILURE));
+            }
+            if let Some(base) = &base {
+                if libc::fcntl(base.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Err(executable.exec())
         })
@@ -311,7 +405,17 @@ pub(super) fn spawn_native(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
-fn group_empty(group: i32) -> io::Result<bool> {
+fn foreign_group_member(
+    identity: &Identity,
+    ended: Option<u64>,
+    stat: &ProcStat,
+    cgroup: &str,
+) -> bool {
+    ended.is_some_and(|ended| stat.start_ticks > ended)
+        || (stat.session != identity.session && cgroup != identity.cgroup)
+}
+
+fn group_empty(group: i32, exit: Option<(&Identity, Option<u64>)>) -> io::Result<bool> {
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         if !entry
@@ -321,42 +425,118 @@ fn group_empty(group: i32) -> io::Result<bool> {
         {
             continue;
         }
-        let bytes = match fs::read(entry.path().join("stat")) {
-            Ok(bytes) => bytes,
-            Err(error)
-                if matches!(error.kind(), io::ErrorKind::NotFound)
-                    || error.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                continue
-            }
+        let path = entry.path();
+        let process = match stat(&path) {
+            Ok(process) => process,
+            Err(error) if vanished(&error) => continue,
             Err(error) => return Err(error),
         };
-        let end = bytes
-            .iter()
-            .rposition(|byte| *byte == b')')
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let text =
-            std::str::from_utf8(&bytes[end + 1..]).map_err(|_| io::ErrorKind::InvalidData)?;
-        let mut fields = text.split_ascii_whitespace();
-        let state = fields.next().ok_or(io::ErrorKind::InvalidData)?;
-        let pgid: i32 = fields
-            .nth(1)
-            .and_then(|value| value.parse().ok())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        if pgid == group && !matches!(state, "Z" | "X") {
-            return Ok(false);
+        if process.pgid != group || process.exited {
+            continue;
         }
+        if let Some((identity, ended)) = exit {
+            let group = match cgroup(&path) {
+                Ok(group) => group,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            // PID reuse between the stat and cgroup reads cannot lend a
+            // different process's cgroup to this stat snapshot.
+            match stat(&path) {
+                Ok(check)
+                    if check.start_ticks == process.start_ticks
+                        && check.pgid == process.pgid
+                        && check.session == process.session => {}
+                Err(error) if vanished(&error) => continue,
+                _ => return Err(io::ErrorKind::InvalidData.into()),
+            }
+            if foreign_group_member(identity, ended, &process, &group) {
+                continue;
+            }
+        }
+        return Ok(false);
     }
     Ok(true)
 }
 
-pub(super) fn verify_group_empty(identity: Option<&Identity>) -> crate::Result<()> {
+fn vanished(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
+pub(super) fn verify_group_empty(
+    identity: Option<&Identity>,
+    ended: Option<u64>,
+) -> crate::Result<()> {
     if let Some(identity) = identity {
-        if !matches!(group_empty(identity.pid), Ok(true)) {
+        if !matches!(group_empty(identity.pid, Some((identity, ended))), Ok(true)) {
             return Err(crate::DriverError::OutcomeUnknown(
                 crate::ErrorCode::RunContainmentUnverified,
             ));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_independent_members_are_excluded_after_leader_exit() {
+        let identity = Identity {
+            pid: 40,
+            start_ticks: 100,
+            session: 8,
+            cgroup: "/old".into(),
+            token: Uuid::nil(),
+        };
+        let mut member = ProcStat {
+            pgid: 40,
+            session: 8,
+            start_ticks: 201,
+            exited: false,
+        };
+        assert!(foreign_group_member(&identity, Some(200), &member, "/old"));
+        assert!(!foreign_group_member(&identity, None, &member, "/old"));
+        member.start_ticks = 200;
+        assert!(!foreign_group_member(&identity, Some(200), &member, "/old"));
+        member.session = 9;
+        assert!(!foreign_group_member(&identity, Some(200), &member, "/old"));
+        assert!(foreign_group_member(&identity, None, &member, "/new"));
+        member.session = 8;
+        assert!(!foreign_group_member(&identity, None, &member, "/new"));
+    }
+}
+
+pub(super) fn take_inherited_base(value: &std::ffi::OsStr) -> io::Result<File> {
+    let fd = value
+        .to_str()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|fd| *fd >= 3)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    // SAFETY: F_GETFL checks the selected process-local descriptor, passed
+    // exclusively to this helper through its private exec invocation.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the helper has just been exec'd. No Rust owner exists for this
+    // explicitly inherited descriptor, and ownership transfers only once.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+pub(super) struct PidNamespace {
+    dev: u64,
+    ino: u64,
+}
+
+impl PidNamespace {
+    pub(super) fn current() -> io::Result<Self> {
+        let metadata = fs::metadata("/proc/self/ns/pid")?;
+        Ok(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
 }

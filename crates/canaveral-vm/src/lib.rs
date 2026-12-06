@@ -79,22 +79,22 @@ impl fmt::Debug for InstanceHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Limits {
     pub vcpus: u16,
     pub memory_mib: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Probe {
     pub architectures: Vec<Architecture>,
     pub accelerator_present: bool,
     pub limits: Limits,
     pub supervised_deadlines: bool,
-    pub driver_version: &'static str,
+    pub driver_version: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Prepared {
     pub instance: InstanceHandle,
     pub serial_log: Option<PathBuf>,
@@ -109,7 +109,7 @@ pub struct RunRef {
 
 /// Duration since a host-local continuous clock origin. Never transfer an
 /// instant across boots or machines. A driver obtains it with continuous_now.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 pub struct ContinuousInstant(Duration);
 
 impl ContinuousInstant {
@@ -126,7 +126,9 @@ impl ContinuousInstant {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
 pub enum VmState {
     Stopped,
     Running,
@@ -135,9 +137,11 @@ pub enum VmState {
     LaunchUnknown,
     ExitedUnverified,
     NotOwned,
+    #[serde(other)]
+    Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct Observation {
     pub state: VmState,
     pub generation: Option<Uuid>,
@@ -149,13 +153,17 @@ impl Observation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
 pub enum StopOutcome {
     Stopped,
     ExitedUnverified,
+    #[serde(other)]
+    Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum DriverError {
     Refused(ErrorCode),
     Failed(ErrorCode),
@@ -178,12 +186,22 @@ pub type Result<T> = std::result::Result<T, DriverError>;
 
 /// Synchronous local operations. Call from a blocking executor if necessary.
 /// On OutcomeUnknown, observe before deciding what to do next.
+///
+/// A supervised deadline continues while the guest is paused and survives a
+/// driver restart. It counts time spent suspended, but enforcement can run
+/// only after the host wakes. There is no disarm. A renewal with an equal
+/// fencing epoch may extend the deadline, while a lower epoch never does.
+/// Use the same host clock origin for the entire run.
 pub trait Driver: Send + Sync {
     fn probe(&self) -> Result<Probe>;
     fn list(&self) -> Result<Vec<Prepared>>;
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared>;
+    /// Refuses a run that requires supervised start.
     fn start(&self, instance: &InstanceHandle) -> Result<RunRef>;
-    /// Start with vCPUs halted. Resume requires an armed deadline for this run.
+    /// Prepare a supervised run without executing guest instructions. Where
+    /// the platform has no native paused-start state, configure the guest
+    /// and leave it unstarted. The driver's own timer must be armed before
+    /// resume can execute the first instruction.
     /// A driver that lacks this capability refuses with DeadlineUnsupported.
     fn start_paused(&self, instance: &InstanceHandle) -> Result<RunRef>;
     fn continuous_now(&self) -> Result<ContinuousInstant>;
@@ -201,8 +219,13 @@ pub trait Driver: Send + Sync {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ErrorCode {
     BaseImageVerificationFailed,
+    CgroupDelegationUnavailable,
+    CgroupKillUnavailable,
+    CloseRangeUnavailable,
+    PidNamespaceUnverified,
     CannotConfirmDurableInstanceDeletion,
     CannotConfirmDurableInstanceDirectory,
     CannotConfirmLaunchIntentRemoval,
@@ -260,4 +283,6 @@ pub enum ErrorCode {
     UnsupportedBoot,
     UnsupportedOrInvalidVmSpec,
     WatchdogAcknowledgementUnavailable,
+    #[serde(other)]
+    Unknown,
 }

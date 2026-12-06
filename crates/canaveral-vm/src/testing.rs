@@ -28,6 +28,12 @@ pub enum RecoveryCut {
     GuestExit,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopCut {
+    LoseHaltProof,
+    ObscureExit,
+}
+
 pub trait Fixture {
     type Driver: Driver;
 
@@ -36,6 +42,8 @@ pub trait Fixture {
     fn spec(&self, id: Uuid) -> VmSpec;
     fn interrupt_launch(&self, cut: LaunchCut);
     fn interrupt_recovery(&self, instance: &InstanceHandle, cut: RecoveryCut);
+    fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>);
+    fn process_has_exited(&self, run: &RunRef) -> bool;
 }
 
 fn reference(instance: &InstanceHandle, observed: Observation) -> RunRef {
@@ -172,6 +180,10 @@ pub fn driver_conformance(fixture: &impl Fixture) {
         );
         fixture.reopen().arm_deadline(&next, until, 2).unwrap();
         assert_eq!(
+            fixture.reopen().start(instance),
+            Err(DriverError::Refused(ErrorCode::DeadlineRequired))
+        );
+        assert_eq!(
             fixture.reopen().arm_deadline(&next, until, 1),
             Err(DriverError::Refused(ErrorCode::DeadlineEpochStale))
         );
@@ -181,6 +193,10 @@ pub fn driver_conformance(fixture: &impl Fixture) {
         fixture.reopen().start(instance).unwrap()
     };
     assert_ne!(run, second);
+    assert_eq!(
+        fixture.reopen().acknowledge_exit(&run),
+        Err(DriverError::Refused(ErrorCode::StaleRun))
+    );
     assert_eq!(
         fixture.reopen().pause(&run),
         Err(DriverError::Refused(ErrorCode::StaleRun))
@@ -210,6 +226,50 @@ pub fn driver_conformance(fixture: &impl Fixture) {
         fixture.reopen().force_stop(&third),
         Ok(StopOutcome::Stopped)
     );
+    for cut in [
+        None,
+        Some(StopCut::LoseHaltProof),
+        Some(StopCut::ObscureExit),
+    ] {
+        eprintln!("conformance stop cut {cut:?}");
+        let live = fixture.reopen().start(instance).unwrap();
+        assert!(!fixture.process_has_exited(&live));
+        fixture.set_stop_cut(&live, cut);
+        let stopped = fixture.reopen().force_stop(&live);
+        match cut {
+            None => {
+                assert_eq!(stopped, Ok(StopOutcome::Stopped));
+                assert_eq!(observe().state, Stopped);
+            }
+            Some(StopCut::LoseHaltProof) => {
+                assert_eq!(stopped, Ok(StopOutcome::ExitedUnverified));
+                assert_eq!(observe().state, ExitedUnverified);
+            }
+            Some(StopCut::ObscureExit) => {
+                assert!(matches!(
+                    stopped,
+                    Err(DriverError::OutcomeUnknown(_)) | Ok(StopOutcome::Unknown)
+                ));
+                assert!(matches!(
+                    fixture.reopen().observe(instance),
+                    Err(DriverError::OutcomeUnknown(_))
+                        | Ok(Observation {
+                            state: VmState::Unknown,
+                            ..
+                        })
+                ));
+            }
+        }
+        assert!(fixture.process_has_exited(&live));
+        fixture.set_stop_cut(&live, None);
+        if cut.is_some() {
+            assert_eq!(
+                fixture.reopen().force_stop(&live),
+                Ok(StopOutcome::ExitedUnverified)
+            );
+            fixture.reopen().acknowledge_exit(&live).unwrap();
+        }
+    }
     fixture.reopen().destroy(instance).unwrap();
     assert_eq!(observe().state, NotOwned);
     let replacement = fixture.reopen().prepare(id, &spec).unwrap();
@@ -246,6 +306,7 @@ struct Instance {
     observation: Observation,
     supervised: bool,
     deadline: Option<(u64, ContinuousInstant)>,
+    stop_cut: Option<StopCut>,
 }
 
 struct State {
@@ -391,6 +452,7 @@ impl MemoryDriver {
                         instance.observation = Observation::new(current, Some(Uuid::new_v4()));
                         instance.supervised = paused;
                         instance.deadline = None;
+                        instance.stop_cut = None;
                         if cut.is_some() {
                             return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
                         }
@@ -401,8 +463,8 @@ impl MemoryDriver {
                     VmState::Paused if paused && !instance.supervised => {
                         return Err(DriverError::Refused(ErrorCode::DeadlineRequired))
                     }
-                    VmState::Paused
-                        if !paused && instance.supervised && instance.deadline.is_none() =>
+                    VmState::Running | VmState::Paused | VmState::Suspended
+                        if !paused && instance.supervised =>
                     {
                         return Err(DriverError::Refused(ErrorCode::DeadlineRequired))
                     }
@@ -429,7 +491,7 @@ impl Driver for MemoryDriver {
                     memory_mib: 1 << 20,
                 },
                 supervised_deadlines: true,
-                driver_version: env!("CARGO_PKG_VERSION"),
+                driver_version: env!("CARGO_PKG_VERSION").into(),
             })
         })
     }
@@ -476,6 +538,7 @@ impl Driver for MemoryDriver {
                     observation: Observation::new(VmState::Stopped, None),
                     supervised: false,
                     deadline: None,
+                    stop_cut: None,
                 },
             );
             Ok(prepared)
@@ -547,6 +610,15 @@ impl Driver for MemoryDriver {
 
     fn force_stop(&self, run: &RunRef) -> Result<StopOutcome> {
         self.mutate(Operation::ForceStop, run, |instance, _| {
+            if instance.stop_cut == Some(StopCut::ObscureExit) {
+                instance.observation.state = VmState::ExitedUnverified;
+                return Err(DriverError::OutcomeUnknown(
+                    ErrorCode::CannotVerifyWorkloadStop,
+                ));
+            }
+            if instance.stop_cut == Some(StopCut::LoseHaltProof) {
+                instance.observation.state = VmState::ExitedUnverified;
+            }
             if instance.observation.state == VmState::ExitedUnverified {
                 return Ok(StopOutcome::ExitedUnverified);
             }
@@ -556,12 +628,12 @@ impl Driver for MemoryDriver {
     }
 
     fn observe(&self, handle: &InstanceHandle) -> Result<Observation> {
-        self.perform(Operation::Observe, |state| {
-            Ok(self
-                .find(state, handle)
-                .map_or(Observation::new(VmState::NotOwned, None), |instance| {
-                    instance.observation
-                }))
+        self.perform(Operation::Observe, |state| match self.find(state, handle) {
+            Ok(instance) if instance.stop_cut == Some(StopCut::ObscureExit) => Err(
+                DriverError::OutcomeUnknown(ErrorCode::CannotVerifyWorkloadStop),
+            ),
+            Ok(instance) => Ok(instance.observation),
+            Err(_) => Ok(Observation::new(VmState::NotOwned, None)),
         })
     }
 
@@ -632,6 +704,22 @@ mod tests {
         }
         fn interrupt_recovery(&self, handle: &InstanceHandle, cut: RecoveryCut) {
             self.interrupt_recovery(handle, cut);
+        }
+
+        fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>) {
+            self.find(&mut self.state.lock().unwrap(), &run.instance)
+                .unwrap()
+                .stop_cut = cut;
+        }
+
+        fn process_has_exited(&self, run: &RunRef) -> bool {
+            let mut state = self.state.lock().unwrap();
+            let instance = self.find(&mut state, &run.instance).unwrap();
+            assert_eq!(instance.observation.generation, Some(run.generation));
+            matches!(
+                instance.observation.state,
+                VmState::Stopped | VmState::ExitedUnverified
+            )
         }
     }
 

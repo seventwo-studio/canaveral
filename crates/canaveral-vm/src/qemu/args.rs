@@ -74,6 +74,7 @@ pub(super) fn build(
     directory: &Path,
     software: bool,
     firmware: Option<&Path>,
+    base_fd: i32,
 ) -> io::Result<Vec<String>> {
     validate(spec, directory)?;
     let (machine, qemu_cpu) = match (spec.architecture, software) {
@@ -83,24 +84,44 @@ pub(super) fn build(
         (Architecture::Aarch64, false) => ("virt", "host"),
     };
     let mut arguments = vec![
-        "-nodefaults".into(), "-no-user-config".into(), "-display".into(), "none".into(),
-        "-monitor".into(), "none".into(), "-S".into(), "-accel".into(),
+        "-nodefaults".into(),
+        "-no-user-config".into(),
+        "-display".into(),
+        "none".into(),
+        "-monitor".into(),
+        "none".into(),
+        "-S".into(),
+        "-accel".into(),
         if software { "tcg" } else { "kvm" }.into(),
-        "-machine".into(), machine.into(), "-cpu".into(), qemu_cpu.into(),
-        "-smp".into(), spec.vcpus.to_string(), "-m".into(), spec.memory_mib.to_string(),
+        "-machine".into(),
+        machine.into(),
+        "-cpu".into(),
+        qemu_cpu.into(),
+        "-smp".into(),
+        spec.vcpus.to_string(),
+        "-m".into(),
+        spec.memory_mib.to_string(),
         "-qmp".into(),
-        format!("unix:{},server=on,wait=off", clean_path(&directory.join(QMP_SOCKET))?),
+        format!(
+            "unix:{},server=on,wait=off",
+            clean_path(&directory.join(QMP_SOCKET))?
+        ),
+        "-add-fd".into(),
+        format!("fd={base_fd},set=1"),
         "-blockdev".into(),
         json!({
             "driver": "raw", "node-name": "base", "read-only": true,
-            "file": { "driver": "file", "filename": clean_path(&spec.disk.base)?, "read-only": true }
-        }).to_string(),
+            "file": { "driver": "file", "filename": "/dev/fdset/1", "read-only": true }
+        })
+        .to_string(),
         "-blockdev".into(),
         json!({
             "driver": "qcow2", "node-name": "boot", "backing": "base",
             "file": { "driver": "file", "filename": clean_path(&directory.join(OVERLAY))? }
-        }).to_string(),
-        "-device".into(), "virtio-blk-pci,drive=boot,bootindex=0".into(),
+        })
+        .to_string(),
+        "-device".into(),
+        "virtio-blk-pci,drive=boot,bootindex=0".into(),
     ];
     if spec.serial_log {
         arguments.extend([
@@ -197,7 +218,7 @@ mod tests {
     #[test]
     fn kernel_kvm_arguments() {
         let spec = spec();
-        let actual = build(&spec, Path::new("/private/vm"), false, None).unwrap();
+        let actual = build(&spec, Path::new("/private/vm"), false, None, 3).unwrap();
         assert_eq!(actual.join("\n") + "\n", include_str!("kernel-kvm.txt"));
     }
 
@@ -212,6 +233,7 @@ mod tests {
             Path::new("/private/vm"),
             true,
             Some(Path::new("/images/uefi.fd")),
+            3,
         )
         .unwrap();
         assert_eq!(actual.join("\n") + "\n", include_str!("firmware-tcg.txt"));
@@ -221,9 +243,9 @@ mod tests {
     fn rejects_options_and_artifact_collisions() {
         let mut invalid = spec();
         invalid.network = Network::NamedAttachment("tap0,script=/bad".into());
-        assert!(build(&invalid, Path::new("/private/vm"), false, None).is_err());
+        assert!(build(&invalid, Path::new("/private/vm"), false, None, 3).is_err());
         let mut invalid = spec();
         invalid.disk.base = "/private/vm/boot.qcow2".into();
-        assert!(build(&invalid, Path::new("/private/vm"), false, None).is_err());
+        assert!(build(&invalid, Path::new("/private/vm"), false, None, 3).is_err());
     }
 }

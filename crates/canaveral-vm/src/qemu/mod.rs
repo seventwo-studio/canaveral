@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io,
+    os::fd::AsRawFd,
     os::unix::{
         fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
@@ -36,6 +37,8 @@ use self::{
 
 const RECORD: &str = "owner.json";
 const RUN: &str = "run.json";
+const LAUNCH_FAILURE: &str = "launch-failure.json";
+const ENDED: &str = "ended.json";
 const HALT: &str = "halt.json";
 const OVERLAY: &str = "boot.qcow2";
 const FIRMWARE_VARS: &str = "firmware-vars.fd";
@@ -88,6 +91,8 @@ struct Record {
     handle: InstanceHandle,
     spec: VmSpec,
     firmware_code: Option<PathBuf>,
+    #[serde(default)]
+    base_stamp: Option<disk::BaseStamp>,
 }
 
 impl Record {
@@ -109,6 +114,8 @@ struct Run {
     software: bool,
     cgroup_subtree: Option<PathBuf>,
     identity: Option<Identity>,
+    namespace: process::PidNamespace,
+    base_stamp: disk::BaseStamp,
     supervised: bool,
     startup_deadline_ns: u64,
     #[cfg(feature = "testing")]
@@ -178,7 +185,49 @@ fn read_run(dir: &Path) -> Result<Option<Run>> {
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
 }
 
+fn validate_namespace(run: &Run) -> Result<()> {
+    if process::PidNamespace::current().ok() != Some(run.namespace) {
+        return Err(DriverError::OutcomeUnknown(
+            ErrorCode::PidNamespaceUnverified,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+struct LaunchFailure {
+    generation: Uuid,
+    code: ErrorCode,
+    detail: String,
+}
+
+fn launch_error(
+    dir: &Path,
+    generation: Uuid,
+    code: ErrorCode,
+    detail: &'static str,
+) -> DriverError {
+    let report = LaunchFailure {
+        generation,
+        code,
+        detail: detail.into(),
+    };
+    let _ = disk::write(&dir.join(LAUNCH_FAILURE), &report);
+    DriverError::Failed(code)
+}
+
+fn read_launch_error(dir: &Path, run: &Run) -> Result<Option<ErrorCode>> {
+    read_optional::<LaunchFailure>(&dir.join(LAUNCH_FAILURE))
+        .map(|report| {
+            report
+                .filter(|report| report.generation == run.generation)
+                .map(|report| report.code)
+        })
+        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
+}
+
 fn process_for(run: &Run, boot: Uuid) -> Result<Option<Process>> {
+    validate_namespace(run)?;
     run.process(boot)
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotVerifyProcessIdentity))
 }
@@ -315,7 +364,13 @@ impl QemuDriver {
         self.command(run, "system_powerdown")
     }
 
-    fn launch(&self, dir: &Path, supervised: bool) -> Result<()> {
+    fn launch(
+        &self,
+        dir: &Path,
+        supervised: bool,
+        base: File,
+        base_stamp: disk::BaseStamp,
+    ) -> Result<()> {
         let deadline = BootInstant::after(START_TIMEOUT);
         let generation = Uuid::new_v4();
         #[cfg(feature = "testing")]
@@ -328,6 +383,9 @@ impl QemuDriver {
             software: self.software,
             cgroup_subtree: self.config.cgroup_subtree.clone(),
             identity: None,
+            base_stamp,
+            namespace: process::PidNamespace::current()
+                .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::PidNamespaceUnverified))?,
             supervised,
             startup_deadline_ns: deadline.nanos().expect("local timeout is representable"),
             #[cfg(feature = "testing")]
@@ -345,9 +403,12 @@ impl QemuDriver {
             watchdog::WATCH,
             dir.to_str().expect("validated path"),
             &generation.to_string(),
+            &base.as_raw_fd().to_string(),
         ]);
         command.process_group(0);
-        match process::spawn_native(&mut command) {
+        let fail_close_range =
+            cfg!(feature = "testing") && dir.join("fixture-close-range").exists();
+        match process::spawn_with_base(&mut command, Some(base), fail_close_range) {
             Ok(mut child) => {
                 let cgroup = dir
                     .file_name()
@@ -362,11 +423,20 @@ impl QemuDriver {
                 });
                 Ok(())
             }
-            Err(_) => {
-                clear_run(dir)?;
-                // No child is issued if spawn fails.
-                Err(DriverError::Failed(ErrorCode::CannotLaunchWatchdog))
+            Err(error) if error.raw_os_error() == Some(process::CLOSE_RANGE_FAILURE) => {
+                Err(launch_error(
+                    dir,
+                    generation,
+                    ErrorCode::CloseRangeUnavailable,
+                    "cannot close inherited descriptors",
+                ))
             }
+            Err(_) => Err(launch_error(
+                dir,
+                generation,
+                ErrorCode::CannotLaunchWatchdog,
+                "cannot start the watchdog",
+            )),
         }
     }
 
@@ -376,17 +446,23 @@ impl QemuDriver {
         while !deadline.expired() {
             let (lock, dir, record) = self.lock_owned(handle)?;
             if let Some(run) = read_run(&dir)? {
+                validate_namespace(&run)?;
+                if launched {
+                    if let Some(code) = read_launch_error(&dir, &run)? {
+                        return Err(DriverError::Failed(code));
+                    }
+                }
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
+                        if run.supervised && !paused {
+                            return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                        }
                         if halt_recorded(&dir, &run)? {
                             return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
                         }
                         let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
                         if let Ok(mut qmp) = process.qmp(&dir, qmp_deadline) {
                             match qmp.status(qmp_deadline) {
-                                Ok(Status::Prelaunch) if !paused && run.supervised => {
-                                    return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
-                                }
                                 Ok(Status::Prelaunch) if !paused => {
                                     status_change(&mut qmp, "cont", true, qmp_deadline)?;
                                     #[cfg(feature = "testing")]
@@ -472,12 +548,31 @@ impl QemuDriver {
                         ErrorCode::KvmRequiresANativeGuestArchitecture,
                     ));
                 }
-                disk::raw_base(&record.spec.disk.base, &record.spec.disk.sha256)
-                    .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
-                // The startup window measures watchdog/QMP readiness, not hashing large bases.
+                drop(lock);
+                let (base, stamp) = disk::open_base(
+                    &record.spec.disk.base,
+                    &record.spec.disk.sha256,
+                    record.base_stamp,
+                    &dir,
+                )
+                .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
+                let (_lock, dir, mut current) = self.lock_owned(handle)?;
+                if read_run(&dir)?.is_some() {
+                    continue;
+                }
+                base_stamp_check(stamp, &base)?;
+                if current.base_stamp != Some(stamp) {
+                    current.base_stamp = Some(stamp);
+                    disk::write(&dir.join(RECORD), &current).map_err(|_| {
+                        DriverError::OutcomeUnknown(
+                            ErrorCode::CannotConfirmDurableInstanceDirectory,
+                        )
+                    })?;
+                }
                 deadline = BootInstant::after(START_TIMEOUT);
-                self.launch(&dir, paused)?;
+                self.launch(&dir, paused, base, stamp)?;
                 launched = true;
+                continue;
             }
             drop(lock);
             deadline.sleep_slice();
@@ -514,20 +609,26 @@ impl QemuDriver {
         }
     }
 
-    fn stage(&self, directory: &Path, spec: &VmSpec, handle: &InstanceHandle) -> Result<()> {
+    fn stage(
+        &self,
+        directory: &Path,
+        spec: &VmSpec,
+        handle: &InstanceHandle,
+        base_stamp: disk::BaseStamp,
+    ) -> Result<()> {
         let create = || -> io::Result<()> {
             let temporary = tempfile::Builder::new()
                 .prefix(".stage-")
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&self.config.root)?;
             let dir = temporary.path();
-            disk::raw_base(&spec.disk.base, &spec.disk.sha256)?;
             let overlay = dir.join(OVERLAY);
             let mut tool = quiet_command(&self.config.qemu_img);
             process::configure_child(&mut tool);
-            tool.args(["create", "-f", "qcow2", "-F", "raw", "-b"])
+            tool.args(["create", "-u", "-f", "qcow2", "-F", "raw", "-b"])
                 .arg(&spec.disk.base)
-                .arg(&overlay);
+                .arg(&overlay)
+                .arg(base_stamp.size.to_string());
             let child = process::spawn_native(&mut tool)?;
             wait_tool(child)?;
             disk::sync(&overlay)?;
@@ -560,6 +661,7 @@ impl QemuDriver {
                     spec: spec.clone(),
                     handle: handle.clone(),
                     firmware_code: firmware.map(|fw| fw.code.clone()),
+                    base_stamp: Some(base_stamp),
                 },
             )?;
             fs::rename(dir, directory)
@@ -615,13 +717,51 @@ fn matching_run(dir: &Path, reference: &RunRef) -> Result<Run> {
         .ok_or(DriverError::Refused(ErrorCode::StaleRun))
 }
 
+fn base_stamp_check(stamp: disk::BaseStamp, base: &File) -> Result<()> {
+    stamp
+        .verify(base)
+        .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))
+}
+
+#[derive(Deserialize, Serialize)]
+struct RunEnd {
+    generation: Uuid,
+    ticks: u64,
+}
+
+fn record_end(dir: &Path, run: &Run) -> io::Result<()> {
+    let path = dir.join(ENDED);
+    if read_optional::<RunEnd>(&path)?.is_some_and(|end| end.generation == run.generation) {
+        return Ok(());
+    }
+    disk::write(
+        &path,
+        &RunEnd {
+            generation: run.generation,
+            ticks: process::elapsed_ticks()?,
+        },
+    )
+}
+
 fn absent_state(dir: &Path, id: Uuid, run: &Run, boot: Uuid) -> Result<VmState> {
+    validate_namespace(run)?;
     if run.boot != boot {
         return Ok(VmState::Stopped);
     }
+    #[cfg(feature = "testing")]
+    if dir.join("fixture-hide-exit").exists() {
+        return Err(DriverError::OutcomeUnknown(
+            ErrorCode::CannotVerifyWorkloadStop,
+        ));
+    }
     watchdog::verify_empty(id, run)?;
-    process::verify_group_empty(run.identity.as_ref())?;
-    if halt_recorded(dir, run)? {
+    let ended = read_optional::<RunEnd>(&dir.join(ENDED))
+        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::RunContainmentUnverified))?
+        .filter(|end| end.generation == run.generation);
+    process::verify_group_empty(run.identity.as_ref(), ended.map(|end| end.ticks))?;
+    if halt_recorded(dir, run)?
+        || (run.identity.is_none() && read_launch_error(dir, run)?.is_some())
+    {
         return Ok(VmState::Stopped);
     }
     Ok(if run.pending(boot) {
@@ -659,7 +799,7 @@ impl Driver for QemuDriver {
             accelerator_present,
             limits: self.config.limits,
             supervised_deadlines: true,
-            driver_version: env!("CARGO_PKG_VERSION"),
+            driver_version: env!("CARGO_PKG_VERSION").into(),
         })
     }
 
@@ -694,7 +834,26 @@ impl Driver for QemuDriver {
             return Err(DriverError::Refused(ErrorCode::UnsupportedBoot));
         }
         let handle = InstanceHandle::issue(self.config.installation, id);
-        self.stage(&dir, spec, &handle)?;
+        drop(_lock);
+        let (base, stamp) = disk::open_base(&spec.disk.base, &spec.disk.sha256, None, &dir)
+            .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
+        let _lock = retryable_lock(&self.config.root, id)?;
+        if let Some(record) = self.record(&dir)? {
+            if record.handle.installation != self.config.installation
+                || record.handle.id != id
+                || record.spec != *spec
+            {
+                return Err(DriverError::Refused(
+                    ErrorCode::InstanceOwnershipOrSpecDiffers,
+                ));
+            }
+            disk::sync(&self.config.root).map_err(|_| {
+                DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
+            })?;
+            return Ok(record.prepared(&dir));
+        }
+        base_stamp_check(stamp, &base)?;
+        self.stage(&dir, spec, &handle, stamp)?;
         Ok(self
             .record(&dir)?
             .ok_or(DriverError::OutcomeUnknown(

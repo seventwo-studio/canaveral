@@ -5,7 +5,7 @@ fn main() {}
 mod linux {
     use canaveral_vm::{
         qemu::{run_helper, Config, QemuDriver},
-        testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut},
+        testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut, StopCut},
         Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
         Network, RunRef, StopOutcome, VmSpec, VmState,
     };
@@ -181,6 +181,36 @@ mod linux {
                     _ => record["boot"] = json!(Uuid::new_v4()),
                 }
                 fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+            }
+        }
+        fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>) {
+            let dir = self.driver().instance_directory(run.instance.id);
+            for (marker, enabled) in [
+                ("fixture-drop-halt", cut == Some(StopCut::LoseHaltProof)),
+                ("fixture-hide-exit", cut == Some(StopCut::ObscureExit)),
+            ] {
+                let path = dir.join(marker);
+                if enabled {
+                    fs::write(path, b"").unwrap();
+                } else if let Err(error) = fs::remove_file(path) {
+                    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                }
+            }
+        }
+
+        fn process_has_exited(&self, run: &RunRef) -> bool {
+            let dir = self.driver().instance_directory(run.instance.id);
+            let pid = Pid::from_raw(
+                fs::read_to_string(dir.join("fixture-pid"))
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap();
+            match pidfd_open(pid, PidfdFlags::empty()) {
+                Ok(fd) => exited(&fd),
+                Err(rustix::io::Errno::SRCH) => true,
+                Err(error) => panic!("cannot check fixture QEMU exit: {error}"),
             }
         }
     }
@@ -452,6 +482,122 @@ mod linux {
         assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
     }
 
+    fn swap_base_path(fixture: &FixtureState, bytes: &[u8]) {
+        let replacement = fixture.temp.path().join("replacement.raw");
+        fs::write(&replacement, bytes).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::rename(replacement, fixture.temp.path().join("base.raw")).unwrap();
+    }
+
+    fn descriptor_survives_path_swap() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let marker = dir.join("fixture-block-base-handoff");
+        fs::write(&marker, b"").unwrap();
+        let thread_driver = driver.clone();
+        let thread_handle = handle.clone();
+        let starting = thread::spawn(move || thread_driver.start(&thread_handle));
+        eventual(|| dir.join("fixture-base-handoff").exists());
+        swap_base_path(&fixture, &[1; 4096]);
+        fs::remove_file(marker).unwrap();
+        match starting.join().unwrap() {
+            Ok(run) => {
+                assert!(dir.join("fixture-read-base").exists());
+                driver.force_stop(&run).unwrap();
+            }
+            Err(DriverError::Failed(ErrorCode::BaseImageVerificationFailed)) => {
+                assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+            }
+            other => panic!("unexpected base swap result: {other:?}"),
+        }
+    }
+
+    fn does_not_rehash_unchanged_base() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let original = driver.start(&handle).unwrap();
+        driver.force_stop(&original).unwrap();
+        fs::write(dir.join("fixture-deny-hash"), b"").unwrap();
+        let restarted = fixture.driver();
+        let next = restarted.start(&handle).unwrap();
+        assert_ne!(original.generation, next.generation);
+        restarted.force_stop(&next).unwrap();
+    }
+
+    fn observe_during_hash() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        swap_base_path(&fixture, BASE);
+        let marker = dir.join("fixture-block-hash");
+        fs::write(&marker, b"").unwrap();
+        let driver = fixture.driver();
+        let thread_driver = driver.clone();
+        let thread_handle = handle.clone();
+        let starting = thread::spawn(move || thread_driver.start(&thread_handle));
+        eventual(|| dir.join("fixture-hashing").exists());
+        let observed = state(&driver, &handle);
+        fs::remove_file(marker).unwrap();
+        let run = starting.join().unwrap().unwrap();
+        assert_eq!(observed, Ok(VmState::Stopped));
+        driver.force_stop(&run).unwrap();
+    }
+
+    fn a_different_pid_namespace_is_unknown() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+        let path = dir.join("run.json");
+        let original = fs::read(&path).unwrap();
+        let mut edited: Value = serde_json::from_slice(&original).unwrap();
+        edited["namespace"]["ino"] = json!(0);
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let error = Err(DriverError::OutcomeUnknown(
+            ErrorCode::PidNamespaceUnverified,
+        ));
+        assert_eq!(state(&fixture.driver(), &handle), error);
+        assert_eq!(fixture.driver().acknowledge_exit(&run), error.map(|_| ()));
+        assert_eq!(
+            fixture.driver().force_stop(&run),
+            error.map(|_| StopOutcome::Stopped)
+        );
+        fs::write(&path, original).unwrap();
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        driver.force_stop(&run).unwrap();
+    }
+
+    fn reports_startup_errors() {
+        for (marker, code) in [
+            (
+                "fixture-no-delegation",
+                ErrorCode::CgroupDelegationUnavailable,
+            ),
+            ("fixture-no-cgroup-kill", ErrorCode::CgroupKillUnavailable),
+            ("fixture-close-range", ErrorCode::CloseRangeUnavailable),
+        ] {
+            let fixture = FixtureState::new();
+            let (handle, dir) = fixture.prepare("");
+            fs::write(dir.join(marker), b"").unwrap();
+            let driver = fixture.driver();
+            let before = Instant::now();
+            assert_eq!(
+                driver.start(&handle),
+                Err(DriverError::Failed(code)),
+                "{marker}"
+            );
+            assert!(before.elapsed() < Duration::from_secs(4), "{marker}");
+            let record: Value =
+                serde_json::from_slice(&fs::read(dir.join("launch-failure.json")).unwrap())
+                    .unwrap();
+            assert_eq!(record["code"], json!(code));
+            let detail = record["detail"].as_str().unwrap();
+            assert!(!detail.contains('/'));
+            assert_eq!(state(&fixture.driver(), &handle), Ok(VmState::Stopped));
+        }
+    }
+
     fn closes_inherited_fd() {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("inspect-fds");
@@ -528,8 +674,9 @@ mod linux {
     }
 
     fn image(arguments: &[OsString]) {
-        assert_eq!(&arguments[1..6], ["-f", "qcow2", "-F", "raw", "-b"]);
-        let path = PathBuf::from(&arguments[7]);
+        assert_eq!(&arguments[1..7], ["-u", "-f", "qcow2", "-F", "raw", "-b"]);
+        let path = PathBuf::from(&arguments[8]);
+        assert_eq!(arguments[9], "4096");
         assert_eq!(path.file_name().unwrap(), "boot.qcow2");
         fs::OpenOptions::new()
             .write(true)
@@ -553,6 +700,19 @@ mod linux {
         let path = Path::new(path);
         let dir = path.parent().unwrap();
         let mode = fs::read_to_string(dir.join("fixture-mode")).unwrap_or_default();
+        let fd_arg = arguments.iter().position(|arg| arg == "-add-fd").unwrap();
+        let base_fd: u32 = arguments[fd_arg + 1]
+            .to_str()
+            .unwrap()
+            .strip_prefix("fd=")
+            .unwrap()
+            .strip_suffix(",set=1")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(base_fd >= 3);
+        assert_eq!(fs::read(format!("/proc/self/fd/{base_fd}"))?, BASE);
+        fs::write(dir.join("fixture-read-base"), b"")?;
         if mode == "exit" {
             return Err(io::Error::other("fixture early exit"));
         }
@@ -707,6 +867,17 @@ mod linux {
                 run_case("interrupted stop proof persistence", lost_halt_proof);
                 run_case("process group cleanup", descendants);
                 run_case("base validation on launch", validates_base_again);
+                run_case(
+                    "verified descriptor after pathname swap",
+                    descriptor_survives_path_swap,
+                );
+                run_case("digest cache across reopen", does_not_rehash_unchanged_base);
+                run_case("observation during hashing", observe_during_hash);
+                run_case(
+                    "PID namespace mismatch",
+                    a_different_pid_namespace_is_unknown,
+                );
+                run_case("durable startup failures", reports_startup_errors);
                 run_case("inherited FD cleanup", closes_inherited_fd);
                 run_case(
                     "invalid cgroup configuration",

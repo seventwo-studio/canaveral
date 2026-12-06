@@ -22,19 +22,26 @@ these transitions against replaceable driver fixtures.
 Supply absolute paths to trusted native-architecture QEMU and `qemu-img`
 binaries, and a helper executable with early dispatch to `run_helper`. Use
 ordinary ELF executables without set-ID bits or file capabilities. Launch
-marks inherited descriptors close-on-exec with Linux's `close_range` (Linux 5.11 or newer). KVM is required in production.
+marks inherited descriptors close-on-exec with `close_range`. The driver requires
+Linux 5.11 or newer. KVM is required in production.
 The `testing` feature has an explicit software-emulation option.
 
 The caller supplies an owner-only local state root and controls the boot
-artifact paths. Linux checks the read-only raw base's SHA-256 during prepare
-and again before each new launch. EFI uses driver-configured firmware and a
+artifact paths. Linux checks the read-only raw base's SHA-256 on an open
+descriptor. The digest cache is keyed by device, inode, size, mtime and ctime.
+Cache misses are hashed outside the instance lock. QEMU receives the verified
+descriptor via `-add-fd` and uses `/dev/fdset/1` for its backing image. Changing
+the pathname cannot switch that descriptor. The caller must keep the opened
+inode immutable for the life of the run. EFI uses driver-configured firmware and a
 per-instance copy of the variable store. A named attachment is a caller-owned
 tap. Kernel and firmware inputs must remain under trusted host control.
 
 Ownership and launch intent are synced before spawning. The watchdog durably
-records the boot ID, PID, start ticks and a per-launch token before allowing
+records the boot ID, PID namespace, PID, start ticks and a per-launch token before allowing
 the bootstrap to execute QEMU. Process signals use the verified pidfd and QMP
-peer credentials must match that process.
+peer credentials must match that process. The driver reports a mismatched PID
+namespace as unknown. Startup failure records carry a generation, a stable
+code and a short fixed detail.
 
 Force-stop has a two-second caller budget. A timeout yields uncertainty and a
 stop worker may still be finishing. A finite QMP attempt requests halt, queries
@@ -46,8 +53,11 @@ keep vCPUs running. A QMP S3 report is exposed as `Suspended`.
 
 Without a delegated cgroup, the watchdog signals the process group while its
 unreaped child pins the group's identity. Other callers can use pidfd group
-signals on Linux 6.9 and newer, and use the verified leader pidfd on older
-kernels. Stop checks for live members of the original group. Processes that
+signals on Linux 6.9 and newer, and fall back to the verified leader pidfd on older
+kernels. The watchdog retains group coverage while it holds its unreaped child. Stop checks for live members of the original group. Once the leader is proven gone
+and the delegated cgroup is empty, the driver can exclude a reused group
+whose members postdate the recorded end or are outside both the recorded
+session and cgroup. Processes that
 leave that group require cgroup containment. A delegated subtree under
 `/sys/fs/cgroup` must be outside the caller's cgroup. The driver moves the
 watchdog into one child cgroup before allowing QEMU to launch in its sibling.

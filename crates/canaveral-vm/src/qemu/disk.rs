@@ -3,11 +3,12 @@ use rustix::{
     fs::{flock, FlockOperation, OFlags},
     process::geteuid,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Seek},
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -67,17 +68,77 @@ pub(super) fn sync(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-pub(super) fn raw_base(path: &Path, sha256: &[u8; 32]) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct BaseStamp {
+    device: u64,
+    inode: u64,
+    pub(super) size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl BaseStamp {
+    pub(super) fn read(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.mode() & 0o222 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    pub(super) fn verify(self, file: &File) -> io::Result<()> {
+        if Self::read(file)? == self {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+}
+
+pub(super) fn open_base(
+    path: &Path,
+    sha256: &[u8; 32],
+    cached: Option<BaseStamp>,
+    instance_directory: &Path,
+) -> io::Result<(File, BaseStamp)> {
     let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.mode() & 0o222 != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    if file.as_raw_fd() < 3 {
+        file = rustix::io::fcntl_dupfd_cloexec(&file, 3)?.into();
     }
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
-    let actual: [u8; 32] = hasher.finalize().into();
-    if actual != *sha256 {
-        return Err(io::ErrorKind::InvalidData.into());
+    let stamp = BaseStamp::read(&file)?;
+    if cached != Some(stamp) {
+        #[cfg(not(feature = "testing"))]
+        let _ = instance_directory;
+        #[cfg(feature = "testing")]
+        {
+            if instance_directory.join("fixture-deny-hash").exists() {
+                return Err(io::ErrorKind::Other.into());
+            }
+            if instance_directory.join("fixture-block-hash").exists() {
+                fs::write(instance_directory.join("fixture-hashing"), b"")?;
+                let deadline = BootInstant::after(std::time::Duration::from_secs(8));
+                while instance_directory.join("fixture-block-hash").exists() {
+                    if deadline.expired() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    deadline.sleep_slice();
+                }
+            }
+        }
+        let mut hasher = Sha256::new();
+        io::copy(&mut file, &mut hasher)?;
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != *sha256 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        stamp.verify(&file)?;
+        file.rewind()?;
     }
-    Ok(())
+    Ok((file, stamp))
 }

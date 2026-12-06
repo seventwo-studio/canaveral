@@ -23,6 +23,7 @@ name = "linux_driver"
 harness = false
 
 [dev-dependencies]
+serde_json.workspace = true
 canaveral-vm = { path = ".", features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
