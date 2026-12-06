@@ -1019,6 +1019,7 @@ enum End {
     Expire,
     Preempt,
     DisableOrganisation,
+    ReleaseAndDisableOrganisation,
     StopClock,
 }
 
@@ -1038,6 +1039,7 @@ async fn inflight_revocations(host: bool) {
         End::Expire,
         End::Preempt,
         End::DisableOrganisation,
+        End::ReleaseAndDisableOrganisation,
         End::StopClock,
     ]
     .into_iter()
@@ -1171,37 +1173,54 @@ async fn revoke(
             canaveral_domain::testing::tick_to(&*f.s, notices[0].deadline).await;
             // The elapsed notice alone must invalidate the key.
         }
-        End::DisableOrganisation => {
-            let View::Resource(Resource::Organisation(org)) =
-                f.s.read(Query {
-                    actor: f.operator,
-                    at: time(),
-                    kind: QueryKind::Get(Subject::Object(Object {
-                        collection: Collection::Organisations,
-                        id: f.org,
-                    })),
-                })
-                .await
-                .unwrap()
-                .unwrap()
-                .value
-            else {
-                panic!("no organisation")
-            };
-            proposal(
-                &f.s,
-                f.operator,
-                Mutation::EditOrganisation {
-                    organisation_id: f.org,
-                    state: OrganisationState::Disabled,
-                },
-                Some(org.version),
-                time(),
-            )
-            .await;
+        End::DisableOrganisation => disable_organisation(f).await,
+        End::ReleaseAndDisableOrganisation => {
+            let path = format!(
+                "{}/ephemeral-requests/{}/release",
+                f.project_path(),
+                id(request)
+            );
+            let owner = Auth::key(&f.key);
+            let release = server.send(Method::PUT, &path, &owner, None, None);
+            let (release, ()) = tokio::join!(release, disable_organisation(f));
+            assert!(
+                matches!(release.status, 200 | 401 | 403 | 404),
+                "release status {}",
+                release.status
+            );
         }
         End::StopClock => server.stop_clock().await,
     }
+}
+
+async fn disable_organisation(f: &Fixture) {
+    let View::Resource(Resource::Organisation(org)) =
+        f.s.read(Query {
+            actor: f.operator,
+            at: time(),
+            kind: QueryKind::Get(Subject::Object(Object {
+                collection: Collection::Organisations,
+                id: f.org,
+            })),
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no organisation")
+    };
+    proposal(
+        &f.s,
+        f.operator,
+        Mutation::EditOrganisation {
+            organisation_id: f.org,
+            state: OrganisationState::Disabled,
+        },
+        Some(org.version),
+        time(),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1327,7 +1346,8 @@ fn client_error(code: Value) -> cap::Error {
 struct DelayedClaim {
     inner: Arc<MemoryStore>,
     proposals: std::sync::atomic::AtomicUsize,
-    issued: std::sync::atomic::AtomicUsize,
+    issued: Arc<std::sync::atomic::AtomicUsize>,
+    committed: mpsc::UnboundedSender<usize>,
     gates: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
     gated_proposals: usize,
 }
@@ -1348,16 +1368,29 @@ impl Store for DelayedClaim {
             return self.inner.propose(command).await;
         }
         let proposal = self.proposals.fetch_add(1, SeqCst);
+        let inner = self.inner.clone();
+        let issued = self.issued.clone();
+        let committed = self.committed.clone();
+        let mut gate = None;
         if proposal < self.gated_proposals {
-            let (release, wait) = tokio::sync::oneshot::channel();
+            let (release, wait) = oneshot::channel();
             self.gates.send(release).unwrap();
-            wait.await.unwrap();
+            gate = Some(wait);
         }
-        let outcome = self.inner.propose(command).await?;
-        if outcome == Applied::Empty.into() {
-            self.issued.fetch_add(1, SeqCst);
-        }
-        Ok(outcome)
+        // An admitted proposal can finish after the HTTP request is gone.
+        tokio::spawn(async move {
+            if let Some(gate) = gate {
+                gate.await.unwrap();
+            }
+            let outcome = inner.propose(command).await?;
+            if outcome == Applied::Empty.into() {
+                issued.fetch_add(1, SeqCst);
+            }
+            let _ = committed.send(proposal);
+            Ok(outcome)
+        })
+        .await
+        .unwrap()
     }
 
     async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
@@ -1372,10 +1405,12 @@ async fn claim_commit_order(order: &[usize]) {
     seed_ephemeral_matrix(&f, "submitEphemeral").await;
     let (path, _) = reserve(&f, 910, 911, 1).await;
     let (gates, mut admitted) = mpsc::unbounded_channel();
+    let (committed, mut commits) = mpsc::unbounded_channel();
     let store = Arc::new(DelayedClaim {
         inner: f.s.clone(),
         proposals: 0.into(),
-        issued: 0.into(),
+        issued: Arc::default(),
+        committed,
         gates,
         gated_proposals: order.len(),
     });
@@ -1400,51 +1435,78 @@ async fn claim_commit_order(order: &[usize]) {
     let issue = format!("{path}/key");
     let operation = id(912);
     let owner = Auth::key(&f.key);
-    let mut attempts = Vec::new();
-    for server in &servers {
+    let address = servers[0].base.strip_prefix("http://").unwrap();
+    let mut abandoned = TcpStream::connect(address).await.unwrap();
+    let credentials = owner.0.as_ref().unwrap();
+    abandoned.write_all(format!(
+        "PUT /api/v1{issue} HTTP/1.1\r\nHost: {address}\r\nAuthorization: {credentials}\r\nOperation-Id: {operation}\r\nContent-Length: 0\r\n\r\n"
+    ).as_bytes()).await.unwrap();
+    let release = timeout(WAIT, admitted.recv()).await.unwrap().unwrap();
+    drop(abandoned);
+
+    let mut attempts = vec![Some((None, release))];
+    for server in &servers[1..] {
         let request = server
             .request(Method::PUT, &issue, &owner)
             .header("Operation-Id", operation.to_string());
         let mut upstream =
             tokio::spawn(async move { collect(request.send().await.unwrap()).await });
-        // The admission gate triggers the application's deadline. The upstream
-        // HTTP request stays alive and can receive the eventual handler response.
         let release = timeout(WAIT, async {
             tokio::select! {
-                _ = &mut upstream => panic!("the claim returned before the client deadline"),
+                _ = &mut upstream => panic!("the claim returned before the commit was released"),
                 deadline = admitted.recv() => deadline.unwrap(),
             }
         })
         .await
         .unwrap();
-        attempts.push(Some((upstream, release)));
+        attempts.push(Some((Some(upstream), release)));
     }
     let mut key = None;
     for (position, index) in order.iter().enumerate() {
         let (client, release) = attempts[*index].take().unwrap();
         release.send(()).unwrap();
-        let reply = timeout(WAIT, client).await.unwrap().unwrap();
-        reply.validate(&Method::PUT, &issue);
-        if position == 0 {
-            key = Some(claim_key(&reply));
-        } else {
-            reply.code(ErrorCode::LeaseKeyClaimRaced);
-            assert_eq!(reply.headers["retry-after"], "1");
+        assert_eq!(timeout(WAIT, commits.recv()).await.unwrap(), Some(*index));
+        if let Some(client) = client {
+            let reply = timeout(WAIT, client).await.unwrap().unwrap();
+            reply.validate(&Method::PUT, &issue);
+            if position == 0 {
+                key = Some(claim_key(&reply));
+            } else {
+                reply.code(ErrorCode::LeaseKeyClaimRaced);
+                assert_eq!(reply.headers["retry-after"], "1");
+            }
         }
     }
     assert_eq!(store.proposals.load(SeqCst), order.len());
     assert_eq!(store.issued.load(SeqCst), 1);
 
-    let key = key.unwrap();
     let server = &servers[0];
-    let before = target(server, &path, &key).await;
+    let mut before = None;
+    if let Some(key) = &key {
+        before = Some(target(server, &path, key).await);
+    }
     server
         .send_id(Method::PUT, &issue, &owner, None, None, operation)
         .await
         .code(ErrorCode::LeaseKeyAlreadyIssued);
     assert_eq!(store.issued.load(SeqCst), 1);
-    let after = target(server, &path, &key).await;
-    assert_eq!(before.channel, after.channel);
+    if let (Some(key), Some(before)) = (key, before) {
+        let after = target(server, &path, &key).await;
+        assert_eq!(before.channel, after.channel);
+    } else {
+        let release = format!(
+            "{}/ephemeral-requests/{}/release",
+            f.project_path(),
+            id(910)
+        );
+        server
+            .send(Method::PUT, &release, &owner, None, None)
+            .await
+            .assert_status(200);
+        let (fresh, _) = reserve(&f, 915, 916, 1).await;
+        let key = claim(server, &f, &fresh).await;
+        target(server, &fresh, &key).await;
+    }
     for server in servers {
         timeout(WAIT, server.stop()).await.unwrap();
     }

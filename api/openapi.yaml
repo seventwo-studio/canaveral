@@ -29,11 +29,14 @@ paths:
       description: |
         Only the submitter can claim the key. After issuance, a claim with the same or a
         different Operation-Id returns lease_key_already_issued. The server cannot recover
-        the raw key if the 201 response was lost. Each handler pins its previous verifier
+        the raw key if the 201 response was lost. A timed-out claim may have committed.
+        Each handler pins its previous verifier
         digest at admission and may propose up to three times while that digest is unchanged.
         If another handler supersedes that digest, or all attempts race, the response is
-        lease_key_claim_raced with Retry-After. Retry with the same Operation-Id. A refusal
-        recorded in a claim receipt keeps that outcome.
+        lease_key_claim_raced with Retry-After. Retry with the same Operation-Id. If
+        that returns lease_key_already_issued and the client has no working key, it must
+        release the lease and request a new one to get a key. A refusal recorded in a
+        claim receipt keeps that outcome.
         A receipt with a conflicting fingerprint returns operation_conflict.
       x-authorization:
         - action: use_ephemeral

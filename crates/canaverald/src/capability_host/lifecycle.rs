@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 use uuid::Uuid;
 
-const LEDGER_FORMAT: u16 = 1;
+const LEDGER_FORMAT: u16 = 2;
 const MAX_LIFECYCLE_RECEIPTS: usize = 128;
 const MAX_LIFECYCLE_LEDGER_BYTES: u64 = 128 * 1024;
 const LIFECYCLE_EFFECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -60,10 +60,21 @@ impl LifecyclePower {
     }
 }
 
+/// Durable checkpoint in the supervisor's execution record, separate from
+/// the daemon's ledger. Updating is an interrupted write until confirmed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleSequence {
+    Uninitialized,
+    Updating(u64),
+    Committed(u64),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LifecycleStatus {
     pub execution: Uuid,
     pub power: LifecyclePower,
+    pub ledger_sequence: LifecycleSequence,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -96,6 +107,19 @@ pub trait LifecycleAuthority: Send + Sync {
 pub trait LifecycleDriver: Send + Sync {
     fn status(&self, target: LeaseTarget) -> CapabilityFuture<'_, LifecycleStatus>;
 
+    /// Atomically compare and durably replace the sequence in the execution
+    /// record. Refuse an execution or expected-sequence mismatch. A retired
+    /// execution must never become uninitialized again.
+    fn record_sequence(
+        &self,
+        target: LeaseTarget,
+        execution: Uuid,
+        expected: LifecycleSequence,
+        next: LifecycleSequence,
+    ) -> CapabilityResult<()>;
+
+    /// Recheck the attempt's execution and the lease authority immediately
+    /// before the effect, including when a separate worker performs it.
     fn apply<'a>(
         &'a self,
         attempt: LifecycleAttempt,
@@ -108,7 +132,7 @@ pub trait LifecycleDriver: Send + Sync {
     ) -> CapabilityFuture<'_, Option<LifecycleObservation>>;
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Receipt {
     Pending(LifecycleAttempt),
@@ -127,10 +151,12 @@ impl Receipt {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 struct Ledger {
     format: u16,
     target: LeaseTarget,
+    execution: Uuid,
+    sequence: u64,
     receipts: BTreeMap<Uuid, Receipt>,
     last_power: Option<(Uuid, LifecyclePower)>,
 }
@@ -146,6 +172,10 @@ impl Ledger {
     fn validate(&self, target: LeaseTarget) -> bool {
         self.format == LEDGER_FORMAT
             && self.target == target
+            && !self.execution.is_nil()
+            && self
+                .last_power
+                .is_none_or(|(execution, _)| execution == self.execution)
             && self.receipts.len() <= MAX_LIFECYCLE_RECEIPTS
             && self
                 .receipts
@@ -158,15 +188,14 @@ impl Ledger {
                 attempt.target == target
                     && attempt.operation_id == *id
                     && !id.is_nil()
-                    && !attempt.execution.is_nil()
+                    && attempt.execution == self.execution
             })
     }
 }
 
 struct State {
-    ledger: Ledger,
+    ledger: Option<Ledger>,
     applying: bool,
-    failed: bool,
     observing: bool,
 }
 
@@ -174,8 +203,9 @@ struct State {
 /// Keep it through daemon restarts. Remove it with the lease's confirmed
 /// destruction, never on a temporary stop.
 pub struct LifecycleProvider {
+    target: LeaseTarget,
     directory: PathBuf,
-    lock: File,
+    lock: Option<File>,
     driver: Arc<dyn LifecycleDriver>,
     state: Mutex<State>,
 }
@@ -186,97 +216,229 @@ pub(super) enum Admission {
 }
 
 impl LifecycleProvider {
-    pub fn open(
+    /// Provision the ledger once while creating an execution. The caller
+    /// keeps the execution unavailable until this has durably returned.
+    pub async fn create(
         directory: &Path,
         target: LeaseTarget,
         driver: Arc<dyn LifecycleDriver>,
     ) -> io::Result<Arc<Self>> {
-        let lock = File::from(rustix::fs::open(
-            directory,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-        let ledger = match rustix::fs::openat(
-            &lock,
-            "lifecycle.json",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(file) => {
-                let file = File::from(file);
-                if !file.metadata()?.is_file() {
-                    return Err(io::Error::other("Lifecycle ledger is not a regular file"));
-                }
-                let mut bytes = Vec::new();
-                file.take(MAX_LIFECYCLE_LEDGER_BYTES + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_LIFECYCLE_LEDGER_BYTES {
-                    return Err(io::Error::other("Lifecycle ledger exceeds its bound"));
-                }
-                let ledger: Ledger = serde_json::from_slice(&bytes)?;
-                if !ledger.validate(target) {
-                    return Err(io::Error::other("invalid Lifecycle ledger"));
-                }
-                ledger
-            }
-            Err(rustix::io::Errno::NOENT) => Ledger {
-                format: LEDGER_FORMAT,
-                target,
-                receipts: BTreeMap::new(),
-                last_power: None,
-            },
-            Err(error) => return Err(error.into()),
-        };
-        if ledger.pending().is_some() && tokio::runtime::Handle::try_current().is_err() {
+        let lock = Self::lock(directory)?;
+        let path = directory.join("lifecycle.json");
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let status = Self::status(&*driver, target)
+            .await
+            .map_err(|error| io::Error::other(error.code()))?;
+        if status.execution.is_nil() || status.ledger_sequence != LifecycleSequence::Uninitialized {
             return Err(io::Error::other(
-                "Lifecycle recovery requires a running node executor",
+                "Lifecycle execution already checkpointed or invalid",
             ));
         }
-        let provider = Arc::new(Self {
+        let ledger = Ledger {
+            format: LEDGER_FORMAT,
+            target,
+            execution: status.execution,
+            sequence: 0,
+            receipts: BTreeMap::new(),
+            last_power: Some((status.execution, status.power)),
+        };
+        let updating = LifecycleSequence::Updating(0);
+        driver
+            .record_sequence(
+                target,
+                status.execution,
+                LifecycleSequence::Uninitialized,
+                updating,
+            )
+            .map_err(|error| io::Error::other(error.code()))?;
+        Self::persist(directory, &lock, &ledger, true)?;
+        driver
+            .record_sequence(
+                target,
+                status.execution,
+                updating,
+                LifecycleSequence::Committed(0),
+            )
+            .map_err(|error| io::Error::other(error.code()))?;
+        Ok(Self::new(
+            directory,
+            Some(lock),
+            target,
+            driver,
+            Some(ledger),
+        ))
+    }
+
+    /// Reattach an existing execution. A missing, rolled-back or interrupted
+    /// ledger still returns a provider, so its guest admission also stays held.
+    pub async fn open(
+        directory: &Path,
+        target: LeaseTarget,
+        driver: Arc<dyn LifecycleDriver>,
+    ) -> io::Result<Arc<Self>> {
+        let lock = match Self::lock(directory) {
+            Ok(lock) => Some(lock),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(error),
+            Err(_) => None,
+        };
+        let status = Self::status(&*driver, target).await;
+        let ledger = lock
+            .as_ref()
+            .and_then(|lock| Self::load(lock, target).ok())
+            .filter(|ledger| {
+                status.is_ok_and(|status| {
+                    ledger.execution == status.execution
+                        && status.ledger_sequence == LifecycleSequence::Committed(ledger.sequence)
+                })
+            });
+        let provider = Self::new(directory, lock, target, driver, ledger);
+        provider.spawn_observer();
+        Ok(provider)
+    }
+
+    fn new(
+        directory: &Path,
+        lock: Option<File>,
+        target: LeaseTarget,
+        driver: Arc<dyn LifecycleDriver>,
+        ledger: Option<Ledger>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            target,
             directory: directory.to_owned(),
             lock,
             driver,
             state: Mutex::new(State {
                 ledger,
                 applying: false,
-                failed: false,
                 observing: false,
             }),
-        });
-        provider.spawn_observer();
-        Ok(provider)
+        })
     }
 
-    fn save(&self, state: &mut State, next: Ledger) -> CapabilityResult<()> {
-        let persist = || -> io::Result<()> {
-            let bytes = serde_json::to_vec(&next)?;
-            if bytes.len() as u64 > MAX_LIFECYCLE_LEDGER_BYTES {
-                return Err(io::Error::other("Lifecycle ledger exceeds its bound"));
-            }
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            file.write_all(&bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(self.directory.join("lifecycle.json"))?;
-            self.lock.sync_all()
-        };
-        if persist().is_err() {
-            state.failed = true;
+    fn lock(directory: &Path) -> io::Result<File> {
+        let lock = File::from(rustix::fs::open(
+            directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(lock)
+    }
+
+    fn load(lock: &File, target: LeaseTarget) -> io::Result<Ledger> {
+        let file = File::from(rustix::fs::openat(
+            lock,
+            "lifecycle.json",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Lifecycle ledger is not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_LIFECYCLE_LEDGER_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_LIFECYCLE_LEDGER_BYTES {
+            return Err(io::Error::other("Lifecycle ledger exceeds its bound"));
+        }
+        let ledger: Ledger = serde_json::from_slice(&bytes)?;
+        if !ledger.validate(target) {
+            return Err(io::Error::other("invalid Lifecycle ledger"));
+        }
+        Ok(ledger)
+    }
+
+    fn read_ledger(&self) -> Option<Ledger> {
+        Self::load(self.lock.as_ref()?, self.target).ok()
+    }
+
+    async fn status(
+        driver: &dyn LifecycleDriver,
+        target: LeaseTarget,
+    ) -> CapabilityResult<LifecycleStatus> {
+        timeout(CAPABILITY_CONNECT_TIMEOUT, driver.status(target))
+            .await
+            .map_err(|_| ErrorCode::CapabilityUnavailable)?
+    }
+
+    fn persist(directory: &Path, lock: &File, ledger: &Ledger, create: bool) -> io::Result<()> {
+        let bytes = serde_json::to_vec(ledger)?;
+        if bytes.len() as u64 > MAX_LIFECYCLE_LEDGER_BYTES {
+            return Err(io::Error::other("Lifecycle ledger exceeds its bound"));
+        }
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        let path = directory.join("lifecycle.json");
+        if create {
+            file.persist_noclobber(path)?;
+        } else {
+            file.persist(path)?;
+        }
+        lock.sync_all()
+    }
+
+    fn verify<'a>(
+        &self,
+        state: &'a State,
+        status: LifecycleStatus,
+    ) -> CapabilityResult<&'a Ledger> {
+        let ledger = state
+            .ledger
+            .as_ref()
+            .ok_or(ErrorCode::CapabilityUnavailable)?;
+        if ledger.execution != status.execution
+            || status.ledger_sequence != LifecycleSequence::Committed(ledger.sequence)
+            || self.read_ledger().as_ref() != Some(ledger)
+        {
             return Err(ErrorCode::CapabilityUnavailable);
         }
-        state.ledger = next;
+        Ok(ledger)
+    }
+
+    fn save(&self, state: &mut State, mut next: Ledger) -> CapabilityResult<()> {
+        let current = state
+            .ledger
+            .take()
+            .ok_or(ErrorCode::CapabilityUnavailable)?;
+        if self.read_ledger().as_ref() != Some(&current) {
+            return Err(ErrorCode::CapabilityUnavailable);
+        }
+        next.sequence = current
+            .sequence
+            .checked_add(1)
+            .ok_or(ErrorCode::CapabilityUnavailable)?;
+        let updating = LifecycleSequence::Updating(next.sequence);
+        self.driver.record_sequence(
+            self.target,
+            next.execution,
+            LifecycleSequence::Committed(current.sequence),
+            updating,
+        )?;
+        let lock = self.lock.as_ref().ok_or(ErrorCode::CapabilityUnavailable)?;
+        Self::persist(&self.directory, lock, &next, false)
+            .map_err(|_| ErrorCode::CapabilityUnavailable)?;
+        self.driver.record_sequence(
+            self.target,
+            next.execution,
+            updating,
+            LifecycleSequence::Committed(next.sequence),
+        )?;
+        state.ledger = Some(next);
         Ok(())
     }
 
     fn admission(
-        state: &State,
+        ledger: &Ledger,
         id: Uuid,
         operation: LifecycleOperation,
     ) -> CapabilityResult<Option<Admission>> {
-        if state.failed {
-            return Err(ErrorCode::CapabilityUnavailable);
-        }
-        if let Some(receipt) = state.ledger.receipts.get(&id) {
+        if let Some(receipt) = ledger.receipts.get(&id) {
             if receipt.attempt().operation != operation {
                 return Err(ErrorCode::OperationConflict);
             }
@@ -285,10 +447,10 @@ impl LifecycleProvider {
                 Receipt::Complete { result, .. } => Ok(Some(Admission::Replay(*result))),
             };
         }
-        if state.ledger.pending().is_some() {
+        if ledger.pending().is_some() {
             return Err(ErrorCode::CapabilityUnavailable);
         }
-        if state.ledger.receipts.len() >= MAX_LIFECYCLE_RECEIPTS {
+        if ledger.receipts.len() >= MAX_LIFECYCLE_RECEIPTS {
             return Err(ErrorCode::CapabilityLimitExceeded);
         }
         Ok(None)
@@ -300,31 +462,14 @@ impl LifecycleProvider {
         id: Uuid,
         operation: LifecycleOperation,
     ) -> CapabilityResult<Admission> {
-        {
-            let state = self.state.lock().map_err(|_| ErrorCode::Internal)?;
-            if target != state.ledger.target || id.is_nil() {
-                return Err(ErrorCode::InvalidRequest);
-            }
-            if let Some(replay) = Self::admission(&state, id, operation)? {
-                return Ok(replay);
-            }
+        if target != self.target || id.is_nil() {
+            return Err(ErrorCode::InvalidRequest);
         }
-        let status = timeout(CAPABILITY_CONNECT_TIMEOUT, self.driver.status(target))
-            .await
-            .map_err(|_| ErrorCode::CapabilityUnavailable)??;
-        if status.execution.is_nil() {
-            return Err(ErrorCode::CapabilityUnavailable);
-        }
+        let status = Self::status(&*self.driver, target).await?;
         let mut state = self.state.lock().map_err(|_| ErrorCode::Internal)?;
-        if let Some(replay) = Self::admission(&state, id, operation)? {
+        let ledger = self.verify(&state, status)?;
+        if let Some(replay) = Self::admission(ledger, id, operation)? {
             return Ok(replay);
-        }
-        if state
-            .ledger
-            .last_power
-            .is_some_and(|(execution, _)| execution != status.execution)
-        {
-            return Err(ErrorCode::CapabilityUnavailable);
         }
         let attempt = LifecycleAttempt {
             target,
@@ -333,7 +478,7 @@ impl LifecycleProvider {
             operation,
             before: status.power,
         };
-        let mut ledger = state.ledger.clone();
+        let mut ledger = ledger.clone();
         ledger.receipts.insert(id, Receipt::Pending(attempt));
         self.save(&mut state, ledger)?;
         // Observation cannot race a live effect. It resumes even if the
@@ -351,7 +496,11 @@ impl LifecycleProvider {
         observed: LifecycleObservation,
     ) -> CapabilityResult<()> {
         let mut state = self.state.lock().map_err(|_| ErrorCode::Internal)?;
-        if state.failed || state.ledger.pending() != Some(attempt) || observed.attempt != attempt {
+        let ledger = state
+            .ledger
+            .as_ref()
+            .ok_or(ErrorCode::CapabilityUnavailable)?;
+        if ledger.pending() != Some(attempt) || observed.attempt != attempt {
             return Err(ErrorCode::CapabilityUnavailable);
         }
         if observed.result.is_ok() {
@@ -368,7 +517,7 @@ impl LifecycleProvider {
                 return Err(ErrorCode::CapabilityUnavailable);
             }
         }
-        let mut ledger = state.ledger.clone();
+        let mut ledger = ledger.clone();
         ledger.last_power = Some((attempt.execution, observed.power));
         ledger.receipts.insert(
             attempt.operation_id,
@@ -382,22 +531,29 @@ impl LifecycleProvider {
     }
 
     pub(super) async fn agent(&self, target: LeaseTarget) -> Option<NonZeroU64> {
-        let status = timeout(CAPABILITY_CONNECT_TIMEOUT, self.driver.status(target))
-            .await
-            .ok()?
-            .ok()?;
-        let state = self.state.lock().ok()?;
-        if state.failed || target != state.ledger.target || state.ledger.pending().is_some() {
+        if target != self.target {
             return None;
         }
-        if state
-            .ledger
-            .last_power
-            .is_some_and(|expected| expected != (status.execution, status.power))
+        let status = Self::status(&*self.driver, target).await.ok()?;
+        let state = self.state.lock().ok()?;
+        let ledger = self.verify(&state, status).ok()?;
+        if ledger.pending().is_some()
+            || ledger
+                .last_power
+                .is_some_and(|(_, expected)| expected != status.power)
         {
             return None;
         }
         status.power.agent()
+    }
+
+    async fn check_attempt(&self, attempt: LifecycleAttempt) -> CapabilityResult<()> {
+        let status = Self::status(&*self.driver, attempt.target).await?;
+        let state = self.state.lock().map_err(|_| ErrorCode::Internal)?;
+        if self.verify(&state, status)?.pending() != Some(attempt) {
+            return Err(ErrorCode::CapabilityUnavailable);
+        }
+        Ok(())
     }
 
     fn spawn_observer(self: &Arc<Self>) {
@@ -405,7 +561,7 @@ impl LifecycleProvider {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
-            if state.observing || state.failed || state.ledger.pending().is_none() {
+            if state.observing || state.ledger.as_ref().and_then(Ledger::pending).is_none() {
                 return;
             }
             state.observing = true;
@@ -423,7 +579,7 @@ impl LifecycleProvider {
                     let Ok(mut state) = provider.state.lock() else {
                         break;
                     };
-                    let Some(attempt) = state.ledger.pending().filter(|_| !state.failed) else {
+                    let Some(attempt) = state.ledger.as_ref().and_then(Ledger::pending) else {
                         state.observing = false;
                         break;
                     };
@@ -448,6 +604,7 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub(super) async fn execute(self, authority: &dyn LifecycleAuthority) -> CapabilityResult<()> {
+        self.provider.check_attempt(self.attempt).await?;
         authority.check().await?;
         let observed = timeout(
             LIFECYCLE_EFFECT_TIMEOUT,

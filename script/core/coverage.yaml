@@ -1394,6 +1394,13 @@ coverage:
           - http::capability_routes::api_conformance_against_host_provider
           - http::capability_routes::lifecycle::lifecycle_mixed_advertisement_and_stale_agent_after_restart
   - capabilities:
+      - feature:lease-release-organisation-disable-race
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
+          - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
+  - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle
       - trait:LifecycleDriver.status
@@ -1404,6 +1411,32 @@ coverage:
         tests:
           - canaverald::capability_host::lifecycle::tests::lifecycle_conformance_against_fake_driver
           - http::capability_routes::lifecycle::lifecycle_conformance_against_child_driver
+  - capabilities:
+      - trait:LifecycleDriver.record_sequence
+      - feature:lifecycle-checkpoint-hold
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_reopen_holds_missing_and_rolled_back_ledgers
+          - canaverald::capability_host::lifecycle::tests::lifecycle_execution_rechecks_the_persisted_pending_record_before_effect
+          - http::capability_routes::lifecycle::lifecycle_http_holds_missing_or_old_ledger_and_refuses_stale_agent
+          - http::capability_routes::lifecycle::lifecycle_daemon_crash_recovers_each_effect_boundary
+  - capabilities:
+      - feature:lifecycle-execution-replacement-and-agent-drift
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::lifecycle::tests::lifecycle_prepare_refuses_a_replaced_execution
+          - http::capability_routes::lifecycle::lifecycle_http_reports_agent_drift_and_execution_replacement
+          - http::capability_routes::lifecycle::lifecycle_http_restart_refuses_an_unchanged_agent
+  - capabilities:
+      - feature:host-unknown-reply-closes-capability-channel
+      - feature:mixed-provider-network-progress
+      - feature:mixed-provider-sibling-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::providers::host_unknown_ends_the_channel_in_host_only_and_mixed_modes
   - capabilities:
       - trait:LifecycleDriver.observe
       - feature:lifecycle-durable-uncertainty

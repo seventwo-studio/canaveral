@@ -259,16 +259,18 @@ random 32-byte secret encoded as unpadded base64url with the prefix
 `cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
 a freshly generated key in a `201` response and disables caching. A replay
 after issuance returns `lease_key_already_issued`, including a replay of
-the successful `Operation-Id`. The server cannot recover the raw key. If
-that response was lost after commit, release the lease through the owner
-API and request a new lease to obtain a new key.
+the successful `Operation-Id`. A timed-out claim may have committed even
+when the client closed its connection. The server cannot recover the raw
+key from a committed claim.
 
 Each handler pins the previous verifier digest at admission. It may make
 up to three proposals while that digest stays the same. A changed digest
 ends the handler with `lease_key_claim_raced` without another proposal.
-On that error, wait for `Retry-After` and retry with the same ID. A refusal
-recorded in a claim receipt keeps that outcome. Fingerprint conflicts keep
-`operation_conflict`.
+On that error, wait for `Retry-After` and retry with the same ID. If this
+returns `lease_key_already_issued` and you have no working key, the only
+way to obtain one is to release the lease through the owner API and request
+a new lease. A refusal recorded in a claim receipt keeps that outcome.
+Fingerprint conflicts keep `operation_conflict`.
 
 Set `Authorization: LeaseKey <key>` for every capability request and
 WebSocket upgrade. Access starts when the environment is ready. The claim
@@ -427,9 +429,27 @@ lease. A definite observation carries the exact lease, execution and
 operation ID. A definite refusal proves the attempt has no pending
 effects. A missing or mismatched observation leaves the target on hold.
 The node keeps observing a held attempt and never dispatches it again.
-The effect deadline is 30 seconds. The version-1 per-lease ledger holds up
-to 128 receipts in 128 KiB. It stays with the supervisor through restarts
-and can be removed after confirmed lease destruction.
+The effect deadline is 30 seconds.
+
+The VM supervisor calls `LifecycleProvider::create` exactly once while
+provisioning an execution, before exposing it for use. It calls
+`LifecycleProvider::open` when reattaching to an existing execution.
+Keep the version-2 ledger in the supervisor's private per-lease directory.
+It holds up to 128 receipts in 128 KiB and can be removed after confirmed
+lease destruction. The supervisor persists an independent sequence in the
+execution record, reports it in `LifecycleStatus` and implements a durable
+compare-and-set in `LifecycleDriver::record_sequence`. The daemon reserves
+the next sequence there, writes the ledger, then confirms the sequence
+before dispatch. Keep the sequence record separate from the ledger's
+backup and restore lifecycle.
+
+A missing, invalid, rolled-back or partially checkpointed ledger places the
+execution on hold. Lifecycle calls return `capability_unavailable` and
+the node refuses guest admission. The supervisor must retain that binding
+even if the ledger or its directory becomes unreadable. Hold the execution
+for recorded operator recovery, which requires independent proof of the
+last power effect and restoration of the matching execution record and
+ledger. This API has no operator recovery route.
 
 The host drops the old agent channel before a new power effect. Pending
 calls, attached terminal sockets and Network streams end with
@@ -439,6 +459,24 @@ attests through the private handshake. An ended lease or a preemption
 notice blocks new effects. Stop retains the lease and its capacity
 reservation. The ordinary lease teardown still owns destruction and
 releases capacity.
+
+**Agent generation drift.** When the supervisor reports a different agent
+generation for the same execution outside Lifecycle, the next guest call
+on the old channel receives `capability_channel_lost`. On rediscovery the
+guest operations are absent and calls to them return
+`capability_unsupported`. A successful Lifecycle power operation establishes
+a new observed baseline, and a running agent must attest before guest
+operations return.
+
+**Execution replacement.** A supervisor execution ID that differs from the
+ledger also closes the old guest channel on its next guest call. Lifecycle
+returns `capability_unavailable` for that lease. Release the lease and
+request a new one to get a new execution, or hold the existing execution for
+recorded operator recovery.
+
+An unknown host-provider reply ends the capability channel and returns
+`capability_channel_lost`. Rediscovery issues a fresh channel. Resolve the
+uncertain effect before submitting a replacement mutation.
 
 ## Network
 

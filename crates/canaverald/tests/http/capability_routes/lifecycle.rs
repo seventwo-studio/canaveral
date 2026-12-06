@@ -2,10 +2,10 @@ use super::*;
 use canaverald::{
     CapabilityProvider, HostCapabilityProvider, LifecycleAttempt, LifecycleAuthority,
     LifecycleDriver, LifecycleObservation, LifecycleOperation, LifecyclePower, LifecycleProvider,
-    LifecycleStatus, ProviderBindings,
+    LifecycleSequence, LifecycleStatus, ProviderBindings,
 };
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
@@ -24,6 +24,8 @@ struct ChildDriver {
     restart_entered: Notify,
     continue_restart: Notify,
     effects: AtomicUsize,
+    checkpoint: Mutex<(Uuid, LifecycleSequence)>,
+    restart_outcome: AtomicU8,
     wrong_generation: Mutex<Option<NonZeroU64>>,
     relay: Arc<ReplyGate>,
 }
@@ -43,6 +45,8 @@ impl ChildDriver {
             restart_entered: Notify::new(),
             continue_restart: Notify::new(),
             effects: AtomicUsize::new(0),
+            checkpoint: Mutex::new((target.scope.lease_id, LifecycleSequence::Uninitialized)),
+            restart_outcome: AtomicU8::new(0),
             wrong_generation: Mutex::new(None),
             relay: Arc::default(),
         })
@@ -60,11 +64,29 @@ impl LifecycleDriver for ChildDriver {
     fn status(&self, target: LeaseTarget) -> CapabilityFuture<'_, LifecycleStatus> {
         Box::pin(async move {
             assert_eq!(target, self.target);
+            let (execution, ledger_sequence) = *self.checkpoint.lock().unwrap();
             Ok(LifecycleStatus {
-                execution: self.target.scope.lease_id,
+                execution,
+                ledger_sequence,
                 power: Self::power(&*self.state.lock().await),
             })
         })
+    }
+
+    fn record_sequence(
+        &self,
+        target: LeaseTarget,
+        execution: Uuid,
+        expected: LifecycleSequence,
+        next: LifecycleSequence,
+    ) -> Result<(), ErrorCode> {
+        assert_eq!(target, self.target);
+        let mut checkpoint = self.checkpoint.lock().unwrap();
+        if *checkpoint != (execution, expected) {
+            return Err(ErrorCode::CapabilityUnavailable);
+        }
+        *checkpoint = (execution, next);
+        Ok(())
     }
 
     fn apply<'a>(
@@ -85,6 +107,19 @@ impl LifecycleDriver for ChildDriver {
                 "agent must disconnect before the power effect"
             );
             let mut state = self.state.lock().await;
+            let restart = attempt.operation == LifecycleOperation::Restart;
+            self.effects.fetch_add(1, Ordering::SeqCst);
+            let outcome = self.restart_outcome.load(Ordering::SeqCst);
+            if restart && outcome == 1 {
+                return Ok(None);
+            }
+            if restart && outcome == 2 {
+                return Ok(Some(LifecycleObservation {
+                    attempt,
+                    power: Self::power(&state),
+                    result: Ok(()),
+                }));
+            }
             if matches!(
                 attempt.operation,
                 LifecycleOperation::Stop | LifecycleOperation::Restart
@@ -101,7 +136,6 @@ impl LifecycleDriver for ChildDriver {
                 state.generation = Some(fresh.generation);
                 state.connection = Some(fresh);
             }
-            self.effects.fetch_add(1, Ordering::SeqCst);
             let observed = LifecycleObservation {
                 attempt,
                 power: Self::power(&state),
@@ -331,7 +365,9 @@ impl LifecycleFixture {
             b"fixture",
         )
         .unwrap();
-        let provider = LifecycleProvider::open(root.path(), assigned, driver.clone()).unwrap();
+        let provider = LifecycleProvider::create(root.path(), assigned, driver.clone())
+            .await
+            .unwrap();
         let connector = Arc::new(ChildSupervisor {
             driver: driver.clone(),
             provider: provider.clone(),
@@ -740,6 +776,16 @@ impl CrashDriver {
         }
     }
 
+    fn sequence(&self) -> LifecycleSequence {
+        match std::fs::read(self.directory.join("sequence.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                LifecycleSequence::Uninitialized
+            }
+            Err(error) => panic!("read crash driver sequence: {error}"),
+        }
+    }
+
     fn mark(&self) {
         std::fs::write(self.directory.join("kill-ready"), self.boundary.as_bytes()).unwrap();
     }
@@ -750,6 +796,7 @@ impl LifecycleDriver for CrashDriver {
         Box::pin(async move {
             Ok(LifecycleStatus {
                 execution: target.scope.lease_id,
+                ledger_sequence: self.sequence(),
                 power: self
                     .effects()
                     .last()
@@ -758,6 +805,45 @@ impl LifecycleDriver for CrashDriver {
                     }),
             })
         })
+    }
+
+    fn record_sequence(
+        &self,
+        target: LeaseTarget,
+        execution: Uuid,
+        expected: LifecycleSequence,
+        next: LifecycleSequence,
+    ) -> Result<(), ErrorCode> {
+        use std::io::Write;
+        assert_eq!(execution, target.scope.lease_id);
+        assert_eq!(expected, self.sequence());
+        if !self.recovery
+            && self.boundary == "ledger-before-confirm"
+            && next == LifecycleSequence::Committed(1)
+        {
+            self.mark();
+            loop {
+                std::thread::park();
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&self.directory).unwrap();
+        file.write_all(&serde_json::to_vec(&next).unwrap()).unwrap();
+        file.as_file().sync_all().unwrap();
+        file.persist(self.directory.join("sequence.json")).unwrap();
+        std::fs::File::open(&self.directory)
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        if !self.recovery
+            && self.boundary == "sequence-before-ledger"
+            && next == LifecycleSequence::Updating(1)
+        {
+            self.mark();
+            loop {
+                std::thread::park();
+            }
+        }
+        Ok(())
     }
 
     fn apply<'a>(
@@ -883,7 +969,12 @@ async fn lifecycle_crash_worker() {
         boundary: boundary.clone(),
         recovery,
     });
-    let provider = LifecycleProvider::open(&directory, assigned, driver.clone()).unwrap();
+    let provider = if recovery {
+        LifecycleProvider::open(&directory, assigned, driver.clone()).await
+    } else {
+        LifecycleProvider::create(&directory, assigned, driver.clone()).await
+    }
+    .unwrap();
     let server = start(
         f.s.clone(),
         f.node,
@@ -925,13 +1016,28 @@ async fn lifecycle_crash_worker() {
         driver.mark();
         std::future::pending::<()>().await;
     }
+    if matches!(
+        boundary.as_str(),
+        "sequence-before-ledger" | "ledger-before-confirm"
+    ) {
+        assert_eq!(driver.sequence(), LifecycleSequence::Updating(1));
+        invoke(cap::Operation::LifecycleStop, 1)
+            .await
+            .code(ErrorCode::CapabilityUnavailable);
+        invoke(cap::Operation::LifecycleStart, 2)
+            .await
+            .code(ErrorCode::CapabilityUnavailable);
+        assert!(driver.effects().is_empty());
+        timeout(WAIT, server.stop()).await.unwrap();
+        return;
+    }
     let replay = timeout(WAIT, async {
         loop {
             let reply = invoke(cap::Operation::LifecycleStop, 1).await;
             if reply.status != 503 {
                 break reply;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -962,6 +1068,8 @@ async fn lifecycle_crash_worker() {
 async fn lifecycle_daemon_crash_recovers_each_effect_boundary() {
     use std::os::unix::process::ExitStatusExt;
     for boundary in [
+        "sequence-before-ledger",
+        "ledger-before-confirm",
         "after-intent",
         "before-effect",
         "after-effect",
@@ -997,11 +1105,19 @@ async fn lifecycle_daemon_crash_recovers_each_effect_boundary() {
                     running.try_wait().unwrap().is_none(),
                     "{boundary} worker exited before its gate"
                 );
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap_or_else(|_| panic!("missing crash gate {boundary}"));
+        if matches!(boundary, "sequence-before-ledger" | "ledger-before-confirm") {
+            let bytes = std::fs::read(directory.path().join("lifecycle.json")).unwrap();
+            let ledger: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                ledger["sequence"],
+                u64::from(boundary == "ledger-before-confirm")
+            );
+        }
         running.start_kill().unwrap();
         assert_eq!(
             timeout(WAIT, running.wait())
@@ -1071,4 +1187,170 @@ async fn lifecycle_refuses_an_ending_lease_during_preemption_notice() {
         .code(ErrorCode::CapabilityLeaseEnded);
     assert_eq!(f.driver.effects.load(Ordering::SeqCst), 0);
     timeout(WAIT, f.server.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_http_holds_missing_or_old_ledger_and_refuses_stale_agent() {
+    for rollback in [false, true] {
+        let mut f = LifecycleFixture::new(true, false).await;
+        let ledger = f._root.path().join("lifecycle.json");
+        let before = std::fs::read(&ledger).unwrap();
+        f.driver.restart_outcome.store(1, Ordering::SeqCst);
+        let ad = f.ad().await;
+        assert!(ad.advertisement.supports(cap::Operation::FilesStat));
+        f.invoke(ad.channel, cap::Operation::LifecycleRestart, 1)
+            .await
+            .code(ErrorCode::CapabilityUnavailable);
+        f.child_exited().await;
+        let LifecycleFixture {
+            server,
+            fixture,
+            base,
+            key,
+            driver,
+            _root: root,
+            ..
+        } = f;
+        server.stop().await;
+        if rollback {
+            std::fs::write(&ledger, before).unwrap();
+        } else {
+            std::fs::remove_file(&ledger).unwrap();
+        }
+        let old = driver.state.lock().await.generation.unwrap();
+        *driver.wrong_generation.lock().unwrap() = Some(old);
+        let provider = LifecycleProvider::open(root.path(), driver.target, driver.clone())
+            .await
+            .unwrap();
+        let server = start(
+            fixture.s.clone(),
+            fixture.node,
+            Arc::new(ChildSupervisor {
+                driver: driver.clone(),
+                provider,
+                mixed: true,
+            }),
+            ChangeSignal::default(),
+        )
+        .await;
+        let ad = target(&server, &base, &key).await;
+        assert!(!ad.advertisement.supports(cap::Operation::FilesStat));
+        assert!(ad.advertisement.supports(cap::Operation::LifecycleRestart));
+        assert!(ad.advertisement.supports(cap::Operation::InputText));
+        server
+            .send(
+                Method::PUT,
+                &format!("{base}/capabilities/files.stat"),
+                &key,
+                Some(json!(stat(ad.channel))),
+                None,
+            )
+            .await
+            .code(ErrorCode::CapabilityUnsupported);
+        for (operation, number) in [
+            (cap::Operation::LifecycleRestart, 1),
+            (cap::Operation::LifecycleStart, 2),
+        ] {
+            server
+                .send_id(
+                    Method::PUT,
+                    &format!("{base}/capabilities/{}", operation.wire_name().unwrap()),
+                    &key,
+                    Some(json!(CapabilityCall {
+                        channel: ad.channel,
+                        request: cap::Request::new(operation, None, cap::Empty {}).unwrap()
+                    })),
+                    None,
+                    id(number),
+                )
+                .await
+                .code(ErrorCode::CapabilityUnavailable);
+        }
+        assert_eq!(driver.effects.load(Ordering::SeqCst), 1);
+        assert_eq!(*driver.wrong_generation.lock().unwrap(), Some(old));
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_http_restart_refuses_an_unchanged_agent() {
+    let mut f = LifecycleFixture::new(true, false).await;
+    f.driver.restart_outcome.store(2, Ordering::SeqCst);
+    let initial = f.ad().await;
+    f.invoke(initial.channel, cap::Operation::LifecycleRestart, 81)
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    f.child_exited().await;
+    let held = f.ad().await;
+    assert_ne!(initial.channel, held.channel);
+    assert!(!held.advertisement.supports(cap::Operation::FilesStat));
+    f.invoke(held.channel, cap::Operation::LifecycleRestart, 81)
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    assert_eq!(f.driver.effects.load(Ordering::SeqCst), 1);
+    f.server.stop().await;
+}
+
+#[tokio::test]
+async fn lifecycle_http_reports_agent_drift_and_execution_replacement() {
+    let mut f = LifecycleFixture::new(true, false).await;
+    let initial = f.ad().await;
+    assert!(initial.advertisement.supports(cap::Operation::FilesStat));
+    {
+        let mut state = f.driver.state.lock().await;
+        let old = state.generation.unwrap().get();
+        state.generation = NonZeroU64::new(old.wrapping_add(1).max(1));
+    }
+    let file = format!("{}/capabilities/files.stat", f.base);
+    f.server
+        .send(
+            Method::PUT,
+            &file,
+            &f.key,
+            Some(json!(stat(initial.channel))),
+            None,
+        )
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    f.child_exited().await;
+    let drifted = f.ad().await;
+    assert!(!drifted.advertisement.supports(cap::Operation::FilesStat));
+    f.server
+        .send(
+            Method::PUT,
+            &file,
+            &f.key,
+            Some(json!(stat(drifted.channel))),
+            None,
+        )
+        .await
+        .code(ErrorCode::CapabilityUnsupported);
+    f.invoke(drifted.channel, cap::Operation::LifecycleRestart, 82)
+        .await
+        .assert_status(200);
+    let restored = f.ad().await;
+    assert!(restored.advertisement.supports(cap::Operation::FilesStat));
+
+    f.driver.checkpoint.lock().unwrap().0 = id(999);
+    f.invoke(restored.channel, cap::Operation::LifecycleStop, 83)
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    f.server
+        .send(
+            Method::PUT,
+            &file,
+            &f.key,
+            Some(json!(stat(restored.channel))),
+            None,
+        )
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    f.child_exited().await;
+    let replaced = f.ad().await;
+    assert!(!replaced.advertisement.supports(cap::Operation::FilesStat));
+    f.invoke(replaced.channel, cap::Operation::LifecycleRestart, 84)
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    assert_eq!(f.driver.effects.load(Ordering::SeqCst), 1);
+    f.server.stop().await;
 }

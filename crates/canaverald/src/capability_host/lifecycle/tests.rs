@@ -51,6 +51,7 @@ impl Fake {
             status: Mutex::new(LifecycleStatus {
                 execution: Uuid::from_u128(6),
                 power: running(),
+                ledger_sequence: LifecycleSequence::Uninitialized,
             }),
             pending: Mutex::new(None),
             observation: Mutex::new(None),
@@ -64,6 +65,21 @@ impl Fake {
 impl LifecycleDriver for Fake {
     fn status(&self, _: LeaseTarget) -> CapabilityFuture<'_, LifecycleStatus> {
         Box::pin(async { Ok(*self.status.lock().unwrap()) })
+    }
+
+    fn record_sequence(
+        &self,
+        _: LeaseTarget,
+        execution: Uuid,
+        expected: LifecycleSequence,
+        next: LifecycleSequence,
+    ) -> CapabilityResult<()> {
+        let mut status = self.status.lock().unwrap();
+        if status.execution != execution || status.ledger_sequence != expected {
+            return Err(ErrorCode::CapabilityUnavailable);
+        }
+        status.ledger_sequence = next;
+        Ok(())
     }
 
     fn apply<'a>(
@@ -143,7 +159,9 @@ impl conformance::lifecycle::Harness for Harness {
 async fn lifecycle_conformance_against_fake_driver() {
     let directory = tempfile::tempdir().unwrap();
     let driver = Arc::new(Fake::new(false));
-    let provider = LifecycleProvider::open(directory.path(), target(), driver.clone()).unwrap();
+    let provider = LifecycleProvider::create(directory.path(), target(), driver.clone())
+        .await
+        .unwrap();
     conformance::lifecycle::replay(&mut Harness(provider)).await;
     assert_eq!(driver.applied.load(Ordering::SeqCst), 3);
 }
@@ -152,7 +170,9 @@ async fn lifecycle_conformance_against_fake_driver() {
 async fn unknown_effect_requires_definite_observation_of_the_same_attempt() {
     let directory = tempfile::tempdir().unwrap();
     let driver = Arc::new(Fake::new(true));
-    let provider = LifecycleProvider::open(directory.path(), target(), driver.clone()).unwrap();
+    let provider = LifecycleProvider::create(directory.path(), target(), driver.clone())
+        .await
+        .unwrap();
     assert_eq!(
         invoke(&provider, LifecycleOperation::Restart, 1).await,
         Err(ErrorCode::CapabilityUnavailable)
@@ -261,13 +281,22 @@ async fn lifecycle_receipts_remain_replayable_at_the_ledger_limit() {
     let ledger = Ledger {
         format: LEDGER_FORMAT,
         target: target(),
+        execution,
+        sequence: (2 * MAX_LIFECYCLE_RECEIPTS) as u64,
         receipts,
         last_power: Some((execution, running())),
     };
     let path = directory.path().join("lifecycle.json");
     std::fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
-    let provider = LifecycleProvider::open(directory.path(), target(), driver.clone()).unwrap();
-    assert!(LifecycleProvider::open(directory.path(), target(), driver.clone()).is_err());
+    driver.status.lock().unwrap().ledger_sequence = LifecycleSequence::Committed(ledger.sequence);
+    let provider = LifecycleProvider::open(directory.path(), target(), driver.clone())
+        .await
+        .unwrap();
+    assert!(
+        LifecycleProvider::open(directory.path(), target(), driver.clone())
+            .await
+            .is_err()
+    );
     assert_eq!(
         invoke(&provider, LifecycleOperation::Start, 1).await,
         Ok(())
@@ -289,16 +318,38 @@ async fn lifecycle_receipts_remain_replayable_at_the_ledger_limit() {
         ..ledger
     };
     std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
-    assert!(LifecycleProvider::open(directory.path(), target(), driver.clone()).is_err());
+    let held = LifecycleProvider::open(directory.path(), target(), driver.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        invoke(&held, LifecycleOperation::Start, 1).await,
+        Err(ErrorCode::CapabilityUnavailable)
+    );
+    drop(held);
     let oversized = std::fs::File::create(path).unwrap();
     oversized.set_len(MAX_LIFECYCLE_LEDGER_BYTES + 1).unwrap();
-    assert!(LifecycleProvider::open(directory.path(), target(), driver).is_err());
+    let held = LifecycleProvider::open(directory.path(), target(), driver)
+        .await
+        .unwrap();
+    assert_eq!(
+        invoke(&held, LifecycleOperation::Start, 1).await,
+        Err(ErrorCode::CapabilityUnavailable)
+    );
 }
 
 struct Silent(Fake);
 impl LifecycleDriver for Silent {
     fn status(&self, target: LeaseTarget) -> CapabilityFuture<'_, LifecycleStatus> {
         self.0.status(target)
+    }
+    fn record_sequence(
+        &self,
+        target: LeaseTarget,
+        execution: Uuid,
+        expected: LifecycleSequence,
+        next: LifecycleSequence,
+    ) -> CapabilityResult<()> {
+        self.0.record_sequence(target, execution, expected, next)
     }
     fn apply<'a>(
         &'a self,
@@ -315,11 +366,12 @@ impl LifecycleDriver for Silent {
 #[tokio::test(start_paused = true)]
 async fn lifecycle_effect_deadline_preserves_the_hold() {
     let directory = tempfile::tempdir().unwrap();
-    let provider = LifecycleProvider::open(
+    let provider = LifecycleProvider::create(
         directory.path(),
         target(),
         Arc::new(Silent(Fake::new(false))),
     )
+    .await
     .unwrap();
     let now = tokio::time::Instant::now();
     assert_eq!(
@@ -331,4 +383,97 @@ async fn lifecycle_effect_deadline_preserves_the_hold() {
         invoke(&provider, LifecycleOperation::Start, 2).await,
         Err(ErrorCode::CapabilityUnavailable)
     );
+}
+
+#[tokio::test]
+async fn lifecycle_reopen_holds_missing_and_rolled_back_ledgers() {
+    for rollback in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let driver = Arc::new(Fake::new(true));
+        let provider = LifecycleProvider::create(directory.path(), target(), driver.clone())
+            .await
+            .unwrap();
+        let path = directory.path().join("lifecycle.json");
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            invoke(&provider, LifecycleOperation::Restart, 1).await,
+            Err(ErrorCode::CapabilityUnavailable)
+        );
+        assert_eq!(provider.agent(target()).await, None);
+        drop(provider);
+        if rollback {
+            std::fs::write(&path, &before).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let held = LifecycleProvider::open(directory.path(), target(), driver.clone())
+            .await
+            .unwrap();
+        assert_eq!(held.agent(target()).await, None);
+        for (operation, id) in [
+            (LifecycleOperation::Restart, 1),
+            (LifecycleOperation::Start, 2),
+        ] {
+            assert_eq!(
+                invoke(&held, operation, id).await,
+                Err(ErrorCode::CapabilityUnavailable)
+            );
+        }
+        assert_eq!(driver.applied.load(Ordering::SeqCst), 1);
+        drop(held);
+        assert!(
+            LifecycleProvider::create(directory.path(), target(), driver.clone())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_prepare_refuses_a_replaced_execution() {
+    let directory = tempfile::tempdir().unwrap();
+    let driver = Arc::new(Fake::new(false));
+    let provider = LifecycleProvider::create(directory.path(), target(), driver.clone())
+        .await
+        .unwrap();
+    let original = std::fs::read(directory.path().join("lifecycle.json")).unwrap();
+    driver.status.lock().unwrap().execution = Uuid::from_u128(77);
+    // Keep the checkpoint number and contents otherwise identical. The
+    // execution check must refuse before trying to advance the driver record.
+    let result = provider
+        .prepare(target(), Uuid::from_u128(1), LifecycleOperation::Stop)
+        .await;
+    assert!(matches!(result, Err(ErrorCode::CapabilityUnavailable)));
+    assert!(provider.state.lock().unwrap().ledger.is_some());
+    assert_eq!(provider.agent(target()).await, None);
+    assert_eq!(
+        std::fs::read(directory.path().join("lifecycle.json")).unwrap(),
+        original
+    );
+    assert_eq!(driver.applied.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn lifecycle_execution_rechecks_the_persisted_pending_record_before_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let driver = Arc::new(Fake::new(false));
+    let provider = LifecycleProvider::create(directory.path(), target(), driver.clone())
+        .await
+        .unwrap();
+    let path = directory.path().join("lifecycle.json");
+    let before = std::fs::read(&path).unwrap();
+    let Admission::Apply(prepared) = provider
+        .prepare(target(), Uuid::from_u128(1), LifecycleOperation::Stop)
+        .await
+        .unwrap()
+    else {
+        panic!("fresh intent must prepare");
+    };
+    std::fs::write(path, before).unwrap();
+    assert_eq!(
+        prepared.execute(&Authority).await,
+        Err(ErrorCode::CapabilityUnavailable)
+    );
+    assert_eq!(driver.applied.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.agent(target()).await, None);
 }

@@ -23,7 +23,7 @@ mod network;
 mod providers;
 pub use lifecycle::{
     LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
-    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleStatus,
+    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
 };
 pub use network::{NetworkEvent, NetworkHandle, NetworkOperation};
 use providers::{ActiveProviders, Receipts};
@@ -813,7 +813,7 @@ async fn run(
     let clock = authority.clock;
     let mut host_idle = Instant::now() + CAPABILITY_SESSION_IDLE;
     let mut receipts = Receipts::default();
-    let (mut driver, active) = loop {
+    let (mut driver, active, expected_generation) = loop {
         let expected = match lifecycle {
             Some(lifecycle) if bindings.uses_guest() => lifecycle.agent(caller.target).await,
             _ => None,
@@ -865,7 +865,7 @@ async fn run(
         }
         status.send_replace(SessionState::Open(active.clone()));
         if let Some(driver) = connection.ok().flatten() {
-            break (driver, active);
+            break (driver, active, expected);
         }
         let poll_guest = lifecycle.is_some() && bindings.uses_guest();
         let now = Instant::now();
@@ -902,6 +902,9 @@ async fn run(
                         }
                         Err(error) => Err(error),
                     };
+                    if matches!(reply, Err(ErrorCode::CapabilityChannelLost)) {
+                        return ErrorCode::CapabilityChannelLost;
+                    }
                     let _ = owner.send(reply);
                     host_idle = Instant::now() + CAPABILITY_SESSION_IDLE;
                 }
@@ -918,6 +921,7 @@ async fn run(
         let mut waiting: Option<Work> = None;
         let idle = Instant::now();
         let mut replay = None;
+        let mut guest_drift = false;
         let event = loop {
             let outbound = async {
                 loop {
@@ -944,6 +948,19 @@ async fn run(
                     if work.abandoned() {
                         waiting = None;
                         continue;
+                    }
+                    let is_guest = match work {
+                        Work::Network(_) => true,
+                        Work::Call(call) => matches!(
+                            active.provider(call.request.operation),
+                            Some(CapabilityProvider::Guest)
+                        ),
+                    };
+                    if let Some(lifecycle) = lifecycle.filter(|_| is_guest) {
+                        guest_drift = lifecycle.agent(caller.target).await != expected_generation;
+                        if guest_drift {
+                            return None;
+                        }
                     }
                     let Work::Call(call) = work else { return None };
                     if active.has_host() {
@@ -974,6 +991,9 @@ async fn run(
                 event => break event,
             }
         };
+        if guest_drift {
+            return ErrorCode::CapabilityChannelLost;
+        }
         let Some(work) = waiting else {
             return ErrorCode::CapabilityChannelLost;
         };
@@ -1025,6 +1045,9 @@ async fn run(
                     _ => return ErrorCode::CapabilityChannelLost,
                 }
             };
+            if matches!(result, Err(ErrorCode::CapabilityChannelLost)) {
+                return ErrorCode::CapabilityChannelLost;
+            }
             if let Some(request) = receipt_request {
                 receipts.record(&request, &result, &active.advertisement.limits);
             }
@@ -1097,7 +1120,9 @@ async fn invoke_host_with_receipt(
         return reply;
     }
     let reply = invoke_host(active, target, channel, request.clone()).await;
-    receipts.record(&request, &reply, &active.advertisement.limits);
+    if !matches!(reply, Err(ErrorCode::CapabilityChannelLost)) {
+        receipts.record(&request, &reply, &active.advertisement.limits);
+    }
     reply
 }
 

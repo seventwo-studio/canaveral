@@ -19,8 +19,8 @@ pub use capability_host::{
     AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
     CapabilityProvider, CapabilityResult, HostCapabilityProvider, LifecycleAttempt,
     LifecycleAuthority, LifecycleDriver, LifecycleObservation, LifecycleOperation, LifecyclePower,
-    LifecycleProvider, LifecycleStatus, NetworkEvent, NetworkHandle, NetworkOperation,
-    ProviderBindings, TargetAdvertisement, TargetConnector,
+    LifecycleProvider, LifecycleSequence, LifecycleStatus, NetworkEvent, NetworkHandle,
+    NetworkOperation, ProviderBindings, TargetAdvertisement, TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;
