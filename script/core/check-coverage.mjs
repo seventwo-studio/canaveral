@@ -95,6 +95,7 @@ export function workloadCapabilities() {
     [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState']],
   ];
   return {
+    limit: [...read(`${daemon}/reconcile.rs`).matchAll(/^pub const (MAX_\w+):/gm)].map(match => match[1]),
     state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
       rustMembers(file, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
     trait: rustMembers(`${daemon}/workload_host.rs`, 'pub trait WorkloadDriver\\b', /^    (?:async )?fn (\w+)\b/gm)
@@ -108,6 +109,9 @@ const workloadEvidence = Object.fromEntries(Object.entries({
   'local-reconcile-replacement-after-exit': 'absent_restart_survives_kills_before_and_after_each_effect',
   'local-reconcile-driver-evidence': 'driver_fixtures_refuse_unseen_permits_and_sealed_ids',
   'local-reconcile-error-isolation': 'bad_replica_does_not_hide_healthy_siblings',
+  'local-reconcile-first-dispatch': 'kill_after_dispatch_marker_holds_the_original_create',
+  'local-reconcile-held-exit': 'confirmed_service_absence_honours_the_exited_containers_policy',
+  'local-reconcile-operator-clear-after-crash': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
   'local-reconcile-bounded-error-scan': 'all_error_scan_waits_for_ticks_and_recovers',
   'local-reconcile-committed-stop': 'committed_stop_without_drain_refuses_dispatch',
   'local-reconcile-terminal-retirement': 'stopped_permit_cannot_dispatch_after_drain_is_cleared',
@@ -145,6 +149,7 @@ function deriveCapabilities(contract, cli) {
   const variant = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
   const workload = workloadCapabilities();
   add('state', workload.state);
+  add('limit', workload.limit);
   add('command', rustMembers(`${domain}/model.rs`, 'pub enum Mutation', variant));
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));

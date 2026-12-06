@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
 
-test('workload driver methods and reconciliation states are derived from Rust', () => {
-  const { trait, state } = workloadCapabilities();
+test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
+  const { trait, state, limit } = workloadCapabilities();
   assert.deepEqual(trait, ['observe', 'create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
+  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
 });
 
 function fixture() {

@@ -677,6 +677,16 @@ fn samples() -> Golden {
             Actor::Node(node),
             Mutation::UpdatePermanentRun {
                 work,
+                update: PermanentRunUpdate::MarkDispatched {
+                    operation_id: work.object.id,
+                    unstarted: true,
+                },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
                 update: PermanentRunUpdate::Hold(PermanentHold::Destroy),
             },
         ),

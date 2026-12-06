@@ -345,9 +345,15 @@ pub enum PermanentResolution {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PermanentRunUpdate {
     Track { retiring: bool },
+    MarkDispatched { operation_id: Uuid, unstarted: bool },
     Hold(PermanentHold),
     Resolve(PermanentResolution),
     Observe(PermanentObservation),
@@ -359,6 +365,7 @@ pub enum PermanentRunUpdate {
 pub struct PermanentRun {
     pub work: PermanentWork,
     pub retiring: bool,
+    pub first_dispatch: Option<Uuid>,
     pub hold: Option<PermanentHold>,
     pub resolution: Option<PermanentResolution>,
     pub sample: Option<PermanentObservation>,
@@ -378,7 +385,11 @@ pub struct PermanentObservation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PermanentObservationState {
     Running {
         ready: bool,
@@ -388,6 +399,8 @@ pub enum PermanentObservationState {
     Exited {
         container: Option<u16>,
         failed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_hold: Option<PermanentHold>,
     },
     Indeterminate {
         reason: PermanentHold,

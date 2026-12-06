@@ -1584,6 +1584,7 @@ coverage:
       - command:UpdatePermanentRun
       - query:PermanentRunScan
       - state:PermanentRunUpdate.Track
+      - state:PermanentRunUpdate.MarkDispatched
       - state:PermanentRunUpdate.Hold
       - state:PermanentRunUpdate.Resolve
       - state:PermanentRunUpdate.Cleaned
@@ -1614,6 +1615,10 @@ coverage:
       - feature:local-reconcile-driver-evidence
       - feature:local-reconcile-error-isolation
       - feature:local-reconcile-bounded-error-scan
+      - feature:local-reconcile-first-dispatch
+      - feature:local-reconcile-held-exit
+      - feature:local-reconcile-operator-clear-after-crash
+      - limit:MAX_RECONCILE_STEPS_PER_WAKE
       - feature:local-reconcile-committed-stop
     checks:
       - job: core/foundation
@@ -1636,6 +1641,11 @@ coverage:
           - http::reconcile_cases::committed_stop_without_drain_refuses_dispatch
           - http::reconcile_cases::delayed_same_counter_sample_cannot_reverse_readiness
           - http::reconcile_cases::all_error_scan_waits_for_ticks_and_recovers
+          - http::reconcile_cases::fresh_permit_can_create_without_an_engine_record
+          - http::reconcile_cases::kill_after_dispatch_marker_holds_the_original_create
+          - http::reconcile_cases::committed_observation_hold_can_be_cleared_without_local_flag
+          - http::reconcile_cases::held_vm_exit_records_evidence_while_start_is_indeterminate
+          - http::reconcile_cases::durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report
           - http::reconcile_cases::healthy_replicas_do_not_delay_a_full_reconcile_scan
           - http::reconcile_cases::seeded_workloads_check_every_effect_and_quota_against_an_independent_oracle
           - http::reconcile_cases::automatic_hold_resolution_requires_a_definite_replica_state

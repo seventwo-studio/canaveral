@@ -138,7 +138,7 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 17 and Raft format 14. Open refuses
+The store uses schema and state format 18 and Raft format 15. Open refuses
 earlier stores before replay. Snapshots include intent, observations, report
 permits, execution runs and restart deadlines, quota totals, live-list indexes
 and final tombstones.
@@ -176,10 +176,13 @@ The existing scale-down precondition requires the removed slots to stop and
 be unassigned before the conditional edit can commit. The local drain can
 stop those slots before retrying the edit.
 
-The host journals its pending operation before calling the driver. Its ID is
-stable across retries and daemon restarts. The driver labels its owned
-objects with the execution identity and must observe the effect of pending
-operations. An ambiguous operation remains held with its step and original
+The host journals its pending operation and commits the first dispatch ID
+before calling the driver. A fresh permit can create when the engine reports
+unknown only if committed state and the journal show that no effect could
+have been dispatched. After dispatch is recorded, an unknown result holds
+until further evidence arrives. Operation IDs survive daemon restarts. The
+driver labels its owned objects with the execution identity and must
+observe the effect of pending operations. An ambiguous operation remains held with its step and original
 ID. The local host integration can read and clear that hold through
 the `WorkloadHolds` handle while the daemon runs. Clearing resumes observation
 of the same operation. It grants no fence or stop proof. Deleting intent
@@ -241,12 +244,14 @@ while deleting or cleaning up a superseded grant. A definite observation
 with a resolved pending operation clears the hold and records the evidence
 in the same commit that accepts the observation. A rejected observation
 leaves the hold in place.
-A named service-container exit alone does not establish that the replica
-has stopped. `WorkloadHolds` also permits an explicit operator clear and
-committed drain during daemon operation. A rejected observation is logged
-and remains readable through the local issue handle. The loop completes a
-scan in yielding batches of at most 64 turns before waiting for a change
-or the next periodic tick.
+The domain records an observed container exit even during a hold. The exit
+alone cannot resolve a replica-wide hold. `WorkloadHolds` also permits an
+explicit operator clear and committed drain during daemon operation. The
+committed hold is authoritative across restart, including when a crash
+precedes the journal update. Rejected observations appear in the log and
+the local issue handle. The loop scans in yielding batches of 64 turns,
+with at most 4,096 steps per wake.
+It preserves its cursor when waiting for a change or the next periodic tick.
 
 Absent means the engine can authoritatively account for the execution and
 confirm that none of its owned objects remains. An engine that has forgotten
@@ -258,8 +263,9 @@ committed observation of the exit. Control then releases the reservation
 through normal cleanup. If the restart policy allows it, control
 places the replica with a new reservation and permit when that deadline
 passes. A policy that declines the restart suppresses replacement at the
-same desired generation. The old permit stays retired. The engine never
-restarts work on its own. It seals an operation ID forever when reporting
+same desired generation. The old permit stays retired. Restart-deadline
+behavior across leadership changes awaits the multi-voter committed clock.
+The engine never restarts work on its own. It seals an operation ID forever when reporting
 final non-application. The reconciler
 can issue a fresh attempt ID after that proof. It observes before deciding
 and never reuses a completed or sealed ID for another effect. Control

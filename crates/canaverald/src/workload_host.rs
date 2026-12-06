@@ -40,7 +40,8 @@ pub enum DriverState {
     },
     /// The engine cannot establish its state or ownership.
     Indeterminate,
-    /// No authoritative record for this execution identity.
+    /// No authoritative record for this execution identity. A committed
+    /// first-dispatch marker makes this state uncertain on recovery.
     Unknown,
 }
 
