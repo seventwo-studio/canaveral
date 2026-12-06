@@ -221,6 +221,7 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
             architecture: "aarch64".into(),
             logical_cpus: 1,
             memory_bytes: 4096,
+            gpu_memory_bytes: None,
             disk: None,
             os_name: None,
             os_version: None,
@@ -231,7 +232,13 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         operator_setup: bootstrap.clone(),
     };
     assert_eq!(
-        read(store, at, Actor::Internal, QueryKind::LocalNode).await,
+        read(
+            store,
+            at,
+            Actor::Internal,
+            QueryKind::LocalNode { node_id: id(1) }
+        )
+        .await,
         Err(ErrorCode::NotFound)
     );
     let status = |setup| QueryKind::LocalInstallationStatus { setup: Some(setup) };
@@ -246,14 +253,25 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
     };
     assert_eq!(node.id, id(1));
     assert_eq!(
-        read(store, at, Actor::Internal, QueryKind::LocalNode)
-            .await
-            .unwrap()
-            .value,
+        read(
+            store,
+            at,
+            Actor::Internal,
+            QueryKind::LocalNode { node_id: id(1) }
+        )
+        .await
+        .unwrap()
+        .value,
         View::Resource(Resource::Node(node))
     );
     assert_eq!(
-        read(store, at, Actor::Anonymous, QueryKind::LocalNode).await,
+        read(
+            store,
+            at,
+            Actor::Anonymous,
+            QueryKind::LocalNode { node_id: id(1) }
+        )
+        .await,
         Err(ErrorCode::Unauthenticated)
     );
     assert_eq!(
@@ -472,6 +490,19 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         Applied::Resource(Resource::Project(_))
     ));
     let project_key = Actor::ProjectKey(key_verifier);
+    assert_eq!(
+        read(
+            store,
+            at,
+            project_key,
+            QueryKind::Get(Subject::Object(Object {
+                collection: Collection::Nodes,
+                id: id(1)
+            })),
+        )
+        .await,
+        Err(ErrorCode::NotFound)
+    );
     assert_eq!(
         read(
             store,
@@ -742,6 +773,8 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
         .cursor,
         active_org.cursor
     );
+
+    verify_cluster(store, at, operator, owner_a, owner_b).await;
 
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
@@ -1191,11 +1224,15 @@ async fn verify_scoped_memberships(
     // Advance committed command time beyond the replay window. Repeating a
     // quiet internal command drains the queue in bounded maintenance batches.
     let later = at + 100 + RECEIPT_REPLAY_WINDOW;
-    let View::Resource(Resource::Node(node)) =
-        read(store, at, Actor::Internal, QueryKind::LocalNode)
-            .await
-            .unwrap()
-            .value
+    let View::Resource(Resource::Node(node)) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::LocalNode { node_id: id(1) },
+    )
+    .await
+    .unwrap()
+    .value
     else {
         panic!("expected local node")
     };
@@ -1204,11 +1241,15 @@ async fn verify_scoped_memberships(
             send(
                 store,
                 later,
-                Actor::Internal,
+                Actor::Node(NodeActor {
+                    node_id: id(1),
+                    incarnation: 1
+                }),
                 1,
                 None,
                 Mutation::ReportInventory {
                     node_id: node.id,
+                    incarnation: 1,
                     inventory: node.inventory.clone(),
                 }
             )
@@ -1252,11 +1293,15 @@ async fn verify_scoped_memberships(
 }
 
 async fn verify_retention(store: &impl Store, at: Timestamp, operator: Actor) {
-    let View::Resource(Resource::Node(node)) =
-        read(store, at, Actor::Internal, QueryKind::LocalNode)
-            .await
-            .unwrap()
-            .value
+    let View::Resource(Resource::Node(node)) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::LocalNode { node_id: id(1) },
+    )
+    .await
+    .unwrap()
+    .value
     else {
         panic!("expected local node")
     };
@@ -1266,11 +1311,15 @@ async fn verify_retention(store: &impl Store, at: Timestamp, operator: Actor) {
             send(
                 store,
                 at,
-                Actor::Internal,
+                Actor::Node(NodeActor {
+                    node_id: id(1),
+                    incarnation: 1
+                }),
                 u128::from(step),
                 None,
                 Mutation::ReportInventory {
                     node_id: node.id,
+                    incarnation: 1,
                     inventory: NodeInventory {
                         reported_at: node.inventory.reported_at + step,
                         ..node.inventory.clone()
@@ -1288,6 +1337,599 @@ async fn verify_retention(store: &impl Store, at: Timestamp, operator: Actor) {
     let batch = get_changes(store, scope, before).await.unwrap();
     assert_eq!(batch.cursor, Cursor(before.0 + 1));
     assert!(batch.more);
+}
+
+async fn verify_cluster(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    owner: Actor,
+    foreign: Actor,
+) {
+    verify_cluster_tenant_roles(store, at, operator).await;
+    let bad = Err(ErrorCode::NotFound);
+    let list_tokens = QueryKind::List {
+        collection: Collection::JoinTokens,
+        after: None,
+        limit: 50,
+    };
+    let list_nodes = QueryKind::List {
+        collection: Collection::Nodes,
+        after: None,
+        limit: 50,
+    };
+    let View::Page(before) = read(store, at, operator, list_nodes.clone())
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodes")
+    };
+    assert_eq!(before.items.len(), 1);
+    let hidden = serde_json::to_vec(&Problem::from(ErrorCode::NotFound)).unwrap();
+    for actor in [
+        owner,
+        foreign,
+        Actor::Anonymous,
+        Actor::ProjectKey(verifier(CredentialKind::ProjectKey)),
+    ] {
+        assert_eq!(read(store, at, actor, list_tokens.clone()).await, bad);
+        assert_eq!(read(store, at, actor, list_nodes.clone()).await, bad);
+        let err = read(store, at, actor, QueryKind::NodeDefaults)
+            .await
+            .unwrap_err();
+        assert_eq!(serde_json::to_vec(&Problem::from(err)).unwrap(), hidden);
+    }
+
+    let View::Resource(Resource::Node(local)) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::LocalNode { node_id: id(1) },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("expected saved bootstrap node")
+    };
+    let control = NodeActor {
+        node_id: local.id,
+        incarnation: 1,
+    };
+    let host = NodeActor {
+        node_id: id(30_000),
+        incarnation: 1,
+    };
+    let bootstrap = Actor::Node(control);
+    let roles = NodeRoles {
+        control: false,
+        host: [HostRole::Vm].into_iter().collect(),
+    };
+    let budgets = NodeBudgets {
+        permanent: Resources {
+            cpu_millicores: 500,
+            ..Resources::default()
+        },
+        ephemeral: Resources {
+            cpu_millicores: 200,
+            ..Resources::default()
+        },
+        headroom: Resources {
+            cpu_millicores: 100,
+            ..Resources::default()
+        },
+        failover_reserve: None,
+    };
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            30_000,
+            Some(local.version),
+            Mutation::RemoveNode {
+                node: control,
+                force: true
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::LastControlNode)
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            operator,
+            30_001,
+            Some(1),
+            Mutation::SetNodeDefaults {
+                roles: roles.clone(),
+                budgets,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::NodeDefaults(_))
+    ));
+    assert_eq!(
+        send(
+            store,
+            at,
+            owner,
+            30_001,
+            Some(2),
+            Mutation::SetNodeDefaults {
+                roles: roles.clone(),
+                budgets,
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::NotFound)
+    );
+
+    let token_id = id(30_002);
+    let credential = verifier(CredentialKind::Join);
+    let issue = Mutation::CreateJoinToken {
+        id: token_id,
+        verifier: credential,
+        ttl_seconds: None,
+        name: None,
+        roles: None,
+    };
+    assert!(
+        matches!(send(store, at, operator, 30_002, None, issue).await,
+        Applied::Resource(Resource::JoinToken(JoinToken { expires_at, state: JoinTokenState::Available, .. }))
+        if expires_at == at + 900)
+    );
+    let enrol = Mutation::EnrolNode {
+        node_id: host.node_id,
+        previous_incarnation: None,
+        name: "Second node".into(),
+        inventory: local.inventory.clone(),
+        mesh_public_key: "opaque-public-key".into(),
+        endpoints: vec!["opaque-endpoint".into()],
+    };
+    let enrolled = send(
+        store,
+        at,
+        Actor::Join(credential),
+        30_003,
+        None,
+        enrol.clone(),
+    )
+    .await;
+    assert!(matches!(&enrolled, Applied::Resource(Resource::Node(node))
+        if node.cluster.state == NodeState::Joining && node.cluster.roles == roles && node.cluster.budgets == budgets));
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Join(credential),
+            30_004,
+            None,
+            enrol.clone()
+        )
+        .await,
+        enrolled
+    );
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Join(verifier(CredentialKind::Join)),
+            30_003,
+            None,
+            enrol.clone()
+        )
+        .await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    let mut different = enrol.clone();
+    if let Mutation::EnrolNode {
+        mesh_public_key, ..
+    } = &mut different
+    {
+        *mesh_public_key = "different-key".into();
+    }
+    assert_eq!(
+        send(store, at, Actor::Join(credential), 30_003, None, different).await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    let View::Page(tokens) = read(store, at, operator, list_tokens).await.unwrap().value else {
+        panic!("expected tokens")
+    };
+    assert!(matches!(&tokens.items[0], Resource::JoinToken(JoinToken {
+        state: JoinTokenState::Used, used_by: Some(id), ..
+    }) if *id == host.node_id));
+
+    let active = send(
+        store,
+        at,
+        bootstrap,
+        30_005,
+        None,
+        Mutation::ActivateNode {
+            node: host,
+            certificate_fingerprint: "opaque-certificate-fingerprint".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        active,
+        Applied::Resource(Resource::Node(ref node)) if node.cluster.state == NodeState::Active
+    ));
+    let Applied::Resource(Resource::Node(active_node)) = active else {
+        unreachable!()
+    };
+    let rotate = Mutation::RotateNodeIdentity {
+        node: host,
+        identity: PublicNodeIdentity {
+            endpoints: vec!["updated-endpoint".into()],
+            ..active_node.cluster.identity.clone()
+        },
+    };
+    let rotated = send(
+        store,
+        at,
+        Actor::Node(host),
+        30_015,
+        Some(active_node.version),
+        rotate.clone(),
+    )
+    .await;
+    assert!(matches!(&rotated, Applied::Resource(Resource::Node(node))
+        if node.cluster.identity.revision == active_node.cluster.identity.revision + 1));
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Node(host),
+            30_015,
+            Some(active_node.version),
+            rotate
+        )
+        .await,
+        rotated
+    );
+    let report = Mutation::ReportInventory {
+        node_id: host.node_id,
+        incarnation: 1,
+        inventory: NodeInventory {
+            reported_at: local.inventory.reported_at + 1,
+            ..local.inventory.clone()
+        },
+    };
+    assert_eq!(
+        send(store, at, bootstrap, 30_006, None, report.clone()).await,
+        Applied::Rejected(ErrorCode::NotFound)
+    );
+    assert!(matches!(
+        send(store, at, Actor::Node(host), 30_006, None, report.clone()).await,
+        Applied::Resource(Resource::Node(_))
+    ));
+
+    let request = ReservationRequest {
+        workload_id: id(30_007),
+        bucket: Bucket::Permanent,
+        architecture: local.inventory.architecture.clone(),
+        role: HostRole::Vm,
+        resources: Resources {
+            cpu_millicores: 400,
+            ..Resources::default()
+        },
+        borrowed: Resources::default(),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            Actor::Internal,
+            30_007,
+            None,
+            Mutation::Reserve {
+                node: host,
+                expected_revision: 1,
+                request: request.clone(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Node(_))
+    ));
+    let View::Resource(Resource::Node(node)) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::LocalNode {
+            node_id: host.node_id,
+        },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("expected second node")
+    };
+    let shrunk = send(
+        store,
+        at,
+        operator,
+        30_016,
+        Some(node.version),
+        Mutation::ConfigureNode {
+            node: host,
+            name: None,
+            roles: None,
+            budgets: Some(NodeBudgets {
+                permanent: Resources {
+                    cpu_millicores: 300,
+                    ..Resources::default()
+                },
+                ..budgets
+            }),
+        },
+    )
+    .await;
+    let Applied::Resource(Resource::Node(node)) = shrunk else {
+        panic!("expected configured node")
+    };
+    assert!(node.cluster.over_committed);
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Internal,
+            30_017,
+            None,
+            Mutation::Reserve {
+                node: host,
+                expected_revision: node.cluster.ledger_revision,
+                request: ReservationRequest {
+                    workload_id: id(30_017),
+                    ..request
+                },
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::InsufficientCpu)
+    );
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            30_008,
+            Some(node.version),
+            Mutation::RemoveNode {
+                node: host,
+                force: false
+            }
+        )
+        .await,
+        Applied::Rejected(ErrorCode::NodeHasReservations)
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            Actor::Internal,
+            30_009,
+            None,
+            Mutation::Release {
+                node: host,
+                expected_revision: node.cluster.ledger_revision,
+                workload_id: id(30_007),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Node(_))
+    ));
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            30_010,
+            Some(node.version + 1),
+            Mutation::RemoveNode {
+                node: host,
+                force: false
+            }
+        )
+        .await,
+        Applied::Empty
+    );
+
+    let returning_credential = verifier(CredentialKind::Join);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            operator,
+            30_011,
+            None,
+            Mutation::CreateJoinToken {
+                id: id(30_011),
+                verifier: returning_credential,
+                ttl_seconds: Some(60),
+                name: None,
+                roles: None,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::JoinToken(_))
+    ));
+    let returned = send(
+        store,
+        at,
+        Actor::Join(returning_credential),
+        30_012,
+        None,
+        enrol.clone(),
+    )
+    .await;
+    assert!(matches!(
+        returned,
+        Applied::Resource(Resource::Node(node)) if node.cluster.incarnation == 2
+    ));
+    assert_eq!(
+        send(store, at, Actor::Node(host), 30_013, None, report).await,
+        Applied::Rejected(ErrorCode::StaleIncarnation)
+    );
+    assert_eq!(
+        send(
+            store,
+            at,
+            operator,
+            30_014,
+            Some(2),
+            Mutation::RevokeJoinToken { id: id(30_011) }
+        )
+        .await,
+        Applied::Empty
+    );
+    assert_eq!(
+        send(
+            store,
+            at,
+            Actor::Join(returning_credential),
+            30_012,
+            None,
+            enrol.clone()
+        )
+        .await,
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            operator,
+            30_018,
+            None,
+            Mutation::CreateJoinToken {
+                id: id(30_018),
+                verifier: verifier(CredentialKind::Join),
+                ttl_seconds: Some(60),
+                name: None,
+                roles: None,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::JoinToken(_))
+    ));
+    let View::Page(expired) = read(
+        store,
+        at + 60,
+        operator,
+        QueryKind::List {
+            collection: Collection::JoinTokens,
+            after: Some(id(30_011)),
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("expected join token page")
+    };
+    assert!(matches!(
+        &expired.items[0],
+        Resource::JoinToken(JoinToken {
+            state: JoinTokenState::Expired,
+            ..
+        })
+    ));
+}
+
+async fn verify_cluster_tenant_roles(store: &impl Store, at: Timestamp, operator: Actor) {
+    let (organisation_id, owner) = create_org(store, at, operator, 31_000).await;
+    let project = project(organisation_id);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            31_003,
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Tenant project".into(),
+                first_owner_id: id(1),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Project(_))
+    ));
+    let invitation = setup(at, 31_004);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            31_004,
+            None,
+            Mutation::CreateOrganisationMember {
+                organisation_id,
+                member_id: id(2),
+                role: OrganisationRole::Member,
+                setup: invitation.clone(),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::OrganisationMember(_))
+    ));
+    let member = sign_in(store, at, &invitation, 31_005).await;
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            31_007,
+            None,
+            Mutation::CreateProjectMember {
+                project,
+                member_id: id(2),
+                organisation_member_id: id(2),
+                role: ProjectRole::Viewer,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::ProjectMember(_))
+    ));
+    let nodes = QueryKind::List {
+        collection: Collection::Nodes,
+        after: None,
+        limit: 50,
+    };
+    assert_eq!(
+        read(store, at, member, nodes.clone()).await,
+        Err(ErrorCode::NotFound)
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            31_008,
+            Some(1),
+            Mutation::EditProjectMember {
+                project,
+                member_id: id(2),
+                role: ProjectRole::Member,
+            }
+        )
+        .await,
+        Applied::Resource(Resource::ProjectMember(_))
+    ));
+    assert_eq!(
+        read(store, at, member, nodes).await,
+        Err(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        read(store, at, member, QueryKind::NodeDefaults).await,
+        Err(ErrorCode::NotFound)
+    );
 }
 
 #[cfg(test)]

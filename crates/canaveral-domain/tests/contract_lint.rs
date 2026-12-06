@@ -209,7 +209,19 @@ fn contract_lint() {
                 assert!(!responses.contains_key("404"));
                 assert!(!responses.contains_key("410"));
                 &["400", "403", "426", "429", "500", "503"]
-            } else if route.binding.starts_with("NodeLocal::") || id == "listGrantCandidates" {
+            } else if route.binding.starts_with("NodeLocal::")
+                || matches!(
+                    id,
+                    "listGrantCandidates"
+                        | "getNodeDefaults"
+                        | "setNodeDefaults"
+                        | "rotateNodeIdentity"
+                        | "removeNode"
+                        | "listJoinTokens"
+                        | "createJoinToken"
+                        | "revokeJoinToken"
+                )
+            {
                 &["400", "404", "500", "503"]
             } else {
                 &["400", "401", "403", "404", "500", "503"]
@@ -480,6 +492,20 @@ fn resource_event_and_problem_samples_match_the_contract() {
             continue;
         };
         let (schema, subject) = match &resource {
+            Resource::NodeDefaults(_) | Resource::JoinToken(_) => {
+                let schema = if matches!(resource, Resource::NodeDefaults(_)) {
+                    "NodeDefaults"
+                } else {
+                    "JoinToken"
+                };
+                assert!(seen.insert(schema));
+                assert!(conforms(
+                    &root,
+                    &schemas[schema],
+                    &resource.api_body().unwrap()
+                ));
+                continue;
+            }
             Resource::Installation(_) => ("Installation", Subject::Installation),
             Resource::Node(value) => ("Node", object(Collection::Nodes, value.id)),
             Resource::Organisation(value) => {
@@ -578,6 +604,8 @@ fn resource_event_and_problem_samples_match_the_contract() {
         BTreeSet::from([
             "Installation",
             "Node",
+            "NodeDefaults",
+            "JoinToken",
             "Organisation",
             "OrganisationMember",
             "Project",

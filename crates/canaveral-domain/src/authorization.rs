@@ -37,6 +37,7 @@ pub enum Action {
     EditInstallation,
     ReadNode,
     EditNode,
+    ManageCluster,
     ListOrganisations,
     ReadOrganisation,
     CreateOrganisation,
@@ -85,6 +86,12 @@ pub fn authorise(
     use Action::*;
     use Principal::*;
 
+    if matches!(action, ManageCluster | ReadNode | EditNode) {
+        return match principal {
+            Session { operator: true, .. } => Ok(()),
+            _ => Err(ErrorCode::NotFound),
+        };
+    }
     if action == ReadGrantCandidates {
         return match principal {
             Session {

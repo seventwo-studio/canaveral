@@ -1,4 +1,7 @@
-use crate::{Fingerprint, PasswordHash, Verifier};
+use crate::{
+    Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults, NodeRoles,
+    PasswordHash, PublicNodeIdentity, ReservationRequest, Verifier,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -20,6 +23,7 @@ pub struct ProjectScope {
 )]
 pub enum Collection {
     Nodes,
+    JoinTokens,
     Organisations,
     OrganisationMembers { organisation_id: Uuid },
     Projects { organisation_id: Uuid },
@@ -77,6 +81,8 @@ pub struct NodeInventory {
     pub architecture: String,
     pub logical_cpus: u32,
     pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_bytes: Option<u64>,
     pub reported_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskInventory>,
@@ -132,6 +138,8 @@ pub struct Node {
     pub created_at: Timestamp,
     pub version: Version,
     pub inventory: NodeInventory,
+    #[serde(default)]
+    pub cluster: Box<NodeCluster>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -251,6 +259,8 @@ pub struct Session {
 pub enum Resource {
     Installation(Installation),
     Node(Node),
+    NodeDefaults(NodeDefaults),
+    JoinToken(JoinToken),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -265,6 +275,8 @@ impl Resource {
         match self {
             Self::Installation(value) => value.version,
             Self::Node(value) => value.version,
+            Self::NodeDefaults(value) => value.version,
+            Self::JoinToken(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
             Self::Project(value) => value.version,
@@ -279,6 +291,8 @@ impl Resource {
         match self {
             Self::Installation(value) => value.version = version,
             Self::Node(value) => value.version = version,
+            Self::NodeDefaults(value) => value.version = version,
+            Self::JoinToken(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
             Self::Project(value) => value.version = version,
@@ -297,6 +311,8 @@ pub enum Actor {
     Session(Verifier),
     ProjectKey(Verifier),
     Setup(Verifier),
+    Join(Verifier),
+    Node(NodeActor),
     Internal,
 }
 
@@ -328,7 +344,58 @@ pub enum Mutation {
     },
     ReportInventory {
         node_id: Uuid,
+        incarnation: u64,
         inventory: NodeInventory,
+    },
+    ConfigureNode {
+        node: NodeActor,
+        name: Option<String>,
+        roles: Option<NodeRoles>,
+        budgets: Option<NodeBudgets>,
+    },
+    SetNodeDefaults {
+        roles: NodeRoles,
+        budgets: NodeBudgets,
+    },
+    CreateJoinToken {
+        id: Uuid,
+        verifier: Verifier,
+        ttl_seconds: Option<u32>,
+        name: Option<String>,
+        roles: Option<NodeRoles>,
+    },
+    RevokeJoinToken {
+        id: Uuid,
+    },
+    EnrolNode {
+        node_id: Uuid,
+        previous_incarnation: Option<u64>,
+        name: String,
+        inventory: NodeInventory,
+        mesh_public_key: String,
+        endpoints: Vec<String>,
+    },
+    ActivateNode {
+        node: NodeActor,
+        certificate_fingerprint: String,
+    },
+    RemoveNode {
+        node: NodeActor,
+        force: bool,
+    },
+    RotateNodeIdentity {
+        node: NodeActor,
+        identity: PublicNodeIdentity,
+    },
+    Reserve {
+        node: NodeActor,
+        expected_revision: Version,
+        request: ReservationRequest,
+    },
+    Release {
+        node: NodeActor,
+        expected_revision: Version,
+        workload_id: Uuid,
     },
     EditInstallation {
         name: String,
@@ -488,6 +555,22 @@ errors! {
     PreconditionRequired => ("precondition_required", 428, "If-Match required"),
     ReceiptQuotaExceeded => ("receipt_quota_exceeded", 429, "Operation receipt quota reached"),
     RateLimited => ("rate_limited", 429, "Too many requests"),
+    StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
+    LastControlNode => ("last_control_node", 409, "At least one control node is required"),
+    NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),
+    NodeNotActive => ("node_not_active", 409, "Node is not active"),
+    NoRole => ("no_role", 409, "Node lacks the requested role"),
+    ArchitectureMismatch => ("architecture_mismatch", 409, "Node architecture does not match"),
+    InsufficientCpu => ("insufficient_cpu", 409, "Insufficient CPU"),
+    InsufficientMemory => ("insufficient_memory", 409, "Insufficient memory"),
+    InsufficientDisk => ("insufficient_disk", 409, "Insufficient disk"),
+    InsufficientGpuMemory => ("insufficient_gpu_memory", 409, "Insufficient GPU memory"),
+    InsufficientFailoverReserve => ("insufficient_failover_reserve", 409, "Insufficient failover reserve"),
+    BudgetCpuExceeded => ("budget_cpu_exceeded", 422, "Budget and headroom exceed node CPU"),
+    BudgetMemoryExceeded => ("budget_memory_exceeded", 422, "Budget and headroom exceed node memory"),
+    BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
+    BudgetGpuMemoryExceeded => ("budget_gpu_memory_exceeded", 422, "Budget and headroom exceed node GPU memory"),
+    InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }
@@ -500,6 +583,8 @@ pub struct Problem {
     pub title: &'static str,
     pub status: u16,
     pub code: ErrorCode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<&'static str>,
 }
 
 impl From<ErrorCode> for Problem {
@@ -509,6 +594,14 @@ impl From<ErrorCode> for Problem {
             title: code.title(),
             status: code.status(),
             code,
+            field: match code {
+                ErrorCode::BudgetCpuExceeded
+                | ErrorCode::BudgetMemoryExceeded
+                | ErrorCode::BudgetDiskExceeded
+                | ErrorCode::BudgetGpuMemoryExceeded => Some("/budgets"),
+                ErrorCode::InvalidFailoverReserve => Some("/budgets/failoverReserve"),
+                _ => None,
+            },
         }
     }
 }

@@ -1,0 +1,543 @@
+use super::*;
+
+pub(super) fn internal_access(action: &str, id: Uuid) -> Access {
+    Access {
+        action: Action::Internal,
+        target: Target::Public,
+        method: Some("INTERNAL"),
+        path: format!("/{action}/{id}"),
+    }
+}
+
+fn node_object(id: Uuid) -> Object {
+    obj(Collection::Nodes, id)
+}
+fn token_object(id: Uuid) -> Object {
+    obj(Collection::JoinTokens, id)
+}
+
+fn read_node(reader: &impl Reader, id: Uuid) -> Decision<Node> {
+    match required(reader, node_object(id))? {
+        Resource::Node(value) => Ok(value),
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+pub(in crate::apply) fn current_node(reader: &impl Reader, node: NodeActor) -> Decision<Node> {
+    let value = read_node(reader, node.node_id)?;
+    if value.cluster.incarnation != node.incarnation {
+        return Err(ErrorCode::StaleIncarnation.into());
+    }
+    Ok(value)
+}
+
+pub(in crate::apply) fn node_defaults(reader: &impl Reader) -> StorageResult<NodeDefaults> {
+    match reader.get(&RecordKey::NodeDefaults)? {
+        None => Ok(NodeDefaults::default()),
+        Some(Record::Resource(Resource::NodeDefaults(value))) => Ok(value),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+pub(in crate::apply) fn node_ledger(
+    reader: &impl Reader,
+    id: Uuid,
+) -> StorageResult<CapacityLedger> {
+    match reader.get(&RecordKey::CapacityLedger(id))? {
+        None => Ok(CapacityLedger::default()),
+        Some(Record::CapacityLedger(value)) => Ok(value),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn read_token(reader: &impl Reader, id: Uuid) -> Decision<JoinToken> {
+    match required(reader, token_object(id))? {
+        Resource::JoinToken(value) => Ok(value),
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+fn authenticate_join(
+    reader: &impl Reader,
+    identity: Identity,
+    at: Timestamp,
+) -> Decision<JoinToken> {
+    let Identity::Join(verifier) = identity else {
+        return Err(ErrorCode::InvalidCredentials.into());
+    };
+    let Some(Record::Grant(object)) = reader.get(&RecordKey::JoinVerifier(verifier))? else {
+        return Err(ErrorCode::InvalidCredentials.into());
+    };
+    let token = read_token(reader, object.id)?;
+    if token.state == JoinTokenState::Revoked || at >= token.expires_at {
+        return Err(ErrorCode::InvalidCredentials.into());
+    }
+    Ok(token)
+}
+
+fn guard_node(
+    reader: &impl Reader,
+    identity: Identity,
+    expected: NodeActor,
+    control: bool,
+) -> Decision<()> {
+    let Identity::Node(actor) = identity else {
+        return Err(ErrorCode::Unauthenticated.into());
+    };
+    if !control && actor.node_id != expected.node_id {
+        return Err(ErrorCode::NotFound.into());
+    }
+    let source = current_node(reader, actor)?;
+    if source.cluster.state != NodeState::Active || (control && !source.cluster.roles.control) {
+        return Err(ErrorCode::Forbidden.into());
+    }
+    current_node(reader, expected)?;
+    Ok(())
+}
+
+pub(in crate::apply) fn cluster_guard(
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV1,
+) -> Decision<Option<Outcome>> {
+    match &command.mutation {
+        Mutation::ReportInventory {
+            node_id,
+            incarnation,
+            ..
+        } => guard_node(
+            reader,
+            identity,
+            NodeActor {
+                node_id: *node_id,
+                incarnation: *incarnation,
+            },
+            false,
+        )?,
+        Mutation::ActivateNode { node, .. } => guard_node(reader, identity, *node, true)?,
+        Mutation::RotateNodeIdentity { node, .. } if matches!(identity, Identity::Node(_)) => {
+            guard_node(reader, identity, *node, false)?
+        }
+        Mutation::Reserve { node, .. } | Mutation::Release { node, .. } => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::Unauthenticated.into());
+            }
+            current_node(reader, *node)?;
+        }
+        Mutation::ConfigureNode { node, .. }
+        | Mutation::RemoveNode { node, .. }
+        | Mutation::RotateNodeIdentity { node, .. } => {
+            if matches!(identity, Identity::Person { operator: true, .. }) {
+                current_node(reader, *node)?;
+            }
+        }
+        Mutation::EnrolNode {
+            node_id,
+            mesh_public_key,
+            ..
+        } => {
+            let token = authenticate_join(reader, identity, command.at)?;
+            if command.operation.is_none() {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            if token.state == JoinTokenState::Used {
+                let Some(Record::JoinBinding(bound)) =
+                    reader.get(&RecordKey::JoinBinding(token.id))?
+                else {
+                    return Err(StoreError::Corrupt.into());
+                };
+                if bound.id != *node_id
+                    || bound.cluster.identity.mesh_public_key != *mesh_public_key
+                {
+                    return Err(ErrorCode::InvalidCredentials.into());
+                }
+                return Ok(Some(Applied::Resource(Resource::Node(bound)).into()));
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn validate_public(value: &str) -> Decision<()> {
+    if value.is_empty() || value.len() > 2_048 || value.chars().any(char::is_control) {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    Ok(())
+}
+
+fn validate_endpoints(values: &[String]) -> Decision<()> {
+    if values.len() > 16 {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    for value in values {
+        validate_public(value)?;
+    }
+    Ok(())
+}
+
+fn protect_control(reader: &impl Reader, node: &Node) -> Decision<()> {
+    if node.cluster.state != NodeState::Active || !node.cluster.roles.control {
+        return Ok(());
+    }
+    let another = any_object(reader, Collection::Nodes, |object, resource| {
+        Ok(object.id != node.id
+            && matches!(resource, Resource::Node(other)
+            if other.cluster.state == NodeState::Active && other.cluster.roles.control))
+    })?;
+    if another {
+        Ok(())
+    } else {
+        Err(ErrorCode::LastControlNode.into())
+    }
+}
+
+fn write_node(mut node: Node, at: Timestamp) -> Decision<Plan> {
+    node.cluster.updated_at = at;
+    Ok(Plan::returning(
+        Subject::Object(node_object(node.id)),
+        bumped(Resource::Node(node))?,
+    ))
+}
+
+fn wire_budget_limit() -> Resources {
+    Resources {
+        cpu_millicores: MAX_API_INTEGER,
+        memory_bytes: MAX_API_INTEGER,
+        disk_bytes: MAX_API_INTEGER,
+        gpu_memory_bytes: MAX_API_INTEGER,
+    }
+}
+
+pub(super) fn prepare(
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV1,
+    mutation: &Mutation,
+) -> Decision<Plan> {
+    let at = command.at;
+    let version = command.if_match;
+    match mutation {
+        Mutation::ReportInventory {
+            node_id, inventory, ..
+        } => {
+            let mut node = read_node(reader, *node_id)?;
+            if inventory.reported_at <= node.inventory.reported_at {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            if node.inventory.architecture != inventory.architecture
+                || node.inventory.platform != inventory.platform
+            {
+                return Err(ErrorCode::ArchitectureMismatch.into());
+            }
+            let capacity_changed = node.inventory.capacity() != inventory.capacity();
+            node.inventory = inventory.clone();
+            if capacity_changed {
+                let mut ledger = node_ledger(reader, *node_id)?;
+                ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+                write_ledger(node, ledger, at)
+            } else {
+                write_node(node, at)
+            }
+        }
+        Mutation::ConfigureNode {
+            node,
+            name: new_name,
+            roles,
+            budgets,
+        } => {
+            let mut value = current_node(reader, *node)?;
+            expect_version(value.version, version)?;
+            if value.cluster.state == NodeState::Removed {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
+            if new_name.is_none() && roles.is_none() && budgets.is_none() {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            if let Some(new_name) = new_name {
+                name(new_name)?;
+                value.name.clone_from(new_name);
+            }
+            if let Some(roles) = roles {
+                if !roles.control {
+                    protect_control(reader, &value)?;
+                }
+                value.cluster.roles = roles.clone();
+            }
+            if let Some(budgets) = budgets {
+                budgets.validate(value.inventory.capacity())?;
+                value.cluster.budgets = *budgets;
+            }
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+            value.cluster.ledger_revision = ledger.revision;
+            value.cluster.over_committed =
+                ledger.over_committed(value.cluster.budgets, value.inventory.capacity());
+            let mut plan = write_node(value, at)?;
+            plan.put(
+                RecordKey::CapacityLedger(node.node_id),
+                Record::CapacityLedger(ledger),
+            );
+            Ok(plan)
+        }
+        Mutation::SetNodeDefaults { roles, budgets } => {
+            let previous = node_defaults(reader)?;
+            expect_version(previous.version, version)?;
+            budgets.validate(wire_budget_limit())?;
+            let resource = bumped(Resource::NodeDefaults(NodeDefaults {
+                roles: roles.clone(),
+                budgets: *budgets,
+                version: previous.version,
+            }))?;
+            let mut plan = Plan::new(Applied::Resource(resource.clone()));
+            plan.put(RecordKey::NodeDefaults, Record::Resource(resource));
+            Ok(plan)
+        }
+        Mutation::CreateJoinToken {
+            id,
+            verifier,
+            ttl_seconds,
+            name: token_name,
+            roles,
+        } => {
+            if let Some(token_name) = token_name {
+                name(token_name)?;
+            }
+            let ttl = ttl_seconds.unwrap_or(DEFAULT_JOIN_TTL_SECONDS);
+            if !(MIN_JOIN_TTL_SECONDS..=MAX_JOIN_TTL_SECONDS).contains(&ttl) {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            let object = token_object(*id);
+            free(reader, object)?;
+            let index = RecordKey::JoinVerifier(*verifier);
+            if reader.get(&index)?.is_some() {
+                return Err(ErrorCode::AlreadyExists.into());
+            }
+            let value = Resource::JoinToken(JoinToken {
+                id: *id,
+                name: token_name.clone(),
+                roles: roles.clone(),
+                state: JoinTokenState::Available,
+                used_by: None,
+                created_at: at,
+                expires_at: at
+                    .checked_add(u64::from(ttl))
+                    .ok_or(ErrorCode::InvalidRequest)?,
+                version: 1,
+            });
+            let mut plan = Plan::new(Applied::Resource(value.clone()));
+            plan.put(
+                RecordKey::Subject(Subject::Object(object)),
+                Record::Resource(value),
+            );
+            plan.put(index, Record::Grant(object));
+            Ok(plan)
+        }
+        Mutation::RevokeJoinToken { id } => {
+            let mut token = read_token(reader, *id)?;
+            expect_version(token.version, version)?;
+            let mut plan = Plan::new(Applied::Empty);
+            if token.state != JoinTokenState::Revoked {
+                token.state = JoinTokenState::Revoked;
+                plan.put(
+                    RecordKey::Subject(Subject::Object(token_object(*id))),
+                    Record::Resource(bumped(Resource::JoinToken(token))?),
+                );
+            }
+            Ok(plan)
+        }
+        Mutation::EnrolNode {
+            node_id,
+            previous_incarnation,
+            name: node_name,
+            inventory,
+            mesh_public_key,
+            endpoints,
+        } => {
+            let mut token = authenticate_join(reader, identity, at)?;
+            name(node_name)?;
+            validate_public(mesh_public_key)?;
+            validate_endpoints(endpoints)?;
+            let prior = match object_resource(reader, node_object(*node_id))? {
+                Some(Resource::Node(node)) => Some(node),
+                None => None,
+                _ => return Err(StoreError::Corrupt.into()),
+            };
+            let defaults = node_defaults(reader)?;
+            defaults.budgets.validate(inventory.capacity())?;
+            let mut ledger = node_ledger(reader, *node_id)?;
+            let (incarnation, revision, created_at, version) = if let Some(old) = prior {
+                if previous_incarnation
+                    .is_some_and(|incarnation| incarnation != old.cluster.incarnation)
+                {
+                    return Err(ErrorCode::StaleIncarnation.into());
+                }
+                if old.cluster.state != NodeState::Removed
+                    && (*previous_incarnation != Some(old.cluster.incarnation)
+                        || old.cluster.identity.mesh_public_key != *mesh_public_key)
+                {
+                    return Err(ErrorCode::InvalidCredentials.into());
+                }
+                protect_control(reader, &old)?;
+                if !ledger.reservations.is_empty() {
+                    return Err(ErrorCode::NodeHasReservations.into());
+                }
+                ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+                (
+                    old.cluster
+                        .incarnation
+                        .checked_add(1)
+                        .ok_or(StoreError::Corrupt)?,
+                    old.cluster
+                        .identity
+                        .revision
+                        .checked_add(1)
+                        .ok_or(StoreError::Corrupt)?,
+                    old.created_at,
+                    old.version.checked_add(1).ok_or(StoreError::Corrupt)?,
+                )
+            } else {
+                if previous_incarnation.is_some() {
+                    return Err(ErrorCode::InvalidCredentials.into());
+                }
+                (1, 1, at, 1)
+            };
+            let value = Node {
+                id: *node_id,
+                name: node_name.clone(),
+                created_at,
+                version,
+                inventory: inventory.clone(),
+                cluster: Box::new(NodeCluster {
+                    state: NodeState::Joining,
+                    incarnation,
+                    roles: token.roles.clone().unwrap_or(defaults.roles),
+                    budgets: defaults.budgets,
+                    identity: PublicNodeIdentity {
+                        certificate_fingerprint: None,
+                        mesh_public_key: mesh_public_key.clone(),
+                        endpoints: endpoints.clone(),
+                        revision,
+                    },
+                    joined_at: at,
+                    updated_at: at,
+                    ledger_revision: ledger.revision,
+                    over_committed: false,
+                }),
+            };
+            let mut plan = Plan::returning(
+                Subject::Object(node_object(*node_id)),
+                Resource::Node(value.clone()),
+            );
+            token.state = JoinTokenState::Used;
+            token.used_by = Some(*node_id);
+            plan.put(RecordKey::JoinBinding(token.id), Record::JoinBinding(value));
+            plan.put(
+                RecordKey::Subject(Subject::Object(token_object(token.id))),
+                Record::Resource(bumped(Resource::JoinToken(token))?),
+            );
+            plan.put(
+                RecordKey::CapacityLedger(*node_id),
+                Record::CapacityLedger(ledger),
+            );
+            Ok(plan)
+        }
+        Mutation::ActivateNode {
+            node,
+            certificate_fingerprint,
+        } => {
+            let mut value = current_node(reader, *node)?;
+            if value.cluster.state != NodeState::Joining {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
+            validate_public(certificate_fingerprint)?;
+            value.cluster.state = NodeState::Active;
+            value.cluster.identity.certificate_fingerprint = Some(certificate_fingerprint.clone());
+            value.cluster.identity.revision = value
+                .cluster
+                .identity
+                .revision
+                .checked_add(1)
+                .ok_or(StoreError::Corrupt)?;
+            write_node(value, at)
+        }
+        Mutation::RemoveNode { node, force } => {
+            let mut value = current_node(reader, *node)?;
+            expect_version(value.version, version)?;
+            if value.cluster.state == NodeState::Removed {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            protect_control(reader, &value)?;
+            if !force && !node_ledger(reader, node.node_id)?.reservations.is_empty() {
+                return Err(ErrorCode::NodeHasReservations.into());
+            }
+            value.cluster.state = NodeState::Removed;
+            let mut plan = write_node(value, at)?;
+            plan.outcome = Applied::Empty;
+            Ok(plan)
+        }
+        Mutation::RotateNodeIdentity {
+            node,
+            identity: replacement,
+        } => {
+            let mut value = current_node(reader, *node)?;
+            expect_version(value.version, version)?;
+            if value.cluster.state != NodeState::Active {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
+            if let Some(fingerprint) = &replacement.certificate_fingerprint {
+                validate_public(fingerprint)?;
+            }
+            validate_public(&replacement.mesh_public_key)?;
+            validate_endpoints(&replacement.endpoints)?;
+            let revision = value
+                .cluster
+                .identity
+                .revision
+                .checked_add(1)
+                .ok_or(StoreError::Corrupt)?;
+            value.cluster.identity = PublicNodeIdentity {
+                revision,
+                ..replacement.clone()
+            };
+            write_node(value, at)
+        }
+        Mutation::Reserve {
+            node,
+            expected_revision,
+            request,
+        } => {
+            let value = current_node(reader, *node)?;
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            ledger.reserve(&value, *expected_revision, request.clone())?;
+            write_ledger(value, ledger, at)
+        }
+        Mutation::Release {
+            node,
+            expected_revision,
+            workload_id,
+        } => {
+            let value = current_node(reader, *node)?;
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            ledger.release(*workload_id, *expected_revision)?;
+            if ledger.revision == *expected_revision {
+                return Ok(Plan::new(Applied::Empty));
+            }
+            write_ledger(value, ledger, at)
+        }
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+fn write_ledger(mut value: Node, ledger: CapacityLedger, at: Timestamp) -> Decision<Plan> {
+    let id = value.id;
+    value.cluster.ledger_revision = ledger.revision;
+    value.cluster.over_committed =
+        ledger.over_committed(value.cluster.budgets, value.inventory.capacity());
+    let mut plan = write_node(value, at)?;
+    plan.put(
+        RecordKey::CapacityLedger(id),
+        Record::CapacityLedger(ledger),
+    );
+    Ok(plan)
+}

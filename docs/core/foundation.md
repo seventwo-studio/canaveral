@@ -1,5 +1,7 @@
 # Foundation contract
 
+Phase 1 node and capacity contracts are in [Cluster domain contract](cluster.md).
+
 Phase 0 runs one Canaveral node with both roles. The control role owns the API
 and state. The host role reports inventory. The installation ID and node ID
 are set once when the store is first initialised. An internal-only local-node

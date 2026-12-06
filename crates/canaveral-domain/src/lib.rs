@@ -4,6 +4,7 @@
 
 mod apply;
 mod authorization;
+mod cluster;
 mod credentials;
 mod model;
 mod routes;
@@ -15,6 +16,7 @@ pub use apply::{
     Record, RecordKey, SetupRecord, Transaction, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 pub use authorization::*;
+pub use cluster::*;
 pub use credentials::*;
 pub use model::*;
 pub use routes::{HttpRoute, HTTP_ROUTES};

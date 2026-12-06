@@ -32,6 +32,7 @@ fn samples() -> Golden {
         health: None,
         logical_cpus: 2,
         memory_bytes: 4096,
+        gpu_memory_bytes: None,
         reported_at: at,
     };
     let state = OrganisationState::Active;
@@ -66,9 +67,13 @@ fn samples() -> Golden {
             },
         ),
         (
-            Actor::Internal,
+            Actor::Node(NodeActor {
+                node_id: id,
+                incarnation: 1,
+            }),
             Mutation::ReportInventory {
                 node_id: id,
+                incarnation: 1,
                 inventory: NodeInventory {
                     disk: Some(DiskInventory {
                         total_bytes: 4096,
@@ -220,8 +225,108 @@ fn samples() -> Golden {
         ),
         (Actor::Session(verifier), Mutation::SignOut),
     ];
+    let node = NodeActor {
+        node_id: id,
+        incarnation: 1,
+    };
+    let roles = NodeRoles {
+        control: true,
+        host: [HostRole::Vm].into_iter().collect(),
+    };
+    let budgets = NodeBudgets::default();
+    let public = PublicNodeIdentity {
+        certificate_fingerprint: Some("fingerprint".into()),
+        mesh_public_key: "public".into(),
+        endpoints: vec!["endpoint".into()],
+        revision: 1,
+    };
+    let cluster_mutations = [
+        (
+            Actor::Session(verifier),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                roles: Some(roles.clone()),
+                budgets: Some(budgets),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::SetNodeDefaults {
+                roles: roles.clone(),
+                budgets,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::CreateJoinToken {
+                id,
+                verifier,
+                ttl_seconds: Some(900),
+                name: None,
+                roles: Some(roles.clone()),
+            },
+        ),
+        (Actor::Session(verifier), Mutation::RevokeJoinToken { id }),
+        (
+            Actor::Join(verifier),
+            Mutation::EnrolNode {
+                node_id: id,
+                previous_incarnation: None,
+                name: "fixture".into(),
+                inventory: inventory.clone(),
+                mesh_public_key: "public".into(),
+                endpoints: vec!["endpoint".into()],
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ActivateNode {
+                node,
+                certificate_fingerprint: "fingerprint".into(),
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::RemoveNode { node, force: true },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::RotateNodeIdentity {
+                node,
+                identity: public,
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::Reserve {
+                node,
+                expected_revision: 1,
+                request: ReservationRequest {
+                    workload_id: id,
+                    bucket: Bucket::Permanent,
+                    architecture: "aarch64".into(),
+                    role: HostRole::Vm,
+                    resources: Resources {
+                        cpu_millicores: 100,
+                        ..Resources::default()
+                    },
+                    borrowed: Resources::default(),
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::Release {
+                node,
+                expected_revision: 2,
+                workload_id: id,
+            },
+        ),
+    ];
     let commands = mutations
         .into_iter()
+        .chain(cluster_mutations)
         .map(|(actor, mutation)| {
             Command::V1(CommandV1 {
                 actor,
@@ -237,6 +342,21 @@ fn samples() -> Golden {
         .collect();
 
     let resources = [
+        Resource::NodeDefaults(NodeDefaults {
+            roles,
+            budgets,
+            version,
+        }),
+        Resource::JoinToken(JoinToken {
+            id,
+            name: Some("fixture".into()),
+            roles: None,
+            state: JoinTokenState::Used,
+            used_by: Some(id),
+            created_at: at,
+            expires_at,
+            version,
+        }),
         Resource::Installation(Installation {
             id,
             name: name.clone(),
@@ -244,6 +364,7 @@ fn samples() -> Golden {
             version,
         }),
         Resource::Node(Node {
+            cluster: Box::default(),
             id,
             name: name.clone(),
             created_at: at,

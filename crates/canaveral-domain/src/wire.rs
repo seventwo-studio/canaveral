@@ -18,6 +18,8 @@ impl Resource {
         match self {
             Self::Installation(value) => serde_json::to_value(value),
             Self::Node(value) => serde_json::to_value(value),
+            Self::NodeDefaults(value) => serde_json::to_value(value),
+            Self::JoinToken(value) => serde_json::to_value(value),
             Self::Organisation(value) => {
                 serde_json::to_value(OrganisationProjection::from(value.clone()))
             }
@@ -158,6 +160,7 @@ impl From<Object> for WireSubject {
     fn from(object: Object) -> Self {
         let kind = match object.collection {
             Collection::Nodes => "node",
+            Collection::JoinTokens => "join_token",
             Collection::Organisations => "organisation",
             Collection::OrganisationMembers { .. } => "organisation_member",
             Collection::Projects { .. } => "project",
