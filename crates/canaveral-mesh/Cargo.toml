@@ -7,6 +7,7 @@ publish = false
 
 [features]
 linux-wire-tests = []
+macos-wire-tests = []
 
 [dependencies]
 crc32fast = "1"

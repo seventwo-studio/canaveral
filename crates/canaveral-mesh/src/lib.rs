@@ -6,6 +6,10 @@ mod journal;
 pub mod linux;
 #[cfg(not(any(target_os = "linux", test)))]
 pub mod linux {}
+#[cfg(any(all(target_os = "macos", target_arch = "aarch64"), test))]
+pub mod macos;
+#[cfg(not(any(all(target_os = "macos", target_arch = "aarch64"), test)))]
+pub mod macos {}
 pub mod memory;
 mod path;
 mod relay;

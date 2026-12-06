@@ -908,6 +908,64 @@ coverage:
           - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
           - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
 
+  - capabilities:
+      - mesh-macos-operation:OverlayPrefix.new
+      - mesh-macos-operation:OverlayPrefix.contains
+      - feature:macos-mesh-exact-overlay-routes
+    checks:
+      - job: core/mesh-control
+        tests: [canaveral_mesh::macos::tests::exact_routes_and_loaded_keys_define_read_back_across_rotation]
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.open
+      - mesh-macos-operation:MacosAdapter.configure
+      - mesh-macos-operation:MacosAdapter.interface_name
+      - mesh-macos-operation:MacosAdapter.uninstall
+      - feature:macos-mesh-utun-ownership-and-crash-restart
+      - feature:macos-mesh-persistent-overlay-reject-route
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::native::qualification::macos_wire_fixture]
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.install
+      - mesh-macos-operation:MacosAdapter.capabilities
+      - mesh-macos-operation:MacosAdapter.read_back
+      - mesh-macos-operation:MacosAdapter.set_path
+      - mesh-macos-operation:MacosAdapter.kernel_endpoints
+      - mesh-macos-operation:MacosAdapter.peer_stats
+      - mesh-macos-operation:MacosAdapter.drive
+      - feature:macos-mesh-key-rotation-zero-overlap
+      - feature:macos-mesh-encrypted-overlay
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::wire::tests::encrypted_pipe_checks_identity_removal_rotation_and_source
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.set_gate
+      - mesh-macos-operation:MacosClock.open
+      - mesh-macos-operation:MacosClock.now
+      - mesh-macos-operation:MacosClock.boot_id
+      - feature:macos-mesh-default-drop-revision-and-deadline
+      - feature:macos-mesh-gate-during-stop-and-after-continue
+    checks:
+      - job: core/mesh-control
+        tests: [canaveral_mesh::macos::tests::checks_deadline_revision_epoch_and_relay_at_release]
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::native::qualification::macos_wire_fixture]
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.bind_relay
+      - mesh-macos-operation:MacosAdapter.receive_relay
+      - mesh-macos-operation:MacosAdapter.send_relay
+      - mesh-macos-operation:MacosAdapter.revoke_relay
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::native::qualification::macos_wire_fixture]
+  - capabilities:
+      - feature:macos-mesh-linux-wire-format
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::wire::tests::linux_capture_decodes_with_matching_handshake_and_transport_indices]
+
 unhosted:
   - capability: linux-mesh-physical-suspend
     reason: Architecture trial 3 needs real suspend and resume with packets queued before the deadline
@@ -915,7 +973,11 @@ unhosted:
     reason: The namespace fixture measures the managed veth queue and cannot observe physical NIC buffering
   - capability: linux-mesh-integrated-trials
     reason: The authority lane and VM supervisor must run together on approved hosts for trials 5 and 9
-  - capability: mesh-native-packet-enforcement
-    reason: Native macOS WireGuard and full real-machine fencing trials are outside this package
+  - capability: macos-mesh-physical-suspend
+    reason: Architecture trial 3 needs real suspend and resume with packets queued before the deadline
+  - capability: macos-mesh-downstream-buffering
+    reason: The hosted runner cannot establish packet release bounds in downstream kernel and NIC queues
+  - capability: macos-mesh-cross-host-interoperability-and-integrated-trials
+    reason: Live Linux interoperability and authority-lane and VM supervisor trials require real approved hosts
   - capability: mesh-physical-nat-and-durability
     reason: Physical NAT, firewall and power-loss behavior need approved real machines
