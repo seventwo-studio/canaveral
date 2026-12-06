@@ -1,0 +1,39 @@
+name: Canaveral core soak
+on:
+  schedule:
+    - cron: '24 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: core-soak-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  repeat:
+    name: Repeat and soak (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            seed: '1729'
+          - os: macos-15
+            seed: '4099'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: core-soak-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - env:
+          CANAVERAL_TEST_SEED: ${{ matrix.seed }}
+        run: bash script/core/repeat-tests.sh
