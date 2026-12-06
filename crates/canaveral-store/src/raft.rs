@@ -7,13 +7,8 @@ use canaveral_domain::{apply, Command, Outcome, StorageResult, StoreError};
 use futures_util::{Stream, TryStreamExt};
 use openraft::{
     async_runtime::WatchReceiver,
-    errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
-    network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
-    raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
     storage::{EntryResponder, IOFlushed, LogState, RaftLogStorage, RaftStateMachine},
-    type_config::alias::{
-        EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
-    },
+    type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, StoredMembershipOf, VoteOf},
     Config, EntryPayload, Raft, RaftLogReader, RaftSnapshotBuilder, SnapshotPolicy,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -21,7 +16,6 @@ use std::{
     collections::BTreeMap,
     fmt::Debug,
     fs::File,
-    future::Future,
     io,
     ops::{Bound, RangeBounds},
     time::Duration,
@@ -39,7 +33,7 @@ openraft::declare_raft_types!(
 pub(crate) type Node = Raft<Types, Backend>;
 type Entry = EntryOf<Types>;
 pub(crate) type LogId = LogIdOf<Types>;
-type Vote = VoteOf<Types>;
+pub(crate) type Vote = VoteOf<Types>;
 pub(crate) type Membership = StoredMembershipOf<Types>;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -47,6 +41,11 @@ pub(crate) struct Member {
     pub(crate) node_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     addresses: Option<Vec<String>>,
+    #[serde(
+        default = "initial_incarnation",
+        skip_serializing_if = "is_initial_incarnation"
+    )]
+    incarnation: u64,
 }
 
 impl Member {
@@ -54,12 +53,62 @@ impl Member {
         Self {
             node_id,
             addresses: None,
+            incarnation: initial_incarnation(),
         }
     }
 }
 
-pub(crate) async fn initialize(raft: &Node, id: Uuid) -> Result<(), crate::OpenError> {
-    raft.initialize(BTreeMap::from([(id, Member::new(id))]))
+const fn initial_incarnation() -> u64 {
+    1
+}
+
+fn is_initial_incarnation(incarnation: &u64) -> bool {
+    *incarnation == initial_incarnation()
+}
+
+impl Member {
+    pub(crate) fn valid_metadata(&self) -> bool {
+        self.incarnation > 0
+            && self.addresses.as_ref().is_none_or(|addresses| {
+                addresses.len() <= 4
+                    && addresses
+                        .iter()
+                        .all(|address| address.parse::<std::net::SocketAddr>().is_ok())
+            })
+    }
+
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    pub(crate) fn from_peer(peer: &crate::replication::Peer) -> Self {
+        Self {
+            node_id: peer.identity.node_id,
+            addresses: (!peer.addresses.is_empty())
+                .then(|| peer.addresses.iter().map(ToString::to_string).collect()),
+            incarnation: peer.identity.incarnation,
+        }
+    }
+
+    pub(crate) fn peer(&self, local: crate::replication::PeerIdentity) -> crate::replication::Peer {
+        crate::replication::Peer {
+            identity: crate::replication::PeerIdentity {
+                node_id: self.node_id,
+                incarnation: self.incarnation,
+                ..local
+            },
+            addresses: self
+                .addresses
+                .iter()
+                .flatten()
+                .filter_map(|addr| addr.parse().ok())
+                .collect(),
+        }
+    }
+}
+
+pub(crate) async fn initialize(raft: &Node, member: Member) -> Result<(), crate::OpenError> {
+    raft.initialize(BTreeMap::from([(member.node_id, member)]))
         .await
         .map_err(|_| crate::OpenError::RaftStartup)
 }
@@ -94,16 +143,18 @@ pub(crate) fn config(options: crate::CompactionOptions) -> Config {
 pub(crate) struct SizeMonitor(tokio::task::JoinHandle<()>);
 
 impl SizeMonitor {
-    pub(crate) fn start(raft: &Node, db: &Database, threshold: Option<u64>) -> Self {
+    pub(crate) fn start(
+        raft: &Node,
+        db: &Database,
+        threshold: Option<u64>,
+        clock: Option<std::sync::Arc<dyn crate::replication::Clock>>,
+    ) -> Self {
         let raft = raft.clone();
         let db = db.clone();
+        let clock = clock.unwrap_or_else(|| std::sync::Arc::new(crate::replication::TokioClock));
         Self(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Start sampling after the first interval.
-            tick.tick().await;
             loop {
-                tick.tick().await;
+                clock.sleep(Duration::from_secs(2)).await;
                 let ready = db.snapshot_build().ready_for_trigger();
                 let sized = if !ready {
                     if let Some(threshold) = threshold {
@@ -144,10 +195,11 @@ pub(crate) fn last_applied(db: &Connection) -> StorageResult<Option<LogId>> {
     raft_state(db, APPLIED)
 }
 
-impl RaftLogReader<Types> for Backend {
-    async fn try_get_log_entries<R: RangeBounds<u64> + Clone + Debug + Send>(
+impl Backend {
+    async fn fetch_entries<R: RangeBounds<u64> + Clone + Debug + Send>(
         &mut self,
         range: R,
+        bounded: bool,
     ) -> io::Result<Vec<Entry>> {
         let start = match range.start_bound() {
             Bound::Included(&n) => Some(n),
@@ -166,13 +218,20 @@ impl RaftLogReader<Types> for Backend {
         };
         self.0.run(move |handle| {
             let mut statement = handle.connection.prepare(
-                "SELECT position, entry FROM raft_log WHERE position BETWEEN ?1 AND ?2 ORDER BY position",
+                "SELECT position, entry FROM raft_log WHERE position BETWEEN ?1 AND ?2 ORDER BY position LIMIT ?3",
             ).map_err(sql_error)?;
-            let mut rows = statement.query(params![start, end]).map_err(sql_error)?;
+            let limit = if bounded { crate::replication::MAX_APPEND_ENTRIES as i64 } else { -1 };
+            let mut rows = statement.query(params![start, end, limit]).map_err(sql_error)?;
+            let mut size = 0;
             let mut entries: Vec<Entry> = Vec::new();
             while let Some(row) = rows.next().map_err(sql_error)? {
                 let position = u64::try_from(row.get::<_, i64>(0).map_err(sql_error)?).map_err(|_| StoreError::Corrupt)?;
-                let entry: Entry = decode(&row.get::<_, Vec<u8>>(1).map_err(sql_error)?)?;
+                let bytes = row.get_ref(1).map_err(sql_error)?.as_blob().map_err(|_| StoreError::Corrupt)?;
+                size += bytes.len();
+                if bounded && !entries.is_empty() && size > crate::replication::MAX_APPEND_BYTES - 4096 {
+                    break;
+                }
+                let entry: Entry = decode(bytes)?;
                 if entry.log_id.index != position || entries.last().is_some_and(|last| last.log_id.index + 1 != position) {
                     return Err(StoreError::Corrupt);
                 }
@@ -180,6 +239,19 @@ impl RaftLogReader<Types> for Backend {
             }
             Ok(entries)
         }).await.map_err(io_error)
+    }
+}
+
+impl RaftLogReader<Types> for Backend {
+    async fn try_get_log_entries<R: RangeBounds<u64> + Clone + Debug + Send>(
+        &mut self,
+        range: R,
+    ) -> io::Result<Vec<Entry>> {
+        self.fetch_entries(range, false).await
+    }
+
+    async fn limited_get_log_entries(&mut self, start: u64, end: u64) -> io::Result<Vec<Entry>> {
+        self.fetch_entries(start..end, true).await
     }
 
     async fn read_vote(&mut self) -> io::Result<Option<Vote>> {
@@ -483,58 +555,6 @@ impl RaftSnapshotBuilder<Types> for snapshot::Builder {
             Self::Required(db) => snapshot::build(db).await,
         }
     }
-}
-
-pub(crate) struct NoNetwork;
-
-impl RaftNetworkFactory<Types> for NoNetwork {
-    type Network = Self;
-
-    async fn new_client(&mut self, _: Uuid, _: &Member) -> Self {
-        Self
-    }
-}
-
-impl RaftNetworkV2<Types> for NoNetwork {
-    type SnapshotData = File;
-
-    async fn append_entries(
-        &mut self,
-        _: AppendEntriesRequest<Types>,
-        _: RPCOption,
-    ) -> Result<AppendResult<Types>, RPCError<Types>> {
-        Err(no_network().into())
-    }
-
-    async fn vote(
-        &mut self,
-        _: VoteRequest<Types>,
-        _: RPCOption,
-    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        Err(no_network().into())
-    }
-
-    async fn pre_vote(
-        &mut self,
-        _: VoteRequest<Types>,
-        _: RPCOption,
-    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        Err(no_network().into())
-    }
-
-    async fn full_snapshot(
-        &mut self,
-        _: Vote,
-        _: SnapshotOf<Types, File>,
-        _: impl Future<Output = ReplicationClosed> + Send + 'static,
-        _: RPCOption,
-    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
-        Err(no_network().into())
-    }
-}
-
-fn no_network() -> Unreachable<Types> {
-    Unreachable::from_string("no peer transport configured")
 }
 
 pub(crate) fn io_error(error: StoreError) -> io::Error {

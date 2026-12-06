@@ -134,7 +134,7 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
-fn edit(seq: u64) -> Command {
+pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
         seq,
@@ -156,7 +156,7 @@ fn installed(outcome: Outcome) -> Installation {
     value
 }
 
-async fn read_installation(store: &SqliteStore) -> Versioned<View> {
+pub(super) async fn read_installation(store: &SqliteStore) -> Versioned<View> {
     store
         .read(Query {
             actor: operator(),

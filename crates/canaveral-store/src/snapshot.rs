@@ -15,7 +15,7 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
-        Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,7 @@ pub(crate) struct BuildQueue {
     pending: Mutex<Pending>,
     consecutive_failures: AtomicU32,
     cancelled: AtomicBool,
+    clock: OnceLock<Arc<dyn crate::replication::Clock>>,
 }
 
 #[derive(Default)]
@@ -59,6 +60,17 @@ impl BuildQueue {
         self.consecutive_failures.load(Ordering::Acquire)
     }
 
+    pub(crate) fn set_clock(&self, clock: Arc<dyn crate::replication::Clock>) {
+        let _ = self.clock.set(clock);
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.get().map_or_else(
+            || tokio::time::Instant::now().into_std(),
+            |clock| clock.now(),
+        )
+    }
+
     fn check_cancelled(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -72,7 +84,7 @@ impl BuildQueue {
             match &*pending {
                 Pending::Stopped => return None,
                 Pending::Building(task) if !task.is_finished() => return None,
-                Pending::Retry(at) if *at > Instant::now() => return None,
+                Pending::Retry(at) if *at > self.now() => return None,
                 Pending::Building(_) => {
                     let Pending::Building(task) = std::mem::take(&mut *pending) else {
                         unreachable!()
@@ -98,7 +110,7 @@ impl BuildQueue {
                 if matches!(*pending, Pending::Idle) {
                     let failures = self.consecutive_failures().saturating_add(1);
                     self.consecutive_failures.store(failures, Ordering::Release);
-                    *pending = Pending::Retry(Instant::now() + retry_delay(failures));
+                    *pending = Pending::Retry(self.now() + retry_delay(failures));
                 }
                 None
             }
@@ -108,7 +120,7 @@ impl BuildQueue {
     pub(crate) fn ready_for_trigger(&self) -> bool {
         match &*self.pending.lock().unwrap_or_else(PoisonError::into_inner) {
             Pending::Building(task) => task.is_finished(),
-            Pending::Retry(at) => Instant::now() >= *at,
+            Pending::Retry(at) => self.now() >= *at,
             _ => false,
         }
     }

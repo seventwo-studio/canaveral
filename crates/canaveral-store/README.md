@@ -5,8 +5,7 @@ voter in epoch 1, `SqliteStore::open(path, marker)` to reopen any store, and
 `SqliteStore::create_empty_member(path, marker)` to stage a joined node.
 Creation needs a private, empty directory. An empty member holds its marker
 until it receives replication. Reopen never initializes Raft. Reopen waits
-for leadership only when the local node is the sole voter. The store has no
-peer transport in this slice.
+for leadership only when the local node is the sole voter. The daemon uses the single-node startup path.
 
 Persist the `StoreMarker` returned by `marker()` atomically and durably before serving.
 It contains installation ID, node ID and epoch. Phase 0 markers without
@@ -108,34 +107,73 @@ Adopting it requires power-loss recovery and exact receipt replay tests, and
 proof that compaction retains everything needed to recover an older durable
 applied position.
 
-## Replication handoff
+## Replication
 
-The pinned API uses `VoteRequest<Types>` and `VoteResponse<Types>` for votes
-and pre-votes. Append uses `AppendEntriesRequest<Types>` and
-`AppendResult<Types>`. The latter carries a local conflict hint and can be
-projected to the serializable `StreamAppendResult<Types>`. Stream snapshot
-bytes separately from `VoteOf<Types>` and `SnapshotMetaOf<Types>` into a
-private file. The storage and `NetSnapshot` data type is `std::fs::File`.
-The replication code lives inside `canaveral-store`; its validator is
-crate-private. Pass a receive file with no live writers. Validate the completed file with
-`snapshot::validate(file, marker, limits)` before calling
-`install_full_snapshot`. Use the receiver's configured limits and screen the
-total byte count during the transfer. Compare outer metadata with the
-validated header and enforce Openraft's vote and log-position preconditions.
-Openraft can change a vote or truncate logs before it dispatches install.
-Keep append durable before its flush callback so the applied watermark
-cannot get ahead of durable log or snapshot coverage. Openraft's startup
-log-hole recovery can otherwise ask to purge beyond the snapshot, which
-this store refuses.
+Use `create_replicated` to bootstrap the first voter, `create_replicated_learner`
+for a provisioned member with an empty database, and `open_replicated` to
+reopen. An empty learner needs an explicit seed peer list and cannot campaign.
+It uses the seed list until it has a Raft configuration, then checks the
+effective configuration, including each member's incarnation. Membership
+changes use the effective membership log ID as their compare-and-set revision.
+A voter change commits the joint voter sets before appending the final set.
+After an interruption, supply the committed joint revision and the same final
+set to resume. Removed voters are removed from the peer list.
 
-Guard incoming pre-vote, vote and every append, including heartbeats, before
-dispatch. Guard local election and local quorum acknowledgement as well.
-Openraft's automatic elections and former-leader startup campaign need
-separate controls when introducing reservation-aware campaigning.
-`with_raft_state` exposes both `membership_state.committed()` and
-`membership_state.effective()`; the snapshot uses applied committed
-membership from SQLite. The membership management package will need
-`append_membership` with a last-membership-log-ID precondition.
+Each TLS connection uses TLS 1.3, client and server certificate validation,
+and ALPN `canaveral-store/1`. Its leaf needs the URI SAN
+`urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
+server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
+expected full identity. The receiver checks the peer's identity, the frame's
+destination, and the peer's current membership before Raft dispatch.
+Only current voters can send election and replication requests, with an
+explicit seed serving as the authority for an empty learner.
+Either side can open the shared channel. When both dial concurrently, the
+connection initiated by the lower node ID takes precedence. An empty learner
+dials its seeds, and a follower dials its known leader. A peer can therefore
+join with no advertised address if it can reach the other voters.
+
+On TLS, a four-byte network-order length prefixes each `CNV1` frame. The
+frame header contains a request, reply or snapshot-chunk discriminator, a
+64-bit correlation ID and the sender and destination identities. Control
+bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
+Each connection has up to eight in-flight calls in each direction and bounded
+queues. Frames are capped at 8 MiB, appends at 64 entries and 4 MiB, and
+proposals at 1 MiB. A store supports up to 32 members with up to four addresses
+each. A receive stream holds one private file per connection and enforces the
+configured snapshot size before and during transfer. If the connection breaks,
+the receiver discards the incomplete file and the next transfer starts at zero.
+
+The receiver calls the crate-private `snapshot::validate` before
+`install_full_snapshot`, compares the header with the RPC metadata, and checks
+the current vote and committed position again before dispatch. Successful
+install acknowledges the SQLite commit containing the replacement state,
+membership, applied position and snapshot. An append reply follows SQLite's
+durable vote and log flush. A granted vote follows durable persistence of that
+vote. Pre-vote probes do not write a vote. Client replies follow committed,
+durably applied commands and receipts. A follower forwards writes with the
+original operation ID and forwards read authorization to the leader. It waits
+for the leader's ReadIndex boundary to apply locally before reading SQLite.
+Transport failures and missing leaders surface as retryable unavailability.
+
+The lane consults `ConsensusGate::check` before dispatching an inbound
+pre-vote, vote, append (including empty heartbeats) or completed snapshot
+install. Local election triggers, proposals, membership edits, heartbeat
+triggers and read authorization also pass the gate. Refuse and Defer both
+leave the engine untouched for that request. A local proposal's log index is
+assigned by Openraft after the gate. The default allows all decisions. A later
+reservation gate must arrange for its admission to remain valid through the
+Raft round, including the engine's self-vote after pre-vote and its use of
+the leader's durable log in the quorum. The store does not issue leases.
+
+The lane uses a 100 ms heartbeat and checks for election after 500–849 ms
+without contact. Dial attempts have a 750 ms timeout and reconnect backoff
+of 60–960 ms plus up to 79 ms of seeded jitter. The normal call deadline is
+5 seconds, further limited by Openraft for vote and append calls. Frames
+have a 15-second I/O timeout and snapshots a 180-second transfer deadline.
+The lane clock drives these timings and compaction retries. Openraft's
+internal Tokio clock can be paused in tests. Raft startup and transfers never
+acknowledge a log flush or apply before commit because startup log-hole
+recovery can otherwise ask to purge beyond the durable snapshot.
 
 The ignored release-mode test `measure_snapshot_storage` reproduces the
 snapshot size, timings, concurrent write latency and compaction measurements.

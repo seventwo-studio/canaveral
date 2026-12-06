@@ -4,6 +4,7 @@
 mod database;
 mod raft;
 mod records;
+pub mod replication;
 mod snapshot;
 
 #[cfg(test)]
@@ -221,6 +222,8 @@ pub struct SqliteStore {
     raft: raft::Node,
     database: Database,
     marker: StoreMarker,
+    replication_workers: Option<replication::Workers>,
+    replication: Option<Arc<replication::Replication>>,
 }
 
 impl SqliteStore {
@@ -234,7 +237,13 @@ impl SqliteStore {
             identity: options,
             compaction,
         } = options.into();
-        Self::start(path.as_ref(), OpenMode::Bootstrap(options), compaction).await
+        Self::start(
+            path.as_ref(),
+            OpenMode::Bootstrap(options),
+            compaction,
+            None,
+        )
+        .await
     }
 
     /// Open an existing database. Missing and empty files are refused.
@@ -247,6 +256,7 @@ impl SqliteStore {
             path.as_ref(),
             OpenMode::Existing(options.identity),
             options.compaction,
+            None,
         )
         .await
     }
@@ -261,62 +271,157 @@ impl SqliteStore {
             path.as_ref(),
             OpenMode::EmptyMember(options.identity),
             options.compaction,
+            None,
         )
         .await
     }
 
-    async fn start(
+    /// Bootstrap the first voter with an explicitly provisioned transport.
+    pub async fn create_replicated(
+        path: impl AsRef<Path>,
+        options: impl Into<StartupOptions<OpenOptions>>,
+        replication: replication::ReplicationOptions,
+    ) -> Result<Self, OpenError> {
+        let mut options = options.into();
+        let identity = replication.transport.identity();
+        if identity.epoch != initial_epoch()
+            || options
+                .identity
+                .installation_id
+                .is_some_and(|id| id != identity.installation_id)
+            || options
+                .identity
+                .node_id
+                .is_some_and(|id| id != identity.node_id)
+        {
+            return Err(OpenError::RaftStartup);
+        }
+        options.identity.installation_id = Some(identity.installation_id);
+        options.identity.node_id = Some(identity.node_id);
+        Self::start(
+            path.as_ref(),
+            OpenMode::Bootstrap(options.identity),
+            options.compaction,
+            Some(replication),
+        )
+        .await
+    }
+
+    /// Reopen a replicated store with the same durable identity.
+    pub async fn open_replicated(
+        path: impl AsRef<Path>,
+        options: impl Into<StartupOptions<OpenIdentity>>,
+        replication: replication::ReplicationOptions,
+    ) -> Result<Self, OpenError> {
+        let options = options.into();
+        Self::start(
+            path.as_ref(),
+            OpenMode::Existing(options.identity),
+            options.compaction,
+            Some(replication),
+        )
+        .await
+    }
+
+    /// Start a learner without creating a Raft group.
+    pub async fn create_replicated_learner(
+        path: impl AsRef<Path>,
+        options: impl Into<StartupOptions<StoreMarker>>,
+        replication: replication::ReplicationOptions,
+    ) -> Result<Self, OpenError> {
+        if replication.seed_peers.is_empty() {
+            return Err(OpenError::RaftStartup);
+        }
+        let options = options.into();
+        Self::start(
+            path.as_ref(),
+            OpenMode::EmptyMember(options.identity),
+            options.compaction,
+            Some(replication),
+        )
+        .await
+    }
+
+    fn start(
         path: &Path,
         mode: OpenMode,
         compaction: CompactionOptions,
-    ) -> Result<Self, OpenError> {
-        let config = raft::config(compaction)
-            .validate()
-            .map_err(|_| OpenError::RaftStartup)?;
-        let path = path.to_owned();
-        let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
+        replication: Option<replication::ReplicationOptions>,
+    ) -> replication::Task<'_, Result<Self, OpenError>> {
+        // Keep Raft's transport startup out of the caller's async state layout.
+        Box::pin(async move {
+            let mut config = raft::config(compaction);
+            if replication.is_some() {
+                config.enable_tick = false;
+                config.enable_elect = false;
+                config.enable_leader_restore = Some(false);
+                config.allow_log_reversion = Some(true);
+                config.max_payload_entries = replication::MAX_APPEND_ENTRIES as u64;
+                config.install_snapshot_timeout = 180_000;
+            }
+            let config = config.validate().map_err(|_| OpenError::RaftStartup)?;
+            let path = path.to_owned();
+            let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
+                .await
+                .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
+            #[cfg(feature = "test-bootstrap-crash")]
+            if matches!(mode, OpenMode::Bootstrap(_))
+                && std::env::var_os("CANAVERAL_TEST_PARK_BOOTSTRAP").is_some()
+            {
+                eprintln!("test fixture parked after durable store identity");
+                std::future::pending::<()>().await;
+            }
+            let marker = database.marker();
+            let replication = replication
+                .map(|options| replication::Replication::new(database.clone(), options))
+                .transpose()
+                .map_err(|_| OpenError::RaftStartup)?;
+            let backend = raft::Backend(database.clone());
+            let raft = raft::Node::new(
+                marker.node_id,
+                Arc::new(config),
+                replication::Network(replication.clone()),
+                backend.clone(),
+                backend,
+            )
             .await
-            .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
-        #[cfg(feature = "test-bootstrap-crash")]
-        if matches!(mode, OpenMode::Bootstrap(_))
-            && std::env::var_os("CANAVERAL_TEST_PARK_BOOTSTRAP").is_some()
-        {
-            eprintln!("test fixture parked after durable store identity");
-            std::future::pending::<()>().await;
-        }
-        let marker = database.marker();
-        let backend = raft::Backend(database.clone());
-        let raft = raft::Node::new(
-            marker.node_id,
-            Arc::new(config),
-            raft::NoNetwork,
-            backend.clone(),
-            backend,
-        )
-        .await
-        .map_err(|_| OpenError::RaftStartup)?;
-        let mut store = Self {
-            compaction: None,
-            raft,
-            database,
-            marker,
-        };
-        if !matches!(
-            tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode)).await,
-            Ok(Ok(()))
-        ) {
-            let _ = store.shutdown().await;
-            return Err(OpenError::RaftStartup);
-        }
-        store.compaction = Some(raft::SizeMonitor::start(
-            &store.raft,
-            &store.database,
-            compaction.bytes,
-        ));
-        Ok(store)
+            .map_err(|_| OpenError::RaftStartup)?;
+            let replication_workers = replication.as_ref().map(|lane| lane.start(raft.clone()));
+            let mut store = Self {
+                compaction: None,
+                raft,
+                database,
+                marker,
+                replication,
+                replication_workers,
+            };
+            let ready = if let Some(lane) = &store.replication {
+                replication::startup(lane, store.ready(mode)).await
+            } else {
+                tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode))
+                    .await
+                    .is_ok_and(|ready| ready.is_ok())
+            };
+            if !ready {
+                let _ = store.shutdown().await;
+                return Err(OpenError::RaftStartup);
+            }
+            store.compaction = Some(raft::SizeMonitor::start(
+                &store.raft,
+                &store.database,
+                compaction.bytes,
+                store.replication.as_ref().map(|lane| lane.clock_source()),
+            ));
+            Ok(store)
+        })
     }
 
     async fn ready(&self, mode: OpenMode) -> Result<(), OpenError> {
+        if let Some(lane) = &self.replication {
+            lane.verify_local_incarnation()
+                .await
+                .map_err(|_| OpenError::RaftStartup)?;
+        }
         if matches!(mode, OpenMode::Bootstrap(_))
             && !self
                 .raft
@@ -324,9 +429,15 @@ impl SqliteStore {
                 .await
                 .map_err(|_| OpenError::RaftStartup)?
         {
-            raft::initialize(&self.raft, self.marker.node_id)
-                .await
-                .map_err(|_| OpenError::RaftStartup)?;
+            let member = if let Some(lane) = &self.replication {
+                lane.allow_campaign()
+                    .await
+                    .map_err(|_| OpenError::RaftStartup)?;
+                lane.bootstrap_member()
+            } else {
+                raft::Member::new(self.marker.node_id)
+            };
+            raft::initialize(&self.raft, member).await?;
         }
         if !matches!(mode, OpenMode::Bootstrap(_))
             && !raft::is_only_voter(&self.raft, self.marker.node_id).await?
@@ -384,6 +495,12 @@ impl SqliteStore {
     /// Stop Raft, then close SQLite and release ownership of the file.
     pub async fn shutdown(mut self) -> StorageResult<()> {
         drop(self.compaction.take());
+        if let Some(lane) = &self.replication {
+            lane.stop();
+        }
+        if let Some(workers) = self.replication_workers.take() {
+            workers.stop().await;
+        }
         self.database.snapshot_build().stop();
         let result = self.raft.try_shutdown().await;
         self.database.close().await?;
@@ -391,6 +508,23 @@ impl SqliteStore {
     }
 
     async fn barrier(&self) -> StorageResult<()> {
+        if let Some(lane) = &self.replication {
+            return Box::pin(async {
+                if !replication::timeout(lane, lane.local_leader()).await? {
+                    return lane.forward_read().await;
+                }
+                replication::timeout(lane, async {
+                    lane.allow_local(&[]).await?;
+                    self.raft
+                        .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+                        .await
+                        .map(|_| ())
+                        .map_err(std::io::Error::other)
+                })
+                .await
+            })
+            .await;
+        }
         self.raft
             .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
             .await
@@ -403,6 +537,18 @@ impl Store for SqliteStore {
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
         if !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
+        }
+        if let Some(lane) = &self.replication {
+            if !replication::bounded_command(&command) {
+                return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
+            }
+            return Box::pin(async move {
+                if !replication::timeout(lane, lane.local_leader()).await? {
+                    return lane.forward_write(command).await;
+                }
+                replication::timeout(lane, lane.write_local(command)).await
+            })
+            .await;
         }
         self.raft
             .client_write(raft::Prepared(command))

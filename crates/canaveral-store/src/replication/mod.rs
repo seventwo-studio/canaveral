@@ -1,0 +1,896 @@
+//! Internal cluster API for control-node replication.
+
+mod membership;
+mod memory;
+mod session;
+mod tls;
+mod transport;
+mod wire;
+
+#[cfg(test)]
+mod tests;
+
+pub use membership::{Configuration, MembershipError, MembershipView, Revision};
+pub use memory::{FaultAction, MemoryNetwork};
+pub use tls::TlsTransport;
+pub use transport::{Channel, Clock, ReceiveFrames, SendFrames, Task, TokioClock, Transport};
+
+use crate::{
+    raft::{Member, Node, Prepared, Types, Vote},
+    snapshot, Database, SnapshotLimits, StoreMarker,
+};
+use canaveral_domain::{Command, Outcome, StoreError};
+use openraft::{
+    errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
+    network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
+    raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
+    vote::RaftLeaderId,
+    EntryPayload, ReadPolicy,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex as StateLock, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::{sync::Mutex, task::JoinHandle};
+use transport::deadline;
+use uuid::Uuid;
+use wire::{Request, Response};
+
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_APPEND_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_APPEND_ENTRIES: usize = 64;
+pub const MAX_PEERS: usize = 32;
+pub const MAX_IN_FLIGHT: usize = 8;
+const MAX_COMMAND_BYTES: usize = 1024 * 1024;
+const SNAPSHOT_CHUNK: usize = 64 * 1024;
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const DIAL_TIMEOUT: Duration = Duration::from_millis(750);
+const HEARTBEAT: Duration = Duration::from_millis(100);
+const ELECTION_MIN: Duration = Duration::from_millis(500);
+const ELECTION_JITTER_MS: u64 = 350;
+const REFUSED: &str = "replication peer identity refused";
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerIdentity {
+    pub installation_id: Uuid,
+    pub node_id: Uuid,
+    pub incarnation: u64,
+    pub epoch: u64,
+}
+
+impl PeerIdentity {
+    pub fn from_marker(marker: StoreMarker, incarnation: u64) -> Self {
+        Self {
+            installation_id: marker.installation_id,
+            node_id: marker.node_id,
+            epoch: marker.epoch,
+            incarnation,
+        }
+    }
+
+    fn matches(self, marker: StoreMarker) -> bool {
+        self == Self::from_marker(marker, self.incarnation) && self.valid()
+    }
+
+    fn valid(self) -> bool {
+        self.epoch > 0 && self.incarnation > 0
+    }
+
+    fn same_group(self, other: Self) -> bool {
+        self.installation_id == other.installation_id && self.epoch == other.epoch
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Peer {
+    pub identity: PeerIdentity,
+    pub addresses: Vec<SocketAddr>,
+}
+
+/// The gate sees proposed entries before Raft can acknowledge an append.
+pub struct GateEntry<'a> {
+    /// Remote entries have an assigned index. Local admission precedes it.
+    pub index: Option<u64>,
+    pub command: Option<&'a Command>,
+    pub voter_sets: Option<&'a [std::collections::BTreeSet<Uuid>]>,
+}
+
+pub enum GateRequest<'a> {
+    Campaign {
+        local: PeerIdentity,
+        current_term: u64,
+    },
+    Vote {
+        candidate: PeerIdentity,
+        term: u64,
+        pre_vote: bool,
+    },
+    Append {
+        leader: PeerIdentity,
+        term: u64,
+        committed_index: Option<u64>,
+        entries: &'a [GateEntry<'a>],
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GateDecision {
+    Allow,
+    Refuse,
+    Defer,
+}
+
+pub trait ConsensusGate: Send + Sync {
+    fn check<'a>(&'a self, request: GateRequest<'a>) -> Task<'a, GateDecision>;
+}
+
+#[derive(Default)]
+pub struct AllowConsensus;
+
+impl ConsensusGate for AllowConsensus {
+    fn check<'a>(&'a self, _: GateRequest<'a>) -> Task<'a, GateDecision> {
+        Box::pin(async { GateDecision::Allow })
+    }
+}
+
+/// Empty members trust only these explicitly provisioned peers until their
+/// first Raft configuration is known. A seed is required on a wiped learner.
+pub struct ReplicationOptions {
+    pub transport: Arc<dyn Transport>,
+    pub clock: Arc<dyn Clock>,
+    pub gate: Arc<dyn ConsensusGate>,
+    pub seed_peers: Vec<Peer>,
+    pub advertised_addresses: Vec<SocketAddr>,
+    pub snapshot_limits: SnapshotLimits,
+    pub timing_seed: u64,
+}
+
+impl ReplicationOptions {
+    pub fn new(transport: Arc<dyn Transport>) -> Self {
+        Self {
+            transport,
+            clock: Arc::new(TokioClock),
+            gate: Arc::new(AllowConsensus),
+            seed_peers: Vec::new(),
+            advertised_addresses: Vec::new(),
+            snapshot_limits: SnapshotLimits::default(),
+            timing_seed: 0,
+        }
+    }
+}
+
+pub(crate) struct Replication {
+    local: PeerIdentity,
+    marker: StoreMarker,
+    database: Database,
+    options: ReplicationOptions,
+    node: OnceLock<Node>,
+    sessions: session::Sessions,
+    pub(super) authority: Mutex<()>,
+    last_contact: StateLock<Instant>,
+}
+
+impl Replication {
+    pub(crate) fn new(database: Database, options: ReplicationOptions) -> io::Result<Arc<Self>> {
+        let local = options.transport.identity();
+        let marker = database.marker();
+        let mut seeds = std::collections::BTreeSet::new();
+        if !local.matches(marker)
+            || options.seed_peers.len() >= MAX_PEERS
+            || options.advertised_addresses.len() > 4
+            || options
+                .seed_peers
+                .iter()
+                .any(|peer| !valid_peer(local, peer) || !seeds.insert(peer.identity.node_id))
+        {
+            return Err(refused());
+        }
+        database.set_snapshot_limits(options.snapshot_limits);
+        database.snapshot_build().set_clock(options.clock.clone());
+        let started = options.clock.now();
+        Ok(Arc::new(Self {
+            local,
+            marker,
+            database,
+            options,
+            node: OnceLock::new(),
+            sessions: session::Sessions::default(),
+            authority: Mutex::new(()),
+            last_contact: StateLock::new(started),
+        }))
+    }
+
+    pub(crate) fn start(self: &Arc<Self>, node: Node) -> Workers {
+        let _ = self.node.set(node);
+        let incoming = self.clone();
+        let ticking = self.clone();
+        Workers(vec![
+            tokio::spawn(async move { incoming.accept().await }),
+            tokio::spawn(async move { ticking.tick().await }),
+        ])
+    }
+
+    pub(crate) fn bootstrap_member(&self) -> Member {
+        Member::from_peer(&Peer {
+            identity: self.local,
+            addresses: self.options.advertised_addresses.clone(),
+        })
+    }
+
+    fn node(&self) -> io::Result<&Node> {
+        self.node.get().ok_or_else(unavailable)
+    }
+
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.options.clock.as_ref()
+    }
+
+    pub(crate) fn clock_source(&self) -> Arc<dyn Clock> {
+        self.options.clock.clone()
+    }
+
+    pub(crate) async fn local_leader(&self) -> io::Result<bool> {
+        let local = self.local;
+        self.node()?
+            .with_raft_state(move |state| {
+                state.server_state.is_leader() && local_voter(local, state)
+            })
+            .await
+            .map_err(|_| unavailable())
+    }
+
+    async fn accept(self: Arc<Self>) {
+        loop {
+            let channel =
+                deadline(self.clock(), DIAL_TIMEOUT, self.options.transport.accept()).await;
+            if let Ok(channel) = channel {
+                if deadline(self.clock(), RPC_TIMEOUT, self.authorize(channel.peer))
+                    .await
+                    .is_ok()
+                {
+                    let _ = self.sessions.register(&self, channel, false);
+                }
+            } else {
+                self.clock().sleep(HEARTBEAT).await;
+            }
+        }
+    }
+
+    async fn tick(self: Arc<Self>) {
+        let mut tick = 0;
+        loop {
+            self.clock().sleep(HEARTBEAT).await;
+            tick += 1;
+            let _ = deadline(self.clock(), RPC_TIMEOUT, self.tick_once(tick)).await;
+        }
+    }
+
+    async fn tick_once(self: &Arc<Self>, tick: u64) -> io::Result<()> {
+        let node = self.node()?;
+        let local = self.local;
+        let jitter = mix(self.options.timing_seed ^ local.node_id.as_u128() as u64 ^ (tick / 10));
+        let election_age = ELECTION_MIN + Duration::from_millis(jitter % ELECTION_JITTER_MS);
+        let old_contact = self
+            .clock()
+            .now()
+            .saturating_duration_since(*self.last_contact.lock().unwrap())
+            >= election_age;
+        let (campaign, leader, established, is_leader) = node
+            .with_raft_state(move |state| {
+                let effective = state.membership_state.effective();
+                let local_voter = local_voter(local, state);
+                let leader = state
+                    .vote_ref()
+                    .is_committed()
+                    .then(|| *state.vote_ref().leader_id().node_id());
+                let is_leader = state.server_state.is_leader();
+                let campaign = local_voter && !is_leader && old_contact;
+                let leader = leader
+                    .filter(|id| *id != local.node_id)
+                    .and_then(|id| effective.get_node(&id))
+                    .map(|member| member.peer(local));
+                (
+                    campaign,
+                    leader,
+                    effective.log_id().is_some(),
+                    is_leader && local_voter,
+                )
+            })
+            .await
+            .map_err(|_| unavailable())?;
+
+        if is_leader {
+            self.allow_local(&[]).await?;
+            node.trigger()
+                .heartbeat()
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        if campaign {
+            let _guard = self.authority.lock().await;
+            self.allow_campaign().await?;
+            // No automatic elect, transfer or former-leader campaign is enabled
+            // on this lane. This is the only explicit election trigger.
+            node.trigger()
+                .elect(true)
+                .await
+                .map_err(|_| unavailable())?;
+            *self.last_contact.lock().unwrap() = self.clock().now();
+        }
+        if let Some(leader) = leader {
+            let _ = self.sessions.connect(self, &leader).await;
+        } else if !established && !self.options.seed_peers.is_empty() {
+            let index = tick as usize % self.options.seed_peers.len();
+            let _ = self
+                .sessions
+                .connect(self, &self.options.seed_peers[index])
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn authorize(&self, peer: PeerIdentity) -> io::Result<()> {
+        self.authorize_role(peer, false).await
+    }
+
+    async fn authorize_voter(&self, peer: PeerIdentity) -> io::Result<()> {
+        self.authorize_role(peer, true).await
+    }
+
+    async fn authorize_role(&self, peer: PeerIdentity, voter_required: bool) -> io::Result<()> {
+        if !peer.valid() || !self.local.same_group(peer) || peer.node_id == self.local.node_id {
+            return Err(refused());
+        }
+        let membership = self
+            .node()?
+            .with_raft_state(move |state| {
+                let effective = state.membership_state.effective();
+                (
+                    effective.log_id().is_some(),
+                    effective
+                        .get_node(&peer.node_id)
+                        .map(|member| member.incarnation()),
+                    !voter_required || effective.voter_ids().any(|id| id == peer.node_id),
+                )
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        let allowed = if membership.0 {
+            membership.1 == Some(peer.incarnation) && membership.2
+        } else {
+            self.options
+                .seed_peers
+                .iter()
+                .any(|seed| seed.identity == peer)
+        };
+        allowed.then_some(()).ok_or_else(refused)
+    }
+
+    pub(crate) async fn gate(&self, request: GateRequest<'_>) -> io::Result<()> {
+        let result = deadline(self.clock(), RPC_TIMEOUT, async {
+            Ok(self.options.gate.check(request).await)
+        })
+        .await?;
+        match result {
+            GateDecision::Allow => Ok(()),
+            GateDecision::Refuse => Err(io::Error::other("consensus gate refused")),
+            GateDecision::Defer => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "consensus gate deferred",
+            )),
+        }
+    }
+
+    pub(crate) async fn allow_local(&self, entries: &[GateEntry<'_>]) -> io::Result<()> {
+        let local = self.local;
+        let (term, committed_index, voter) = self
+            .node()?
+            .with_raft_state(move |state| {
+                (
+                    state.vote_ref().leader_id().term(),
+                    state.local_committed().map(|id| id.index),
+                    local_voter(local, state),
+                )
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        if !voter {
+            return Err(refused());
+        }
+        self.gate(GateRequest::Append {
+            leader: self.local,
+            term,
+            committed_index,
+            entries,
+        })
+        .await
+    }
+
+    pub(crate) async fn allow_campaign(&self) -> io::Result<()> {
+        let current_term = self
+            .node()?
+            .with_raft_state(|state| state.vote_ref().leader_id().term())
+            .await
+            .map_err(|_| unavailable())?;
+        self.gate(GateRequest::Campaign {
+            local: self.local,
+            current_term,
+        })
+        .await
+    }
+
+    pub(crate) async fn verify_local_incarnation(&self) -> io::Result<()> {
+        let local = self.local;
+        let stored = self
+            .node()?
+            .with_raft_state(move |state| {
+                state
+                    .membership_state
+                    .effective()
+                    .get_node(&local.node_id)
+                    .map(|member| member.incarnation())
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        if stored.is_some_and(|incarnation| incarnation != local.incarnation) {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
+        self.allow_local(&[GateEntry {
+            index: None,
+            command: Some(&command),
+            voter_sets: None,
+        }])
+        .await?;
+        self.node()?
+            .client_write(Prepared(command))
+            .await
+            .map_err(|_| unavailable())?
+            .data
+            .ok_or_else(unavailable)
+    }
+
+    async fn dispatch(
+        &self,
+        from: PeerIdentity,
+        request: Request,
+        incoming: &mut Option<wire::ReceiveSnapshot>,
+    ) -> io::Result<Response> {
+        let node = self.node()?;
+        match request {
+            Request::Vote { request, pre_vote } => {
+                let _guard = self.authority.lock().await;
+                self.authorize_voter(from).await?;
+                if request.leadership_transfer_from.is_some() {
+                    return Err(refused());
+                }
+                let term = verified_vote(from, &request.vote, false)?;
+                self.gate(GateRequest::Vote {
+                    candidate: from,
+                    term,
+                    pre_vote,
+                })
+                .await?;
+                let response = if pre_vote {
+                    node.pre_vote(request).await
+                } else {
+                    node.vote(request).await
+                };
+                response.map(Response::Vote).map_err(|_| unavailable())
+            }
+            Request::Append(request) => {
+                let _guard = self.authority.lock().await;
+                self.authorize_voter(from).await?;
+                let term = verified_vote(from, &request.vote, true)?;
+                if request.entries.iter().any(|entry| {
+                    matches!(&entry.payload,
+                    EntryPayload::Membership(membership)
+                        if !valid_members(membership.nodes()))
+                }) {
+                    return Err(invalid());
+                }
+                let entries = request
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let (command, voter_sets) = match &entry.payload {
+                            EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
+                            EntryPayload::Membership(membership) => {
+                                (None, Some(membership.get_joint_config().as_slice()))
+                            }
+                            EntryPayload::Blank => (None, None),
+                        };
+                        GateEntry {
+                            index: Some(entry.log_id.index),
+                            command,
+                            voter_sets,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                self.gate(GateRequest::Append {
+                    leader: from,
+                    term,
+                    committed_index: request.leader_commit.map(|id| id.index),
+                    entries: &entries,
+                })
+                .await?;
+                let result = node
+                    .append_entries(request)
+                    .await
+                    .map_err(|_| unavailable())?;
+                if result.is_ok() {
+                    *self.last_contact.lock().unwrap() = self.clock().now();
+                }
+                Ok(Response::Append(result.map_err(Into::into)))
+            }
+            Request::Barrier => {
+                self.authorize(from).await?;
+                self.allow_local(&[]).await?;
+                let (boundary, _) = node
+                    .get_read_log_id(ReadPolicy::ReadIndex)
+                    .await
+                    .map_err(|_| unavailable())?;
+                Ok(Response::Boundary(*boundary.log_id()))
+            }
+            Request::Propose(command) => {
+                self.authorize(from).await?;
+                let identity = crate::Identity {
+                    installation_id: from.installation_id,
+                    node_id: from.node_id,
+                };
+                if !crate::matches_identity(&command, identity) || !bounded_command(&command) {
+                    return Err(refused());
+                }
+                Ok(Response::Outcome(self.write_local(command).await?))
+            }
+            Request::SnapshotBegin { vote, meta, size } => {
+                self.authorize_voter(from).await?;
+                verified_vote(from, &vote, true)?;
+                let limits = self.database.snapshot_limits();
+                if size == 0 || size > limits.total_bytes {
+                    return Err(invalid());
+                }
+                *incoming =
+                    Some(wire::ReceiveSnapshot::begin(vote, meta, size, self.clock().now()).await?);
+                Ok(Response::Unit)
+            }
+            Request::SnapshotChunk { offset, bytes } => {
+                self.authorize_voter(from).await?;
+                incoming
+                    .as_mut()
+                    .ok_or_else(invalid)?
+                    .write(offset, &bytes, self.clock().now())
+                    .await?;
+                Ok(Response::Unit)
+            }
+            Request::SnapshotFinish => {
+                self.authorize_voter(from).await?;
+                let transfer = incoming.take().ok_or_else(invalid)?;
+                let image = transfer
+                    .finish(
+                        self.marker,
+                        self.database.snapshot_limits(),
+                        self.clock().now(),
+                    )
+                    .await?;
+                let _guard = self.authority.lock().await;
+                self.authorize_voter(from).await?;
+                let position = image.1.meta.last_log_id.ok_or_else(invalid)?;
+                let vote = image.0;
+                let admissible = node
+                    .with_raft_state(move |state| {
+                        state.vote_ref() <= &vote
+                            && state.local_committed().is_none_or(|committed| {
+                                committed.index <= position.index && committed <= &position
+                            })
+                    })
+                    .await
+                    .map_err(|_| unavailable())?;
+                if !admissible {
+                    return Err(invalid());
+                }
+                self.gate(GateRequest::Append {
+                    leader: from,
+                    term: vote.leader_id().term(),
+                    committed_index: Some(position.index),
+                    entries: &[],
+                })
+                .await?;
+                node.install_full_snapshot(vote, image.1)
+                    .await
+                    .map(Response::Snapshot)
+                    .map_err(|_| unavailable())
+            }
+        }
+    }
+
+    async fn known_leader(&self) -> io::Result<Peer> {
+        let local = self.local;
+        let leader = self
+            .node()?
+            .current_leader()
+            .await
+            .filter(|id| *id != local.node_id)
+            .ok_or_else(unavailable)?;
+        self.node()?
+            .with_raft_state(move |state| {
+                state
+                    .membership_state
+                    .effective()
+                    .get_node(&leader)
+                    .map(|member| member.peer(local))
+            })
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)
+    }
+
+    pub(crate) async fn forward_write(
+        self: &Arc<Self>,
+        command: Command,
+    ) -> Result<Outcome, StoreError> {
+        deadline(self.clock(), RPC_TIMEOUT, async {
+            let leader = self.known_leader().await?;
+            let response = self
+                .rpc(&leader, Request::Propose(command), RPC_TIMEOUT)
+                .await?;
+            match response {
+                Response::Outcome(outcome) => Ok(outcome),
+                _ => Err(invalid()),
+            }
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)
+    }
+
+    pub(crate) async fn forward_read(self: &Arc<Self>) -> Result<(), StoreError> {
+        deadline(self.clock(), RPC_TIMEOUT, async {
+            let leader = self.known_leader().await?;
+            let response = self.rpc(&leader, Request::Barrier, RPC_TIMEOUT).await?;
+            let Response::Boundary(boundary) = response else {
+                return Err(invalid());
+            };
+            let node = self.node()?;
+            node.wait(None)
+                .applied_index_at_least(Some(boundary.index), "forwarded read boundary")
+                .await
+                .map_err(|_| unavailable())?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)
+    }
+
+    async fn rpc(
+        self: &Arc<Self>,
+        peer: &Peer,
+        request: Request,
+        timeout: Duration,
+    ) -> io::Result<Response> {
+        deadline(self.clock(), timeout, async {
+            let session = self.sessions.connect(self, peer).await?;
+            let response = session.call(self, request, timeout).await?;
+            self.authorize(peer.identity).await?;
+            Ok(response)
+        })
+        .await
+    }
+
+    pub(crate) fn stop(&self) {
+        self.sessions.stop();
+    }
+}
+
+pub(crate) struct Workers(Vec<JoinHandle<()>>);
+
+impl Workers {
+    pub(crate) async fn stop(mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+        for task in self.0.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for worker in &self.0 {
+            worker.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Network(pub(crate) Option<Arc<Replication>>);
+
+pub(crate) struct Client {
+    lane: Option<Arc<Replication>>,
+    member: Member,
+}
+
+impl RaftNetworkFactory<Types> for Network {
+    type Network = Client;
+
+    async fn new_client(&mut self, _: Uuid, member: &Member) -> Client {
+        Client {
+            lane: self.0.clone(),
+            member: member.clone(),
+        }
+    }
+}
+
+impl Client {
+    async fn call(
+        &self,
+        request: Request,
+        option: &RPCOption,
+    ) -> Result<Response, Unreachable<Types>> {
+        let unreachable = || Unreachable::from_string("Raft peer unavailable");
+        let lane = self.lane.as_ref().ok_or_else(unreachable)?;
+        lane.rpc(
+            &self.member.peer(lane.local),
+            request,
+            option.hard_ttl().min(RPC_TIMEOUT),
+        )
+        .await
+        .map_err(|_| unreachable())
+    }
+}
+
+impl RaftNetworkV2<Types> for Client {
+    type SnapshotData = File;
+
+    async fn append_entries(
+        &mut self,
+        request: AppendEntriesRequest<Types>,
+        option: RPCOption,
+    ) -> Result<AppendResult<Types>, RPCError<Types>> {
+        match self.call(Request::Append(request), &option).await? {
+            Response::Append(result) => Ok(result.map_err(Into::into)),
+            _ => Err(Unreachable::from_string("invalid append response").into()),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        request: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        match self
+            .call(
+                Request::Vote {
+                    request,
+                    pre_vote: false,
+                },
+                &option,
+            )
+            .await?
+        {
+            Response::Vote(result) => Ok(result),
+            _ => Err(Unreachable::from_string("invalid vote response").into()),
+        }
+    }
+
+    async fn pre_vote(
+        &mut self,
+        request: VoteRequest<Types>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Types>, RPCError<Types>> {
+        match self
+            .call(
+                Request::Vote {
+                    request,
+                    pre_vote: true,
+                },
+                &option,
+            )
+            .await?
+        {
+            Response::Vote(result) => Ok(result),
+            _ => Err(Unreachable::from_string("invalid pre-vote response").into()),
+        }
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        snapshot: snapshot::Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+        let lane = self
+            .lane
+            .as_ref()
+            .ok_or_else(|| Unreachable::from_string("Raft peer unavailable"))?;
+        let peer = self.member.peer(lane.local);
+        tokio::select! {
+            result = deadline(lane.clock(), SNAPSHOT_TIMEOUT, wire::send_snapshot(lane, &peer, vote, snapshot)) => {
+                result.map_err(|_| Unreachable::from_string("snapshot transfer failed").into())
+            }
+            error = cancel => Err(error.into()),
+        }
+    }
+}
+
+pub(crate) fn bounded_command(command: &Command) -> bool {
+    wire::encode(command, MAX_COMMAND_BYTES).is_ok()
+}
+
+pub(crate) async fn timeout<T>(
+    lane: &Replication,
+    future: impl Future<Output = io::Result<T>>,
+) -> Result<T, StoreError> {
+    deadline(lane.clock(), RPC_TIMEOUT, future)
+        .await
+        .map_err(|_| StoreError::Unavailable)
+}
+
+pub(crate) async fn startup(
+    lane: &Replication,
+    future: impl Future<Output = Result<(), crate::OpenError>>,
+) -> bool {
+    deadline(lane.clock(), crate::STARTUP_TIMEOUT, async {
+        future.await.map_err(io::Error::other)
+    })
+    .await
+    .is_ok()
+}
+
+fn valid_peer(local: PeerIdentity, peer: &Peer) -> bool {
+    local.same_group(peer.identity)
+        && peer.identity.valid()
+        && peer.identity.node_id != local.node_id
+        && peer.addresses.len() <= 4
+}
+
+fn local_voter(local: PeerIdentity, state: &openraft::RaftState<Types>) -> bool {
+    let active = state.membership_state.effective();
+    active
+        .get_node(&local.node_id)
+        .is_some_and(|member| member.incarnation() == local.incarnation)
+        && active.voter_ids().any(|id| id == local.node_id)
+}
+
+fn valid_members<'a>(members: impl Iterator<Item = (&'a Uuid, &'a Member)>) -> bool {
+    members.enumerate().all(|(index, (id, member))| {
+        index < MAX_PEERS && *id == member.node_id && member.valid_metadata()
+    })
+}
+
+fn verified_vote(from: PeerIdentity, vote: &Vote, committed: bool) -> io::Result<u64> {
+    if vote.is_committed() != committed || vote.leader_id().node_id() != &from.node_id {
+        return Err(refused());
+    }
+    Ok(vote.leader_id().term())
+}
+
+fn mix(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+    value ^ (value >> 31)
+}
+
+fn refused() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, REFUSED)
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid replication frame")
+}
+
+fn unavailable() -> io::Error {
+    io::Error::other("replication unavailable")
+}
