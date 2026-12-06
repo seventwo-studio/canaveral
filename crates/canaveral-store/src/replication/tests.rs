@@ -527,7 +527,7 @@ impl Group {
         Self::start_group_in(seed, count, gate_mode, managed, directory).await
     }
 
-    async fn start_group_in(
+    fn empty(
         seed: u64,
         count: usize,
         gate_mode: GateMode,
@@ -545,7 +545,7 @@ impl Group {
                 incarnation: 1,
             })
             .collect::<Vec<_>>();
-        let mut group = Self {
+        Self {
             seed,
             network,
             directory,
@@ -555,7 +555,18 @@ impl Group {
             gate_mode,
             managed,
             policy: Arc::new(TestMembershipPolicy::default()),
-        };
+        }
+    }
+
+    async fn start_group_in(
+        seed: u64,
+        count: usize,
+        gate_mode: GateMode,
+        managed: bool,
+        directory: tempfile::TempDir,
+    ) -> Self {
+        let mut group = Self::empty(seed, count, gate_mode, managed, directory);
+        let install = group.identities[0].installation_id;
         let leader = group.id(0);
         let options = group.options(0);
         let bootstrap_options = StartupOptions {
@@ -7010,8 +7021,15 @@ async fn loss_deferral_keeps_prefix_probes_independent_and_requires_durable_retr
         group.node(2).oldest_historical_loss_pin().await.unwrap(),
         None
     );
+    group.applied(1, held).await;
+    assert_eq!(
+        group.node(1).loss_commit_evidence(exact).await.unwrap(),
+        None
+    );
     leader.propose(edit(299)).await.unwrap();
     hold_loss(group.node(2), false).await;
+    group.applied(2, held).await;
+    wait_loss_release(&group).await;
     group.converge(0).await;
     assert_eq!(
         group.node(2).lookup_loss_outcome(command).await.unwrap(),
@@ -7091,6 +7109,9 @@ async fn inherited_loss_commits_without_a_fresh_timer_under_its_successor() {
     assert!(proof.committed_through.index > exact.position.index);
     assert_eq!(leader.oldest_historical_loss_pin().await.unwrap(), None);
     group.restart(0).await;
+    group.applied(0, exact.position.index).await;
+    group.applied(2, exact.position.index).await;
+    wait_loss_release(&group).await;
     group.converge(1).await;
     assert_eq!(
         group.node(0).lookup_loss_outcome(command).await.unwrap(),
@@ -7233,7 +7254,10 @@ async fn loss_admission_rechecks_applied_grant_revision_and_clock_origin() {
 
     // Snapshots keep the domain result and conservatively rebase the local cutoff.
     group.applied(1, receipt.applied.index).await;
+    group.applied(2, receipt.applied.index).await;
+    wait_loss_release(&group).await;
     let image = snapshot::build(&leader.database).await.unwrap();
+    let snapshot_position = LogPosition::from_log_id(&image.meta.last_log_id.unwrap());
     loss_clock(&group.gates[1], 501, 3_000);
     snapshot::install(&group.node(1).database, image.meta, image.snapshot)
         .await
@@ -7243,7 +7267,7 @@ async fn loss_admission_rechecks_applied_grant_revision_and_clock_origin() {
     assert_eq!(
         group.node(1).renewal_cutoff().await.unwrap(),
         Some(RenewalCutoff {
-            through: receipt.applied,
+            through: snapshot_position,
             at: RenewalInstant {
                 origin: Uuid::from_u128(501),
                 elapsed_nanos: 3_000
@@ -7385,6 +7409,314 @@ async fn fresh_loss_waits_from_each_new_leaders_installation() {
         receipt.outcome,
         Outcome::V1(canaveral_domain::Applied::Session(_))
     ));
+    group.close().await;
+}
+
+async fn wait_loss_release(group: &Group) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for node in group.nodes.iter().flatten() {
+            while node.oldest_retained_loss_slot().await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    })
+    .await
+    .expect("all pinned voters applied the retention release");
+}
+
+async fn publish_and_purge(store: &SqliteStore, through: u64) {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        while store.health().await.unwrap().snapshot_last_index < Some(through) {
+            store.raft.trigger().snapshot().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("publish snapshot through retained loss");
+    // Openraft must observe the published image before a manual purge.
+    store
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.snapshot.is_some_and(|id| id.index >= through),
+            "snapshot received",
+        )
+        .await
+        .unwrap();
+    store.raft.trigger().purge_log(through).await.unwrap();
+    store
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.purged.is_some_and(|id| id.index >= through),
+            "purge snapshot-covered log after loss retention release",
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_loss_slot_survives_compaction_with_or_without_leader_change() {
+    for replace_leader in [false, true] {
+        let seed = review_seed(if replace_leader { 307 } else { 306 });
+        eprintln!("seed {seed}: pinned voter returns, replace leader {replace_leader}");
+        let (mut group, authority) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+        let leader = group.node(0);
+        let boundary = leader.health().await.unwrap().last_applied.unwrap();
+        publish_and_purge(leader, boundary).await;
+        hold_loss(group.node(2), true).await;
+        let pause = Pause::default();
+        *group
+            .node(1)
+            .replication
+            .as_ref()
+            .unwrap()
+            .pause_loss_append_reply
+            .lock()
+            .unwrap() = Some(pause.clone());
+        let lane = leader.replication.as_ref().unwrap().clone();
+        let write = tokio::spawn(async move {
+            lane.write_leader_command(authority, leader_test_command())
+                .await
+        });
+        tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
+            .await
+            .unwrap();
+        let slot = group
+            .node(1)
+            .oldest_historical_loss_pin()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            group.node(1).health().await.unwrap().last_applied,
+            Some(slot - 1)
+        );
+        group.stop(1).await;
+        pause.resume.notify_one();
+        hold_loss(group.node(2), false).await;
+        let receipt = write.await.unwrap().unwrap();
+        assert_eq!(receipt.applied.index, slot);
+        // A store that already resolved its own pin still has to report
+        // power-loss-durable progress while the cluster-wide hold is active.
+        group
+            .node(0)
+            .database
+            .run(|handle| {
+                handle
+                    .connection
+                    .execute_batch(
+                        "CREATE TEMP TRIGGER assert_full_apply BEFORE UPDATE ON change_bounds
+                 WHEN (SELECT synchronous FROM pragma_synchronous) != 2
+                 BEGIN SELECT RAISE(ABORT, 'held-prefix apply requires FULL'); END;",
+                    )
+                    .map_err(crate::database::sql_error)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for sequence in 1..=4 {
+            group.node(0).propose(edit(sequence)).await.unwrap();
+        }
+        let through = group.node(0).health().await.unwrap().last_applied.unwrap();
+        group.applied(2, through).await;
+        for index in [0, 2] {
+            let survivor = group.node(index);
+            assert_eq!(
+                survivor.oldest_retained_loss_slot().await.unwrap(),
+                Some(slot)
+            );
+            let result = snapshot::build(&survivor.database).await;
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+            survivor.raft.trigger().snapshot().await.unwrap();
+            survivor.raft.trigger().purge_log(through).await.unwrap();
+            assert!(!crate::raft::Backend(survivor.database.clone())
+                .try_get_log_entries(slot..=slot)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        let leader = if replace_leader {
+            group.stop(0).await;
+            group.gates[2]
+                .postpone_campaign
+                .store(false, Ordering::Release);
+            2
+        } else {
+            0
+        };
+        group.restart(1).await;
+        assert_eq!(group.leader(usize::MAX).await, leader);
+        group.applied(1, through).await;
+        assert_eq!(
+            group.node(1).oldest_historical_loss_pin().await.unwrap(),
+            None
+        );
+        assert_eq!(
+            group
+                .node(1)
+                .lookup_loss_outcome(leader_test_command())
+                .await
+                .unwrap(),
+            Some(receipt.outcome),
+        );
+        if replace_leader {
+            // The new leader and the previously stranded voter have a
+            // working quorum. Compaction still waits for the absent voter.
+            group.node(2).propose(edit(5)).await.unwrap();
+            assert_eq!(
+                group.node(2).oldest_retained_loss_slot().await.unwrap(),
+                Some(slot)
+            );
+            group.restart(0).await;
+        }
+        wait_loss_release(&group).await;
+        publish_and_purge(group.node(leader), through).await;
+        group.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_regaining_leader_restarts_the_loss_wait_without_a_clock_restart() {
+    let seed = review_seed(308);
+    eprintln!("seed {seed}: durable local wait across two changes of term");
+    let (mut group, first) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    let command = leader_test_command();
+    *group.gates[0].loss_bounds.lock().unwrap() = Some([Some(2), Some(5), None]);
+    assert!(group
+        .node(0)
+        .propose_leader_command(first, command.clone())
+        .await
+        .is_err());
+    loss_clock(&group.gates[0], 100, 15);
+    group.gates[0]
+        .postpone_campaign
+        .store(true, Ordering::Release);
+    group.gates[1]
+        .postpone_campaign
+        .store(false, Ordering::Release);
+    for peer in [1, 2] {
+        group.network.cut(group.id(0), group.id(peer), true);
+        group.network.cut(group.id(peer), group.id(0), true);
+    }
+    assert_eq!(group.leader(0).await, 1);
+    let second = group.node(1).leader_command_authority().await.unwrap();
+    for peer in [1, 2] {
+        group.network.cut(group.id(0), group.id(peer), false);
+        group.network.cut(group.id(peer), group.id(0), false);
+    }
+    let through = group.node(1).leader_barrier().await.unwrap().through.index;
+    group.applied(0, through).await;
+    group.stop(1).await;
+    group.gates[0]
+        .postpone_campaign
+        .store(false, Ordering::Release);
+    assert_eq!(group.leader(1).await, 0);
+    let regained = group.node(0).leader_command_authority().await.unwrap();
+    assert!(regained.term > second.term);
+    assert!(group
+        .node(0)
+        .propose_leader_command(regained, command.clone())
+        .await
+        .is_err());
+    loss_clock(&group.gates[0], 100, 20);
+    assert!(matches!(
+        group
+            .node(0)
+            .propose_leader_command(regained, command)
+            .await
+            .unwrap()
+            .outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_operation_replays_through_raft_compaction_and_snapshot_install() {
+    let seed = review_seed(309);
+    eprintln!("seed {seed}: replicated loss replay through compacted history");
+    let mut group = Group::start_group(seed, 1, GateMode::Test, true).await;
+    let learner = group.stage_test_learner(0).await;
+    let leader = group.node(0);
+    let authority = leader.leader_command_authority().await.unwrap();
+    group.applied(learner, authority.membership.index).await;
+    for index in [0, learner] {
+        *group.gates[index].loss_subject.lock().unwrap() = Some(LossSubject {
+            node_id: Uuid::from_u128(99_309),
+            incarnation: 2,
+        });
+        loss_clock(&group.gates[index], 100 + index as u128, 10);
+        group
+            .node(index)
+            .pin_renewal_roster(authority.membership)
+            .await
+            .unwrap();
+    }
+    let learner_snapshot = group
+        .node(learner)
+        .health()
+        .await
+        .unwrap()
+        .snapshot_last_index;
+    group.stop(learner).await;
+    let command = leader_test_command();
+    let Command::V2(mut changed) = command.clone();
+    let canaveral_domain::Mutation::SignIn { expires_at, .. } = &mut changed.mutation else {
+        unreachable!();
+    };
+    *expires_at += 1;
+    let changed = Command::V2(changed);
+    let leader = group.node(0);
+    let original = leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        original.outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+    let replay = leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .unwrap();
+    assert!(replay.applied.index > original.applied.index);
+    assert_eq!(replay.outcome, original.outcome);
+    let refusal = leader
+        .propose_leader_command(authority, changed.clone())
+        .await
+        .unwrap();
+    assert!(refusal.applied.index > replay.applied.index);
+    assert_eq!(
+        refusal.outcome,
+        canaveral_domain::Applied::Rejected(canaveral_domain::ErrorCode::OperationConflict).into()
+    );
+
+    wait_loss_release(&group).await;
+    let end = leader.health().await.unwrap().last_applied.unwrap();
+    publish_and_purge(leader, end).await;
+    assert_eq!(
+        leader.lookup_loss_outcome(command.clone()).await.unwrap(),
+        Some(original.outcome.clone())
+    );
+    assert_eq!(
+        leader.lookup_loss_outcome(changed.clone()).await.unwrap(),
+        Some(refusal.outcome.clone())
+    );
+    group.restart(learner).await;
+    group.applied(learner, end).await;
+    let restored = group.node(learner);
+    let installed = restored.health().await.unwrap().snapshot_last_index;
+    assert!(installed > learner_snapshot && installed >= Some(end));
+    assert_eq!(
+        restored.lookup_loss_outcome(command).await.unwrap(),
+        Some(original.outcome)
+    );
+    assert_eq!(
+        restored.lookup_loss_outcome(changed).await.unwrap(),
+        Some(refusal.outcome)
+    );
     group.close().await;
 }
 
@@ -7542,6 +7874,67 @@ async fn loss_commit_frontier_survives_sigkill_before_local_apply() {
             durable_matches >= 2,
             "{boundary}: matching quorum must already be durable"
         );
+        let mut group = Group::empty(301, 3, GateMode::Test, false, parent);
+        let recovery_leader = usize::from(boundary.ends_with("inherited-apply"));
+        let saved_frontier = boundary != "before";
+        for replica in 0..3 {
+            std::fs::rename(
+                directory.join(replica.to_string()),
+                group.directory.path().join(replica.to_string()),
+            )
+            .unwrap();
+            *group.gates[replica].loss_subject.lock().unwrap() = Some(LossSubject {
+                node_id: Uuid::from_u128(99_400),
+                incarnation: 2,
+            });
+            group.gates[replica]
+                .postpone_campaign
+                .store(true, Ordering::Release);
+        }
+        // A saved frontier must drive apply on reopen without a new election.
+        // In the before-commit case it is the next leader's current-term
+        // entry that establishes the outcome of the retained slot.
+        group.restart(recovery_leader).await;
+        if saved_frontier {
+            group.applied(recovery_leader, slot).await;
+            assert_eq!(
+                group
+                    .node(recovery_leader)
+                    .oldest_historical_loss_pin()
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        for replica in 0..3 {
+            if replica != recovery_leader {
+                group.restart(replica).await;
+            }
+        }
+        group.gates[recovery_leader]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+        assert_eq!(group.leader(usize::MAX).await, recovery_leader);
+        for replica in 0..3 {
+            group.applied(replica, slot).await;
+            assert_eq!(
+                group
+                    .node(replica)
+                    .oldest_historical_loss_pin()
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(matches!(
+                group
+                    .node(replica)
+                    .lookup_loss_outcome(leader_test_command())
+                    .await
+                    .unwrap(),
+                Some(Outcome::V1(canaveral_domain::Applied::Session(_)))
+            ));
+        }
+        group.close().await;
     }
 }
 
@@ -7790,16 +8183,14 @@ async fn loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidenc
             .entry,
         id
     );
-    let intent_identity = loss_entry_identity(&intent);
-    let _image = snapshot::build(&follower.database).await.unwrap();
-    backend.purge(intent.log_id).await.unwrap();
-    assert_eq!(
-        follower
-            .assigned_configuration(intent_identity)
-            .await
-            .unwrap(),
-        None
-    );
+    let result = snapshot::build(&follower.database).await;
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    assert!(backend.purge(intent.log_id).await.is_err());
+    assert!(follower
+        .assigned_configuration(loss_entry_identity(&intent))
+        .await
+        .unwrap()
+        .is_some());
     assert_eq!(
         follower
             .historical_loss_pins(id.position.index)
@@ -7907,10 +8298,8 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
             .len(),
         1
     );
-    let before = snapshot::build(&follower.database).await.unwrap();
-    snapshot::install(&follower.database, before.meta, before.snapshot)
-        .await
-        .unwrap();
+    let before = snapshot::build(&follower.database).await;
+    assert!(matches!(before, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
     backend.truncate_after(Some(intent)).await.unwrap();
     drop(backend);
     group.stop(1).await;
@@ -8066,6 +8455,39 @@ async fn loss_history_crash_child() {
         .pin_renewal_roster(authority.membership)
         .await
         .unwrap();
+    if trial.ends_with("-snapshot") {
+        loss_clock(&gate, 101, 10);
+        let receipt = store
+            .propose_leader_command(authority, leader_test_command())
+            .await
+            .unwrap();
+        println!("LOSS_SLOT {}", receipt.applied.index);
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while store.oldest_retained_loss_slot().await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let image = snapshot::build(&store.database).await.unwrap();
+        let point = if trial == "before-snapshot" {
+            Point::SnapshotPublish
+        } else {
+            Point::SnapshotInstalled
+        };
+        store
+            .database
+            .run(move |handle| {
+                handle.fault = Some(Fault::Park(point));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        snapshot::install(&store.database, image.meta, image.snapshot)
+            .await
+            .unwrap();
+        panic!("child passed its snapshot crash point");
+    }
     let mut backend = crate::raft::Backend(store.database.clone());
     let base = backend
         .try_get_log_entries(..)
@@ -8108,8 +8530,6 @@ async fn loss_history_crash_child() {
         "after-append" => Point::AfterAppend,
         "before-apply" => Point::BeforeLossResolutionCommit,
         "after-apply" => Point::AfterLossResolutionCommit,
-        "before-snapshot" => Point::SnapshotPublish,
-        "after-snapshot" => Point::SnapshotInstalled,
         _ => unreachable!(),
     };
     if matches!(point, Point::BeforeAppend | Point::AfterAppend) {
@@ -8135,51 +8555,36 @@ async fn loss_history_crash_child() {
         .append(vec![staged[1].clone()], IOFlushed::noop())
         .await
         .unwrap();
-    if matches!(point, Point::SnapshotPublish | Point::SnapshotInstalled) {
-        let image = snapshot::build(&store.database).await.unwrap();
-        store
-            .database
-            .run(move |handle| {
-                handle.fault = Some(Fault::Park(point));
-                Ok(())
-            })
-            .await
-            .unwrap();
-        snapshot::install(&store.database, image.meta, image.snapshot)
-            .await
-            .unwrap();
-    } else {
-        backend
-            .truncate_after(Some(staged[0].log_id))
-            .await
-            .unwrap();
-        let vote = Vote::new_committed(authority.term + 1, local.node_id);
-        let conflicts = staged[1..2]
-            .iter()
-            .map(|old| crate::raft::Entry {
-                log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), old.log_id.index),
-                payload: crate::raft::Payload::Blank,
-            })
-            .collect::<Vec<_>>();
-        backend
-            .append(conflicts.clone(), IOFlushed::noop())
-            .await
-            .unwrap();
-        store
-            .database
-            .run(move |handle| {
-                handle.fault = Some(Fault::Park(point));
-                Ok(())
-            })
-            .await
-            .unwrap();
-        backend
-            .apply(futures_util::stream::iter(
-                conflicts.into_iter().map(|entry| Ok((entry, None))),
-            ))
-            .await
-            .unwrap();
-    }
+    backend
+        .truncate_after(Some(staged[0].log_id))
+        .await
+        .unwrap();
+    let vote = Vote::new_committed(authority.term + 1, local.node_id);
+    let conflicts = staged[1..2]
+        .iter()
+        .map(|old| crate::raft::Entry {
+            log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), old.log_id.index),
+            payload: crate::raft::Payload::Blank,
+        })
+        .collect::<Vec<_>>();
+    backend
+        .append(conflicts.clone(), IOFlushed::noop())
+        .await
+        .unwrap();
+    store
+        .database
+        .run(move |handle| {
+            handle.fault = Some(Fault::Park(point));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    backend
+        .apply(futures_util::stream::iter(
+            conflicts.into_iter().map(|entry| Ok((entry, None))),
+        ))
+        .await
+        .unwrap();
     panic!("child passed its crash point");
 }
 
@@ -8246,6 +8651,16 @@ async fn loss_history_survives_sigkill_on_either_side_of_durable_boundaries() {
             })
             .await
             .unwrap();
+        if trial.ends_with("-snapshot") {
+            assert!(!pinned && !neighbor);
+            assert!(
+                applied > slot,
+                "release must be durable before snapshot install"
+            );
+            assert_eq!(tail, applied);
+            db.close().await.unwrap();
+            continue;
+        }
         assert_eq!(
             pinned,
             !matches!(trial, "before-append" | "after-apply"),

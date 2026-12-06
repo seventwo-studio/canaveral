@@ -264,7 +264,7 @@ fn timed_admission(
     }))
 }
 
-fn entry_identity(id: LogId, bytes: &[u8]) -> EntryIdentity {
+pub(crate) fn entry_identity(id: LogId, bytes: &[u8]) -> EntryIdentity {
     EntryIdentity {
         position: LogPosition::from_log_id(&id),
         digest: Fingerprint::of(bytes),
@@ -352,15 +352,12 @@ pub(crate) fn admit(
         {
             return Ok(false);
         }
-        let Some(bytes) = super::persistence::log_bytes(tx, prior.index)? else {
+        let Some(predecessor) = super::persistence::entry_identity_at(tx, prior)? else {
             return Ok(false);
         };
-        if decode::<Entry>(&bytes)?.log_id != prior
-            || !gate.validate_loss_target(subject, request.command(), &rows)
-        {
+        if !gate.validate_loss_target(subject, request.command(), &rows) {
             return Ok(false);
         }
-        let predecessor = entry_identity(prior, &bytes);
         if let LeaderCommandPhase::Confirmation { intent } = phase {
             if intent != predecessor.position
                 || !super::confirmed(
@@ -383,6 +380,11 @@ pub(crate) fn admit(
             configuration: configuration.clone(),
         };
         let timing = if vote.leader_id().node_id == marker.node_id {
+            if phase == LeaderCommandPhase::Intent
+                && !super::loss_retention::can_start(tx, entry.log_id.index)?
+            {
+                return Ok(false);
+            }
             // An inherited entry on a successor is never a fresh local append.
             if request.authority.leader.node_id != marker.node_id
                 || request.authority.term != vote.leader_id().term
@@ -491,6 +493,7 @@ pub(crate) fn startup(tx: &Connection, db: &Database) -> StorageResult<()> {
         save_anchor(tx, None)?;
     }
     db.set_loss_commit_pending(commit_pending(tx)?);
+    db.set_loss_prefix_held(super::loss_retention::blocks_compaction(tx, u64::MAX)?);
     Ok(())
 }
 
@@ -526,7 +529,9 @@ pub(crate) fn committed(
     for row in rows {
         let assigned: AssignedConfiguration = decode(&row.map_err(sql_error)?)?;
         if super::renewal::fixed_configuration(tx, db)?.as_ref() != Some(&assigned.configuration) {
-            return Err(StoreError::Unavailable);
+            // Raft has already committed. Applying a local refusal instead of
+            // failing closed could diverge from replicas with intact evidence.
+            return Err(StoreError::Corrupt);
         }
         let confirmation = assigned.entry;
         if local_frontier {

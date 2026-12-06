@@ -25,10 +25,10 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 22, state format 22 and Raft format 19. Open checks the database and
+schema 23, state format 23 and Raft format 20. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-schemas 12 through 21, and replication-only stores require a fresh
+schemas 12 through 22, and replication-only stores require a fresh
 state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
@@ -48,7 +48,7 @@ and effects.
 | `loss_positions` | Exact append evidence, origin-local timing and local leader commit attribution for retained loss entries |
 | `loss_pins` | Replica-local historical voter pins by index and entry digest |
 | `renewal_confirmations` | Latest exact renewal confirmation by active execution ID |
-| `raft_state` | Vote, applied log ID and membership, snapshot and purge metadata, committed control state, replicated `renewal_history`, local `renewal` cutoff and commit attribution, and local loss anchor and committed frontier |
+| `raft_state` | Vote, applied log ID and membership, snapshot and purge metadata, committed control state, replicated `renewal_history`, local `renewal` cutoff and commit attribution, local loss anchor and committed frontier, and the replicated loss prefix hold |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
@@ -63,9 +63,9 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP14`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP15`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
-last applied log ID, committed membership with its log ID, retained change
+last applied log ID and entry digest, committed membership with its log ID, retained change
 floor, latest cursor, record count, committed control state and retained
 renewals. Records follow in encoded-key order and changes in cursor order.
 The footer holds the total file length and the CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
@@ -155,7 +155,7 @@ The daemon can pass an already-bound Tokio TCP listener to
 and uses the socket's existing address with the enrolled TLS checks.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/12`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/13`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -171,7 +171,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each wire v12 `CNVC` frame. The
+On TLS, a four-byte network-order length prefixes each wire v13 `CNVD` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -515,16 +515,19 @@ each stamped intent and confirmation, `authorize_loss_append` receives
 the exact entry and predecessor identities with the locally pinned
 configuration, including learners. It runs in preflight and again in
 the SQLite append transaction. Admission refuses a stale revision,
-a changed roster, missing predecessor bytes, pending membership, and
+a changed roster, missing predecessor identity, pending membership, and
 targets present in the Raft roster. Keep the same classification on every
-replica, including when proposal generation is disabled.
+replica, including when proposal generation is disabled. Before proposing
+loss, pin the same stable revision on every replica, including learners.
+An unpinned replica defers every loss entry.
 
 Use `propose_leader_command` with local authority and a non-nil operation ID.
 It establishes a locally applied current-term ReadIndex in the pinned roster.
 Loss holds the operation
 guards shared with renewal and membership through both phases. Each phase
 uses the next index after the exact applied predecessor. The confirmation's
-predecessor must be its applied intent. An origin-local durable authorization
+predecessor must be its applied intent. A verified snapshot boundary retains
+the exact digest if the predecessor itself has been compacted. An origin-local durable authorization
 binds both entry identities and advances the sampled clock watermark before
 Raft dispatch. The append transaction checks those identities, clock origin
 and cutoff revision again. A refusal before dispatch leaves the suffix
@@ -551,7 +554,10 @@ A retry must pass the same admission and durable append. The store saves
 Openraft's committed frontier before applying a loss confirmation.
 `loss_commit_evidence` reports local leader attribution for an exact retained
 confirmation, including a successor's committing term. An inherited
-confirmation applies without rerunning the origin timer.
+confirmation applies without rerunning the origin timer. If the committed
+frontier contradicts the durable fixed roster recorded at admission, the
+store stops Raft with a corrupt-storage error. Raft already committed the
+entry, and a replica-local refusal at that point could diverge from peers.
 `lookup_loss_outcome` uses a linearizable domain view and the daemon's
 `ConsensusGate::lookup_loss_outcome` to reconcile an ambiguous receipt.
 The domain must retain the immutable operation ID and payload with the
@@ -572,17 +578,36 @@ the pins. A snapshot crossing a pin is refused until the slot can be
 resolved by log apply or a future exact snapshot resolution proof is
 available. Pins have no elapsed expiry.
 
-An affected replica can stay running while its applied index stalls and
-the sender receives snapshot admission deferrals. Use
-`oldest_historical_loss_pin` and `historical_loss_pins(index)` to identify
-the local blocker. These diagnostics are store APIs. If a surviving source
-retains the resolving log prefix, preserve the affected database and let it
-catch up by log replication through that slot. If every reachable source has
-purged it, this fixed-roster epoch has no repair procedure in this phase.
-Preserve the database and escalate for cluster recovery. Rebuilding as a
-learner requires a fresh identity admitted after the old voter authority
-is safely retired. The pinned epoch refuses that membership change and an
-empty store cannot resume the old voter's history.
+Applying a loss intent holds compaction before the intent on every replica.
+A leader can append a release only after verifying a durable match and
+durable application through the last possible confirmation slot for every
+voter in that pinned roster. Applies use FULL while the hold is active,
+including on voters without a local pin. Voter progress is authenticated
+and bound to the leader's current term and membership revision. The release
+carries both frontiers for each voter, and each replica applies it before
+publishing an image that crosses the hold. A newer intent outside the proven range keeps
+the hold in place. If a replacement wins the slot, its committed apply
+resolves the old pin. A successor can verify release again using its own term.
+
+The store refuses fresh loss intents once the held range reaches 4,096 log
+entries. The hold and already-admitted confirmations remain valid. Ordinary
+proposals can extend the log beyond that watermark, so a prolonged voter
+outage requires disk monitoring. The hold has no timer.
+
+Use `oldest_retained_loss_slot`, `oldest_historical_loss_pin` and
+`historical_loss_pins(index)` to identify the blocked prefix or local pin.
+Restore connectivity to the original database and let a healthy quorum
+replicate through the resolving slot. While a voter remains offline, the
+remaining voters retain that prefix even across elections. If storage damage
+has destroyed every copy of the resolving log, preserve the affected database
+and escalate for cluster recovery. Rebuilding as a learner requires a fresh
+identity and safe retirement of the old voter authority, which the fixed
+epoch does not permit. A future model could allow snapshot-based pin
+retirement with proof of the committed result at the exact position and digest.
+
+The required foundation job covers these loss mutations:
+`probe-acks-loss`, `stale-retry`, `serialize-probe`, `ignore-grant-cutoff`,
+`reuse-clock-origin`, `ignore-cutoff-revision`, and `follower-sign`.
 
 ### Signing renewals in a fixed epoch
 

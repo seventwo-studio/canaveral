@@ -168,6 +168,19 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
         .collect()
 }
 
+pub(crate) fn entry_identity_at(
+    tx: &Connection,
+    id: LogId,
+) -> StorageResult<Option<super::EntryIdentity>> {
+    if let Some(bytes) = log_bytes(tx, id.index)? {
+        return Ok((database::decode::<Entry>(&bytes)?.log_id == id)
+            .then(|| super::loss_history::entry_identity(id, &bytes)));
+    }
+    let boundary: Option<super::EntryIdentity> =
+        database::raft_state(tx, crate::snapshot::SNAPSHOT_BOUNDARY)?;
+    Ok(boundary.filter(|boundary| boundary.position == LogPosition::from_log_id(&id)))
+}
+
 pub(super) fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec<u8>>> {
     tx.query_row(
         "SELECT entry FROM raft_log WHERE position = ?1",
@@ -178,7 +191,7 @@ pub(super) fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec
     .map_err(database::sql_error)
 }
 
-fn log_at(tx: &Connection, index: u64) -> StorageResult<Option<LogId>> {
+pub(super) fn log_at(tx: &Connection, index: u64) -> StorageResult<Option<LogId>> {
     if let Some(bytes) = log_bytes(tx, index)? {
         return Ok(Some(database::decode::<Entry>(&bytes)?.log_id));
     }

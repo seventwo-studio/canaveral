@@ -434,6 +434,7 @@ async fn foreign_or_newer_store_refused() {
         (19, 16),
         (20, 17),
         (21, 18),
+        (22, 19),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -1929,7 +1930,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 22 is newer than supported schema 2"
+        "store schema 23 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();

@@ -813,7 +813,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/12".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/13".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -975,7 +975,7 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/8",
         b"canaveral-store/9",
         b"canaveral-store/10",
-        b"canaveral-store/11",
+        b"canaveral-store/12",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
@@ -1282,9 +1282,16 @@ async fn control_membership_sigkill_preserves_atomic_trust() {
                     .collect(),
             },
         };
-        leader
+        let prepared = leader
             .ask(json!({"action":"prepareControl","intent":intent}))
             .await;
+        // The joint-flush crash can preempt this follower's apply worker.
+        // Establish the pending intent before arming the crash point.
+        if victim_index == 1 {
+            victim
+                .ask(json!({"action":"wait","index":prepared["position"]["index"]}))
+                .await;
+        }
         let proposal = json!({"action":"applyControl","operation":intent.operation_id,"revision":intent.expected_revision});
         if victim_index == 0 {
             leader

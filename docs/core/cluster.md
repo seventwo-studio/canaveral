@@ -226,8 +226,9 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 22. Raft format 19 retains
-exact committed renewal confirmations across snapshot and restart. Earlier
+version 1. SQLite schema and state format are both 23. Raft format 20 retains
+exact committed renewal confirmations across snapshot and restart and holds
+the loss log prefix until all pinned voters apply the resolving slot. Earlier
 prototype formats must be replaced with fresh stores.
 Managed snapshots need a 32 MiB frame limit for the control header.
 The membership policy screens local proposals and first-voter bootstrap.

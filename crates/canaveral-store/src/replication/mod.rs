@@ -7,6 +7,7 @@ mod control;
 mod diagnostics;
 mod leader_command;
 pub(crate) mod loss_history;
+pub(crate) mod loss_retention;
 pub(crate) use leader_command::{
     confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
     LeaderCommand, PendingLeaderCommand,
@@ -30,7 +31,7 @@ pub use control::{
     PendingMembership,
 };
 mod memory;
-mod persistence;
+pub(crate) mod persistence;
 pub(crate) mod renewal;
 pub use renewal::{
     RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant,
@@ -484,6 +485,9 @@ impl Replication {
             tokio::spawn(async move { ticking.tick().await }),
             tokio::spawn(async move { writer.write_batches(queue).await }),
         ];
+        if self.database.gate().is_some() {
+            workers.push(tokio::spawn(self.clone().release_loss_prefix()));
+        }
         for _ in 0..16 {
             let incoming = self.clone();
             workers.push(tokio::spawn(async move { incoming.accept().await }));

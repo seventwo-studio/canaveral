@@ -842,6 +842,14 @@ coverage:
           - canaveral_store::replication::tests::loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error
           - canaveral_store::replication::tests::loss_history_survives_sigkill_on_either_side_of_durable_boundaries
   - capabilities:
+      - loss-history-op:oldest_retained_loss_slot
+      - feature:loss-prefix-retention-until-all-pinned-voters-apply
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
+          - canaveral_store::replication::loss_retention::watermark_refuses_only_fresh_loss_intents
+  - capabilities:
       - trait:ConsensusGate.authorize_timed_loss
       - trait:ConsensusGate.validate_loss_target
       - feature:applied-grant-loss-admission
@@ -853,6 +861,7 @@ coverage:
           - canaveral_store::replication::tests::loss_apply_refuses_a_raft_member_and_resolves_its_slot
           - canaveral_store::replication::tests::loss_clock_change_after_preflight_stops_before_storage_credit
           - canaveral_store::replication::tests::fresh_loss_waits_from_each_new_leaders_installation
+          - canaveral_store::replication::tests::a_regaining_leader_restarts_the_loss_wait_without_a_clock_restart
   - capabilities:
       - loss-history-op:loss_commit_evidence
       - feature:durable-loss-confirmation
@@ -872,6 +881,7 @@ coverage:
         tests:
           - canaveral_store::replication::tests::loss_admission_rechecks_applied_grant_revision_and_clock_origin
           - canaveral_store::replication::tests::inherited_loss_commits_without_a_fresh_timer_under_its_successor
+          - canaveral_store::replication::tests::loss_operation_replays_through_raft_compaction_and_snapshot_install
   - capabilities:
       - trait:ConsensusGate.is_renewal
       - trait:ConsensusGate.renewal_clock
