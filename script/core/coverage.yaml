@@ -1525,6 +1525,13 @@ coverage:
     checks:
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - feature:containerd-x86-64-fork
+    checks:
+      - job: core/container
+        tests: [canaveral_container::oci::tests::x86_fork_uses_current_profile_and_keeps_previous_ownership]
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
 
 unhosted:
   - capability: vm-native-kvm-boot

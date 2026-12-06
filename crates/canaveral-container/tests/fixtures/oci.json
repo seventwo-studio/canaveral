@@ -195,7 +195,8 @@
             "rmdir",
             "sched_setaffinity",
             "unlink",
-            "unlinkat"
+            "unlinkat",
+            "fork"
           ]
         },
         {

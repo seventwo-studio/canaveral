@@ -6,7 +6,31 @@ pub(crate) const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-s
 pub(super) const OWNER: &str = "canaveral.execution";
 
 pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<Vec<u8>, Error> {
-    let architecture = match std::env::consts::ARCH {
+    render(member, cgroup, owner, std::env::consts::ARCH, true)
+}
+
+pub(super) fn matches_spec(
+    member: &ContainerSpec,
+    cgroup: &str,
+    owner: &str,
+    actual: &[u8],
+    architecture: &str,
+    require_current: bool,
+) -> Result<bool, Error> {
+    Ok(actual == render(member, cgroup, owner, architecture, true)?
+        || (!require_current
+            && architecture == "x86_64"
+            && actual == render(member, cgroup, owner, architecture, false)?))
+}
+
+fn render(
+    member: &ContainerSpec,
+    cgroup: &str,
+    owner: &str,
+    arch: &str,
+    allow_fork: bool,
+) -> Result<Vec<u8>, Error> {
+    let architecture = match arch {
         "x86_64" => "SCMP_ARCH_X86_64",
         "aarch64" => "SCMP_ARCH_AARCH64",
         _ => return Err(Error::EngineUnavailable),
@@ -21,7 +45,7 @@ pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<
     // Allow ordinary application I/O, memory, process and thread operations.
     // Administrative interfaces (including namespace changes, mounting, BPF,
     // ptrace, keyrings and kernel modules) are denied by default.
-    let syscalls: &[&str] = &[
+    let mut syscalls = vec![
         "access",
         "arch_prctl",
         "bind",
@@ -144,6 +168,11 @@ pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<
         "unlink",
         "unlinkat",
     ];
+    // x86-64 libc can issue fork directly. AArch64 uses the filtered clone
+    // rule below. The legacy fork syscall has no namespace selector.
+    if arch == "x86_64" && allow_fork {
+        syscalls.push("fork");
+    }
     let namespaces: Vec<_> = ["pid", "network", "ipc", "uts", "mount", "cgroup"]
         .into_iter()
         .map(|kind| json!({"type":kind}))
@@ -245,13 +274,62 @@ mod tests {
 
     #[test]
     fn oci_golden() {
-        let actual = actual(&member());
-        let mut expected: Value =
+        let expected: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/oci.json")).unwrap();
-        if cfg!(target_arch = "aarch64") {
-            expected["linux"]["seccomp"]["architectures"] = json!(["SCMP_ARCH_AARCH64"]);
+        assert_eq!(actual_for("x86_64"), expected);
+        let mut arm_expected = expected;
+        arm_expected["linux"]["seccomp"]["architectures"] = json!(["SCMP_ARCH_AARCH64"]);
+        let arm_syscalls = arm_expected["linux"]["seccomp"]["syscalls"][0]["names"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(arm_syscalls.pop(), Some(json!("fork")));
+        assert_eq!(actual_for("aarch64"), arm_expected);
+        assert_eq!(actual(&member()), actual_for(std::env::consts::ARCH));
+    }
+
+    fn actual_for(arch: &str) -> Value {
+        serde_json::from_slice(
+            &render(
+                &member(),
+                "/canaveral-fixture/r-fixture/member",
+                "execution-fixture",
+                arch,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn x86_fork_uses_current_profile_and_keeps_previous_ownership() {
+        let member = member();
+        let cgroup = "/canaveral-fixture/r-fixture/member";
+        let owner = "execution-fixture";
+        let old = render(&member, cgroup, owner, "x86_64", false).unwrap();
+        let current = render(&member, cgroup, owner, "x86_64", true).unwrap();
+        assert_ne!(old, current);
+        assert!(matches_spec(&member, cgroup, owner, &current, "x86_64", true).unwrap());
+        assert!(matches_spec(&member, cgroup, owner, &old, "x86_64", false).unwrap());
+        assert!(!matches_spec(&member, cgroup, owner, &old, "x86_64", true).unwrap());
+        assert!(!matches_spec(&member, cgroup, "foreign", &old, "x86_64", false).unwrap());
+        let x86 = actual_for("x86_64");
+        let arm = actual_for("aarch64");
+        for (profile, allow_fork) in [(x86, true), (arm, false)] {
+            let rules = profile["linux"]["seccomp"]["syscalls"].as_array().unwrap();
+            assert_eq!(
+                rules.iter().any(|rule| rule["action"] == "SCMP_ACT_ALLOW"
+                    && rule["names"].as_array().unwrap().contains(&json!("fork"))),
+                allow_fork
+            );
+            assert!(rules.contains(&json!({
+                "names":["clone"],"action":"SCMP_ACT_ALLOW",
+                "args":[{"index":0,"value":0x7e02_0080_u64,"valueTwo":0,"op":"SCMP_CMP_MASKED_EQ"}]
+            })));
+            assert!(rules.contains(&json!({
+                "names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38
+            })));
         }
-        assert_eq!(actual, expected);
     }
 
     #[test]
