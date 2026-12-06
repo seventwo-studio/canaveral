@@ -246,6 +246,8 @@ enum Reply {
     },
     RenewalRefused {
         reason: renewal::Refused,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        not_submitted: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         leader: Option<renewal::LeaderContact>,
     },

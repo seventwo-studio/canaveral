@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use openraft::vote::RaftLeaderId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{io, sync::Arc};
 
 const PENDING: &str = "leader_command_pending";
 
@@ -28,6 +28,15 @@ pub struct LeaderCommandAuthority {
 pub enum LeaderCommandPhase {
     Intent,
     Confirmation { intent: LogPosition },
+}
+
+/// Whether the caller can rule out admission of a failed submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderCommandError {
+    /// This call did not enter the store's queue.
+    QueueFull,
+    /// The caller must allow for an uncertain outcome.
+    Unavailable,
 }
 
 #[derive(Debug)]
@@ -155,21 +164,40 @@ impl SqliteStore {
     /// Submit an internal command registered by the durable gate. This call
     /// never forwards. It consumes a separate commit and apply for the intent
     /// before it can append the confirmation with the same leader condition.
+    /// Up to eight calls can wait or run locally. Dropping a queued call
+    /// withdraws it. Once running, the command keeps its guards until it finishes.
     pub async fn propose_leader_command(
         &self,
         authority: LeaderCommandAuthority,
         command: Command,
     ) -> StorageResult<LeaderCommandReceipt> {
-        let lane = self.replication.as_ref().ok_or(StoreError::Unavailable)?;
-        let writer = lane.clone();
-        let task =
-            tokio::spawn(async move { writer.write_leader_command(authority, command).await });
-        timeout(lane, async { task.await.map_err(io::Error::other)? }).await
+        self.propose_leader_command_with_guard(authority, command, ())
+            .await
+            .map(|(_, receipt)| receipt)
+            .map_err(|_| StoreError::Unavailable)
+    }
+
+    /// Keep a caller's guard until this command leaves the queue or finishes.
+    /// Cancellation while queued withdraws the command. Cancellation after
+    /// dispatch leaves the guard with the store's writer until it completes.
+    /// Success returns the guard with the receipt. Only `QueueFull` proves
+    /// that this call could not enter the queue.
+    pub async fn propose_leader_command_with_guard<G: Send + 'static>(
+        &self,
+        authority: LeaderCommandAuthority,
+        command: Command,
+        guard: G,
+    ) -> Result<(G, LeaderCommandReceipt), LeaderCommandError> {
+        let lane = self
+            .replication
+            .as_ref()
+            .ok_or(LeaderCommandError::Unavailable)?;
+        lane.write_leader_command(authority, command, guard).await
     }
 }
 
 impl Replication {
-    async fn command_authority(&self) -> io::Result<LeaderCommandAuthority> {
+    pub(super) async fn command_authority(&self) -> io::Result<LeaderCommandAuthority> {
         let local = self.local;
         self.node()?
             .with_raft_state(move |state| {
@@ -193,11 +221,12 @@ impl Replication {
             .ok_or_else(unavailable)
     }
 
-    async fn write_leader_command(
-        &self,
+    pub(super) async fn write_leader_command<G: Send + 'static>(
+        self: &Arc<Self>,
         authority: LeaderCommandAuthority,
         command: Command,
-    ) -> io::Result<LeaderCommandReceipt> {
+        guard: G,
+    ) -> Result<(G, LeaderCommandReceipt), LeaderCommandError> {
         let Command::V2(body) = &command;
         if self.database.gate().is_none()
             || body.actor != Actor::Internal
@@ -212,13 +241,66 @@ impl Replication {
                 ))
             || !self.requires_leader_proof(&command)
         {
-            return Err(refused());
+            return Err(LeaderCommandError::Unavailable);
         }
-        let _operation = self
-            .leader_command_operation
-            .try_lock()
-            .map_err(|_| unavailable())?;
+        let slot = self
+            .leader_command_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| LeaderCommandError::QueueFull)?;
+        // Waiting is cancelable. After admission the writer owns the guards so
+        // dropping the caller cannot split the two append phases.
+        let operation = self.leader_command_operation.clone().lock_owned().await;
+        let writer = self.clone();
+        tokio::spawn(async move {
+            let reply = writer.execute_leader_command(authority, command).await;
+            drop((operation, slot));
+            reply
+                .map(|receipt| (guard, receipt))
+                .map_err(|_| LeaderCommandError::Unavailable)
+        })
+        .await
+        .map_err(|_| LeaderCommandError::Unavailable)?
+    }
+
+    async fn execute_leader_command(
+        &self,
+        authority: LeaderCommandAuthority,
+        command: Command,
+    ) -> io::Result<LeaderCommandReceipt> {
         let renewal = self.options.gate.is_renewal(&command);
+        let loss = self.options.gate.loss_subject(&command).is_some();
+        let _membership = if loss {
+            if renewal
+                || super::single_voter_command(self.options.gate.as_ref(), &command)
+                || !super::loss_history::has_operation(&command)
+            {
+                return Err(refused());
+            }
+            if self.command_authority().await? != authority {
+                return Err(unavailable());
+            }
+            let guard = self
+                .membership_operation
+                .try_lock()
+                .map_err(|_| unavailable())?;
+            let prepared = super::transport::deadline(
+                self.clock(),
+                super::RPC_TIMEOUT,
+                self.prepare_loss(authority),
+            )
+            .await;
+            if let Err(error) = prepared {
+                self.database
+                    .run(|handle| super::loss_history::save_anchor(&handle.connection, None))
+                    .await
+                    .map_err(crate::raft::io_error)?;
+                return Err(error);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         if renewal {
             if self.command_authority().await? != authority {
                 return Err(unavailable());

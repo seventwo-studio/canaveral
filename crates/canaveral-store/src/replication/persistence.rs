@@ -168,7 +168,20 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
         .collect()
 }
 
-fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec<u8>>> {
+pub(crate) fn entry_identity_at(
+    tx: &Connection,
+    id: LogId,
+) -> StorageResult<Option<super::EntryIdentity>> {
+    if let Some(bytes) = log_bytes(tx, id.index)? {
+        return Ok((database::decode::<Entry>(&bytes)?.log_id == id)
+            .then(|| super::loss_history::entry_identity(id, &bytes)));
+    }
+    let boundary: Option<super::EntryIdentity> =
+        database::raft_state(tx, crate::snapshot::SNAPSHOT_BOUNDARY)?;
+    Ok(boundary.filter(|boundary| boundary.position == LogPosition::from_log_id(&id)))
+}
+
+pub(super) fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec<u8>>> {
     tx.query_row(
         "SELECT entry FROM raft_log WHERE position = ?1",
         [database::sql_index(index)?],
@@ -178,7 +191,7 @@ fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec<u8>>> {
     .map_err(database::sql_error)
 }
 
-fn log_at(tx: &Connection, index: u64) -> StorageResult<Option<LogId>> {
+pub(super) fn log_at(tx: &Connection, index: u64) -> StorageResult<Option<LogId>> {
     if let Some(bytes) = log_bytes(tx, index)? {
         return Ok(Some(database::decode::<Entry>(&bytes)?.log_id));
     }
@@ -213,8 +226,14 @@ pub(super) async fn admit_local(
     payloads: Vec<raft::Payload>,
 ) -> io::Result<Option<(LogId, LogId)>> {
     use openraft::vote::RaftLeaderId;
-    admit(db, move |tx, gate| {
-        let Some(tail) = raft::durable_tail(tx)? else {
+    let database = db.clone();
+    let gate = db.gate().expect("replicated store gate").1.clone();
+    db.run(move |handle| {
+        let tx = handle
+            .connection
+            .transaction()
+            .map_err(database::sql_error)?;
+        let Some(tail) = raft::durable_tail(&tx)? else {
             return Ok(None);
         };
         let next = tail.index + 1;
@@ -227,18 +246,36 @@ pub(super) async fn admit_local(
                 payload,
             })
             .collect::<Vec<_>>();
-        let allowed = permits(
-            tx,
-            gate,
+        let allowed = super::loss_history::admit(
+            &tx,
+            &database,
+            gate.as_ref(),
+            Some(tail),
+            &entries,
+            Some(vote),
+        )? && permits(
+            &tx,
+            gate.as_ref(),
             &DurableChange::Append {
                 local,
                 previous: Some(LogPosition::from_log_id(&tail)),
                 entries: &gate_entries(&entries),
             },
         )?;
+        let loss = entries
+            .iter()
+            .any(|entry| super::loss_history::classified(gate.as_ref(), entry).is_some());
+        let anchor = loss.then(|| super::loss_history::anchor(&tx)).transpose()?;
+        tx.rollback().map_err(database::sql_error)?;
+        if let Some(anchor) = anchor {
+            // Only keep local clock and admission state. Gate writes, append
+            // evidence and pins wait for the real append.
+            super::loss_history::save_preflight(&handle.connection, anchor, allowed)?;
+        }
         Ok(allowed.then(|| (tail, entries.last().expect("nonempty write batch").log_id)))
     })
     .await
+    .map_err(raft::io_error)
 }
 
 pub(super) fn permits(
@@ -292,7 +329,7 @@ pub(super) async fn admit_append(
     mut request: AppendEntriesRequest<raft::Types>,
     committed: Option<LogId>,
 ) -> io::Result<Result<AppendEntriesRequest<raft::Types>, AppendRefusal>> {
-    let durable = db.gate().is_some();
+    let database = db.clone();
     db.run(move |handle| {
         let tx = handle
             .connection
@@ -305,7 +342,7 @@ pub(super) async fn admit_append(
             leader,
             &mut request,
             committed,
-            durable,
+            &database,
         );
         tx.rollback().map_err(database::sql_error)?;
         Ok(match result? {
@@ -416,7 +453,7 @@ fn check_append(
     leader: PeerIdentity,
     request: &mut AppendEntriesRequest<raft::Types>,
     committed: Option<LogId>,
-    durable: bool,
+    db: &Database,
 ) -> StorageResult<Option<AppendRefusal>> {
     let vote = request.vote;
     let current: Option<Vote> = database::raft_state(tx, raft::VOTE)?;
@@ -427,11 +464,24 @@ fn check_append(
     if let Some(refusal) = anchor_compacted_prefix(tx, request)? {
         return Ok(Some(refusal));
     }
-    let splice = append_splice(tx, request, committed)?;
-    let (conflicting_previous, suffix) = match splice {
+    let (conflicting_previous, suffix) = match append_splice(tx, request, committed)? {
         AppendSplice::AppliedConflict(id) => return Ok(Some(AppendRefusal::Conflict(id))),
         AppendSplice::ProbeConflict(id) => (Some(id), &[][..]),
         AppendSplice::Suffix(entries) => (None, entries),
+    };
+    let loss_offset = suffix
+        .iter()
+        .position(|entry| super::loss_history::classified(gate, entry).is_some());
+    if loss_offset.is_some() && db.gate().is_none() {
+        return Ok(Some(AppendRefusal::Deferred));
+    }
+    // Let Raft match the ordinary prefix before it consumes a loss entry.
+    // A loss entry then travels alone so its predecessor can apply first.
+    let (suffix, limit) = if let Some(offset) = loss_offset {
+        let kept = offset.max(1);
+        (&suffix[..kept], request.entries.len() - suffix.len() + kept)
+    } else {
+        (suffix, request.entries.len())
     };
     let entries = gate_entries(suffix);
     let term = vote.leader_id().term;
@@ -446,7 +496,7 @@ fn check_append(
     {
         return Ok(Some(AppendRefusal::Deferred));
     }
-    if !durable {
+    if db.gate().is_none() {
         return Ok(None);
     }
     if !admits_leader_vote(tx, gate, local, vote)? {
@@ -475,6 +525,9 @@ fn check_append(
         if conflicting_previous.is_some() {
             return Ok(None);
         }
+        if !super::loss_history::admit(tx, db, gate, previous, suffix, Some(vote))? {
+            return Ok(Some(AppendRefusal::Deferred));
+        }
         if !permits(
             tx,
             gate,
@@ -493,11 +546,17 @@ fn check_append(
         &DurableChange::AppendAcknowledgement {
             leader,
             term,
-            through: append_through(request)
+            through: request.entries[..limit]
+                .last()
+                .map(|entry| entry.log_id)
+                .or(request.prev_log_id)
                 .as_ref()
                 .map(LogPosition::from_log_id),
         },
     )?;
+    if allowed {
+        request.entries.truncate(limit);
+    }
     Ok((!allowed).then_some(AppendRefusal::Deferred))
 }
 
@@ -509,7 +568,9 @@ pub(super) fn admits_snapshot(
     through: LogId,
     committed: Option<LogId>,
 ) -> StorageResult<bool> {
-    if !admits_leader_vote(tx, gate, local, vote)? {
+    if super::loss_history::pins_in(tx, 0, through.index)?
+        || !admits_leader_vote(tx, gate, local, vote)?
+    {
         return Ok(false);
     }
     if Some(through) > committed

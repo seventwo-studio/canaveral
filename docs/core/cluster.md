@@ -227,15 +227,28 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 22. Raft format 19 includes
-the ephemeral queue, its leases and the protected execution ledger. It retains
-exact committed renewal confirmations across snapshot and restart. Earlier prototype formats require fresh stores.
+version 1. SQLite schema and state format are both 25, and Raft format is 22.
+The merged tree combines the ephemeral queue and committed clock with the
+protected execution ledger, keyed renewal confirmations and loss-prefix holds.
+Replication uses snapshot magic `CNVSNP17`, frame magic `CNVF` and TLS ALPN
+`canaveral-store/15`.
+
+Three predecessor identities require fresh state and a uniform protocol across
+the cluster:
+
+| Layout | Schema and state / Raft | Snapshot magic | Frame magic | TLS ALPN |
+| --- | --- | --- | --- | --- |
+| Queue join with protected executions and its single-voter clock | 22 / 19 | `CNVSNP14` | `CNVC` | `canaveral-store/12` |
+| Renewal with protected executions and keyed receipts | 23 / 20 | `CNVSNP15` | `CNVD` | `canaveral-store/13` |
+| Renewal with loss-prefix holds and snapshot boundary identities | 24 / 21 | `CNVSNP16` | `CNVE` | `canaveral-store/14` |
+
+The store also rejects the separate loss-retention prototype that reused the
+23 / 20 identity.
 Managed snapshots need a 32 MiB frame limit for the control header.
 The membership policy screens local proposals and first-voter bootstrap.
 Inbound appends, snapshot install and empty learner startup follow the
-committed intent without running that policy. The store rejects
-the parent formats and older prototypes at open. Replication uses snapshot
-magic `CNVSNP14`, frame magic `CNVC` and TLS ALPN `canaveral-store/12`.
+committed intent without running that policy. The store rejects older
+prototype formats at open.
 
 The issuer computes new deadlines as committed time plus the nominal duration
 plus ten seconds. An in-flight tick and the next accumulating interval can
@@ -283,14 +296,34 @@ show when the joint checkpoint is waiting for signatures. Members need to
 be able to verify that archived checkpoint after the old voters leave. A
 member that cannot reach a source for the chain keeps its existing pins.
 
-Membership transitions must use one policy hook so a later package can
-refuse a transition while a lease grant is unexpired. Loss-decision commits
-remain disabled. The store boundary still requires effective configuration
-at the decision index, atomic pin retirement with domain apply, and assigned
-index admission for membership changes before a lease integration can
-enable those decisions.
+The daemon leaves loss decisions disabled. The store supplies the exact
+configuration at the assigned index, timed admission using the local
+grant cutoff, and historical pins retired in the domain apply transaction.
+The store keeps the resolving log prefix until every pinned voter has
+applied it. The control integration still needs the loss command, the domain
+projection, timed authorization and a membership policy that refuses changes
+while a grant is unexpired.
 
 Replicated clock commands use the store’s leader-proven command path. A
 confirmation in the intent’s originating term establishes that the leader
-observed that intent committed and applied. Queue integration must register
-clock commands and reset the clock baseline when leadership changes.
+observed that intent committed and applied. The daemon admits ticks only for
+one stable voter, with a permit tied to that membership revision. The
+multi-voter clock package must account for leadership changes before it can
+resume committed-time expiry in a larger cluster.
+
+Ordinary lease renewals use a FIFO daemon lane of 64 authenticated requests,
+including the active writer. The lane submits one request at a time to
+the store, whose leader-command queue holds eight commands including the
+active write. A timeout or disconnect withdraws a request still waiting to
+write. Once dispatched, the store holds the daemon's turn until the write
+finishes, even if the request has timed out. A full daemon lane returns
+`busy`. A full store queue returns `unavailable` with a
+`not_submitted` marker. Either refusal leaves the host's previous
+submission state intact. After uncertain delivery, the same term and original
+heartbeat can recover its exact confirmation or make the first proposal.
+
+The store retains the latest confirmation for each execution generation, up
+to 512 per epoch. A successful retirement frees that execution's slot in
+the same transaction as the domain change. At capacity, a new generation
+receives `receipt_quota_exceeded`. A superseded or retired confirmation
+cannot authorize a retry.

@@ -824,6 +824,71 @@ coverage:
           - canaveral_store::replication::tests::append_gate_screens_only_new_entries_and_refuses_applied_conflicts
           - canaveral_store::replication::tests::managed_membership_scripts_match_the_durable_model
   - capabilities:
+      - trait:ConsensusGate.loss_subject
+      - trait:ConsensusGate.authorize_loss_append
+      - loss-history-op:assigned_configuration
+      - feature:exact-assigned-loss-configuration
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence
+  - capabilities:
+      - loss-history-op:historical_loss_pins
+      - loss-history-op:oldest_historical_loss_pin
+      - feature:atomic-historical-loss-pins
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error
+          - canaveral_store::replication::tests::loss_history_survives_sigkill_on_either_side_of_durable_boundaries
+  - capabilities:
+      - loss-history-op:oldest_retained_loss_slot
+      - feature:loss-prefix-retention-until-all-pinned-voters-apply
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
+          - canaveral_store::replication::loss_retention::watermark_refuses_only_fresh_loss_intents
+  - capabilities:
+      - feature:renewal-cancellation-during-loss-prefix-retention
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
+  - capabilities:
+      - trait:ConsensusGate.authorize_timed_loss
+      - trait:ConsensusGate.validate_loss_target
+      - feature:applied-grant-loss-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_admission_rechecks_applied_grant_revision_and_clock_origin
+          - canaveral_store::replication::tests::loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence
+          - canaveral_store::replication::tests::loss_apply_refuses_a_raft_member_and_resolves_its_slot
+          - canaveral_store::replication::tests::loss_clock_change_after_preflight_stops_before_storage_credit
+          - canaveral_store::replication::tests::fresh_loss_waits_from_each_new_leaders_installation
+          - canaveral_store::replication::tests::a_regaining_leader_restarts_the_loss_wait_without_a_clock_restart
+  - capabilities:
+      - loss-history-op:loss_commit_evidence
+      - feature:durable-loss-confirmation
+      - feature:independent-loss-prefix-probes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_deferral_keeps_prefix_probes_independent_and_requires_durable_retry
+          - canaveral_store::replication::tests::append_match_is_scoped_to_the_probe_or_exact_retry
+          - canaveral_store::replication::tests::inherited_loss_commits_without_a_fresh_timer_under_its_successor
+          - canaveral_store::replication::tests::loss_commit_frontier_survives_sigkill_before_local_apply
+  - capabilities:
+      - trait:ConsensusGate.lookup_loss_outcome
+      - loss-history-op:lookup_loss_outcome
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_admission_rechecks_applied_grant_revision_and_clock_origin
+          - canaveral_store::replication::tests::inherited_loss_commits_without_a_fresh_timer_under_its_successor
+          - canaveral_store::replication::tests::loss_operation_replays_through_raft_compaction_and_snapshot_install
+  - capabilities:
       - trait:ConsensusGate.is_renewal
       - trait:ConsensusGate.renewal_clock
       - trait:ConsensusGate.validate_renewal_signing
@@ -838,6 +903,7 @@ coverage:
       - feature:renewal-quorum-commit-provenance
       - feature:renewal-snapshot-clock-recovery
       - feature:renewal-cutoff-apply-atomicity
+      - feature:renewal-signing-clock-progress
     checks:
       - job: core/foundation
         tests:
@@ -845,6 +911,15 @@ coverage:
           - canaveral_store::replication::tests::renewal_lookup_keeps_interleaved_confirmations_and_refuses_after_prune
           - canaveral_store::replication::tests::renewal_confirmation_survives_sigkill_before_signing_and_retries_in_new_term
           - canaveral_store::replication::tests::renewal_apply_failure_preserves_the_previous_cutoff
+  - capabilities:
+      - trait:ConsensusGate.renewal_execution_key
+      - trait:ConsensusGate.retired_renewal_execution_key
+      - feature:active-execution-renewal-retention
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::active_renewal_receipts_survive_churn_snapshot_and_restart_until_retired
+          - canaveral_store::replication::renewal::active_renewal_retention_refuses_new_keys_at_bound
   - capabilities:
       - renewal-op:pin_renewal_roster
       - renewal-error:RenewalMembershipChanged
@@ -892,6 +967,17 @@ coverage:
           - canaveral_store::replication::tests::inherited_intent_cannot_authorize_a_leader_command
           - canaveral_store::replication::tests::leader_command_apply_rolls_back_local_cutoff
           - canaveral_store::replication::tests::leader_command_can_confirm_after_an_intent_snapshot
+  - capabilities:
+      - leader-command-op:propose_leader_command_with_guard
+      - leader-command-error:QueueFull
+      - leader-command-error:Unavailable
+      - feature:bounded-leader-command-queue
+      - feature:leader-command-per-phase-deadlines
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::cancelled_leader_command_allows_the_next_queued_renewal_to_complete
+          - canaveral_store::replication::tests::leader_command_awaits_both_phases_past_one_rpc_deadline
   - capabilities:
       - feature:replication-protocol-version-refusal
     checks:
@@ -2797,7 +2883,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::heartbeat_listener_authenticates_the_sender_and_refuses_missing_committed_admission
-          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp
   - capabilities:
       - feature:lease-control-committed-issuer-key
@@ -2808,6 +2894,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::applied_confirmation_produces_a_grant_from_the_committed_voter_key
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_boot_clock_regression_does_not_rebase_the_durable_cutoff
           - canaverald::control_proof::tests::renewal_projection_pins_only_the_verified_stable_voters
   - capabilities:
       - feature:lease-control-fixed-epoch-gate
@@ -2820,10 +2907,15 @@ coverage:
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::disabled_voter_applies_renewal_and_refuses_heartbeat_authority
   - capabilities:
       - feature:lease-control-bounded-concurrent-renewal
+      - feature:lease-control-store-queue-overflow-not-submitted
+      - feature:lease-control-keyed-confirmation-retention
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::control::renewal_tests::fifty_enrolled_hosts_renew_within_one_cadence
+          - canaverald-bin::node_enrolment::renewal::omitted_or_oversized_wait_uses_the_cadence_limit
+          - canaverald-bin::node_enrolment::control::renewal_tests::fifty_enrolled_hosts_share_the_fifo_renewal_lane
+          - canaverald-bin::node_enrolment::control::renewal_tests::saturated_store_queue_refuses_without_submitting_over_mtls
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
   - capabilities:
       - feature:lease-daemon-supervisor-mailbox
       - feature:lease-daemon-host-heartbeat-interval
@@ -2837,11 +2929,14 @@ coverage:
           - canaverald-bin::node_enrolment::member::tests::heartbeat_rejects_a_valid_signature_from_the_wrong_term
   # Not covered: native controller clock jumps or reboots during an in-flight sign.
   - capabilities:
+      - renewal-op:sign_renewal_with_check
       - feature:lease-control-clock-progress-at-signing
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::stale_term_and_stalled_signer_never_get_a_grant
+          - canaverald-bin::node_enrolment::control::renewal_tests::signing_requires_clock_progress_after_quorum
+          - canaverald-bin::node_enrolment::renewal::signing_clock_tolerates_equal_samples_until_it_advances
   - capabilities:
       - feature:lease-control-boot-origin-clock
     checks:

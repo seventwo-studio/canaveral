@@ -4625,6 +4625,7 @@ async fn relative_lifetimes_after_downtime() {
 #[tokio::test]
 async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
     let fixture = Fixture::build().await;
+    seed_ephemeral_matrix(&fixture, "releaseEphemeral").await;
     let server = Server::start_with(
         Arc::new(ObservedStore::new(&fixture)),
         ListenConfig::default(),
@@ -4651,5 +4652,42 @@ async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
         )
         .await
         .code(ErrorCode::EphemeralClockUnavailable);
+
+    let malformed = Auth::bearer("malformed fixture token");
+    server
+        .send(
+            Method::PUT,
+            &format!("{path}/renew"),
+            &malformed,
+            None,
+            None,
+        )
+        .await
+        .code(ErrorCode::Unauthenticated);
+    let auth = fixture.auth("foreign_organisation_owner");
+    let list = format!("{}/ephemeral-requests", fixture.project_path());
+    let existing = format!("{list}/{}", ephemeral_request_id("project_owner"));
+    let missing = format!("{list}/{}", id(999));
+    let denied = server
+        .send(
+            Method::GET,
+            &format!("{existing}/placement"),
+            auth,
+            None,
+            None,
+        )
+        .await;
+    let absent = server
+        .send(
+            Method::GET,
+            &format!("{missing}/placement"),
+            auth,
+            None,
+            None,
+        )
+        .await;
+    denied.code(ErrorCode::EphemeralClockUnavailable);
+    absent.code(ErrorCode::EphemeralClockUnavailable);
+    assert_eq!(denied.bytes, absent.bytes);
     server.stop().await;
 }

@@ -3,12 +3,15 @@ use canaveral_domain::{
     LeaseAdmission, LeasePosition, LeaseRenewal, ProtectedExecution, LEASE_DURATION_NS, LEASE_EPOCH,
 };
 use canaveral_store::{
-    replication::{LeaderCommandAuthority, RenewalCommitEvidence, RenewalError, Revision},
+    replication::{
+        LeaderCommandAuthority, LeaderCommandError, RenewalCommitEvidence, RenewalError, Revision,
+    },
     SqliteStore,
 };
 use canaveral_supervisor::{
     renewal::{
         Execution, Heartbeat, LeaseDuration, LogId, Message, RenewalGrant, RenewalPolicy, Roster,
+        HEARTBEAT_INTERVAL,
     },
     ClockOrigin, Instant as LeaseInstant, Placement, Request as LeaseRequest,
     Target as LeaseTarget,
@@ -28,6 +31,7 @@ pub(super) enum Refused {
     RequestConflict,
     AlreadyRecorded,
     RequestExpired,
+    ReceiptQuotaExceeded,
     NotLeader,
     RenewalMembershipChanged,
     ClockUnavailable,
@@ -36,30 +40,34 @@ pub(super) enum Refused {
 }
 
 pub(super) struct Lane {
-    capacity: tokio::sync::Semaphore,
-    serial: tokio::sync::Mutex<Option<Revision>>,
+    capacity: Arc<tokio::sync::Semaphore>,
+    serial: Arc<tokio::sync::Mutex<Option<Revision>>>,
     clock: Option<canaveral_supervisor::BootClock>,
     #[cfg(test)]
-    pub(super) test_clock: Option<fn() -> (Uuid, LeaseInstant)>,
+    pub(super) test_clock: Option<Arc<dyn Fn() -> (Uuid, LeaseInstant) + Send + Sync>>,
+    #[cfg(test)]
+    pub(super) before_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Lane {
     pub(super) fn new(feature: OrdinaryRenewal) -> Self {
         Self {
-            capacity: tokio::sync::Semaphore::new(64),
-            serial: tokio::sync::Mutex::new(None),
+            capacity: Arc::new(tokio::sync::Semaphore::new(64)),
+            serial: Arc::new(tokio::sync::Mutex::new(None)),
             clock: feature
                 .enabled()
                 .then(canaveral_supervisor::BootClock::open)
                 .flatten(),
             #[cfg(test)]
             test_clock: None,
+            #[cfg(test)]
+            before_write: None,
         }
     }
 
     fn sample(&self) -> Result<(Uuid, LeaseInstant), Refused> {
         #[cfg(test)]
-        if let Some(sample) = self.test_clock {
+        if let Some(sample) = &self.test_clock {
             return Ok(sample());
         }
         self.clock
@@ -67,16 +75,46 @@ impl Lane {
             .and_then(canaveral_supervisor::BootClock::sample_non_decreasing)
             .ok_or(Refused::ClockUnavailable)
     }
-}
 
-fn clock_advanced(
-    before: (Uuid, LeaseInstant),
-    after: (Uuid, LeaseInstant),
-) -> Result<(), Refused> {
-    if after.0 != before.0 || after.1 <= before.1 {
-        return Err(Refused::ClockUnavailable);
+    async fn clock_progress(&self) -> Result<(Uuid, LeaseInstant), Refused> {
+        let before = self.sample()?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        loop {
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_millis(1)).min(deadline),
+            )
+            .await;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Refused::ClockUnavailable);
+            }
+            let after = self.sample()?;
+            if after.0 != before.0 || after.1 < before.1 {
+                return Err(Refused::ClockUnavailable);
+            }
+            if after.1 > before.1 {
+                return Ok(after);
+            }
+        }
     }
-    Ok(())
+
+    pub(super) async fn drain(&self) {
+        drop(self.serial.lock().await);
+    }
+
+    #[cfg(test)]
+    pub(super) async fn pause(&self) -> impl Drop + '_ {
+        self.serial.lock().await
+    }
+
+    #[cfg(test)]
+    pub(super) fn available(&self) -> usize {
+        self.capacity.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(super) fn writer_active(&self) -> bool {
+        self.serial.try_lock().is_err()
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -89,6 +127,7 @@ impl Refused {
     pub(super) fn reply(self) -> Reply {
         Reply::RenewalRefused {
             reason: self,
+            not_submitted: false,
             leader: None,
         }
     }
@@ -100,6 +139,61 @@ impl Refused {
 pub(super) struct Attempt {
     pub term: u64,
     pub retry: bool,
+    #[serde(default = "maximum_wait_ms")]
+    wait_ms: u16,
+}
+
+const fn maximum_wait_ms() -> u16 {
+    (HEARTBEAT_INTERVAL.as_millis() - 250) as u16
+}
+
+pub(super) fn contact_budget() -> Duration {
+    Duration::from_millis(u64::from(maximum_wait_ms()))
+}
+
+impl Attempt {
+    pub(super) fn with_budget(term: u64, retry: bool, budget: Duration) -> Self {
+        Self {
+            term,
+            retry,
+            wait_ms: budget.as_millis().min(u128::from(maximum_wait_ms())) as u16,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(term: u64, retry: bool) -> Self {
+        Self::with_budget(term, retry, contact_budget())
+    }
+
+    pub(super) fn budget(self) -> Duration {
+        Duration::from_millis(u64::from(self.wait_ms.min(maximum_wait_ms())))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn omitted_or_oversized_wait_uses_the_cadence_limit() {
+    let legacy: Attempt = serde_json::from_str(r#"{"term":7,"retry":false}"#).unwrap();
+    let oversized: Attempt =
+        serde_json::from_str(r#"{"term":7,"retry":false,"wait_ms":65535}"#).unwrap();
+    assert_eq!(legacy.budget(), Duration::from_millis(4750));
+    assert_eq!(oversized.budget(), Duration::from_millis(4750));
+    let sent = Attempt::with_budget(7, true, Duration::from_millis(123));
+    let received: Attempt = serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+    assert_eq!(received.budget(), Duration::from_millis(123));
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn signing_clock_tolerates_equal_samples_until_it_advances() {
+    let origin = Uuid::from_u128(99);
+    let start = tokio::time::Instant::now();
+    let mut lane = Lane::new(OrdinaryRenewal::FixedEpoch);
+    lane.test_clock = Some(Arc::new(move || {
+        let tick = u64::from(start.elapsed() >= Duration::from_millis(6));
+        (origin, LeaseInstant(100 + tick))
+    }));
+    assert_eq!(lane.clock_progress().await, Ok((origin, LeaseInstant(101))));
 }
 
 fn position(id: LogId) -> LeasePosition {
@@ -249,7 +343,7 @@ pub(super) fn prepare(
 }
 
 pub(super) async fn answer(
-    store: &SqliteStore,
+    store: &Arc<SqliteStore>,
     (feature, lane): (OrdinaryRenewal, &Arc<Lane>),
     checkpoint: Option<&Checkpoint>,
     subject: SubjectId,
@@ -284,6 +378,7 @@ pub(super) async fn answer(
             });
         return Reply::RenewalRefused {
             reason: Refused::NotLeader,
+            not_submitted: false,
             leader: contact,
         };
     }
@@ -301,15 +396,17 @@ pub(super) async fn answer(
 }
 
 pub(super) async fn grant(
-    store: &SqliteStore,
+    store: &Arc<SqliteStore>,
     checkpoint: &Checkpoint,
     request: Heartbeat,
     (ca, key): (&PublicControlCa, &str),
     attempt: Attempt,
     lane: &Arc<Lane>,
 ) -> Result<Reply, Refused> {
-    let _slot = lane.capacity.try_acquire().map_err(|_| Refused::Busy)?;
-    let mut pinned = lane.serial.lock().await;
+    let slot = Arc::clone(&lane.capacity)
+        .try_acquire_owned()
+        .map_err(|_| Refused::Busy)?;
+    let mut pinned = Arc::clone(&lane.serial).lock_owned().await;
     let roster =
         roster_from_verified_checkpoint(checkpoint).ok_or(Refused::RenewalMembershipChanged)?;
     let authority = store
@@ -353,42 +450,63 @@ pub(super) async fn grant(
             .map_err(signing_error)?;
         *pinned = Some(authority.membership);
     }
-    let receipt = if attempt.retry {
-        store
-            .lookup_renewal_confirmation(attempt.term, &command)
-            .await
-            .map_err(|error| match error {
-                RenewalError::ConfirmationUnavailable => Refused::RequestExpired,
-                error => signing_error(error),
-            })?
-    } else {
-        store
-            .propose_leader_command(authority, command.clone())
-            .await
-            .map_err(|_| Refused::Unavailable)?
+    // The writer reuses a retained exact confirmation in this term. On a
+    // miss the durable execution ledger distinguishes a request that never
+    // applied from an expired confirmation or a different request.
+    #[cfg(test)]
+    if let Some(before_write) = &lane.before_write {
+        before_write();
+    }
+    // The store releases the lane on cancellation before dispatch and
+    // holds it until completion after dispatch.
+    let (_turn, receipt) = match store
+        .propose_leader_command_with_guard(authority, command.clone(), (slot, pinned))
+        .await
+    {
+        Ok(completed) => completed,
+        Err(LeaderCommandError::QueueFull) => {
+            return Ok(Reply::RenewalRefused {
+                reason: Refused::Unavailable,
+                not_submitted: true,
+                leader: None,
+            });
+        }
+        Err(LeaderCommandError::Unavailable) => return Err(Refused::Unavailable),
     };
     if let Outcome::V1(Applied::Rejected(code)) = receipt.outcome {
         return Err(match code {
+            ErrorCode::OperationConflict | ErrorCode::AlreadyExists if attempt.retry => {
+                Refused::RequestExpired
+            }
             ErrorCode::OperationConflict => Refused::RequestConflict,
             ErrorCode::AlreadyExists => Refused::AlreadyRecorded,
+            ErrorCode::ReceiptQuotaExceeded => Refused::ReceiptQuotaExceeded,
             _ => Refused::NotAdmitted,
         });
     }
     if receipt.outcome != Outcome::V1(Applied::Empty) {
         return Err(Refused::Unavailable);
     }
-    let before = lane.sample()?;
-    // Sample across an interval larger than the native clock resolution.
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    let lane = Arc::clone(lane);
+    let guard_clock = Arc::clone(lane);
     store
-        .sign_renewal(&receipt, move |evidence, committed| {
-            clock_advanced(before, lane.sample()?)?;
-            if committed != &command {
-                return Err(Refused::RequestConflict);
-            }
-            sign_grant(evidence, committed, &key)
-        })
+        .sign_renewal_with_check(
+            &receipt,
+            async {
+                lane.clock_progress()
+                    .await
+                    .map_err(|_| RenewalError::ClockUnavailable)
+            },
+            move |evidence, committed, progress| {
+                let now = guard_clock.sample()?;
+                if now.0 != progress.0 || now.1 < progress.1 {
+                    return Err(Refused::ClockUnavailable);
+                }
+                if committed != &command {
+                    return Err(Refused::RequestConflict);
+                }
+                sign_grant(evidence, committed, &key)
+            },
+        )
         .await
         .map_err(signing_error)?
 }

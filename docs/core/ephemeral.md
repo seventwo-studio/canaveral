@@ -231,14 +231,15 @@ Organisation and project owners read and write their respective
 
 A lease key remains deferred. It needs a distinct credential bound to the
 lease ID with a non-reusable lease identity, its own verifier and target-capability grants, checked against
-the live lease on every use. The key must become invalid at the lease
-deadline or terminal transition, including fencing. The capability service
+the live lease on every use. Compute its expiry as the earlier of the issuer
+deadline and its parent lease deadline. The key must become invalid at the
+lease deadline or terminal transition, including fencing. The capability service
 must settle one-time secret delivery and recovery before issuing it.
 A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
-This package uses SQLite schema and state format 22 and Raft format 19.
-Replication uses snapshot magic `CNVSNP14`, frame magic `CNVC` and TLS ALPN
-`canaveral-store/12`.
+This package uses SQLite schema and state format 25 and Raft format 22.
+Replication uses snapshot magic `CNVSNP17`, frame magic `CNVF` and TLS ALPN
+`canaveral-store/15`.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

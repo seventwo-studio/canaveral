@@ -431,17 +431,27 @@ and logs the first occurrence and subsequent powers of two. It checks
 follower hints against the verified voter roster and endpoints.
 
 The host observes the leader term and remembers it before sending the
-heartbeat. The control listener serializes up to 64 submissions, including
-the active request. After uncertain delivery a retry in that term can
-only recover the exact retained confirmation. The store currently retains
-64 confirmations per epoch across all hosts. A lookup miss expires the
-attempt and the worker asks the supervisor for a fresh challenge.
-Replicated execution state
+heartbeat. The control listener queues up to 64 authenticated submissions in
+order of admission, including the active writer. A full lane returns `busy`
+and reserves no place.
+Waiting ends when the connection closes or the advertised budget expires.
+The host divides 4.75 seconds among its endpoints and sends the remaining
+time for the current endpoint, allowing time to receive the reply. A timed-out
+submission may still finish committing and keeps its daemon turn until the
+store finishes. The store queues up to eight commands, including the active
+write. A full store queue returns `unavailable` with an explicit
+`not_submitted` marker, so the host keeps its prior submission state.
+After uncertain delivery a retry in that term can recover the exact retained
+confirmation or make the first proposal for a heartbeat that never applied.
+The store keeps the latest confirmation per execution generation, capped at
+512 per epoch. Retirement frees that generation's slot. Once the ledger
+recognizes a heartbeat whose confirmation is gone, the retry expires and the
+worker asks the supervisor for a fresh challenge. Replicated execution state
 rejects reused challenges with different contents and non-increasing
 challenges or send stamps for new requests. A newer term may confirm the
 identical request again. The grant carries the applied position and the
-issuing voter's committed CA signature. A signer checks that its boot
-clock advanced over a measured interval.
+issuing voter's committed CA signature. After checking quorum and the committed
+confirmation, the signer waits up to 20 ms for progress on the same boot clock.
 
 The host enforces the request age bound in the lease refinement model. The
 send stamp belongs to the host's suspend-counting clock, so the control

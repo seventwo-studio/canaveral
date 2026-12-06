@@ -455,6 +455,9 @@ async fn foreign_or_newer_store_refused() {
         (19, 16),
         (20, 17),
         (21, 18),
+        (22, 19),
+        (23, 20),
+        (24, 21),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -485,6 +488,26 @@ async fn foreign_or_newer_store_refused() {
             }),
             "schema {schema}, Raft format {found}"
         );
+        if [(22, 19), (23, 20), (24, 21)].contains(&(schema, found)) {
+            use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
+            let marker = StoreMarker {
+                installation_id: identity.installation_id,
+                node_id: identity.node_id,
+                epoch: 1,
+            };
+            let peer = PeerIdentity::from_marker(marker, 1);
+            let network = MemoryNetwork::new(1, std::sync::Arc::new(TokioClock));
+            let options = ReplicationOptions::new(network.attach(peer).unwrap());
+            assert_eq!(
+                SqliteStore::open_replicated(&path, marker, options)
+                    .await
+                    .err(),
+                Some(OpenError::UnsupportedRaftFormat {
+                    found,
+                    supported: database::RAFT_FORMAT,
+                })
+            );
+        }
         assert!(before == fs::read(&path).unwrap());
         assert_eq!(names, directory_names());
     }
@@ -676,6 +699,10 @@ pub(crate) enum Point {
     MidApply,
     AfterApply,
     AfterRenewalCommit,
+    BeforeLossMatchCommit,
+    AfterLossMatchCommit,
+    BeforeLossResolutionCommit,
+    AfterLossResolutionCommit,
     BeforeMembershipAppend,
     AfterJointFlush,
     AfterJointCommit,
@@ -2167,8 +2194,17 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 22 is newer than supported schema 2"
+        "store schema 25 is newer than supported schema 2"
     );
+    for supported in [22, 23, 24] {
+        assert_eq!(
+            database::require_supported_schema(version, supported).unwrap_err(),
+            OpenError::NewerSchema {
+                found: 25,
+                supported
+            }
+        );
+    }
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
     let target_dir = tempdir().unwrap();

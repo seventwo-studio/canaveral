@@ -21,12 +21,13 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP14";
+const MAGIC: &[u8; 8] = b"CNVSNP17";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const SNAPSHOT_META: &str = "snapshot_meta";
+pub(crate) const SNAPSHOT_BOUNDARY: &str = "snapshot_boundary";
 pub(crate) const SNAPSHOT_SIZE: &str = "snapshot_size";
 pub(crate) type Meta = SnapshotMetaOf<Types>;
 pub(crate) type Snapshot = SnapshotOf<Types, SnapshotFile>;
@@ -159,6 +160,13 @@ impl BuildQueue {
                 self.consecutive_failures.store(0, Ordering::Release);
                 Some(snapshot)
             }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(*pending, Pending::Idle) {
+                    *pending = Pending::Retry(self.now() + Duration::from_secs(2));
+                }
+                None
+            }
             error => {
                 let kind = error.ok().and_then(Result::err).map(|error| error.kind());
                 eprintln!("optional Raft snapshot build failed ({kind:?}); retrying after backoff");
@@ -206,6 +214,7 @@ pub(crate) struct Header {
     installation: Uuid,
     epoch: u64,
     pub(crate) meta: Meta,
+    boundary: crate::replication::EntryIdentity,
     floor: u64,
     latest: u64,
     records: u64,
@@ -389,6 +398,9 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot leader command"));
     }
+    if header.boundary.position != crate::replication::LogPosition::from_log_id(&id) {
+        return Err(invalid("invalid snapshot boundary identity"));
+    }
     if !header.renewals.valid(identity, id) {
         return Err(invalid("invalid snapshot renewal history"));
     }
@@ -406,12 +418,25 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
         .run(|handle| Ok(handle.fault.clone()))
         .await
         .map_err(io_error)?;
-    let mut snapshot = db
+    let (mut snapshot, boundary) = db
         .snapshot_io(move |reader, directory| {
             let queue = build_db.snapshot_build();
             queue.check_cancelled()?;
             let tx = reader.transaction().map_err(sql)?;
-            let last = last_applied(&tx).map_err(io_error)?;
+            let last = last_applied(&tx)
+                .map_err(io_error)?
+                .ok_or_else(|| invalid("snapshot requires an applied entry"))?;
+            if crate::replication::loss_retention::blocks_compaction(&tx, last.index)
+                .map_err(io_error)?
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "loss prefix retained",
+                ));
+            }
+            let boundary = crate::replication::persistence::entry_identity_at(&tx, last)
+                .map_err(io_error)?
+                .ok_or_else(|| invalid("snapshot boundary entry unavailable"))?;
             let membership = raft_state(&tx, MEMBERSHIP).map_err(io_error)?;
             let (floor, latest): (i64, i64) = tx
                 .query_row(
@@ -421,6 +446,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 )
                 .map_err(sql)?;
             let header = Header {
+                boundary,
                 control: crate::replication::control_state(&tx).map_err(io_error)?,
                 leader_command: crate::replication::pending(&tx).map_err(io_error)?,
                 renewals: crate::replication::renewal::history(&tx).map_err(io_error)?,
@@ -428,7 +454,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 installation: identity.installation_id,
                 epoch: identity.epoch,
                 meta: Meta {
-                    last_log_id: last,
+                    last_log_id: Some(last),
                     last_membership: membership
                         .ok_or_else(|| invalid("snapshot requires an applied membership"))?,
                 },
@@ -492,10 +518,13 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 out.flush()?;
             }
             finish(&mut file, || queue.check_cancelled())?;
-            Ok(Snapshot {
-                meta: header.meta,
-                snapshot: file.into(),
-            })
+            Ok((
+                Snapshot {
+                    meta: header.meta,
+                    snapshot: file.into(),
+                },
+                boundary,
+            ))
         })
         .await?;
     let publish_db = db.clone();
@@ -509,9 +538,13 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 .as_ref()
                 .is_none_or(|current| current.last_log_id < snapshot.meta.last_log_id)
             {
-                publish(&tx, &mut snapshot.snapshot, &snapshot.meta, || {
-                    queue.check_cancelled()
-                })?;
+                publish(
+                    &tx,
+                    &mut snapshot.snapshot,
+                    &snapshot.meta,
+                    boundary,
+                    || queue.check_cancelled(),
+                )?;
                 #[cfg(test)]
                 if let Some(fault) = &handle.fault {
                     fault.snapshot(crate::tests::Point::SnapshotPublish)?;
@@ -541,6 +574,7 @@ fn publish(
     tx: &Connection,
     file: &mut File,
     meta: &Meta,
+    boundary: crate::replication::EntryIdentity,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     file.rewind()?;
@@ -563,6 +597,7 @@ fn publish(
         position += 1;
     }
     save_raft_state(tx, SNAPSHOT_META, meta).map_err(io_error)?;
+    save_raft_state(tx, SNAPSHOT_BOUNDARY, &boundary).map_err(io_error)?;
     save_raft_state(tx, SNAPSHOT_SIZE, &file.metadata()?.len()).map_err(io_error)
 }
 
@@ -670,6 +705,14 @@ pub(crate) async fn install(
                     .map(crate::replication::LogPosition::from_log_id)
                     .ok_or_else(|| invalid("missing snapshot position"))?,
             };
+            let through = header.meta.last_log_id.unwrap().index;
+            if crate::replication::loss_history::pins_in(&tx, 0, through).map_err(io_error)? {
+                return Err(invalid(
+                    "snapshot cannot resolve a local historical loss pin",
+                ));
+            }
+            crate::replication::loss_retention::installed(&tx, through).map_err(io_error)?;
+            crate::replication::loss_history::discard_evidence(&tx, through).map_err(io_error)?;
             crate::raft::authorize_storage(&gated_db, &tx, &change).map_err(io_error)?;
             tx.execute_batch("DELETE FROM records; DELETE FROM changes;")
                 .map_err(sql)?;
@@ -706,12 +749,15 @@ pub(crate) async fn install(
                 ],
             )
             .map_err(sql)?;
-            publish(&tx, &mut file, &header.meta, || Ok(()))?;
+            publish(&tx, &mut file, &header.meta, header.boundary, || Ok(()))?;
             #[cfg(test)]
             if let Some(fault) = &handle.fault {
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
             }
+            let held = crate::replication::loss_retention::blocks_compaction(&tx, u64::MAX)
+                .map_err(io_error)?;
             tx.commit().map_err(sql)?;
+            gated_db.set_loss_prefix_held(held);
             gated_db
                 .reconcile_trust(&handle.connection)
                 .map_err(io_error)?;
@@ -853,6 +899,9 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP11",
         b"CNVSNP12",
         b"CNVSNP13",
+        b"CNVSNP14",
+        b"CNVSNP15",
+        b"CNVSNP16",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();
@@ -1367,7 +1416,7 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         })
         .await
         .unwrap();
-    for predecessor in [8, 18] {
+    for predecessor in [8, 18, 19, 20, 21] {
         header.raft_format = predecessor;
         let mut wrong = tempfile::tempfile().unwrap();
         wrong.write_all(MAGIC).unwrap();

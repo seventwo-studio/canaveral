@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 22;
-pub(crate) const RAFT_FORMAT: u32 = 19;
+pub(crate) const SCHEMA_VERSION: u32 = 25;
+pub(crate) const RAFT_FORMAT: u32 = 22;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -50,6 +50,8 @@ struct Connections {
     trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
     renewal_commit_pending: std::sync::atomic::AtomicBool,
+    loss_commit_pending: std::sync::atomic::AtomicBool,
+    loss_prefix_held: tokio::sync::watch::Sender<bool>,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
@@ -310,6 +312,8 @@ impl Database {
                 trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
                 renewal_commit_pending: Default::default(),
+                loss_commit_pending: Default::default(),
+                loss_prefix_held: tokio::sync::watch::Sender::new(false),
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
@@ -519,6 +523,36 @@ impl Database {
         self.connections
             .renewal_commit_pending
             .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn loss_commit_pending(&self) -> bool {
+        self.connections
+            .loss_commit_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_loss_commit_pending(&self, pending: bool) {
+        self.connections
+            .loss_commit_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn loss_prefix_held(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.connections.loss_prefix_held.subscribe()
+    }
+
+    pub(crate) fn has_loss_prefix_hold(&self) -> bool {
+        *self.connections.loss_prefix_held.borrow()
+    }
+
+    pub(crate) fn set_loss_prefix_held(&self, held: bool) {
+        self.connections
+            .loss_prefix_held
+            .send_if_modified(|previous| {
+                let changed = *previous != held;
+                *previous = held;
+                changed
+            });
     }
 
     pub(crate) fn gate(
@@ -909,7 +943,19 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=21 => {}
+            5..=19 | 23..=24 => {}
+            20 => {
+                tx.execute_batch(include_str!("schema_v20.sql"))
+                    .map_err(open_sql)?;
+            }
+            21 => {
+                tx.execute_batch(include_str!("schema_v21.sql"))
+                    .map_err(open_sql)?;
+            }
+            22 => {
+                tx.execute_batch(include_str!("schema_v22.sql"))
+                    .map_err(open_sql)?;
+            }
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

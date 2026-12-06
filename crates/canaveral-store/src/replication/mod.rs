@@ -6,11 +6,19 @@ pub use archive::TrustCheckpointArchive;
 mod control;
 mod diagnostics;
 mod leader_command;
+pub(crate) mod loss_history;
+pub(crate) mod loss_retention;
 pub(crate) use leader_command::{
     confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
     LeaderCommand, PendingLeaderCommand,
 };
-pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
+pub use leader_command::{
+    LeaderCommandAuthority, LeaderCommandError, LeaderCommandPhase, LeaderCommandReceipt,
+};
+pub use loss_history::{
+    AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossAdmission, LossCommitEvidence,
+    LossSubject,
+};
 mod membership;
 pub(crate) use control::{
     applied_trust, apply_control_membership, commit_control_intent, node_write_rejection,
@@ -25,9 +33,12 @@ pub use control::{
     PendingMembership,
 };
 mod memory;
-mod persistence;
+pub(crate) mod persistence;
 pub(crate) mod renewal;
-pub use renewal::{RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant};
+pub use renewal::{
+    RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant,
+    MAX_ACTIVE_RENEWAL_CONFIRMATIONS,
+};
 mod session;
 mod tls;
 mod transport;
@@ -70,7 +81,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex},
+    sync::{mpsc, oneshot, Mutex, Semaphore},
     task::JoinHandle,
 };
 use transport::deadline;
@@ -210,10 +221,72 @@ pub trait ConsensusGate: Send + Sync {
         Ok(())
     }
 
+    /// Classify loss commands identically on every replica with durable admission.
+    fn loss_subject(&self, _command: &Command) -> Option<LossSubject> {
+        None
+    }
+
+    /// Check exact assigned loss evidence during rollback preflight and again
+    /// inside the durable append. Default refusal keeps this path opt-in.
+    fn authorize_loss_append(
+        &self,
+        _assigned: &AssignedConfiguration,
+        _phase: LeaderCommandPhase,
+        _subject: LossSubject,
+        _command: &Command,
+        _state: &mut GateState<'_>,
+    ) -> io::Result<GateDecision> {
+        Ok(GateDecision::Refuse)
+    }
+
+    /// Validate the complete protected inventory and elapsed bound at the
+    /// originating leader's exact assigned append. Called again at flush.
+    fn authorize_timed_loss(
+        &self,
+        _admission: &LossAdmission<'_>,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
+    /// Check the exact host incarnation, inventory and durable authority in
+    /// the supplied transaction. This predicate must be replica-deterministic.
+    fn validate_loss_target(
+        &self,
+        _subject: LossSubject,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
+    /// Resolve an operation using the durable domain record and its immutable
+    /// payload. Return a rejection for different bytes under the same ID.
+    fn lookup_loss_outcome(
+        &self,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> canaveral_domain::StorageResult<Option<Outcome>> {
+        Ok(None)
+    }
+
     /// Classify renewal commands identically on every replica. This class
     /// uses the leader proof path and requires durable admission.
     fn is_renewal(&self, _command: &Command) -> bool {
         false
+    }
+
+    /// Return the immutable admission-ledger execution key for a renewal.
+    /// Use the same classification on every replica, even with signing off.
+    fn renewal_execution_key(&self, _command: &Command) -> Option<Uuid> {
+        None
+    }
+
+    /// Identify commands that retire a ledger execution. The store removes
+    /// its confirmation only in the transaction applying a successful outcome.
+    fn retired_renewal_execution_key(&self, _command: &Command) -> Option<Uuid> {
+        None
     }
 
     /// Read this replica's suspend-counting clock. Return None if continuity
@@ -302,6 +375,7 @@ impl ReplicationOptions {
 
 const WRITE_QUEUE: usize = 64;
 const WRITE_BATCH: usize = 32;
+const LEADER_COMMAND_CAPACITY: usize = 8;
 type QueuedWrite = (Prepared, oneshot::Sender<Outcome>);
 type WriteReply = Result<openraft::raft::WriteResult<Types>, openraft::errors::Fatal<Types>>;
 type WriteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WriteReply> + Send>>;
@@ -316,7 +390,8 @@ pub(crate) struct Replication {
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
     membership_operation: Arc<Mutex<()>>,
-    leader_command_operation: Mutex<()>,
+    leader_command_operation: Arc<Mutex<()>>,
+    leader_command_slots: Arc<Semaphore>,
     last_contact: StateLock<Instant>,
     contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
     has_history: AtomicBool,
@@ -326,6 +401,8 @@ pub(crate) struct Replication {
     pause_membership_submission: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_leader_confirmation: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    pause_loss_append_reply: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     test_progress: StateLock<Option<crate::raft::LogId>>,
     #[cfg(test)]
@@ -380,7 +457,8 @@ impl Replication {
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
             membership_operation: Arc::new(Mutex::new(())),
-            leader_command_operation: Mutex::new(()),
+            leader_command_operation: Arc::new(Mutex::new(())),
+            leader_command_slots: Arc::new(Semaphore::new(LEADER_COMMAND_CAPACITY)),
             last_contact: StateLock::new(started),
             contacts: StateLock::default(),
             has_history: AtomicBool::new(false),
@@ -390,6 +468,8 @@ impl Replication {
             pause_membership_submission: StateLock::default(),
             #[cfg(test)]
             pause_leader_confirmation: StateLock::default(),
+            #[cfg(test)]
+            pause_loss_append_reply: StateLock::default(),
             #[cfg(test)]
             test_progress: StateLock::default(),
             #[cfg(test)]
@@ -407,6 +487,9 @@ impl Replication {
             tokio::spawn(async move { ticking.tick().await }),
             tokio::spawn(async move { writer.write_batches(queue).await }),
         ];
+        if self.database.gate().is_some() {
+            workers.push(tokio::spawn(self.clone().release_loss_prefix()));
+        }
         for _ in 0..16 {
             let incoming = self.clone();
             workers.push(tokio::spawn(async move { incoming.accept().await }));
@@ -709,6 +792,7 @@ impl Replication {
         self.options.gate.requires_leader_proof(command)
             || single_voter_command(self.options.gate.as_ref(), command)
             || self.options.gate.is_renewal(command)
+            || self.options.gate.loss_subject(command).is_some()
     }
 
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
@@ -789,8 +873,12 @@ impl Replication {
         let single_voter = commands_for_policy
             .clone()
             .any(|command| single_voter_command(self.options.gate.as_ref(), command));
-        let renewal = commands_for_policy.any(|command| self.options.gate.is_renewal(command));
-        if (single_voter || renewal) && stamped.is_none() {
+        let renewal = commands_for_policy
+            .clone()
+            .any(|command| self.options.gate.is_renewal(command));
+        let loss =
+            commands_for_policy.any(|command| self.options.gate.loss_subject(command).is_some());
+        if (single_voter || renewal || loss) && stamped.is_none() {
             return Err(refused());
         }
         let guard = if self.database.gate().is_some() || stamped.is_some() {
@@ -799,7 +887,7 @@ impl Replication {
             None
         };
         let (expected, mut flushed, options) = if guard.is_some() {
-            let pinned = if renewal {
+            let pinned = if renewal || loss {
                 Some(self.signing_roster().await.map_err(|_| refused())?)
             } else {
                 None
@@ -845,7 +933,7 @@ impl Replication {
             else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
-            if (single_voter || renewal) && Some(tail) != engine_tail {
+            if (single_voter || renewal || loss) && Some(tail) != engine_tail {
                 return Err(unavailable());
             }
             let options =
@@ -1046,7 +1134,14 @@ impl Replication {
                 };
                 let lane = self.clone();
                 let node = node.clone();
-                finish_admitted(guard, async move {
+                #[cfg(test)]
+                let loss_match = request.entries.iter().any(|entry| {
+                    matches!(
+                        loss_history::classified(self.options.gate.as_ref(), entry),
+                        Some((_, LeaderCommandPhase::Confirmation { .. }, _))
+                    )
+                });
+                let reply = finish_admitted(guard, async move {
                     let result = node
                         .append_entries(request)
                         .await
@@ -1086,7 +1181,12 @@ impl Replication {
                     let applied = diagnostics::applied_position(&node);
                     Ok(Response::Append(result.map_err(Into::into), applied))
                 })
-                .await
+                .await;
+                #[cfg(test)]
+                if loss_match && matches!(&reply, Ok(Response::Append(Ok(_), _))) {
+                    tests::pause(&self.pause_loss_append_reply).await;
+                }
+                reply
             }
             Request::ActiveLeafPin => {
                 self.authorize(from).await?;
@@ -1456,6 +1556,8 @@ impl RaftNetworkV2<Types> for Client {
             .await
             .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
         let suffix = !request.entries.is_empty();
+        let previous = request.prev_log_id;
+        let sent: Vec<_> = request.entries.iter().map(|entry| entry.log_id).collect();
         let remaining = loop {
             let now = clock.now();
             let remaining = expires.saturating_duration_since(now);
@@ -1520,6 +1622,14 @@ impl RaftNetworkV2<Types> for Client {
                     })),
                     None => Err(deferred()),
                 }
+            }
+            Response::Append(Ok(matched), _)
+                if !append_match_in_request(previous, &sent, matched) =>
+            {
+                Err(
+                    Unreachable::from_string("append reply outside the authenticated request")
+                        .into(),
+                )
             }
             Response::Append(result, _) => Ok(result.map_err(Into::into)),
             _ => Err(Unreachable::from_string("invalid append response").into()),
@@ -1601,6 +1711,14 @@ fn deferred() -> RPCError<Types> {
 
 pub(crate) fn single_voter_command(gate: &dyn ConsensusGate, command: &Command) -> bool {
     crate::clock_tick(command) || gate.requires_single_voter(command)
+}
+
+fn append_match_in_request(
+    previous: Option<crate::raft::LogId>,
+    sent: &[crate::raft::LogId],
+    matched: Option<crate::raft::LogId>,
+) -> bool {
+    matched == previous || matched.is_some_and(|id| sent.contains(&id))
 }
 
 pub(crate) fn bounded_command(command: &Command) -> bool {
