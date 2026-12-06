@@ -1,36 +1,38 @@
-use crate::{records::Rows, Identity, OpenError, OpenOptions};
-use canaveral_domain::{
-    Collection, Object, Reader, Record, RecordKey, Resource, StorageResult, StoreError, Subject,
-};
+use crate::{records::Rows, OpenError, OpenIdentity, OpenOptions, StoreMarker};
+use canaveral_domain::{Reader, Record, RecordKey, Resource, StorageResult, StoreError, Subject};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     ffi::OsString,
     fs::{self, File, TryLockError},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 const RAFT_FORMAT: u32 = 1;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
-    Create,
-    Existing,
+    Bootstrap(StoreMarker),
+    EmptyMember(StoreMarker),
+    Existing(OpenIdentity),
 }
 
 #[derive(Clone)]
 pub(crate) struct Database {
-    identity: Identity,
+    identity: StoreMarker,
+    path: Arc<PathBuf>,
     connections: Arc<Connections>,
 }
 
 struct Connections {
     // Drop the reader before the writer and its ownership lock.
     reader: Mutex<Option<Connection>>,
+    snapshot_reader: Mutex<Option<Connection>>,
     writer: Mutex<Option<Handle>>,
 }
 
@@ -89,15 +91,11 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> StorageResult<T> {
 }
 
 impl Database {
-    pub(crate) fn open(
-        path: PathBuf,
-        options: OpenOptions,
-        mode: OpenMode,
-    ) -> Result<Self, OpenError> {
+    pub(crate) fn open(path: PathBuf, mode: OpenMode) -> Result<Self, OpenError> {
         let path = match fs::canonicalize(&path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if mode == OpenMode::Existing {
+                if matches!(mode, OpenMode::Existing(_)) {
                     return Err(OpenError::MissingDatabase);
                 }
                 let name = path.file_name().ok_or_else(unavailable)?;
@@ -120,9 +118,8 @@ impl Database {
             file_options.mode(0o600);
         }
         // SQLite can use flock internally on macOS, so lock a separate file.
-        let lock = file_options
-            .open(sidecar(&path, "-lock"))
-            .map_err(|_| unavailable())?;
+        let lock_path = sidecar(&path, "-lock");
+        let lock = file_options.open(&lock_path).map_err(|_| unavailable())?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(OpenError::InUse),
@@ -130,13 +127,26 @@ impl Database {
         }
         let lock = StoreLock(Some(lock));
 
-        if mode == OpenMode::Create {
+        if let OpenMode::Bootstrap(identity) | OpenMode::EmptyMember(identity) = mode {
+            if identity.epoch == 0 || i64::try_from(identity.epoch).is_err() {
+                return Err(OpenError::InvalidSchema);
+            }
             for suffix in ["-wal", "-shm", "-journal"] {
                 if sidecar(&path, suffix)
                     .try_exists()
                     .map_err(|_| unavailable())?
                 {
                     return Err(OpenError::DatabaseExists);
+                }
+            }
+            if path.try_exists().map_err(|_| unavailable())? {
+                return Err(OpenError::DatabaseExists);
+            }
+            for entry in
+                fs::read_dir(path.parent().ok_or_else(unavailable)?).map_err(|_| unavailable())?
+            {
+                if entry.map_err(|_| unavailable())?.path() != lock_path {
+                    return Err(OpenError::NonEmptyDirectory);
                 }
             }
             file_options.create_new(true).open(&path).map_err(|error| {
@@ -168,16 +178,9 @@ impl Database {
                  PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;",
             )
             .map_err(open_sql)?;
-        let (version, identity) = if mode == OpenMode::Existing {
-            inspect_existing(&connection, options)?
-        } else {
-            (
-                0,
-                Identity {
-                    installation_id: options.installation_id.unwrap_or_else(Uuid::new_v4),
-                    node_id: options.node_id.unwrap_or_else(Uuid::new_v4),
-                },
-            )
+        let (version, identity) = match mode {
+            OpenMode::Existing(expected) => inspect_existing(&connection, expected)?,
+            OpenMode::Bootstrap(identity) | OpenMode::EmptyMember(identity) => (0, identity),
         };
 
         let mode: String = connection
@@ -189,8 +192,12 @@ impl Database {
         if version < SCHEMA_VERSION {
             migrate(&mut connection, version, identity)?;
         }
-        let reader = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(open_sql)?;
+        let reader = || {
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(open_sql)
+        };
+        let (reader, snapshot_reader) = (reader()?, reader()?);
+        let database_path = Arc::new(path.clone());
         let handle = Handle {
             connection,
             lock,
@@ -200,14 +207,16 @@ impl Database {
         };
         Ok(Self {
             identity,
+            path: database_path,
             connections: Arc::new(Connections {
                 reader: Mutex::new(Some(reader)),
+                snapshot_reader: Mutex::new(Some(snapshot_reader)),
                 writer: Mutex::new(Some(handle)),
             }),
         })
     }
 
-    pub(crate) fn identity(&self) -> Identity {
+    pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
     }
 
@@ -232,15 +241,16 @@ impl Database {
 
     pub(crate) async fn close(self) -> StorageResult<()> {
         tokio::task::spawn_blocking(move || {
-            let reader = self
-                .connections
-                .reader
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            let reader_closed = reader.map_or(Ok(()), |reader| {
-                reader.close().map_err(|(_, error)| sql_error(error))
-            });
+            let close = |slot: &Mutex<Option<Connection>>| {
+                slot.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .map_or(Ok(()), |reader| {
+                        reader.close().map_err(|(_, error)| sql_error(error))
+                    })
+            };
+            let reader_closed = close(&self.connections.reader);
+            let builder_closed = close(&self.connections.snapshot_reader);
             let handle = self
                 .connections
                 .writer
@@ -258,7 +268,7 @@ impl Database {
                     closed.and(lock.release())
                 },
             );
-            reader_closed.and(writer_closed)
+            reader_closed.and(builder_closed).and(writer_closed)
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
@@ -284,6 +294,30 @@ impl Database {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub(crate) async fn snapshot_io<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&mut Connection, &Path) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let connections = self.connections.clone();
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut reader = connections
+                .snapshot_reader
+                .lock()
+                .map_err(|_| io::Error::other("snapshot reader unavailable"))?;
+            let reader = reader
+                .as_mut()
+                .ok_or_else(|| io::Error::other("store closed"))?;
+            read(
+                reader,
+                path.parent()
+                    .ok_or_else(|| io::Error::other("snapshot directory missing"))?,
+            )
+        })
+        .await
+        .map_err(|_| io::Error::other("snapshot reader stopped"))?
     }
 
     pub(crate) async fn health(&self) -> StorageResult<(Option<u64>, u32, u64)> {
@@ -374,7 +408,10 @@ pub(crate) fn quick_check(db: &Connection) -> Result<(), OpenError> {
     }
 }
 
-fn inspect_existing(db: &Connection, options: OpenOptions) -> Result<(u32, Identity), OpenError> {
+fn inspect_existing(
+    db: &Connection,
+    expected: OpenIdentity,
+) -> Result<(u32, StoreMarker), OpenError> {
     let app_id: u32 = pragma(db, "application_id")?;
     let version: u32 = pragma(db, "user_version")?;
     if app_id != APPLICATION_ID {
@@ -414,37 +451,49 @@ fn inspect_existing(db: &Connection, options: OpenOptions) -> Result<(u32, Ident
             supported: RAFT_FORMAT,
         });
     }
-    let identity = read_identity(db)?;
+    let identity = read_identity(db, version)?;
+    let (options, epoch) = match expected {
+        OpenIdentity::InitialEpoch(options) => (options, 1),
+        OpenIdentity::Marker(marker) => (
+            OpenOptions {
+                installation_id: Some(marker.installation_id),
+                node_id: Some(marker.node_id),
+            },
+            marker.epoch,
+        ),
+    };
     check_identity(identity, options)?;
+    if identity.epoch != epoch {
+        return Err(OpenError::ForeignEpoch {
+            expected: epoch,
+            found: identity.epoch,
+        });
+    }
     check_local_state(db, identity)?;
     Ok((version, identity))
 }
 
-fn check_local_state(db: &Connection, identity: Identity) -> Result<(), OpenError> {
+fn check_local_state(db: &Connection, identity: StoreMarker) -> Result<(), OpenError> {
     let rows = Rows::new(
         db,
         #[cfg(test)]
         None,
     );
-    let node_key = RecordKey::Subject(Subject::Object(Object {
-        collection: Collection::Nodes,
-        id: identity.node_id,
-    }));
     let installation = rows
         .get(&RecordKey::Subject(Subject::Installation))
         .map_err(OpenError::Storage)?;
-    let node = rows.get(&node_key).map_err(OpenError::Storage)?;
-    match (installation, node) {
-        (None, None) => Ok(()),
-        (
-            Some(Record::Resource(Resource::Installation(installation))),
-            Some(Record::Resource(Resource::Node(node))),
-        ) if installation.id == identity.installation_id && node.id == identity.node_id => Ok(()),
+    match installation {
+        None => Ok(()),
+        Some(Record::Resource(Resource::Installation(installation)))
+            if installation.id == identity.installation_id =>
+        {
+            Ok(())
+        }
         _ => Err(OpenError::CorruptDatabase),
     }
 }
 
-fn read_identity(db: &Connection) -> Result<Identity, OpenError> {
+fn read_identity(db: &Connection, version: u32) -> Result<StoreMarker, OpenError> {
     let (installation_id, node_id): (Vec<u8>, Vec<u8>) = db
         .query_row(
             "SELECT installation_id, node_id FROM identity WHERE singleton = 1",
@@ -452,14 +501,26 @@ fn read_identity(db: &Connection) -> Result<Identity, OpenError> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| OpenError::InvalidSchema)?;
-    Ok(Identity {
+    Ok(StoreMarker {
         installation_id: Uuid::from_slice(&installation_id)
             .map_err(|_| OpenError::InvalidSchema)?,
         node_id: Uuid::from_slice(&node_id).map_err(|_| OpenError::InvalidSchema)?,
+        epoch: if version < 3 {
+            1
+        } else {
+            let epoch = db
+                .query_row(
+                    "SELECT epoch FROM identity WHERE singleton = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(open_sql)?;
+            u64::try_from(epoch).map_err(|_| OpenError::InvalidSchema)?
+        },
     })
 }
 
-fn check_identity(identity: Identity, options: OpenOptions) -> Result<(), OpenError> {
+fn check_identity(identity: StoreMarker, options: OpenOptions) -> Result<(), OpenError> {
     if let Some(expected) = options.node_id.filter(|id| *id != identity.node_id) {
         return Err(OpenError::ForeignNode {
             expected,
@@ -478,7 +539,7 @@ fn check_identity(identity: Identity, options: OpenOptions) -> Result<(), OpenEr
     Ok(())
 }
 
-fn migrate(db: &mut Connection, version: u32, identity: Identity) -> Result<(), OpenError> {
+fn migrate(db: &mut Connection, version: u32, identity: StoreMarker) -> Result<(), OpenError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
@@ -505,6 +566,15 @@ fn migrate(db: &mut Connection, version: u32, identity: Identity) -> Result<(), 
                 .map_err(open_sql)?;
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
+            }
+            3 => {
+                tx.execute_batch(include_str!("schema_v3.sql"))
+                    .map_err(open_sql)?;
+                tx.execute(
+                    "UPDATE identity SET epoch = ?1",
+                    [sql_index(identity.epoch).map_err(OpenError::Storage)?],
+                )
+                .map_err(open_sql)?;
             }
             _ => return Err(OpenError::InvalidSchema),
         }

@@ -462,10 +462,17 @@ pub(crate) enum Point {
     AfterAppend,
     MidApply,
     AfterApply,
+    SnapshotBuild,
+    SnapshotPublish,
+    SnapshotInstall,
+    SnapshotInstallStart,
+    SnapshotPurge,
 }
 
+#[derive(Clone)]
 pub(crate) enum Fault {
     Park(Point),
+    SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
     ScanWal {
         directory: PathBuf,
         needles: Vec<String>,
@@ -473,6 +480,24 @@ pub(crate) enum Fault {
 }
 
 impl Fault {
+    pub(crate) fn snapshot(&self, point: Point) -> std::io::Result<()> {
+        if let Self::SnapshotError(target, remaining) = self {
+            if *target == point
+                && remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_err()
+            {
+                return Err(std::io::Error::other("snapshot test interruption"));
+            }
+        }
+        self.reach(point);
+        Ok(())
+    }
+
     pub(crate) fn reach(&self, point: Point) {
         match self {
             Self::Park(target) if *target == point => {
@@ -875,9 +900,15 @@ impl Drop for ChildGuard {
 }
 
 fn kill_child(path: &Path, case: &str) -> u64 {
+    let snapshot_case = case.starts_with("snapshot_");
+    let child_test = if snapshot_case {
+        "tests::snapshot_crash_child"
+    } else {
+        "tests::crash_child"
+    };
     let mut child = ChildGuard(
         Process::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::crash_child", "--nocapture"])
+            .args(["--exact", child_test, "--nocapture"])
             .env("CANAVERAL_CRASH_DB", path)
             .env("CANAVERAL_CRASH_POINT", case)
             .stdout(Stdio::piped())
@@ -911,7 +942,7 @@ fn kill_child(path: &Path, case: &str) -> u64 {
             break;
         }
         if message == "PARKED" {
-            assert_eq!(acked, FIRST_ACKS);
+            assert_eq!(acked, if snapshot_case { 0 } else { FIRST_ACKS });
             break;
         }
     }
@@ -1096,4 +1127,788 @@ async fn measure_quick_check() {
         start.elapsed().as_secs_f64() * 1_000.0,
         fs::metadata(&path).unwrap().len(),
     );
+}
+
+#[tokio::test]
+async fn empty_member_startup_and_identity() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let id = StoreMarker {
+        installation_id: Uuid::new_v4(),
+        node_id: Uuid::new_v4(),
+        epoch: 7,
+    };
+    fs::write(dir.path().join("unrelated"), b"occupied").unwrap();
+    assert_eq!(
+        SqliteStore::create(&path, OpenOptions::default())
+            .await
+            .err(),
+        Some(OpenError::NonEmptyDirectory)
+    );
+    assert_eq!(
+        SqliteStore::create_empty_member(&path, id).await.err(),
+        Some(OpenError::NonEmptyDirectory)
+    );
+    fs::remove_file(dir.path().join("unrelated")).unwrap();
+    let mut store = SqliteStore::create_empty_member(&path, id).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(store.marker(), id);
+        assert!(store.health().await.unwrap().raft_running);
+        assert_eq!(store.health().await.unwrap().last_applied, None);
+        assert!(!store.raft.is_initialized().await.unwrap());
+        store.database.run(|handle| {
+            let count: i64 = handle.connection.query_row(
+                "SELECT (SELECT count(*) FROM raft_log) + (SELECT count(*) FROM raft_state) + (SELECT count(*) FROM records)",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(count, 0);
+            Ok(())
+        }).await.unwrap();
+        store.shutdown().await.unwrap();
+        store = SqliteStore::open(&path, id).await.unwrap();
+    }
+    store.shutdown().await.unwrap();
+
+    let wrong = StoreMarker { epoch: 8, ..id };
+    assert_eq!(
+        SqliteStore::open(&path, wrong).await.err(),
+        Some(OpenError::ForeignEpoch {
+            expected: 8,
+            found: 7
+        })
+    );
+    let wrong = StoreMarker {
+        node_id: Uuid::new_v4(),
+        ..id
+    };
+    assert_eq!(
+        SqliteStore::open(&path, wrong).await.err(),
+        Some(OpenError::ForeignNode {
+            expected: wrong.node_id,
+            found: id.node_id
+        })
+    );
+    assert_eq!(
+        SqliteStore::create_empty_member(&path, id).await.err(),
+        Some(OpenError::DatabaseExists)
+    );
+    assert_eq!(
+        SqliteStore::create(&path, OpenOptions::default())
+            .await
+            .err(),
+        Some(OpenError::DatabaseExists)
+    );
+}
+
+fn copy_snapshot(file: &mut fs::File) -> fs::File {
+    use std::io::Seek;
+    file.rewind().unwrap();
+    let mut copy = tempfile::tempfile().unwrap();
+    std::io::copy(file, &mut copy).unwrap();
+    copy.rewind().unwrap();
+    copy
+}
+
+fn assert_same_snapshot(left: &mut fs::File, right: &mut fs::File) {
+    use std::io::{Read, Seek};
+    left.rewind().unwrap();
+    right.rewind().unwrap();
+    let length = left.metadata().unwrap().len();
+    assert_eq!(length, right.metadata().unwrap().len());
+    let mut a = [0; 65536];
+    let mut b = [0; 65536];
+    let mut remaining = length;
+    while remaining != 0 {
+        let n = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..n]).unwrap();
+        right.read_exact(&mut b[..n]).unwrap();
+        assert!(a[..n] == b[..n], "snapshot bytes differ");
+        remaining -= n as u64;
+    }
+}
+
+#[tokio::test]
+async fn snapshots_round_trip_conformance() {
+    let directory = tempdir().unwrap();
+    let id = Uuid::from_u128(1);
+    let source = SqliteStore::create(
+        directory.path().join("store.db"),
+        StartupOptions {
+            identity: OpenOptions {
+                installation_id: Some(id),
+                node_id: Some(id),
+            },
+            compaction: CompactionOptions {
+                entries: Some(1_024),
+                bytes: None,
+                retained_entries: 16,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    store_conformance_at(&source, AT).await;
+    await_purge(&source, None).await;
+    assert_watch_retention(&source).await;
+    let receiver_dir = tempdir().unwrap();
+    let marker = StoreMarker {
+        node_id: Uuid::new_v4(),
+        ..source.marker()
+    };
+    source
+        .raft
+        .add_learner(
+            marker.node_id,
+            crate::raft::Member::new(marker.node_id),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut snapshot = snapshot::build(&source.database).await.unwrap();
+    let receiver = SqliteStore::create_empty_member(receiver_dir.path().join("store.db"), marker)
+        .await
+        .unwrap();
+    snapshot::install(
+        &receiver.database,
+        snapshot.meta.clone(),
+        copy_snapshot(&mut snapshot.snapshot),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receiver.marker(), marker);
+    assert_eq!(
+        receiver.health().await.unwrap().last_applied,
+        source.health().await.unwrap().last_applied
+    );
+    receiver
+        .database
+        .run(|handle| {
+            let vote: i64 = handle
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM raft_state WHERE key = 'vote'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(vote, 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut rebuilt = snapshot::build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut snapshot.snapshot, &mut rebuilt.snapshot);
+    {
+        use std::io::{Read, Seek};
+        let length = snapshot.snapshot.metadata().unwrap().len();
+        assert!(length > 65_536);
+        for boundary in (65_536..length).step_by(65_536) {
+            snapshot.snapshot.rewind().unwrap();
+            let mut prefix = tempfile::tempfile().unwrap();
+            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            assert!(
+                snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    receiver.shutdown().await.unwrap();
+    let reopened = SqliteStore::open(receiver_dir.path().join("store.db"), marker)
+        .await
+        .unwrap();
+    assert!(reopened
+        .raft
+        .with_raft_state(move |state| {
+            state
+                .membership_state
+                .committed()
+                .membership()
+                .non_write_voter_ids()
+                .any(|id| id == marker.node_id)
+        })
+        .await
+        .unwrap());
+    let mut stored = snapshot::current(&reopened.database)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_same_snapshot(&mut snapshot.snapshot, &mut stored.snapshot);
+    reopened.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+async fn assert_watch_retention(store: &SqliteStore) {
+    let (account, at, floor) = store
+        .database
+        .run(|handle| {
+            let db = &handle.connection;
+            let rows = Rows::new(db, None);
+            let Some(Record::Maintenance(maintenance)) = rows.get(&RecordKey::Maintenance)? else {
+                panic!("maintenance record missing");
+            };
+            let mut statement = db.prepare("SELECT data FROM records").unwrap();
+            let mut records = statement.query([]).unwrap();
+            while let Some(row) = records.next().unwrap() {
+                let record = database::decode::<Record>(&row.get::<_, Vec<u8>>(0).unwrap())?;
+                if let Record::Resource(Resource::Account(account)) = record {
+                    if account.operator {
+                        return Ok((account, maintenance.at, rows.change_bounds()?.0));
+                    }
+                }
+            }
+            panic!("operator account missing");
+        })
+        .await
+        .unwrap();
+    let session = verifier(CredentialKind::Session);
+    let Command::V1(mut sign_in) = command(
+        Actor::Internal,
+        9_000,
+        None,
+        Mutation::SignIn {
+            account_id: account.id,
+            checked_version: account.version,
+            session_id: Uuid::from_u128(9_000),
+            verifier: session,
+            expires_at: at + 100,
+        },
+    );
+    sign_in.at = at;
+    assert!(matches!(
+        store.propose(Command::V1(sign_in)).await,
+        Ok(Outcome::V1(Applied::Session(_)))
+    ));
+    let actor = Actor::Session(session);
+    let watch = canaveral_domain::WatchScope::Installation;
+    let point = store
+        .read(Query {
+            actor,
+            at,
+            kind: QueryKind::WatchCheckpoint(watch),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let View::WatchCheckpoint(grant) = point.value else {
+        panic!("watch checkpoint missing");
+    };
+    let scope = Scope {
+        actor,
+        at,
+        watch,
+        grant,
+        limit: 1,
+    };
+    assert!(floor > Cursor(0));
+    assert_eq!(
+        store.changes(scope, Cursor(0)).await,
+        Ok(Err(ErrorCode::CursorExpired))
+    );
+    assert_eq!(
+        store.changes(scope, floor).await.unwrap().unwrap().records[0].cursor,
+        Cursor(floor.0 + 1)
+    );
+}
+
+#[tokio::test]
+async fn rejects_invalid_snapshots_without_replacing_state() {
+    use std::io::{Seek, SeekFrom};
+    let dir = tempdir().unwrap();
+    let source = create(&dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut initial = snapshot::build(&source.database).await.unwrap();
+    source.propose(edit(1)).await.unwrap();
+    let before = read_installation(&source).await;
+
+    let old = copy_snapshot(&mut initial.snapshot);
+    assert!(
+        snapshot::install(&source.database, initial.meta.clone(), old)
+            .await
+            .is_err()
+    );
+    let mut fresh = snapshot::build(&source.database).await.unwrap();
+    let truncated = copy_snapshot(&mut fresh.snapshot);
+    truncated
+        .set_len(truncated.metadata().unwrap().len() - 1)
+        .unwrap();
+    let mut corrupt = copy_snapshot(&mut fresh.snapshot);
+    corrupt.seek(SeekFrom::End(-1)).unwrap();
+    use std::io::Read;
+    let mut last = [0];
+    corrupt.read_exact(&mut last).unwrap();
+    corrupt.seek(SeekFrom::End(-1)).unwrap();
+    corrupt.write_all(&[last[0] ^ 1]).unwrap();
+    let oversized = tempfile::tempfile().unwrap();
+    oversized.set_len(snapshot::MAX_BYTES + 1).unwrap();
+    for file in [truncated, corrupt, oversized] {
+        assert!(
+            snapshot::install(&source.database, fresh.meta.clone(), file)
+                .await
+                .is_err()
+        );
+        assert_eq!(read_installation(&source).await, before);
+    }
+    for marker in [
+        StoreMarker {
+            epoch: 2,
+            ..source.marker()
+        },
+        StoreMarker {
+            installation_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    ] {
+        let target = tempdir().unwrap();
+        let receiver = SqliteStore::create_empty_member(target.path().join("store.db"), marker)
+            .await
+            .unwrap();
+        assert!(snapshot::install(
+            &receiver.database,
+            fresh.meta.clone(),
+            copy_snapshot(&mut fresh.snapshot)
+        )
+        .await
+        .is_err());
+        assert_eq!(receiver.health().await.unwrap().last_applied, None);
+        assert!(snapshot::current(&receiver.database)
+            .await
+            .unwrap()
+            .is_none());
+        receiver.shutdown().await.unwrap();
+    }
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase_zero_layout_can_snapshot_and_restore() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = create(&path).await;
+    bootstrap(&store).await;
+    let marker = store.marker();
+    store.shutdown().await.unwrap();
+
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("ALTER TABLE identity DROP COLUMN epoch; DROP TABLE snapshot_chunks; PRAGMA user_version=2;").unwrap();
+    drop(old);
+    let migrated = SqliteStore::open(&path, marker).await.unwrap();
+    let built = snapshot::build(&migrated.database).await.unwrap();
+    let target_dir = tempdir().unwrap();
+    let restored = SqliteStore::create_empty_member(
+        target_dir.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..marker
+        },
+    )
+    .await
+    .unwrap();
+    snapshot::install(&restored.database, built.meta, built.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.health().await.unwrap().last_applied,
+        migrated.health().await.unwrap().last_applied
+    );
+    restored.shutdown().await.unwrap();
+    migrated.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_install_interruptions_leave_old_state() {
+    let source_dir = tempdir().unwrap();
+    let source = create(&source_dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut before = snapshot::build(&source.database).await.unwrap();
+    source.propose(edit(1)).await.unwrap();
+    let mut after = snapshot::build(&source.database).await.unwrap();
+    let receiver_dir = tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        receiver_dir.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+    snapshot::install(
+        &receiver.database,
+        before.meta.clone(),
+        copy_snapshot(&mut before.snapshot),
+    )
+    .await
+    .unwrap();
+    let expected = receiver.health().await.unwrap().last_applied;
+    let rows = source
+        .database
+        .run(|handle| {
+            let count = handle
+                .connection
+                .query_row(
+                    "SELECT (SELECT count(*) FROM records) + (SELECT count(*) FROM changes)",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+                .unwrap();
+            Ok(count as usize)
+        })
+        .await
+        .unwrap();
+    let faults = [
+        (Point::SnapshotInstallStart, 0),
+        (Point::SnapshotPublish, 0),
+    ]
+    .into_iter()
+    .chain((0..rows).map(|row| (Point::SnapshotInstall, row)));
+    for (point, skip) in faults {
+        receiver
+            .database
+            .run(move |handle| {
+                handle.fault = Some(Fault::SnapshotError(point, Arc::new(skip.into())));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = snapshot::install(
+            &receiver.database,
+            after.meta.clone(),
+            copy_snapshot(&mut after.snapshot),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "snapshot test interruption");
+        assert_eq!(receiver.health().await.unwrap().last_applied, expected);
+        let mut current = snapshot::current(&receiver.database)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_same_snapshot(&mut before.snapshot, &mut current.snapshot);
+        receiver
+            .database
+            .run(|handle| {
+                assert_durable_prefix(&handle.connection, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    source.shutdown().await.unwrap();
+    receiver.shutdown().await.unwrap();
+}
+
+async fn purged(store: &SqliteStore) -> Option<crate::raft::LogId> {
+    store
+        .database
+        .run(|handle| database::raft_state(&handle.connection, crate::raft::PURGED))
+        .await
+        .unwrap()
+}
+
+async fn await_purge(store: &SqliteStore, beyond: Option<crate::raft::LogId>) {
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while purged(store).await <= beyond {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn compaction_restarts_and_receipts_survive_restore() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let policy = CompactionOptions {
+        entries: Some(5),
+        bytes: None,
+        retained_entries: 2,
+    };
+    let store = SqliteStore::create(
+        &path,
+        StartupOptions {
+            identity: OpenOptions::default(),
+            compaction: policy,
+        },
+    )
+    .await
+    .unwrap();
+    bootstrap(&store).await;
+    let first = store.propose(edit(1)).await.unwrap();
+    let mut previous = purged(&store).await;
+    for group in 0..3 {
+        for seq in 2 + group * 6..8 + group * 6 {
+            assert_eq!(
+                installed(store.propose(edit(seq)).await.unwrap()).version,
+                seq + 1
+            );
+        }
+        await_purge(&store, previous).await;
+        previous = purged(&store).await;
+    }
+    store.shutdown().await.unwrap();
+
+    let store = open(&path).await;
+    assert!(purged(&store).await >= previous);
+    assert_eq!(
+        installed(store.propose(edit(20)).await.unwrap()).version,
+        21
+    );
+    assert_eq!(store.propose(edit(1)).await.unwrap(), first);
+    let image = snapshot::build(&store.database).await.unwrap();
+    let marker = store.marker();
+    let vote = store
+        .database
+        .run(|handle| {
+            database::raft_state::<openraft::type_config::alias::VoteOf<crate::raft::Types>>(
+                &handle.connection,
+                "vote",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    // A replacement in this fixture uses the same identity only after the
+    // old node is offline. The protocol RPC supplies the source leader vote.
+    let other = tempdir().unwrap();
+    let other_path = other.path().join("store.db");
+    let receiver = SqliteStore::create_empty_member(&other_path, marker)
+        .await
+        .unwrap();
+    receiver
+        .raft
+        .install_full_snapshot(vote, image)
+        .await
+        .unwrap();
+    receiver.shutdown().await.unwrap();
+    let restored = SqliteStore::open(&other_path, marker).await.unwrap();
+    assert_eq!(restored.propose(edit(1)).await.unwrap(), first);
+    assert_eq!(
+        installed(restored.propose(edit(21)).await.unwrap()).version,
+        22
+    );
+    restored.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn byte_trigger_compacts_before_entry_limit() {
+    let dir = tempdir().unwrap();
+    let store = SqliteStore::create(
+        dir.path().join("store.db"),
+        StartupOptions {
+            identity: OpenOptions::default(),
+            compaction: CompactionOptions {
+                entries: None,
+                bytes: Some(1_000),
+                retained_entries: 0,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    bootstrap(&store).await;
+    store.propose(edit(1)).await.unwrap();
+    await_purge(&store, None).await;
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_crash_child() {
+    let Some(path) = std::env::var_os("CANAVERAL_CRASH_DB") else {
+        return;
+    };
+    let store = SqliteStore::open(
+        Path::new(&path),
+        StartupOptions {
+            identity: OpenIdentity::InitialEpoch(OpenOptions::default()),
+            compaction: CompactionOptions {
+                entries: None,
+                bytes: None,
+                retained_entries: 0,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let point = match std::env::var("CANAVERAL_CRASH_POINT").unwrap().as_str() {
+        "snapshot_build" => Point::SnapshotBuild,
+        "snapshot_publish" => Point::SnapshotPublish,
+        "snapshot_purge" => Point::SnapshotPurge,
+        _ => panic!("unknown snapshot crash point"),
+    };
+    store
+        .database
+        .run(move |handle| {
+            handle.fault = Some(Fault::Park(point));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.raft.trigger().snapshot().await.unwrap();
+    std::future::pending::<()>().await;
+}
+
+#[tokio::test]
+async fn kill_during_snapshot_publication_and_purge() {
+    for case in ["snapshot_build", "snapshot_publish", "snapshot_purge"] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = create(&path).await;
+        bootstrap(&store).await;
+        let first = store.propose(edit(1)).await.unwrap();
+        store.shutdown().await.unwrap();
+        assert_eq!(kill_child(&path, case), 0);
+        let reopened = open(&path).await;
+        assert!(purged(&reopened).await.is_none());
+        let published = snapshot::current(&reopened.database).await.unwrap();
+        assert_eq!(published.is_some(), case == "snapshot_purge");
+        assert_eq!(reopened.propose(edit(1)).await.unwrap(), first);
+        assert_eq!(
+            installed(reopened.propose(edit(2)).await.unwrap()).version,
+            3
+        );
+        reopened.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "local phase 1 snapshot and compaction measurement"]
+async fn measure_snapshot_storage() {
+    use canaveral_domain::{Collection, Object, Organisation, OrganisationState, Transaction};
+    let policy = CompactionOptions {
+        entries: None,
+        bytes: None,
+        retained_entries: 8,
+    };
+    for count in [10_000_u64, 100_000] {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store = SqliteStore::create(
+            &db_path,
+            StartupOptions {
+                identity: OpenOptions::default(),
+                compaction: policy,
+            },
+        )
+        .await
+        .unwrap();
+        bootstrap(&store).await;
+        store
+            .database
+            .run(move |handle| {
+                let tx = handle.connection.transaction().unwrap();
+                let mut rows = Rows::new(&tx, None);
+                for seq in 1..=count {
+                    let id = Uuid::from_u128(seq.into());
+                    rows.put(
+                        RecordKey::Subject(Subject::Object(Object {
+                            collection: Collection::Organisations,
+                            id,
+                        })),
+                        Record::Resource(Resource::Organisation(Organisation {
+                            id,
+                            name: format!("Fixture organisation {seq}"),
+                            state: OrganisationState::Active,
+                            created_at: AT,
+                            member_count: 0,
+                            project_count: 0,
+                            version: 1,
+                        })),
+                    )?;
+                }
+                tx.commit().unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let View::Resource(Resource::Node(node)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: AT,
+                kind: QueryKind::LocalNode,
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+        else {
+            panic!("missing local node");
+        };
+        let report = |seq| {
+            command(
+                Actor::Internal,
+                seq,
+                None,
+                Mutation::ReportInventory {
+                    node_id: node.id,
+                    inventory: NodeInventory {
+                        reported_at: AT + seq,
+                        ..node.inventory.clone()
+                    },
+                },
+            )
+        };
+        let db = store.database.clone();
+        let start = Instant::now();
+        let build = tokio::spawn(async move {
+            let snap = snapshot::build(&db).await.unwrap();
+            (snap, start.elapsed())
+        });
+        let mut writes = Vec::new();
+        let mut seq = 1;
+        while !build.is_finished() {
+            let write_start = Instant::now();
+            let result = store.propose(report(seq)).await.unwrap();
+            assert!(matches!(
+                result,
+                Outcome::V1(Applied::Resource(Resource::Node(_)))
+            ));
+            writes.push(write_start.elapsed());
+            seq += 1;
+        }
+        let (image, build_time) = build.await.unwrap();
+        let size = image.snapshot.metadata().unwrap().len();
+        let receiver_dir = tempdir().unwrap();
+        let receiver = SqliteStore::create_empty_member(
+            receiver_dir.path().join("store.db"),
+            StoreMarker {
+                node_id: Uuid::new_v4(),
+                ..store.marker()
+            },
+        )
+        .await
+        .unwrap();
+        let start = Instant::now();
+        snapshot::install(&receiver.database, image.meta, image.snapshot)
+            .await
+            .unwrap();
+        let install = start.elapsed();
+        receiver.shutdown().await.unwrap();
+
+        // Observe two successive compacted generations at the same live size.
+        let mut prior = purged(&store).await;
+        let mut sizes = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..128 {
+                store.propose(report(seq)).await.unwrap();
+                seq += 1;
+            }
+            store.raft.trigger().snapshot().await.unwrap();
+            await_purge(&store, prior).await;
+            prior = purged(&store).await;
+            let db = fs::metadata(&db_path).unwrap().len();
+            let wal = fs::metadata(dir.path().join("store.db-wal")).map_or(0, |info| info.len());
+            sizes.push((db, wal));
+        }
+        writes.sort_unstable();
+        println!(
+            "{count} synthetic organisations plus bootstrap: snapshot {size} bytes, build {:.2}ms, install {:.2}ms; concurrent n={}, p50 {:.2}ms, max {:.2}ms; two compacted (database, WAL) lengths {sizes:?}",
+            build_time.as_secs_f64() * 1_000.0, install.as_secs_f64() * 1_000.0, writes.len(),
+            writes[writes.len() / 2].as_secs_f64() * 1_000.0, writes.last().unwrap().as_secs_f64() * 1_000.0,
+        );
+        store.shutdown().await.unwrap();
+    }
 }

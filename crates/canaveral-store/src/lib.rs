@@ -4,6 +4,7 @@
 mod database;
 mod raft;
 mod records;
+mod snapshot;
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +20,7 @@ use uuid::Uuid;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// IDs to assign to a fresh database and require on reopen. Absent IDs are
-/// generated on first open and read from SQLite on subsequent opens.
+/// generated on creation and read from SQLite on subsequent opens.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenOptions {
     pub installation_id: Option<Uuid>,
@@ -30,6 +31,86 @@ pub struct OpenOptions {
 pub struct Identity {
     pub installation_id: Uuid,
     pub node_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoreMarker {
+    pub installation_id: Uuid,
+    pub node_id: Uuid,
+    #[serde(default = "initial_epoch")]
+    pub epoch: u64,
+}
+
+const fn initial_epoch() -> u64 {
+    1
+}
+
+/// Identity expected when reopening a store. Phase 0 callers can pass
+/// `OpenOptions` and check against the initial epoch.
+#[derive(Clone, Copy, Debug)]
+pub enum OpenIdentity {
+    InitialEpoch(OpenOptions),
+    Marker(StoreMarker),
+}
+
+impl From<OpenOptions> for OpenIdentity {
+    fn from(options: OpenOptions) -> Self {
+        Self::InitialEpoch(options)
+    }
+}
+
+impl From<StoreMarker> for OpenIdentity {
+    fn from(identity: StoreMarker) -> Self {
+        Self::Marker(identity)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CompactionOptions {
+    /// Applied entries since the last snapshot. `None` turns off this trigger.
+    pub entries: Option<u64>,
+    /// Encoded applied log bytes since the last snapshot. `None` turns off this trigger.
+    pub bytes: Option<u64>,
+    /// Keep this many entries already covered by a snapshot available for catch-up.
+    pub retained_entries: u64,
+}
+
+impl Default for CompactionOptions {
+    fn default() -> Self {
+        Self {
+            entries: Some(16_384),
+            bytes: Some(64 * 1024 * 1024),
+            retained_entries: 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StartupOptions<T> {
+    pub identity: T,
+    pub compaction: CompactionOptions,
+}
+
+impl<T> From<T> for StartupOptions<T> {
+    fn from(identity: T) -> Self {
+        Self {
+            identity,
+            compaction: CompactionOptions::default(),
+        }
+    }
+}
+
+impl From<OpenOptions> for StartupOptions<OpenIdentity> {
+    fn from(identity: OpenOptions) -> Self {
+        OpenIdentity::from(identity).into()
+    }
+}
+
+impl From<StoreMarker> for StartupOptions<OpenIdentity> {
+    fn from(identity: StoreMarker) -> Self {
+        OpenIdentity::from(identity).into()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,12 +127,14 @@ pub struct StoreHealth {
 pub enum OpenError {
     InUse,
     DatabaseExists,
+    NonEmptyDirectory,
     MissingDatabase,
     EmptyDatabase,
     ForeignDatabase,
     CorruptDatabase,
     ForeignNode { expected: Uuid, found: Uuid },
     ForeignInstallation { expected: Uuid, found: Uuid },
+    ForeignEpoch { expected: u64, found: u64 },
     NewerSchema { found: u32, supported: u32 },
     UnsupportedRaftFormat { found: u32, supported: u32 },
     InvalidSchema,
@@ -64,6 +147,7 @@ impl fmt::Display for OpenError {
         match self {
             Self::InUse => f.write_str("store is already open"),
             Self::DatabaseExists => f.write_str("store database already exists"),
+            Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
             Self::MissingDatabase => f.write_str("existing store database is missing"),
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
@@ -76,6 +160,9 @@ impl fmt::Display for OpenError {
                     f,
                     "store belongs to installation {found}, expected {expected}"
                 )
+            }
+            Self::ForeignEpoch { expected, found } => {
+                write!(f, "store belongs to epoch {found}, expected {expected}")
             }
             Self::NewerSchema { found, supported } => {
                 write!(
@@ -91,7 +178,7 @@ impl fmt::Display for OpenError {
                 )
             }
             Self::Storage(error) => write!(f, "could not open store: {error:?}"),
-            Self::RaftStartup => f.write_str("single-voter Raft did not become ready"),
+            Self::RaftStartup => f.write_str("Raft store could not start"),
         }
     }
 }
@@ -101,64 +188,115 @@ impl std::error::Error for OpenError {}
 /// Durable implementation of the phase 0 domain store. Share it through an
 /// `Arc` when needed, and drain callers before shutting it down.
 pub struct SqliteStore {
+    compaction: Option<raft::SizeMonitor>,
     raft: raft::Node,
     database: Database,
-    identity: Identity,
+    marker: StoreMarker,
 }
 
 impl SqliteStore {
     /// Create a new database. Its parent directory must already exist.
     /// Call from a Tokio runtime with time enabled.
-    pub async fn create(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, OpenError> {
-        Self::start(path.as_ref(), options, OpenMode::Create).await
+    pub async fn create(
+        path: impl AsRef<Path>,
+        options: impl Into<StartupOptions<OpenOptions>>,
+    ) -> Result<Self, OpenError> {
+        let StartupOptions {
+            identity: options,
+            compaction,
+        } = options.into();
+        let identity = StoreMarker {
+            installation_id: options.installation_id.unwrap_or_else(Uuid::new_v4),
+            node_id: options.node_id.unwrap_or_else(Uuid::new_v4),
+            epoch: initial_epoch(),
+        };
+        Self::start(path.as_ref(), OpenMode::Bootstrap(identity), compaction).await
     }
 
     /// Open an existing database. Missing and empty files are refused.
-    pub async fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self, OpenError> {
-        Self::start(path.as_ref(), options, OpenMode::Existing).await
+    pub async fn open(
+        path: impl AsRef<Path>,
+        options: impl Into<StartupOptions<OpenIdentity>>,
+    ) -> Result<Self, OpenError> {
+        let options = options.into();
+        Self::start(
+            path.as_ref(),
+            OpenMode::Existing(options.identity),
+            options.compaction,
+        )
+        .await
     }
 
-    async fn start(path: &Path, options: OpenOptions, mode: OpenMode) -> Result<Self, OpenError> {
+    /// Create a member with no Raft log or domain state, ready for replication.
+    pub async fn create_empty_member(
+        path: impl AsRef<Path>,
+        options: impl Into<StartupOptions<StoreMarker>>,
+    ) -> Result<Self, OpenError> {
+        let options = options.into();
+        Self::start(
+            path.as_ref(),
+            OpenMode::EmptyMember(options.identity),
+            options.compaction,
+        )
+        .await
+    }
+
+    async fn start(
+        path: &Path,
+        mode: OpenMode,
+        compaction: CompactionOptions,
+    ) -> Result<Self, OpenError> {
+        let config = raft::config(compaction)
+            .validate()
+            .map_err(|_| OpenError::RaftStartup)?;
         let path = path.to_owned();
-        let database = tokio::task::spawn_blocking(move || Database::open(path, options, mode))
+        let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
             .await
             .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
-        let identity = database.identity();
+        let marker = database.marker();
         let backend = raft::Backend(database.clone());
         let raft = raft::Node::new(
-            identity.node_id,
-            Arc::new(raft::config()),
+            marker.node_id,
+            Arc::new(config),
             raft::NoNetwork,
             backend.clone(),
             backend,
         )
         .await
         .map_err(|_| OpenError::RaftStartup)?;
-        let store = Self {
+        let mut store = Self {
+            compaction: None,
             raft,
             database,
-            identity,
+            marker,
         };
         if !matches!(
-            tokio::time::timeout(STARTUP_TIMEOUT, store.ready()).await,
+            tokio::time::timeout(STARTUP_TIMEOUT, store.ready(mode)).await,
             Ok(Ok(()))
         ) {
             let _ = store.shutdown().await;
             return Err(OpenError::RaftStartup);
         }
+        store.compaction = compaction
+            .bytes
+            .map(|bytes| raft::SizeMonitor::start(&store.raft, &store.database, bytes));
         Ok(store)
     }
 
-    async fn ready(&self) -> Result<(), OpenError> {
-        let startup_error = |_| OpenError::RaftStartup;
-        if !self.raft.is_initialized().await.map_err(startup_error)? {
-            raft::initialize(&self.raft, self.identity.node_id)
+    async fn ready(&self, mode: OpenMode) -> Result<(), OpenError> {
+        if matches!(mode, OpenMode::Bootstrap(_)) {
+            raft::initialize(&self.raft, self.marker.node_id)
                 .await
                 .map_err(|_| OpenError::RaftStartup)?;
         }
+        if !matches!(mode, OpenMode::Bootstrap(_))
+            && !raft::is_only_voter(&self.raft, self.marker.node_id).await?
+        {
+            return Ok(());
+        }
         self.raft
             .wait(None)
-            .current_leader(self.identity.node_id, "single voter ready")
+            .current_leader(self.marker.node_id, "single voter ready")
             .await
             .map_err(|_| OpenError::RaftStartup)?;
         self.raft
@@ -169,7 +307,14 @@ impl SqliteStore {
     }
 
     pub fn identity(&self) -> Identity {
-        self.identity
+        Identity {
+            installation_id: self.marker.installation_id,
+            node_id: self.marker.node_id,
+        }
+    }
+
+    pub fn marker(&self) -> StoreMarker {
+        self.marker
     }
 
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
@@ -184,7 +329,8 @@ impl SqliteStore {
     }
 
     /// Stop Raft, then close SQLite and release ownership of the file.
-    pub async fn shutdown(self) -> StorageResult<()> {
+    pub async fn shutdown(mut self) -> StorageResult<()> {
+        drop(self.compaction.take());
         let result = self.raft.try_shutdown().await;
         self.database.close().await?;
         result.map_err(|_| StoreError::Unavailable)
@@ -201,7 +347,7 @@ impl SqliteStore {
 
 impl Store for SqliteStore {
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        if !matches_identity(&command, self.identity) {
+        if !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         self.raft

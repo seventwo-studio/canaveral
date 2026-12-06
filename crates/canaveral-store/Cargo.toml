@@ -12,10 +12,10 @@ openraft = { version = "=0.10.2", default-features = false, features = ["serde",
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 canaveral-domain = { path = "../canaveral-domain", features = ["testing"] }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
