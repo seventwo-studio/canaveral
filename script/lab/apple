@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Run in the operator's approved macOS login session.
+set +x
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY' \
+    'Runs an unprivileged Apple VM rehearsal. Set CNV_APPLE_SIGN_IDENTITY in the calling session.' \
+    'Optionally set CNV_APPLE_SIGN_KEYCHAIN to the operator-selected keychain.'
+}
+fail() { printf 'apple lab: %s\n' "$*" >&2; exit 1; }
+
+if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
+if [[ $# != 3 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+identity=${CNV_APPLE_SIGN_IDENTITY:-}
+unset CNV_APPLE_SIGN_IDENTITY
+[[ -n $identity ]] || fail 'CNV_APPLE_SIGN_IDENTITY is required for development signing'
+[[ $identity != - && $identity != adhoc ]] || fail 'a development signing identity is required'
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 && $(id -u) != 0 ]] \
+  || fail 'run as a non-root user on an Apple silicon Mac'
+
+source_tree=$(cd "$1" && pwd -P)
+ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
+[[ -d $3 && ! -L $3 ]] || fail 'create a private evidence directory outside the repository'
+evidence=$(cd "$3" && pwd -P)
+if git -C "$evidence" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  fail 'evidence directory must be outside any Git worktree'
+fi
+[[ -z $(find "$evidence" -mindepth 1 -maxdepth 1 -print -quit) ]] || fail 'evidence directory must be empty'
+
+umask 077
+ulimit -c 0
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+preflight() {
+  date -u '+%FT%TZ'
+  memory_pressure -Q
+  uptime
+  df -h /
+  printf '%s\n' 'Budget: 6 GiB build, about 640 MiB downloads, up to 7 GiB for raw image and clone.'
+  printf 'Source commit: %s\n' "$ref"
+}
+check_capacity() {
+  local available pressure
+  available=$(df -Pk / | awk 'NR == 2 { print $4 }')
+  [[ $available =~ ^[0-9]+$ && $available -ge $((40 * 1024 * 1024)) ]] || fail 'need 40 GiB free'
+  pressure=$(sysctl -n kern.memorystatus_vm_pressure_level)
+  [[ $pressure == 1 ]] || fail 'macOS memory pressure is not normal'
+}
+preflight | tee "$evidence/preflight.log"
+check_capacity
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/cnv-apple-build.XXXXXXXX")
+state=''
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+cleanup() {
+  if [[ -n $state ]]; then
+    if [[ -n $(find "$state" \( -type s -o -type p -o -name disk.raw \) -print -quit) ]]; then
+      printf 'Runtime cleanup could not be confirmed. Runtime state retained in %s\n' "$state" | tee -a "$evidence/cleanup.log" >&2
+    else
+      rm -rf -- "$state"
+      printf '%s\n' 'Removed private runtime directory.' >> "$evidence/cleanup.log"
+    fi
+  fi
+  rm -rf -- "$work"
+  printf '%s\n' 'Removed private build and boot artifacts.' >> "$evidence/cleanup.log"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+state=$(mktemp -d /tmp/cnv-apple.XXXXXXXX)
+state=$(cd "$state" && pwd -P)
+work=$(cd "$work" && pwd -P)
+mkdir "$work/source"
+git -C "$source_tree" archive "$ref" | tar -xf - -C "$work/source"
+
+base=https://cloud-images.ubuntu.com/releases/noble/release-20261017
+fetch() { curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$1" "$base/$2"; }
+(
+  set -e
+  cd "$work"
+  date -u '+start %FT%TZ'
+  fetch base.qcow2 ubuntu-24.04-server-cloudimg-arm64.img
+  fetch vmlinuz unpacked/ubuntu-24.04-server-cloudimg-arm64-vmlinuz-generic
+  fetch initrd unpacked/ubuntu-24.04-server-cloudimg-arm64-initrd-generic
+  shasum -a 256 -c <<'CHECKSUM'
+50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e  base.qcow2
+353bab8eeaad9caf931dd85fd7a7bf8800d2669d759c0369ffaba7abc03a7aff  vmlinuz
+86e1b682fc0655e7b6d455c44f8ea2d7f0d35a8ff097e292da6ee46a206041fd  initrd
+CHECKSUM
+  "${CNV_APPLE_QEMU_IMG:-qemu-img}" convert -f qcow2 -O raw base.qcow2 base.raw
+  gzip -dc vmlinuz > kernel
+  chmod 0444 base.raw kernel
+  shasum -a 256 "$work/base.raw" > raw.sha256
+  cat raw.sha256
+  date -u '+end %FT%TZ'
+) > "$evidence/image.log" 2>&1
+
+export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=2
+export CLANG_MODULE_CACHE_PATH="$work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE="$work/clang-cache"
+(
+  set -e
+  cd "$work/source"
+  date -u '+start %FT%TZ'
+  rustc --version
+  swift --version
+  swift build --package-path VirtualMachines --scratch-path "$work/swift-build" \
+    --cache-path "$work/swift-cache" --config-path "$work/swift-config" \
+    --security-path "$work/swift-security" --disable-sandbox --jobs 2 --product CanaveralVMHelper
+  swift build --package-path VirtualMachines --scratch-path "$work/swift-build" \
+    --cache-path "$work/swift-cache" --config-path "$work/swift-config" \
+    --security-path "$work/swift-security" --disable-sandbox --show-bin-path > "$work/swift-bin"
+  cp "$script_dir/apple-rehearsal.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
+  cargo build --locked -p canaveral-vm --example lab_apple_rehearsal
+  date -u '+end %FT%TZ'
+) > "$evidence/build.log" 2>&1
+
+helper="$(cat "$work/swift-bin")/CanaveralVMHelper"
+keychain=()
+if [[ -n ${CNV_APPLE_SIGN_KEYCHAIN:-} ]]; then keychain=(--keychain "$CNV_APPLE_SIGN_KEYCHAIN"); fi
+# Use a bounded signing attempt. Discard codesign output, which can include identity data.
+if ! /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
+  /usr/bin/codesign --force --sign "$identity" ${keychain[@]+"${keychain[@]}"} \
+  --entitlements "$work/source/VirtualMachines/Virtualization.entitlements" "$helper" >/dev/null 2>&1; then
+  fail 'development signing failed or timed out. Check the operator session for a prompt'
+fi
+unset identity
+/usr/bin/codesign --verify --strict "$helper" >/dev/null 2>&1 || fail 'signature verification failed'
+signature=$(/usr/bin/codesign -dvv "$helper" 2>&1)
+[[ $signature == *'Authority=Apple Development:'* ]] || fail 'helper lacks a development signature'
+unset signature
+/usr/bin/codesign -dv --xml --entitlements - "$helper" > "$work/entitlements.plist" 2>/dev/null
+[[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.virtualization' "$work/entitlements.plist") == true ]] \
+  || fail 'helper is missing the virtualization entitlement'
+printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
+
+# Add a tiny throwaway guest-side echo server after the root mount. Keep the
+# verified upstream initrd as the first member and record the result digest.
+(
+  set -e
+  mkdir -p "$work/overlay/scripts/local-bottom"
+  cd "$work/source"
+  sysroot=$(rustc --print sysroot)
+  clang --target=aarch64-linux-gnu -c "$script_dir/apple-echo.S" -o "$work/echo.o"
+  "$sysroot/lib/rustlib/aarch64-apple-darwin/bin/rust-lld" -flavor gnu -o "$work/overlay/cnv-lab-echo" "$work/echo.o"
+  cat > "$work/overlay/cnv-lab-init" <<'GUEST'
+#!/bin/sh
+# Ubuntu's initramfs can ship a precomputed hook order.
+if [ -f /scripts/local-bottom/ORDER ]; then
+    printf '\n/scripts/local-bottom/cnv-lab-vsock\n' >> /scripts/local-bottom/ORDER
+fi
+exec /init "$@"
+GUEST
+  cat > "$work/overlay/scripts/local-bottom/cnv-lab-vsock" <<'GUEST'
+#!/bin/sh
+[ "$1" = prereqs ] && exit 0
+printf '%s\n' 'Canaveral lab: starting the guest vsock probe.' > /dev/console
+chroot "${rootmnt:-/root}" /sbin/modprobe vmw_vsock_virtio_transport > /dev/console 2>&1 || true
+/cnv-lab-echo </dev/null >/dev/console 2>&1 &
+GUEST
+  chmod 0755 "$work/overlay/cnv-lab-init" "$work/overlay/scripts/local-bottom/cnv-lab-vsock"
+  cp "$work/initrd" "$work/rehearsal-initrd"
+  size=$(wc -c < "$work/initrd")
+  dd if=/dev/zero bs=1 count=$(( (4 - size % 4) % 4 )) >> "$work/rehearsal-initrd" 2>/dev/null
+  cd "$work/overlay"
+  find . -print | LC_ALL=C sort | cpio -o -H newc >> "$work/rehearsal-initrd"
+  shasum -a 256 "$work/rehearsal-initrd"
+) > "$evidence/vsock-image.log" 2>&1
+
+runner="$CARGO_TARGET_DIR/debug/examples/lab_apple_rehearsal"
+preflight > "$evidence/launch-preflight.log"
+check_capacity
+result=0
+{
+  date -u '+start %FT%TZ'
+  "$runner" "$work" "$state" "$helper" "$evidence" "$script_dir/apple-ready.awk" || result=$?
+  printf 'Rehearsal exit %d\n' "$result"
+  date -u '+end %FT%TZ'
+} > "$evidence/run.log" 2>&1
+cat "$evidence/run.log"
+{
+  shasum -a 256 -c "$work/raw.sha256"
+  if pgrep -fl "^($helper|$runner)([[:space:]]|$)"; then fail 'trial process still live'; fi
+  printf '%s\n' 'No private helper or runner process remains.'
+} >> "$evidence/cleanup.log" 2>&1
+exit "$result"

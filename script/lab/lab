@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'HELP'
+Usage: script/lab/lab create NAME [--no-nested]
+       script/lab/lab start NAME
+       script/lab/lab stop NAME
+       script/lab/lab destroy NAME
+       script/lab/lab sync NAME WORKTREE [REF]
+       script/lab/lab run NAME [--root] -- COMMAND [ARG...]
+       script/lab/lab --help
+
+NAME is cnv-lab- followed by 1–24 lowercase letters, digits or hyphens
+(beginning and ending with a letter or digit). Create boots and provisions
+a new instance. Start retries any unfinished provisioning. Sync replaces
+the guest source snapshot, keeping the guest-local Cargo target directory.
+Run streams guest output and returns the command's status.
+
+Use --no-nested on Macs without nested virtualisation.
+CANAVERAL_LAB_HOME overrides the dedicated Lima home (~/.lima-canaveral).
+HELP
+}
+
+die() {
+  printf 'lab: %s\n' "$*" >&2
+  exit 1
+}
+
+bad_usage() {
+  printf 'lab: %s\n' "$*" >&2
+  usage >&2
+  exit 2
+}
+
+if [[ $# == 0 || ( $# == 1 && $1 == --help ) ]]; then
+  usage
+  exit 0
+fi
+verb=$1
+case "$verb" in
+  create|start|stop|destroy|sync|run)
+    if [[ $# == 2 && $2 == --help ]]; then usage; exit 0; fi ;;
+  *) bad_usage "unknown verb: $verb" ;;
+esac
+create_options=(--nested-virt=true)
+case "$verb" in
+  create)
+    if [[ $# == 3 && $3 == --no-nested ]]; then
+      create_options=(--nested-virt=false)
+    else
+      [[ $# == 2 ]] || bad_usage 'create requires NAME [--no-nested]'
+    fi
+    ;;
+  start|stop|destroy) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
+  sync) [[ $# == 3 || $# == 4 ]] || bad_usage 'sync requires NAME WORKTREE [REF]' ;;
+  run) [[ $# -ge 4 ]] || bad_usage 'run requires NAME [--root] -- COMMAND [ARG...]' ;;
+esac
+name=$2
+shift 2
+valid_name() {
+  local LC_ALL=C
+  [[ $name =~ ^cnv-lab-[a-z0-9]([a-z0-9-]{0,22}[a-z0-9])?$ ]]
+}
+if ! valid_name; then
+  bad_usage 'invalid instance name'
+fi
+
+guest_env=(env)
+if [[ $verb == run ]]; then
+  if [[ $1 == --root ]]; then
+    guest_env=(sudo -n -- env)
+    shift
+  fi
+  [[ $# -ge 2 && $1 == -- && -n $2 ]] || bad_usage 'run requires -- followed by a command'
+  shift
+fi
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+export LIMA_HOME="${CANAVERAL_LAB_HOME:-$HOME/.lima-canaveral}"
+[[ $LIMA_HOME == /* ]] || die 'CANAVERAL_LAB_HOME must be absolute'
+instance="$LIMA_HOME/$name"
+config="$instance/lima.yaml"
+owner="$instance/.canaveral-lab.yaml"
+guest_lab=/opt/canaveral-lab
+
+check_owner() {
+  if [[ -L $instance || ! -f $owner || -L $owner || ! -f $config || -L $config ]] ||
+    ! cmp -s "$owner" "$config"; then
+    die "instance is not owned by this harness: $name"
+  fi
+}
+if [[ $verb != create ]]; then check_owner; fi
+command -v limactl >/dev/null || die 'install Lima 2.3 or later'
+limactl() { command limactl --tty=false "$@"; }
+
+lock_lifecycle() {
+  (umask 077; mkdir -p "$LIMA_HOME")
+  local lock="$LIMA_HOME/.canaveral-lab-lock"
+  mkdir "$lock" 2>/dev/null || die 'another lab lifecycle command is active'
+  trap 'rmdir "$LIMA_HOME/.canaveral-lab-lock"' EXIT
+}
+
+check_capacity() {
+  local other status active=0 required=$1
+  for other in "$LIMA_HOME"/cnv-lab-*; do
+    [[ -d $other && ! -L $other && ${other##*/} != "$name" ]] || continue
+    status=$(limactl list --format '{{.Status}}' "${other##*/}")
+    if [[ $status != Stopped ]]; then
+      active=$((active + 1))
+    fi
+  done
+  [[ $active -lt 2 ]] || die 'two lab instances are already active'
+
+  memory_pressure -Q
+  local available
+  available=$(df -Pk "$LIMA_HOME" | awk 'NR == 2 { print $4 }')
+  [[ $available =~ ^[0-9]+$ && $available -ge $((required * 1024 * 1024)) ]] \
+    || die "need at least $required GiB free on the Lima volume"
+}
+
+boot() {
+  limactl start --timeout=10m "$name"
+  if [[ ! -f $instance/.lab-provisioned ]]; then
+    limactl shell --workdir / "$name" bash -s < "$script_dir/provision.sh"
+    touch "$instance/.lab-provisioned"
+  fi
+}
+
+snapshot_worktree() {
+  git -C "$1" ls-files -z --cached --others --exclude-standard --deduplicate |
+    (
+      cd "$1"
+      while IFS= read -r -d '' path; do
+        if [[ -f $path || -L $path ]]; then printf '%s\0' "./$path"; fi
+      done
+    ) | (cd "$1" && COPYFILE_DISABLE=1 tar -cf "$2" --null -T -)
+}
+
+case "$verb" in
+  create)
+    [[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || die 'create requires an Apple silicon Mac'
+    lock_lifecycle
+    [[ ! -e $instance && ! -L $instance ]] || die "instance name already exists: $name"
+    socket_path="$(cd "$LIMA_HOME" && pwd -P)/$name/ssh.sock.1234567890123456"
+    [[ ${#socket_path} -lt 104 ]] || die 'use a shorter CANAVERAL_LAB_HOME or instance name (Lima socket path limit)'
+    check_capacity 80
+    create_status=0
+    limactl create --name "$name" "${create_options[@]}" "$script_dir/ubuntu.yaml" || create_status=$?
+    # Lima may leave instance metadata behind if image preparation fails.
+    # Keep it identifiable so the author can inspect or remove that instance.
+    if [[ -f $config && ! -L $config && ! -L $instance ]]; then cp "$config" "$owner"; fi
+    if [[ $create_status != 0 ]]; then exit "$create_status"; fi
+    check_owner
+    boot
+    ;;
+  start)
+    lock_lifecycle
+    check_owner
+    check_capacity 50
+    boot
+    ;;
+  stop)
+    lock_lifecycle
+    check_owner
+    limactl stop "$name"
+    ;;
+  destroy)
+    lock_lifecycle
+    check_owner
+    # Intentionally omit --force. Require a stopped instance before deleting it.
+    limactl delete "$name"
+    ;;
+  sync)
+    worktree=$(cd "$1" && pwd -P) || die 'cannot open worktree'
+    [[ $(git -C "$worktree" rev-parse --show-toplevel) == "$worktree" ]] \
+      || die 'WORKTREE must be the root of a Git worktree'
+    archive=$(mktemp "$LIMA_HOME/.source.XXXXXXXX")
+    trap 'rm -f "$archive"' EXIT
+    if [[ $# == 2 ]]; then
+      commit=$(git -C "$worktree" rev-parse --verify --end-of-options "$2^{commit}")
+      git -C "$worktree" archive "$commit" > "$archive"
+    else
+      snapshot_worktree "$worktree" "$archive"
+    fi
+    # shellcheck disable=SC2016 # The script expands variables in the guest.
+    limactl shell --workdir "$guest_lab" "$name" bash --norc -euc '
+      incoming=$(mktemp -d .incoming.XXXXXXXX)
+      trap '\''rm -rf -- "$incoming"'\'' EXIT
+      tar --no-same-owner --touch -xf - -C "$incoming"
+      sudo -n rm -rf -- source
+      mv -- "$incoming" source
+    ' < "$archive"
+    ;;
+  run)
+    exec limactl --tty=false shell --workdir "$guest_lab/source" "$name" "${guest_env[@]}" \
+      "PATH=$guest_lab/cargo/bin:$guest_lab/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      "CARGO_HOME=$guest_lab/cargo" "RUSTUP_HOME=$guest_lab/rustup" \
+      "CARGO_TARGET_DIR=$guest_lab/target" CARGO_BUILD_JOBS=2 "$@"
+    ;;
+esac

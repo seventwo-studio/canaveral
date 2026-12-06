@@ -34,6 +34,12 @@ const rustRuns = [
 ];
 const nodeRuns = [
   {
+    job: 'core/lab',
+    command: 'node --test script/lab/lab.test.mjs',
+    files: ['script/lab/lab.test.mjs'],
+    target: 'lab',
+  },
+  {
     job: 'validate',
     command: 'node --test script/core/check-coverage.test.mjs',
     files: ['script/core/check-coverage.test.mjs'],

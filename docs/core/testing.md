@@ -32,6 +32,9 @@ smoke test must report an explicit skip when the device is absent and fail
 when an available device cannot run the test. [GitHub-hosted runner support](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)
 and [Ubuntu 24.04 runner image](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md).
 
+The [Linux rehearsal lab](lab.md) runs privileged Linux suites in disposable
+Lima guests on Apple silicon, including nested KVM when available.
+
 ## Required pull request jobs
 
 [Validate Canaveral](../../.github/workflows/validate.yaml) calls the
