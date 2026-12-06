@@ -1,4 +1,6 @@
 import CanaveralVMHelperCore
+import CanaveralVMHelperPower
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -31,23 +33,51 @@ struct Rendezvous: Codable, Sendable {
     }
 }
 
+func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
+    guard let verifier else { return token == nil ? nil : "supervisor_token_mismatch" }
+    guard let token else { return "supervisor_token_required" }
+    guard verifier.count == 32, token.count == 2 else { return "supervisor_token_mismatch" }
+    var digest = SHA256()
+    for part in token {
+        var bytes = part.uuid
+        withUnsafeBytes(of: &bytes) { digest.update(bufferPointer: $0) }
+    }
+    return canaveral_verifier_matches(verifier, Array(digest.finalize())) ? nil : "supervisor_token_mismatch"
+}
+
 @MainActor final class Service {
-    private var negotiated = false
+    private var negotiated: UInt16?
+    private var supervisorVerifier: [UInt8]?
     private var reference: Reference?
     var supervisor: Supervisor?
-    private var parentLost = false
+    private(set) var parentLost = false
     private var watchedPID: Int32?
-    private var parentToken: UUID?
+    private(set) var parentToken: UUID?
     private var watch: DispatchSourceProcess?
     private var rendezvous: Rendezvous
-    lazy var fence = FenceWatch(notice: { [weak self] in
+    private let rendezvousURL: URL
+    lazy var fence = FenceWatch(now: now, notice: { [weak self] in
         Task { @MainActor in await self?.tick() }
     })
-    private var detachUntil: UInt64?
+    private(set) var detachUntil: UInt64?
     private var fifoStarted = false
     private(set) var terminal = false
+    private let makeGuest: @MainActor (Spec, URL) async throws -> any Guest
+    private let now: @Sendable () -> UInt64
 
-    init(rendezvous: Rendezvous) { self.rendezvous = rendezvous }
+    init(rendezvous: Rendezvous, rendezvousURL: URL = URL(fileURLWithPath: "attach.json"),
+         now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
+         makeGuest: @escaping @MainActor (Spec, URL) async throws -> any Guest = Service.virtualGuest) {
+        self.rendezvous = rendezvous
+        self.rendezvousURL = rendezvousURL
+        self.now = now
+        self.makeGuest = makeGuest
+    }
+
+    static func virtualGuest(_ spec: Spec, _ directory: URL) async throws -> any Guest {
+        let disk = try await Task.detached { try diskHandle(spec.disk, directory: directory) }.value
+        return try VirtualGuest(spec: spec, directory: directory, preparedDisk: disk)
+    }
 
     func watchParent(_ pid: Int32) -> Bool {
         let token = UUID()
@@ -71,31 +101,36 @@ struct Rendezvous: Codable, Sendable {
             try Reply.frame(id: request.id, .error([kind: code]))
         }
         if request.message.kind == .attach {
-            guard parentLost, let end = detachUntil, continuousNanoseconds() < end,
+            if let error = ownerRefusal(supervisorVerifier, token: request.owner) {
+                return try failureReply(error)
+            }
+            guard parentLost, let end = detachUntil, now() < end,
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid, watchParent(pid),
                   rendezvous.rotateTicket(body?.ticket)
             else { return try failureReply("instance_not_owned") }
             // Publish the next ticket before acknowledging this attachment.
             do {
-                try JSONEncoder().encode(rendezvous).write(to: URL(fileURLWithPath: "attach.json"), options: .atomic)
+                try JSONEncoder().encode(rendezvous).write(to: rendezvousURL, options: .atomic)
             } catch {
                 await terminate()
                 throw error
             }
             parentLost = false
             detachUntil = nil
-            negotiated = false
+            negotiated = nil
             supervisor?.reattach()
             fence.parentAttached()
             return try Reply.frame(id: request.id, .ack)
         }
         if request.message.kind == .hello {
-            guard body?.versions?.contains(1) == true else { return try Reply.frame(id: request.id, .unknown) }
-            negotiated = true
-            return try Reply.frame(id: request.id, .hello(.init(version: 1)))
+            let supported: [UInt16] = supervisorVerifier == nil ? [2, 1] : [2]
+            guard let version = supported.first(where: { body?.versions?.contains($0) == true })
+            else { return try Reply.frame(id: request.id, .unknown) }
+            negotiated = version
+            return try Reply.frame(id: request.id, .hello(.init(version: version)))
         }
-        guard negotiated, body != nil else { return try Reply.frame(id: request.id, .unknown) }
+        guard let negotiated, body != nil else { return try Reply.frame(id: request.id, .unknown) }
         guard !parentLost else { return try failureReply("instance_stop_is_in_progress") }
         guard let run = body?.run else { return try Reply.frame(id: request.id, .unknown) }
         if let reference, reference != run { return try failureReply("stale_run") }
@@ -104,13 +139,20 @@ struct Rendezvous: Codable, Sendable {
             guard supervisor == nil, let spec = body?.spec, let supervised = body?.supervised else {
                 return try failureReply("instance_ownership_or_spec_differs")
             }
+            let verifier = body?.supervisor_verifier
+            if verifier != nil && (negotiated != 2 || !supervised) {
+                return try failureReply("protected_helper_protocol_unsupported")
+            }
+            if let error = ownerRefusal(verifier, token: request.owner) {
+                return try failureReply(error)
+            }
             guard spec.isKnown else { return try Reply.frame(id: request.id, .unknown) }
             do {
                 let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                let disk = try await Task.detached { try diskHandle(spec.disk, directory: directory) }.value
+                let guest = try await makeGuest(spec, directory)
                 guard !parentLost else { return try failureReply("instance_stop_is_in_progress") }
-                let guest = try VirtualGuest(spec: spec, directory: directory, preparedDisk: disk)
                 self.reference = run
+                self.supervisorVerifier = verifier
                 self.supervisor = Supervisor(guest: guest, supervised: supervised)
             } catch let failure as ConfigurationError {
                 writeStoppedProof()
@@ -124,6 +166,13 @@ struct Rendezvous: Codable, Sendable {
             return try Reply.frame(id: request.id, .ack)
         }
         guard let supervisor, reference == run else { return try failureReply("stale_run") }
+        if request.message.kind != .observe,
+           let error = ownerRefusal(supervisorVerifier, token: request.owner) {
+            return try failureReply(error)
+        }
+        if request.message.kind == .start && supervisorVerifier != nil {
+            return try failureReply("deadline_required")
+        }
         let generation = run.generation.uuidString.lowercased()
         do {
             switch request.message.kind {
@@ -204,7 +253,7 @@ struct Rendezvous: Codable, Sendable {
             return
         }
         guard await supervisor.detach() else { await terminate(); return }
-        let until = continuousNanoseconds() + rendezvous.grace_nanos
+        let until = now() + rendezvous.grace_nanos
         detachUntil = until
         fence.parentPaused(until: until)
         if !fifoStarted {
@@ -230,7 +279,7 @@ struct Rendezvous: Codable, Sendable {
     }
 
     func tick() async {
-        let now = continuousNanoseconds()
+        let now = self.now()
         if let end = detachUntil, now >= end { await terminate() }
         guard let supervisor, supervisor.needsFence, !terminal else { return }
         fence.stopPending()

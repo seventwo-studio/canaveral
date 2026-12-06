@@ -581,6 +581,7 @@ impl Machine {
             .filter(|_| admission.admitted && !still_denied && applied >= required)
             .map(|deadline| (envelope, deadline));
         let record = Record {
+            supervisor_token: self.durable.and_then(|record| record.supervisor_token),
             target: self.target,
             placement: p,
             admitted: admission.admitted && !still_denied,

@@ -2,7 +2,10 @@ use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
     Report, Request, Store,
 };
-use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef, StopOutcome, VmState};
+use canaveral_vm::{
+    ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome,
+    SupervisorToken, VmState,
+};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use uuid::Uuid;
@@ -62,6 +65,7 @@ pub struct DriverBinding<'a, D, S> {
     driver: Arc<D>,
     store: &'a mut S,
     instance: InstanceHandle,
+    owner: Option<SupervisorToken>,
     machine: Machine,
     timeout: Duration,
     offline: Option<Outcome>,
@@ -107,13 +111,16 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         }
         let lease = claim(&instance)?;
         let record = if config.protected && config.has_other_node {
-            store.load().ok()
+            store.load().ok().filter(|record| {
+                record.target == config.target && record.supervisor_token.is_some()
+            })
         } else {
             None
         };
         let machine = Machine::recover(config, Instant(0), record.as_ref());
         let mut binding = Self {
             driver,
+            owner: record.as_ref().and_then(|record| record.supervisor_token),
             store,
             instance,
             machine,
@@ -318,17 +325,25 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         let generation = late_generation.or(generation);
         if self.escalation.is_none() {
             let quiesced = self.pending_mutation.is_none();
+            let owner = self.owner;
             let worker = self.worker(move |driver, instance| {
-                let stop = |generation| match driver.force_stop(&RunRef {
-                    instance: instance.clone(),
-                    generation,
-                }) {
+                let stop = |generation| match owner
+                    .ok_or(DriverError::Refused(ErrorCode::SupervisorTokenRequired))
+                    .and_then(|owner| {
+                        driver.for_supervisor(&owner).force_stop(&RunRef {
+                            instance: instance.clone(),
+                            generation,
+                        })
+                    }) {
                     Ok(stop) => EmergencyStopResult::Driver(stop),
                     Err(error) => EmergencyStopResult::DriverError(error),
                 };
                 let generation = if quiesced {
                     // Even a known prior handle can refer to an older generation.
-                    match driver.observe(&instance) {
+                    match owner.map_or_else(
+                        || driver.observe(&instance),
+                        |owner| driver.for_supervisor(&owner).observe(&instance),
+                    ) {
                         Ok(obs)
                             if obs.state == VmState::Stopped
                                 && obs.generation.is_some()
@@ -471,17 +486,27 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         } else {
             self.timeout
         };
+        let owner = self.owner;
         let worker = self
             .worker(move |driver, instance| {
                 let run = |generation| RunRef {
                     instance: instance.clone(),
                     generation,
                 };
-                match command {
-                    Command::Observe => driver
-                        .observe(&instance)
+                if command == Command::Observe {
+                    return owner
+                        .map_or_else(
+                            || driver.observe(&instance),
+                            |owner| driver.for_supervisor(&owner).observe(&instance),
+                        )
                         .map(Completion::Observed)
-                        .unwrap_or(Completion::Failed),
+                        .unwrap_or(Completion::Failed);
+                }
+                let Some(owner) = owner else {
+                    return Completion::Failed;
+                };
+                let driver = driver.for_supervisor(&owner);
+                match command {
                     Command::StartPaused => driver
                         .start_paused(&instance)
                         .map(|run| Completion::Started(run.generation))
@@ -502,7 +527,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                         .force_stop(&run(generation))
                         .map(Completion::Stopped)
                         .unwrap_or(Completion::Failed),
-                    Command::Persist | Command::EmergencyStop(_) => {
+                    Command::Observe | Command::Persist | Command::EmergencyStop(_) => {
                         unreachable!("command is handled outside the driver worker")
                     }
                 }

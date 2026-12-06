@@ -90,6 +90,8 @@ public final class FenceWatch: @unchecked Sendable {
             if !parentGone { parentLimit = nil }
         }
     }
+
+    var parentFenceDeadline: UInt64? { lock.withLock { parentLimit } }
     public func sleepPending() -> UInt64 {
         lock.withLock {
             sleepCycle &+= 1

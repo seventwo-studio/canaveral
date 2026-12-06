@@ -47,8 +47,17 @@ fn future_wire_values_stay_unknown() {
 
 #[test]
 fn apple_protocol_v1_frames() {
+    verify_apple_protocol(include_str!("apple-protocol-v1.json"));
+}
+
+#[test]
+fn apple_protocol_v2_frames() {
+    verify_apple_protocol(include_str!("apple-protocol-v2.json"));
+}
+
+fn verify_apple_protocol(fixture: &str) {
     use canaveral_vm::apple_protocol::{self, Frame, Message, Reply, Request, MAX_FRAME};
-    let cases: Value = serde_json::from_str(include_str!("apple-protocol-v1.json")).unwrap();
+    let cases: Value = serde_json::from_str(fixture).unwrap();
     fn verify<T: Message + Serialize>(
         cases: &Value,
         kinds: &[&str],

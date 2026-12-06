@@ -1,6 +1,8 @@
 //! Versioned framing shared by the Apple adapter and portable fixtures.
 
-use crate::{ContinuousInstant, DriverError, Observation, RunRef, StopOutcome, VmSpec};
+use crate::{
+    ContinuousInstant, DriverError, Observation, RunRef, StopOutcome, SupervisorToken, VmSpec,
+};
 use serde::{
     de::{DeserializeOwned, Error as _},
     Deserialize, Deserializer, Serialize,
@@ -8,13 +10,16 @@ use serde::{
 use serde_json::Value;
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+pub const LEGACY_VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(bound(deserialize = "T: Message"))]
 pub struct Frame<T> {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<SupervisorToken>,
     #[serde(deserialize_with = "decode_message")]
     pub message: T,
 }
@@ -32,8 +37,10 @@ pub enum Request {
     },
     Configure {
         run: RunRef,
-        spec: VmSpec,
+        spec: Box<VmSpec>,
         supervised: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_verifier: Option<[u8; 32]>,
     },
     Arm {
         run: RunRef,

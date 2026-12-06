@@ -1,4 +1,5 @@
 use crate::{AppliedPlacement, Deadline, Placement, Report, Request, Target};
+use canaveral_vm::SupervisorToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,12 +9,99 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"CNVS";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+const LEGACY_VERSION: u8 = 2;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 8192;
+const DIGEST_SIZE: usize = 32;
+const TRANSITION_MAGIC: &[u8; 4] = b"CNVT";
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+struct Floor {
+    placement: Placement,
+    admitted: bool,
+    required_revocation: u64,
+    applied_revocation: u64,
+    process_counter: u64,
+}
+
+impl From<&Record> for Floor {
+    fn from(record: &Record) -> Self {
+        Self {
+            placement: record.placement,
+            admitted: record.admitted,
+            required_revocation: record.required_revocation,
+            applied_revocation: record.applied_revocation,
+            process_counter: record.process_counter,
+        }
+    }
+}
+
+impl Floor {
+    fn permits(self, next: Self) -> bool {
+        next.placement.epoch >= self.placement.epoch
+            && next.placement.incarnation >= self.placement.incarnation
+            && next.placement.generation >= self.placement.generation
+            && next.process_counter >= self.process_counter
+            && (next.placement.epoch != self.placement.epoch
+                || (next.required_revocation >= self.required_revocation
+                    && next.applied_revocation >= self.applied_revocation))
+            && (self.admitted
+                || !next.admitted
+                || next.placement != self.placement
+                || next.applied_revocation > self.required_revocation.max(self.applied_revocation))
+    }
+
+    fn recover(self, record: &mut Record) {
+        record.placement = self.placement;
+        record.admitted = self.admitted;
+        record.required_revocation = self.required_revocation;
+        record.applied_revocation = self.applied_revocation;
+        record.process_counter = self.process_counter;
+        // The predecessor contributes identity and physical inventory evidence.
+        // Its request, admission proof and deadline cannot authorize this floor.
+        record.caught_up = false;
+        record.outstanding = None;
+        record.request = None;
+        record.duration_ns = 0;
+        record.deadline = None;
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct TransitionReceipt {
+    previous: [u8; DIGEST_SIZE],
+    next: [u8; DIGEST_SIZE],
+    floor: Floor,
+}
+
+impl TransitionReceipt {
+    fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
+        let mut bytes = TRANSITION_MAGIC.to_vec();
+        bytes.extend_from_slice(&Sha256::digest(&payload));
+        bytes.extend_from_slice(&payload);
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let body = bytes
+            .strip_prefix(TRANSITION_MAGIC)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        let (checksum, payload) = body
+            .split_at_checked(DIGEST_SIZE)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        if checksum != &Sha256::digest(payload)[..] {
+            return Err(RecordError::ReceiptMismatch);
+        }
+        serde_json::from_slice(payload).map_err(|_| RecordError::ReceiptMismatch)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_token: Option<SupervisorToken>,
     pub target: Target,
     pub placement: Placement,
     pub admitted: bool,
@@ -48,7 +136,11 @@ impl Record {
         let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
         let mut bytes = Vec::with_capacity(HEADER + payload.len());
         bytes.extend_from_slice(MAGIC);
-        bytes.push(VERSION);
+        bytes.push(if self.supervisor_token.is_some() {
+            VERSION
+        } else {
+            LEGACY_VERSION
+        });
         bytes.extend_from_slice(&Sha256::digest(&payload));
         bytes.extend_from_slice(&payload);
         Ok(bytes)
@@ -59,7 +151,7 @@ impl Record {
             return Err(RecordError::Malformed);
         }
         let version = bytes[MAGIC.len()];
-        if version != VERSION {
+        if !matches!(version, VERSION | LEGACY_VERSION) {
             return Err(RecordError::UnsupportedVersion(version));
         }
         let (header, payload) = bytes.split_at(HEADER);
@@ -67,9 +159,10 @@ impl Record {
             return Err(RecordError::Checksum);
         }
         let record: Self = serde_json::from_slice(payload).map_err(|_| RecordError::Malformed)?;
-        if record
-            .last_report
-            .is_some_and(|report| report.target != record.target)
+        if (version == VERSION) != record.supervisor_token.is_some()
+            || record
+                .last_report
+                .is_some_and(|report| report.target != record.target)
             || record.deadline.is_some_and(|deadline| {
                 record
                     .request
@@ -92,15 +185,19 @@ pub trait Store {
 
 /// One-use capability issued by the placement path for a newly placed workload.
 /// Recreating it for an existing placement requires operator reprovisioning.
-pub struct FirstPlacement(AppliedPlacement);
+pub struct FirstPlacement(AppliedPlacement, SupervisorToken);
 
 impl FirstPlacement {
-    pub fn from_verified_new_placement(placement: AppliedPlacement) -> Self {
-        Self(placement)
+    pub fn from_verified_new_placement(
+        placement: AppliedPlacement,
+        owner: SupervisorToken,
+    ) -> Self {
+        Self(placement, owner)
     }
 
     pub fn initial_record(self) -> Record {
         Record {
+            supervisor_token: Some(self.1),
             target: self.0.target,
             placement: self.0.placement,
             admitted: true,
@@ -169,37 +266,60 @@ impl FileStore {
         File::open(directory)?.sync_all()?;
         Ok(())
     }
-}
 
-impl Store for FileStore {
-    fn load(&self) -> Result<Record, RecordError> {
+    fn read_committed(&self) -> Result<(Record, [u8; DIGEST_SIZE]), RecordError> {
         let mut bytes = Vec::new();
         File::open(&self.path)?
             .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
-        let record = Record::decode(&bytes)?;
+        let mut record = Record::decode(&bytes)?;
+        let digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
         let mut receipt = Vec::new();
         File::open(self.receipt())?
-            .take(33)
+            .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut receipt)?;
-        if receipt != Sha256::digest(&bytes)[..] {
-            return Err(RecordError::ReceiptMismatch);
+        if receipt != digest {
+            let transition = TransitionReceipt::decode(&receipt)?;
+            let floor = Floor::from(&record);
+            if digest == transition.previous
+                && digest != transition.next
+                && floor.permits(transition.floor)
+            {
+                transition.floor.recover(&mut record);
+            } else if digest != transition.next || floor != transition.floor {
+                return Err(RecordError::ReceiptMismatch);
+            }
         }
-        Ok(record)
+        Ok((record, digest))
+    }
+}
+
+impl Store for FileStore {
+    fn load(&self) -> Result<Record, RecordError> {
+        self.read_committed().map(|(record, _)| record)
     }
 
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
-        let previous = self.load()?;
+        let (previous, previous_digest) = self.read_committed()?;
         if record.target != previous.target
-            || record.placement.epoch < previous.placement.epoch
-            || record.placement.incarnation < previous.placement.incarnation
-            || record.placement.generation < previous.placement.generation
-            || record.process_counter < previous.process_counter
+            || record.supervisor_token != previous.supervisor_token
+            || !Floor::from(&previous).permits(Floor::from(record))
         {
             return Err(RecordError::ReceiptMismatch);
         }
         let bytes = record.encode()?;
-        self.write(&self.receipt(), &Sha256::digest(&bytes), true)?;
-        self.write(&self.path, &bytes, true)
+        let next_digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
+        let transition = TransitionReceipt {
+            previous: previous_digest,
+            next: next_digest,
+            floor: Floor::from(record),
+        };
+        let receipt = self.receipt();
+        self.write(&receipt, &transition.encode()?, true)?;
+        self.write(&self.path, &bytes, true)?;
+        // The caller can change driver state only after this durable
+        // narrowing. A completed save therefore cannot be rolled back by
+        // restoring its predecessor alone.
+        self.write(&receipt, &next_digest, true)
     }
 }

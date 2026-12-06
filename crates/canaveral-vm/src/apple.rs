@@ -2,10 +2,11 @@
 //! The lifecycle and wire layer can be exercised with a portable backend.
 
 use crate::{
-    apple_protocol::{Frame, Reply, Request, VERSION},
+    apple_protocol::{Frame, Reply, Request, LEGACY_VERSION, VERSION},
     Boot, ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Observation, Prepared,
     Probe, Result, RunRef, StopOutcome, VmSpec, VmState,
 };
+use crate::{authorize_supervisor, OwnerFile, SupervisorToken};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -51,7 +52,12 @@ pub trait Backend: Send + Sync + 'static {
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
-    fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery>;
+    fn recover(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Recovery>;
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
     }
@@ -59,6 +65,8 @@ pub trait Backend: Send + Sync + 'static {
 
 #[derive(Serialize, Deserialize)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supervisor_verifier: Option<[u8; 32]>,
     instance: InstanceHandle,
     spec: VmSpec,
 }
@@ -88,6 +96,7 @@ struct Run {
 struct Session {
     channel: Box<dyn Channel>,
     sequence: u64,
+    version: u16,
 }
 
 impl Session {
@@ -95,26 +104,43 @@ impl Session {
         let mut session = Self {
             channel,
             sequence: Uuid::new_v4().as_u64_pair().0 >> 1,
+            version: LEGACY_VERSION,
         };
         match session.call(Request::Hello {
-            versions: vec![VERSION],
+            versions: vec![VERSION, LEGACY_VERSION],
         })? {
-            Reply::Hello { version: VERSION } => Ok(session),
+            Reply::Hello {
+                version: version @ (VERSION | LEGACY_VERSION),
+            } => {
+                session.version = version;
+                Ok(session)
+            }
             _ => Err(unknown()),
         }
     }
 
     fn call(&mut self, message: Request) -> Result<Reply> {
-        self.call_with_bound(message, RPC_BOUND)
+        self.call_with_bound(message, RPC_BOUND, None)
     }
 
-    fn call_with_bound(&mut self, message: Request, bound: Duration) -> Result<Reply> {
+    fn call_with_bound(
+        &mut self,
+        message: Request,
+        bound: Duration,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Reply> {
+        if owner.is_some() && self.version != VERSION {
+            return Err(DriverError::Refused(
+                ErrorCode::ProtectedHelperProtocolUnsupported,
+            ));
+        }
         self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
         let frame = self
             .channel
             .exchange(
                 Frame {
                     id: self.sequence,
+                    owner,
                     message,
                 },
                 bound,
@@ -134,6 +160,7 @@ impl Session {
 type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
 
 pub struct AppleDriver<B> {
+    supervisor: Option<SupervisorToken>,
     root: PathBuf,
     installation: Uuid,
     backend: Arc<B>,
@@ -147,6 +174,7 @@ impl<B> Clone for AppleDriver<B> {
             installation: self.installation,
             backend: self.backend.clone(),
             sessions: self.sessions.clone(),
+            supervisor: self.supervisor,
         }
     }
 }
@@ -163,6 +191,13 @@ fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(unknown()),
     }
+}
+
+fn load_owner(directory: &Path) -> Result<Option<Record>> {
+    load::<OwnerFile<Record>>(&directory.join("owner.json"))?
+        .map(|file| file.into_record(|record| record.supervisor_verifier.is_some()))
+        .transpose()
+        .map_err(|_| unknown())
 }
 
 fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -204,6 +239,7 @@ impl<B: Backend> AppleDriver<B> {
             installation,
             backend: Arc::new(backend),
             sessions: Arc::default(),
+            supervisor: None,
         })
     }
 
@@ -299,7 +335,7 @@ impl<B: Backend> AppleDriver<B> {
 
     fn owned(&self, instance: &InstanceHandle) -> Result<(PathBuf, Record)> {
         let directory = self.directory(instance.id);
-        let record = load::<Record>(&directory.join("owner.json"))?
+        let record = load_owner(&directory)?
             .filter(|record| {
                 record.instance == *instance && instance.installation == self.installation
             })
@@ -308,7 +344,8 @@ impl<B: Backend> AppleDriver<B> {
     }
 
     fn lock_matching(&self, reference: &RunRef) -> Result<(File, PathBuf, Run)> {
-        let (lock, directory, _) = self.lock_owned(&reference.instance)?;
+        let (lock, directory, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let run = load::<Run>(&directory.join("run.json"))?
             .filter(|run| run.reference == *reference)
             .ok_or(DriverError::Refused(ErrorCode::StaleRun))?;
@@ -332,7 +369,10 @@ impl<B: Backend> AppleDriver<B> {
             Entry::Occupied(entry) => return Ok(Some(entry.into_mut())),
             Entry::Vacant(entry) => entry,
         };
-        match self.backend.recover(&run.reference, directory)? {
+        match self
+            .backend
+            .recover(&run.reference, directory, self.supervisor)?
+        {
             Recovery::Connected(channel) => Ok(Some(entry.insert(Session::open(channel)?))),
             Recovery::Reaped => Ok(None),
             Recovery::Unknown => Err(unknown()),
@@ -380,6 +420,10 @@ impl<B: Backend> AppleDriver<B> {
 
     fn start_inner(&self, instance: &InstanceHandle, supervised: bool) -> Result<RunRef> {
         let (_lock, directory, owner) = self.lock_owned(instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
+        if self.supervisor.is_some() && !supervised {
+            return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+        }
         let cache = self.instance_sessions(instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
         if let Some(run) = load::<Run>(&directory.join("run.json"))? {
@@ -435,10 +479,12 @@ impl<B: Backend> AppleDriver<B> {
         let configured = session.call_with_bound(
             Request::Configure {
                 run: reference.clone(),
-                spec: owner.spec,
+                spec: Box::new(owner.spec),
                 supervised,
+                supervisor_verifier: owner.supervisor_verifier,
             },
             Duration::from_secs(120),
+            self.supervisor,
         );
         let result = configured.and_then(|reply| {
             if reply != Reply::Ack {
@@ -473,9 +519,13 @@ impl<B: Backend> AppleDriver<B> {
             if session.channel.reaped().map_err(|_| unknown())? {
                 self.helper_exit()
             } else {
-                match session.call(Request::Stop {
-                    run: reference.clone(),
-                }) {
+                match session.call_with_bound(
+                    Request::Stop {
+                        run: reference.clone(),
+                    },
+                    RPC_BOUND,
+                    self.supervisor,
+                ) {
                     Ok(Reply::Stopped {
                         generation,
                         outcome: StopOutcome::Stopped,
@@ -516,7 +566,7 @@ impl<B: Backend> AppleDriver<B> {
         let session = self
             .session(&mut sessions, &directory, &run)?
             .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
-        match session.call(command)? {
+        match session.call_with_bound(command, RPC_BOUND, self.supervisor)? {
             Reply::Ack => Ok(()),
             _ => Err(unknown()),
         }
@@ -524,6 +574,11 @@ impl<B: Backend> AppleDriver<B> {
 }
 
 impl<B: Backend> Driver for AppleDriver<B> {
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
+        let mut driver = self.clone();
+        driver.supervisor = Some(*owner);
+        Box::new(driver)
+    }
     fn probe(&self) -> Result<Probe> {
         self.backend.probe()
     }
@@ -539,7 +594,7 @@ impl<B: Backend> Driver for AppleDriver<B> {
                 continue;
             }
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
-            if let Some(record) = load::<Record>(&path.join("owner.json"))? {
+            if let Some(record) = load_owner(&path)? {
                 if record.instance.installation == self.installation {
                     owned.push(record.prepared(&path));
                 }
@@ -552,10 +607,11 @@ impl<B: Backend> Driver for AppleDriver<B> {
         let directory = self.directory(id);
         let existing = {
             let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
-            load::<Record>(&directory.join("owner.json"))?
+            load_owner(&directory)?
         };
         if let Some(record) = existing {
             if record.instance.installation == self.installation && record.spec == *spec {
+                authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
                 sync_directory(&self.root)?;
                 return Ok(record.prepared(&directory));
             }
@@ -584,17 +640,22 @@ impl<B: Backend> Driver for AppleDriver<B> {
         }
         let stage = builder.tempdir_in(&self.root).map_err(|_| unknown())?;
         let record = Record {
+            supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
             instance: InstanceHandle::issue(self.installation, id),
             spec: spec.clone(),
         };
-        save(&stage.path().join("owner.json"), &record)?;
+        save(
+            &stage.path().join("owner.json"),
+            &OwnerFile::new(&record, record.supervisor_verifier.is_some()),
+        )?;
         // A competing preparer cannot replace an already populated directory.
         let namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
         if fs::rename(stage.path(), &directory).is_err() {
-            let existing = load::<Record>(&directory.join("owner.json"))?;
+            let existing = load_owner(&directory)?;
             drop(namespace);
             if let Some(existing) = existing {
                 if existing.instance.installation == self.installation && existing.spec == *spec {
+                    authorize_supervisor(existing.supervisor_verifier, self.supervisor)?;
                     sync_directory(&self.root)?;
                     return Ok(existing.prepared(&directory));
                 }
@@ -649,20 +710,30 @@ impl<B: Backend> Driver for AppleDriver<B> {
     }
 
     fn observe(&self, instance: &InstanceHandle) -> Result<Observation> {
-        let (_lock, directory, _) = match self.lock_owned(instance) {
+        let (_lock, directory, owner) = match self.lock_owned(instance) {
             Ok(owned) => owned,
             Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
                 return Ok(Observation::new(VmState::NotOwned, None))
             }
             Err(error) => return Err(error),
         };
-        let cache = self.instance_sessions(instance.id)?;
-        let mut sessions = cache.lock().map_err(|_| unknown())?;
         match load::<Run>(&directory.join("run.json"))? {
-            Some(run) => Ok(Observation::new(
-                self.observe_run(&mut sessions, &directory, &run)?,
-                Some(run.reference.generation),
-            )),
+            Some(run) => {
+                let state = if owner.supervisor_verifier.is_some()
+                    && authorize_supervisor(owner.supervisor_verifier, self.supervisor).is_err()
+                {
+                    if self.has_stop_proof(&directory, &run)? {
+                        VmState::Stopped
+                    } else {
+                        VmState::Unknown
+                    }
+                } else {
+                    let cache = self.instance_sessions(instance.id)?;
+                    let mut sessions = cache.lock().map_err(|_| unknown())?;
+                    self.observe_run(&mut sessions, &directory, &run)?
+                };
+                Ok(Observation::new(state, Some(run.reference.generation)))
+            }
             None => Ok(Observation::new(VmState::Stopped, None)),
         }
     }
@@ -680,7 +751,8 @@ impl<B: Backend> Driver for AppleDriver<B> {
         }
     }
     fn destroy(&self, instance: &InstanceHandle) -> Result<()> {
-        let (lock, directory, _) = self.lock_owned(instance)?;
+        let (lock, directory, owner) = self.lock_owned(instance)?;
+        authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
         let cache = self.instance_sessions(instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
         if let Some(run) = load::<Run>(&directory.join("run.json"))? {
@@ -725,6 +797,13 @@ pub use native::NativeBackend;
 mod tests {
     use super::*;
 
+    #[test]
+    fn apple_owner_record_roundtrips_with_legacy_compatibility() {
+        crate::testing::assert_owner_golden::<Record>("apple", |record| {
+            record.supervisor_verifier.is_some()
+        });
+    }
+
     struct NoHelper;
 
     impl Backend for NoHelper {
@@ -737,7 +816,7 @@ mod tests {
         fn launch(&self, _: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
             unreachable!()
         }
-        fn recover(&self, _: &RunRef, _: &Path) -> Result<Recovery> {
+        fn recover(&self, _: &RunRef, _: &Path, _: Option<SupervisorToken>) -> Result<Recovery> {
             unreachable!()
         }
     }

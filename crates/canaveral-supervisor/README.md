@@ -96,23 +96,45 @@ controller reservation and proposal formulas are inputs to that calibration
 and remain on the controller side.
 
 Before an arm or extension, the binding must successfully commit the record.
-Version 2 has a bounded JSON payload and a SHA-256 checksum in a versioned
-header. The local store writes a private temporary file, syncs it, atomically
+Version 3 has a bounded JSON payload and a SHA-256 checksum in a versioned
+header. The decoder recognizes version 2, but its original empty placement
+receipt makes `FileStore::load` return `ReceiptMismatch`. Admission stays
+blocked. Operators must follow the reset and reprovisioning procedure below.
+The local store writes a private temporary file, syncs it, atomically
 renames it over the record, and syncs the containing directory. The directory
 must be trusted, owner-only, and have one writer. The record carries placement
 and admission watermarks, the process counter, outstanding challenge, original
 send time and accepted grant, candidate deadline, and last report. A successful
 write followed by a crash may leave only the older timer armed. `DriverBinding::recover`
 uses the record as a floor and collects inventory before taking any new
-authority. All load failures, including a missing record, fence the workload.
+authority. All load failures, including a missing record or token, block admission. Without the token the binding
+cannot force-stop a surviving guest. The armed watchdog and the service-level
+interlock still own fencing in that case.
+First placement issues a VM supervisor token and durably provisions the record
+before using a scoped driver handle to prepare the VM. Retry preparation with
+the same token. Keep the supervisor record outside the VM instance directory.
+An instance prepared before ownership enforcement requires operator
+reprovisioning to become protected.
 Only the placement path can initialize a record through `FileStore::provision`
 with a `FirstPlacement` marker asserting verified first placement. Provisioning
 durably claims a separate one-shot receipt before creating the authority file.
-Each update syncs the receipt with the exact next record digest before writing
-the record. A restored older record, missing receipt, or interruption between
-those writes fences the workload and requires operator reconciliation. Keep
-the receipt current when restoring data. Restoring both files from the same
-old snapshot would remove the local rollback protection.
+An update first syncs a checksummed transition receipt containing both record
+digests and the next authority floor. The floor covers epoch, incarnation,
+placement generation, admission, revocation watermarks and the process counter.
+The store then syncs the next record and narrows the receipt to its digest.
+Returning success requires the final directory sync. If the predecessor is
+present during recovery, its token and previous physical inventory remain
+available under the newer floor. Its outstanding challenge, proof of
+revocation catch-up and deadline are cleared. Recovery requires fresh
+authority at or above the floor, even if a crash happened before the next
+record was published. An interrupted update from the older digest-only
+transition format lacks this floor and fails closed.
+
+The receipt holds no token. Under the local threat model, restoring the
+authority record alone cannot lower the floor. Restoring a matching older
+record and receipt together can roll back both files. Keeping the receipt
+outside the record's restore set narrows accidental rollback. Preventing
+deliberate paired rollback requires an external monotonic anchor.
 
 Removing both files is a deliberate operator reset. Before doing so, prove the
 previous placement is stopped, quiesce or contain every supervisor and driver
@@ -164,9 +186,14 @@ unresponsive.
 
 | Driver | Execution gate | Native work required |
 | --- | --- | --- |
-| Protected mutation handles | Restrict them to the supervisor process. | A second holder can call ordinary `Driver::start` on a prepared instance before supervised start, and can call `arm_deadline` with a later instant in the same epoch. The driver needs durable supervised configuration and caller-bound renewal authority to reject those bypasses. |
+| Protected mutation handles | Prepare through `Driver::for_supervisor` and scope each mutation to the token in the authority record. Ordinary handles can only inspect protected instances. | Keep the authority record private to the supervisor process and preserve it across restarts. |
 | Linux QEMU | The supervisor owns the paused start, arm and resume sequence. The QEMU watchdog uses a boot-time timer and the VM must run outside any auto-restart unit. | Qualify the generation-bound stop and timer checks at arm and resume, supervise helper and VM containment, and provide pre-wake and supervisor-loss interlocks. A userspace timerfd can react only after an unannounced wake. Test dedicated identity and common-cgroup freeze behavior. |
 | Apple Virtualization | The supervisor configures a supervised, unstarted VM, arms it and then resumes it through the helper. Sleep notifications leave it paused until checked. A successor must never resume on attach alone. | A dead helper does not prove its separate VM service stopped. Qualify an independently runnable timer and physical power-off path even if the helper's main actor blocks. Lost helper and cross-instance contention can leave driver calls uncertain. |
+
+Tokens protect against incorrect daemon wiring and components holding an
+ordinary driver handle. A same-user process with filesystem access can read
+the authority record or tamper with local state. A separate service identity
+or equivalent process boundary is required against that threat.
 
 The daemon wiring package must quiesce or contain every outstanding driver
 worker before replacing its binding. A timeout alone does not establish that

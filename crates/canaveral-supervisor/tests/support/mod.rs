@@ -86,7 +86,15 @@ impl TestVm {
         Self::with_memory(MemoryDriver::new(INSTALLATION), TARGET.workload)
     }
 
+    pub fn ordinary() -> Self {
+        Self::prepare(MemoryDriver::new(INSTALLATION), TARGET.workload, false)
+    }
+
     pub fn with_memory(memory: MemoryDriver, workload: Uuid) -> Self {
+        Self::prepare(memory, workload, true)
+    }
+
+    fn prepare(memory: MemoryDriver, workload: Uuid, protected: bool) -> Self {
         let spec = VmSpec {
             architecture: Architecture::Aarch64,
             vcpus: 1,
@@ -100,7 +108,13 @@ impl TestVm {
             serial_log: false,
             agent_channel: false,
         };
-        let handle = memory.prepare(workload, &spec).unwrap().instance;
+        let handle = if protected {
+            memory.scoped(&fixture_owner()).prepare(workload, &spec)
+        } else {
+            memory.prepare(workload, &spec)
+        }
+        .unwrap()
+        .instance;
         Self {
             memory,
             handle,
@@ -116,7 +130,10 @@ impl TestVm {
     }
 
     pub fn physical(&self) -> Observation {
-        self.memory.observe(&self.handle).unwrap()
+        self.memory
+            .scoped(&fixture_owner())
+            .observe(&self.handle)
+            .unwrap()
     }
 
     pub fn advance(&self, ns: u64) {
@@ -139,6 +156,7 @@ impl TestVm {
         let physical = self.physical();
         if physical.state == VmState::Running {
             self.memory
+                .scoped(&fixture_owner())
                 .pause(&RunRef {
                     instance: self.handle.clone(),
                     generation: physical.generation.unwrap(),
@@ -149,6 +167,11 @@ impl TestVm {
 }
 
 impl Driver for TestVm {
+    fn for_supervisor(&self, owner: &SupervisorToken) -> Box<dyn Driver + '_> {
+        let mut fixture = self.clone();
+        fixture.memory = fixture.memory.scoped(owner);
+        Box::new(fixture)
+    }
     fn probe(&self) -> canaveral_vm::Result<Probe> {
         self.memory.probe()
     }
@@ -290,9 +313,17 @@ pub enum Recovery<'a> {
     Unavailable,
 }
 
+pub fn fixture_owner() -> SupervisorToken {
+    static OWNER: std::sync::OnceLock<SupervisorToken> = std::sync::OnceLock::new();
+    *OWNER.get_or_init(SupervisorToken::issue)
+}
+
 pub fn initial_record(target: Target, placement: Placement) -> Record {
-    FirstPlacement::from_verified_new_placement(AppliedPlacement { target, placement })
-        .initial_record()
+    FirstPlacement::from_verified_new_placement(
+        AppliedPlacement { target, placement },
+        fixture_owner(),
+    )
+    .initial_record()
 }
 
 pub fn binding<'a>(

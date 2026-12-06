@@ -105,7 +105,8 @@ sends a four-byte unsigned big-endian JSON byte count followed by exactly
 that many UTF-8 bytes. The cap is 1 MiB. A frame is `{id, message}`, and
 messages use `{kind, body}` with the body omitted for unit variants. Responses
 echo the request ID. Exchange `hello {versions}` and `hello {version}` to
-negotiate version 1. Unknown messages, malformed frames, wrong generations,
+negotiate the protocol. Protected requests use v2 and add an `owner` field
+to the frame. Unknown messages, malformed frames, wrong generations,
 and unsupported versions cannot establish stop. See the protocol fixture
 for wire examples.
 
@@ -167,3 +168,45 @@ and base digest. Guest writes change the overlay contents. The same UID
 or root could swap a pathname to a different file for the framework's URL
 open and swap it back before the next check. That race is inside the
 trusted UID boundary.
+
+## Supervised instance ownership
+
+The placement path issues a `SupervisorToken` and provisions the supervisor's
+private authority record outside the instance directory before preparing the
+VM through `Driver::for_supervisor(&token)`. Preparation through this handle
+writes the SHA-256 digest of two randomly generated UUIDv4 byte strings in the
+instance's owner record. A retry or restart must use the same token. The
+driver compares digests in constant time. Legacy instance records without a
+verifier remain ordinary instances. A scoped handle cannot convert one into
+a protected instance or replace a protected instance's token. Protected records use a versioned envelope that older
+driver binaries cannot open.
+
+| Driver operation | Protected instance policy |
+| --- | --- |
+| `prepare` | Use the scoped handle to prepare or retry an existing protected instance. |
+| `start` | Always refused. Use paused start, arm, then resume. |
+| `start_paused`, `arm_deadline`, `pause`, `resume`, `force_stop` | Require the scoped handle, even for equal-epoch renewal and stop. |
+| `acknowledge_exit`, `destroy` | Require the scoped handle because these operations can make the instance or disk reusable. |
+| `probe`, `list`, `observe`, `continuous_now`, `stop_bound` | Open to ordinary handles. Observation changes no execution authority. |
+
+Linux's additional `system_powerdown` is available only through the ordinary
+QEMU API and always refuses protected runs. The supervisor uses its bounded
+force-stop path for protected workloads. Independent
+watchdog fencing uses the already-owned run and does not rely on token recovery.
+A missing authority record or token blocks adoption and new authority. The
+existing watchdog and service interlock remain responsible for a surviving run.
+
+Protected Apple runs require helper protocol v2. Configuration carries the
+verifier and the token; every later mutation carries its own token. The helper
+checks both the run generation and the verifier. Reattachment changes the
+helper's watched parent and cancels its reconnect grace, so protected attach
+also requires the token. Ordinary observers can read durable stop evidence
+and see unknown for an unconfirmed protected run. Linux QMP observation does
+not adopt the process or change its watchdog. Ordinary runs negotiate v2 or
+v1 and send no token. The driver reports `ProtectedHelperProtocolUnsupported`
+when a helper offers only v1 for a protected run.
+
+This capability protects against wrong daemon wiring and other components
+holding an ordinary driver handle. A hostile process with the same user's
+file access can read the supervisor record or tamper with local state and
+requires a separate process or service identity boundary.

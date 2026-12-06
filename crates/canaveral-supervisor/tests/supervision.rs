@@ -422,7 +422,7 @@ fn promises_membership_recovery_and_maintenance_leave_the_deadline_unchanged() {
 #[test]
 fn unprotected_and_single_machine_workloads_are_not_armed_or_stopped() {
     for (protected, has_other_node) in [(true, false), (false, true)] {
-        let vm = TestVm::new();
+        let vm = TestVm::ordinary();
         vm.memory.start(&vm.handle).unwrap();
         let mut store = MemoryStore::default();
         for process in [1, 2] {
@@ -551,6 +551,8 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
         Recovery::Unavailable,
     );
     supervisor.dispatch(Event::Tick);
+    assert_eq!(vm.physical().state, VmState::Running);
+    vm.advance(6 * SECOND + PAD);
     assert_eq!(vm.physical().state, VmState::Stopped);
     assert_eq!(
         supervisor.record_request(),
@@ -860,10 +862,13 @@ fn placement_change_fences_the_old_run_before_new_admission() {
 mod sequences;
 
 fn first_placement(target: Target) -> FirstPlacement {
-    FirstPlacement::from_verified_new_placement(AppliedPlacement {
-        target,
-        placement: PLACEMENT,
-    })
+    FirstPlacement::from_verified_new_placement(
+        AppliedPlacement {
+            target,
+            placement: PLACEMENT,
+        },
+        fixture_owner(),
+    )
 }
 
 #[test]
@@ -929,7 +934,13 @@ fn file_recovery_fences_on_every_load_failure() {
         }
         let vm = TestVm::new();
         // Simulate recovery of a previously running workload.
-        vm.memory.start(&vm.handle).unwrap();
+        let scoped = vm.memory.scoped(&fixture_owner());
+        let run = scoped.start_paused(&vm.handle).unwrap();
+        let due = canaveral_vm::ContinuousInstant::from_elapsed(std::time::Duration::from_nanos(
+            5 * SECOND,
+        ));
+        scoped.arm_deadline(&run, due, 1).unwrap();
+        scoped.resume(&run).unwrap();
         let mut supervisor = open(
             &vm,
             &mut store,
@@ -939,7 +950,12 @@ fn file_recovery_fences_on_every_load_failure() {
             true,
             timeout,
         );
-        assert_eq!(vm.physical().state, VmState::Stopped);
+        assert_eq!(vm.physical().state, VmState::Running);
+        assert_eq!(supervisor.report().inventory.state, VmState::Unknown);
+        assert_eq!(
+            supervisor.report().condition,
+            Some(Condition::StopUnconfirmed)
+        );
         assert_eq!(
             supervisor.record_request(),
             Err(Outcome::DurableStateUnavailable)
@@ -948,6 +964,8 @@ fn file_recovery_fences_on_every_load_failure() {
             supervisor.dispatch(Event::Start).outcome,
             Some(Outcome::StartRefused)
         );
+        vm.advance(6 * SECOND + PAD);
+        assert_eq!(vm.physical().state, VmState::Stopped);
     }
     assert!(matches!(store.provision(first_placement(TARGET)),
         Err(RecordError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
@@ -1410,4 +1428,364 @@ fn abandoned_worker_lease_prevents_replacement_until_it_returns() {
             Err(other) => panic!("unexpected recovery outcome {other:?}"),
         }
     }
+}
+
+#[test]
+fn durable_owner_round_trips_and_legacy_record_cannot_admit() {
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("record-v3-owner.json")).unwrap();
+    let record: Record = serde_json::from_value(golden.clone()).unwrap();
+    let encoded = record.encode().unwrap();
+    assert_eq!(encoded[4], 3);
+    let restored = Record::decode(&encoded).unwrap();
+    assert_eq!(serde_json::to_value(restored).unwrap(), golden);
+    assert!(!format!("{restored:?}").contains("00000000-0000-4000-8000-000000000001"));
+
+    let legacy = Record {
+        supervisor_token: None,
+        target: TARGET,
+        placement: PLACEMENT,
+        ..record
+    };
+    let mut legacy_bytes = legacy.encode().unwrap();
+    assert_eq!(legacy_bytes[4], 2);
+    assert!(Record::decode(&legacy_bytes)
+        .unwrap()
+        .supervisor_token
+        .is_none());
+    legacy_bytes[4] = 3;
+    assert!(matches!(
+        Record::decode(&legacy_bytes),
+        Err(RecordError::Malformed)
+    ));
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut binding = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Restored(&legacy),
+    );
+    assert_eq!(
+        binding.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        binding.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
+    assert_eq!(vm.physical().state, VmState::Stopped);
+}
+
+#[test]
+fn placement_receipt_commits_the_v3_token_without_storing_it() {
+    use canaveral_vm::SupervisorToken;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let receipt_path = dir.path().join("authority.placed");
+    let mut store = FileStore::new(path.clone());
+    store.provision(first_placement(TARGET)).unwrap();
+    let mut record = store.load().unwrap();
+    assert_eq!(record.supervisor_token, Some(fixture_owner()));
+    record.process_counter += 1;
+    store.save(&record).unwrap();
+    let committed = std::fs::read(&path).unwrap();
+    assert_eq!(committed[4], 3);
+    let receipt = std::fs::read(&receipt_path).unwrap();
+    assert_eq!(receipt.as_slice(), &Sha256::digest(&committed)[..]);
+
+    // Changing only the token still yields a well-formed record and checksum.
+    record.supervisor_token = Some(SupervisorToken::issue());
+    assert!(matches!(
+        store.save(&record),
+        Err(RecordError::ReceiptMismatch)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), committed);
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
+    let substituted = record.encode().unwrap();
+    assert!(Record::decode(&substituted).is_ok());
+    std::fs::write(&path, substituted).unwrap();
+    assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+}
+
+#[test]
+fn authority_save_crash_points_recover_without_accepting_older_records() {
+    use sha2::{Digest, Sha256};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Receipt {
+        Previous,
+        Transition,
+        Next,
+    }
+
+    for (name, receipt, next_written, temporary, replay) in [
+        (
+            "transition receipt temp synced",
+            Receipt::Previous,
+            false,
+            true,
+            false,
+        ),
+        (
+            "transition rename lost",
+            Receipt::Previous,
+            false,
+            false,
+            false,
+        ),
+        (
+            "transition rename survives",
+            Receipt::Transition,
+            false,
+            false,
+            false,
+        ),
+        (
+            "transition directory synced",
+            Receipt::Transition,
+            false,
+            false,
+            false,
+        ),
+        (
+            "record temp synced",
+            Receipt::Transition,
+            false,
+            true,
+            false,
+        ),
+        (
+            "record rename lost",
+            Receipt::Transition,
+            false,
+            false,
+            false,
+        ),
+        (
+            "record rename survives",
+            Receipt::Transition,
+            true,
+            false,
+            false,
+        ),
+        (
+            "record directory synced",
+            Receipt::Transition,
+            true,
+            false,
+            false,
+        ),
+        (
+            "narrowing receipt temp synced",
+            Receipt::Transition,
+            true,
+            true,
+            false,
+        ),
+        (
+            "narrowing rename lost",
+            Receipt::Transition,
+            true,
+            false,
+            false,
+        ),
+        (
+            "narrowing rename survives",
+            Receipt::Next,
+            true,
+            false,
+            false,
+        ),
+        (
+            "narrowing directory synced",
+            Receipt::Next,
+            true,
+            false,
+            false,
+        ),
+        (
+            "restore predecessor after next record directory sync",
+            Receipt::Transition,
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority");
+        let receipt_path = dir.path().join("authority.placed");
+        let mut store = FileStore::new(path.clone());
+        store.provision(first_placement(TARGET)).unwrap();
+        let older = std::fs::read(&path).unwrap();
+        let mut previous = store.load().unwrap();
+        previous.process_counter = 1;
+        store.save(&previous).unwrap();
+        let previous_bytes = std::fs::read(&path).unwrap();
+        let mut next = previous;
+        next.placement = Placement {
+            epoch: 9,
+            incarnation: 9,
+            generation: 9,
+        };
+        next.required_revocation = 7;
+        next.applied_revocation = 7;
+        next.admitted = false;
+        next.caught_up = true;
+        next.process_counter = 4;
+        let next_bytes = next.encode().unwrap();
+        let old_digest: [u8; 32] = Sha256::digest(&previous_bytes).into();
+        let next_digest: [u8; 32] = Sha256::digest(&next_bytes).into();
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "previous": old_digest,
+            "next": next_digest,
+            "floor": {
+                "placement": next.placement,
+                "admitted": next.admitted,
+                "required_revocation": next.required_revocation,
+                "applied_revocation": next.applied_revocation,
+                "process_counter": next.process_counter,
+            }
+        }))
+        .unwrap();
+        let mut transition = b"CNVT".to_vec();
+        transition.extend_from_slice(&Sha256::digest(&payload));
+        transition.extend_from_slice(&payload);
+
+        if temporary {
+            let staged = match (receipt, next_written) {
+                (Receipt::Previous, _) => transition.as_slice(),
+                (Receipt::Transition, false) => next_bytes.as_slice(),
+                _ => next_digest.as_slice(),
+            };
+            std::fs::write(dir.path().join("unpublished-temp"), staged).unwrap();
+        }
+        let published_receipt = match receipt {
+            Receipt::Previous => old_digest.as_slice(),
+            Receipt::Transition => transition.as_slice(),
+            Receipt::Next => next_digest.as_slice(),
+        };
+        std::fs::write(&receipt_path, published_receipt).unwrap();
+        if next_written {
+            std::fs::write(&path, &next_bytes).unwrap();
+        }
+        std::fs::write(&path, &older).unwrap();
+        assert!(
+            matches!(store.load(), Err(RecordError::ReceiptMismatch)),
+            "{name}"
+        );
+        if receipt == Receipt::Next {
+            std::fs::write(&path, &previous_bytes).unwrap();
+            assert!(
+                matches!(store.load(), Err(RecordError::ReceiptMismatch)),
+                "{name}"
+            );
+        }
+        let published_record = if next_written && !replay {
+            &next_bytes
+        } else {
+            &previous_bytes
+        };
+        std::fs::write(&path, published_record).unwrap();
+
+        let mut expected = if receipt == Receipt::Previous {
+            previous
+        } else {
+            next
+        };
+        expected.caught_up = next_written && !replay;
+        assert_eq!(store.load().unwrap(), expected, "{name}");
+        let vm = TestVm::new();
+        let mut binding = open(
+            &vm,
+            &mut store,
+            origin(8, 0).boot,
+            limits(),
+            true,
+            true,
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(
+            binding.dispatch(Event::Start).outcome,
+            Some(Outcome::StartRefused),
+            "{name}"
+        );
+        let mut request = binding.record_request().unwrap();
+        assert_eq!(
+            request.origin.supervisor,
+            expected.process_counter + 1,
+            "{name}"
+        );
+        if expected.placement == next.placement {
+            let stale = envelope(request, previous.placement, 3 * SECOND, 8, 8, true);
+            assert_eq!(
+                binding.dispatch(Event::Authority(&stale)).outcome,
+                Some(Outcome::StalePlacement),
+                "{name}"
+            );
+            let denied = envelope(request, next.placement, 3 * SECOND, 7, 7, true);
+            assert_eq!(
+                binding.dispatch(Event::Authority(&denied)).outcome,
+                Some(Outcome::AdmissionNotCurrent),
+                "{name}"
+            );
+            request = binding.record_request().unwrap();
+        }
+        let fresh = envelope(request, expected.placement, 3 * SECOND, 8, 8, true);
+        assert!(
+            matches!(
+                binding.dispatch(Event::Authority(&fresh)).outcome,
+                Some(Outcome::Accepted(_))
+            ),
+            "{name}"
+        );
+        assert_eq!(
+            binding.dispatch(Event::Start).report.inventory.state,
+            VmState::Running,
+            "{name}"
+        );
+        drop(binding);
+        assert_eq!(
+            store.load().unwrap().placement,
+            expected.placement,
+            "{name}"
+        );
+        assert_eq!(std::fs::metadata(receipt_path).unwrap().len(), 32, "{name}");
+    }
+}
+
+#[test]
+fn legacy_empty_receipt_blocks_supervisor_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let mut store = FileStore::new(path.clone());
+    let record = Record {
+        supervisor_token: None,
+        ..initial_record(TARGET, PLACEMENT)
+    };
+    std::fs::write(&path, record.encode().unwrap()).unwrap();
+    std::fs::write(dir.path().join("authority.placed"), []).unwrap();
+    assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+    let vm = TestVm::new();
+    let mut binding = open(
+        &vm,
+        &mut store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        std::time::Duration::from_secs(2),
+    );
+    assert_eq!(
+        binding.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        binding.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
 }
