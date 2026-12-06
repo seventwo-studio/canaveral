@@ -82,7 +82,7 @@ Run locally from the repository root.
 
 ```sh
 npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
-node --test script/core/check-coverage.test.mjs
+node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs
 node script/core/check-coverage.mjs
 ```
 
@@ -215,6 +215,16 @@ still publish completion proofs.
 
 ### First hosted run checklist
 
+`ci-required` must be a required status check in the target branch protection
+rules. When Validate fails to start, it creates no job and posts no
+`ci-required` check. A missing required check stays expected and blocks
+normal merges. Other workflows can finish green while that check is missing.
+
+- [ ] Confirm GitHub starts **Validate Canaveral** on the current PR head,
+  creates its jobs, and posts a completed `ci-required` check on the commit
+  evaluated for merging. Confirm the merge box recognizes it as the required
+  check. For a startup failure, read the run page annotation. The job API
+  can return an empty list.
 - [ ] Open the CI branch as a draft. Confirm whole-PR scope and a persisted
   selection checkpoint. Once it is green, push a checker-test-only change.
   Confirm incremental scope, green checker tests and inventory, and planned skips

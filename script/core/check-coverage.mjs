@@ -36,8 +36,8 @@ const rustRuns = [
 const nodeRuns = [
   {
     job: 'validate',
-    command: 'node --test script/core/check-coverage.test.mjs',
-    files: ['script/core/check-coverage.test.mjs'],
+    command: 'node --test script/core/check-coverage.test.mjs script/core/workflow-startup.test.mjs',
+    files: ['script/core/check-coverage.test.mjs', 'script/core/workflow-startup.test.mjs'],
     target: 'coverage-checker',
   },
   {

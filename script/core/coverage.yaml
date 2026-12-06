@@ -599,6 +599,9 @@ coverage:
           - ci-scoping::missing proof
           - ci-scoping::missing coverage proof
           - coverage-checker::a sibling job outside coverage must still be accounted for
+          - coverage-checker::repository workflows use full action pins and valid reusable calls
+          - coverage-checker::action pins reject a truncated SHA before GitHub loads the workflow
+          - coverage-checker::caller jobs reject step keys, missing inputs and wrong literal types
   - capabilities:
       - feature:ci-incremental-draft-checkpoint
     checks:
