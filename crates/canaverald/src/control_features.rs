@@ -1,4 +1,5 @@
-use canaveral_store::SqliteStore;
+use canaveral_domain::Command;
+use canaveral_store::{replication::LeaderCommandReceipt, SqliteStore};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -17,9 +18,7 @@ impl ControlFeatureRefusal {
     }
 }
 
-/// Checks whether the daemon may activate the ephemeral queue. Its future
-/// command submission must also fence the observed membership against an
-/// intervening transition at the assigned index.
+/// Permits one submission in the observed stable, single-voter configuration.
 pub struct EphemeralClockPermit {
     revision: canaveral_store::replication::Revision,
 }
@@ -27,6 +26,26 @@ pub struct EphemeralClockPermit {
 impl EphemeralClockPermit {
     pub fn revision(&self) -> canaveral_store::replication::Revision {
         self.revision
+    }
+
+    /// Submit a command registered by the store's single-voter classifier.
+    /// The store revalidates the authority at the assigned log index.
+    pub async fn propose(
+        self,
+        store: &SqliteStore,
+        command: Command,
+    ) -> Result<LeaderCommandReceipt, ControlFeatureRefusal> {
+        let authority = store
+            .leader_command_authority()
+            .await
+            .map_err(|_| ControlFeatureRefusal::ControlStateUnavailable)?;
+        if authority.membership != self.revision {
+            return Err(ControlFeatureRefusal::ControlStateUnavailable);
+        }
+        store
+            .propose_leader_command(authority, command)
+            .await
+            .map_err(|_| ControlFeatureRefusal::ControlStateUnavailable)
     }
 }
 

@@ -344,6 +344,11 @@ use the durable replica identity and require its database. If the process
 crashes after sealing `identity.json` and before creating the learner
 database, the operator must withdraw or remove that admission and enrol a
 fresh incarnation. The sealed directory cannot be reused as an empty learner.
+The store checks the enrolled identity, leaf key, control role and any
+recorded CA at admission and promotion. Withdraw a pending admission before
+editing its candidate in a way that would disqualify it. Change a voter's or
+trusted learner's control authority through membership, which removes the
+domain role and CA in the same commit when that authority leaves the bundle.
 
 `canaverald --operation-id ID node membership REQUEST.json` submits one phase.
 Use `{"action":"prepare","expectedRevision":REVISION,"change":CHANGE}` to
@@ -368,8 +373,10 @@ promotion. The first voter uses its concrete API bind address unless
 these concrete addresses. Ordinary application writes use
 Raft forwarding with the original operation ID. A membership write on a
 follower returns `control_leader_required` and the committed leader's API
-address. If the leader or quorum cannot be confirmed, the membership API
-refuses the write. Reads of the control set require ReadIndex.
+address, or `control_leader_address_unavailable` when a verified remote
+leader has no committed address. The local leader can repair its own address.
+When a quorum cannot be confirmed, membership writes are refused. Reads of
+the control set require ReadIndex.
 A forwarded write can return 503 after it commits. Retry the same request
 with the same operation ID so the leader can return the existing receipt.
 
@@ -378,10 +385,11 @@ overlap is committed. A restart must recover both keys during the overlap.
 Switch the local leaf to the new key and prove it is active before retiring
 the old pin. The HTTP API currently rejects both pin changes.
 
-The ephemeral queue must call `require_ephemeral_clock` before activation.
-The guard returns `ephemeral_requires_single_voter` for a joint or multi-voter
-configuration. Future command submission also needs to fence the observed
-configuration against a membership change at the assigned log index.
+The ephemeral queue must obtain `require_ephemeral_clock`'s permit before
+activation and submit its commands through that permit. The guard returns
+`ephemeral_requires_single_voter` for a joint or multi-voter configuration.
+The store checks the permit's membership at the assigned log index. The
+queue package must register its command with the single-voter classifier.
 
 Workload recovery, WireGuard and the proof-authorized TLS key replacement
 exchange are separate. The domain supports deliberate replacement of the

@@ -586,6 +586,7 @@ impl BootstrapReplica {
         }
         let options = || {
             let mut options = ReplicationOptions::new(transport.clone());
+            options.gate = Arc::new(canaverald::control_membership::ControlRelayGate);
             if self.provision.bind.port() != 0 {
                 options.advertised_addresses.push(self.provision.bind);
             }
@@ -733,6 +734,7 @@ fn present(path: &Path) -> Result<bool, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use canaveral_store::replication::Transport;
 
     #[tokio::test]
     async fn first_voter_refuses_a_missing_api_address_before_creating_store() {
@@ -758,5 +760,126 @@ mod tests {
             ))
         ));
         assert!(!database.exists());
+    }
+
+    #[tokio::test]
+    async fn learner_reinstalls_seed_pins_on_restart_before_catch_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let database = path.join("store/state.sqlite3");
+        let installation_id = Uuid::from_u128(40);
+        let subject = |node| SubjectId {
+            installation_id,
+            node_id: Uuid::from_u128(node),
+            incarnation: 1,
+        };
+        let seed = subject(41);
+        let learner = subject(42);
+        let seed_ca = Authority::generate(seed.actor(), installation_id).unwrap();
+        let learner_ca = Authority::generate(learner.actor(), installation_id).unwrap();
+        let seed_old_key = key().unwrap();
+        let seed_new_key = key().unwrap();
+        let learner_key = key().unwrap();
+        let certificate = seed_ca
+            .issue(seed, &seed_old_key, CERTIFICATE_SECONDS)
+            .unwrap();
+        let listener = TlsTransport::bind_enrolled(
+            ([127, 0, 0, 1], 0).into(),
+            roots(std::slice::from_ref(&learner_ca.certificate)).unwrap(),
+            leaf_der(&certificate.certificate).unwrap(),
+            pkcs8(&seed_old_key),
+            EnrolledPeers::from([(
+                learner.replication_identity(),
+                learner_key.subject_public_key_info(),
+            )]),
+        )
+        .await
+        .unwrap();
+        let peer = Peer {
+            identity: seed.replication_identity(),
+            addresses: vec![listener.local_addr().unwrap()],
+        };
+        let mut replica = BootstrapReplica {
+            provision: Provision {
+                marker: StoreMarker {
+                    installation_id,
+                    node_id: learner.node_id,
+                    epoch: EPOCH,
+                },
+                bind: ([127, 0, 0, 1], 0).into(),
+                node_key: STANDARD.encode(learner_key.serialize_der()),
+                ready: false,
+                enrolment: None,
+                admission: Some(Checkpoint {
+                    installation_id,
+                    epoch: EPOCH,
+                    position: Position {
+                        term: 1,
+                        index: 2,
+                        leader: seed.node_id,
+                    },
+                    predecessor: None,
+                    voter_sets: vec![[seed.node_id].into_iter().collect()],
+                    authorities: BTreeMap::from([
+                        (seed.node_id, seed_ca.certificate),
+                        (learner.node_id, learner_ca.certificate.clone()),
+                    ]),
+                    endpoints: BTreeMap::new(),
+                    peers: BTreeMap::from([
+                        (seed.node_id, peer.clone()),
+                        (
+                            learner.node_id,
+                            Peer {
+                                identity: learner.replication_identity(),
+                                addresses: Vec::new(),
+                            },
+                        ),
+                    ]),
+                    leaf_pins: BTreeMap::from([
+                        (seed.node_id, seed_new_key.subject_public_key_info()),
+                        (learner.node_id, learner_key.subject_public_key_info()),
+                    ]),
+                    alternate_leaf_pins: BTreeMap::from([(
+                        seed.node_id,
+                        seed_old_key.subject_public_key_info(),
+                    )]),
+                    final_disposition: None,
+                }),
+            },
+            authority: learner_ca,
+        };
+        save(&path.join(BOOTSTRAP_FILE), &replica.provision, false).unwrap();
+        save(&path.join(CA_FILE), &replica.authority, false).unwrap();
+        for _ in 0..2 {
+            let (store, transport) = replica
+                .open(
+                    path,
+                    &database,
+                    SnapshotLimits::default(),
+                    CERTIFICATE_SECONDS,
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            replica.publish(path, &store, None).await.unwrap();
+            assert_eq!(store.health().await.unwrap().last_applied, None);
+            // A real TLS peer authenticates, but serves no Raft frames. No
+            // applied membership can replace the verified seed configuration.
+            let (opened, accepted) = tokio::time::timeout(DEADLINE, async {
+                tokio::join!(transport.transport.open(&peer), listener.accept())
+            })
+            .await
+            .unwrap();
+            assert_eq!(opened.unwrap().peer, seed.replication_identity());
+            assert_eq!(accepted.unwrap().peer, learner.replication_identity());
+            assert_eq!(store.health().await.unwrap().last_applied, None);
+            store.shutdown().await.unwrap();
+            drop(transport);
+            replica = BootstrapReplica {
+                provision: load(&path.join(BOOTSTRAP_FILE)).unwrap().unwrap(),
+                authority: load(&path.join(CA_FILE)).unwrap().unwrap(),
+            };
+        }
     }
 }
