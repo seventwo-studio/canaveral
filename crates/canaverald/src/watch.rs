@@ -2,7 +2,9 @@ use crate::{
     api::State,
     auth,
     cursor::{Owner, Position},
-    now, ApiResult, Limits,
+    now,
+    transport::ConnectionPermit,
+    ApiResult, Limits,
 };
 use axum::{
     extract::{
@@ -21,12 +23,13 @@ use std::{
 };
 use tokio::{
     sync::{watch, OwnedSemaphorePermit, Semaphore},
-    time::timeout,
+    time::{interval_at, timeout, Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
 
 const PROTOCOL: &str = "canaveral.watch.v1";
 const SEND_LIMIT: Duration = Duration::from_millis(250);
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const READ_LIMIT: Duration = Duration::from_secs(2);
 
 /// Coalesces committed changes and wakes idle streams. A writer outside the
@@ -54,6 +57,7 @@ type Owners = Arc<Mutex<BTreeMap<Owner, usize>>>;
 
 pub(crate) struct Admission {
     permits: Arc<Semaphore>,
+    handshakes: Arc<Semaphore>,
     per_owner: usize,
     owners: Owners,
 }
@@ -62,9 +66,16 @@ impl Admission {
     pub(crate) fn new(limits: Limits) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(limits.watch_streams)),
+            handshakes: Arc::new(Semaphore::new(32)),
             per_owner: limits.watches_per_principal,
             owners: Owners::default(),
         }
+    }
+
+    fn handshake(&self) -> ApiResult<OwnedSemaphorePermit> {
+        Arc::clone(&self.handshakes)
+            .try_acquire_owned()
+            .map_err(|_| ErrorCode::RateLimited.into())
     }
 
     fn take(&self) -> ApiResult<AdmissionPermit> {
@@ -212,15 +223,30 @@ pub(crate) async fn upgrade<S: Store + 'static>(
         return Err(ErrorCode::UpgradeRequired.into());
     }
     let (scope, cursor) = request_scope(parts.uri.query())?;
-    let mut admission = state.watch_limits.take()?;
+    let pending = state.watch_limits.handshake()?;
     let actor = auth::authenticate(&parts.headers)
         .map_or(Actor::Anonymous, |credentials| credentials.actor);
-    let viewer = viewer(&state, actor).await;
-    if let Ok(viewer) = &viewer {
-        state.watch_limits.attach(&mut admission, viewer.owner)?;
-    }
-    let connection = parts.extensions.remove::<Arc<OwnedSemaphorePermit>>();
     let changes = state.config.change_signal.subscribe();
+    let access = match timeout(
+        READ_LIMIT.min(state.config.limits.request_timeout / 2),
+        prepare_access(&state, actor, scope, cursor),
+    )
+    .await
+    {
+        Ok(access) => access,
+        Err(_) => Err(WatchRefusal::StoreUnavailable),
+    };
+    let (admission, refused) = if let Ok(access) = &access {
+        let mut admission = state.watch_limits.take()?;
+        state
+            .watch_limits
+            .attach(&mut admission, access.viewer.owner)?;
+        drop(pending);
+        (Some(admission), None)
+    } else {
+        (None, Some(pending))
+    };
+    let connection = parts.extensions.remove::<Arc<ConnectionPermit>>();
     Ok(ws
         .protocols([PROTOCOL])
         .max_message_size(1024)
@@ -228,18 +254,25 @@ pub(crate) async fn upgrade<S: Store + 'static>(
         .write_buffer_size(0)
         .max_write_buffer_size(32 * 1024)
         .on_upgrade(move |mut socket| async move {
-            let _admission = admission;
             let _connection = connection;
             let result = tokio::select! {
-                result = serve_watch(&mut socket, &state, viewer, scope, cursor, changes) => result,
-                () = stopped(state.shutdown.clone()) => {
-                    close(&mut socket, 1001).await;
-                    return;
-                }
+                result = serve_watch(&mut socket, &state, access, changes) => result,
+                () = stopped(state.shutdown.clone()) => Ok(Some(1001)),
             };
-            if let Err(refusal) = result {
-                if send(&mut socket, WatchMessage::problem(refusal)).await {
-                    close(&mut socket, refusal.close_code()).await;
+            let code = match result {
+                Ok(code) => code,
+                Err(refusal) => send(&mut socket, WatchMessage::problem(refusal))
+                    .await
+                    .then(|| refusal.close_code()),
+            };
+            if let Some(code) = code {
+                if close(&mut socket, code).await {
+                    // The stream's slots are free as soon as the close frame
+                    // is written. The connection then stays open for a bounded
+                    // time so a peer that is still writing receives the close
+                    // frame instead of a reset.
+                    drop((admission, refused));
+                    drain(&mut socket).await;
                 }
             }
         }))
@@ -267,34 +300,48 @@ async fn stopped(stop: Option<watch::Receiver<()>>) {
     }
 }
 
-async fn close(socket: &mut WebSocket, code: u16) {
+async fn close(socket: &mut WebSocket, code: u16) -> bool {
     let frame = CloseFrame {
         code,
         reason: "".into(),
     };
-    let _ = timeout(SEND_LIMIT, socket.send(Message::Close(Some(frame)))).await;
+    bounded_send(socket.send(Message::Close(Some(frame)))).await
 }
 
-async fn serve_watch<S: Store>(
-    socket: &mut WebSocket,
+/// Reads and discards frames until the peer answers the close frame, ends the
+/// connection or `CLOSE_LIMIT` passes.
+async fn drain(socket: &mut WebSocket) {
+    let _ = timeout(CLOSE_LIMIT, async {
+        while let Some(Ok(message)) = socket.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+struct Access {
+    viewer: Viewer,
+    scope: Scope,
+    cursor: Cursor,
+}
+
+async fn prepare_access<S: Store>(
     state: &State<S>,
-    viewer: Result<Viewer, WatchRefusal>,
+    actor: Actor,
     watch: WatchScope,
     resume: Option<String>,
-    mut changes: watch::Receiver<()>,
-) -> Result<(), WatchRefusal> {
-    let viewer = viewer?;
-    let snapshot = timeout(
-        READ_LIMIT,
-        state.read(viewer.actor, QueryKind::WatchCheckpoint(watch)),
-    )
-    .await
-    .map_err(|_| WatchRefusal::StoreUnavailable)?
-    .map_err(|error| refusal(error.0, false))?;
+) -> Result<Access, WatchRefusal> {
+    let viewer = viewer(state, actor).await?;
+    let snapshot = state
+        .read(viewer.actor, QueryKind::WatchCheckpoint(watch))
+        .await
+        .map_err(|error| refusal(error.0, false))?;
     let View::WatchCheckpoint(grant) = snapshot.value else {
         return Err(WatchRefusal::StoreUnavailable);
     };
-    let mut cursor = match resume {
+    let cursor = match resume {
         None => snapshot.cursor,
         Some(token) => match state.sealer.open(viewer.owner, &token) {
             Ok(Position::Watch {
@@ -305,13 +352,31 @@ async fn serve_watch<S: Store>(
             _ => return Err(WatchRefusal::CursorExpired),
         },
     };
-    let mut scope = Scope {
+    let scope = Scope {
         actor: viewer.actor,
         watch,
         grant,
         at: now(),
         limit: 1,
     };
+    Ok(Access {
+        viewer,
+        scope,
+        cursor,
+    })
+}
+
+async fn serve_watch<S: Store>(
+    socket: &mut WebSocket,
+    state: &State<S>,
+    access: Result<Access, WatchRefusal>,
+    mut changes: watch::Receiver<()>,
+) -> Result<Option<u16>, WatchRefusal> {
+    let Access {
+        viewer,
+        mut scope,
+        mut cursor,
+    } = access?;
     let remain = async {
         if let Some(expires_at) = viewer.expires_at {
             tokio::time::sleep(Duration::from_secs(expires_at.saturating_sub(now()))).await;
@@ -321,25 +386,46 @@ async fn serve_watch<S: Store>(
     };
     tokio::pin!(remain);
     let mut ready = true;
-    let mut established = false;
     let mut sent = false;
+    let interval = state.config.limits.watch_ping_interval;
+    let mut ping = interval_at(Instant::now() + interval, interval);
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut sequence = 0u64;
+    let mut answered = 0u64;
+
     loop {
         tokio::select! {
-            biased;
             () = &mut remain => return Err(WatchRefusal::NoAccess),
-            () = std::future::ready(()), if ready => {}
-            _ = changes.changed() => {}
-            result = socket.recv() => {
-                match result {
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {
-                        close(socket, 1008).await;
-                        return Ok(());
-                    }
-                    _ => return Ok(()),
+            _ = ping.tick() => {
+                if sequence - answered >= u64::from(state.config.limits.watch_missed_pongs) {
+                    return Ok(Some(1001));
+                }
+                sequence += 1;
+                if !bounded_send(socket.send(Message::Ping(sequence.to_be_bytes().to_vec().into()))).await {
+                    return Ok(None);
                 }
                 continue;
             }
+            result = socket.recv() => {
+                match result {
+                    Some(Ok(Message::Ping(_))) => {}
+                    Some(Ok(Message::Pong(bytes))) => {
+                        if let Ok(token) = <[u8; 8]>::try_from(bytes.as_ref()) {
+                            let token = u64::from_be_bytes(token);
+                            if token > answered && token <= sequence {
+                                answered = token;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                        return Ok(Some(1008));
+                    }
+                    _ => return Ok(None),
+                }
+                continue;
+            }
+            () = std::future::ready(()), if ready => {}
+            _ = changes.changed() => {}
         }
         changes.borrow_and_update();
         scope.at = now();
@@ -349,10 +435,9 @@ async fn serve_watch<S: Store>(
         )
         .await
         .map_err(|_| WatchRefusal::StoreUnavailable)?
-        .map_err(|error| refusal(error.0, established))?;
+        .map_err(|error| refusal(error.0, true))?;
         ready = batch.more;
         cursor = batch.cursor;
-        established = true;
         if let Some(frame) = frame {
             // Nothing from the store or the mutation gate is held during I/O.
             // If a mutation completed before this write started, re-check
@@ -363,7 +448,7 @@ async fn serve_watch<S: Store>(
                 continue;
             }
             if !send(socket, frame).await {
-                return Ok(());
+                return Ok(None);
             }
             sent = true;
         }

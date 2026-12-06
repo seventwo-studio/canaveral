@@ -1,7 +1,7 @@
 use crate::{
     cli::{Failure, Output},
     local,
-    local_status::{self, Monitor, STORE_FILE},
+    local_status::{self, Monitor},
     private_file,
 };
 use canaveral_domain::ErrorCode;
@@ -48,10 +48,16 @@ pub struct Settings {
     pub node_name: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS")]
     pub max_connections: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_MAX_CONNECTIONS_PER_PREFIX")]
+    pub max_connections_per_prefix: Option<usize>,
     #[arg(long, env = "CANAVERAL_CORE_MAX_WATCH_STREAMS")]
     pub max_watch_streams: Option<usize>,
     #[arg(long, env = "CANAVERAL_CORE_MAX_WATCHES_PER_PRINCIPAL")]
     pub max_watches_per_principal: Option<usize>,
+    #[arg(long, env = "CANAVERAL_CORE_WATCH_PING_SECONDS")]
+    pub watch_ping_seconds: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_WATCH_MISSED_PONGS")]
+    pub watch_missed_pongs: Option<u32>,
 }
 
 #[derive(Args)]
@@ -67,7 +73,7 @@ pub struct Serve {
 struct Paths {
     config: PathBuf,
     state: PathBuf,
-    runtime: PathBuf,
+    runtime: Option<PathBuf>,
 }
 
 fn home() -> Result<PathBuf, Failure> {
@@ -92,7 +98,7 @@ fn paths(system: bool) -> Result<Paths, Failure> {
             home()?.join("Library")
         }
         .join("Application Support/Canaveral Core");
-        let runtime = base.join("runtime");
+        let runtime = Some(base.join("runtime"));
         return Ok(Paths {
             config: base.join("config.json"),
             state: base.join("state"),
@@ -103,7 +109,7 @@ fn paths(system: bool) -> Result<Paths, Failure> {
         return Ok(Paths {
             config: PathBuf::from("/etc").join(CORE).join("config.json"),
             state: PathBuf::from("/var/lib").join(CORE),
-            runtime: PathBuf::from("/run").join(CORE),
+            runtime: Some(PathBuf::from("/run").join(CORE)),
         });
     }
     let home = home()?;
@@ -111,7 +117,7 @@ fn paths(system: bool) -> Result<Paths, Failure> {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .map_or_else(|| state.join("runtime"), |path| path.join(CORE));
+        .map(|path| path.join(CORE));
     Ok(Paths {
         config: xdg("XDG_CONFIG_HOME", || home.join(".config")).join("config.json"),
         state,
@@ -173,6 +179,18 @@ impl Serve {
                     .max_watches_per_principal
                     .or(file.max_watches_per_principal)
                     .unwrap_or(defaults.watches_per_principal),
+                connections_per_prefix: flags
+                    .max_connections_per_prefix
+                    .or(file.max_connections_per_prefix)
+                    .unwrap_or(defaults.connections_per_prefix),
+                watch_ping_interval: flags
+                    .watch_ping_seconds
+                    .or(file.watch_ping_seconds)
+                    .map_or(defaults.watch_ping_interval, std::time::Duration::from_secs),
+                watch_missed_pongs: flags
+                    .watch_missed_pongs
+                    .or(file.watch_missed_pongs)
+                    .unwrap_or(defaults.watch_missed_pongs),
                 ..defaults
             },
         };
@@ -190,7 +208,8 @@ impl Serve {
         let runtime = flags
             .runtime_dir
             .or(file.runtime_dir)
-            .unwrap_or(paths.runtime);
+            .or(paths.runtime)
+            .unwrap_or_else(|| state.join("runtime"));
         private_file::private_dir(&state).map_err(|_| local("could not create state directory"))?;
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
@@ -308,12 +327,11 @@ pub fn inspect_local(
         settings.state_dir,
         defaults.state,
     );
-    let runtime = directory(
-        runtime,
-        "CANAVERAL_CORE_RUNTIME_DIR",
-        settings.runtime_dir,
-        defaults.runtime,
-    );
+    let runtime = runtime
+        .or_else(|| env::var_os("CANAVERAL_CORE_RUNTIME_DIR").map(PathBuf::from))
+        .or(settings.runtime_dir)
+        .or(defaults.runtime)
+        .unwrap_or_else(|| state.join("runtime"));
     local_status::inspect(&state, &runtime)
 }
 
@@ -325,7 +343,7 @@ struct StoreIdentity {
 }
 
 async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
-    let path = state.join(STORE_FILE);
+    let path = local_status::store_path(state)?;
     let marker = state.join("identity.json");
     let startup_error = |error: canaveral_store::OpenError| Failure::Startup(error.to_string());
     match private_file::read(&marker) {
@@ -351,6 +369,9 @@ async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
     let store = match fs::symlink_metadata(&path) {
         Ok(_) => SqliteStore::open(&path, OpenOptions::default()).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let directory = path.parent().expect("store directory");
+            private_file::private_dir(directory)
+                .map_err(|_| local("could not create the private store directory"))?;
             SqliteStore::create(&path, OpenOptions::default()).await
         }
         Err(_) => return Err(local("could not inspect the store database path")),

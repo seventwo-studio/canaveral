@@ -1,19 +1,27 @@
+use crate::auth::Prefix;
 use crate::{api::router_with_shutdown, ApiConfig, ChangeSignal, Diagnostics, Limits};
-use axum::{
-    body::Body,
-    extract::{ConnectInfo, Request},
-    http::{header, HeaderValue, Method, StatusCode},
-    response::{IntoResponse, Response},
-};
-use canaveral_domain::Store;
+use axum::extract::ConnectInfo;
+use canaveral_domain::{ErrorCode, Problem, Store};
 use hyper::server::conn::http1;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use std::{
-    error::Error, future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration,
+    collections::HashMap,
+    error::Error,
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinSet,
+    time::{timeout, Instant},
+};
 use tokio_rustls::TlsAcceptor;
-use tower_http::services::{ServeDir, ServeFile};
 
 pub type ServerError = Box<dyn Error + Send + Sync>;
 
@@ -135,7 +143,10 @@ pub async fn serve_with_diagnostics<S: Store + 'static>(
     shutdown: impl Future<Output = ()>,
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<(), ServerError> {
-    let slots = Arc::new(tokio::sync::Semaphore::new(listener.api.limits.connections));
+    let limits = listener.api.limits;
+    let slots = ConnectionLimit::new(limits);
+    let response = connection_refusal();
+    let mut next_refusal = Instant::now();
     let (active, stop) = tokio::sync::watch::channel(());
     let app = router_with_shutdown(store, listener.api, Some(stop), diagnostics)
         .await
@@ -147,8 +158,16 @@ pub async fn serve_with_diagnostics<S: Store + 'static>(
         tokio::select! {
             _ = &mut shutdown => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
-            (stream, peer) = accept_resilient(|| listener.listener.accept(), &mut retry_at) => {
-                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else { continue; };
+            (mut stream, peer) = accept_resilient(|| listener.listener.accept(), &mut retry_at) => {
+                let Some(permit) = slots.take(peer.ip()) else {
+                    // A TLS client cannot read an HTTP reply before a handshake.
+                    // Never start an extra handshake or task at admission capacity.
+                    if listener.tls.is_none() && Instant::now() >= next_refusal {
+                        next_refusal = Instant::now() + Duration::from_millis(25);
+                        let _ = timeout(Duration::from_millis(50), stream.write_all(&response)).await;
+                    }
+                    continue;
+                };
                 let service = TowerToHyperService::new(app.clone()
                     .layer(axum::Extension(ConnectInfo(peer)))
                     .layer(axum::Extension(Arc::new(permit))));
@@ -156,7 +175,7 @@ pub async fn serve_with_diagnostics<S: Store + 'static>(
                 let tls = listener.tls.clone();
                 connections.spawn(async move {
                     let mut http = http1::Builder::new();
-                    http.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10))
+                    http.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(limits.header_timeout)
                         .max_buf_size(16 * 1024).max_headers(64);
                     if let Some(tls) = tls {
                         if let Ok(Ok(stream)) = timeout(Duration::from_secs(10), tls.accept(stream)).await {
@@ -174,6 +193,72 @@ pub async fn serve_with_diagnostics<S: Store + 'static>(
     connections.shutdown().await;
     active.closed().await;
     Ok(())
+}
+
+type PrefixCounts = Arc<Mutex<HashMap<Prefix, usize>>>;
+
+struct ConnectionLimit {
+    slots: Arc<Semaphore>,
+    per_prefix: usize,
+    prefixes: PrefixCounts,
+}
+
+pub(crate) struct ConnectionPermit {
+    _slot: OwnedSemaphorePermit,
+    prefix: Option<(PrefixCounts, Prefix)>,
+}
+
+impl ConnectionLimit {
+    fn new(limits: Limits) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limits.connections)),
+            per_prefix: limits.connections_per_prefix,
+            prefixes: PrefixCounts::default(),
+        }
+    }
+
+    fn take(&self, ip: IpAddr) -> Option<ConnectionPermit> {
+        let slot = Arc::clone(&self.slots).try_acquire_owned().ok()?;
+        let prefix = if ip.to_canonical().is_loopback() {
+            None
+        } else {
+            let prefix = Prefix::from(ip);
+            let mut prefixes = self.prefixes.lock().ok()?;
+            let count = prefixes.entry(prefix).or_default();
+            if *count >= self.per_prefix {
+                return None;
+            }
+            *count += 1;
+            Some((Arc::clone(&self.prefixes), prefix))
+        };
+        Some(ConnectionPermit {
+            _slot: slot,
+            prefix,
+        })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        if let Some((counts, prefix)) = &self.prefix {
+            if let Ok(mut counts) = counts.lock() {
+                let count = counts.get_mut(prefix).expect("registered prefix");
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(prefix);
+                }
+            }
+        }
+    }
+}
+
+fn connection_refusal() -> Vec<u8> {
+    let problem =
+        serde_json::to_string(&Problem::from(ErrorCode::RateLimited)).expect("fixed problem body");
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nRetry-After: 1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{problem}",
+        problem.len(),
+    ).into_bytes()
 }
 
 async fn accept_resilient<T, F, Attempt>(mut accept: F, retry_at: &mut tokio::time::Instant) -> T
@@ -202,58 +287,33 @@ fn accept_backoff(error: &io::Error) -> Duration {
     }
 }
 
-pub(crate) async fn static_file(directory: PathBuf, request: Request) -> Response {
-    if !matches!(*request.method(), Method::GET | Method::HEAD) {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    }
-    let path = request.uri().path();
-    let navigation = !path.rsplit('/').next().unwrap_or_default().contains('.')
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value.split(',').any(|entry| {
-                    entry
-                        .split(';')
-                        .next()
-                        .is_some_and(|mime| mime.trim() == "text/html")
-                })
-            });
-    let method = request.method().clone();
-    let conditionals = request.headers().clone();
-    let mut dir = ServeDir::new(&directory);
-    let mut response = match dir.try_call(request).await {
-        Ok(response) => response.map(Body::new),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
-    if navigation && response.status() == StatusCode::NOT_FOUND {
-        let mut fallback = Request::new(Body::empty());
-        *fallback.method_mut() = method;
-        for name in [header::IF_MODIFIED_SINCE, header::IF_UNMODIFIED_SINCE] {
-            if let Some(value) = conditionals.get(&name) {
-                fallback.headers_mut().insert(name, value.clone());
-            }
-        }
-        let mut file = ServeFile::new(directory.join("index.html"));
-        response = match file.try_call(fallback).await {
-            Ok(response) => response.map(Body::new),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_limit_counts_prefixes_and_releases_slots() {
+        for (one, same_prefix, different_prefix) in [
+            ("192.0.2.1", "::ffff:192.0.2.250", "192.0.3.1"),
+            ("2001:db8:0:1::1", "2001:db8:0:1::32", "2001:db8:0:2::1"),
+        ] {
+            let limits = ConnectionLimit::new(Limits {
+                connections: 4,
+                connections_per_prefix: 1,
+                ..Limits::default()
+            });
+            let first = limits.take(one.parse().unwrap()).unwrap();
+            assert!(limits.take(same_prefix.parse().unwrap()).is_none());
+            let other = limits.take(different_prefix.parse().unwrap()).unwrap();
+            let local = limits.take("127.0.0.1".parse().unwrap()).unwrap();
+            let mapped = limits.take("::ffff:127.0.0.1".parse().unwrap()).unwrap();
+            assert!(limits.take("::1".parse().unwrap()).is_none());
+            drop(first);
+            assert!(limits.take(same_prefix.parse().unwrap()).is_some());
+            drop((other, local, mapped));
+            assert!(limits.prefixes.lock().unwrap().is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn transient_accept_errors_retry_the_listener() {

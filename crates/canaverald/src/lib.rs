@@ -3,8 +3,10 @@
 //! HTTP control plane and local host supervision for Canaveral.
 
 mod api;
+mod asset_types;
 mod auth;
 mod cursor;
+mod dashboard;
 mod diagnostics;
 mod host;
 mod limits;
@@ -12,6 +14,7 @@ mod transport;
 mod watch;
 
 pub use api::{router, ApiConfig, API_ROUTES};
+pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;
 pub use host::{initialise, initialise_durable, Bootstrap, NodeIdentity};
 pub use limits::Limits;

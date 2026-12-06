@@ -39,14 +39,7 @@ pub fn read_owned_credential(path: &Path) -> io::Result<String> {
         )
     };
     let file = open_private(path, false)?;
-    let owner = std::process::Command::new("/usr/bin/id")
-        .arg("-u")
-        .output()?;
-    let uid: u32 = std::str::from_utf8(&owner.stdout)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .filter(|_| owner.status.success())
-        .ok_or_else(bad_owner)?;
+    let uid = rustix::process::geteuid().as_raw();
     let metadata = file.metadata()?;
     if metadata.uid() != uid || metadata.mode() & 0o7777 != 0o600 {
         return Err(bad_owner());
