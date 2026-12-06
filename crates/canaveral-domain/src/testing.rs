@@ -1746,6 +1746,7 @@ async fn verify_cluster(
         host: [HostRole::Vm].into_iter().collect(),
     };
     let budgets = NodeBudgets {
+        volume_bytes: 0,
         permanent: Resources {
             cpu_millicores: 500,
             ..Resources::default()

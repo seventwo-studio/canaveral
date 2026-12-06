@@ -7,6 +7,9 @@ test('workload driver methods and reconciliation states are derived from Rust', 
   assert.deepEqual(trait, ['observe', 'create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('VolumeOperation.ResolveDetach'));
+  assert.ok(state.includes('VolumeEvent.DetachUnknown'));
+  assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
 });
 
 function fixture() {

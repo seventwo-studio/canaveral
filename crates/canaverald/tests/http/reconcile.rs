@@ -3671,3 +3671,222 @@ async fn absent_restart_survives_kills_before_and_after_each_effect() {
     assert_eq!(engines[&1].state, DriverState::Absent);
     assert_eq!(engines[&2].state, DriverState::Running { ready: true });
 }
+
+#[tokio::test]
+async fn volume_first_create_waits_for_the_whole_replica_attachment() {
+    let mut f = ReconcileFixture::build(true, 200).await;
+    let project = f.object.collection.project().unwrap();
+    f.object.collection = Collection::Permanent {
+        project,
+        resource_kind: PermanentKind::Service,
+    };
+    let volume = volume_object(project, id(7000));
+    let second = volume_object(project, id(7002));
+    let mut spec = permanent_spec(PermanentKind::Service);
+    let PermanentConfig::Service(service) = &mut spec.workload else {
+        unreachable!()
+    };
+    let mut worker = service.containers[0].clone();
+    worker.name = "worker".to_owned();
+    worker.ports.clear();
+    worker.volumes.push(VolumeRef { id: second.id });
+    service.containers[0]
+        .volumes
+        .push(VolumeRef { id: volume.id });
+    service.containers.push(worker);
+    f.create(spec).await;
+    let mut controller = f.reconciler();
+    f.passes(&mut controller, 12).await;
+    assert!(f.fake.0.lock().unwrap().is_empty());
+    assert!(f
+        .view()
+        .await
+        .unwrap()
+        .resource
+        .conditions
+        .iter()
+        .any(|condition| condition.kind == PermanentConditionType::VolumeNotReady));
+
+    let View::Resource(Resource::Node(host)) = f
+        .store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: f.node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing local node")
+    };
+    let actor = Actor::Node(f.node);
+    commit(
+        &f.store,
+        actor,
+        Mutation::ReportInventory {
+            node_id: f.node.node_id,
+            incarnation: f.node.incarnation,
+            inventory: NodeInventory {
+                reported_at: host.inventory.reported_at + 1,
+                disk: Some(DiskInventory {
+                    total_bytes: 8192,
+                    available_bytes: 8192,
+                }),
+                ..host.inventory
+            },
+        },
+        None,
+    )
+    .await;
+    let View::Resource(Resource::Node(host)) = f
+        .store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: f.node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("missing local node")
+    };
+    let mut roles = host.cluster.roles.clone();
+    roles.host.insert(HostRole::Volume);
+    commit(
+        &f.store,
+        f.owner,
+        Mutation::ConfigureNode {
+            node: f.node,
+            name: None,
+            roles: Some(roles),
+            tenancy: None,
+            budgets: Some(NodeBudgets {
+                volume_bytes: 8192,
+                ..host.cluster.budgets
+            }),
+        },
+        Some(host.version),
+    )
+    .await;
+    let copies = [(volume, id(7001)), (second, id(7003))];
+    for (volume, copy_id) in copies {
+        commit(
+            &f.store,
+            f.owner,
+            Mutation::CreateVolume {
+                object: volume,
+                spec: VolumeSpec {
+                    size_bytes: 4096,
+                    placement: VolumePlacement::Scheduled,
+                },
+            },
+            None,
+        )
+        .await;
+        let View::VolumeAllocation(Some(plan)) = f
+            .read(QueryKind::PlanVolume { object: volume })
+            .await
+            .unwrap()
+        else {
+            panic!("no storage placement")
+        };
+        commit(
+            &f.store,
+            actor,
+            Mutation::AllocateVolume {
+                object: volume,
+                copy_id,
+                node: plan.node,
+                expected_ledger: plan.ledger_revision,
+            },
+            Some(plan.volume_version),
+        )
+        .await;
+    }
+    f.passes(&mut controller, 12).await;
+    assert!(f.fake.0.lock().unwrap().is_empty());
+    let store = &f.store;
+    let engine = |volume, copy_id, operation, epoch| async move {
+        let result = attempt(
+            store,
+            actor,
+            Mutation::BeginVolumeOperation {
+                object: volume,
+                copy_id,
+                generation: 1,
+                epoch,
+                operation,
+            },
+            None,
+        )
+        .await;
+        let Applied::VolumeDispatch(dispatch) = result else {
+            panic!("{result:?}")
+        };
+        dispatch
+    };
+    let finish = |volume, copy_id, dispatch: VolumeDispatch, sequence, event| async move {
+        commit(
+            store,
+            actor,
+            Mutation::ReportVolume {
+                object: volume,
+                report: VolumeReport {
+                    operation_id: dispatch.operation_id,
+                    copy_id,
+                    generation: dispatch.generation,
+                    epoch: dispatch.epoch,
+                    sequence,
+                    consumer: dispatch.consumer,
+                    event,
+                },
+            },
+            None,
+        )
+        .await;
+    };
+    for (volume, copy_id) in copies {
+        let provision = engine(volume, copy_id, VolumeOperation::Provision, 1).await;
+        finish(
+            volume,
+            copy_id,
+            provision,
+            1,
+            VolumeEvent::Provisioned { size_bytes: 4096 },
+        )
+        .await;
+    }
+    f.passes(&mut controller, 24).await;
+    for (volume, copy_id) in copies {
+        assert!(f
+            .fake
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .all(|entry| entry.calls.is_empty()));
+        let Ok(View::VolumeCopy {
+            copy: Some(copy), ..
+        }) = f.read(QueryKind::VolumeCopy { object: volume }).await
+        else {
+            panic!("missing copy")
+        };
+        assert!(copy.attachment.is_some());
+        let attach = engine(volume, copy_id, VolumeOperation::Attach, copy.epoch).await;
+        finish(volume, copy_id, attach, 2, VolumeEvent::Attached).await;
+        f.passes(&mut controller, 24).await;
+    }
+    f.passes(&mut controller, 24).await;
+    assert_eq!(
+        f.view().await.unwrap().resource.observed[0].state,
+        ReplicaState::Ready
+    );
+}

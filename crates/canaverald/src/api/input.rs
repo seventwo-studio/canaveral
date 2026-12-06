@@ -87,6 +87,7 @@ input!(EphemeralSubmit {
     preemptible: bool,
     queue_ttl_seconds: Option<u32>,
 });
+input!(VolumeGrow { size_bytes: u64 });
 input!(PermanentWrite { spec: serde_json::Value, manager: Option<PermanentManager> });
 input!(PermanentManagementPut {
     manager: PermanentManager
@@ -230,6 +231,17 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (Volume, &Method::PUT) => Mutation::CreateVolume {
+            object: endpoint.object(&ids)?,
+            spec: body::<VolumeSpec>(request).await?,
+        },
+        (Volume, &Method::PATCH) => Mutation::GrowVolume {
+            object: endpoint.object(&ids)?,
+            size_bytes: body::<VolumeGrow>(request).await?.size_bytes,
+        },
+        (Volume, &Method::DELETE) => Mutation::DeleteVolume {
+            object: endpoint.object(&ids)?,
+        },
         (PermanentItem(_), &Method::PUT) => {
             let input: PermanentWrite = body(request).await?;
             Mutation::CreatePermanent {

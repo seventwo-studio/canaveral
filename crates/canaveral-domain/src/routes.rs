@@ -620,7 +620,53 @@ route!(
     "Mutation::ManagePermanent",
     [ManagePermanent]
 );
+route!(
+    LIST_VOLUMES,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/volumes",
+    "listVolumes",
+    "QueryKind::List(Volumes)",
+    [ReadVolume]
+);
+route!(
+    GET_VOLUME,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "getVolume",
+    "QueryKind::Get(Volumes)",
+    [ReadVolume]
+);
+route!(
+    CREATE_VOLUME,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "createVolume",
+    "Mutation::CreateVolume",
+    [WriteVolume]
+);
+route!(
+    GROW_VOLUME,
+    "PATCH",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "growVolume",
+    "Mutation::GrowVolume",
+    [WriteVolume]
+);
+route!(
+    DELETE_VOLUME,
+    "DELETE",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}",
+    "deleteVolume",
+    "Mutation::DeleteVolume",
+    [WriteVolume]
+);
+
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    LIST_VOLUMES,
+    GET_VOLUME,
+    CREATE_VOLUME,
+    GROW_VOLUME,
+    DELETE_VOLUME,
     LIST_VM,
     GET_VM,
     CREATE_VM,

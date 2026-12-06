@@ -1,0 +1,840 @@
+use super::*;
+
+struct Volumes {
+    tx: MemoryTransaction,
+    operator: Actor,
+    owner: Actor,
+    project: ProjectScope,
+    sequence: u64,
+}
+
+impl Volumes {
+    fn new() -> Self {
+        let (mut tx, operator) = fixture();
+        let (owner, account) = put_person(&mut tx, 20, false);
+        let project = ProjectScope {
+            organisation_id: id(130),
+            project_id: id(131),
+        };
+        put_tenant(
+            &mut tx,
+            project,
+            &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
+        );
+        for actor in [HOST, SECOND] {
+            let mut node = fixture_node(&tx, actor);
+            node.inventory = inventory([4, 1_000_000, ORGANISATION_VOLUME_BYTES, 1700], AT);
+            node.cluster
+                .roles
+                .host
+                .extend([HostRole::Container, HostRole::Volume]);
+            node.cluster.roles.control = true;
+            node.cluster.tenancy = NodeTenancy::Dedicated {
+                organisation_id: project.organisation_id,
+            };
+            node.cluster.budgets.volume_bytes = MAX_VOLUME_BYTES;
+            put_node(&mut tx, node);
+        }
+        Self {
+            tx,
+            operator,
+            owner,
+            project,
+            sequence: 10_000,
+        }
+    }
+
+    fn send(&mut self, actor: Actor, version: Option<Version>, mutation: Mutation) -> Applied {
+        self.sequence += 1;
+        run(
+            &mut self.tx,
+            command(actor, self.sequence, version, mutation),
+        )
+    }
+
+    fn create(&mut self, id: u128, size_bytes: u64) -> (Object, Applied) {
+        let object = volume_object(self.project, super::id(id));
+        let result = self.send(
+            self.owner,
+            None,
+            Mutation::CreateVolume {
+                object,
+                spec: VolumeSpec {
+                    size_bytes,
+                    placement: VolumePlacement::Scheduled,
+                },
+            },
+        );
+        (object, result)
+    }
+
+    fn allocate(&mut self, object: Object, copy_id: Uuid, node: NodeActor) -> Applied {
+        let revision = self.ledger(node).revision;
+        let version = self.volume(object).version;
+        self.send(
+            Actor::Node(CONTROL),
+            Some(version),
+            Mutation::AllocateVolume {
+                object,
+                copy_id,
+                node,
+                expected_ledger: revision,
+            },
+        )
+    }
+
+    fn begin(&mut self, object: Object, operation: VolumeOperation) -> Applied {
+        let copy = self.copy(object);
+        let generation = self.volume(object).generation;
+        self.send(
+            Actor::Node(copy.node),
+            None,
+            Mutation::BeginVolumeOperation {
+                object,
+                copy_id: copy.id,
+                generation,
+                epoch: copy.epoch,
+                operation,
+            },
+        )
+    }
+
+    fn report(&self, object: Object, event: VolumeEvent) -> VolumeReport {
+        let copy = self.copy(object);
+        let dispatch = copy.dispatch.unwrap();
+        VolumeReport {
+            operation_id: dispatch.operation_id,
+            copy_id: copy.id,
+            generation: dispatch.generation,
+            epoch: dispatch.epoch,
+            consumer: dispatch.consumer,
+            sequence: copy.observed_sequence + 1,
+            event,
+        }
+    }
+
+    fn complete(&mut self, object: Object, event: VolumeEvent) -> Applied {
+        let copy = self.copy(object);
+        let report = self.report(object, event);
+        self.send(
+            Actor::Node(copy.node),
+            None,
+            Mutation::ReportVolume { object, report },
+        )
+    }
+
+    fn volume(&self, object: Object) -> Volume {
+        let View::Resource(Resource::Volume(value)) = read_as(
+            &self.tx,
+            self.owner,
+            QueryKind::Get(Subject::Object(object)),
+        )
+        .unwrap() else {
+            panic!("no volume")
+        };
+        *value
+    }
+
+    fn ledger(&self, actor: NodeActor) -> CapacityLedger {
+        mutation::node_ledger(&self.tx, actor.node_id).unwrap()
+    }
+
+    fn copy(&self, object: Object) -> VolumeCopy {
+        let View::VolumeCopy {
+            copy: Some(copy), ..
+        } = read_as(
+            &self.tx,
+            Actor::Node(CONTROL),
+            QueryKind::VolumeCopy { object },
+        )
+        .unwrap()
+        else {
+            panic!("no copy")
+        };
+        *copy
+    }
+
+    fn workload(&mut self, volume: Object, replicas: u16) -> Object {
+        let object = obj(
+            Collection::Permanent {
+                project: self.project,
+                resource_kind: PermanentKind::Service,
+            },
+            id(900),
+        );
+        let spec = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "name": "with-data",
+            "workload": { "kind": "service", "config": {
+                "replicas": replicas, "architecture": "aarch64",
+                "containers": [{
+                    "name":"main","image":{"id":id(50)},"ports":[],"healthCheck":null,
+                    "resources":{"cpuMillicores":10,"memoryBytes":0,"diskBytes":4096,"gpuMemoryBytes":0},
+                    "restartPolicy":"always","volumes":[{"id":volume.id}],"secrets":[]
+                }]
+            }}
+        })).unwrap();
+        assert!(matches!(
+            self.send(
+                self.owner,
+                None,
+                Mutation::CreatePermanent {
+                    object,
+                    spec,
+                    manager: PermanentManager::Direct,
+                }
+            ),
+            Applied::Resource(_)
+        ));
+        object
+    }
+
+    fn grant(&mut self, object: Object, replica: u16) -> PermanentWork {
+        let expected_revision = self.ledger(HOST).revision;
+        let assigned = self.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::AssignPermanent {
+                object,
+                replica,
+                generation: 1,
+                node: HOST,
+                expected_revision,
+            },
+        );
+        assert!(matches!(assigned, Applied::Resource(_)), "{assigned:?}");
+        let Applied::PermanentPermit(permit) = self.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::PermitPermanentReport {
+                object,
+                replica,
+                generation: 1,
+                node: HOST,
+            },
+        ) else {
+            panic!("permit refused");
+        };
+        PermanentWork {
+            object,
+            replica,
+            permit,
+        }
+    }
+}
+
+#[test]
+fn volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes() {
+    let mut f = Volumes::new();
+    let (volume, created) = f.create(300, MAX_VOLUME_BYTES);
+    assert!(matches!(created, Applied::Resource(_)));
+    let View::VolumeAllocation(Some(plan)) = read_as(
+        &f.tx,
+        Actor::Node(CONTROL),
+        QueryKind::PlanVolume { object: volume },
+    )
+    .unwrap() else {
+        panic!("no plan")
+    };
+    assert_eq!(plan.node, HOST);
+    assert!(matches!(
+        f.allocate(volume, id(400), HOST),
+        Applied::Resource(_)
+    ));
+    let losing_ledger = f.ledger(SECOND);
+    assert_eq!(
+        f.send(
+            Actor::Node(CONTROL),
+            Some(plan.volume_version),
+            Mutation::AllocateVolume {
+                object: volume,
+                copy_id: id(401),
+                node: SECOND,
+                expected_ledger: losing_ledger.revision,
+            }
+        ),
+        Applied::PermanentVersionConflict { version: 2 }
+    );
+    assert_eq!(f.ledger(SECOND), losing_ledger);
+
+    let (extra, _) = f.create(301, 4096);
+    let at_limit = f.ledger(HOST);
+    assert_eq!(
+        f.allocate(extra, id(401), HOST),
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+    assert_eq!(f.ledger(HOST), at_limit);
+    assert!(matches!(
+        f.allocate(extra, id(401), SECOND),
+        Applied::Resource(_)
+    ));
+    f.begin(volume, VolumeOperation::Provision);
+    assert!(matches!(
+        f.complete(
+            volume,
+            VolumeEvent::Provisioned {
+                size_bytes: MAX_VOLUME_BYTES
+            }
+        ),
+        Applied::Resource(_)
+    ));
+
+    let workload = f.workload(volume, 1);
+    // Fixture compute disk is explicitly budgeted alongside copy occupancy.
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    f.grant(workload, 0);
+    let expected_revision = f.ledger(HOST).revision;
+    assert!(matches!(
+        f.send(
+            Actor::Node(CONTROL),
+            None,
+            Mutation::SetPlacementHold {
+                node: HOST,
+                expected_revision,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: true
+                },
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    let retained = f.ledger(HOST);
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.roles.host.remove(&HostRole::Volume);
+    assert_eq!(
+        f.send(
+            f.operator,
+            Some(host.version),
+            Mutation::ConfigureNode {
+                node: HOST,
+                name: None,
+                roles: Some(host.cluster.roles),
+                budgets: None,
+                tenancy: None,
+            }
+        ),
+        Applied::Rejected(ErrorCode::RoleHasReservations)
+    );
+    assert_eq!(
+        f.send(
+            f.operator,
+            Some(host.version),
+            Mutation::RemoveNode {
+                node: HOST,
+                force: false
+            }
+        ),
+        Applied::Rejected(ErrorCode::NodeHasReservations)
+    );
+    assert!(retained.reservations.is_empty());
+    assert_eq!(
+        retained.volume_copies.get(&id(400)),
+        Some(&MAX_VOLUME_BYTES)
+    );
+}
+
+#[test]
+fn volume_logical_quota_is_exact_and_delete_retains_tombstone() {
+    let mut f = Volumes::new();
+    for index in 0..4 {
+        let (_, outcome) = f.create(300 + index, MAX_VOLUME_BYTES);
+        assert!(matches!(outcome, Applied::Resource(_)));
+    }
+    assert_eq!(
+        f.create(304, 4096).1,
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+    let first = volume_object(f.project, id(300));
+    assert_eq!(
+        f.send(f.owner, Some(1), Mutation::DeleteVolume { object: first }),
+        Applied::Empty
+    );
+    assert_eq!(
+        f.create(300, 4096).1,
+        Applied::Rejected(ErrorCode::AlreadyExists)
+    );
+    assert!(matches!(f.create(304, 4096).1, Applied::Resource(_)));
+    let organisation = EphemeralScope::Organisation {
+        organisation_id: f.project.organisation_id,
+    };
+    f.tx.put(
+        RecordKey::VolumeUsage(organisation),
+        Record::VolumeBytes(ORGANISATION_VOLUME_BYTES - 4096),
+    )
+    .unwrap();
+    assert!(matches!(f.create(305, 4096).1, Applied::Resource(_)));
+    assert_eq!(
+        f.create(306, 4096).1,
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+}
+
+#[test]
+fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    assert!(matches!(
+        f.allocate(volume, id(400), HOST),
+        Applied::Resource(_)
+    ));
+    let Applied::VolumeDispatch(provision) = f.begin(volume, VolumeOperation::Provision) else {
+        panic!("no provision dispatch");
+    };
+    assert_eq!(
+        f.begin(volume, VolumeOperation::Provision),
+        Applied::VolumeDispatch(provision)
+    );
+    assert!(matches!(
+        f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 }),
+        Applied::Resource(_)
+    ));
+
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 8192;
+    put_node(&mut f.tx, host);
+    let object = f.workload(volume, 2);
+    let first = f.grant(object, 0);
+    let second = f.grant(object, 1);
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.roles.control = false;
+    put_node(&mut f.tx, host);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work: first }
+        ),
+        Applied::Empty
+    );
+    assert_eq!(f.copy(volume).attachment.unwrap().first_dispatch, None);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work: second }
+        ),
+        Applied::Rejected(ErrorCode::VolumeWriterBusy)
+    );
+
+    let Applied::VolumeDispatch(attach) = f.begin(volume, VolumeOperation::Attach) else {
+        panic!("no attach dispatch");
+    };
+    assert_eq!(
+        f.copy(volume).attachment.unwrap().first_dispatch,
+        Some(attach.operation_id)
+    );
+    assert_eq!(
+        f.begin(volume, VolumeOperation::Attach),
+        Applied::VolumeDispatch(attach)
+    );
+    let report = f.report(volume, VolumeEvent::Attached);
+    for actor in [
+        Actor::Internal,
+        Actor::Node(SECOND),
+        Actor::Node(NodeActor {
+            incarnation: 2,
+            ..HOST
+        }),
+    ] {
+        assert_eq!(
+            f.send(
+                actor,
+                None,
+                Mutation::ReportVolume {
+                    object: volume,
+                    report
+                }
+            ),
+            Applied::Rejected(ErrorCode::VolumeReportAuthority)
+        );
+    }
+    for stale in [
+        VolumeReport {
+            epoch: report.epoch - 1,
+            ..report
+        },
+        VolumeReport {
+            generation: report.generation + 1,
+            ..report
+        },
+        VolumeReport {
+            copy_id: id(404),
+            ..report
+        },
+        VolumeReport {
+            consumer: Some(second),
+            ..report
+        },
+        VolumeReport {
+            operation_id: report.operation_id + 1,
+            ..report
+        },
+    ] {
+        assert_eq!(
+            f.send(
+                Actor::Node(HOST),
+                None,
+                Mutation::ReportVolume {
+                    object: volume,
+                    report: stale
+                }
+            ),
+            Applied::Rejected(ErrorCode::VolumeReportStale)
+        );
+    }
+    assert!(matches!(
+        f.complete(volume, VolumeEvent::Attached),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        f.begin(volume, VolumeOperation::ResolveDetach { proof_id: id(500) }),
+        Applied::Rejected(ErrorCode::VolumeNotReady)
+    );
+    assert!(matches!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::ReportPermanent {
+                object,
+                report: ReplicaReport {
+                    permit_id: first.permit.id,
+                    replica: 0,
+                    generation: 1,
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: ReplicaState::Stopped,
+                    stop_evidence: Some(StopEvidence::AbsenceConfirmed)
+                },
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    f.begin(volume, VolumeOperation::Detach);
+    f.complete(volume, VolumeEvent::DetachUnknown);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work: second }
+        ),
+        Applied::Rejected(ErrorCode::VolumeDetachHeld)
+    );
+    let copy = f.copy(volume);
+    assert!(matches!(
+        f.send(
+            f.operator,
+            None,
+            Mutation::ClearVolumeHold {
+                object: volume,
+                copy_id: copy.id,
+                epoch: copy.epoch
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work: second }
+        ),
+        Applied::Rejected(ErrorCode::VolumeWriterBusy)
+    );
+    f.begin(volume, VolumeOperation::ResolveDetach { proof_id: id(500) });
+    assert_eq!(
+        f.complete(
+            volume,
+            VolumeEvent::Detached {
+                proof_id: Some(id(501))
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeReportStale)
+    );
+    assert!(matches!(
+        f.complete(
+            volume,
+            VolumeEvent::Detached {
+                proof_id: Some(id(500))
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work: second }
+        ),
+        Applied::Empty
+    );
+    assert!(f.copy(volume).epoch > attach.epoch);
+    let version = f.volume(volume).version;
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(version),
+            Mutation::DeleteVolume { object: volume }
+        ),
+        Applied::Rejected(ErrorCode::VolumeReferenced)
+    );
+}
+
+#[test]
+fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    assert_eq!(
+        f.volume(volume).conditions,
+        [VolumeCondition::AllocationPending]
+    );
+    f.allocate(volume, id(400), HOST);
+    assert_eq!(
+        f.volume(volume).conditions,
+        [VolumeCondition::ProvisionPending]
+    );
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::Unowned,
+            size_bytes: Some(4096),
+        },
+    );
+    assert_eq!(f.volume(volume).conditions, [VolumeCondition::Unavailable]);
+    assert_eq!(
+        f.begin(volume, VolumeOperation::Provision),
+        Applied::Rejected(ErrorCode::VolumeNotReady)
+    );
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::Missing,
+            size_bytes: None,
+        },
+    );
+    f.begin(volume, VolumeOperation::Provision);
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    let object = f.workload(volume, 1);
+    let work = f.grant(object, 0);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work }
+        ),
+        Applied::Empty
+    );
+    assert_eq!(
+        f.volume(volume).conditions,
+        [VolumeCondition::AttachmentPending]
+    );
+    f.begin(volume, VolumeOperation::Attach);
+    f.complete(volume, VolumeEvent::Attached);
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::AttachedLive,
+            size_bytes: Some(4096),
+        },
+    );
+    assert!(f.volume(volume).conditions.is_empty());
+    for state in [
+        VolumeEngineState::AttachedUncertain,
+        VolumeEngineState::Missing,
+        VolumeEngineState::OwnershipMismatch,
+        VolumeEngineState::Unowned,
+        VolumeEngineState::Deleted,
+        VolumeEngineState::Ready,
+    ] {
+        f.begin(volume, VolumeOperation::Observe);
+        f.complete(
+            volume,
+            VolumeEvent::Observed {
+                state,
+                size_bytes: Some(4096),
+            },
+        );
+        assert_eq!(
+            f.volume(volume).conditions,
+            [
+                VolumeCondition::Unavailable,
+                VolumeCondition::DetachUnconfirmed
+            ]
+        );
+        assert_eq!(f.copy(volume).attachment.unwrap().work, work);
+        assert_eq!(f.ledger(HOST).volume_copies.get(&id(400)), Some(&4096));
+    }
+    assert!(matches!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::ReportPermanent {
+                object,
+                report: ReplicaReport {
+                    permit_id: work.permit.id,
+                    replica: 0,
+                    generation: work.permit.generation,
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: ReplicaState::Stopped,
+                    stop_evidence: Some(StopEvidence::AbsenceConfirmed),
+                }
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        f.begin(volume, VolumeOperation::Detach),
+        Applied::VolumeDispatch(_)
+    ));
+    assert!(matches!(
+        f.complete(volume, VolumeEvent::Detached { proof_id: None }),
+        Applied::Resource(_)
+    ));
+    assert!(f.copy(volume).attachment.is_none());
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::AttachedLive,
+            size_bytes: Some(4096),
+        },
+    );
+    assert_eq!(f.volume(volume).conditions, [VolumeCondition::Unavailable]);
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::Ready,
+            size_bytes: Some(4096),
+        },
+    );
+    assert!(f.volume(volume).conditions.is_empty());
+}
+
+#[test]
+fn volume_parent_and_references_are_project_scoped() {
+    let mut f = Volumes::new();
+    let (own, _) = f.create(300, 4096);
+    let parent = project_object(f.project);
+    assert_eq!(
+        f.send(f.owner, Some(1), Mutation::Delete { object: parent }),
+        Applied::Rejected(ErrorCode::ParentNotEmpty)
+    );
+    assert_eq!(
+        f.send(f.owner, Some(1), Mutation::DeleteVolume { object: own }),
+        Applied::Empty
+    );
+    assert_eq!(
+        f.send(f.owner, Some(1), Mutation::Delete { object: parent }),
+        Applied::Empty
+    );
+
+    let mut f = Volumes::new();
+    let missing = volume_object(f.project, id(301));
+    let workload = f.workload(missing, 1);
+    let requirements = |f: &Volumes| {
+        let View::PermanentExecution(view) = read_as(
+            &f.tx,
+            Actor::Node(HOST),
+            QueryKind::PermanentExecution {
+                object: workload,
+                replica: 0,
+            },
+        )
+        .unwrap() else {
+            panic!("no workload execution view")
+        };
+        view.volumes
+    };
+    let expected = requirements(&f);
+    assert_eq!(
+        expected.access,
+        VolumeAccess::Blocked(ErrorCode::VolumeNotReady)
+    );
+    let foreign = ProjectScope {
+        organisation_id: id(132),
+        project_id: id(133),
+    };
+    let (foreign_owner, account) = put_person(&mut f.tx, 21, false);
+    put_tenant(
+        &mut f.tx,
+        foreign,
+        &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
+    );
+    let mut node = fixture_node(&f.tx, SECOND);
+    node.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: foreign.organisation_id,
+    };
+    put_node(&mut f.tx, node);
+    let object = volume_object(foreign, missing.id);
+    assert!(matches!(
+        f.send(
+            foreign_owner,
+            None,
+            Mutation::CreateVolume {
+                object,
+                spec: VolumeSpec {
+                    size_bytes: 4096,
+                    placement: VolumePlacement::Scheduled
+                },
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        f.send(
+            Actor::Node(CONTROL),
+            Some(1),
+            Mutation::AllocateVolume {
+                object,
+                copy_id: id(450),
+                node: SECOND,
+                expected_ledger: 1,
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    let Applied::VolumeDispatch(provision) = f.send(
+        Actor::Node(SECOND),
+        None,
+        Mutation::BeginVolumeOperation {
+            object,
+            copy_id: id(450),
+            generation: 1,
+            epoch: 1,
+            operation: VolumeOperation::Provision,
+        },
+    ) else {
+        panic!("no provision dispatch")
+    };
+    assert!(matches!(
+        f.send(
+            Actor::Node(SECOND),
+            None,
+            Mutation::ReportVolume {
+                object,
+                report: VolumeReport {
+                    operation_id: provision.operation_id,
+                    copy_id: id(450),
+                    generation: 1,
+                    epoch: 1,
+                    consumer: None,
+                    sequence: 1,
+                    event: VolumeEvent::Provisioned { size_bytes: 4096 },
+                },
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert_eq!(requirements(&f), expected);
+}

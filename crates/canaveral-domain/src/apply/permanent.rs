@@ -192,6 +192,9 @@ pub(super) fn ensure_permanent_stopped(reader: &impl Reader, workload: Uuid) -> 
         reader.get(&RecordKey::PermanentReservation(workload))?
     {
         let resource = row(reader, reservation.object)?;
+        if let Some(permit) = report_permit(reader, reservation.object, reservation.replica)? {
+            storage::ensure_detached(reader, permit)?;
+        }
         if !confirmed_stop(reader, reservation.object, &resource, reservation.replica)? {
             return Err(ErrorCode::PermanentBusy.into());
         }
@@ -629,6 +632,9 @@ fn accept_observation(
             project_report(value, report);
         }
     }
+    if state == Some(ReplicaState::Stopped) {
+        storage::mark_stopped(plan, reader, work)?;
+    }
     // A definite observation clears a matching hold only after all report
     // checks pass. Both updates are published by the same transaction plan.
     let resolution = match sample.state {
@@ -717,6 +723,7 @@ fn update_run(
             {
                 return Err(ErrorCode::PermanentBusy.into());
             }
+            storage::mark_stopped(plan, reader, work)?;
             plan.put(run_key(work), Record::Pruned);
             None
         }
@@ -826,6 +833,7 @@ pub(super) fn execution(
         _ => return Err(StoreError::Corrupt.into()),
     };
     Ok(PermanentExecution {
+        volumes: storage::requirements(reader, &resource, replica, permit)?,
         restart_blocked: restart_blocked(reader, object, replica, resource.generation)?,
         resource,
         permit,
@@ -846,6 +854,55 @@ pub(super) fn execution(
     })
 }
 
+fn is_volume_condition(condition: &PermanentCondition) -> bool {
+    matches!(
+        condition.kind,
+        PermanentConditionType::VolumeNotReady
+            | PermanentConditionType::VolumeWriterBusy
+            | PermanentConditionType::VolumeDetachHeld
+    )
+}
+
+pub(super) fn refresh_volumes(
+    reader: &impl Reader,
+    identity: Identity,
+    object: Object,
+    replica: u16,
+) -> Decision<Plan> {
+    let view = execution(reader, identity, object, replica)?;
+    let mut value = view.resource;
+    let access = view.volumes.access;
+    let message = format!("Replica {replica}");
+    let wanted = match access {
+        VolumeAccess::Blocked(ErrorCode::VolumeWriterBusy) => {
+            Some(PermanentConditionType::VolumeWriterBusy)
+        }
+        VolumeAccess::Blocked(ErrorCode::VolumeDetachHeld) => {
+            Some(PermanentConditionType::VolumeDetachHeld)
+        }
+        VolumeAccess::Blocked(_) | VolumeAccess::RequiresAttachment => {
+            Some(PermanentConditionType::VolumeNotReady)
+        }
+        VolumeAccess::Ready => None,
+    };
+    let current = value.conditions.iter().find(|condition| {
+        is_volume_condition(condition) && condition.message.as_deref() == Some(&message)
+    });
+    let mut plan = Plan::new(Applied::Empty);
+    if current.map(|condition| condition.kind) != wanted {
+        value.conditions.retain(|condition| {
+            !is_volume_condition(condition) || condition.message.as_deref() != Some(&message)
+        });
+        if let Some(kind) = wanted {
+            let mut condition = kind.condition();
+            condition.message = Some(message);
+            value.conditions.push(condition);
+        }
+        publish(&mut plan, object, value)?;
+    }
+    Ok(plan)
+}
+
 fn is_hold_condition(condition: &PermanentCondition) -> bool {
     [
         PermanentHold::Create,
@@ -861,7 +918,12 @@ fn is_hold_condition(condition: &PermanentCondition) -> bool {
 fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
     value.version = value.version.checked_add(1).ok_or(StoreError::Corrupt)?;
     let mut projected = conditions(&value);
-    projected.extend(value.conditions.into_iter().filter(is_hold_condition));
+    projected.extend(
+        value
+            .conditions
+            .into_iter()
+            .filter(|condition| is_hold_condition(condition) || is_volume_condition(condition)),
+    );
     value.conditions = projected;
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
@@ -963,6 +1025,7 @@ pub(super) fn prepare(
             return Err(ErrorCode::AlreadyExists.into());
         }
         update_quota(&mut plan, reader, project, None, Some(spec))?;
+        storage::update_references(&mut plan, object, project, None, Some(spec));
         plan.put(reconcile_key(object), Record::PermanentObject(object));
         publish(
             &mut plan,
@@ -1055,6 +1118,16 @@ pub(super) fn prepare(
                     .observed
                     .retain(|report| report.replica < spec.replica_count());
                 update_quota(&mut plan, reader, project, Some(&value.spec), Some(&spec))?;
+                storage::update_references(
+                    &mut plan,
+                    object,
+                    project,
+                    Some(&value.spec),
+                    Some(&spec),
+                );
+                value
+                    .conditions
+                    .retain(|condition| !is_volume_condition(condition));
                 value.spec = spec;
                 value.generation = value.generation.checked_add(1).ok_or(StoreError::Corrupt)?;
                 if *manager != value.managed_by {
@@ -1097,6 +1170,7 @@ pub(super) fn prepare(
             let reservation_revision =
                 reservation_for_permit(reader, object, &value, *replica, &host)?;
             if let Some(previous) = report_permit(reader, object, *replica)? {
+                storage::ensure_detached(reader, previous)?;
                 if reservation_revision.is_some()
                     && reservation_revision == previous.reservation_revision
                     && reader
@@ -1149,6 +1223,17 @@ pub(super) fn prepare(
         ReportPermanent { report, .. } => {
             let (actor, permit) = report_authority.ok_or(StoreError::Corrupt)?;
             validate_report(reader, object, &value, actor, permit, report)?;
+            if report.state == ReplicaState::Stopped {
+                storage::mark_stopped(
+                    &mut plan,
+                    reader,
+                    PermanentWork {
+                        object,
+                        replica: report.replica,
+                        permit,
+                    },
+                )?;
+            }
             project_report(&mut value, report.clone());
         }
         FencePermanentExecution {
@@ -1171,6 +1256,7 @@ pub(super) fn prepare(
             }
             ensure_unbound(&mut plan, reader, object, &value, 0)?;
             update_quota(&mut plan, reader, project, Some(&value.spec), None)?;
+            storage::update_references(&mut plan, object, project, Some(&value.spec), None);
             plan.put(
                 RecordKey::Subject(Subject::Object(obj(
                     Collection::PermanentLive {

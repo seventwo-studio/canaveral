@@ -1642,3 +1642,113 @@ coverage:
           - http::reconcile_cases::stale_observation_and_exit_proof_cannot_discharge_owned_cleanup
           - canaveral_domain::apply::cluster_tests::permanent_tests::runnable_grant_requires_the_exact_declarative_reservation_revision
           - canaveral_domain::apply::cluster_tests::permanent_tests::granting_refuses_wrong_reservation_generation_or_incarnation
+
+  - capabilities:
+      - api:listVolumes
+      - api:getVolume
+      - api:createVolume
+      - api:growVolume
+      - api:deleteVolume
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+          - http::volume_http_replay_watch_and_missing_foreign_match
+  - capabilities:
+      - cli:volume
+      - cli:volume list
+      - cli:volume show
+      - cli:volume create
+      - cli:volume grow
+      - cli:volume delete
+      - cli:volume watch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::volume_cli_uses_project_versions_and_watch
+  - capabilities:
+      - command:CreateVolume
+      - command:GrowVolume
+      - command:DeleteVolume
+      - state:VolumeState.desired
+      - state:VolumeState.deleting
+      - error:volume_size_invalid
+      - error:volume_shrink
+      - error:volume_topology_unsupported
+      - error:volume_quota
+      - state:VolumeCondition.AllocationPending
+      - state:VolumeCondition.ProvisionPending
+      - state:VolumeCondition.GrowthPending
+      - state:VolumeCondition.DeletionPending
+      - state:VolumeOperation.Provision
+      - state:VolumeOperation.Grow
+      - state:VolumeOperation.Delete
+      - state:VolumeEvent.Provisioned
+      - state:VolumeEvent.Grown
+      - state:VolumeEvent.Deleted
+      - feature:volume-tenant-accounting
+      - feature:volume-snapshot-and-restart
+    checks:
+      - job: core/foundation
+        tests:
+          - http::volume_http_replay_watch_and_missing_foreign_match
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_logical_quota_is_exact_and_delete_retains_tombstone
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:AllocateVolume
+      - query:PlanVolume
+      - error:volume_contribution
+      - feature:volume-copy-occupancy
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes
+  - capabilities:
+      - command:GrantVolumeAttachments
+      - command:BeginVolumeOperation
+      - command:ReportVolume
+      - command:ClearVolumeHold
+      - query:VolumeCopy
+      - error:volume_referenced
+      - error:volume_writer_busy
+      - error:volume_detach_held
+      - error:volume_report_stale
+      - error:volume_report_authority
+      - state:VolumeCondition.AttachmentPending
+      - state:VolumeCondition.DetachUnconfirmed
+      - state:VolumeCondition.Unavailable
+      - state:VolumeOperation.Attach
+      - state:VolumeOperation.Detach
+      - state:VolumeOperation.ResolveDetach
+      - state:VolumeOperation.Observe
+      - state:VolumeEvent.Attached
+      - state:VolumeEvent.Detached
+      - state:VolumeEvent.DetachUnknown
+      - state:VolumeEvent.Observed
+      - state:VolumeEngineState.Ready
+      - state:VolumeEngineState.AttachedLive
+      - state:VolumeEngineState.AttachedUncertain
+      - state:VolumeEngineState.Missing
+      - state:VolumeEngineState.OwnershipMismatch
+      - state:VolumeEngineState.Unowned
+      - state:VolumeEngineState.Deleted
+      - feature:volume-exclusive-writer
+      - feature:volume-detach-proof
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+  - capabilities:
+      - command:RefreshPermanentVolumes
+      - error:volume_not_ready
+      - feature:volume-project-parent-and-reference-isolation
+      - feature:volume-replica-start-gate
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_parent_and_references_are_project_scoped
+          - http::reconcile_cases::volume_first_create_waits_for_the_whole_replica_attachment

@@ -92,6 +92,7 @@ export function workloadCapabilities() {
   const sources = [
     [`${daemon}/workload_host.rs`, ['DriverState', 'DriverStep', 'OperationStatus']],
     [`${daemon}/reconcile.rs`, ['ReconcileStep']],
+    [`${domain}/storage.rs`, ['VolumeCondition', 'VolumeEvent', 'VolumeEngineState', 'VolumeOperation']],
     [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState']],
   ];
   return {

@@ -17,6 +17,7 @@ use uuid::Uuid;
 mod cluster;
 mod permanent;
 mod resources;
+mod volume;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Output {
@@ -145,6 +146,14 @@ enum Operation {
         organisation: Uuid,
         #[command(subcommand)]
         command: resources::Project,
+    },
+    Volume {
+        #[arg(long)]
+        organisation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+        #[command(subcommand)]
+        command: volume::Command,
     },
     Permanent {
         #[arg(long)]
@@ -531,6 +540,11 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             organisation,
             command,
         } => command.run(&api, organisation).await?,
+        Operation::Volume {
+            organisation,
+            project,
+            command,
+        } => command.run(&api, organisation, project).await?,
         Operation::Permanent {
             organisation,
             project,

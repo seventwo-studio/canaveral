@@ -399,10 +399,11 @@ pub(super) fn prepare(
                     protect_control(reader, &value)?;
                     value.cluster.control_ca = None;
                 }
-                if ledger
-                    .reservations
-                    .values()
-                    .any(|request| !roles.host.contains(&request.role))
+                if (!ledger.volume_copies.is_empty() && !roles.host.contains(&HostRole::Volume))
+                    || ledger
+                        .reservations
+                        .values()
+                        .any(|request| !roles.host.contains(&request.role))
                 {
                     return Err(ErrorCode::RoleHasReservations.into());
                 }
@@ -412,10 +413,10 @@ pub(super) fn prepare(
                 if let NodeTenancy::Dedicated { organisation_id } = *tenancy {
                     organisation(reader, organisation_id)?.ok_or(ErrorCode::NotFound)?;
                 }
-                if ledger
-                    .reservations
-                    .values()
-                    .any(|request| !tenancy.permits(request.organisation_id, request.workload_kind))
+                if (!ledger.volume_copies.is_empty() && *tenancy != value.cluster.tenancy)
+                    || ledger.reservations.values().any(|request| {
+                        !tenancy.permits(request.organisation_id, request.workload_kind)
+                    })
                 {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
@@ -669,12 +670,12 @@ pub(super) fn prepare(
                 return Ok(Plan::new(Applied::Empty));
             }
             protect_control(reader, &value)?;
-            if !force && !node_ledger(reader, node.node_id)?.reservations.is_empty() {
+            let mut ledger = node_ledger(reader, node.node_id)?;
+            if !force && (!ledger.reservations.is_empty() || !ledger.volume_copies.is_empty()) {
                 return Err(ErrorCode::NodeHasReservations.into());
             }
             value.cluster.state = NodeState::Removed;
             value.cluster.control_ca = None;
-            let mut ledger = node_ledger(reader, node.node_id)?;
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
             let mut plan = write_ledger(value, ledger, at)?;
             plan.outcome = Applied::Empty;
@@ -756,6 +757,13 @@ pub(super) fn prepare(
             }
             if permanent::restart_blocked(reader, *object, *replica, *generation)? {
                 return Err(ErrorCode::PermanentBusy.into());
+            }
+            let needs = storage::requirements(reader, &resource, *replica, None)?;
+            if let VolumeAccess::Blocked(reason) = needs.access {
+                return Err(reason.into());
+            }
+            if needs.node.is_some_and(|required| required != *node) {
+                return Err(ErrorCode::VolumeNotReady.into());
             }
             let target = current_node(reader, *node)?;
             let mut request = resource
@@ -910,7 +918,11 @@ pub(super) fn prepare(
     }
 }
 
-fn write_ledger(mut value: Node, ledger: CapacityLedger, at: Timestamp) -> Decision<Plan> {
+pub(in crate::apply) fn write_ledger(
+    mut value: Node,
+    ledger: CapacityLedger,
+    at: Timestamp,
+) -> Decision<Plan> {
     let id = value.id;
     value.cluster.ledger_revision = ledger.revision;
     value.cluster.over_committed =

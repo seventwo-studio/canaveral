@@ -66,6 +66,7 @@ fn inventory(physical: [u64; 4], at: u64) -> NodeInventory {
 
 fn budgets() -> NodeBudgets {
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts([250, 320, 420, 510]),
         ephemeral: amounts([450, 480, 560, 610]),
         headroom: amounts([50, 60, 70, 80]),
@@ -271,6 +272,7 @@ fn generated_budgets(rng: &mut Rng) -> NodeBudgets {
     let permanent = rng.dimensions([900, 850, 820, 810]);
     let ephemeral = rng.dimensions([900, 850, 820, 810]);
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts(permanent),
         ephemeral: amounts(ephemeral),
         headroom: amounts(rng.dimensions([100, 80, 90, 110])),
@@ -1150,6 +1152,15 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
         | Mutation::SignOut
+        | Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
         | Mutation::CreatePermanent { .. }
         | Mutation::EditPermanent { .. }
         | Mutation::DeletePermanent { .. }
@@ -2344,6 +2355,7 @@ fn placement_at_cluster_scale() {
             })
             .collect();
         ledgers.push(CapacityLedger {
+            volume_copies: Default::default(),
             revision: 101,
             reservations,
         });
@@ -3067,3 +3079,6 @@ mod ephemeral_tests;
 
 #[path = "permanent_tests.rs"]
 mod permanent_tests;
+
+#[path = "storage_tests.rs"]
+mod storage_tests;

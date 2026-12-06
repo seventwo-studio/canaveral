@@ -6,6 +6,7 @@ mod ephemeral;
 mod maintenance;
 mod mutation;
 mod permanent;
+mod storage;
 pub use maintenance::{
     Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
@@ -27,6 +28,12 @@ pub enum RecordKey {
     PermanentFence(NodeActor),
     PermanentDrain(NodeActor),
     PermanentRuns(Object),
+    VolumeCopy(Object),
+    VolumeCopyIdentity(Uuid),
+    ExecutionVolumes(Version),
+    VolumeConsumerStopped(Version),
+    VolumeUsage(EphemeralScope),
+    VolumeOperationSequence(Uuid),
     PermanentRestart(Object, u16),
     PermanentProtection(Object),
     PermanentExecutionFence(Version),
@@ -94,6 +101,24 @@ fn receipt_budget(principal: ReceiptPrincipal, mutation: &Mutation) -> ReceiptBu
         return ReceiptBudget::Ordinary(principal);
     };
     match mutation {
+        Mutation::BeginVolumeOperation {
+            operation: VolumeOperation::Observe,
+            ..
+        }
+        | Mutation::ReportVolume {
+            report:
+                VolumeReport {
+                    event: VolumeEvent::Observed { .. },
+                    ..
+                },
+            ..
+        } => ReceiptBudget::Observation(node),
+        Mutation::BeginVolumeOperation { .. } | Mutation::ReportVolume { .. } => {
+            ReceiptBudget::Terminal
+        }
+        Mutation::AllocateVolume { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => ReceiptBudget::Scheduler(node),
         Mutation::ReportPermanent { report, .. } if report.state != ReplicaState::Stopped => {
             ReceiptBudget::Observation(node)
         }
@@ -141,6 +166,9 @@ pub enum Record {
     PermanentReservation(PermanentReservation),
     PermanentPermit(ReportPermit),
     PermanentRuns(Vec<PermanentRun>),
+    VolumeCopy(Box<VolumeCopy>),
+    VolumeBytes(u64),
+    VolumeObjects(Vec<Object>),
     PermanentRestart(PermanentRestart),
     PermanentWork(PermanentWork),
     PermanentProtection(PermanentProtection),
@@ -319,6 +347,9 @@ impl Collection {
             | Self::ProjectKeys { project }
             | Self::Permanent { project, .. }
             | Self::PermanentLive { project, .. }
+            | Self::Volumes { project }
+            | Self::LiveVolumes { project }
+            | Self::VolumeReferences { project, .. }
             | Self::Ephemeral { project } => Some(project.organisation_id),
         }
     }
@@ -329,6 +360,9 @@ impl Collection {
             | Self::ProjectKeys { project }
             | Self::Permanent { project, .. }
             | Self::PermanentLive { project, .. }
+            | Self::Volumes { project }
+            | Self::LiveVolumes { project }
+            | Self::VolumeReferences { project, .. }
             | Self::Ephemeral { project } => Some(project),
             _ => None,
         }
@@ -347,6 +381,8 @@ impl Collection {
     fn read_action(self) -> Action {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::Volumes { .. } => return Action::ReadVolume,
+            Self::LiveVolumes { .. } | Self::VolumeReferences { .. } => return Action::Internal,
             Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
                 return Action::Internal
             }
@@ -373,6 +409,8 @@ impl Collection {
     fn list_action(self) -> Action {
         match self {
             Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::Volumes { .. } => return Action::ReadVolume,
+            Self::LiveVolumes { .. } | Self::VolumeReferences { .. } => return Action::Internal,
             Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
                 return Action::Internal
             }
@@ -698,10 +736,12 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Permanent { .. } | Collection::Ephemeral { .. } => {
-                                    project_role.is_some()
-                                }
-                                Collection::PermanentLive { .. }
+                                Collection::Permanent { .. }
+                                | Collection::Volumes { .. }
+                                | Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::LiveVolumes { .. }
+                                | Collection::VolumeReferences { .. }
+                                | Collection::PermanentLive { .. }
                                 | Collection::PermanentReconcile
                                 | Collection::PermanentRuns { .. } => false,
                                 Collection::Nodes
@@ -820,6 +860,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     }
     ephemeral::guard(tx, identity, &command.mutation)?;
     permanent::guard(tx, identity, &command.mutation)?;
+    storage::guard(tx, identity, &command.mutation)?;
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
         && !matches!(command.mutation, Mutation::ReportInventory { .. })
@@ -1296,6 +1337,8 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 setup_active,
             }
         }
+        QueryKind::PlanVolume { object } => storage::plan_volume(reader, identity, object)?,
+        QueryKind::VolumeCopy { object } => storage::copy_view(reader, identity, object)?,
         QueryKind::Me => {
             check(reader, identity, GET_ME.action(), Target::Public)?;
             let Identity::Person { account, .. } = identity else {
@@ -1450,10 +1493,13 @@ fn list(
         | Collection::SetupCredentials { organisation_id } => {
             Some(WatchScope::Organisation { organisation_id })
         }
-        Collection::PermanentLive { .. }
+        Collection::LiveVolumes { .. }
+        | Collection::VolumeReferences { .. }
+        | Collection::PermanentLive { .. }
         | Collection::PermanentReconcile
         | Collection::PermanentRuns { .. } => None,
-        Collection::Permanent { project, .. }
+        Collection::Volumes { project }
+        | Collection::Permanent { project, .. }
         | Collection::ProjectMembers { project }
         | Collection::ProjectKeys { project } => Some(WatchScope::Project { project }),
     }
@@ -1462,6 +1508,7 @@ fn list(
     let mut items = Vec::new();
     let mut last = None;
     let scan_collection = match collection {
+        Collection::Volumes { project } => Collection::LiveVolumes { project },
         Collection::Permanent {
             project,
             resource_kind: kind,

@@ -1,10 +1,11 @@
 use crate::workload_host::*;
 use canaveral_domain::{
     permanent_assignment, Actor, Applied, Command, CommandV2, ErrorCode, Fingerprint, Mutation,
-    NodeActor, Object, Operation, Outcome, PermanentConfig, PermanentExecution, PermanentHold,
-    PermanentObservation, PermanentObservationState, PermanentProtection, PermanentResolution,
-    PermanentResource, PermanentRunUpdate, PermanentState, PlacementDecision, Query, QueryKind,
-    ReplicaReport, ReplicaState, Resource, StopEvidence, Store, StoreError, Version, View,
+    NodeActor, Object, Operation, Outcome, PermanentConditionType, PermanentConfig,
+    PermanentExecution, PermanentHold, PermanentObservation, PermanentObservationState,
+    PermanentProtection, PermanentResolution, PermanentResource, PermanentRunUpdate,
+    PermanentState, PlacementDecision, Query, QueryKind, ReplicaReport, ReplicaState, Resource,
+    StopEvidence, Store, StoreError, Version, View, VolumeAccess,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -404,6 +405,13 @@ impl<D: WorkloadDriver> Reconciler<D> {
         {
             return Err(ReconcileError::ProtectionUnavailable);
         }
+        match view.volumes.access {
+            VolumeAccess::Ready => {}
+            VolumeAccess::Blocked(reason) => return Ok(ReconcileStep::PlacementBlocked(reason)),
+            VolumeAccess::RequiresAttachment => {
+                return Ok(ReconcileStep::PlacementBlocked(ErrorCode::VolumeNotReady));
+            }
+        }
         if view.permit != Some(execution.permit) || !can_start(&view, execution) {
             return Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale));
         }
@@ -578,6 +586,38 @@ impl<D: WorkloadDriver> Reconciler<D> {
         }
         let deleting = resource.state == PermanentState::Deleting;
         let protected = view.protection != PermanentProtection::Local;
+        if !deleting && !protected {
+            let desired = match view.volumes.access {
+                VolumeAccess::Blocked(ErrorCode::VolumeWriterBusy) => {
+                    Some(PermanentConditionType::VolumeWriterBusy)
+                }
+                VolumeAccess::Blocked(ErrorCode::VolumeDetachHeld) => {
+                    Some(PermanentConditionType::VolumeDetachHeld)
+                }
+                VolumeAccess::Blocked(_) | VolumeAccess::RequiresAttachment => {
+                    Some(PermanentConditionType::VolumeNotReady)
+                }
+                VolumeAccess::Ready => None,
+            };
+            let replica_label = format!("Replica {replica}");
+            let current = resource.conditions.iter().find(|condition| {
+                matches!(
+                    condition.kind,
+                    PermanentConditionType::VolumeWriterBusy
+                        | PermanentConditionType::VolumeDetachHeld
+                        | PermanentConditionType::VolumeNotReady
+                ) && condition.message.as_deref() == Some(replica_label.as_str())
+            });
+            if desired != current.map(|condition| condition.kind) {
+                self.propose(
+                    store,
+                    Mutation::RefreshPermanentVolumes { object, replica },
+                    revision,
+                )
+                .await?;
+                return Ok(ReconcileStep::Progress);
+            }
+        }
         if view
             .runs
             .iter()
@@ -598,6 +638,23 @@ impl<D: WorkloadDriver> Reconciler<D> {
                     && report.state == ReplicaState::Stopped
             });
             if tracked || !stopped {
+                if !tracked && can_start(&view, execution) {
+                    match view.volumes.access {
+                        VolumeAccess::Blocked(reason) => {
+                            return Ok(ReconcileStep::PlacementBlocked(reason))
+                        }
+                        VolumeAccess::RequiresAttachment => {
+                            self.propose(
+                                store,
+                                Mutation::GrantVolumeAttachments { work: execution },
+                                revision,
+                            )
+                            .await?;
+                            return Ok(ReconcileStep::Idle);
+                        }
+                        VolumeAccess::Ready => {}
+                    }
+                }
                 return self.drive(store, execution, view).await;
             }
             self.remove_journal(execution)?;
@@ -661,6 +718,12 @@ impl<D: WorkloadDriver> Reconciler<D> {
         let Some(mut request) = resource.spec.placement_for(resource.project, &node) else {
             return Ok(ReconcileStep::Idle); // ingress owns routes
         };
+        if let VolumeAccess::Blocked(reason) = view.volumes.access {
+            return Ok(ReconcileStep::PlacementBlocked(reason));
+        }
+        if view.volumes.node.is_some_and(|node| node != self.node) {
+            return Ok(ReconcileStep::PlacementBlocked(ErrorCode::VolumeNotReady));
+        }
         request.required_node = Some(self.node.node_id);
         if assignment.is_none() {
             let View::PlacementDecision(decision) = self
@@ -1001,6 +1064,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
         exits: u32,
         uncertain: bool,
     ) -> Result<Option<(DriverStep, Option<u16>)>> {
+        if view.volumes.access != VolumeAccess::Ready {
+            return Ok(None);
+        }
         Ok(match state {
             PermanentObservationState::Absent if !uncertain => Some((DriverStep::Create, None)),
             PermanentObservationState::Stopped if !uncertain => Some((DriverStep::Start, None)),
@@ -1047,7 +1113,10 @@ impl<D: WorkloadDriver> Reconciler<D> {
             .iter()
             .any(|run| run.work == operation.execution && run.retiring);
         if held
-            || (starting && (!current || !can_start(&view, operation.execution)))
+            || (starting
+                && (!current
+                    || !can_start(&view, operation.execution)
+                    || view.volumes.access != VolumeAccess::Ready))
             || (!starting && !tracked_retiring)
         {
             return Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale));

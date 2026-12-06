@@ -1657,7 +1657,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 14);
+    assert_eq!(header.raft_format, 16);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,
@@ -1836,4 +1836,332 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
     receiver.shutdown().await.unwrap();
     source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn volume_dispatch_and_ledger_survive_restart_and_snapshot() {
+    use crate::tests::{
+        assert_same_snapshot, bootstrap, command, copy_snapshot, create, operator,
+        seed_ephemeral_queue,
+    };
+    use canaveral_domain::*;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let mut store = create(&path).await;
+    bootstrap(&store).await;
+    let (node, project, _, _) = seed_ephemeral_queue(&store).await;
+    let marker = store.marker();
+    let actor = Actor::Node(node);
+    let read = |kind| Query { actor, at: 0, kind };
+    let View::Resource(Resource::Node(host)) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no host");
+    };
+    let inventory = NodeInventory {
+        reported_at: host.inventory.reported_at + 1,
+        disk: Some(DiskInventory {
+            total_bytes: 8192,
+            available_bytes: 8192,
+        }),
+        ..host.inventory
+    };
+    let Outcome::V1(Applied::Resource(Resource::Node(host))) = store
+        .propose(command(
+            actor,
+            7_000,
+            None,
+            Mutation::ReportInventory {
+                node_id: node.node_id,
+                incarnation: node.incarnation,
+                inventory,
+            },
+        ))
+        .await
+        .unwrap()
+    else {
+        panic!("inventory refused");
+    };
+    let mut roles = host.cluster.roles.clone();
+    roles.host.insert(HostRole::Volume);
+    let change = store
+        .propose(command(
+            operator(),
+            7_001,
+            Some(host.version),
+            Mutation::ConfigureNode {
+                node,
+                roles: Some(roles),
+                name: None,
+                tenancy: None,
+                budgets: Some(NodeBudgets {
+                    volume_bytes: 8192,
+                    ..host.cluster.budgets
+                }),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(change, Outcome::V1(Applied::Resource(_))),
+        "{change:?}"
+    );
+
+    let object = volume_object(project, Uuid::from_u128(700));
+    let copy_id = Uuid::from_u128(701);
+    let View::CapacityLedger(ledger) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::CapacityLedger { node },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no ledger");
+    };
+    let steps = [
+        command(
+            operator(),
+            7_002,
+            None,
+            Mutation::CreateVolume {
+                object,
+                spec: VolumeSpec {
+                    size_bytes: 4096,
+                    placement: VolumePlacement::Scheduled,
+                },
+            },
+        ),
+        command(
+            actor,
+            7_003,
+            Some(1),
+            Mutation::AllocateVolume {
+                object,
+                copy_id,
+                node,
+                expected_ledger: ledger.revision,
+            },
+        ),
+        command(
+            actor,
+            7_004,
+            None,
+            Mutation::BeginVolumeOperation {
+                object,
+                copy_id,
+                generation: 1,
+                epoch: 1,
+                operation: VolumeOperation::Provision,
+            },
+        ),
+        command(
+            actor,
+            7_005,
+            None,
+            Mutation::ReportVolume {
+                object,
+                report: VolumeReport {
+                    operation_id: 1,
+                    copy_id,
+                    generation: 1,
+                    epoch: 1,
+                    sequence: 1,
+                    consumer: None,
+                    event: VolumeEvent::Provisioned { size_bytes: 4096 },
+                },
+            },
+        ),
+        command(
+            operator(),
+            7_006,
+            Some(3),
+            Mutation::GrowVolume {
+                object,
+                size_bytes: 8192,
+            },
+        ),
+        command(
+            actor,
+            7_007,
+            None,
+            Mutation::BeginVolumeOperation {
+                object,
+                copy_id,
+                generation: 2,
+                epoch: 1,
+                operation: VolumeOperation::Grow,
+            },
+        ),
+    ];
+    for step in steps {
+        let expected = store.propose(step.clone()).await.unwrap();
+        assert!(
+            !matches!(expected, Outcome::V1(Applied::Rejected(_))),
+            "{expected:?}"
+        );
+        store.shutdown().await.unwrap();
+        store = crate::SqliteStore::open(&path, marker).await.unwrap();
+        assert_eq!(store.propose(step).await.unwrap(), expected);
+    }
+    let View::VolumeCopy {
+        volume,
+        copy: Some(copy),
+    } = store
+        .read(read(QueryKind::VolumeCopy { object }))
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no copy");
+    };
+    assert_eq!(volume.spec.size_bytes, 8192);
+    assert_eq!(volume.conditions, [VolumeCondition::GrowthPending]);
+    assert_eq!(copy.observed_bytes, Some(4096));
+    let dispatch = copy.dispatch.unwrap();
+    assert_eq!(dispatch.operation_id, 2);
+    assert_eq!(dispatch.generation, 2);
+    assert_eq!(dispatch.engine_generation, 1);
+    let mut image = build(&store.database).await.unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let receiver = crate::SqliteStore::create_empty_member(
+        destination.path().join("standby.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..marker
+        },
+    )
+    .await
+    .unwrap();
+    install(
+        &receiver.database,
+        image.meta.clone(),
+        copy_snapshot(&mut image.snapshot),
+    )
+    .await
+    .unwrap();
+    let mut restored = build(&receiver.database).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut restored.snapshot);
+    receiver.shutdown().await.unwrap();
+
+    let grown = store
+        .propose(command(
+            actor,
+            7_008,
+            None,
+            Mutation::ReportVolume {
+                object,
+                report: VolumeReport {
+                    operation_id: 2,
+                    copy_id,
+                    generation: 2,
+                    epoch: 1,
+                    sequence: 2,
+                    consumer: None,
+                    event: VolumeEvent::Grown { size_bytes: 8192 },
+                },
+            },
+        ))
+        .await
+        .unwrap();
+    let Outcome::V1(Applied::Resource(Resource::Volume(volume))) = grown else {
+        panic!("{grown:?}")
+    };
+    assert_eq!(volume.observed.unwrap().size_bytes, Some(8192));
+    let deleting = store
+        .propose(command(
+            operator(),
+            7_009,
+            Some(volume.version),
+            Mutation::DeleteVolume { object },
+        ))
+        .await
+        .unwrap();
+    let Outcome::V1(Applied::Resource(Resource::Volume(volume))) = deleting else {
+        panic!("{deleting:?}");
+    };
+    assert_eq!(volume.state, VolumeState::Deleting);
+    assert_eq!(volume.conditions, [VolumeCondition::DeletionPending]);
+    assert!(matches!(
+        store
+            .propose(command(
+                actor,
+                7_010,
+                None,
+                Mutation::BeginVolumeOperation {
+                    object,
+                    copy_id,
+                    generation: 2,
+                    epoch: 1,
+                    operation: VolumeOperation::Delete,
+                }
+            ))
+            .await
+            .unwrap(),
+        Outcome::V1(Applied::VolumeDispatch(_))
+    ));
+    assert_eq!(
+        store
+            .propose(command(
+                actor,
+                7_011,
+                None,
+                Mutation::ReportVolume {
+                    object,
+                    report: VolumeReport {
+                        operation_id: 3,
+                        copy_id,
+                        generation: 2,
+                        epoch: 1,
+                        sequence: 3,
+                        consumer: None,
+                        event: VolumeEvent::Deleted
+                    },
+                }
+            ))
+            .await
+            .unwrap(),
+        Applied::Empty.into()
+    );
+    let View::CapacityLedger(ledger) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::CapacityLedger { node },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no ledger");
+    };
+    assert!(ledger.volume_copies.is_empty());
+    assert_eq!(
+        store
+            .read(Query {
+                actor: operator(),
+                at: 0,
+                kind: QueryKind::Get(Subject::Object(object))
+            })
+            .await
+            .unwrap(),
+        Err(ErrorCode::NotFound)
+    );
+    store.shutdown().await.unwrap();
 }

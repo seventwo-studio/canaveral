@@ -9,7 +9,7 @@ fn spec(kind: PermanentKind, cpu: u64) -> PermanentSpec {
             architecture: "aarch64".into(),
             resources,
             boot: VmBoot::Linux { image },
-            volumes: vec![VolumeRef { id: id(991) }],
+            volumes: vec![],
             secrets: vec![SecretRef { id: id(992) }],
         }),
         PermanentKind::Service => PermanentConfig::Service(ServiceSpec {

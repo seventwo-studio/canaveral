@@ -782,12 +782,97 @@ fn samples() -> Golden {
             },
         ),
     ];
+    let volume = volume_object(project, id);
+    let volume_spec = VolumeSpec {
+        size_bytes: 4096,
+        placement: VolumePlacement::Scheduled,
+    };
+    let dispatch = VolumeDispatch {
+        operation_id: 1,
+        engine_generation: 1,
+        engine_consumer: id,
+        generation: 2,
+        epoch: 2,
+        consumer: Some(work),
+        operation: VolumeOperation::ResolveDetach { proof_id: id },
+    };
+    let storage_mutations = [
+        (
+            Actor::Session(verifier),
+            Mutation::CreateVolume {
+                object: volume,
+                spec: volume_spec,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::GrowVolume {
+                object: volume,
+                size_bytes: 8192,
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::DeleteVolume { object: volume },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::AllocateVolume {
+                object: volume,
+                copy_id: id,
+                node,
+                expected_ledger: 1,
+            },
+        ),
+        (Actor::Node(node), Mutation::GrantVolumeAttachments { work }),
+        (
+            Actor::Node(node),
+            Mutation::RefreshPermanentVolumes {
+                object: work.object,
+                replica: 0,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::BeginVolumeOperation {
+                object: volume,
+                copy_id: id,
+                generation: 2,
+                epoch: 2,
+                operation: dispatch.operation,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReportVolume {
+                object: volume,
+                report: VolumeReport {
+                    operation_id: 1,
+                    copy_id: id,
+                    generation: 2,
+                    epoch: 2,
+                    consumer: Some(work),
+                    sequence: 3,
+                    event: VolumeEvent::Detached { proof_id: Some(id) },
+                },
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::ClearVolumeHold {
+                object: volume,
+                copy_id: id,
+                epoch: 2,
+            },
+        ),
+    ];
     let commands = mutations
         .into_iter()
         .chain(cluster_mutations)
         .chain(ephemeral_mutations)
         .chain([relative])
         .chain(permanent_mutations)
+        .chain(storage_mutations)
         .map(|(actor, mutation)| {
             Command::V2(CommandV2 {
                 actor,
@@ -845,6 +930,20 @@ fn samples() -> Golden {
         }))
     });
     let resources = [
+        Resource::Volume(Box::new(Volume {
+            id,
+            project,
+            version,
+            generation: 2,
+            spec: volume_spec,
+            state: VolumeState::Desired,
+            observed: Some(VolumeObservation {
+                copy_id: id,
+                size_bytes: Some(4096),
+                attached: false,
+            }),
+            conditions: vec![VolumeCondition::DetachUnconfirmed],
+        })),
         Resource::NodeDefaults(NodeDefaults {
             roles,
             budgets,
@@ -970,6 +1069,7 @@ fn samples() -> Golden {
             Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: at + 15 }]),
             Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
+            Applied::VolumeDispatch(dispatch),
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },

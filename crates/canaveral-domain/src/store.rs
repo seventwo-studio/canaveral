@@ -98,6 +98,12 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    PlanVolume {
+        object: Object,
+    },
+    VolumeCopy {
+        object: Object,
+    },
     Get(Subject),
     List {
         collection: Collection,
@@ -184,6 +190,11 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    VolumeAllocation(Option<crate::VolumeAllocation>),
+    VolumeCopy {
+        volume: Box<crate::Volume>,
+        copy: Option<Box<crate::VolumeCopy>>,
+    },
     Resource(Resource),
     Me(Me),
     SetupUsable,

@@ -32,3 +32,6 @@ pub use wire::{WatchMessage, WatchRefusal};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+
+mod storage;
+pub use storage::*;

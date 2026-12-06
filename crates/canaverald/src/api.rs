@@ -106,6 +106,8 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
+    Volumes,
+    Volume,
     PermanentList(PermanentKind),
     PermanentItem(PermanentKind),
     PermanentManagement(PermanentKind),
@@ -171,6 +173,11 @@ macro_rules! routes {
 }
 
 routes! {
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes" => Volumes,
+    GET "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    PUT "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    PATCH "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
+    DELETE "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}" => Volume,
     GET "/organisations/{organisationId}/projects/{projectId}/vms" => PermanentList(PermanentKind::Vm),
     GET "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
     PUT "/organisations/{organisationId}/projects/{projectId}/vms/{resourceId}" => PermanentItem(PermanentKind::Vm),
@@ -393,6 +400,9 @@ impl Endpoint {
                 project: ids.project()?,
                 resource_kind,
             },
+            Self::Volume | Self::Volumes => Collection::Volumes {
+                project: ids.project()?,
+            },
             Self::Node | Self::Nodes => Collection::Nodes,
             Self::JoinTokens => Collection::JoinTokens,
             Self::EphemeralRequest | Self::EphemeralRequests => Collection::Ephemeral {
@@ -422,7 +432,7 @@ impl Endpoint {
 
     fn object(self, ids: &Ids) -> ApiResult<Object> {
         let id = match self {
-            Self::PermanentItem(_) | Self::PermanentManagement(_) => ids.resource_id,
+            Self::Volume | Self::PermanentItem(_) | Self::PermanentManagement(_) => ids.resource_id,
             Self::Node => ids.node_id,
             Self::EphemeralRequest => ids.request_id,
             Self::Organisation => ids.organisation_id,
@@ -765,6 +775,7 @@ async fn get<S: Store>(
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::Volumes
         | Endpoint::PermanentList(_)
         | Endpoint::EphemeralRequests
         | Endpoint::JoinTokens

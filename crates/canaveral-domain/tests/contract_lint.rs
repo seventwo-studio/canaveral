@@ -509,6 +509,10 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                 }),
                 pattern => panic!("unsupported pattern {pattern}"),
             },
+            "multipleOf" => value
+                .as_u64()
+                .zip(constraint.as_u64())
+                .is_some_and(|(value, divisor)| divisor != 0 && value.is_multiple_of(divisor)),
             "description" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
             other => panic!("unsupported schema keyword {other}"),
         };
@@ -639,6 +643,10 @@ fn resource_event_and_problem_samples_match_the_contract() {
                     value.id,
                 ),
             ),
+            Resource::Volume(value) => (
+                "VolumeResource",
+                Subject::Object(canaveral_domain::volume_object(value.project, value.id)),
+            ),
             Resource::Account(value) => {
                 let me = Me {
                     account: value.clone(),
@@ -702,6 +710,7 @@ fn resource_event_and_problem_samples_match_the_contract() {
         BTreeSet::from([
             "EphemeralRequest",
             "VmResource",
+            "VolumeResource",
             "ServiceResource",
             "RouteResource",
             "Installation",
