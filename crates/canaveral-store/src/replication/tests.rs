@@ -162,6 +162,8 @@ struct TestGate {
     refuse_membership_appends: AtomicBool,
     defer_commit_after: StateLock<Option<u64>>,
     saw_command: AtomicBool,
+    loss_subject: StateLock<Option<LossSubject>>,
+    loss_admission: StateLock<Vec<(AssignedConfiguration, LeaderCommandPhase)>>,
     renewal_instant: StateLock<Option<RenewalInstant>>,
     refuse_renewal_signing: AtomicBool,
     relay_node: StateLock<Option<(PeerIdentity, canaveral_domain::NodeActor)>>,
@@ -210,6 +212,27 @@ impl ConsensusGate for TestGate {
                 .is_some_and(|operation| (9_500..=9_699).contains(&operation.id.as_u128())),
             _ => false,
         }
+    }
+
+    fn loss_subject(&self, command: &Command) -> Option<LossSubject> {
+        (command == &leader_test_command())
+            .then(|| *self.loss_subject.lock().unwrap())
+            .flatten()
+    }
+
+    fn authorize_loss_append(
+        &self,
+        assigned: &AssignedConfiguration,
+        phase: LeaderCommandPhase,
+        _: LossSubject,
+        _: &Command,
+        _: &mut GateState<'_>,
+    ) -> io::Result<GateDecision> {
+        self.loss_admission
+            .lock()
+            .unwrap()
+            .push((assigned.clone(), phase));
+        Ok(GateDecision::Allow)
     }
 
     fn renewal_clock(&self) -> Option<RenewalInstant> {
@@ -6390,4 +6413,624 @@ async fn append_gate_screens_only_new_entries_and_refuses_applied_conflicts() {
         .unwrap();
     assert!(matches!(reply, Response::Append(Ok(Some(id)), _) if id == through));
     group.close().await;
+}
+
+fn loss_fixture_entries(
+    authority: LeaderCommandAuthority,
+    previous: crate::raft::LogId,
+) -> [crate::raft::Entry; 3] {
+    use crate::raft::{Entry, LogId, Payload};
+    let request = Box::new(LeaderCommand {
+        authority,
+        command: leader_test_command(),
+    });
+    let leader = previous.committed_leader_id();
+    let intent = LogId::new(*leader, previous.index + 1);
+    let at = LogPosition::from_log_id(&intent);
+    [
+        Entry {
+            log_id: intent,
+            payload: Payload::Normal(Prepared::LeaderIntent(request.clone())),
+        },
+        Entry {
+            log_id: LogId::new(*leader, intent.index + 1),
+            payload: Payload::Normal(Prepared::LeaderConfirmation {
+                intent: at,
+                request: request.clone(),
+            }),
+        },
+        Entry {
+            log_id: LogId::new(*leader, intent.index + 2),
+            payload: Payload::Normal(Prepared::LeaderConfirmation {
+                intent: at,
+                request,
+            }),
+        },
+    ]
+}
+
+fn loss_entry_identity(entry: &crate::raft::Entry) -> EntryIdentity {
+    EntryIdentity {
+        position: LogPosition::from_log_id(&entry.log_id),
+        digest: canaveral_domain::Fingerprint::of(&crate::database::encode(entry).unwrap()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence() {
+    use openraft::storage::{RaftLogStorage, RaftStateMachine};
+    let seed = review_seed(296);
+    println!("seed {seed}: exact loss append evidence");
+    let mut group = Group::start_group(seed, 2, GateMode::Test, true).await;
+    let learner = group.stage_test_learner(0).await;
+    let leader = group.node(0);
+    let follower = group.node(1);
+    let authority = leader.leader_command_authority().await.unwrap();
+    let configuration = leader.view().await.unwrap().committed;
+    assert!(configuration.learners.contains_key(&group.id(learner)));
+    let through = leader.health().await.unwrap().last_applied.unwrap();
+    group.applied(1, through).await;
+    let subject = LossSubject {
+        node_id: Uuid::from_u128(99_296),
+        incarnation: 2,
+    };
+    for index in 0..2 {
+        *group.gates[index].loss_subject.lock().unwrap() = Some(subject);
+        group
+            .node(index)
+            .pin_renewal_roster(authority.membership)
+            .await
+            .unwrap();
+    }
+
+    let mut backend = crate::raft::Backend(follower.database.clone());
+    let predecessor = backend
+        .try_get_log_entries(through..=through)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let vote = backend.read_vote().await.unwrap().unwrap();
+    let [intent, confirmation, _] = loss_fixture_entries(authority, predecessor.log_id);
+    assert_eq!(
+        super::persistence::admit_local(
+            &leader.database,
+            group.identities[0],
+            vote,
+            vec![intent.payload.clone(), confirmation.payload.clone()],
+        )
+        .await
+        .unwrap(),
+        Some((predecessor.log_id, confirmation.log_id))
+    );
+    assert_eq!(
+        leader
+            .assigned_configuration(loss_entry_identity(&intent))
+            .await
+            .unwrap(),
+        None
+    );
+    let lane = follower.replication.as_ref().unwrap();
+    let request = |entries| {
+        Request::Append(
+            AppendEntriesRequest {
+                vote,
+                prev_log_id: Some(predecessor.log_id),
+                entries,
+                leader_commit: Some(predecessor.log_id),
+            },
+            false,
+        )
+    };
+    *group.gates[1].loss_subject.lock().unwrap() = Some(LossSubject {
+        node_id: group.id(learner),
+        incarnation: 1,
+    });
+    assert!(matches!(
+        lane.dispatch(
+            group.identities[0],
+            request(vec![intent.clone()]),
+            &mut None
+        )
+        .await
+        .unwrap(),
+        Response::Deferred
+    ));
+    *group.gates[1].loss_subject.lock().unwrap() = Some(subject);
+
+    *group.gates[1].loss_subject.lock().unwrap() = Some(LossSubject {
+        node_id: group.id(0),
+        incarnation: 1,
+    });
+    assert!(matches!(
+        lane.dispatch(
+            group.identities[0],
+            request(vec![intent.clone()]),
+            &mut None
+        )
+        .await
+        .unwrap(),
+        Response::Deferred
+    ));
+    *group.gates[1].loss_subject.lock().unwrap() = Some(subject);
+    let mut stale = intent.clone();
+    let crate::raft::Payload::Normal(Prepared::LeaderIntent(body)) = &mut stale.payload else {
+        unreachable!();
+    };
+    body.authority.membership.index -= 1;
+    assert!(matches!(
+        lane.dispatch(group.identities[0], request(vec![stale]), &mut None)
+            .await
+            .unwrap(),
+        Response::Deferred
+    ));
+    assert!(matches!(
+        lane.dispatch(group.identities[0], request(vec![intent.clone(), confirmation.clone()]), &mut None).await.unwrap(),
+        Response::Append(Ok(Some(id)), _) if id == confirmation.log_id
+    ));
+    for (entry, prior, phase) in [
+        (&intent, &predecessor, LeaderCommandPhase::Intent),
+        (
+            &confirmation,
+            &intent,
+            LeaderCommandPhase::Confirmation {
+                intent: LogPosition::from_log_id(&intent.log_id),
+            },
+        ),
+    ] {
+        let id = loss_entry_identity(entry);
+        let assigned = follower.assigned_configuration(id).await.unwrap().unwrap();
+        assert_eq!(assigned.installation_id, authority.leader.installation_id);
+        assert_eq!(assigned.epoch, authority.leader.epoch);
+        assert_eq!(assigned.entry, id);
+        assert_eq!(assigned.predecessor, loss_entry_identity(prior));
+        assert_eq!(assigned.configuration, configuration);
+        assert_eq!(
+            group.gates[1]
+                .loss_admission
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(e, p)| e == &assigned && p == &phase)
+                .count(),
+            2
+        );
+    }
+    let id = loss_entry_identity(&confirmation);
+    let mut stale_id = id;
+    stale_id.digest = canaveral_domain::Fingerprint::of(b"different entry");
+    assert_eq!(
+        follower.assigned_configuration(stale_id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        follower
+            .historical_loss_pins(id.position.index)
+            .await
+            .unwrap()[0]
+            .subject,
+        subject
+    );
+    backend.truncate_after(Some(intent.log_id)).await.unwrap();
+    assert_eq!(follower.assigned_configuration(id).await.unwrap(), None);
+    assert_eq!(
+        follower
+            .historical_loss_pins(id.position.index)
+            .await
+            .unwrap()[0]
+            .assigned
+            .entry,
+        id
+    );
+    let intent_identity = loss_entry_identity(&intent);
+    backend
+        .apply(futures_util::stream::iter([Ok((intent.clone(), None))]))
+        .await
+        .unwrap();
+    let _image = snapshot::build(&follower.database).await.unwrap();
+    backend.purge(intent.log_id).await.unwrap();
+    assert_eq!(
+        follower
+            .assigned_configuration(intent_identity)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        follower
+            .historical_loss_pins(id.position.index)
+            .await
+            .unwrap()[0]
+            .assigned
+            .entry,
+        id
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error() {
+    use openraft::storage::{IOFlushed, RaftLogStorage, RaftStateMachine};
+    let seed = review_seed(297);
+    println!("seed {seed}: overwrite and resolve historical loss pins");
+    let mut group = Group::start_group(seed, 2, GateMode::Test, false).await;
+    let authority = group.node(0).leader_command_authority().await.unwrap();
+    let subject = LossSubject {
+        node_id: Uuid::from_u128(99_297),
+        incarnation: 4,
+    };
+    for index in 0..2 {
+        *group.gates[index].loss_subject.lock().unwrap() = Some(subject);
+        group
+            .node(index)
+            .pin_renewal_roster(authority.membership)
+            .await
+            .unwrap();
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+    }
+    let follower = group.node(1);
+    let applied = group.node(0).health().await.unwrap().last_applied.unwrap();
+    group.applied(1, applied).await;
+    let mut backend = crate::raft::Backend(follower.database.clone());
+    let base = backend
+        .try_get_log_entries(applied..=applied)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .log_id;
+    let staged = loss_fixture_entries(authority, base);
+    let [_, first, neighbor] = staged.each_ref().map(|entry| entry.log_id);
+    use openraft::type_config::TypeConfigExt;
+    let (signal, flushed) = crate::raft::Types::oneshot();
+    backend
+        .append(staged.to_vec(), IOFlushed::signal(signal))
+        .await
+        .unwrap();
+    flushed.await.unwrap().unwrap();
+    assert_eq!(
+        follower
+            .historical_loss_pins(first.index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        follower
+            .historical_loss_pins(neighbor.index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let before = snapshot::build(&follower.database).await.unwrap();
+    snapshot::install(&follower.database, before.meta, before.snapshot)
+        .await
+        .unwrap();
+    backend.truncate_after(Some(base)).await.unwrap();
+    drop(backend);
+    group.stop(1).await;
+    group.restart(1).await;
+    let follower = group.node(1);
+    assert_eq!(
+        follower
+            .historical_loss_pins(first.index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        follower
+            .historical_loss_pins(neighbor.index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let vote = Vote::new_committed(authority.term + 1, group.id(0));
+    let conflicts = staged.each_ref().map(|original| crate::raft::Entry {
+        log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), original.log_id.index),
+        payload: crate::raft::Payload::Blank,
+    });
+    let mut backend = crate::raft::Backend(follower.database.clone());
+    backend
+        .append(conflicts.to_vec(), IOFlushed::noop())
+        .await
+        .unwrap();
+    let mut leader_backend = crate::raft::Backend(group.node(0).database.clone());
+    leader_backend
+        .append(conflicts.to_vec(), IOFlushed::noop())
+        .await
+        .unwrap();
+    leader_backend
+        .apply(futures_util::stream::iter(
+            conflicts.clone().into_iter().map(|entry| Ok((entry, None))),
+        ))
+        .await
+        .unwrap();
+    let crossed = snapshot::build(&group.node(0).database).await.unwrap();
+    assert!(
+        snapshot::install(&follower.database, crossed.meta, crossed.snapshot)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        follower.health().await.unwrap().last_applied,
+        Some(base.index)
+    );
+
+    backend
+        .apply(futures_util::stream::iter(
+            conflicts[..2]
+                .iter()
+                .cloned()
+                .map(|entry| Ok((entry, None))),
+        ))
+        .await
+        .unwrap();
+    assert!(follower
+        .historical_loss_pins(first.index)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        follower
+            .historical_loss_pins(neighbor.index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Failing after resolving the neighbor's slot rolls back its retirement.
+    let mut invalid = conflicts[2].clone();
+    invalid.log_id.index += 2;
+    assert!(backend
+        .apply(futures_util::stream::iter([
+            Ok((conflicts[2].clone(), None)),
+            Ok((invalid, None))
+        ]))
+        .await
+        .is_err());
+    assert_eq!(
+        follower
+            .historical_loss_pins(neighbor.index)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        follower.health().await.unwrap().last_applied,
+        Some(first.index)
+    );
+
+    backend
+        .apply(futures_util::stream::iter([Ok((
+            conflicts[2].clone(),
+            None,
+        ))]))
+        .await
+        .unwrap();
+    assert!(follower
+        .historical_loss_pins(neighbor.index)
+        .await
+        .unwrap()
+        .is_empty());
+    let crossed = snapshot::build(&group.node(0).database).await.unwrap();
+    snapshot::install(&follower.database, crossed.meta, crossed.snapshot)
+        .await
+        .unwrap();
+    group.close().await;
+}
+
+#[cfg(unix)]
+fn loss_crash_identity() -> PeerIdentity {
+    PeerIdentity {
+        installation_id: Uuid::from_u128(99_298),
+        node_id: Uuid::from_u128(99_299),
+        incarnation: 1,
+        epoch: 1,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loss_history_crash_child() {
+    use crate::tests::{Fault, Point};
+    use openraft::storage::{IOFlushed, RaftLogStorage, RaftStateMachine};
+    let Some(path) = std::env::var_os("CANAVERAL_LOSS_CRASH_PATH") else {
+        return;
+    };
+    let trial = std::env::var("CANAVERAL_LOSS_CRASH_POINT").unwrap();
+    let local = loss_crash_identity();
+    let network = MemoryNetwork::new(298, Arc::new(TokioClock));
+    let mut options = ReplicationOptions::new(network.attach(local).unwrap());
+    let gate = Arc::new(TestGate::default());
+    *gate.loss_subject.lock().unwrap() = Some(LossSubject {
+        node_id: Uuid::from_u128(99_300),
+        incarnation: 1,
+    });
+    options.gate = gate;
+    let store = SqliteStore::create_replicated(path, OpenOptions::default(), options)
+        .await
+        .unwrap();
+    bootstrap(&store).await;
+    let authority = store.leader_command_authority().await.unwrap();
+    store
+        .pin_renewal_roster(authority.membership)
+        .await
+        .unwrap();
+    let mut backend = crate::raft::Backend(store.database.clone());
+    let base = backend
+        .try_get_log_entries(..)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .log_id;
+    let staged = loss_fixture_entries(authority, base);
+    let slot = staged[1].log_id.index;
+    println!("LOSS_SLOT {slot}");
+    let point = match trial.as_str() {
+        "before-append" => Point::BeforeAppend,
+        "after-append" => Point::AfterAppend,
+        "before-apply" => Point::BeforeLossResolutionCommit,
+        "after-apply" => Point::AfterLossResolutionCommit,
+        "before-snapshot" => Point::SnapshotPublish,
+        "after-snapshot" => Point::SnapshotInstalled,
+        _ => unreachable!(),
+    };
+    if matches!(point, Point::BeforeAppend | Point::AfterAppend) {
+        store
+            .database
+            .run(move |handle| {
+                handle.fault = Some(Fault::Park(point));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    backend
+        .append(staged.to_vec(), IOFlushed::noop())
+        .await
+        .unwrap();
+    if matches!(point, Point::SnapshotPublish | Point::SnapshotInstalled) {
+        let image = snapshot::build(&store.database).await.unwrap();
+        store
+            .database
+            .run(move |handle| {
+                handle.fault = Some(Fault::Park(point));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        snapshot::install(&store.database, image.meta, image.snapshot)
+            .await
+            .unwrap();
+    } else {
+        backend.truncate_after(Some(base)).await.unwrap();
+        let vote = Vote::new_committed(authority.term + 1, local.node_id);
+        let conflicts = staged[..2]
+            .iter()
+            .map(|old| crate::raft::Entry {
+                log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), old.log_id.index),
+                payload: crate::raft::Payload::Blank,
+            })
+            .collect::<Vec<_>>();
+        backend
+            .append(conflicts.clone(), IOFlushed::noop())
+            .await
+            .unwrap();
+        store
+            .database
+            .run(move |handle| {
+                handle.fault = Some(Fault::Park(point));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        backend
+            .apply(futures_util::stream::iter(
+                conflicts.into_iter().map(|entry| Ok((entry, None))),
+            ))
+            .await
+            .unwrap();
+    }
+    panic!("child passed its crash point");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loss_history_survives_sigkill_on_either_side_of_durable_boundaries() {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::io::AsyncBufReadExt;
+    let local = loss_crash_identity();
+    let marker = StoreMarker {
+        installation_id: local.installation_id,
+        node_id: local.node_id,
+        epoch: local.epoch,
+    };
+    for trial in [
+        "before-append",
+        "after-append",
+        "before-apply",
+        "after-apply",
+        "before-snapshot",
+        "after-snapshot",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.db");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "replication::tests::loss_history_crash_child",
+                "--nocapture",
+            ])
+            .env("CANAVERAL_LOSS_CRASH_PATH", &path)
+            .env("CANAVERAL_LOSS_CRASH_POINT", trial)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = child.spawn().unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let slot: u64 = tokio::time::timeout(TEST_TIMEOUT, async {
+            let mut slot = None;
+            while let Some(line) = output.next_line().await.unwrap() {
+                if let Some(value) = line.strip_prefix("LOSS_SLOT ") {
+                    slot = Some(value.parse().unwrap());
+                }
+                if line == "STORE_CHILD PARKED" {
+                    return slot.unwrap();
+                }
+            }
+            panic!("child exited before {trial}");
+        })
+        .await
+        .unwrap();
+        child.start_kill().unwrap();
+        assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+        let db = Database::open(path, crate::database::OpenMode::Existing(marker.into())).unwrap();
+        let (pinned, neighbor, applied, tail) = db
+            .run(move |handle| {
+                let tx = &handle.connection;
+                Ok((
+                    super::loss_history::pins_in(tx, slot, slot)?,
+                    super::loss_history::pins_in(tx, slot + 1, slot + 1)?,
+                    crate::raft::last_applied(tx)?.unwrap().index,
+                    crate::raft::durable_tail(tx)?.unwrap().index,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned,
+            !matches!(trial, "before-append" | "after-apply"),
+            "{trial}"
+        );
+        assert_eq!(neighbor, trial != "before-append", "{trial}");
+        assert_eq!(
+            applied,
+            if trial == "after-apply" {
+                slot
+            } else {
+                slot - 2
+            },
+            "{trial}"
+        );
+        assert_eq!(
+            tail,
+            match trial {
+                "before-append" => slot - 2,
+                "before-apply" | "after-apply" => slot,
+                _ => slot + 1,
+            },
+            "{trial}"
+        );
+        db.close().await.unwrap();
+    }
 }

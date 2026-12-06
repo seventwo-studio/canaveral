@@ -209,6 +209,7 @@ impl Replication {
                     node_id: self.local.node_id,
                 },
             )
+            || self.options.gate.loss_subject(&command).is_some()
             || !self.requires_leader_proof(&command)
         {
             return Err(refused());

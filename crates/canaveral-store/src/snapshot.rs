@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP11";
+const MAGIC: &[u8; 8] = b"CNVSNP12";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -670,6 +670,13 @@ pub(crate) async fn install(
                     .map(crate::replication::LogPosition::from_log_id)
                     .ok_or_else(|| invalid("missing snapshot position"))?,
             };
+            let through = header.meta.last_log_id.unwrap().index;
+            if crate::replication::loss_history::pins_in(&tx, 0, through).map_err(io_error)? {
+                return Err(invalid(
+                    "snapshot cannot resolve a local historical loss pin",
+                ));
+            }
+            crate::replication::loss_history::discard_evidence(&tx, through).map_err(io_error)?;
             crate::raft::authorize_storage(&gated_db, &tx, &change).map_err(io_error)?;
             tx.execute_batch("DELETE FROM records; DELETE FROM changes;")
                 .map_err(sql)?;
@@ -850,6 +857,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP08",
         b"CNVSNP09",
         b"CNVSNP10",
+        b"CNVSNP11",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();

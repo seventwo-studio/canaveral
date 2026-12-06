@@ -25,10 +25,10 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 19, state format 19 and Raft format 16. Open checks the database and
+schema 20, state format 20 and Raft format 17. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-schemas 12 through 18, and replication-only stores require a fresh
+schemas 12 through 19, and replication-only stores require a fresh
 state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
@@ -45,6 +45,8 @@ and effects.
 | --- | --- |
 | `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
 | `raft_log` | Encoded Raft entries by log position |
+| `loss_positions` | Local exact append evidence for retained loss intents and confirmations |
+| `loss_pins` | Replica-local historical voter pins by index and entry digest |
 | `raft_state` | Vote, applied log ID and membership, published snapshot metadata and size, purge boundary, committed control state, replicated `renewal_history` and local `renewal` cutoff and commit attribution |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
@@ -60,7 +62,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP11`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP12`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
 floor, latest cursor, record count, committed control state and retained
@@ -152,7 +154,7 @@ The daemon can pass an already-bound Tokio TCP listener to
 and uses the socket's existing address with the enrolled TLS checks.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/9`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/10`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -168,7 +170,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each `CNV9` frame. The
+On TLS, a four-byte network-order length prefixes each `CNVA` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -195,7 +197,7 @@ original operation ID and forwards read authorization to the leader. It waits
 for the leader's ReadIndex boundary to apply locally before reading SQLite.
 Transport failures and missing leaders surface as retryable unavailability.
 
-The gate has four synchronous methods.
+The gate runs its admission hooks synchronously.
 
 - `requires_durable_admission(&self) -> bool` defaults to true. A gate
   that returns false must have no durable policy, writes, or observations.
@@ -505,6 +507,35 @@ verifier is replicated state, so it cannot establish that the sending
 voter received a request from the client. A stronger scheme would need
 leader-side proof of client possession that a replica cannot manufacture,
 bound to the actual request. That belongs to the authentication layer.
+
+### Assigned loss positions and historical pins
+
+A durable gate can classify an internal command with `loss_subject`. For
+each stamped intent and confirmation, `authorize_loss_append` receives
+the exact entry and predecessor identities with the locally pinned
+configuration, including learners. It runs in preflight and again in
+the SQLite append transaction. Admission refuses a stale revision,
+a changed roster, missing predecessor bytes, pending membership, and
+targets present in the Raft roster. The daemon supplies host-only
+eligibility and timing policy in the loss proposal package.
+
+`assigned_configuration` reads local evidence by exact entry identity.
+Overwrites and compaction remove that evidence. Snapshot-only positions
+have no local append evidence. The lookup supplies neither a commit
+receipt nor a quorum proof.
+
+Each voter stores a confirmation pin with the log before reporting
+durable storage. `historical_loss_pins` reads unresolved local pins for an
+index, including pins left by overwritten suffixes. A FULL SQLite apply
+transaction resolves the actual committed slot, including conflicts.
+A snapshot ending before every unresolved pin can install and preserves
+the pins. A snapshot crossing a pin is refused until the slot can be
+resolved by log apply or a future exact snapshot resolution proof is
+available.
+
+This interface prepares the history and pin boundaries. The loss
+proposal and domain application paths remain disabled until timed
+admission and commit proof are wired.
 
 ### Signing renewals in a fixed epoch
 

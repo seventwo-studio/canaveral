@@ -824,6 +824,23 @@ coverage:
           - canaveral_store::replication::tests::append_gate_screens_only_new_entries_and_refuses_applied_conflicts
           - canaveral_store::replication::tests::managed_membership_scripts_match_the_durable_model
   - capabilities:
+      - trait:ConsensusGate.loss_subject
+      - trait:ConsensusGate.authorize_loss_append
+      - loss-history-op:assigned_configuration
+      - feature:exact-assigned-loss-configuration
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence
+  - capabilities:
+      - loss-history-op:historical_loss_pins
+      - feature:atomic-historical-loss-pins
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error
+          - canaveral_store::replication::tests::loss_history_survives_sigkill_on_either_side_of_durable_boundaries
+  - capabilities:
       - trait:ConsensusGate.is_renewal
       - trait:ConsensusGate.renewal_clock
       - trait:ConsensusGate.validate_renewal_signing

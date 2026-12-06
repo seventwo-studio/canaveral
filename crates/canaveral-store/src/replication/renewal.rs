@@ -212,6 +212,24 @@ pub(crate) async fn startup(db: &Database) -> StorageResult<()> {
     .await
 }
 
+pub(super) fn fixed_configuration(
+    tx: &Connection,
+    db: &Database,
+) -> StorageResult<Option<Configuration>> {
+    let state = read(tx)?;
+    let Some(pinned) = state.pinned else {
+        return Ok(None);
+    };
+    if state.membership_changed
+        || applied_roster(tx, db)?.as_ref() != Some(&pinned)
+        || state.installed.is_some_and(|image| image != pinned)
+        || control_state(tx)?.pending.is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(pinned.control))
+}
+
 pub(super) fn roster_pinned(tx: &Connection) -> StorageResult<bool> {
     Ok(read(tx)?.pinned.is_some())
 }

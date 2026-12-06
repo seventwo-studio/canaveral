@@ -6,11 +6,13 @@ pub use archive::TrustCheckpointArchive;
 mod control;
 mod diagnostics;
 mod leader_command;
+pub(crate) mod loss_history;
 pub(crate) use leader_command::{
     confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
     LeaderCommand, PendingLeaderCommand,
 };
 pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
+pub use loss_history::{AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossSubject};
 mod membership;
 pub(crate) use control::{
     applied_trust, apply_control_membership, commit_control_intent, node_write_rejection,
@@ -208,6 +210,24 @@ pub trait ConsensusGate: Send + Sync {
         _state: &mut GateState<'_>,
     ) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Classify loss commands identically on every replica with durable admission.
+    fn loss_subject(&self, _command: &Command) -> Option<LossSubject> {
+        None
+    }
+
+    /// Check exact assigned loss evidence during rollback preflight and again
+    /// inside the durable append. Default refusal keeps this path opt-in.
+    fn authorize_loss_append(
+        &self,
+        _assigned: &AssignedConfiguration,
+        _phase: LeaderCommandPhase,
+        _subject: LossSubject,
+        _command: &Command,
+        _state: &mut GateState<'_>,
+    ) -> io::Result<GateDecision> {
+        Ok(GateDecision::Refuse)
     }
 
     /// Classify renewal commands identically on every replica. This class
@@ -709,6 +729,7 @@ impl Replication {
         self.options.gate.requires_leader_proof(command)
             || self.options.gate.requires_single_voter(command)
             || self.options.gate.is_renewal(command)
+            || self.options.gate.loss_subject(command).is_some()
     }
 
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {

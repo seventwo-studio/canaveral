@@ -168,7 +168,7 @@ pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
         .collect()
 }
 
-fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec<u8>>> {
+pub(super) fn log_bytes(tx: &Connection, index: u64) -> StorageResult<Option<Vec<u8>>> {
     tx.query_row(
         "SELECT entry FROM raft_log WHERE position = ?1",
         [database::sql_index(index)?],
@@ -213,6 +213,7 @@ pub(super) async fn admit_local(
     payloads: Vec<raft::Payload>,
 ) -> io::Result<Option<(LogId, LogId)>> {
     use openraft::vote::RaftLeaderId;
+    let database = db.clone();
     admit(db, move |tx, gate| {
         let Some(tail) = raft::durable_tail(tx)? else {
             return Ok(None);
@@ -227,6 +228,9 @@ pub(super) async fn admit_local(
                 payload,
             })
             .collect::<Vec<_>>();
+        if !super::loss_history::admit(tx, &database, gate, Some(tail), &entries)? {
+            return Ok(None);
+        }
         let allowed = permits(
             tx,
             gate,
@@ -292,7 +296,7 @@ pub(super) async fn admit_append(
     mut request: AppendEntriesRequest<raft::Types>,
     committed: Option<LogId>,
 ) -> io::Result<Result<AppendEntriesRequest<raft::Types>, AppendRefusal>> {
-    let durable = db.gate().is_some();
+    let database = db.clone();
     db.run(move |handle| {
         let tx = handle
             .connection
@@ -305,7 +309,7 @@ pub(super) async fn admit_append(
             leader,
             &mut request,
             committed,
-            durable,
+            &database,
         );
         tx.rollback().map_err(database::sql_error)?;
         Ok(match result? {
@@ -416,7 +420,7 @@ fn check_append(
     leader: PeerIdentity,
     request: &mut AppendEntriesRequest<raft::Types>,
     committed: Option<LogId>,
-    durable: bool,
+    db: &Database,
 ) -> StorageResult<Option<AppendRefusal>> {
     let vote = request.vote;
     let current: Option<Vote> = database::raft_state(tx, raft::VOTE)?;
@@ -446,7 +450,7 @@ fn check_append(
     {
         return Ok(Some(AppendRefusal::Deferred));
     }
-    if !durable {
+    if db.gate().is_none() {
         return Ok(None);
     }
     if !admits_leader_vote(tx, gate, local, vote)? {
@@ -474,6 +478,9 @@ fn check_append(
         };
         if conflicting_previous.is_some() {
             return Ok(None);
+        }
+        if !super::loss_history::admit(tx, db, gate, previous, suffix)? {
+            return Ok(Some(AppendRefusal::Deferred));
         }
         if !permits(
             tx,
@@ -509,7 +516,9 @@ pub(super) fn admits_snapshot(
     through: LogId,
     committed: Option<LogId>,
 ) -> StorageResult<bool> {
-    if !admits_leader_vote(tx, gate, local, vote)? {
+    if super::loss_history::pins_in(tx, 0, through.index)?
+        || !admits_leader_vote(tx, gate, local, vote)?
+    {
         return Ok(false);
     }
     if Some(through) > committed

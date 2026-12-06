@@ -500,20 +500,32 @@ impl RaftLogStorage<Types> for Backend {
                 let gate_entries = db
                     .gate()
                     .map(|_| crate::replication::gate_entries(&entries));
-                let change =
-                    if let Some(((local, _), entries)) = db.gate().zip(gate_entries.as_ref()) {
-                        let change = crate::replication::DurableChange::Append {
-                            local: *local,
-                            previous: durable_tail(&tx)?
-                                .as_ref()
-                                .map(crate::replication::LogPosition::from_log_id),
-                            entries,
-                        };
-                        authorize_storage(&db, &tx, &change)?;
-                        Some(change)
-                    } else {
-                        None
+                let change = if let Some(((local, gate), gate_entries)) =
+                    db.gate().zip(gate_entries.as_ref())
+                {
+                    let previous = durable_tail(&tx)?;
+                    if !crate::replication::loss_history::admit(
+                        &tx,
+                        &db,
+                        gate.as_ref(),
+                        previous,
+                        &entries,
+                    )? {
+                        db.mark_gate_fault();
+                        return Err(StoreError::Unavailable);
+                    }
+                    let change = crate::replication::DurableChange::Append {
+                        local: *local,
+                        previous: previous
+                            .as_ref()
+                            .map(crate::replication::LogPosition::from_log_id),
+                        entries: gate_entries,
                     };
+                    authorize_storage(&db, &tx, &change)?;
+                    Some(change)
+                } else {
+                    None
+                };
                 let tail: Option<i64> = tx
                     .query_row("SELECT max(position) FROM raft_log", [], |row| row.get(0))
                     .map_err(sql_error)?;
@@ -590,6 +602,7 @@ impl RaftLogStorage<Types> for Backend {
                 } else {
                     tx.execute("DELETE FROM raft_log", []).map_err(sql_error)?;
                 }
+                crate::replication::loss_history::truncate_evidence(&tx, boundary)?;
                 if db.renewal_commit_pending() {
                     crate::replication::renewal::truncate(&tx, boundary)?;
                 }
@@ -643,6 +656,7 @@ impl RaftLogStorage<Types> for Backend {
                     [crate::database::sql_index(through.index)?],
                 )
                 .map_err(sql_error)?;
+                crate::replication::loss_history::discard_evidence(&tx, through.index)?;
                 // Associate the purge boundary with the current durable publication.
                 save_raft_state(&tx, SNAPSHOT_META, &meta)?;
                 save_raft_state(&tx, PURGED, &through)?;
@@ -736,6 +750,11 @@ impl RaftStateMachine<Types> for Backend {
         let responses = self
             .0
             .run(move |handle| {
+                let first = entries[0].0.log_id.index;
+                let last = entries.last().expect("nonempty apply").0.log_id.index;
+                let resolve_pins = database.gate().is_some()
+                    && crate::replication::loss_history::pins_in(&handle.connection, first, last)?;
+                let replayable = replayable && !resolve_pins;
                 if replayable {
                     let through = entries.last().expect("nonempty apply").0.log_id;
                     if durable_tail(&handle.connection)?.is_none_or(|tail| tail.index < through.index || tail < through) {
@@ -753,6 +772,9 @@ impl RaftStateMachine<Types> for Backend {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
                         return Err(StoreError::Corrupt);
                     }
+                    if resolve_pins {
+                        crate::replication::loss_history::resolve(&tx, entry.log_id.index)?;
+                    }
                     if pending.as_ref().is_some_and(|pending| {
                         matches!(entry.payload, Payload::Membership(_) | Payload::Control(..))
                             || !crate::replication::pending_survives(pending, entry.log_id)
@@ -767,7 +789,7 @@ impl RaftStateMachine<Types> for Backend {
                     );
                     let outcome = match entry.payload {
                         Payload::Normal(Prepared::Command(command)) => {
-                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
+                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command) || gate.loss_subject(&command).is_some()) {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
@@ -780,7 +802,7 @@ impl RaftStateMachine<Types> for Backend {
                         }
                         Payload::Normal(Prepared::LeaderConfirmation { intent, request }) => {
                             let matches = crate::replication::confirmed(&tx, entry.log_id, marker, intent, &request, pending.as_ref())?;
-                            if !matches {
+                            if !matches || database.gate().is_some_and(|(_, gate)| gate.loss_subject(&request.command).is_some()) {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
@@ -893,7 +915,15 @@ impl RaftStateMachine<Types> for Backend {
                         fault.reach(crate::tests::Point::BeforeFinalCommit);
                     }
                 }
+                #[cfg(test)]
+                if let Some(fault) = handle.fault.as_ref().filter(|_| resolve_pins) {
+                    fault.reach(crate::tests::Point::BeforeLossResolutionCommit);
+                }
                 tx.commit().map_err(sql_error)?;
+                #[cfg(test)]
+                if let Some(fault) = handle.fault.as_ref().filter(|_| resolve_pins) {
+                    fault.reach(crate::tests::Point::AfterLossResolutionCommit);
+                }
                 if trust_changed {
                     database.reconcile_trust(&handle.connection)?;
                 }

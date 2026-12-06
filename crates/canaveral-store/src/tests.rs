@@ -431,6 +431,7 @@ async fn foreign_or_newer_store_refused() {
         (16, 13),
         (17, 14),
         (18, 15),
+        (19, 16),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -623,6 +624,8 @@ pub(crate) enum Point {
     MidApply,
     AfterApply,
     AfterRenewalCommit,
+    BeforeLossResolutionCommit,
+    AfterLossResolutionCommit,
     BeforeMembershipAppend,
     AfterJointFlush,
     AfterJointCommit,
@@ -1922,7 +1925,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 19 is newer than supported schema 2"
+        "store schema 20 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
