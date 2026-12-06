@@ -141,12 +141,14 @@ impl LinuxAdapter {
             format_args!("acquire Linux mesh lock {}", lock_path.display()),
         )?;
         let owner = config.ownership_marker();
-        let wireguard = context(
-            netlink::link(&config.wireguard),
-            format_args!("look up WireGuard interface {}", config.wireguard),
-        )?
-        .map(|link| check_owner(link, &owner, "wireguard").map(|owned| owned.index))
-        .transpose()?;
+        let wireguard = wire::owned_wireguard(
+            context(
+                netlink::link(&config.wireguard),
+                format_args!("look up WireGuard interface {}", config.wireguard),
+            )?,
+            &config.wireguard,
+            &owner,
+        )?;
         let inside = owned_link(&config.inside, &owner, "veth")?;
         let outside = owned_link(&config.outside, &owner, "veth")?;
         if inside.index == outside.index
@@ -444,9 +446,32 @@ impl Adapter for LinuxAdapter {
             netlink::route()?.command(
                 wire::NEW_LINK,
                 wire::CREATE_EXCLUSIVE,
-                &wire::create_link(&self.config.wireguard, &self.owner),
+                &wire::create_link(&self.config.wireguard),
+            )?;
+            // Linux applies IFLA_IFALIAS on a separate link update, not on
+            // creation. Only mark after this process's exclusive create ACK.
+            let created = netlink::link(&self.config.wireguard)?
+                .filter(|link| {
+                    link.name == self.config.wireguard
+                        && link.kind == "wireguard"
+                        && link.index != 0
+                        && link.owner.is_empty()
+                })
+                .ok_or_else(|| {
+                    invalid("exclusively created WireGuard link is missing or changed")
+                })?;
+            context(
+                netlink::route()?.command(
+                    wire::NEW_LINK,
+                    0,
+                    &wire::set_link_alias(created.index, &self.owner),
+                ),
+                "mark newly created WireGuard link",
             )?;
             let index = owned_link(&self.config.wireguard, &self.owner, "wireguard")?.index;
+            if index != created.index {
+                return Err(invalid("new WireGuard link changed after marking"));
+            }
             protect_overlay(&mut self.gate, index)?;
             self.wireguard = Some(index);
             index

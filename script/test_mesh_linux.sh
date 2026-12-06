@@ -160,7 +160,8 @@ start() {
     pidb=$!
   fi
   if ! poll_log "$log" 0 '^OK ready$'; then
-    echo "Adapter startup requires TCX ingress/egress, writable bpffs, CAP_BPF and CAP_NET_ADMIN" >&2
+    echo "Mesh adapter in namespace $ns failed to become ready. Adapter output follows:" >&2
+    cat "$log" >&2
     return 1
   fi
 }
@@ -214,13 +215,24 @@ key_spare=$(key_fixture 44)
 
 echo "ASSERT foreign interface remains untouched"
 ip -n "$a" link add mesh-wg type wireguard
+(invoke "$a" 1 11 MESH_EXPECT_FOREIGN=1) >"$scratch/unmarked.log" 2>&1
+grep -q '^OK foreign$' "$scratch/unmarked.log"
+ip -n "$a" -d link show mesh-wg >"$scratch/unmarked-link.log"
+if grep -q 'alias ' "$scratch/unmarked-link.log"; then
+  echo "Adapter marked an existing unowned WireGuard link" >&2
+  exit 1
+fi
 ip -n "$a" link set mesh-wg alias foreign-fixture
 (invoke "$a" 1 11 MESH_EXPECT_FOREIGN=1) >"$scratch/foreign.log" 2>&1
 grep -q '^OK foreign$' "$scratch/foreign.log"
 ip -n "$a" -d link show mesh-wg | grep -q 'alias foreign-fixture'
 ip -n "$a" link del mesh-wg
+ip -n "$a" link add other-wg type wireguard
+ip -n "$a" link set other-wg alias foreign-fixture
 
 start "$a" 1 11
+ip -n "$a" -d link show other-wg | grep -q 'alias foreign-fixture'
+ip -n "$a" -d link show mesh-wg | grep -q "alias canaveral/$installation/"
 start "$b" 2 22
 command_to 1 "apply 1 2 $key_b 3 $key_spare" '^OK apply 1$'
 command_to 2 "apply 1 1 $key_a" '^OK apply 1$'

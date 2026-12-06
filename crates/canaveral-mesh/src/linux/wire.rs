@@ -180,13 +180,31 @@ pub fn named_link(name: &str) -> Vec<u8> {
     bytes
 }
 
-pub fn create_link(name: &str, owner: &str) -> Vec<u8> {
+pub fn create_link(name: &str) -> Vec<u8> {
     let mut bytes = named_link(name);
-    string(&mut bytes, 20, owner);
     let mut info = Vec::new();
     string(&mut info, 1, "wireguard");
     nested(&mut bytes, 18, &info);
     bytes
+}
+
+pub fn set_link_alias(index: u32, owner: &str) -> Vec<u8> {
+    let mut bytes = link_request(index, None);
+    string(&mut bytes, 20, owner);
+    bytes
+}
+
+pub fn owned_wireguard(link: Option<Link>, name: &str, owner: &str) -> io::Result<Option<u32>> {
+    let Some(link) = link.filter(|link| link.name == name) else {
+        return Ok(None);
+    };
+    if link.index == 0 || link.kind != "wireguard" || link.owner != owner {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "foreign Linux mesh interface",
+        ));
+    }
+    Ok(Some(link.index))
 }
 
 pub fn prefix(ip: IpAddr) -> (u16, u8, Vec<u8>) {
@@ -503,7 +521,7 @@ mod tests {
 
     #[test]
     fn encodes_exclusive_owned_link_and_validates_frames() {
-        let body = create_link("cnv0", "canaveral/fixture");
+        let body = create_link("cnv0");
         let frame = request(NEW_LINK, ACK | CREATE_EXCLUSIVE, 9, &body);
         let reply = messages(&frame).unwrap();
         assert_eq!(reply[0].kind, NEW_LINK);
@@ -512,9 +530,51 @@ mod tests {
         let link = link(reply[0].data).unwrap();
         assert_eq!(
             (link.name.as_str(), link.kind.as_str(), link.owner.as_str()),
-            ("cnv0", "wireguard", "canaveral/fixture")
+            ("cnv0", "wireguard", "")
+        );
+        let alias = super::link(&set_link_alias(7, "canaveral/fixture")).unwrap();
+        assert_eq!(
+            (alias.index, alias.owner.as_str()),
+            (7, "canaveral/fixture")
         );
         assert!(messages(&frame[..frame.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn wireguard_ownership_distinguishes_existing_and_unmarked_links() {
+        // Reduced RTM_NEWLINK reply fixtures. The live namespace suite also
+        // reads the kernel's links after creation and when refusing adoption.
+        let fixture = |name, owner| {
+            let mut bytes = create_link(name);
+            bytes[4..8].copy_from_slice(&7u32.to_ne_bytes());
+            if let Some(owner) = owner {
+                string(&mut bytes, 20, owner);
+            }
+            link(&bytes).unwrap()
+        };
+        let owner = "canaveral/fixture";
+        assert_eq!(owned_wireguard(None, "mesh-wg", owner).unwrap(), None);
+        assert_eq!(
+            owned_wireguard(Some(fixture("mesh-wg", Some(owner))), "mesh-wg", owner).unwrap(),
+            Some(7)
+        );
+        for alias in [None, Some("another-vpn")] {
+            assert_eq!(
+                owned_wireguard(Some(fixture("mesh-wg", alias)), "mesh-wg", owner)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(
+            owned_wireguard(
+                Some(fixture("other-wg", Some("another-vpn"))),
+                "mesh-wg",
+                owner
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

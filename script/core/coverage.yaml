@@ -824,6 +824,8 @@ coverage:
     checks:
       - job: core/linux-mesh-wire
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+      - job: core/mesh-control
+        tests: [canaveral_mesh::linux::wire::tests::wireguard_ownership_distinguishes_existing_and_unmarked_links]
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.install
       - mesh-linux-operation:LinuxAdapter.read_back
