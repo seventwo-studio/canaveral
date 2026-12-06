@@ -21,7 +21,7 @@ export function problem(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.code) {
       case "forbidden": return "You don’t have permission to perform this action.";
-      case "not_found": return "This resource is unavailable or you no longer have access.";
+      case "not_found": return unavailableMessage;
       case "unauthenticated": return "Your session has ended. Sign in again.";
       case "invalid_credentials": return "The credentials are invalid, expired or already used.";
       case "version_conflict": return "This resource changed. Reload the latest version before trying again.";
@@ -45,7 +45,7 @@ export function problem(error: unknown): string {
 
 export class InputError extends Error {}
 
-export const unavailableMessage = "This resource is unavailable or you no longer have access.";
+export const unavailableMessage = "This page is unavailable or you no longer have access.";
 export const resourceUnavailable = (error: unknown) => error instanceof ApiError && [403, 404].includes(error.status);
 
 export function NotAvailable({ kind, href, backLabel }: { kind: "Organisation" | "Project"; href: string; backLabel: string }) {
@@ -122,13 +122,14 @@ export function Picker<T extends string>({ label, name, options, defaultValue }:
 }
 
 
-interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeCredential; onSuccess?(): void }
+interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeCredential }
 type Attempt = PreparedAction | (() => Promise<void>);
 
 
-export function Mutation({ title, subject, trigger, description, children, prepare, changed, reload = changed, danger, primary, rowAction }: {
-  title: string; subject?: string; trigger?: string; description: string; children?: ReactNode;
+export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction }: {
+  title: string; subject?: string; trigger?: string; submitLabel?: string; description: string; children?: ReactNode;
   prepare(form: FormData): Attempt;
+  handleError?(error: unknown): boolean;
   changed: () => void; reload?: () => void; danger?: boolean; primary?: boolean; rowAction?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -153,7 +154,6 @@ export function Mutation({ title, subject, trigger, description, children, prepa
     setError(undefined);
     try {
       await action.submit();
-      action.onSuccess?.();
       if (action.credential) {
         handedOff.current = true;
         showCredential({ ...action.credential, returnTo: triggerRef.current });
@@ -161,6 +161,10 @@ export function Mutation({ title, subject, trigger, description, children, prepa
       close();
       changed();
     } catch (failure) {
+      if (handleError?.(failure)) {
+        close();
+        return;
+      }
       setError(failure);
       setRetry(failure instanceof UncertainMutationError && failure.canRetry
         ? { ...action, submit: () => failure.retry() } : undefined);
@@ -198,7 +202,7 @@ export function Mutation({ title, subject, trigger, description, children, prepa
       onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
       onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
       onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
-      <DialogHeader className={danger ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
+      <DialogHeader className={!children ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={submit} className="grid gap-4">
         {children && <fieldset disabled={busy || !!retry || stale} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">
@@ -208,7 +212,7 @@ export function Mutation({ title, subject, trigger, description, children, prepa
           <DialogClose asChild><Button disabled={busy} type="button" variant="outline">Cancel</Button></DialogClose>
           {retry ? <Button type="button" disabled={busy} onClick={() => void run(retry)}>{busy ? "Retrying…" : "Retry safely"}</Button> :
             stale ? <Button type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
-            <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : title}</Button>}
+            <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
         </DialogFooter>
       </form>
     </DialogContent>

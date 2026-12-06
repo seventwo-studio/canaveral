@@ -138,6 +138,7 @@ export class CanaveralClient {
   listSetupAudit = this.bind("listSetupAudit");
   getSetupAudit = this.bind("getSetupAudit");
   issueSetupCredential = this.bind("issueSetupCredential", "setupId");
+  issueFirstOwnerSetup = this.bind("issueFirstOwnerSetup", undefined, "id");
   listProjects = this.bind("listProjects");
   getProject = this.bind("getProject");
   createProject = this.bind("createProject", "projectId", "firstOwnerId");

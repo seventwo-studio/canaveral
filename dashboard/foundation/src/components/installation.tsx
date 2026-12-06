@@ -6,11 +6,16 @@ import { DateTime, bytes, enumLabel } from "./presentation";
 import { Badge } from "./ui/badge";
 import { invitationCredential } from "./credential";
 import { Diagnostics } from "./diagnostics";
-import { Connection, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, InputError, Section, value, ViewError } from "./shared";
+import { Connection, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, NotAvailable, Section, value, ViewError } from "./shared";
 
 // The daemon normally reports inventory every 15 seconds. Allow four intervals.
 const maxReportAge = 60;
 type NodeHealth = "Unreported" | "Stale" | "Healthy" | "Unhealthy";
+type InstallationView = {
+  organisations: Schemas["OrganisationListItem"][];
+  installation?: Schemas["Installation"];
+  nodes?: Schemas["Node"][];
+};
 
 function nodeHealth(node: Schemas["Node"], now: number): NodeHealth {
   const health = node.inventory.health;
@@ -41,28 +46,16 @@ function Inventory({ node, health }: { node: Schemas["Node"]; health: NodeHealth
   </li>;
 }
 
-type FirstOwner = { memberId: string; expiresAt: number };
-
-export function Installation({ client, accountId, checkAccount, signedOut }: {
-  client: CanaveralClient; accountId: string; checkAccount(): void; signedOut(): void;
+export function Installation({ client, organisationId, checkAccount, signedOut }: {
+  client: CanaveralClient; organisationId?: string; checkAccount(): void; signedOut(): void;
 }) {
   const ownerHelp = useId();
-  const storageKey = "canaveral:first-owner-invitations:" + accountId;
-  const [firstOwners, setFirstOwners] = useState<Record<string, FirstOwner>>(() => {
-    try {
-      return JSON.parse(sessionStorage.getItem(storageKey) ?? "{}") ?? {};
-    } catch { return {}; }
-  });
-  function track(organisationId: string, invitation?: FirstOwner) {
-    setFirstOwners(current => {
-      const updated = { ...current };
-      if (invitation) updated[organisationId] = invitation;
-      else delete updated[organisationId];
-      try { sessionStorage.setItem(storageKey, JSON.stringify(updated)); } catch {}
-      return updated;
-    });
-  }
-  const view = useLiveView(client, { scope: "installation" }, async signal => {
+  const [notice, setNotice] = useState("");
+  const view = useLiveView<InstallationView>(client, { scope: "installation" }, async signal => {
+    if (organisationId) {
+      const { items, watchCursor } = await collectPages(cursor => client.listOrganisations({ cursor, signal }));
+      return { cursor: watchCursor, data: { organisations: items.filter(item => item.id === organisationId) } };
+    }
     const nodes = await collectPages(cursor => client.listNodes({ cursor, signal }));
     const [installation, organisations] = await Promise.all([
       client.getInstallation({ signal }),
@@ -77,23 +70,29 @@ export function Installation({ client, accountId, checkAccount, signedOut }: {
     const timer = setInterval(() => setNow(Date.now() / 1000), 15_000);
     return () => clearInterval(timer);
   }, []);
-  const nodes = view.data?.nodes.map(node => ({ node, health: nodeHealth(node, now) })) ?? [];
+  const installation = view.data?.installation;
+  const nodes = view.data?.nodes?.map(node => ({ node, health: nodeHealth(node, now) })) ?? [];
   const healthSummary = (["Healthy", "Unhealthy", "Stale", "Unreported"] as const)
     .map(state => `${nodes.filter(item => item.health === state).length} ${state.toLowerCase()}`)
     .join(" · ");
   const changed = () => { view.reload(); checkAccount(); };
 
+  if (organisationId && view.data?.organisations.length === 0) {
+    return <NotAvailable kind="Organisation" href="/installation" backLabel="Back to installation" />;
+  }
+
   return <>
+    {organisationId && <a className="w-fit underline underline-offset-4" href="/installation">Back to installation</a>}
     <div className="flex items-center justify-between gap-3">
-      <h2 className="text-xl font-semibold">{view.data?.installation.name ?? "Installation status"}</h2>
+      <h2 className="text-xl font-semibold">{organisationId ? "Organisation details" : installation?.name ?? "Installation status"}</h2>
       <Connection state={view.connection} />
     </div>
     {!!view.error && <ViewError error={view.error} reload={view.reload} />}
     {!view.error && !view.data && <Loading />}
-    {view.data && <>
+    {installation && <>
       <div className="rounded-sm border p-4">
         <Details entries={[
-          ["Installation ID", <code>{view.data.installation.id}</code>], ["Created", <DateTime seconds={view.data.installation.createdAt} />],
+          ["Installation ID", <code>{installation.id}</code>], ["Created", <DateTime seconds={installation.createdAt} />],
           ["Node health", healthSummary],
         ]} />
       </div>
@@ -102,7 +101,9 @@ export function Installation({ client, accountId, checkAccount, signedOut }: {
         {nodes.length ? <ul className="divide-y rounded-sm border">{nodes.map(({ node, health }) => <Inventory key={node.id} node={node} health={health} />)}</ul> :
           <Empty>Waiting for inventory. Check that the host role is running.</Empty>}
       </Section>
-      <Section title="Organisations" action={<Mutation title="Create organisation" primary changed={changed}
+    </>}
+    {notice && <p role="status">{notice}</p>}
+    {view.data && <Section title={organisationId ? "Organisation" : "Organisations"} action={!organisationId && <Mutation title="Create organisation" primary changed={changed}
         description="Create an organisation for your team." prepare={form => {
           const setup = form.get("firstOwner") === "on" ? undefined : {
             id: crypto.randomUUID(), token: generateCredential("setup"), expiresAt: invitationExpiry(),
@@ -113,7 +114,6 @@ export function Installation({ client, accountId, checkAccount, signedOut }: {
           return {
             submit: () => client.createOrganisation(request),
             credential: setup ? invitationCredential(setup.token, request.body.name, "first owner", setup.expiresAt) : undefined,
-            onSuccess: setup ? () => track(request.organisationId, { memberId: request.body.firstOwnerId, expiresAt: setup.expiresAt }) : undefined,
           };
         }}>
         <Field label="Organisation name" name="name" maxLength={128} required />
@@ -125,10 +125,10 @@ export function Installation({ client, accountId, checkAccount, signedOut }: {
         {view.data.organisations.length ? <ul className="divide-y border-y">{view.data.organisations.map(org => {
           const state: Schemas["OrganisationState"] = org.state === "active" ? "disabled" : "active";
           const title = state === "disabled" ? "Disable organisation" : "Re-enable organisation";
-          const firstOwner = firstOwners[org.id];
           return <li key={org.id} className="grid gap-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="font-semibold">{org.name}</h3>
+              <h3 className="font-semibold">{organisationId ? org.name :
+                <a className="underline underline-offset-4" href={`/installation/organisations/${org.id}`}>{org.name}</a>}</h3>
               <Mutation title={title} trigger={`${state === "disabled" ? "Disable" : "Re-enable"} ${org.name}`}
                 description={state === "disabled" ? `Disabling ${org.name} blocks tenant access.` : `Restore tenant access to ${org.name}.`}
                 rowAction danger={state === "disabled"} changed={changed} prepare={() => {
@@ -141,34 +141,28 @@ export function Installation({ client, accountId, checkAccount, signedOut }: {
               ["State", <Badge variant={org.state === "active" ? "success" : "secondary"}>{enumLabel(org.state)}</Badge>],
               ["Created", <DateTime seconds={org.createdAt} />], ["Members", org.memberCount], ["Projects", org.projectCount],
             ]} />
-            {firstOwner && <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
-              <p>First-owner invitation issued here. {firstOwner.expiresAt <= now ? "Expired " : "Valid until "}<DateTime seconds={firstOwner.expiresAt} />.</p>
+            {org.ownerSetup === "pending" && <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+              <p>Awaiting first owner</p>
               <Mutation title="Replace first-owner invitation" rowAction changed={changed}
-                description="Issue a new invitation if the first owner has not redeemed the original."
+                description="The previous invitation will stop working. You’ll see the new invitation once so you can copy it."
+                handleError={error => {
+                  if (!(error instanceof ApiError) || error.code !== "first_owner_setup_complete") return false;
+                  setNotice(`The first owner of ${org.name} has already accepted their invitation.`);
+                  view.reload();
+                  return true;
+                }}
                 prepare={() => {
                   const token = generateCredential("setup");
                   const expiresAt = invitationExpiry();
-                  const request = { ...intent(), organisationId: org.id, setupId: crypto.randomUUID(),
-                    body: { memberId: firstOwner.memberId, token, expiresAt } };
+                  const request = { ...intent(), organisationId: org.id, body: { id: crypto.randomUUID(), token, expiresAt } };
                   return {
-                    submit: async () => {
-                      try { await client.issueSetupCredential(request); }
-                      catch (error) {
-                        if (error instanceof ApiError && [403, 404].includes(error.status)) {
-                          track(org.id);
-                          throw new InputError("The first-owner invitation can no longer be replaced.");
-                        }
-                        throw error;
-                      }
-                    },
+                    submit: () => client.issueFirstOwnerSetup(request),
                     credential: invitationCredential(token, org.name, "first owner", expiresAt),
-                    onSuccess: () => track(org.id, { memberId: firstOwner.memberId, expiresAt }),
                   };
                 }} />
             </div>}
           </li>;
         })}</ul> : <Empty>Choose Create organisation to add your first organisation.</Empty>}
-      </Section>
-    </>}
+      </Section>}
   </>;
 }

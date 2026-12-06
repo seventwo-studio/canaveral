@@ -13,21 +13,24 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Empty, Loading, NotAvailable, ViewError, uuidPattern } from "./components/shared";
 
 type Destination = "account" | "installation" | "organisation";
-type Route = { destination: Destination; active: string; project: string };
+type Route = { destination: Destination; active: string; project: string; operatorOrganisation?: string };
 
 const accountRoute: Route = { destination: "account", active: "", project: "" };
 const tenantPath = new RegExp("^/organisations/(" + uuidPattern + ")(?:/projects/(" + uuidPattern + "))?/?$");
+const operatorPath = new RegExp("^/installation/organisations/(" + uuidPattern + ")/?$");
 
 function currentRoute(): Route {
   const match = location.pathname.match(tenantPath);
   if (match) return { destination: "organisation", active: match[1]!.toLowerCase(), project: match[2]?.toLowerCase() ?? "" };
+  const operatorMatch = location.pathname.match(operatorPath);
+  if (operatorMatch) return { ...accountRoute, destination: "installation", operatorOrganisation: operatorMatch[1]!.toLowerCase() };
   if (location.pathname === "/installation") return { ...accountRoute, destination: "installation" };
   if (location.pathname === "/organisations") return { ...accountRoute, destination: "organisation" };
   return accountRoute;
 }
 
-function routePath({ destination, active, project }: Route) {
-  if (destination === "installation") return "/installation";
+function routePath({ destination, active, project, operatorOrganisation }: Route) {
+  if (destination === "installation") return operatorOrganisation ? `/installation/organisations/${operatorOrganisation}` : "/installation";
   if (destination === "account") return "/";
   if (!active) return "/organisations";
   return "/organisations/" + active + (project ? "/projects/" + project : "");
@@ -40,7 +43,7 @@ export function App({ client }: { client: CanaveralClient }) {
   const [expired, setExpired] = useState(false);
   const [sessionExpiry, setSessionExpiry] = useState<number>();
   const [route, setRoute] = useState(currentRoute);
-  const { destination, active, project } = route;
+  const { destination, active, project, operatorOrganisation } = route;
   const [menu, setMenu] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const accountRead = useRef(0);
@@ -138,7 +141,7 @@ export function App({ client }: { client: CanaveralClient }) {
     const timer = setTimeout(() => clearSession(true), Math.max(0, sessionExpiry * 1000 - Date.now()));
     return () => clearTimeout(timer);
   }, [sessionExpiry, clearSession]);
-  useEffect(() => { heading.current?.focus(); }, [destination, project, active]);
+  useEffect(() => { heading.current?.focus(); }, [destination, project, active, operatorOrganisation]);
 
   async function signOut() {
     setSigningOut(true);
@@ -181,6 +184,7 @@ export function App({ client }: { client: CanaveralClient }) {
 
   const membership = active ? me.memberships.find(member => member.organisationId === active) : me.memberships[0];
   const organisationId = membership?.organisationId;
+  const fallbackOrg = project ? me.memberships[0]?.organisationId : undefined;
   const title = destination === "installation" ? "Installation" : destination === "account" ? "Account"
     : project ? "Project" : "Organisation";
 
@@ -230,14 +234,17 @@ export function App({ client }: { client: CanaveralClient }) {
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
         {destination === "installation" && (me.account.operator ?
-          <Installation client={client} accountId={me.account.id} checkAccount={checkAccount} signedOut={handleSignedOut} /> : <Empty>Installation access requires the operator role.</Empty>)}
+          <Installation key={operatorOrganisation ?? "installation"} client={client} organisationId={operatorOrganisation}
+            checkAccount={checkAccount} signedOut={handleSignedOut} /> : <Empty>Installation access requires the operator role.</Empty>)}
         {destination === "organisation" && (membership ?
           project && active === organisationId
             ? <Project key={`${organisationId}/${project}`} client={client} organisationId={membership.organisationId}
                 projectId={project} organisationName={names[membership.organisationId]} membership={membership} checkAccount={checkAccount} signedOut={handleSignedOut} onDelete={() => openOrganisation(active)} />
             : <Organisation key={membership.organisationId} client={client} membership={membership}
                 checkAccount={checkAccount} signedOut={handleSignedOut} openProject={id => visit({ destination: "organisation", active: membership.organisationId, project: id })} />
-          : active ? <NotAvailable kind={project ? "Project" : "Organisation"} href="/" backLabel="Back to account" />
+          : active ? <NotAvailable kind={project ? "Project" : "Organisation"}
+              href={fallbackOrg ? `/organisations/${fallbackOrg}` : "/"}
+              backLabel={fallbackOrg ? (names[fallbackOrg] ? `Back to ${names[fallbackOrg]}` : "Back to organisation") : "Back to account"} />
             : <Empty>Join an organisation to view its projects.</Empty>)}
       </main>
     </div>

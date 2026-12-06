@@ -6,7 +6,8 @@ cross-origin asset, API or font request. Root-relative paths assume the
 static files are mounted at the origin root.
 
 From the repository root, use Node.js 24.11.0 to match the `foundation-web`
-CI job. Build the local SDK first. Both packages have independent npm lockfiles.
+CI job. The required `foundation-web-portable` job also runs both test suites on
+macOS and Windows. Build the local SDK first. Both packages have independent npm lockfiles.
 
 ```sh
 npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
@@ -32,7 +33,8 @@ React, Radix, Vite and Tailwind match the 0.9 stack.
 ## Browser acceptance
 
 Build the dashboard as above. The `foundation-browser` CI job installs Chromium
-and its system dependencies through the locked Playwright on Ubuntu:
+and its system dependencies through the locked Playwright on Ubuntu. The same
+job runs the embedded smoke check and browser variants on macOS:
 
 ```sh
 npm --prefix dashboard/foundation exec --offline -- playwright install --with-deps chromium
@@ -56,7 +58,8 @@ first-run credential locally and removes its temporary state on teardown.
 
 Set `CANAVERALD_BIN` to use an alternate binary. For local design review, omit
 `CI=1` and set `CANAVERAL_SHOTS_DIR` to save masked screenshots and see first-load
-and watch timings. In CI the reporter logs only status, timing and source
+and watch timings. Dialogs use the current viewport. Full-page captures start
+at the top with sticky navigation in document flow. In CI the reporter logs only status, timing and source
 location. If `CANAVERAL_SHOTS_DIR` is set in CI, it retains the last
 credential-checked screenshot for each failed variant. GitHub retains those
 PNGs for three days. Traces, video and Playwright's raw diagnostics stay out of
@@ -81,7 +84,6 @@ The operator-only diagnostics panel reads the answering node directly. Use
 The inherited outlined cards, dashed empty boxes and generic empty-state icon
 are still in place. The tonal surfaces and product illustration come later.
 
-The installation screen remembers first-owner invitation metadata for the
-current operator and browser tab. It stores the membership ID and expiry,
-never the credential. The operator listing has no redemption status. The
-server checks whether a replacement is still possible.
+Operators can replace a pending first-owner invitation from the installation
+list or organisation details. Both views use live installation updates to
+remove the action when the owner accepts.

@@ -15,7 +15,7 @@ export const node = { ...meta(2), name: "Local node", inventory: {
   virtualisation: { kvm: true, nested: false }, health: { healthy: true, reportedAt: now },
 } } satisfies Schemas["Node"];
 export const organisation = {
-  id: id(3), createdAt: now, name: "Atlas", state: "active", memberCount: 1, projectCount: 1,
+  id: id(3), createdAt: now, name: "Atlas", state: "active", memberCount: 1, projectCount: 1, ownerSetup: "complete",
 } satisfies Schemas["Organisation"];
 export const listedOrganisation = { ...organisation, version: 17 } satisfies Schemas["OrganisationListItem"];
 export const account = { ...meta(4), displayName: "Casey", operator: true } satisfies Schemas["Account"];

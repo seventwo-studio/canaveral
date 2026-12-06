@@ -101,6 +101,26 @@ it("backs off failed upgrades and abnormal closes without relisting", async () =
   stop();
 });
 
+it("closes an incompatible watch without delivering its frame or reconnecting", async () => {
+  const { connections, onChange, onState } = watchFixture("first");
+  connections[0]!.socket.open();
+  connections[0]!.socket.rawMessage(JSON.stringify({ version: 2, type: "checkpoint", cursor: "other-version" }));
+  expect(onState).toHaveBeenLastCalledWith("incompatible");
+  expect(connections[0]!.socket.closed).toBe(true);
+  expect(onChange).not.toHaveBeenCalled();
+  await vi.runAllTimersAsync();
+  expect(connections).toHaveLength(1);
+});
+
+it("cancels a watch while a reconnect is pending", async () => {
+  const { connections, onState, stop } = watchFixture("first");
+  connections[0]!.socket.close(1006);
+  expect(onState).toHaveBeenLastCalledWith("reconnecting");
+  stop();
+  await vi.runAllTimersAsync();
+  expect(connections).toHaveLength(1);
+});
+
 it("passes token authentication in the socket handshake headers", () => {
   const fake = sockets();
   const client = new CanaveralClient({

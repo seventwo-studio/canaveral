@@ -1,5 +1,5 @@
 import { Copy } from "lucide-react";
-import { createContext, useEffect, useRef, useState } from "react";
+import { createContext, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { DateTime } from "./presentation";
 import { Button } from "./ui/button";
@@ -12,7 +12,7 @@ export function invitationCredential(secret: string, organisation: string, role:
   return {
     secret,
     label: firstOwner ? "first-owner invitation" : "invitation credential",
-    context: <>Invitation for the {role} of {organisation}, valid until <DateTime seconds={expiresAt} />.</>,
+    context: <>Invitation to join {organisation} as {role === "member" ? "a member" : firstOwner ? "its first owner" : "an owner"}. Valid until <DateTime seconds={expiresAt} />.</>,
     nextStep: <>The invitee opens the sign-in page and chooses “New account with a setup credential or invitation”. If they already have an account, they sign in and choose “Accept invitation”.{firstOwner && " The organisation has no owner until they redeem the invitation."}</>,
   };
 }
@@ -34,10 +34,13 @@ export function CredentialConfirmation({ children }: { children: ReactNode }) {
 function Confirmation({ credential, acknowledge }: { credential: PendingCredential; acknowledge(): void }) {
   const warning = useRef<HTMLParagraphElement>(null);
   const [copyStatus, setCopyStatus] = useState("");
-  useEffect(() => { setCopyStatus(""); warning.current?.focus(); }, [credential]);
 
   return <Dialog open>
     <DialogContent showCloseButton={false}
+      onOpenAutoFocus={event => {
+        event.preventDefault();
+        warning.current?.focus();
+      }}
       onEscapeKeyDown={event => event.preventDefault()}
       onInteractOutside={event => event.preventDefault()}
       onCloseAutoFocus={event => {
@@ -64,7 +67,11 @@ function Confirmation({ credential, acknowledge }: { credential: PendingCredenti
             setCopyStatus("Clipboard unavailable. Select and copy the credential.");
           }
         }}><Copy aria-hidden="true" /> Copy credential</Button>
-        <Button onClick={acknowledge}>I have copied it</Button>
+        <Button onClick={() => {
+          setCopyStatus("");
+          warning.current?.focus();
+          acknowledge();
+        }}>I have copied it</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>;

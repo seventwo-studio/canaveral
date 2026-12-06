@@ -22,15 +22,17 @@ export const shortId = (id: string) => id.slice(0, 8);
 export const personLabel = (name: string, membershipId: string, showSuffix: boolean) =>
   showSuffix ? `${name} · ${shortId(membershipId)}` : name;
 
-export function CopyId({ value, label }: { value: string; label: string }) {
+export function CopyId({ value, label, showValue = true }: { value: string; label: string; showValue?: boolean }) {
   const [status, setStatus] = useState("");
+  const [showFallback, setShowFallback] = useState(false);
   return <div className="flex min-w-0 flex-wrap items-center gap-2">
-    <code className="text-xs text-muted-foreground">{value}</code>
+    {(showValue || showFallback) && <code className="text-xs text-muted-foreground">{value}</code>}
     <Button size="sm" variant="outline" aria-label={`Copy ${label.charAt(0).toLowerCase() + label.slice(1)}`} onClick={async () => {
       try {
         await navigator.clipboard.writeText(value);
         setStatus("Copied.");
       } catch {
+        setShowFallback(true);
         setStatus("Select the ID text to copy it.");
       }
     }}>Copy</Button>

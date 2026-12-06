@@ -185,9 +185,31 @@ export interface paths {
         get: operations["getSetupAudit"];
         /**
          * Replace a pending member setup credential
-         * @description Replaces any unredeemed credential for the member. An operator can act only for a pending first owner and receives an empty response.
+         * @description Replaces any unredeemed credential for the member.
          */
         put: operations["issueSetupCredential"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisationId}/first-owner-setup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Replace the pending first owner's setup credential
+         * @description The operator supplies a fresh credential, replacing any unredeemed credential for the pending first owner. Once setup is complete, a new operation returns 409 with code first_owner_setup_complete.
+         */
+        put: operations["issueFirstOwnerSetup"];
         post?: never;
         delete?: never;
         options?: never;
@@ -471,7 +493,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
+        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
         Problem: {
             /** Format: uri */
             type: string;
@@ -489,6 +511,11 @@ export interface components {
         ProjectRole: "owner" | "member" | "viewer";
         /** @enum {string} */
         OrganisationState: "active" | "disabled";
+        /**
+         * @description Pending until the organisation's first owner redeems setup. Complete from creation if the operator takes ownership directly.
+         * @enum {string}
+         */
+        OwnerSetup: "pending" | "complete";
         /** @enum {string} */
         KeyAction: "project:read";
         Installation: {
@@ -538,8 +565,9 @@ export interface components {
             name: components["schemas"]["Name"];
             inventory: components["schemas"]["NodeInventory"];
         };
-        /** @description The operator sees only these six fields plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes. */
+        /** @description The operator sees seven fields (id, name, state, createdAt, memberCount, projectCount and ownerSetup) plus the version via ETag and watch metadata. The version changes only when one of the visible fields changes. */
         Organisation: {
+            ownerSetup: components["schemas"]["OwnerSetup"];
             id: components["schemas"]["Id"];
             name: components["schemas"]["Name"];
             state: components["schemas"]["OrganisationState"];
@@ -549,6 +577,7 @@ export interface components {
         };
         /** @description Organisation metadata and its current version for If-Match. */
         OrganisationListItem: {
+            ownerSetup: components["schemas"]["OwnerSetup"];
             version: components["schemas"]["Version"];
             id: components["schemas"]["Id"];
             name: components["schemas"]["Name"];
@@ -672,6 +701,15 @@ export interface components {
         };
         SetupIssuePut: {
             memberId: components["schemas"]["Id"];
+            token: components["schemas"]["SetupToken"];
+            /** @description Must be in the future and at most 24 hours after issuance. */
+            expiresAt: components["schemas"]["Timestamp"];
+            /** @description Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved. */
+            note?: components["schemas"]["Name"] | null;
+        };
+        FirstOwnerSetupPut: {
+            /** @description Client-chosen ID for the new setup audit record. */
+            id: components["schemas"]["Id"];
             token: components["schemas"]["SetupToken"];
             /** @description Must be in the future and at most 24 hours after issuance. */
             expiresAt: components["schemas"]["Timestamp"];
@@ -913,7 +951,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "operation_conflict" | "already_exists" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner";
+                    code?: "operation_conflict" | "already_exists" | "first_owner_setup_complete" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner";
                 };
             };
         };
@@ -1719,6 +1757,45 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SetupIssuePut"];
+            };
+        };
+        responses: {
+            /** @description Operation completed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Problem400"];
+            401: components["responses"]["Problem401"];
+            403: components["responses"]["Problem403"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            409: components["responses"]["Problem409"];
+            413: components["responses"]["Problem413"];
+            415: components["responses"]["Problem415"];
+            429: components["responses"]["Problem429"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    issueFirstOwnerSetup: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Client-chosen operation UUID. Preserve it when retrying the same intent. */
+                "Operation-Id": components["parameters"]["OperationId"];
+            };
+            path: {
+                organisationId: components["parameters"]["organisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FirstOwnerSetupPut"];
             };
         };
         responses: {

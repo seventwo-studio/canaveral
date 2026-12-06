@@ -1,12 +1,12 @@
 import { webcrypto } from "node:crypto";
-import { CanaveralClient, generateCredential } from "@canaveral/sdk";
+import { CanaveralClient, generateCredential, setupAccountId } from "@canaveral/sdk";
 import type { Schemas } from "@canaveral/sdk";
 import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { validatedFetch } from "../../../sdk/typescript/test/contract";
 import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
-import { account, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { account, audit, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
 import { sockets } from "../../../sdk/typescript/test/socket";
 import { App } from "./app";
 
@@ -91,7 +91,50 @@ it("redeems setup with a password, signs in with an account ID, and signs out", 
   validated.assertValid();
 });
 
-it("shows memberships, accepts a signed-in invitation, and switches organisations", async () => {
+it("recovers a lost setup response and checks authentication after a lost sign-out", async () => {
+  const token = generateCredential("setup");
+  let signedIn = false;
+  let tries = 0;
+  const recoveredId = await setupAccountId(token);
+  const recovered = { ...account, id: recoveredId };
+  const { user, button, validated } = workspace(call => {
+    if (call.operation === "getMe") return signedIn
+      ? ok({ account: recovered, memberships: [] }) : issue(401, "unauthenticated");
+    if (call.operation === "redeemSetup") return { ...created(recovered), drop: true };
+    if (call.operation === "signIn") {
+      tries++;
+      signedIn = tries > 1;
+      return {
+        ...created({ session: { ...session, accountId: recoveredId, expiresAt: Math.floor(Date.now() / 1000) + 360 }, delivery: "cookie" }),
+        headers: { "Cache-Control": "no-store" }, drop: !signedIn,
+      };
+    }
+    if (call.operation === "signOut") {
+      signedIn = false;
+      return { ...noContent, drop: true };
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "New account with a setup credential or invitation" }));
+  await user.type(screen.getByLabelText("Setup credential"), token);
+  await user.type(screen.getByLabelText("Display name"), account.displayName);
+  await user.type(screen.getByLabelText("Password"), "test-only password");
+  await user.click(button("Create account"));
+  expect(await screen.findByText(/Try signing in with the recovered account ID/)).toBeTruthy();
+  expect(screen.getByLabelText<HTMLInputElement>("Account ID").value).toBe(recoveredId);
+  await user.type(screen.getByLabelText("Password"), "test-only password");
+  await user.click(button("Sign in"));
+  expect(await screen.findByText(/Submit again to create a fresh session/)).toBeTruthy();
+  await user.click(button("Sign in"));
+  await user.click(await screen.findByRole("button", { name: "Sign out" }));
+  expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+  const attempts = validated.calls.filter(call => call.operation === "signIn");
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]!.headers.get("Operation-Id")).not.toBe(attempts[1]!.headers.get("Operation-Id"));
+  validated.assertValid();
+});
+
+it.each([false, true])("shows a joined organisation after sign-in invitation acceptance (lost response: %s)", async drop => {
   const otherOrg = { ...organisation, id: id(22), name: "Voyager" };
   const membership = { ...orgMember, organisationId: otherOrg.id, id: id(23), role: "member" };
   let joined = false;
@@ -99,7 +142,7 @@ it("shows memberships, accepts a signed-in invitation, and switches organisation
     if (call.operation === "redeemSetup") {
       expect(Object.keys(call.body as object)).toEqual(["token"]);
       joined = true;
-      return created(account);
+      return { ...created(account), drop };
     }
     if (call.operation === "getMe" && joined) return ok({ ...me, memberships: [...me.memberships, membership] });
     if (call.operation === "getOrganisation" && call.params.organisationId === otherOrg.id) return ok(otherOrg);
@@ -109,11 +152,41 @@ it("shows memberships, accepts a signed-in invitation, and switches organisation
   await user.click(await screen.findByRole("button", { name: "Accept invitation" }));
   await user.type(screen.getByLabelText("Invitation credential"), generateCredential("setup"));
   await user.click(dialogButton("Accept invitation"));
+  if (drop) {
+    expect(await screen.findByText(/Check your memberships before submitting the invitation again/)).toBeTruthy();
+    await user.click(dialogButton("Cancel"));
+  }
   await user.click(await screen.findByRole("button", { name: "Open Voyager" }));
   expect(await screen.findByRole("heading", { name: "Voyager" })).toBeTruthy();
   expect(screen.getByText("Ask an owner for access to a project.")).toBeTruthy();
   expect(screen.getByText("Organisation owners manage membership, invitations and project creation.")).toBeTruthy();
   expect(button("Account")).toBeTruthy();
+  expect(validated.calls.filter(call => call.operation === "redeemSetup")).toHaveLength(1);
+  validated.assertValid();
+});
+
+it("returns to sign-in when the session reaches its expiry time", async () => {
+  let signedIn = false;
+  const { user, validated } = workspace(call => {
+    if (call.operation === "getMe") return signedIn
+      ? ok({ ...me, memberships: [] }) : issue(401, "unauthenticated");
+    if (call.operation === "signIn") {
+      signedIn = true;
+      return { ...created({ session: { ...session, expiresAt: now + 1 }, delivery: "cookie" }),
+        headers: { "Cache-Control": "no-store" } };
+    }
+    return baseline(call);
+  });
+  const idField = await screen.findByLabelText("Account ID");
+  await user.type(idField, account.id);
+  await user.type(screen.getByLabelText("Password"), "test-only password");
+  vi.useFakeTimers();
+  vi.setSystemTime(now * 1000);
+  fireEvent.submit(idField.closest("form")!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole("heading", { name: "Account" })).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(screen.getByText(/^Your session has ended/)).toBeTruthy();
   validated.assertValid();
 });
 
@@ -125,6 +198,7 @@ it("loads inventory and operator metadata, retries the same create intent and ha
     if (call.operation === "listOrganisations") listed++;
     if (call.operation === "createOrganisation") {
       attempts++;
+      expect(call.body).not.toHaveProperty("setup");
       return { ...created({ ...organisation, name: "New organisation" }), drop: attempts < 3 };
     }
     if (call.operation === "editOrganisation") {
@@ -179,12 +253,120 @@ it("issues a pending invitation, shows its credential once, and revokes the seat
   await user.click(dialogButton("Create invitation"));
   expect(await screen.findByText(/^Copy this invitation credential/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_setup_/)).toHaveLength(1);
+  await user.click(dialogButton("Copy credential"));
+  expect(await navigator.clipboard.readText().then(value => value.startsWith("cnv_setup_"))).toBe(true);
   await user.click(dialogButton("I have copied it"));
   expect(screen.queryByText(/^cnv_setup_/)).toBeNull();
   await user.click(await screen.findByRole("button", { name: "Revoke invitation" }));
   await user.click(dialogButton("Revoke invitation"));
   await waitFor(() => expect(revoked).toBe(true));
   expect(await screen.findByText("Choose Create invitation to invite someone.")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("refreshes operator organisation details and explains when first-owner setup completes before replacement", async () => {
+  history.replaceState(null, "", "/installation/organisations/" + organisation.id);
+  let ownerSetup: Schemas["OwnerSetup"] = "pending";
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listOrganisations") return ok(page([{ ...listedOrganisation, ownerSetup }]));
+    if (call.operation === "issueFirstOwnerSetup") {
+      expect(call.params).toEqual({ organisationId: organisation.id });
+      ownerSetup = "complete";
+      return issue(409, "first_owner_setup_complete");
+    }
+    return baseline(call);
+  });
+  expect(await screen.findByText("Awaiting first owner")).toBeTruthy();
+  await user.click(button("Replace first-owner invitation"));
+  const confirmation = screen.getByRole("dialog");
+  expect(confirmation.querySelector('[data-slot="dialog-description"]')?.textContent)
+    .toMatch(/previous invitation will stop working.*new invitation once/);
+  expect(confirmation.querySelector('[data-slot="dialog-header"]')?.classList.contains("border-b-0")).toBe(true);
+  expect(confirmation.querySelector('[data-slot="dialog-footer"]')?.classList.contains("border-t")).toBe(true);
+  await user.click(dialogButton("Replace first-owner invitation"));
+  expect(await screen.findByText("The first owner of Atlas has already accepted their invitation.")).toBeTruthy();
+  await waitFor(() => expect(screen.queryByText("Awaiting first owner")).toBeNull());
+  expect(screen.queryByRole("button", { name: "Replace first-owner invitation" })).toBeNull();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  validated.assertValid();
+});
+
+it("disables and re-enables an organisation using the latest version", async () => {
+  let summary: Schemas["OrganisationListItem"] = listedOrganisation;
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listOrganisations") return ok(page([summary]));
+    if (call.operation === "editOrganisation") {
+      expect(call.headers.get("If-Match")).toBe(`"${summary.version}"`);
+      const { state } = call.body as Schemas["OrganisationPatch"];
+      if (!state) throw new Error("Expected an organisation state change.");
+      summary = { ...summary, state, version: summary.version + 1 };
+      return ok({ ...organisation, state });
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Installation" }));
+  await user.click(await screen.findByRole("button", { name: "Disable Atlas" }));
+  await user.click(dialogButton("Disable organisation"));
+  await user.click(await screen.findByRole("button", { name: "Re-enable Atlas" }));
+  await user.click(dialogButton("Re-enable organisation"));
+  await waitFor(() => expect(button("Disable Atlas")).toBeTruthy());
+  expect(summary.state).toBe("active");
+  validated.assertValid();
+});
+
+it("changes an organisation member's role and removes them", async () => {
+  let member: Schemas["OrganisationMember"] | undefined = {
+    ...orgMember, id: id(80), accountId: id(81), displayName: "Riley", role: "member",
+  };
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listOrganisationMembers") return ok(page(member ? [orgMember, member] : [orgMember]));
+    if (call.operation === "editOrganisationMember") {
+      expect(call.headers.get("If-Match")).toBe('"1"');
+      expect(call.body).toEqual({ role: "owner" });
+      member = { ...member!, role: "owner", version: 2 };
+      return ok(member);
+    }
+    if (call.operation === "deleteOrganisationMember") {
+      expect(call.headers.get("If-Match")).toBe('"2"');
+      member = undefined;
+      return noContent;
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  const row = within((await screen.findByRole("heading", { name: "Riley" })).closest("li")!);
+  await user.click(row.getByRole("button", { name: "Change role" }));
+  await user.selectOptions(screen.getByLabelText("Role"), "owner");
+  await user.click(dialogButton("Change role"));
+  await waitFor(() => expect(row.getByText("Owner")).toBeTruthy());
+  await user.click(row.getByRole("button", { name: "Remove member" }));
+  await user.click(dialogButton("Remove member"));
+  await waitFor(() => expect(screen.queryByRole("heading", { name: "Riley" })).toBeNull());
+  validated.assertValid();
+});
+
+it.each(["list", "detail"])("deletes a project from its %s after a dependency conflict clears", async surface => {
+  let exists = true;
+  let blocked = true;
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listProjects") return ok(page(exists ? [project] : []));
+    if (call.operation === "deleteProject") {
+      expect(call.params).toEqual({ organisationId: scope.organisationId, projectId: scope.projectId });
+      expect(call.headers.get("If-Match")).toBe('"1"');
+      if (blocked) return issue(409, "parent_not_empty");
+      exists = false;
+      return noContent;
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  if (surface === "detail") await user.click(await screen.findByRole("button", { name: "Open Orbital" }));
+  await user.click(await screen.findByRole("button", { name: "Delete project" }));
+  await user.click(dialogButton("Delete project"));
+  expect(await screen.findByText("Remove dependent grants or keys before trying again.")).toBeTruthy();
+  blocked = false;
+  await user.click(dialogButton("Delete project"));
+  expect(await screen.findByText(/No projects yet/)).toBeTruthy();
   validated.assertValid();
 });
 
@@ -205,6 +387,8 @@ it("shows grants, creates and revokes a one-time project key, and explains recei
   await user.click(dialogButton("Create key"));
   expect(await screen.findByText(/^Copy this project key/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
+  await user.click(dialogButton("Copy credential"));
+  expect(await navigator.clipboard.readText().then(value => value.startsWith("cnv_key_"))).toBe(true);
   await user.click(dialogButton("I have copied it"));
   expect(screen.queryByText(/^cnv_key_/)).toBeNull();
   await user.click(button("Revoke key"));
@@ -322,7 +506,7 @@ it("keeps a displayed project key after the watch is revoked and the project vie
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
   access = false;
   act(() => connections.at(-1)!.socket.refuse(4403));
-  expect(await screen.findByText(/This resource is unavailable or you no longer have access/)).toBeTruthy();
+  expect(await screen.findByText(/This page is unavailable or you no longer have access/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
   await user.click(dialogButton("I have copied it"));
@@ -480,6 +664,36 @@ it("offers invitation notes only for operations whose schema accepts them", asyn
   await user.click(button("Replace credential"));
   await user.type(screen.getByLabelText("Note (optional)"), "For the evening team");
   await user.click(dialogButton("Replace credential"));
-  expect(await screen.findByText(/Invitation for .* Atlas, valid until/)).toBeTruthy();
+  expect(await screen.findByText(/^Invitation to join Atlas as a member\. Valid until/)).toBeTruthy();
+  validated.assertValid();
+});
+
+it("shows visible invitation actors by name, keeps unknown IDs and lets an owner copy a named actor's ID", async () => {
+  const redeemer = { ...orgMember, id: id(61), accountId: id(62), displayName: "Riley" };
+  const unavailableId = id(63);
+  const records = [
+    { ...audit, note: "Current invitation", createdBy: unavailableId },
+    { ...audit, id: id(64), note: "Used invitation", redeemedAt: now + 30, redeemedBy: redeemer.accountId },
+  ];
+  const { user, validated } = workspace(call => {
+    if (call.operation === "listSetupAudit") return ok(page(records));
+    if (call.operation === "listOrganisationMembers") return ok(page([orgMember, redeemer]));
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByText("Invitation history"));
+  const pending = within(screen.getByText("Current invitation").closest("li")!);
+  expect(pending.getByText("Not yet redeemed")).toBeTruthy();
+  expect(pending.queryByText("Redeemed by")).toBeNull();
+  expect(pending.getByText(unavailableId)).toBeTruthy();
+  const redeemed = within(screen.getByText("Used invitation").closest("li")!);
+  expect(redeemed.getByText(account.displayName)).toBeTruthy();
+  expect(redeemed.getByText(redeemer.displayName)).toBeTruthy();
+  expect(redeemed.queryByText(redeemer.accountId)).toBeNull();
+  await user.click(redeemed.getByRole("button", { name: "Copy redeemer account ID" }));
+  expect(await navigator.clipboard.readText()).toBe(redeemer.accountId);
+  vi.spyOn(navigator.clipboard, "writeText").mockRejectedValueOnce(new Error("Clipboard unavailable"));
+  await user.click(redeemed.getByRole("button", { name: "Copy redeemer account ID" }));
+  expect(await redeemed.findByText(redeemer.accountId)).toBeTruthy();
   validated.assertValid();
 });

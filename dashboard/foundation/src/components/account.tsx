@@ -116,7 +116,7 @@ export function Account({ client, me, names, openOrganisation, reload }: {
   openOrganisation(id: string): void; reload(): Promise<void>;
 }) {
   return <div className="grid max-w-2xl gap-6">
-    <Section title="Profile" action={<Mutation title="Edit profile" description="Change your display name."
+    <Section title="Profile" action={<Mutation title="Edit profile" submitLabel="Save name" description="Change your display name."
       changed={() => void reload()} prepare={form => {
         const request = { ...intent(), version: me.account.version, body: { displayName: value(form, "name") } };
         return async () => { await client.editMe(request); };

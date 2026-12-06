@@ -102,6 +102,11 @@ export const routes = {
     "path": "/organisations/{organisationId}/setup-credentials/{setupId}",
     "query": []
   },
+  "issueFirstOwnerSetup": {
+    "method": "PUT",
+    "path": "/organisations/{organisationId}/first-owner-setup",
+    "query": []
+  },
   "listProjects": {
     "method": "GET",
     "path": "/organisations/{organisationId}/projects",

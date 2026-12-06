@@ -41,12 +41,20 @@ export function Organisation({ client, membership, checkAccount, signedOut, open
   }
   const enrolled = members.filter(member => member.accountId !== null);
   const pending = members.filter(member => member.accountId === null);
+  const accountNames = new Map(enrolled.map(member => [member.accountId, member.displayName]));
 
   const orgName = view.data?.organisation.name ?? "this organisation";
   const label = (member: Schemas["OrganisationMember"], destructive = false) => {
     const name = member.displayName ?? "Pending";
     return personLabel(name, member.id, destructive || enrolled.filter(item => normaliseName(item.displayName ?? "") === normaliseName(name)).length > 1);
   };
+  function auditPerson(accountId: string, label: string) {
+    const name = accountNames.get(accountId);
+    return <div className="grid gap-1">
+      {name && <span>{name}</span>}
+      <CopyId value={accountId} label={label} showValue={!name} />
+    </div>;
+  }
 
   function memberActions(member: Schemas["OrganisationMember"]) {
     const pending = member.accountId === null;
@@ -158,10 +166,10 @@ export function Organisation({ client, membership, checkAccount, signedOut, open
             {audit.length ? <ul className="mt-3 divide-y">{[...audit].sort((a, b) => b.createdAt - a.createdAt).map(record => <li key={record.id} className="py-3">
               <Details entries={[
                 ["Invitation ID", <code>{record.id}</code>], ["Issued", <DateTime seconds={record.createdAt} />],
-                ["Issued by", <code>{record.createdBy}</code>],
+                ["Issued by", auditPerson(record.createdBy, "issuer account ID")],
                 ...(record.note ? [["Note", record.note] as [string, string]] : []),
-                ["Redeemed by", record.redeemedBy ? <code>{record.redeemedBy}</code> : "Unredeemed"],
-                ["Redeemed", record.redeemedAt === null ? "—" : <DateTime seconds={record.redeemedAt} />],
+                ...(record.redeemedBy ? [["Redeemed by", auditPerson(record.redeemedBy, "redeemer account ID")] as [string, React.ReactNode]] : []),
+                ["Redeemed", record.redeemedAt === null ? "Not yet redeemed" : <DateTime seconds={record.redeemedAt} />],
               ]} />
             </li>)}</ul> : <p className="mt-3 text-muted-foreground">No invitations have been issued.</p>}
           </details>

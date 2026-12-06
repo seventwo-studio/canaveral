@@ -8,7 +8,7 @@ const test = base.extend<{ daemon: { origin: string; setup: string } }>({
   daemon: async ({}, use) => { await withDaemon(use); },
 });
 
-const unavailable = "This resource is unavailable or you no longer have access.";
+const unavailable = "This page is unavailable or you no longer have access.";
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
 const dialog = (page: Page) => page.getByRole("dialog");
 const submit = (page: Page, name: string) => dialog(page).getByRole("button", { name, exact: true }).click();
@@ -44,7 +44,7 @@ async function redeemNew(page: Page, setup: string, displayName: string, passwor
 
 async function confirmCredential(page: Page, prefix: string, inspect: () => Promise<void>) {
   const panel = dialog(page);
-  await expect(panel.getByText("Copy this", { exact: false })).toBeVisible();
+  await expect(panel.getByText(/^Copy this/)).toBeFocused();
   const credential = (await panel.locator("code").textContent())?.trim();
   expect(credential?.startsWith(prefix)).toBe(true);
   await page.keyboard.press("Escape");
@@ -69,7 +69,7 @@ async function assertHiddenApi(page: Page, origin: string, foreign: string, miss
   expect(await check(foreign) === await check(missing), "Foreign and missing response bodies match").toBe(true);
 }
 
-test("phase 0 acceptance against a disposable Canaveral installation", async ({ browser, daemon: { origin, setup } }, testInfo) => {
+test("phase 0 acceptance against a disposable Canaveral installation", async ({ browser, request, daemon: { origin, setup } }, testInfo) => {
   const password = "Acceptance-" + randomUUID();
   const nameA = "Northstar";
   const nameB = "Far Side";
@@ -126,7 +126,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     const operator = await persona("operator");
     await firstLoad(operator, origin, variant);
     await review(operator, variant, "sign-in");
-    await redeemNew(operator, setup, "Installation operator", password, () => review(operator, variant, "first-run-setup"), () => review(operator, variant, "account-id-after-setup"));
+    const operatorId = await redeemNew(operator, setup, "Installation operator", password, () => review(operator, variant, "first-run-setup"), () => review(operator, variant, "account-id-after-setup"));
     await expect(button(operator, "Copy account ID")).toBeVisible();
     await expect(button(operator, "Organisation")).toHaveCount(0);
     await review(operator, variant, "operator-account");
@@ -156,23 +156,43 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       const row = operator.getByRole("listitem").filter({ has: operator.getByRole("heading", { name }) });
       await expect(row.getByRole("term")).toHaveText(["ID", "State", "Created", "Members", "Projects"]);
       await expect(row.getByRole("heading", { name })).toBeVisible();
-      await expect(row.getByText(/First-owner invitation issued here/)).toBeVisible();
-      if (label === "a") {
-        await operator.reload();
-        await row.getByRole("button", { name: "Replace first-owner invitation" }).click();
-        await review(operator, variant, "replace-first-owner-invitation");
-        await submit(operator, "Replace first-owner invitation");
-        const replacement = await confirmCredential(operator, "cnv_setup_", () =>
-          review(operator, variant, "replacement-first-owner-credential"));
-        expect(replacement !== credentials.get(name)).toBe(true);
-        credentials.set(name, replacement);
-      }
+      await expect(row.getByText("Awaiting first owner")).toBeVisible();
+      await expect(row.getByRole("button", { name: "Replace first-owner invitation" })).toBeVisible();
     }
     await review(operator, variant, "installation-organisations");
 
+    const otherOperator = await persona("operator");
+    await otherOperator.goto(origin);
+    expect(await otherOperator.evaluate(() => localStorage.length === 0 && sessionStorage.length === 0)).toBe(true);
+    await signIn(otherOperator, operatorId, password);
+    await navigate(otherOperator, "Installation");
+    await otherOperator.getByRole("link", { name: nameA, exact: true }).click();
+    await expect(otherOperator.getByRole("heading", { name: "Organisation details" })).toBeVisible();
+    await expect(otherOperator.getByText("Awaiting first owner")).toBeVisible();
+    await expect(otherOperator.getByText("Live updates", { exact: true })).toBeVisible();
+    await review(otherOperator, variant, "operator-organisation-pending");
+    await button(otherOperator, "Replace first-owner invitation").click();
+    await expect(dialog(otherOperator)).toHaveAccessibleDescription(/The previous invitation will stop working/);
+    await review(otherOperator, variant, "replace-first-owner-invitation");
+    await submit(otherOperator, "Replace first-owner invitation");
+    const replacement = await confirmCredential(otherOperator, "cnv_setup_", () =>
+      review(otherOperator, variant, "replacement-first-owner-credential"));
+    const old = await request.put(origin + "/api/v1/auth/setup", {
+      headers: { "Operation-Id": randomUUID() },
+      data: { token: credentials.get(nameA), displayName: "Former invitee", password },
+    });
+    expect(old.status()).toBe(401);
+    expect((await old.json()).code).toBe("invalid_credentials");
+    await old.dispose();
+
     const ownerA = await persona("owner-a");
     await ownerA.goto(origin);
-    await redeemNew(ownerA, credentials.get(nameA)!, "Casey", password, () => review(ownerA, variant, "owner-a-setup"));
+    await redeemNew(ownerA, replacement, "Casey", password, () => review(ownerA, variant, "owner-a-setup"));
+    await expect(button(otherOperator, "Replace first-owner invitation")).toHaveCount(0);
+    await expect(otherOperator.getByText("Awaiting first owner")).toHaveCount(0);
+    await expect(operator.getByRole("listitem").filter({ has: operator.getByRole("heading", { name: nameA }) })
+      .getByRole("button", { name: "Replace first-owner invitation" })).toHaveCount(0);
+    await review(otherOperator, variant, "operator-organisation-complete");
     await review(ownerA, variant, "owner-a-account");
     await ownerA.getByRole("button", { name: "Open " + nameA }).click();
     await expect(ownerA.getByRole("heading", { name: nameA })).toBeVisible();
@@ -190,6 +210,9 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       review(ownerA, variant, "replacement-member-credential"));
     await ownerA.getByText("Invitation history", { exact: true }).click();
     await expect(ownerA.locator("details[open]").getByText("For the survey team", { exact: true })).toBeVisible();
+    const noted = ownerA.locator("details[open]").getByRole("listitem").filter({ hasText: "For the survey team" });
+    await expect(noted.getByText("Casey", { exact: true })).toBeVisible();
+    await expect(noted.getByText("Not yet redeemed")).toBeVisible();
     await review(ownerA, variant, "invitation-history-note");
     await redeemNew(member, inviteA, "Casey", password, () => review(member, variant, "member-new-account"));
     await review(member, variant, "member-account");
@@ -243,9 +266,17 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       await ownerB.goto(origin + path);
       await expect(ownerB.getByRole("alert")).toHaveText(unavailable);
       await expect(ownerB.getByRole("heading", { name: path.includes("/projects/") ? "Project not available" : "Organisation not available" })).toBeVisible();
-      await expect(ownerB.getByRole("link", { name: "Back to account" })).toBeVisible();
       await expect(button(ownerB, "Reload")).toHaveCount(0);
       await expect(ownerB.getByText(nameA, { exact: true })).toHaveCount(0);
+      if (label === "foreign-project") {
+        const back = ownerB.getByRole("link", { name: "Back to " + nameB });
+        await expect(back).toBeVisible();
+        await review(ownerB, variant, label);
+        await back.click();
+        await expect(ownerB.getByRole("heading", { name: nameB })).toBeVisible();
+        continue;
+      }
+      await expect(ownerB.getByRole("link", { name: "Back to account" })).toBeVisible();
       await review(ownerB, variant, label);
     }
     const missingOrg = "/organisations/" + randomUUID();
@@ -279,7 +310,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await button(existing, "Edit profile").click();
     await existing.getByLabel("Display name").fill("Casey Morgan");
     await review(existing, variant, "rename-member");
-    await submit(existing, "Edit profile");
+    await submit(existing, "Save name");
     await expect(ownerA.getByRole("heading", { name: "Casey Morgan", exact: true })).toBeVisible();
     await review(ownerA, variant, "project-after-member-rename");
     const renamedGrant = await versionedMemberGrant();

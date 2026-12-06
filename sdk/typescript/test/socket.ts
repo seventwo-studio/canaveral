@@ -41,7 +41,11 @@ export class ScriptedSocket {
 
   message(frame: unknown) {
     validateWatchMessage(frame);
-    this.events.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+    this.rawMessage(JSON.stringify(frame));
+  }
+
+  rawMessage(data: string) {
+    this.events.dispatchEvent(Object.assign(new Event("message"), { data }));
   }
 }
 

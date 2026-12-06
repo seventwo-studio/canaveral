@@ -75,12 +75,15 @@ async function checkFocusOrder(page: Page, scope: Locator, trap: boolean) {
   const ordered = await scope.evaluateHandle(root => Array.from(root.querySelectorAll<HTMLElement>(
     "button, input, select, textarea, a[href], summary, [tabindex]",
   )).filter(element => element.tabIndex >= 0 && !element.matches(":disabled") && element.getClientRects().length > 0
-    && getComputedStyle(element).visibility !== "hidden" && !element.closest('[aria-hidden="true"]')));
+    && getComputedStyle(element).visibility !== "hidden"
+    && !element.closest('[aria-hidden="true"], [inert], [data-radix-focus-guard]')));
   const previous = await page.evaluateHandle(() => document.activeElement);
   try {
     const count = await ordered.evaluate(items => items.length);
     if (!count) return;
     await ordered.evaluate(items => items[0]!.focus());
+    expect(await ordered.evaluate(items => items[0] === document.activeElement),
+      "The first visible control receives focus").toBe(true);
     for (let index = 1; index < Math.min(count, 4); index++) {
       await page.keyboard.press("Tab");
       expect(await ordered.evaluate((items, index) => items[index] === document.activeElement, index),
@@ -103,6 +106,8 @@ async function checkFocusOrder(page: Page, scope: Locator, trap: boolean) {
 export async function review(page: Page, variant: string, name: string) {
   const dialog = page.getByRole("dialog");
   if (await dialog.count()) {
+    // A closing dialog can still have a mounted focus scope while the next one opens.
+    await expect(page.locator('[data-slot="dialog-content"]')).toHaveCount(1);
     await expect(dialog).toHaveAccessibleName(/\S/);
     const sizes = await dialog.evaluate(element => Array.from(element.querySelectorAll("label, button, select, input"))
       .filter(control => control.getClientRects().length > 0)
@@ -110,6 +115,7 @@ export async function review(page: Page, variant: string, name: string) {
     expect(sizes.filter(size => size < 13 || size > 14), "Dialog control font sizes outside 13–14 px").toEqual([]);
     await checkFocusOrder(page, dialog, true);
   } else {
+    await expect(page.locator("[data-radix-focus-guard]")).toHaveCount(0);
     await expect(page.getByRole("main")).toBeVisible();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(/\S/);
     await checkFocusOrder(page, page.locator("body"), false);
@@ -132,10 +138,19 @@ export async function review(page: Page, variant: string, name: string) {
         .some(value => secret.test(value));
     }, acceptanceSecretPattern);
     if (ci && (page.frames().length !== 1 || await containsSecret())) return;
+    const fullPage = !await dialog.count();
+    const scroll = fullPage ? await page.evaluate(() => {
+      const position = { top: scrollY, left: scrollX, behavior: "instant" } as const;
+      window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+      return position;
+    }) : undefined;
     const screenshot = await page.screenshot({
-      fullPage: true, animations: "disabled", caret: "hide",
+      fullPage, animations: "disabled", caret: "hide",
+      style: fullPage ? "body header.sticky, body aside.sticky { position: static !important; }" : undefined,
       mask: [page.locator(ci ? 'input, textarea, [contenteditable], code' : 'input[type="password"], [role="dialog"] code')],
       maskColor: "#4b5563",
+    }).finally(async () => {
+      if (scroll) await page.evaluate(position => window.scrollTo(position), scroll);
     });
     if (ci && (page.frames().length !== 1 || await containsSecret())) return;
     const directory = join(output, variant);
@@ -167,9 +182,6 @@ export async function firstLoad(page: Page, origin: string, variant: string) {
   const measured = await page.evaluate(async () => {
     const interactiveMs = Math.round(performance.now());
     await document.fonts.ready;
-    if (!performance.getEntriesByName(location.origin + "/favicon.svg").length) {
-      await new Promise<void>(resolve => setTimeout(resolve, 50));
-    }
     const entries = [
       ...performance.getEntriesByType("navigation"), ...performance.getEntriesByType("resource"),
     ] as PerformanceResourceTiming[];

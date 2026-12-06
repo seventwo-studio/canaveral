@@ -50,6 +50,13 @@ sign-in requires fresh IDs. For setup of a new account, derive the login ID
 with `setupAccountId` and try signing in. Check memberships after uncertain
 invitation acceptance and check `getMe` after uncertain sign-out.
 
+## First-owner invitations
+
+Operators can read `ownerSetup` on an organisation and call `issueFirstOwnerSetup`
+while it is pending. Pass the organisation ID, a fresh setup token and an expiry.
+The SDK generates the audit record ID unless you supply one. If the owner
+already accepted, the call returns `first_owner_setup_complete`.
+
 ## Grant candidates
 
 Call `listGrantCandidates({ organisationId, projectId, cursor })` to list
@@ -89,6 +96,7 @@ npm run check:generated
 npm run typecheck
 npm test
 npm run build
+npm run docs:api
 ```
 
 Run `npm run generate` after changing the root OpenAPI file. Types are generated

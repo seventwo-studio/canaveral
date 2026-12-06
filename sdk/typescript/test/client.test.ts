@@ -39,6 +39,9 @@ const cases = {
   issueSetupCredential: [c => c.issueSetupCredential({ ...org, body: {
     memberId: orgMember.id, token: setup.token, expiresAt: setup.expiresAt,
   } }), empty],
+  issueFirstOwnerSetup: [c => c.issueFirstOwnerSetup({ ...org, body: {
+    token: setup.token, expiresAt: setup.expiresAt, note: "For the first owner",
+  } }), empty],
   listProjects: [c => c.listProjects(org), ok(page([project]))],
   getProject: [c => c.getProject(scope), ok(project)],
   createProject: [c => c.createProject({ ...org, ...name }), created(project)],
@@ -94,6 +97,22 @@ it("resends the same generated IDs, operation ID and body after a lost response"
   });
   const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
   await client.createProject({ ...org, ...name });
+  fixture.assertValid();
+  expect(fixture.calls).toHaveLength(2);
+  expect(fixture.calls[1]).toEqual(fixture.calls[0]);
+});
+
+it("replays a first-owner replacement and surfaces its completed-setup conflict", async () => {
+  const replacement = { ...setup, id: id(1234) };
+  const fixture = validatedFetch(call => {
+    expect(call.operation).toBe("issueFirstOwnerSetup");
+    expect(call.params).toEqual(org);
+    expect(call.body).toEqual(replacement);
+    return { ...issue(409, "first_owner_setup_complete"), drop: fixture.calls.length === 1 };
+  });
+  const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
+  await expect(client.issueFirstOwnerSetup({ ...org, body: replacement }))
+    .rejects.toMatchObject({ status: 409, code: "first_owner_setup_complete" });
   fixture.assertValid();
   expect(fixture.calls).toHaveLength(2);
   expect(fixture.calls[1]).toEqual(fixture.calls[0]);
