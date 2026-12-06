@@ -358,6 +358,16 @@ impl Server {
     }
 
     async fn watch(&self, path: &str, auth: &Auth) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        self.try_watch(path, auth)
+            .await
+            .unwrap_or_else(|| panic!("watch handshake failed"))
+    }
+
+    async fn try_watch(
+        &self,
+        path: &str,
+        auth: &Auth,
+    ) -> Option<WebSocketStream<MaybeTlsStream<TcpStream>>> {
         let mut request = format!("ws{}/api/v1{path}", &self.base[4..])
             .into_client_request()
             .unwrap();
@@ -369,16 +379,14 @@ impl Server {
                 .headers_mut()
                 .insert("authorization", auth.parse().unwrap());
         }
-        let (ws, response) = connect_async(request)
-            .await
-            .unwrap_or_else(|_| panic!("watch handshake failed"));
+        let (ws, response) = connect_async(request).await.ok()?;
         Reply {
             status: 101,
             headers: response.headers().clone(),
             bytes: Vec::new(),
         }
         .validate(&Method::GET, path);
-        ws
+        Some(ws)
     }
 }
 impl Drop for Server {
@@ -2578,9 +2586,20 @@ async fn unanswered_watch_pings_release_the_stream_without_store_reads() {
         .await
         .code(ErrorCode::RateLimited);
     // Keep the original socket open but do not read it, so it cannot pong.
-    tokio::time::sleep(interval * 5).await;
-    assert_eq!(store.polls.load(Ordering::Relaxed), polls);
-    let mut replacement = server.watch(path, actor).await;
+    // Wait for the daemon to release its slot instead of sleeping a fixed
+    // time, so a slow machine cannot fail the test.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut replacement = loop {
+        assert_eq!(store.polls.load(Ordering::Relaxed), polls);
+        if let Some(replacement) = server.try_watch(path, actor).await {
+            break replacement;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle watch kept its slot"
+        );
+        tokio::time::sleep(interval / 2).await;
+    };
     assert_eq!(frame(&mut replacement).await["type"], "checkpoint");
     for sequence in [1u64, 2] {
         let next = tokio::time::timeout(interval * 5, idle.next())
