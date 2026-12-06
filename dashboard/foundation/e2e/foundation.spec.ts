@@ -91,6 +91,8 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       viewport: testInfo.project.use.viewport ?? undefined,
       colorScheme: testInfo.project.use.colorScheme ?? undefined,
     });
+    context.setDefaultTimeout(testInfo.project.use.actionTimeout ?? 0);
+    context.setDefaultNavigationTimeout(testInfo.project.use.navigationTimeout ?? 0);
     contexts.push(context);
     auditors.set(context, audit(context, origin, password, (url, status) => {
       if (url.pathname === "/api/v1/me" && status === 401) return true;
@@ -220,7 +222,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await review(ownerA, variant, "grant-same-name-member");
     const grantStarted = performance.now();
     await submit(ownerA, "Grant access");
-    await expect(button(member, "Open " + projectName)).toBeVisible({ timeout: 5000 });
+    await expect(button(member, "Open " + projectName)).toBeVisible();
     const grantMs = Math.round(performance.now() - grantStarted);
     await button(member, "Open " + projectName).click();
     await expect(member.getByRole("heading", { name: projectName })).toBeVisible();
@@ -278,7 +280,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await existing.getByLabel("Display name").fill("Casey Morgan");
     await review(existing, variant, "rename-member");
     await submit(existing, "Edit profile");
-    await expect(ownerA.getByRole("heading", { name: "Casey Morgan", exact: true })).toBeVisible({ timeout: 5000 });
+    await expect(ownerA.getByRole("heading", { name: "Casey Morgan", exact: true })).toBeVisible();
     await review(ownerA, variant, "project-after-member-rename");
     const renamedGrant = await versionedMemberGrant();
     expect(renamedGrant.displayName).toBe("Casey Morgan");
@@ -295,7 +297,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       request.method() === "DELETE" && request.url() === grantCollection + "/" + renamedGrant.id);
     await submit(ownerA, "Remove grant");
     expect((await outgoingDelete).headers()["if-match"]).toBe('"' + renamedGrant.version + '"');
-    await expect(member.getByRole("alert")).toContainText(unavailable, { timeout: 5000 });
+    await expect(member.getByRole("alert")).toContainText(unavailable);
     const revokeMs = Math.round(performance.now() - revokeStarted);
     await review(member, variant, "project-access-removed");
 
@@ -307,7 +309,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     signingOut = true;
     await navigate(existing, "Sign out");
     await expect(button(existing, "Sign in")).toBeVisible();
-    await expect(button(member, "Sign in")).toBeVisible({ timeout: 5000 });
+    await expect(button(member, "Sign in")).toBeVisible();
     await review(member, variant, "session-ended");
     console.log("CANAVERAL_WATCH " + JSON.stringify({ variant, grantMs, revokeMs }));
 

@@ -9,7 +9,8 @@
     "test": "vitest run",
     "build": "vite build",
     "size": "node scripts/size.mjs",
-    "test:browser": "playwright test"
+    "test:browser": "playwright test",
+    "test:embedded": "node scripts/smoke-embedded.mjs"
   },
   "dependencies": {
     "@canaveral/sdk": "file:../../sdk/typescript",

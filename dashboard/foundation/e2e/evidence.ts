@@ -1,10 +1,11 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
 import type { BrowserContext, Locator, Page } from "@playwright/test";
 
 const credentialPattern = "cnv_(setup|session|key)_[A-Za-z0-9_-]{43}";
 const hasCredential = (value: string) => new RegExp(credentialPattern).test(value);
+const acceptanceSecretPattern = "cnv_(setup|session|key)_[A-Za-z0-9_-]+|Acceptance-[a-f0-9-]{36}";
 
 export function audit(context: BrowserContext, origin: string, password: string, allowed: (url: URL, status: number) => boolean) {
   const unexpected: string[] = [];
@@ -122,12 +123,24 @@ export async function review(page: Page, variant: string, name: string) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
   const output = process.env.CANAVERAL_SHOTS_DIR;
   if (output) {
+    const ci = Boolean(process.env.CI);
+    const containsSecret = () => page.evaluate(pattern => {
+      const values = Array.from(document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea"),
+        field => field.value);
+      const secret = new RegExp(pattern);
+      return [location.href, document.documentElement.outerHTML, document.body.textContent ?? "", ...values]
+        .some(value => secret.test(value));
+    }, acceptanceSecretPattern);
+    if (ci && (page.frames().length !== 1 || await containsSecret())) return;
+    const screenshot = await page.screenshot({
+      fullPage: true, animations: "disabled", caret: "hide",
+      mask: [page.locator(ci ? 'input, textarea, [contenteditable], code' : 'input[type="password"], [role="dialog"] code')],
+      maskColor: "#4b5563",
+    });
+    if (ci && (page.frames().length !== 1 || await containsSecret())) return;
     const directory = join(output, variant);
     await mkdir(directory, { recursive: true });
-    await page.screenshot({
-      path: join(directory, name + ".png"), fullPage: true, animations: "disabled", caret: "hide",
-      mask: [page.locator('input[type="password"], [role="dialog"] code')], maskColor: "#4b5563",
-    });
+    await writeFile(join(directory, ci ? "last-checkpoint.png" : name + ".png"), screenshot);
   }
 }
 

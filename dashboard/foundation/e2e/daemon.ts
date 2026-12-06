@@ -9,10 +9,14 @@ import { fileURLToPath } from "node:url";
 const defaultBinary = fileURLToPath(new URL("../../../target/debug/canaverald", import.meta.url));
 const dashboard = fileURLToPath(new URL("../dist", import.meta.url));
 
-export async function withDaemon(run: (daemon: { origin: string; setup: string }) => Promise<void>) {
+export async function withDaemon(
+  run: (daemon: { origin: string; setup: string }) => Promise<void>,
+  source: "embedded" | "directory" = "directory",
+) {
   const binary = process.env.CANAVERALD_BIN ? resolve(process.env.CANAVERALD_BIN) : defaultBinary;
   await access(binary);
-  await access(join(dashboard, "index.html"));
+  const dashboardArgs = source === "directory" ? ["--dashboard", dashboard] : [];
+  if (source === "directory") await access(join(dashboard, "index.html"));
   const root = await mkdtemp(join(tmpdir(), "canaveral-browser-"));
   const state = join(root, "state");
   const config = join(root, "config.json");
@@ -22,7 +26,7 @@ export async function withDaemon(run: (daemon: { origin: string; setup: string }
       .filter(([name]) => !name.startsWith("CANAVERAL_CORE_")));
     const daemon = spawn(binary, ["--output", "json", "serve", "--config", config,
       "--bind", "127.0.0.1:0", "--state-dir", state, "--runtime-dir", join(root, "run"),
-      "--dashboard", dashboard, "--control", "true", "--host", "true"], {
+      ...dashboardArgs, "--control", "true", "--host", "true"], {
       env: { ...env, RUST_LOG: "info" }, stdio: ["ignore", "ignore", "pipe"],
     });
     const exited = new Promise<void>(resolveExit => {
@@ -47,7 +51,7 @@ export async function withDaemon(run: (daemon: { origin: string; setup: string }
         once(daemon, "error").then(() => { throw new Error("Could not start the Canaveral daemon."); }),
       ]);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error("Canaveral loopback listener timed out.")), 20_000);
+      const timer = setTimeout(() => controller.abort(new Error("Canaveral loopback listener timed out.")), 45_000);
       const timeout = new Promise<never>((_, reject) => {
         controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
       });

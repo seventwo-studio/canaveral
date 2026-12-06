@@ -80,16 +80,19 @@ in the header, never in the URL or subprotocol.
 
 ## Build and contract
 
+Use Node.js 24.11.0 to match the `foundation-web` CI job. Run these checks
+from `sdk/typescript`:
+
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
 npm run check:generated
 npm run typecheck
 npm test
 npm run build
-npm run docs:api
 ```
 
 Run `npm run generate` after changing the root OpenAPI file. Types are generated
-with openapi-typescript 7.10.1 (MIT). The local HTML reference in `build/api/`
-uses Swagger UI Dist 5.31.0 (Apache-2.0) and includes its licence and notice.
+with openapi-typescript 7.10.1 (MIT). Generate the local HTML reference in
+`build/api/` with `npm run docs:api`. It uses Swagger UI Dist 5.31.0
+(Apache-2.0) and includes its licence and notice.
 Serve that directory to read the reference. Build output goes to `dist/`.

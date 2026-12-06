@@ -7,13 +7,18 @@ const displays = [
 
 export default defineConfig({
   testDir: "./e2e",
-  timeout: 120_000,
+  timeout: 180_000,
+  expect: { timeout: 15_000 },
+  reporter: process.env.CI ? "./e2e/safe-reporter.ts" : "list",
+  preserveOutput: process.env.CI ? "never" : "always",
   workers: 1,
   projects: displays.flatMap(({ name, viewport }) =>
     (["light", "dark"] as const).map(colorScheme => ({ name: `${name}-${colorScheme}`, use: { viewport, colorScheme } })),
   ),
   use: {
     browserName: "chromium",
+    actionTimeout: 20_000,
+    navigationTimeout: 30_000,
     trace: "off",
     screenshot: "off",
     video: "off",

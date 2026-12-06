@@ -5,8 +5,8 @@ the same origin for `/api/v1` and its WebSocket. The browser never needs a
 cross-origin asset, API or font request. Root-relative paths assume the
 static files are mounted at the origin root.
 
-From the repository root, build the local SDK first. Both packages have
-independent npm lockfiles.
+From the repository root, use Node.js 24.11.0 to match the `foundation-web`
+CI job. Build the local SDK first. Both packages have independent npm lockfiles.
 
 ```sh
 npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
@@ -14,7 +14,6 @@ npm --prefix sdk/typescript run check:generated
 npm --prefix sdk/typescript run typecheck
 npm --prefix sdk/typescript test
 npm --prefix sdk/typescript run build
-npm --prefix sdk/typescript run docs:api
 npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
 npm --prefix dashboard/foundation run typecheck
 npm --prefix dashboard/foundation test
@@ -23,7 +22,8 @@ npm --prefix dashboard/foundation run size
 ```
 
 Package the complete dashboard `dist/` directory. The production build derives `licenses.txt` from the rendered modules and bundled stylesheet assets and checks the licence allowlist. The size check enforces 512 KiB raw and 160 KiB gzip, including notices.
-Reference documentation is a separate build output in `sdk/typescript/build/api/`.
+Use `npm --prefix sdk/typescript run docs:api` to generate the separate API
+reference in `sdk/typescript/build/api/`.
 The dashboard's 0.9 counterparts include the ported Button, Input, Badge
 and Dialog primitives (with their source licence), favicon, local Geist Mono
 font, colour roles, sticky header, rail and mobile navigation dialog.
@@ -31,20 +31,36 @@ React, Radix, Vite and Tailwind match the 0.9 stack.
 
 ## Browser acceptance
 
-Build the dashboard as above and build the daemon from the repository root:
+Build the dashboard as above. The `foundation-browser` CI job installs Chromium
+and its system dependencies through the locked Playwright on Ubuntu:
 
 ```sh
-CARGO_BUILD_JOBS=6 cargo build -p canaverald --locked --offline
-npm --prefix dashboard/foundation run test:browser
+npm --prefix dashboard/foundation exec --offline -- playwright install --with-deps chromium
 ```
 
-Playwright uses its installed Chromium revision. Each viewport and theme gets
-a fresh daemon on an ephemeral loopback port, reads its local first-run
-credential, and removes the daemon's temporary state during fixture teardown.
-Set `CANAVERALD_BIN` to an alternate binary or `CANAVERAL_SHOTS_DIR` to save
-full-page review screenshots. The suite masks password fields and the
-credential confirmation. It prints first-load and watch timings without
-credential material.
+On other platforms, omit `--with-deps`. With Chromium installed, run the embedded
+smoke check and the directory-backed browser suite from the repository root:
+
+```sh
+CANAVERAL_DASHBOARD_DIST="$PWD/dashboard/foundation/dist" cargo build -p canaverald --features embedded-dashboard --locked
+npm --prefix dashboard/foundation run test:embedded
+cargo build -p canaverald --locked
+CI=1 npm --prefix dashboard/foundation run test:browser
+```
+
+The smoke check starts the daemon without a dashboard directory and checks the
+production index and a hashed script, including cache, compression and security
+headers. Playwright runs the desktop and mobile layouts in both themes. Each
+variant gets a fresh daemon on an ephemeral loopback port. The fixture reads the
+first-run credential locally and removes its temporary state on teardown.
+
+Set `CANAVERALD_BIN` to use an alternate binary. For local design review, omit
+`CI=1` and set `CANAVERAL_SHOTS_DIR` to save masked screenshots and see first-load
+and watch timings. In CI the reporter logs only status, timing and source
+location. If `CANAVERAL_SHOTS_DIR` is set in CI, it retains the last
+credential-checked screenshot for each failed variant. GitHub retains those
+PNGs for three days. Traces, video and Playwright's raw diagnostics stay out of
+the upload.
 
 The dashboard accepts direct organisation and project URLs by IDs. An
 unavailable scope displays the same message for missing and foreign resources.
