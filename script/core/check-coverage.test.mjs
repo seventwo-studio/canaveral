@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkRegistry, checkSkippedTests } from './check-coverage.mjs';
+import { condition, coreJobsInput, coreResultsOutput } from './ci-plan.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -10,9 +11,18 @@ function fixture() {
     inventories: { 'core/foundation': { commands: [command], tests: new Set(['http::verified']) } },
     validate: {
       on: { pull_request: null },
-      jobs: { core: { uses: './.github/workflows/core.yaml' }, 'ci-required': { needs: ['core'] } },
+      jobs: {
+        detect: {},
+        core: { uses: './.github/workflows/core.yaml', needs: 'detect', if: condition('core'), with: { jobs: coreJobsInput } },
+        'ci-required': { needs: ['detect', 'core'], if: '${{ always() }}', steps: [
+          { run: 'node script/core/ci-gate.mjs', env: { RESULTS: '${{ toJSON(needs) }}' } },
+          { if: 'cancelled()', run: 'exit 1' },
+        ] },
+      },
     },
-    core: { on: { workflow_call: null }, jobs: { foundation: { steps: [{ run: command }] } } },
+    core: { on: { workflow_call: { outputs: { results: { value: coreResultsOutput } } } },
+      jobs: { foundation: { steps: [{ run: command }] } } },
+    scopes: { paths: { core: [] }, jobs: {} },
   };
 }
 
@@ -48,6 +58,26 @@ test('job skipped on pull requests fails', () => {
   const data = fixture();
   data.core.jobs.foundation.if = "github.event_name == 'workflow_dispatch'";
   assert.throws(() => checkRegistry(data), /core\/foundation is missing from the mandatory ci-required set/);
+});
+
+test('a registered area flag is a sanctioned hosted job condition', () => {
+  const data = fixture();
+  data.scopes.jobs['core/foundation'] = ['core'];
+  data.core.jobs.foundation.if = condition('core/foundation');
+  assert.doesNotThrow(() => checkRegistry(data));
+});
+
+test('scoped jobs must have at least one known area', () => {
+  const data = fixture();
+  data.scopes.jobs['core/foundation'] = [];
+  data.core.jobs.foundation.if = condition('core/foundation');
+  assert.throws(() => checkRegistry(data), /nonempty list of known areas/);
+});
+
+test('a sibling job outside coverage must still be accounted for', () => {
+  const data = fixture();
+  data.validate.jobs.sibling = {};
+  assert.throws(() => checkRegistry(data), /Job sibling is missing from ci-required accounting/);
 });
 
 test('test command removed from the workflow fails', () => {

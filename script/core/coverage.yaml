@@ -569,3 +569,23 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+  - capabilities:
+      - feature:ci-change-scoping
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::Cargo selection follows transitive, target-specific and development dependencies
+          - ci-scoping::unknown input
+          - ci-scoping::an unscoped job in a merging core branch always runs
+          - coverage-checker::a registered area flag is a sanctioned hosted job condition
+          - coverage-checker::scoped jobs must have at least one known area
+  - capabilities:
+      - feature:ci-required-gate
+    checks:
+      - job: validate
+        tests:
+          - ci-scoping::unselected skips require a successful detector and cancellation cannot pass
+          - ci-scoping::unexpected nested skip
+          - ci-scoping::missing proof
+          - ci-scoping::missing coverage proof
+          - coverage-checker::a sibling job outside coverage must still be accounted for

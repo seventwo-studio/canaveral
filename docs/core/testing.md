@@ -130,3 +130,53 @@ listed in the schedule and provide additional evidence.
 | SQLite failed apply recovery | Bounded polling waits for OpenRaft to report the core stopped. | Await an OpenRaft metrics change or shutdown completion once the test observes that signal. |
 | SQLite crash window sampling | Seed-derived delay follows the child's `GO` marker. Fixed crash points already park on explicit events. | Keep seeded sampling for scheduler interleavings. Convert any reproducible failure to a parked boundary test. |
 | Listener accept backoff | The unit test verifies a monotonic minimum delay inside a two-second outer timeout. | Drive the retry timer with paused Tokio time and assert the retry sequence. |
+
+## Scoped required CI
+
+`ci-required` is the required pull-request check. Change detection compares the
+PR head with its merge base and passes a job plan to the workflows and the gate.
+Ordinary documentation changes run workflow lint, repository lint and the core
+coverage inventory. Documentation read by tests is an input to those tests.
+Unknown files, an unavailable diff or dependency graph, workflow edits, scoping
+tool edits, and root manifests, locks and toolchain pins select the full suite.
+
+Add the `ci:full` label or dispatch **Validate Canaveral** to force a full run.
+A push to `main`, release validation and the nightly soak always select the
+full suite. The remote TLS check also needs the explicit controller URL from
+manual dispatch. Browser VM boot verification needs its separate dispatch
+option. Superseded PR runs are cancelled from the caller, including its
+reusable jobs.
+
+The [area registry](../../script/core/ci-areas.json) records path inputs and
+Cargo build roots. Detection asks Cargo for the locked, all-features dependency
+graph, including build, dev and target-specific edges, so a change can select
+more than one area.
+
+| Area | Jobs |
+| --- | --- |
+| TypeScript and SDK | Coordination shards, legacy validation, dashboard, native compile, conformance and containers |
+| Legacy Rust | The workspace Rust matrix for its selected crates and dependencies |
+| Core | Foundation matrix and Linux capability probe |
+| Mesh and VM | Linux capability probe and package jobs that register these areas |
+| Dashboard | Dashboard tests, legacy validation and container builds |
+| Swift and native inputs | First coordination shard, native compile and legacy validation |
+| Model, runner and satellite | Their conformance jobs |
+| Images and deployment | Container builds and deployment validation, respectively |
+| Browser | ARM64 browser disk build |
+
+New core jobs without conditions run automatically and their results are
+included in the required gate. To scope a job on another branch:
+
+1. Register `core/<job-id>` with a nonempty area list in the area registry.
+   Add exact path inputs and Cargo build roots if its inputs need a new area.
+2. Add `if: fromJSON(inputs.jobs)['<job-id>'] == true` to the core job.
+   A top-level job instead uses
+   `if: fromJSON(needs.detect.outputs.plan).validate['<job-id>'] == true`,
+   `needs: detect`, and an entry in the top-level gate's `needs` list.
+3. Register the job's commands and capability proofs in the coverage checker
+   and map, then run the detector, gate and coverage tests and `actionlint`.
+
+The gate rejects missing results, failures, cancellations and skips of selected
+jobs. A skip needs a successful change-detection result that explicitly
+excluded the job. Successful coordination shards and the coverage inventory
+still publish completion proofs.

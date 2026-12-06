@@ -1,0 +1,210 @@
+{
+  "paths": {
+    "typescript": [
+      "coordination/",
+      "fixtures/migration/",
+      "tests/",
+      "fixtures/cold-storage/",
+      "fixtures/guest-binding-v2.json",
+      "fixtures/guest-mac.json",
+      "dashboard/e2e/fixtures/capture.mp4",
+      "canaveral/schemas/",
+      "tools/linux-guest-builder/"
+    ],
+    "sdk": [
+      "coordination/src/sdk/",
+      "sdk/",
+      "examples/"
+    ],
+    "core": [],
+    "dashboard": [
+      "dashboard/",
+      "canaveral/web/",
+      "canaveral/schemas/",
+      "script/check_dashboard_audit.mjs"
+    ],
+    "swift": [
+      "VirtualMachines/",
+      "tools/macos-image/",
+      "script/check_guest_bootstrap.mjs",
+      "script/build_android_transfer.mjs"
+    ],
+    "mesh": [
+      "docs/core/mesh-fixtures/"
+    ],
+    "vm": [
+      "fixtures/vm/"
+    ],
+    "images": [
+      "Dockerfile",
+      ".dockerignore",
+      "deploy/",
+      "compose.yaml",
+      "qualification/promotions.json"
+    ],
+    "models": [
+      "fixtures/model-execution/"
+    ],
+    "runner": [],
+    "satellite": [
+      "fixtures/apple-satellite/"
+    ],
+    "browser": [
+      "tools/browser-image/",
+      "coordination/src/browser-runtime.ts",
+      "coordination/src/browser-playwright.ts",
+      "coordination/package-lock.json",
+      "coordination/package.json"
+    ],
+    "rust": [
+      "fixtures/migration/"
+    ],
+    "deployment": [
+      "deploy/",
+      "compose.yaml"
+    ],
+    "foundation": [
+      "api/",
+      "script/core/coverage.yaml",
+      "script/core/quarantine.yaml",
+      "deny.toml"
+    ],
+    "worker-smoke": [
+      "crates/guest-agent/worker.ts",
+      "crates/guest-agent/worker.test.ts"
+    ]
+  },
+  "cargo": {
+    "rust": {
+      "workspaceExcept": [
+        "canaveral-domain",
+        "canaveral-store",
+        "canaverald"
+      ]
+    },
+    "images": {
+      "workspaceExcept": [],
+      "binsOnly": true
+    },
+    "typescript": {
+      "packages": [
+        "canaveral-mobile-native",
+        "canaveral-apple-native"
+      ]
+    },
+    "models": {
+      "packages": [
+        "canaveral-model-execution"
+      ]
+    },
+    "runner": {
+      "packages": [
+        "canaveral-runner-client"
+      ]
+    },
+    "satellite": {
+      "packages": [
+        "canaveral-apple-satellite",
+        "canaveral-runner-client"
+      ]
+    },
+    "mesh": {
+      "packages": [
+        "canaveral-mesh"
+      ],
+      "optional": true,
+      "prefixes": [
+        "canaveral-mesh-"
+      ]
+    },
+    "vm": {
+      "packages": [
+        "canaveral-vm"
+      ],
+      "optional": true,
+      "prefixes": [
+        "canaveral-vm-"
+      ]
+    },
+    "foundation": {
+      "packages": [
+        "canaveral-domain",
+        "canaveral-store",
+        "canaverald"
+      ]
+    }
+  },
+  "jobs": {
+    "typescript-parallel-1": [
+      "typescript",
+      "sdk",
+      "swift",
+      "worker-smoke"
+    ],
+    "typescript-parallel-2": [
+      "typescript",
+      "sdk"
+    ],
+    "typescript-timed-1": [
+      "typescript",
+      "sdk"
+    ],
+    "typescript-timed-2": [
+      "typescript",
+      "sdk"
+    ],
+    "rust": [
+      "rust"
+    ],
+    "core/foundation": [
+      "foundation"
+    ],
+    "core/linux-capabilities": [
+      "core",
+      "foundation",
+      "mesh",
+      "vm"
+    ],
+    "legacy-validation": [
+      "typescript",
+      "sdk",
+      "dashboard",
+      "deployment",
+      "swift"
+    ],
+    "dashboard": [
+      "dashboard",
+      "typescript",
+      "sdk"
+    ],
+    "model-conformance": [
+      "models",
+      "typescript",
+      "sdk"
+    ],
+    "runner-conformance": [
+      "runner",
+      "typescript",
+      "sdk"
+    ],
+    "apple-satellite-conformance": [
+      "satellite",
+      "typescript",
+      "sdk"
+    ],
+    "native-compile": [
+      "swift",
+      "typescript",
+      "sdk"
+    ],
+    "container-images": [
+      "images",
+      "typescript",
+      "sdk",
+      "dashboard"
+    ],
+    "browser-vm-image": [
+      "browser"
+    ]
+  }
+}

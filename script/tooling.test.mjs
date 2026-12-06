@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, cpSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { MAX_BYTES,SECTIONS,compare,load,main,validate } from './check_retention.mjs';
 import { NAMESPACE,DEPLOYMENT,SOURCE,IMAGES,bundle,checkIdentity,draftRelease,Registry,registryFailure } from './publish_release.mjs';
@@ -52,34 +53,42 @@ test('Validate requires coordination shard results and completion proofs for sha
   assert.match(body, /^    uses: \.\/\.github\/workflows\/coordination-shard\.yaml$/m);
   assert.match(body, new RegExp(`^      group: ${group}$`, 'm'));
   assert.match(body, new RegExp(`^      shard: ${index}/${CI_SHARD_COUNT}$`, 'm'));
-  assert.doesNotMatch(body, /^    (strategy|continue-on-error|if):/m);
+  assert.doesNotMatch(body, /^    (strategy|continue-on-error):/m);
+  assert.ok(body.includes(`    if: fromJSON(needs.detect.outputs.plan).validate['${id}'] == true\n`));
+  assert.match(body, /^    needs: detect$/m);
  }
  const gate = jobs.get('ci-required');
  const needs = JSON.parse(gate.match(/^    needs: (.+)$/m)[1]);
- const gateShards = JSON.parse(gate.match(/^          EXPECTED_SHARDS: '(.+)'$/m)[1]);
- assert.deepEqual([...gateShards].sort(), [...expected].sort());
  assert.deepEqual(needs.filter(id => id.startsWith('typescript-')).sort(), [...expected].sort());
-
- const program = gate.match(/<<'JSCODE'\n([\s\S]+?)^          JSCODE$/m)[1];
- const success = Object.fromEntries(needs.map(id => [id, { result: 'success', outputs: { completed: 'true' } }]));
- success.validate.outputs['core-coverage'] = 'true';
- const gateStatus = results => spawnSync(process.execPath, ['--input-type=module'], {
-  input: program,
-  env: { ...process.env, RESULTS: JSON.stringify(results), EXPECTED_SHARDS: JSON.stringify(gateShards) },
- }).status;
- assert.equal(gateStatus(success), 0);
+ assert.match(gate, /run: node script\/core\/ci-gate\.mjs/);
+ const succeeded = { result: 'success', outputs: { completed: 'true' } };
+ const results = Object.fromEntries(needs.map(id => [id, structuredClone(succeeded)]));
+ const plan = { validate: Object.fromEntries(needs.filter(id => id !== 'detect').map(id => [id, true])),
+  core: { foundation: true } };
+ results.validate.outputs['core-coverage'] = 'true';
+ results.core.outputs.results = JSON.stringify({ foundation: succeeded });
+ const gateStatus = (changes = {}, selection = plan, detector = 'success') =>
+  spawnSync(process.execPath, [fileURLToPath(new URL('./core/ci-gate.mjs', import.meta.url))], {
+   env: { ...process.env, RUN_CANCELLED: 'false',
+    RESULTS: JSON.stringify({ ...results, ...changes, detect: { result: detector, outputs: { plan: JSON.stringify(selection) } } }) },
+  }).status;
+ assert.equal(gateStatus(), 0);
  const firstShard = expected[0];
  for (const result of ['failure', 'cancelled', 'skipped']) {
-  assert.equal(gateStatus({ ...success, [firstShard]: { ...success[firstShard], result } }), 1, result);
+  assert.equal(gateStatus({ [firstShard]: { ...succeeded, result } }), 1, result);
  }
- assert.equal(gateStatus({ ...success, [firstShard]: { result: 'success' } }), 1, 'missing completion proof');
+ const unselected = { ...plan, validate: { ...plan.validate, [firstShard]: false } };
+ const skipped = { [firstShard]: { result: 'skipped' } };
+ assert.equal(gateStatus(skipped, unselected), 0);
+ for (const detector of ['failure', 'cancelled', 'skipped']) {
+  assert.equal(gateStatus(skipped, unselected, detector), 1, detector);
+ }
+ assert.equal(gateStatus({ [firstShard]: { result: 'success' } }), 1, 'missing completion proof');
  for (const proof of [undefined, 'false', true]) {
-  const validate = { ...success.validate, outputs: { 'core-coverage': proof } };
-  assert.equal(gateStatus({ ...success, validate }), 1, `invalid core coverage proof: ${JSON.stringify(proof)}`);
+  const validate = { ...results.validate, outputs: { 'core-coverage': proof } };
+  assert.equal(gateStatus({ validate }), 1, `invalid core coverage proof: ${JSON.stringify(proof)}`);
  }
- const missing = { ...success };
- delete missing[firstShard];
- assert.equal(gateStatus(missing), 1, 'missing shard');
+ assert.equal(gateStatus({ [firstShard]: undefined }), 1, 'missing shard');
 });
 
 function directory(t) {const root=mkdtempSync(join(tmpdir(),'canaveral-tools-'));t.after(()=>rmSync(root,{recursive:true,force:true}));return root;}

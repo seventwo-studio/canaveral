@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { condition, config, coreJobsInput, coreResultsOutput } from './ci-plan.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -38,6 +39,12 @@ const nodeRuns = [
     command: 'node --test script/core/check-coverage.test.mjs',
     files: ['script/core/check-coverage.test.mjs'],
     target: 'coverage-checker',
+  },
+  {
+    job: 'validate',
+    command: 'node --test script/core/ci-plan.test.mjs script/core/ci-gate.test.mjs',
+    files: ['script/core/ci-plan.test.mjs', 'script/core/ci-gate.test.mjs'],
+    target: 'ci-scoping',
   },
 ];
 
@@ -99,14 +106,55 @@ function workflowCommands(job) {
     .flatMap(step => (step.run ?? '').split('\n').map(line => line.trim()));
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core }) {
+export function checkScopes(validate, core, scopes = config) {
   const issues = [];
+  const top = validate.jobs;
+  const gate = top['ci-required'];
+  const needs = new Set([gate?.needs ?? []].flat());
+  const jobs = { ...top, ...Object.fromEntries(Object.entries(core.jobs).map(([id, job]) => [`core/${id}`, job])) };
+  const indirect = new Set(['core', 'remote-tls-acceptance']);
+  for (const [id, areas] of Object.entries(scopes.jobs)) {
+    if (!jobs[id]) issues.push(`Unknown area-scoped job ${id}`);
+    if (!Array.isArray(areas) || !areas.length || areas.some(area => !Object.hasOwn(scopes.paths, area))) {
+      issues.push(`Job ${id} must have a nonempty list of known areas`);
+    }
+  }
+  for (const [id, job] of Object.entries(jobs)) {
+    if (id === 'ci-required') continue;
+    if (job['continue-on-error']) issues.push(`Job ${id} is allowed to fail`);
+    const nested = id.startsWith('core/');
+    if (!nested && !needs.has(id)) issues.push(`Job ${id} is missing from ci-required accounting`);
+    const scoped = Object.hasOwn(scopes.jobs, id) || indirect.has(id);
+    if (scoped ? job.if !== condition(id) : job.if !== undefined) {
+      issues.push(`Unsanctioned condition for job ${id}`);
+    }
+    if (scoped && !nested && (job.needs !== 'detect' || !top.detect)) {
+      issues.push(`Job ${id} must depend on change detection`);
+    }
+  }
+  if (top.core?.with?.jobs !== coreJobsInput
+      || core.on?.workflow_call?.outputs?.results?.value !== coreResultsOutput) {
+    issues.push('The core reusable workflow must receive the plan and return all job results');
+  }
+  if (gate?.if !== '${{ always() }}' || gate['continue-on-error']
+      || !gate.steps?.some(step => step.run === 'node script/core/ci-gate.mjs' && step.env?.RESULTS === '${{ toJSON(needs) }}'
+        && !step.if && !step['continue-on-error'])
+      || !gate.steps?.some(step => step.if === 'cancelled()' && step.run === 'exit 1' && !step['continue-on-error'])) {
+    issues.push('ci-required must run the shared gate and reject cancellation');
+  }
+  return issues;
+}
+
+export function checkRegistry({ map, sources, inventories, validate, core, scopes = config }) {
+  const issues = checkScopes(validate, core, scopes);
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
   const needs = new Set([validate.jobs['ci-required']?.needs ?? []].flat());
-  const mandatory = job => workflows[job] && !workflows[job].if && !workflows[job]['continue-on-error'];
+  const mandatory = id => workflows[id] && !workflows[id]['continue-on-error']
+    && (workflows[id].if === undefined || workflows[id].if === condition(id));
   if (!Object.hasOwn(validate.on ?? {}, 'pull_request')
-      || validate.on.pull_request != null
+      || Object.keys(validate.on.pull_request ?? {}).some(key => key !== 'types')
+      || (validate.on.pull_request?.types && !['opened', 'synchronize', 'reopened'].every(type => validate.on.pull_request.types.includes(type)))
       || validate.jobs[caller]?.uses !== './.github/workflows/core.yaml'
       || !Object.hasOwn(core.on ?? {}, 'workflow_call')) {
     issues.push('The unfiltered pull_request workflow must call core.yaml');

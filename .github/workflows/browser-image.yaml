@@ -12,14 +12,6 @@ on:
         description: Boot one disposable ARM64 guest for browser acceptance
         type: boolean
         default: false
-  pull_request:
-    paths:
-      - 'tools/browser-image/**'
-      - '.github/workflows/browser-image.yaml'
-      - 'coordination/src/browser-runtime.ts'
-      - 'coordination/src/browser-playwright.ts'
-      - 'coordination/package-lock.json'
-      - 'coordination/package.json'
 permissions:
   contents: read
 jobs:

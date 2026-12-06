@@ -11,6 +11,10 @@ concurrency:
 env:
   CARGO_BUILD_JOBS: '2'
 jobs:
+  validation:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate.yaml
   repeat:
     name: Repeat and soak (${{ matrix.os }})
     strategy:
