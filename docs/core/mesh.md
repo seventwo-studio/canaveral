@@ -52,6 +52,9 @@ key and deadline. Adapter inputs contain this same projection. Installation
 identity, node IDs, incarnations, endpoint candidates and relay permissions
 stay in mesh control. The adapter must keep the enforced stamp readable while
 admission is closed and consult the native gate and tunnel for read-back.
+Read-back must reject every native allowed prefix other than /32 or /128
+before projecting it to an address. A widened prefix cannot be represented
+as its first address.
 Path updates must preserve verified admissions and may change only the
 endpoint for the named identity.
 
@@ -82,6 +85,18 @@ operations in a node-owned private directory. Missing, invalid or locked
 state fails closed. An interrupted provision needs reconciliation of the
 existing files by the owner of the state directory.
 
+`Mesh::new` closes the native gate before calling the journal opener. The
+daemon must pass open or provisioning as that callback. If open fails, leave
+the native gate closed and preserve the original files. Use the independent
+authority lane to authenticate the node and obtain the authoritative epoch,
+a floor covering every revision the node could have attempted in that epoch,
+and the control plane's retired-key history. If the floor cannot be established,
+stay fenced until the control plane authorizes a new epoch. Preserve the old
+directory and use `initialize_reconciled` in a fresh private directory with
+the authoritative floor. Require a higher committed plan that respects the
+retired-key history before installing a fresh lease. Empty initialization is
+for first enrollment only.
+
 On Unix the store synchronizes a temporary file, replaces the journal
 atomically and synchronizes its parent directory. On Windows the store
 creates a stable journal file, then rewrites and flushes that same file
@@ -90,6 +105,10 @@ ordinary file API and avoids replacing the name during later writes.
 An interrupted Windows write can leave a torn record and require state
 reconciliation. The checksum causes reopen to reject the record. The store
 never falls back to an earlier revision or provisions fresh state on reopen.
+The hosted Windows test job exercises successful write and reopen, refused
+concurrent open, revision and epoch rollback, corruption handling and the
+fence-before-open startup order. It does not simulate power loss during a
+Windows write or verify hardware flush behavior.
 
 A new authorized epoch is recorded before its mesh instance can operate. An
 older epoch can never reopen that journal. A failed apply may burn a revision
@@ -184,7 +203,10 @@ replacement becomes active. Explicit authenticated revoke removes the
 listener binding, rejects re-registration for that pair at that revision
 and requires the adapter to invalidate its pending sends before returning.
 Across revisions the relay retains registrations and tombstones only for
-unchanged, relay-enabled identities in the same scope. Existing expiry and
+identities that have stayed relay-enabled and unchanged through every
+accepted transition in the same scope. Removal or rekey invalidates a
+registration even if the same identity reappears before the next relay call.
+Existing expiry and
 sequence limits continue to apply. A revoke for an untracked pair fails at
 capacity if the tombstone cannot be recorded. On adapter hand-off the datagram
 carries its original registration, current enforced stamp and admission gate.

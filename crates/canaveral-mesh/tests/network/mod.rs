@@ -765,3 +765,56 @@ fn relay_path_survives_unrelated_revision_and_requires_a_planned_endpoint() {
     mesh.apply(plan(3, [target.clone(), relay])).unwrap();
     assert_eq!(wire.path(target.identity.node), None);
 }
+
+#[test]
+fn relay_registration_cannot_skip_a_removal_or_key_change() {
+    for rekey in [false, true] {
+        let clock = Clock::default();
+        let (mut mesh, wire) = mesh(&clock, 3);
+        let a = peer(1, address(1));
+        let b = peer(2, address(2));
+        mesh.apply(plan(1, [a.clone(), b.clone()])).unwrap();
+        mesh.set_gate(Some(gate(1, 100))).unwrap();
+        let registration = Registration {
+            scope: scope(),
+            relay: id(3),
+            revision: 1,
+            pair: Pair::new(a.identity, b.identity).unwrap(),
+            sequence: 1,
+            listener: address(3),
+            endpoints: [address(1), address(2)],
+            deadline: seconds(45),
+        };
+        let mut relay = Relay::new(Authority, RelayLimits::default());
+        relay
+            .register(&mut mesh, registration, &registration)
+            .unwrap();
+        assert!(relay
+            .forward(&mut mesh, address(3), address(1), b"before")
+            .unwrap());
+        wire.take_relay().unwrap();
+        if rekey {
+            let mut other = b.clone();
+            other.identity.public_key = [22; 32];
+            mesh.apply(plan(2, [a.clone(), other])).unwrap();
+        } else {
+            mesh.apply(plan(2, [a.clone()])).unwrap();
+        }
+        // Deliberately skip all calls to the relay until the identity returns.
+        mesh.apply(plan(3, [a, b])).unwrap();
+        assert!(!relay
+            .forward(&mut mesh, address(3), address(1), b"old authorization")
+            .unwrap());
+        assert!(wire.take_relay().is_none());
+        let registration = Registration {
+            revision: 3,
+            ..registration
+        };
+        relay
+            .register(&mut mesh, registration, &registration)
+            .unwrap();
+        assert!(relay
+            .forward(&mut mesh, address(3), address(1), b"new authorization")
+            .unwrap());
+    }
+}

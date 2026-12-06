@@ -81,13 +81,30 @@ pub struct FileRevisionStore {
 
 impl FileRevisionStore {
     pub fn initialize(directory: &Path, scope: Scope, node: NodeId) -> io::Result<Self> {
+        Self::initialize_state(directory, RevisionState::empty(scope, node))
+    }
+
+    /// Create a replacement journal only after fenced control-plane reconciliation.
+    /// The caller must establish the authoritative scope, floor and retired-key
+    /// history before using this operation. No grace or attestation is restored.
+    pub fn initialize_reconciled(
+        directory: &Path,
+        scope: Scope,
+        node: NodeId,
+        floor: u64,
+    ) -> io::Result<Self> {
+        let mut state = RevisionState::empty(scope, node);
+        state.floor = Some(floor);
+        Self::initialize_state(directory, state)
+    }
+
+    fn initialize_state(directory: &Path, state: RevisionState) -> io::Result<Self> {
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(directory.join(LOCK))?;
         lock.try_lock().map_err(io::Error::from)?;
-        let state = RevisionState::empty(scope, node);
         let mut store = Self {
             #[cfg(not(windows))]
             directory: directory.to_owned(),

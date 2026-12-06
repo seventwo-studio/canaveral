@@ -136,12 +136,16 @@ pub struct Relay<T> {
     authority: T,
     limits: RelayLimits,
     version: Option<(Scope, NodeId, AppliedRevision)>,
-    // Retain expired entries and revocation tombstones until the next revision.
-    registrations: BTreeMap<Pair, Option<Registration>>,
+    registrations: BTreeMap<Pair, Binding>,
     listeners: BTreeMap<SocketAddr, Pair>,
     window: Option<u64>,
     by_pair: BTreeMap<Pair, Quota>,
     by_source: BTreeMap<IpAddr, Quota>,
+}
+
+struct Binding {
+    generations: [u64; 2],
+    registration: Option<Registration>,
 }
 
 impl<T: RelayAuthority> Relay<T> {
@@ -179,13 +183,12 @@ impl<T: RelayAuthority> Relay<T> {
                 .endpoints
                 .into_iter()
                 .any(|endpoint| same_destination(endpoint, registration.listener))
-            || !registration.pair.peers().into_iter().all(|identity| {
-                mesh.peer(identity.node)
-                    .is_some_and(|peer| peer.identity == identity && peer.may_relay)
-            })
         {
             return Err(RelayError::InvalidRegistration);
         }
+        let generations = mesh
+            .relay_binding(registration.pair)
+            .ok_or(RelayError::InvalidRegistration)?;
         if !self
             .authority
             .authorize_registration(&registration, proof, now)
@@ -200,17 +203,26 @@ impl<T: RelayAuthority> Relay<T> {
                     .listeners
                     .keys()
                     .any(|listener| same_destination(*endpoint, *listener))
-        }) || self.registrations.values().flatten().any(|active| {
-            active
-                .endpoints
-                .into_iter()
-                .any(|endpoint| same_destination(endpoint, registration.listener))
-        }) {
+        }) || self
+            .registrations
+            .values()
+            .filter_map(|binding| binding.registration)
+            .any(|active| {
+                active
+                    .endpoints
+                    .into_iter()
+                    .any(|endpoint| same_destination(endpoint, registration.listener))
+            })
+        {
             return Err(RelayError::InvalidRegistration);
         }
         let pair = registration.pair;
-        let old = match self.registrations.get(&pair) {
-            Some(Some(old)) if old.sequence < registration.sequence => Some(*old),
+        let old = match self
+            .registrations
+            .get(&pair)
+            .map(|binding| binding.registration)
+        {
+            Some(Some(old)) if old.sequence < registration.sequence => Some(old),
             Some(_) => return Err(RelayError::StaleRegistration),
             None if self.registrations.len() >= self.limits.registrations => {
                 return Err(RelayError::Capacity)
@@ -229,7 +241,13 @@ impl<T: RelayAuthority> Relay<T> {
             self.listeners.remove(&old.listener);
         }
         self.listeners.insert(registration.listener, pair);
-        self.registrations.insert(pair, Some(registration));
+        self.registrations.insert(
+            pair,
+            Binding {
+                generations,
+                registration: Some(registration),
+            },
+        );
         Ok(())
     }
 
@@ -247,7 +265,14 @@ impl<T: RelayAuthority> Relay<T> {
             return Err(RelayError::Unauthorized);
         }
         self.update_revision(mesh);
-        if let Some(Some(old)) = self.registrations.get(&pair) {
+        let generations = mesh
+            .relay_binding(pair)
+            .ok_or(RelayError::StaleRegistration)?;
+        if let Some(old) = self
+            .registrations
+            .get(&pair)
+            .and_then(|binding| binding.registration)
+        {
             self.listeners.remove(&old.listener);
         }
         if !self.registrations.contains_key(&pair)
@@ -255,7 +280,13 @@ impl<T: RelayAuthority> Relay<T> {
         {
             return Err(RelayError::Capacity);
         }
-        self.registrations.insert(pair, None);
+        self.registrations.insert(
+            pair,
+            Binding {
+                generations,
+                registration: None,
+            },
+        );
         Self::drop_egress(mesh, pair)
     }
 
@@ -283,8 +314,7 @@ impl<T: RelayAuthority> Relay<T> {
             .listeners
             .get(&listener)
             .and_then(|pair| self.registrations.get(pair))
-            .copied()
-            .flatten()
+            .and_then(|binding| binding.registration)
             .filter(|registration| now < registration.deadline)
         else {
             return Ok(false);
@@ -325,12 +355,8 @@ impl<T: RelayAuthority> Relay<T> {
             .zip(version)
             .is_some_and(|(previous, next)| (previous.0, previous.1) == (next.0, next.1));
         if same_mesh {
-            self.registrations.retain(|pair, _| {
-                pair.peers().into_iter().all(|identity| {
-                    mesh.peer(identity.node)
-                        .is_some_and(|peer| peer.identity == identity && peer.may_relay)
-                })
-            });
+            self.registrations
+                .retain(|pair, binding| mesh.relay_binding(*pair) == Some(binding.generations));
             self.listeners
                 .retain(|_, pair| self.registrations.contains_key(pair));
         } else {

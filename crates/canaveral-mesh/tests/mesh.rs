@@ -116,7 +116,7 @@ fn mesh(clock: &Clock, local: u8) -> (TestMesh, MemoryHandle<Clock>) {
     let (adapter, wire) = MemoryAdapter::new(clock.clone());
     let store = TestStore(RevisionState::empty(scope(), id(local)));
     (
-        Mesh::new(adapter, clock.clone(), store, config(local, scope())).unwrap(),
+        Mesh::new(adapter, clock.clone(), || Ok(store), config(local, scope())).unwrap(),
         wire,
     )
 }
@@ -246,7 +246,8 @@ fn revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change() {
     {
         let journal = FileRevisionStore::initialize(directory.path(), scope(), id(1)).unwrap();
         assert!(FileRevisionStore::open(directory.path()).is_err());
-        let mut mesh = Mesh::new(adapter, clock.clone(), journal, config(1, scope())).unwrap();
+        let mut mesh =
+            Mesh::new(adapter, clock.clone(), || Ok(journal), config(1, scope())).unwrap();
         mesh.apply(plan(4, [])).unwrap();
         wire.inject(Fault::ReadBackMismatch);
         assert!(mesh.apply(plan(6, [])).is_err());
@@ -264,7 +265,8 @@ fn revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change() {
             }
         );
         let (adapter, _) = MemoryAdapter::new(clock.clone());
-        let mut mesh = Mesh::new(adapter, clock.clone(), journal, config(1, scope())).unwrap();
+        let mut mesh =
+            Mesh::new(adapter, clock.clone(), || Ok(journal), config(1, scope())).unwrap();
         mesh.set_gate(Some(gate(4, 100))).unwrap();
         assert_eq!(mesh.enforced(), None);
         for stale in [3, 4, 5, 6] {
@@ -281,11 +283,19 @@ fn revision_floor_survives_reopen_including_uncertain_apply_and_epoch_change() {
     };
     let (adapter, _) = MemoryAdapter::new(clock.clone());
     let journal = FileRevisionStore::open(directory.path()).unwrap();
-    drop(Mesh::new(adapter, clock.clone(), journal, config(1, next_scope)).unwrap());
+    drop(
+        Mesh::new(
+            adapter,
+            clock.clone(),
+            || Ok(journal),
+            config(1, next_scope),
+        )
+        .unwrap(),
+    );
     let (adapter, _) = MemoryAdapter::new(clock.clone());
     let journal = FileRevisionStore::open(directory.path()).unwrap();
     assert!(matches!(
-        Mesh::new(adapter, clock, journal, config(1, scope())),
+        Mesh::new(adapter, clock, || Ok(journal), config(1, scope())),
         Err(MeshError::WrongScope)
     ));
 }
@@ -568,7 +578,7 @@ fn rotation_retries_after_failed_install_and_survives_same_boot_restart() {
         max_overlap: seconds(10),
     });
     let store = FileRevisionStore::initialize(directory.path(), scope(), id(1)).unwrap();
-    let mut mesh = Mesh::new(adapter, clock.clone(), store, config(1, scope())).unwrap();
+    let mut mesh = Mesh::new(adapter, clock.clone(), || Ok(store), config(1, scope())).unwrap();
     mesh.apply(plan(1, [old.clone()])).unwrap();
     mesh.set_gate(Some(gate(1, 100))).unwrap();
     clock.set(seconds(5));
@@ -585,7 +595,13 @@ fn rotation_retries_after_failed_install_and_survives_same_boot_restart() {
     // The independently running adapter retains its stamp and old grant.
     assert!(wire.release_overlay(packet(old.identity, 3)));
     let store = FileRevisionStore::open(directory.path()).unwrap();
-    let mut mesh = Mesh::new(wire.reconnect(), clock.clone(), store, config(1, scope())).unwrap();
+    let mut mesh = Mesh::new(
+        wire.reconnect(),
+        clock.clone(),
+        || Ok(store),
+        config(1, scope()),
+    )
+    .unwrap();
     mesh.set_gate(Some(gate(3, 100))).unwrap();
     assert_eq!(wire.snapshot().unwrap().stamp.revision, 3);
     assert!(!wire.release_overlay(packet(old.identity, 3)));
@@ -599,7 +615,7 @@ fn rotation_retries_after_failed_install_and_survives_same_boot_restart() {
     let reboot = Clock(Rc::default(), id(55));
     let (adapter, wire) = MemoryAdapter::new(reboot.clone());
     let store = FileRevisionStore::open(directory.path()).unwrap();
-    let mut mesh = Mesh::new(adapter, reboot, store, config(1, scope())).unwrap();
+    let mut mesh = Mesh::new(adapter, reboot, || Ok(store), config(1, scope())).unwrap();
     mesh.set_gate(Some(gate(5, 100))).unwrap();
     mesh.apply(plan(5, [next.clone()])).unwrap();
     assert!(!wire.release_overlay(packet(old.identity, 5)));
@@ -637,7 +653,7 @@ fn failed_journal_saves_never_allow_forwarding_or_acknowledge() {
             inner: TestStore(RevisionState::empty(scope(), id(1))),
             remaining: failing_save,
         };
-        let mut mesh = Mesh::new(adapter, clock, store, config(1, scope())).unwrap();
+        let mut mesh = Mesh::new(adapter, clock, || Ok(store), config(1, scope())).unwrap();
         let peer = peer(2, address(2));
         mesh.set_gate(Some(gate(1, 100))).unwrap();
         assert!(matches!(
@@ -683,4 +699,66 @@ fn gate_close_and_path_mutation_errors_invalidate_verified_state() {
     mesh.set_gate(Some(gate(2, 100))).unwrap();
     assert!(!wire.release_overlay(packet(peer.identity, 2)));
     assert_eq!(mesh.enforced(), None);
+}
+
+#[test]
+fn startup_fences_live_adapter_before_corrupt_journal_reopen() {
+    let directory = tempdir().unwrap();
+    let clock = Clock::default();
+    let (adapter, wire) = MemoryAdapter::new(clock.clone());
+    let mut mesh = Mesh::new(
+        adapter,
+        clock.clone(),
+        || FileRevisionStore::initialize(directory.path(), scope(), id(1)),
+        config(1, scope()),
+    )
+    .unwrap();
+    let peer = peer(2, address(2));
+    mesh.apply(plan(8, [peer.clone()])).unwrap();
+    mesh.set_gate(Some(gate(8, 100))).unwrap();
+    let packet = packet(peer.identity, 8);
+    drop(mesh);
+    assert!(wire.release_overlay(packet));
+
+    let filename = directory.path().join("mesh-revision");
+    let mut bytes = std::fs::read(&filename).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&filename, bytes).unwrap();
+    assert!(matches!(
+        Mesh::new(
+            wire.reconnect(),
+            clock.clone(),
+            || {
+                assert!(!wire.release_overlay(packet));
+                FileRevisionStore::open(directory.path())
+            },
+            config(1, scope())
+        ),
+        Err(MeshError::Journal(_))
+    ));
+    assert!(!wire.release_overlay(packet));
+
+    let recovered = tempdir().unwrap();
+    let mut mesh = Mesh::new(
+        wire.reconnect(),
+        clock,
+        || FileRevisionStore::initialize_reconciled(recovered.path(), scope(), id(1), 8),
+        config(1, scope()),
+    )
+    .unwrap();
+    assert!(matches!(
+        mesh.apply(plan(8, [peer.clone()])),
+        Err(MeshError::StaleRevision)
+    ));
+    mesh.apply(plan(9, [peer])).unwrap();
+}
+
+#[test]
+fn native_address_projection_rejects_wider_and_invalid_prefixes() {
+    for (address, exact, wide) in [(overlay(2), 32, 24), ("fd00::2".parse().unwrap(), 128, 64)] {
+        assert!(require_host_prefix(address, exact).is_ok());
+        assert!(require_host_prefix(address, wide).is_err());
+        assert!(require_host_prefix(address, exact + 1).is_err());
+    }
 }

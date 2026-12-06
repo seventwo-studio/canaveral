@@ -108,6 +108,18 @@ pub struct Enforcement {
     pub peers: BTreeMap<PublicKey, EnforcedPeer>,
 }
 
+/// Validate before projecting a native prefix to an exact overlay address.
+pub fn require_host_prefix(address: IpAddr, prefix_len: u8) -> io::Result<()> {
+    let expected = if address.is_ipv4() { 32 } else { 128 };
+    if prefix_len != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native overlay entry is not a host prefix",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Peer {
     pub identity: PeerIdentity,
@@ -147,6 +159,7 @@ pub trait Adapter {
     fn configure(&mut self, config: &InterfaceConfig) -> io::Result<()>;
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()>;
     fn install(&mut self, enforcement: &Enforcement) -> io::Result<()>;
+    /// Reject any native allowed prefix other than an IPv4 /32 or IPv6 /128.
     fn read_back(&self) -> io::Result<Option<Enforcement>>;
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>>;
     fn set_path(&mut self, peer: PeerIdentity, path: Option<Path>) -> io::Result<()>;
@@ -191,6 +204,7 @@ pub struct Mesh<A, C, S> {
     local_addresses: BTreeSet<IpAddr>,
     state: RevisionState,
     verified: Option<PeerPlan>,
+    relay_generations: BTreeMap<NodeId, u64>,
     gate: Option<Gate>,
     paths: BTreeMap<NodeId, path::Selection>,
 }
@@ -199,10 +213,11 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
     pub fn new(
         mut adapter: A,
         clock: C,
-        mut store: S,
+        open_store: impl FnOnce() -> io::Result<S>,
         config: InterfaceConfig,
     ) -> Result<Self, MeshError> {
         adapter.set_gate(None).map_err(MeshError::Adapter)?;
+        let mut store = open_store().map_err(MeshError::Journal)?;
         let mut state = store.load().map_err(MeshError::Journal)?;
         state.validate().map_err(MeshError::Journal)?;
         if state.scope.installation != config.scope.installation
@@ -232,6 +247,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             local_addresses: config.overlay_addresses,
             state,
             verified: None,
+            relay_generations: BTreeMap::new(),
             gate: None,
             paths: BTreeMap::new(),
         })
@@ -275,7 +291,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         // Native install clears path selection. Restore only paths whose bindings
         // still validate against the confirmed plan, while the gate is closed.
         let mut retained = BTreeMap::new();
-        if let Some(previous) = previous {
+        if let Some(previous) = &previous {
             for (id, mut selection) in paths {
                 if let Some(peer) = plan.peers.get(&id).filter(|peer| {
                     previous
@@ -294,6 +310,21 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         let gate = gate.filter(|gate| self.clock.now() < gate.deadline);
         self.adapter.set_gate(gate).map_err(MeshError::Adapter)?;
         let stamp = plan.stamp();
+        self.relay_generations = plan
+            .peers
+            .values()
+            .filter(|peer| peer.may_relay)
+            .map(|peer| {
+                let node = peer.identity.node;
+                let generation = previous
+                    .as_ref()
+                    .and_then(|previous| previous.peers.get(&node))
+                    .filter(|old| old.identity == peer.identity && old.may_relay)
+                    .and_then(|_| self.relay_generations.get(&node).copied())
+                    .unwrap_or(stamp.revision);
+                (node, generation)
+            })
+            .collect();
         self.verified = Some(plan);
         self.paths = retained;
         self.gate = gate;
@@ -323,6 +354,16 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
 
     pub fn peer(&self, peer: NodeId) -> Option<&Peer> {
         self.verified.as_ref()?.peers.get(&peer)
+    }
+
+    fn relay_binding(&self, pair: Pair) -> Option<[u64; 2]> {
+        let generation = |identity: PeerIdentity| {
+            self.peer(identity.node)
+                .filter(|peer| peer.identity == identity && peer.may_relay)?;
+            self.relay_generations.get(&identity.node).copied()
+        };
+        let [first, second] = pair.peers();
+        Some([generation(first)?, generation(second)?])
     }
 
     pub fn peer_stats(&self, peer: NodeId) -> Result<Option<PeerStats>, MeshError> {
