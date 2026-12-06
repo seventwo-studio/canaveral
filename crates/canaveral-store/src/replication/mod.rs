@@ -14,9 +14,10 @@ pub(crate) use leader_command::{
 };
 pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
 pub use loss_history::{
-    AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossAdmission, LossCommitEvidence,
-    LossSubject,
+    AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossAdmission, LossApplyEvidence,
+    LossCommitEvidence, LossSubject,
 };
+pub use loss_retention::{LossRetentionHealth, LossRetentionLimits};
 mod membership;
 pub(crate) use control::{
     applied_trust, apply_control_membership, commit_control_intent, node_write_rejection,
@@ -259,6 +260,18 @@ pub trait ConsensusGate: Send + Sync {
         false
     }
 
+    /// Apply a new loss decision with replica-identical evidence inside the
+    /// FULL domain transaction. Return None to use the ordinary domain apply.
+    /// A callback returning None must leave the transaction untouched.
+    fn apply_loss_command(
+        &self,
+        _evidence: &LossApplyEvidence,
+        _command: &Command,
+        _transaction: &mut dyn canaveral_domain::Transaction,
+    ) -> canaveral_domain::StorageResult<Option<Outcome>> {
+        Ok(None)
+    }
+
     /// Resolve an operation using the durable domain record and its immutable
     /// payload. Return a rejection for different bytes under the same ID.
     fn lookup_loss_outcome(
@@ -348,6 +361,7 @@ pub struct ReplicationOptions {
     pub membership_domain_effect: Option<Arc<dyn MembershipDomainEffect>>,
     pub advertised_addresses: Vec<SocketAddr>,
     pub snapshot_limits: SnapshotLimits,
+    pub loss_retention: LossRetentionLimits,
     pub timing_seed: u64,
 }
 
@@ -366,6 +380,7 @@ impl ReplicationOptions {
             membership_domain_effect: None,
             advertised_addresses: Vec::new(),
             snapshot_limits: SnapshotLimits::default(),
+            loss_retention: LossRetentionLimits::default(),
             timing_seed: 0,
         }
     }
@@ -374,7 +389,7 @@ impl ReplicationOptions {
 const WRITE_QUEUE: usize = 64;
 const WRITE_BATCH: usize = 32;
 const LEADER_COMMAND_CAPACITY: usize = 8;
-type QueuedWrite = (Prepared, oneshot::Sender<Outcome>);
+type QueuedWrite = (Prepared, oneshot::Sender<io::Result<Outcome>>);
 type WriteReply = Result<openraft::raft::WriteResult<Types>, openraft::errors::Fatal<Types>>;
 type WriteStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WriteReply> + Send>>;
 
@@ -392,6 +407,11 @@ pub(crate) struct Replication {
     leader_command_slots: Arc<Semaphore>,
     last_contact: StateLock<Instant>,
     contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
+    loss_release_observation: StateLock<loss_retention::Observation>,
+    #[cfg(test)]
+    pause_loss_release: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    manual_loss_release: AtomicBool,
     has_history: AtomicBool,
     #[cfg(test)]
     pause_install: StateLock<Option<tests::Pause>>,
@@ -439,6 +459,12 @@ impl Replication {
         {
             return Err(refused());
         }
+        if options.loss_retention.warning_bytes == 0
+            || options.loss_retention.warning_bytes >= options.loss_retention.max_bytes
+        {
+            return Err(refused());
+        }
+        database.set_loss_retention_limits(options.loss_retention);
         database.set_snapshot_limits(options.snapshot_limits);
         if options.gate.requires_durable_admission() {
             database.set_gate(local, options.gate.clone());
@@ -468,6 +494,11 @@ impl Replication {
             pause_leader_confirmation: StateLock::default(),
             #[cfg(test)]
             pause_loss_append_reply: StateLock::default(),
+            #[cfg(test)]
+            pause_loss_release: StateLock::default(),
+            #[cfg(test)]
+            manual_loss_release: AtomicBool::default(),
+            loss_release_observation: StateLock::default(),
             #[cfg(test)]
             test_progress: StateLock::default(),
             #[cfg(test)]
@@ -811,39 +842,66 @@ impl Replication {
             .ok_or_else(unavailable)?
             .try_send((Prepared::Command(Box::new(command)), reply))
             .map_err(|_| unavailable())?;
-        result.await.map_err(|_| unavailable())
+        result.await.map_err(|_| unavailable())?
     }
 
     async fn write_batches(&self, mut queue: mpsc::Receiver<QueuedWrite>) {
-        use futures_util::StreamExt;
         while let Some(first) = queue.recv().await {
-            self.clock().sleep(Duration::from_millis(1)).await;
             let mut batch = vec![first];
-            while batch.len() < WRITE_BATCH {
-                let Ok(next) = queue.try_recv() else {
-                    break;
-                };
-                batch.push(next);
+            if !self.database.has_loss_prefix_hold() {
+                self.clock().sleep(Duration::from_millis(1)).await;
+                while batch.len() < WRITE_BATCH {
+                    let Ok(next) = queue.try_recv() else {
+                        break;
+                    };
+                    batch.push(next);
+                }
             }
-            let (commands, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
-            let Ok((mut responses, mut first)) = self.submit_batch(commands).await else {
-                continue;
-            };
-            let _ = deadline(self.clock(), RPC_TIMEOUT, async {
-                for reply in replies {
-                    if let Some(Ok(Ok(result))) = match first.take() {
-                        Some(first) => first,
-                        None => responses.next().await,
-                    } {
-                        if let Some(outcome) = result.response {
-                            let _ = reply.send(outcome);
+            let commands = batch.iter().map(|(command, _)| command.clone()).collect();
+            match self.submit_batch(commands).await {
+                Ok(responses) => {
+                    self.send_batch_replies(responses, batch.into_iter().map(|(_, reply)| reply))
+                        .await
+                }
+                Err(error)
+                    if loss_retention::write_error(&error) == StoreError::LossRetentionFull =>
+                {
+                    // A hold can begin while collecting a batch. Split only a
+                    // refused batch so its first command can resolve a slot.
+                    for (command, reply) in batch {
+                        match self.submit_batch(vec![command]).await {
+                            Ok(responses) => self.send_batch_replies(responses, [reply]).await,
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
                         }
                     }
                 }
-                Ok(())
-            })
-            .await;
+                Err(_) => {}
+            }
         }
+    }
+
+    async fn send_batch_replies(
+        &self,
+        (mut responses, mut first): (WriteStream, Option<Option<WriteReply>>),
+        replies: impl IntoIterator<Item = oneshot::Sender<io::Result<Outcome>>>,
+    ) {
+        use futures_util::StreamExt;
+        let _ = deadline(self.clock(), RPC_TIMEOUT, async {
+            for reply in replies {
+                if let Some(Ok(Ok(result))) = match first.take() {
+                    Some(first) => first,
+                    None => responses.next().await,
+                } {
+                    if let Some(outcome) = result.response {
+                        let _ = reply.send(Ok(outcome));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await;
     }
 
     async fn submit_batch(
@@ -1222,7 +1280,15 @@ impl Replication {
                 if !crate::matches_identity(&command, identity) || !bounded_command(&command) {
                     return Err(refused());
                 }
-                Ok(Response::Outcome(self.write_local(command).await?))
+                match self.write_local(command).await {
+                    Ok(outcome) => Ok(Response::Outcome(outcome)),
+                    Err(error)
+                        if loss_retention::write_error(&error) == StoreError::LossRetentionFull =>
+                    {
+                        Ok(Response::Deferred)
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Request::SnapshotBegin {
                 vote,
@@ -1388,11 +1454,12 @@ impl Replication {
                 .await?;
             match response {
                 Response::Outcome(outcome) => Ok(outcome),
+                Response::Deferred => Err(io::Error::other(loss_retention::Full)),
                 _ => Err(invalid()),
             }
         })
         .await
-        .map_err(|_| StoreError::Unavailable)
+        .map_err(|error| loss_retention::write_error(&error))
     }
 
     pub(crate) async fn forward_read(self: &Arc<Self>) -> Result<(), StoreError> {
@@ -1725,7 +1792,7 @@ pub(crate) async fn timeout<T>(
 ) -> Result<T, StoreError> {
     deadline(lane.clock(), RPC_TIMEOUT, future)
         .await
-        .map_err(|_| StoreError::Unavailable)
+        .map_err(|error| loss_retention::write_error(&error))
 }
 
 pub(crate) async fn startup(

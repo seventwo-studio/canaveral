@@ -233,6 +233,28 @@ impl Process {
         value
     }
 
+    async fn edit_receipt(&mut self, sequence: u64) -> Value {
+        // The operation ID is derived from sequence. A transient transport
+        // failure or unsettled election leaves its commit status unknown.
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                self.send(&json!({"action":"edit", "sequence":sequence}))
+                    .await;
+                let reply = next_response(&mut self.output).await;
+                if reply["error"] != "Unavailable" {
+                    assert!(
+                        reply["error"].is_null(),
+                        "seed {SEED}: edit {sequence}: {reply}"
+                    );
+                    return reply;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {SEED}: edit {sequence} never returned a receipt"))
+    }
+
     async fn kill(&mut self) {
         self.child.start_kill().unwrap();
         assert_eq!(
@@ -620,7 +642,7 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
             .ask(json!({"action":"wait","index":promoted["index"]}))
             .await;
     }
-    let initial = first.ask(json!({"action":"edit","sequence":1})).await;
+    let initial = first.edit_receipt(1).await;
     let start = Instant::now();
     let count = if measure { 1000 } else { 6 };
     let writes = first
@@ -646,7 +668,7 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
     victim
         .ask(json!({"action":"parkAppend","before":before_append}))
         .await;
-    let (mid_append, ()) = tokio::join!(first.ask(json!({"action":"edit","sequence":2})), async {
+    let (mid_append, ()) = tokio::join!(first.edit_receipt(2), async {
         victim.await_parked_append().await;
         victim.kill().await;
     },);
@@ -687,12 +709,12 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
     } else {
         (&mut third, &mut second)
     };
-    let replay = leader.ask(json!({"action":"edit","sequence":1})).await;
+    let replay = leader.edit_receipt(1).await;
     assert_eq!(
         initial["outcome"], replay["outcome"],
         "seed {SEED}: TLS receipt"
     );
-    let replay = leader.ask(json!({"action":"edit","sequence":2})).await;
+    let replay = leader.edit_receipt(2).await;
     assert_eq!(
         mid_append["outcome"], replay["outcome"],
         "seed {crash_seed}: killed write receipt"
@@ -763,7 +785,7 @@ async fn tls_trial(measure: bool, crash_seed: u64) {
         "seed {SEED}"
     );
     leader.ask(json!({"action":"promote","voters":fixture.identities.map(|identity| identity.node_id)})).await;
-    let last = leader.ask(json!({"action":"edit","sequence":3})).await;
+    let last = leader.edit_receipt(3).await;
     wiped
         .ask(json!({"action":"wait","index":last["index"]}))
         .await;
@@ -975,6 +997,7 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/8",
         b"canaveral-store/9",
         b"canaveral-store/10",
+        b"canaveral-store/11",
         b"canaveral-store/12",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);

@@ -93,6 +93,7 @@ impl std::ops::DerefMut for SnapshotFile {
 #[derive(Default)]
 pub(crate) struct BuildQueue {
     pending: Mutex<Pending>,
+    last_loss_hold_warning: Mutex<Option<Instant>>,
     consecutive_failures: AtomicU32,
     cancelled: AtomicBool,
     clock: OnceLock<Arc<dyn crate::replication::Clock>>,
@@ -126,6 +127,18 @@ impl BuildQueue {
             || tokio::time::Instant::now().into_std(),
             |clock| clock.now(),
         )
+    }
+
+    fn note_loss_hold(&self) {
+        let now = self.now();
+        let mut last = self
+            .last_loss_hold_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(60)) {
+            eprintln!("Raft snapshot deferred by loss prefix retention");
+            *last = Some(now);
+        }
     }
 
     fn check_cancelled(&self) -> io::Result<()> {
@@ -429,6 +442,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
             if crate::replication::loss_retention::blocks_compaction(&tx, last.index)
                 .map_err(io_error)?
             {
+                queue.note_loss_hold();
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "loss prefix retained",

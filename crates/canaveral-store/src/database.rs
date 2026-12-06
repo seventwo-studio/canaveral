@@ -36,6 +36,7 @@ struct Connections {
     reader: Mutex<Option<Connection>>,
     snapshot_reader: Mutex<Option<Connection>>,
     writer: Mutex<Option<Handle>>,
+    loss_retention_limits: Mutex<crate::replication::LossRetentionLimits>,
     snapshot_limits: Mutex<SnapshotLimits>,
     snapshot_build: snapshot::BuildQueue,
     gate: std::sync::OnceLock<(
@@ -303,6 +304,7 @@ impl Database {
                 reader: Mutex::new(Some(reader)),
                 snapshot_reader: Mutex::new(Some(snapshot_reader)),
                 writer: Mutex::new(Some(handle)),
+                loss_retention_limits: Mutex::default(),
                 snapshot_limits: Mutex::default(),
                 snapshot_build: snapshot::BuildQueue::default(),
                 gate: Default::default(),
@@ -323,6 +325,25 @@ impl Database {
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    pub(crate) fn loss_retention_limits(&self) -> crate::replication::LossRetentionLimits {
+        *self
+            .connections
+            .loss_retention_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_loss_retention_limits(
+        &self,
+        limits: crate::replication::LossRetentionLimits,
+    ) {
+        *self
+            .connections
+            .loss_retention_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
     pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {

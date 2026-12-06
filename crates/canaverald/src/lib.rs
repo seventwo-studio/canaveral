@@ -45,7 +45,7 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Corrupt => ErrorCode::Internal,
-            StoreError::Unavailable => ErrorCode::Unavailable,
+            StoreError::Unavailable | StoreError::LossRetentionFull => ErrorCode::Unavailable,
         }
         .into()
     }

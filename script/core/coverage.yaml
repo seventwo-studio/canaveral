@@ -850,6 +850,28 @@ coverage:
           - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
           - canaveral_store::replication::loss_retention::watermark_refuses_only_fresh_loss_intents
   - capabilities:
+      - feature:loss-retention-byte-budget
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::the_loss_byte_budget_blocks_local_and_forwarded_writes_but_preserves_recovery
+  - capabilities:
+      - feature:loss-release-needs-all-voters-and-exact-span
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::held_loss_slot_survives_compaction_with_or_without_leader_change
+          - canaveral_store::replication::tests::loss_release_requires_a_voters_durable_apply_not_just_its_match
+          - canaveral_store::replication::tests::loss_release_does_not_clear_a_newer_intent
+  - capabilities:
+      - trait:ConsensusGate.apply_loss_command
+      - feature:loss-apply-exact-confirmation-context
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_apply_receives_identical_assigned_evidence_on_every_replica
+          - canaveral_store::replication::tests::loss_operation_replays_through_raft_compaction_and_snapshot_install
+  - capabilities:
       - trait:ConsensusGate.authorize_timed_loss
       - trait:ConsensusGate.validate_loss_target
       - feature:applied-grant-loss-admission
