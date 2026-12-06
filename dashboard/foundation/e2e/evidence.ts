@@ -1,0 +1,185 @@
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { expect } from "@playwright/test";
+import type { BrowserContext, Locator, Page } from "@playwright/test";
+
+const credentialPattern = "cnv_(setup|session|key)_[A-Za-z0-9_-]{43}";
+const hasCredential = (value: string) => new RegExp(credentialPattern).test(value);
+
+export function audit(context: BrowserContext, origin: string, password: string, allowed: (url: URL, status: number) => boolean) {
+  const unexpected: string[] = [];
+  const privateValue = (value: string) => hasCredential(value) || value.includes(password) || value.includes(encodeURIComponent(password));
+  const checkUrl = (raw: string) => {
+    if (privateValue(raw)) unexpected.push("A credential reached a URL.");
+    if (!raw.startsWith(origin + "/") && !raw.startsWith(origin.replace(/^http/, "ws") + "/")) {
+      unexpected.push("A request left the loopback daemon origin.");
+    }
+  };
+  context.on("request", request => checkUrl(request.url()));
+  context.on("requestfailed", request => {
+    const cancellation = request.failure()?.errorText === "net::ERR_ABORTED"
+      && request.method() === "GET" && request.url().startsWith(origin + "/");
+    if (!cancellation) unexpected.push("Unexpected request failure: " + request.failure()?.errorText);
+  });
+  context.on("response", response => {
+    const url = new URL(response.url());
+    if (response.status() >= 400 && !allowed(url, response.status())) {
+      unexpected.push("Unexpected HTTP " + response.status() + " for " + response.request().method() + " " + (privateValue(url.pathname) ? "[redacted]" : url.pathname));
+    }
+  });
+  context.on("page", page => {
+    page.on("websocket", socket => checkUrl(socket.url()));
+    page.on("pageerror", error => unexpected.push("Unexpected page exception: " + error.name));
+    page.on("console", message => {
+      if (privateValue(message.text())) unexpected.push("A credential reached the console.");
+      if (message.type() !== "error") return;
+      const status = Number(message.text().match(/server responded with a status of (\d+)/)?.[1]);
+      const location = message.location().url;
+      if (location && status && allowed(new URL(location), status)) return;
+      unexpected.push("Unexpected browser console error.");
+    });
+  });
+  async function watchStorage(page: Page) {
+    const session = await context.newCDPSession(page);
+    function inspect(storageKey: string, value: string) {
+      if (privateValue(storageKey) || privateValue(value)) unexpected.push("A credential reached browser storage.");
+    }
+    session.on("DOMStorage.domStorageItemAdded", event => inspect(event.key, event.newValue));
+    session.on("DOMStorage.domStorageItemUpdated", event => inspect(event.key, event.newValue));
+    await session.send("DOMStorage.enable");
+  }
+
+  async function check() {
+    for (const page of context.pages()) {
+      if (page.url() === "about:blank") continue;
+      const leaked = await page.evaluate(({ pattern, password }) => {
+        const secret = new RegExp(pattern);
+        return [localStorage, sessionStorage].some(storage => {
+          for (let i = 0; i < storage.length; i++) {
+            const key = storage.key(i)!;
+            const entry = key + (storage.getItem(key) ?? "");
+            if (secret.test(entry) || entry.includes(password)) return true;
+          }
+          return false;
+        });
+      }, { pattern: credentialPattern, password });
+      expect(leaked, "No credential in browser storage").toBe(false);
+    }
+    expect(unexpected).toEqual([]);
+  }
+  return { check, watchStorage };
+}
+
+async function checkFocusOrder(page: Page, scope: Locator, trap: boolean) {
+  const ordered = await scope.evaluateHandle(root => Array.from(root.querySelectorAll<HTMLElement>(
+    "button, input, select, textarea, a[href], summary, [tabindex]",
+  )).filter(element => element.tabIndex >= 0 && !element.matches(":disabled") && element.getClientRects().length > 0
+    && getComputedStyle(element).visibility !== "hidden" && !element.closest('[aria-hidden="true"]')));
+  const previous = await page.evaluateHandle(() => document.activeElement);
+  try {
+    const count = await ordered.evaluate(items => items.length);
+    if (!count) return;
+    await ordered.evaluate(items => items[0]!.focus());
+    for (let index = 1; index < Math.min(count, 4); index++) {
+      await page.keyboard.press("Tab");
+      expect(await ordered.evaluate((items, index) => items[index] === document.activeElement, index),
+        "Keyboard order matches visible controls").toBe(true);
+    }
+    if (trap) {
+      await ordered.evaluate(items => items.at(-1)!.focus());
+      await page.keyboard.press("Tab");
+      expect(await ordered.evaluate(items => document.activeElement === items[0]), "Focus wraps inside the dialog").toBe(true);
+      await page.keyboard.press("Shift+Tab");
+      expect(await ordered.evaluate(items => document.activeElement === items.at(-1)), "Reverse focus wraps inside the dialog").toBe(true);
+    }
+  } finally {
+    await previous.evaluate(element => { if (element instanceof HTMLElement) element.focus(); });
+    await previous.dispose();
+    await ordered.dispose();
+  }
+}
+
+export async function review(page: Page, variant: string, name: string) {
+  const dialog = page.getByRole("dialog");
+  if (await dialog.count()) {
+    await expect(dialog).toHaveAccessibleName(/\S/);
+    await checkFocusOrder(page, dialog, true);
+  } else {
+    await expect(page.getByRole("main")).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(/\S/);
+    await checkFocusOrder(page, page.locator("body"), false);
+  }
+  const orphanedControls = await page.evaluate(() => Array.from(document.querySelectorAll("input, select, textarea"))
+    .filter((node): node is HTMLInputElement => node instanceof HTMLElement && node.getClientRects().length > 0
+      && !node.closest('[aria-hidden="true"]'))
+    .filter(node => !node.getAttribute("aria-label") && !node.getAttribute("aria-labelledby") && !node.labels?.length)
+    .length);
+  expect(orphanedControls, "Visible fields have accessible labels").toBe(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+  const output = process.env.CANAVERAL_SHOTS_DIR;
+  if (output) {
+    const directory = join(output, variant);
+    await mkdir(directory, { recursive: true });
+    await page.screenshot({
+      path: join(directory, name + ".png"), fullPage: true, animations: "disabled", caret: "hide",
+      mask: [page.locator('input[type="password"], [role="dialog"] code')], maskColor: "#4b5563",
+    });
+  }
+}
+
+const headerNames = ["content-type", "content-encoding", "cache-control", "etag", "last-modified",
+  "content-security-policy", "x-content-type-options", "referrer-policy", "x-frame-options"];
+
+export async function firstLoad(page: Page, origin: string, variant: string) {
+  const wire = await page.context().newCDPSession(page);
+  await wire.send("Network.enable");
+  let httpResponseBytes = 0;
+  wire.on("Network.loadingFinished", event => { httpResponseBytes += event.encodedDataLength; });
+  const resources: { path: string; headers: Record<string, string> }[] = [];
+  page.on("response", response => {
+    const { pathname } = new URL(response.url());
+    if (pathname === "/" || pathname.startsWith("/assets/") || pathname === "/appearance.js") {
+      const headers = response.headers();
+      resources.push({ path: pathname, headers: Object.fromEntries(headerNames.flatMap(name =>
+        headers[name] == null ? [] : [[name, headers[name]!]],
+      )) });
+    }
+  });
+  await page.goto(origin);
+  await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+  const measured = await page.evaluate(async () => {
+    const interactiveMs = Math.round(performance.now());
+    await document.fonts.ready;
+    if (!performance.getEntriesByName(location.origin + "/favicon.svg").length) {
+      await new Promise<void>(resolve => setTimeout(resolve, 50));
+    }
+    const entries = [
+      ...performance.getEntriesByType("navigation"), ...performance.getEntriesByType("resource"),
+    ] as PerformanceResourceTiming[];
+    return {
+      interactiveMs,
+      entries: entries.map(entry => ({
+        path: /cnv_(setup|session|key)_[A-Za-z0-9_-]{43}/.test(entry.name) ? "[redacted]" : new URL(entry.name).pathname,
+        transfer: entry.transferSize, encoded: entry.encodedBodySize, decoded: entry.decodedBodySize,
+      })),
+    };
+  });
+  await wire.detach();
+  const script = resources.find(asset => /^\/assets\/.*\.js$/.test(asset.path));
+  let conditionalStatus: number | undefined;
+  const etag = script?.headers.etag;
+  const lastModified = script?.headers["last-modified"];
+  if (script && (etag || lastModified)) {
+    const headers: Record<string, string> = etag ? { "If-None-Match": etag } : { "If-Modified-Since": lastModified! };
+    const conditional = await page.request.get(origin + script.path, { headers });
+    conditionalStatus = conditional.status();
+    await conditional.dispose();
+  }
+  const totals = measured.entries.reduce((size, entry) => ({
+    transfer: size.transfer + entry.transfer,
+    encoded: size.encoded + entry.encoded,
+    decoded: size.decoded + entry.decoded,
+  }), { transfer: 0, encoded: 0, decoded: 0 });
+  console.log("CANAVERAL_MEASUREMENT " + JSON.stringify({ variant, interactiveMs: measured.interactiveMs,
+    httpResponseBytes, totals, entries: measured.entries, conditionalStatus, headers: resources }));
+}
