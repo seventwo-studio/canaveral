@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
 
-test('workload driver methods and reconciliation states are derived from Rust', () => {
-  const { trait, state } = workloadCapabilities();
-  assert.deepEqual(trait, ['observe', 'create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
+  const { trait, state, limit } = workloadCapabilities();
+  assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
   assert.ok(state.includes('OperationStatus.Indeterminate'));
   assert.ok(state.includes('ReconcileStep.Held'));
   assert.ok(state.includes('VolumeOperation.ResolveDetach'));
   assert.ok(state.includes('VolumeEvent.DetachUnknown'));
   assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
+  assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
+  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
 });
 
 function fixture() {

@@ -1583,6 +1583,10 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             };
             for (offset, update) in [
                 PermanentRunUpdate::Track { retiring: false },
+                PermanentRunUpdate::MarkDispatched {
+                    operation_id: Uuid::from_u128(211),
+                    unstarted: false,
+                },
                 PermanentRunUpdate::Observe(PermanentObservation {
                     sequence: 1,
                     exits: 1,
@@ -1590,6 +1594,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     state: PermanentObservationState::Exited {
                         container: None,
                         failed: true,
+                        pending_hold: None,
                     },
                     uncertain_if_live: false,
                 }),
@@ -1709,6 +1714,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                                     sample.sequence == 2
                                         && sample.state == PermanentObservationState::Absent
                                 }) && run.exit.is_some_and(|exit| exit.count == 1 && exit.restart)
+                                    && run.first_dispatch == Some(Uuid::from_u128(211))
                             }) =>
                     {
                         present.insert("accepted-sample-and-exit");

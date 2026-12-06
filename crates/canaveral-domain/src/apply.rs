@@ -227,6 +227,18 @@ pub trait Reader {
         limit: usize,
     ) -> StorageResult<Vec<(Object, Record)>>;
 
+    /// First index key after the cursor, without decoding its payload.
+    fn next_object_id(
+        &self,
+        collection: Collection,
+        after: Option<Uuid>,
+    ) -> StorageResult<Option<Uuid>> {
+        Ok(self
+            .objects(collection, after, 1)?
+            .first()
+            .map(|(object, _)| object.id))
+    }
+
     /// Exclusive retention floor and latest committed position. Empty is (0,0).
     fn change_bounds(&self) -> StorageResult<(Cursor, Cursor)>;
 
@@ -1235,6 +1247,19 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 },
                 _ => return Err(StoreError::Corrupt.into()),
             }
+        }
+        QueryKind::PermanentScanAfter { after, runs } => {
+            let collection = if runs {
+                let Identity::Node(node) = identity else {
+                    return Err(ErrorCode::Unauthenticated.into());
+                };
+                mutation::current_node(reader, node)?;
+                Collection::PermanentRuns { node }
+            } else {
+                scheduler_control(reader, identity)?;
+                Collection::PermanentReconcile
+            };
+            View::PermanentScanAfter(reader.next_object_id(collection, after)?)
         }
         QueryKind::PermanentExecution { object, replica } => View::PermanentExecution(Box::new(
             permanent::execution(reader, identity, object, replica)?,

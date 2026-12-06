@@ -2964,6 +2964,7 @@ async fn permanent_format_refuses_all_predecessor_layouts_before_replay() {
         (16, 13, true),
         (17, 13, true),
         (17, 14, true),
+        (18, 14, true),
         (18, 15, true),
         (19, 15, true),
         (15, 11, true),

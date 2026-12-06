@@ -542,7 +542,10 @@ fn accept_observation(
     }
     let live = current && !run.retiring;
     if live {
-        if let Exited { container, failed } = sample.state {
+        if let Exited {
+            container, failed, ..
+        } = sample.state
+        {
             let policy = match (&value.spec.workload, container) {
                 (PermanentConfig::Vm(_), None) => RestartPolicy::Always,
                 (PermanentConfig::Service(service), Some(index)) => {
@@ -649,12 +652,30 @@ fn accept_observation(
         }
         | Indeterminate { .. } => None,
     };
-    if resolution.is_some() {
-        run.hold = None;
+    if let Exited {
+        pending_hold: Some(reason),
+        ..
+    } = sample.state
+    {
+        run.hold = Some(reason);
+        run.resolution = None;
+    } else {
+        if resolution.is_some() {
+            run.hold = None;
+        }
+        run.resolution = resolution;
     }
-    run.resolution = resolution;
     run.sample = Some(sample);
     Ok(changed)
+}
+
+fn unobserved(run: &PermanentRun, resource: &PermanentResource) -> bool {
+    run.first_dispatch.is_none()
+        && run.sample.is_none()
+        && !resource
+            .observed
+            .iter()
+            .any(|report| report.permit_id == run.work.permit.id)
 }
 
 fn update_run(
@@ -680,6 +701,7 @@ fn update_run(
     let mut run = before.unwrap_or(PermanentRun {
         work,
         retiring: false,
+        first_dispatch: None,
         hold: None,
         resolution: None,
         sample: None,
@@ -697,6 +719,28 @@ fn update_run(
                 run.retiring = true;
                 run.resolution = None;
             }
+            Some(run)
+        }
+        PermanentRunUpdate::MarkDispatched {
+            operation_id,
+            unstarted,
+        } => {
+            if run.hold.is_some() || operation_id.is_nil() {
+                return Err(ErrorCode::PermanentReportStale.into());
+            }
+            if unstarted
+                && (!unobserved(&run, value)
+                    || !execution(
+                        reader,
+                        Identity::Node(work.node()),
+                        work.object,
+                        work.replica,
+                    )?
+                    .runnable)
+            {
+                return Err(ErrorCode::PermanentReportStale.into());
+            }
+            run.first_dispatch.get_or_insert(operation_id);
             Some(run)
         }
         PermanentRunUpdate::Hold(reason) => {
@@ -717,11 +761,34 @@ fn update_run(
             Some(run)
         }
         PermanentRunUpdate::Cleaned => {
+            let unstarted = unobserved(&run, value);
             if !run.retiring
                 || run.hold.is_some()
-                || run.resolution != Some(PermanentResolution::Absent)
+                || (!unstarted && run.resolution != Some(PermanentResolution::Absent))
             {
                 return Err(ErrorCode::PermanentBusy.into());
+            }
+            if unstarted && report_permit(reader, work.object, work.replica)? == Some(work.permit) {
+                let report = ReplicaReport {
+                    permit_id: work.permit.id,
+                    replica: work.replica,
+                    generation: work.generation(),
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: ReplicaState::Stopped,
+                    stop_evidence: Some(StopEvidence::AbsenceConfirmed),
+                };
+                validate_report(
+                    reader,
+                    work.object,
+                    value,
+                    work.node(),
+                    work.permit,
+                    &report,
+                )?;
+                project_report(value, report);
+                report_changed = true;
             }
             storage::mark_stopped(plan, reader, work)?;
             plan.put(run_key(work), Record::Pruned);
@@ -736,11 +803,12 @@ fn update_run(
     } else {
         runs.remove(&work.permit.id);
     }
-    let hold_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold);
-    if hold_changed {
+    let condition_changed = before.and_then(|run| run.hold) != after.and_then(|run| run.hold)
+        || before.is_some_and(missing_exit_evidence) != after.is_some_and(missing_exit_evidence);
+    if condition_changed {
         value
             .conditions
-            .retain(|condition| !is_hold_condition(condition));
+            .retain(|condition| !is_run_condition(condition));
         value.conditions.extend(runs.values().filter_map(|run| {
             let hold = run.hold?;
             Some(PermanentCondition {
@@ -753,6 +821,19 @@ fn update_run(
                 choices: vec!["observe_again".into(), "clear_hold".into()],
             })
         }));
+        value.conditions.extend(
+            runs.values()
+                .filter(|run| missing_exit_evidence(**run))
+                .map(|run| PermanentCondition {
+                    kind: PermanentConditionType::HostUncertain,
+                    reason: "exit_evidence_missing".into(),
+                    message: Some(format!(
+                        "Replica {}, permit {} is absent without matching exit evidence",
+                        run.work.replica, run.work.permit.id
+                    )),
+                    choices: vec!["observe_again".into(), "delete_workload".into()],
+                }),
+        );
     }
     plan.put(
         key,
@@ -762,7 +843,16 @@ fn update_run(
             Record::PermanentRuns(runs.into_values().collect())
         },
     );
-    Ok(hold_changed || report_changed)
+    Ok(condition_changed || report_changed)
+}
+
+fn missing_exit_evidence(run: PermanentRun) -> bool {
+    !run.retiring
+        && run.sample.is_some_and(|sample| {
+            sample.state == PermanentObservationState::Absent
+                && sample.uncertain_if_live
+                && run.exit.is_none_or(|exit| exit.count != sample.exits)
+        })
 }
 
 pub(super) fn execution(
@@ -903,16 +993,17 @@ pub(super) fn refresh_volumes(
     Ok(plan)
 }
 
-fn is_hold_condition(condition: &PermanentCondition) -> bool {
-    [
-        PermanentHold::Create,
-        PermanentHold::Start,
-        PermanentHold::Stop,
-        PermanentHold::Destroy,
-        PermanentHold::Observe,
-    ]
-    .iter()
-    .any(|hold| condition.reason == hold.reason())
+fn is_run_condition(condition: &PermanentCondition) -> bool {
+    condition.reason == "exit_evidence_missing"
+        || [
+            PermanentHold::Create,
+            PermanentHold::Start,
+            PermanentHold::Stop,
+            PermanentHold::Destroy,
+            PermanentHold::Observe,
+        ]
+        .iter()
+        .any(|hold| condition.reason == hold.reason())
 }
 
 fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
@@ -922,7 +1013,7 @@ fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Dec
         value
             .conditions
             .into_iter()
-            .filter(|condition| is_hold_condition(condition) || is_volume_condition(condition)),
+            .filter(|condition| is_run_condition(condition) || is_volume_condition(condition)),
     );
     value.conditions = projected;
     let list_key = RecordKey::Subject(Subject::Object(obj(

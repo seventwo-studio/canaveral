@@ -75,8 +75,18 @@ impl Fake {
 
     fn perform(&self, operation: DriverOperation) -> Result<(), DriverFault> {
         let mut engines = self.0.lock().unwrap();
-        let Some(engine) = engines.get_mut(&operation.execution.permit.id) else {
-            return Err(DriverFault);
+        let entry = engines.entry(operation.execution.permit.id);
+        let engine = match entry {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry)
+                if operation.step == DriverStep::Create =>
+            {
+                entry.insert(Engine {
+                    work: Some(operation.execution),
+                    ..Engine::default()
+                })
+            }
+            _ => return Err(DriverFault),
         };
         if engine.work != Some(operation.execution) {
             return Err(DriverFault);
@@ -84,6 +94,9 @@ impl Fake {
         if engine.sealed.contains(&operation.id) {
             engine.refused_sealed.push(operation.id);
             return Err(DriverFault);
+        }
+        if operation.step == DriverStep::Create && engine.calls.contains(&operation) {
+            return Ok(());
         }
         assert!(
             !engine.calls.contains(&operation),
@@ -137,6 +150,28 @@ impl Fake {
         } else {
             Ok(())
         }
+    }
+
+    fn seal(&self, operation: DriverOperation) -> Result<(), DriverFault> {
+        if operation.step != DriverStep::Create {
+            return Err(DriverFault);
+        }
+        let mut engines = self.0.lock().unwrap();
+        let engine = engines
+            .entry(operation.execution.permit.id)
+            .or_insert_with(|| Engine {
+                work: Some(operation.execution),
+                ..Engine::default()
+            });
+        if engine.work != Some(operation.execution)
+            || engine.state != DriverState::Absent
+            || engine.unknown.is_some()
+            || engine.calls.contains(&operation)
+        {
+            return Err(DriverFault);
+        }
+        engine.sealed.insert(operation.id);
+        Ok(())
     }
 
     async fn operation(&self, operation: DriverOperation) -> Result<(), DriverFault> {
@@ -230,6 +265,10 @@ impl WorkloadDriver for Fake {
         _: &PermanentSpec,
     ) -> Result<(), DriverFault> {
         self.operation(operation).await
+    }
+
+    async fn seal_create(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.seal(operation)
     }
 
     async fn start(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
@@ -485,7 +524,6 @@ impl ReconcileFixture {
                     replica: 0,
                     permit,
                 };
-                self.fake.change(work, |_| {});
                 return work;
             }
             let step = controller.step(&self.store).await.unwrap();
@@ -499,34 +537,7 @@ impl ReconcileFixture {
 
     async fn passes(&self, controller: &mut Reconciler<Fake>, count: usize) {
         for _ in 0..count {
-            self.register_permits().await;
             controller.step(&self.store).await.unwrap();
-        }
-    }
-
-    async fn register_permits(&self) {
-        let Some(first) = self.view().await else {
-            return;
-        };
-        for replica in 0..first.resource.spec.replica_count() {
-            if let Ok(View::PermanentExecution(view)) = self
-                .read(QueryKind::PermanentExecution {
-                    object: self.object,
-                    replica,
-                })
-                .await
-            {
-                if let Some(permit) = view.permit {
-                    self.fake.change(
-                        Execution {
-                            object: self.object,
-                            replica,
-                            permit,
-                        },
-                        |_| {},
-                    );
-                }
-            }
         }
     }
 
@@ -623,7 +634,7 @@ async fn local_reconciliation_holds_each_uncertain_effect_until_cleared() {
             engine.fault = Some((step, Fault::Indeterminate))
         });
         f.passes(&mut controller, 10).await;
-        let pending = controller.hold(grant).unwrap().unwrap();
+        let pending = controller.hold(&f.store, grant).await.unwrap().unwrap();
         assert_eq!(pending.step, step);
         assert!(f.view().await.is_some());
         assert_eq!(
@@ -634,9 +645,12 @@ async fn local_reconciliation_holds_each_uncertain_effect_until_cleared() {
             Ok(View::AssignmentNode(Some(f.node)))
         );
         let mut restarted = f.reconciler();
-        assert_eq!(restarted.hold(grant).unwrap(), Some(pending));
+        assert_eq!(
+            restarted.hold(&f.store, grant).await.unwrap(),
+            Some(pending)
+        );
         f.fake.change(grant, |engine| engine.unknown = None);
-        assert!(restarted.clear_hold(pending).unwrap());
+        assert!(restarted.clear_hold(&f.store, pending).await.unwrap());
         f.passes(&mut restarted, 16).await;
         if matches!(step, DriverStep::Create | DriverStep::Start) {
             assert_eq!(
@@ -1058,6 +1072,15 @@ impl ProcessDriver {
 
     async fn operation(&self, operation: DriverOperation) -> Result<(), DriverFault> {
         if self.checkpoint == format!("before_{:?}", operation.step) {
+            if operation.step == DriverStep::Create {
+                // The engine received and refused this exact invocation.
+                // Persist that fact before parking at the crash boundary.
+                let fake = self.load(operation.execution);
+                fake.change(operation.execution, |engine| {
+                    engine.sealed.insert(operation.id);
+                });
+                self.persist(operation.execution, &fake);
+            }
             child_checkpoint().await;
         }
         let fake = self.load(operation.execution);
@@ -1071,11 +1094,22 @@ impl ProcessDriver {
 }
 
 impl WorkloadDriver for ProcessDriver {
+    async fn seal_create(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        let fake = self.load(operation.execution);
+        let result = fake.seal(operation);
+        self.persist(operation.execution, &fake);
+        result
+    }
+
     async fn observe(
         &mut self,
         execution: Execution,
         pending: Option<DriverOperation>,
     ) -> Result<DriverObservation, DriverFault> {
+        if self.checkpoint == "dispatch_marked_after_error" {
+            self.checkpoint.clear();
+            return Err(DriverFault);
+        }
         let mut fake = self.load(execution);
         let result = fake.observe(execution, pending).await;
         if self.file.exists() {
@@ -1145,7 +1179,6 @@ async fn inspect_execution(
 struct ChildStore<'a> {
     store: &'a canaveral_store::SqliteStore,
     checkpoint: &'a str,
-    engine_file: PathBuf,
 }
 
 impl Store for ChildStore<'_> {
@@ -1167,12 +1200,29 @@ impl Store for ChildStore<'_> {
         ) {
             child_checkpoint().await;
         }
-        let new_grant = match body.mutation {
-            Mutation::PermitPermanentReport {
-                object, replica, ..
-            } => Some((object, replica)),
-            _ => None,
-        };
+        let dispatch_marked = matches!(
+            body.mutation,
+            Mutation::UpdatePermanentRun {
+                update: PermanentRunUpdate::MarkDispatched {
+                    unstarted: true,
+                    ..
+                },
+                ..
+            }
+        );
+        if self.checkpoint == "dispatch_journalled" && dispatch_marked {
+            child_checkpoint().await;
+        }
+        let hold_committed = matches!(
+            body.mutation,
+            Mutation::UpdatePermanentRun {
+                update: PermanentRunUpdate::Observe(PermanentObservation {
+                    state: PermanentObservationState::Indeterminate { .. },
+                    ..
+                }),
+                ..
+            }
+        );
         let observed_exit = matches!(
             body.mutation,
             Mutation::UpdatePermanentRun {
@@ -1184,18 +1234,14 @@ impl Store for ChildStore<'_> {
             }
         );
         let result = self.store.propose(command).await?;
-        if let (Some((object, replica)), Outcome::V1(Applied::PermanentPermit(permit))) =
-            (new_grant, &result)
+        if (matches!(
+            self.checkpoint,
+            "dispatch_marked" | "dispatch_marked_after_error"
+        ) && dispatch_marked
+            || self.checkpoint == "hold_committed" && hold_committed)
+            && !matches!(result, Outcome::V1(Applied::Rejected(_)))
         {
-            change_process_engine(&self.engine_file, permit.id, |engine| {
-                let work = Execution {
-                    object,
-                    replica,
-                    permit: *permit,
-                };
-                assert!(engine.work.is_none() || engine.work == Some(work));
-                engine.work = Some(work);
-            });
+            child_checkpoint().await;
         }
         if self.checkpoint == "exit_timestamp"
             && observed_exit
@@ -1252,10 +1298,23 @@ async fn reconcile_process_child() {
     let injected = ChildStore {
         store: &store,
         checkpoint: &checkpoint,
-        engine_file: directory.join("engine.json"),
     };
     for _ in 0..128 {
         let view = inspect_execution(&store, node, object).await;
+        if checkpoint == "operator_cleared" {
+            let view = view.as_ref().unwrap();
+            let work = view.runs[0].work;
+            let pending = reconciler
+                .hold(&store, work)
+                .await
+                .unwrap()
+                .expect("committed pending hold");
+            assert!(reconciler.clear_hold(&store, pending).await.unwrap());
+            let view = inspect_execution(&store, node, object).await.unwrap();
+            assert_eq!(view.runs[0].resolution, Some(PermanentResolution::Operator));
+            assert!(view.runs[0].hold.is_none());
+            child_checkpoint().await;
+        }
         let reached = match (checkpoint.as_str(), &view) {
             ("desired", Ok(view)) => view.reservation.is_none(),
             ("assign", Ok(view)) => view.reservation.is_some(),
@@ -1398,7 +1457,8 @@ async fn durable_reconciliation_survives_sigkill_across_commit_dispatch_and_repo
         engine.fault = Some((DriverStep::Start, Fault::Indeterminate))
     });
     kill_at(root, "hold_saved").await;
-    kill_at(root, "held").await;
+    kill_at(root, "hold_committed").await;
+    kill_at(root, "operator_cleared").await;
     change_process_engine(&engine_file, 1, |engine| engine.unknown = None);
     kill_at(root, "after_Start").await;
     kill_at(root, "ready").await;
@@ -2156,7 +2216,7 @@ async fn transient_observation_failure_recovers_without_operator() {
         engine.observe_failures = 1;
     });
     f.passes(&mut controller, 16).await;
-    assert_eq!(controller.hold(grant).unwrap(), None);
+    assert_eq!(controller.hold(&f.store, grant).await.unwrap(), None);
     assert_eq!(
         f.view().await.unwrap().resource.observed[0].state,
         ReplicaState::Ready
@@ -2525,6 +2585,7 @@ impl Store for WideStore {
                         permit,
                     },
                     retiring: false,
+                    first_dispatch: Some(id(123)),
                     hold: None,
                     resolution: None,
                     sample: None,
@@ -2555,6 +2616,10 @@ impl Store for WideStore {
 struct WideDriver(Arc<WideEngine>);
 
 impl WorkloadDriver for WideDriver {
+    async fn seal_create(&mut self, _: DriverOperation) -> Result<(), DriverFault> {
+        panic!("scan unexpectedly sealed create")
+    }
+
     async fn observe(
         &mut self,
         work: Execution,
@@ -2659,6 +2724,10 @@ impl AuditedDriver {
 }
 
 impl WorkloadDriver for AuditedDriver {
+    async fn seal_create(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.fake.seal_create(operation).await
+    }
+
     async fn observe(
         &mut self,
         work: Execution,
@@ -3141,16 +3210,36 @@ async fn driver_fixtures_refuse_unseen_permits_and_sealed_ids() {
         failures.push("process accepted sealed ID");
     }
     assert!(failures.is_empty(), "{failures:?}");
+    let fresh = DriverOperation {
+        execution: unseen,
+        id: id(5001),
+        ..operation
+    };
+    fake.create(fresh, &spec).await.unwrap();
+    fake.create(fresh, &spec).await.unwrap();
+    fake.change(unseen, |engine| assert_eq!(engine.calls, [fresh]));
+    process.create(fresh, &spec).await.unwrap();
+    let mut restarted = ProcessDriver {
+        file: process.file,
+        checkpoint: String::new(),
+    };
+    restarted.create(fresh, &spec).await.unwrap();
+    let engines: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(restarted.file).unwrap()).unwrap();
+    assert_eq!(engines[&unseen.permit.id].calls, [fresh]);
 }
 
 struct ReplicaScan {
     template: PermanentExecution,
     count: u16,
     all_error: std::sync::atomic::AtomicBool,
+    report_progress: std::sync::atomic::AtomicBool,
     read_attempts: std::sync::atomic::AtomicUsize,
     first_pass_reads: std::sync::atomic::AtomicUsize,
     page_reads: std::sync::atomic::AtomicUsize,
     accepted: Mutex<BTreeSet<(Uuid, u16)>>,
+    last_slot: Mutex<Option<(Uuid, u16)>>,
+    next_after_probe: Mutex<Option<Option<(Uuid, u16)>>>,
 }
 
 impl Store for ReplicaScan {
@@ -3170,7 +3259,17 @@ impl Store for ReplicaScan {
                 .lock()
                 .unwrap()
                 .insert((work.object.id, work.replica));
-            Ok(Applied::Empty.into())
+            if self
+                .report_progress
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Ok(Applied::Resource(Resource::Permanent(Box::new(
+                    self.template.resource.clone(),
+                )))
+                .into())
+            } else {
+                Ok(Applied::Empty.into())
+            }
         }
     }
 
@@ -3213,6 +3312,13 @@ impl Store for ReplicaScan {
             }
             QueryKind::PermanentExecution { object, replica } => {
                 self.read_attempts.fetch_add(1, Ordering::Relaxed);
+                let slot = (object.id, replica);
+                *self.last_slot.lock().unwrap() = Some(slot);
+                let mut probe = self.next_after_probe.lock().unwrap();
+                if *probe == Some(None) {
+                    *probe = Some(Some(slot));
+                }
+                drop(probe);
                 if self.all_error.load(Ordering::Relaxed) {
                     return Ok(Err(ErrorCode::PermanentReportStale));
                 }
@@ -3233,6 +3339,7 @@ impl Store for ReplicaScan {
                         permit,
                     },
                     retiring: false,
+                    first_dispatch: Some(id(123)),
                     hold: None,
                     resolution: None,
                     exit: None,
@@ -3269,10 +3376,13 @@ async fn bad_replica_does_not_hide_healthy_siblings() {
         template,
         count: 3,
         all_error: false.into(),
+        report_progress: false.into(),
         read_attempts: 0.into(),
         first_pass_reads: 0.into(),
         page_reads: 0.into(),
         accepted: Default::default(),
+        last_slot: Default::default(),
+        next_after_probe: Default::default(),
     };
     let mut controller = Reconciler::new(
         f.node,
@@ -3401,10 +3511,13 @@ async fn all_error_scan_waits_for_ticks_and_recovers() {
         template,
         count: 1_056,
         all_error: true.into(),
+        report_progress: false.into(),
         read_attempts: 0.into(),
         first_pass_reads: 0.into(),
         page_reads: 0.into(),
         accepted: Default::default(),
+        last_slot: Default::default(),
+        next_after_probe: Default::default(),
     };
     let slots = usize::from(scan.count) * 2;
     let signal = canaverald::ChangeSignal::default();
@@ -3454,6 +3567,33 @@ async fn all_error_scan_waits_for_ticks_and_recovers() {
         }
         assert_eq!(scan.accepted.lock().unwrap().len(), slots - 1);
         assert_eq!(scan.read_attempts.load(Ordering::Relaxed), slots * 2);
+
+        // Continuous progress would run more passes without an explicit
+        // wake budget. Leave the scan partway through a pass and resume.
+        scan.report_progress.store(true, Ordering::Relaxed);
+        signal.notify();
+        for _ in 0..128 {
+            tokio::task::yield_now().await;
+        }
+        let limit = canaverald::reconcile::MAX_RECONCILE_STEPS_PER_WAKE;
+        let visits = scan.read_attempts.load(Ordering::Relaxed) - slots * 2;
+        assert!(
+            visits > slots && visits <= limit,
+            "{visits} execution reads"
+        );
+        let (last, replica) = scan.last_slot.lock().unwrap().unwrap();
+        assert_ne!((last, replica), (id(u128::from(scan.count)), 1));
+        *scan.next_after_probe.lock().unwrap() = Some(None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..128 {
+            tokio::task::yield_now().await;
+        }
+        let next = if replica == 0 {
+            (last, 1)
+        } else {
+            (id(last.as_u128() + 1), 0)
+        };
+        assert_eq!(*scan.next_after_probe.lock().unwrap(), Some(Some(next)));
     };
     tokio::select! {
         () = check => {},
@@ -3487,6 +3627,13 @@ async fn confirmed_service_absence_honours_the_exited_containers_policy() {
         let mut controller = f.reconciler();
         let old = f.grant(&mut controller).await;
         f.passes(&mut controller, 16).await;
+        f.fake
+            .change(old, |engine| engine.state = DriverState::Indeterminate);
+        f.passes(&mut controller, 8).await;
+        assert_eq!(
+            f.view().await.unwrap().runs[0].hold,
+            Some(PermanentHold::Observe)
+        );
         f.fake.change(old, |engine| {
             engine.state = DriverState::Exited {
                 container: Some(name),
@@ -3494,8 +3641,10 @@ async fn confirmed_service_absence_honours_the_exited_containers_policy() {
             };
             engine.exits = 1;
         });
+        controller = f.reconciler();
         f.passes(&mut controller, 8).await;
         let before = f.view().await.unwrap();
+        assert_eq!(before.runs[0].hold, Some(PermanentHold::Observe));
         let exit = before.runs[0].exit.unwrap();
         f.fake
             .change(old, |engine| engine.state = DriverState::Absent);
@@ -3670,6 +3819,359 @@ async fn absent_restart_survives_kills_before_and_after_each_effect() {
     }
     assert_eq!(engines[&1].state, DriverState::Absent);
     assert_eq!(engines[&2].state, DriverState::Running { ready: true });
+}
+
+#[tokio::test]
+async fn fresh_permit_can_create_without_an_engine_record() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let work = f.grant(&mut f.reconciler()).await;
+    assert!(f.fake.0.lock().unwrap().is_empty());
+    let mut controller = f.reconciler();
+    for _ in 0..16 {
+        controller.step(&f.store).await.unwrap();
+    }
+    let view = f.view().await.unwrap();
+    assert_eq!(view.resource.observed[0].state, ReplicaState::Ready);
+    f.fake
+        .change(work, |engine| assert_eq!(engine.calls.len(), 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn committed_observation_hold_can_be_cleared_without_local_flag() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    commit(
+        &f.store,
+        Actor::Node(f.node),
+        Mutation::UpdatePermanentRun {
+            work,
+            update: PermanentRunUpdate::Track { retiring: false },
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        Actor::Node(f.node),
+        Mutation::UpdatePermanentRun {
+            work,
+            update: PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 1,
+                exits: 0,
+                restarts: 0,
+                state: PermanentObservationState::Indeterminate {
+                    reason: PermanentHold::Observe,
+                },
+                uncertain_if_live: false,
+            }),
+        },
+        None,
+    )
+    .await;
+    assert!(controller.clear_observation(&f.store, work).await.unwrap());
+    assert_eq!(
+        f.view().await.unwrap().runs[0].resolution,
+        Some(PermanentResolution::Operator)
+    );
+}
+
+#[tokio::test]
+async fn kill_after_dispatch_marker_holds_the_original_create() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let store = canaveral_store::SqliteStore::create(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    std::fs::write(root.join("engine.json"), b"{}").unwrap();
+    let (_, owner, object) = seed_local(&store, id(100), id(101), true, 100).await;
+    commit(
+        &store,
+        owner,
+        Mutation::CreatePermanent {
+            object,
+            spec: Box::new(permanent_spec(PermanentKind::Vm)),
+            manager: PermanentManager::Direct,
+        },
+        None,
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "permit").await;
+    kill_at(root, "dispatch_journalled").await;
+    assert_eq!(std::fs::read(root.join("engine.json")).unwrap(), b"{}");
+
+    // Reopening first commits the journalled operation, then dies before it
+    // calls an engine that has never heard of this execution. A transient
+    // observer failure before this commit carries no dispatch evidence.
+    kill_at(root, "dispatch_marked_after_error").await;
+    assert_eq!(std::fs::read(root.join("engine.json")).unwrap(), b"{}");
+    let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    let node = NodeActor {
+        node_id: id(101),
+        incarnation: 1,
+    };
+    let run = inspect_execution(&store, node, object).await.unwrap().runs[0];
+    let create = DriverOperation {
+        execution: run.work,
+        step: DriverStep::Create,
+        id: run.first_dispatch.unwrap(),
+        restart_container: None,
+    };
+    commit(
+        &store,
+        Actor::Node(node),
+        Mutation::UpdatePermanentRun {
+            work: run.work,
+            update: PermanentRunUpdate::Hold(PermanentHold::Create),
+        },
+        None,
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "operator_cleared").await;
+    kill_at(root, "ready").await;
+    let driver = ProcessDriver {
+        file: root.join("engine.json"),
+        checkpoint: String::new(),
+    };
+    assert!(driver.operation(create).await.is_ok());
+    let engines: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(driver.file).unwrap()).unwrap();
+    assert_eq!(engines[&run.work.permit.id].calls[0], create);
+    assert_eq!(engines[&run.work.permit.id].calls.len(), 2);
+}
+
+#[tokio::test]
+async fn held_vm_exit_records_evidence_while_start_is_indeterminate() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    f.fake.change(work, |engine| {
+        engine.fault = Some((DriverStep::Start, Fault::Indeterminate))
+    });
+    f.passes(&mut controller, 12).await;
+    assert_eq!(
+        f.view().await.unwrap().runs[0].hold,
+        Some(PermanentHold::Start)
+    );
+    f.fake.change(work, |engine| {
+        engine.state = DriverState::Exited {
+            container: None,
+            failed: true,
+        };
+        engine.exits = 1;
+    });
+    f.passes(&mut controller, 12).await;
+    let exit = f.view().await.unwrap().runs[0];
+    assert_eq!(exit.hold, Some(PermanentHold::Start));
+    assert!(exit
+        .exit
+        .is_some_and(|exit| exit.count == 1 && exit.restart));
+
+    f.fake
+        .change(work, |engine| engine.state = DriverState::Absent);
+    f.passes(&mut controller, 12).await;
+    let absent = f.view().await.unwrap();
+    assert_eq!(absent.runs[0].hold, Some(PermanentHold::Start));
+    assert!(absent.reservation.is_some());
+    f.fake.change(work, |engine| engine.unknown = None);
+    f.passes(&mut controller, 24).await;
+    let stopped = f.view().await.unwrap();
+    assert!(stopped.restart_blocked);
+    assert!(stopped.reservation.is_none());
+}
+
+#[tokio::test]
+async fn retired_marked_create_is_sealed_without_calling_create() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let engine_file = root.join("engine.json");
+    let store = canaveral_store::SqliteStore::create(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    std::fs::write(&engine_file, b"{}").unwrap();
+    let (node, owner, object) = seed_local(&store, id(100), id(101), true, 100).await;
+    commit(
+        &store,
+        owner,
+        Mutation::CreatePermanent {
+            object,
+            spec: Box::new(permanent_spec(PermanentKind::Vm)),
+            manager: PermanentManager::Direct,
+        },
+        None,
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "dispatch_marked").await;
+    let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    let view = inspect_execution(&store, node, object).await.unwrap();
+    let run = view.runs[0];
+    commit(
+        &store,
+        owner,
+        Mutation::DeletePermanent { object },
+        Some(view.resource.version),
+    )
+    .await;
+    store.shutdown().await.unwrap();
+
+    kill_at(root, "removed").await;
+    let engine: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(&engine_file).unwrap()).unwrap();
+    assert!(engine[&run.work.permit.id].calls.is_empty());
+    let operation = DriverOperation {
+        execution: run.work,
+        id: run.first_dispatch.unwrap(),
+        step: DriverStep::Create,
+        restart_container: None,
+    };
+    let driver = ProcessDriver {
+        file: engine_file,
+        checkpoint: String::new(),
+    };
+    assert!(
+        driver.operation(operation).await.is_err(),
+        "late create revived a retired permit"
+    );
+}
+
+#[tokio::test]
+async fn absence_without_exit_evidence_names_the_hold_and_allows_deletion() {
+    let mut f = ReconcileFixture::build(true, 200).await;
+    let project = f.object.collection.project().unwrap();
+    f.object.collection = Collection::Permanent {
+        project,
+        resource_kind: PermanentKind::Service,
+    };
+    let mut spec = permanent_spec(PermanentKind::Service);
+    let PermanentConfig::Service(service) = &mut spec.workload else {
+        unreachable!()
+    };
+    service.containers[0].restart_policy = RestartPolicy::OnFailure;
+    f.create(spec).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    f.fake.change(work, |engine| {
+        engine.state = DriverState::Absent;
+        engine.exits = 1;
+    });
+    let mut controller = f.reconciler();
+    f.passes(&mut controller, 24).await;
+    let view = f.view().await.unwrap();
+    assert!(view.runs[0].exit.is_none());
+    assert!(view.reservation.is_some());
+    let condition = view
+        .resource
+        .conditions
+        .iter()
+        .find(|condition| condition.reason == "exit_evidence_missing")
+        .unwrap();
+    assert_eq!(condition.choices, ["observe_again", "delete_workload"]);
+    f.fake
+        .change(work, |engine| assert_eq!(engine.calls.len(), 2));
+
+    f.delete().await;
+    f.passes(&mut controller, 24).await;
+    assert!(matches!(
+        inspect_execution(&f.store, f.node, f.object).await,
+        Err(ErrorCode::NotFound)
+    ));
+    f.fake
+        .change(work, |engine| assert_eq!(engine.calls.len(), 2));
+}
+
+struct FailedScanPage<'a> {
+    inner: &'a MemoryStore,
+    failures: std::sync::atomic::AtomicUsize,
+    keys: std::sync::atomic::AtomicUsize,
+}
+
+impl Store for FailedScanPage<'_> {
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        self.inner.propose(command).await
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if matches!(
+            query.kind,
+            QueryKind::PermanentReconcile { after: None, .. }
+        ) {
+            self.failures.fetch_add(1, Relaxed);
+            return Err(StoreError::Corrupt);
+        }
+        if matches!(
+            query.kind,
+            QueryKind::PermanentScanAfter {
+                after: None,
+                runs: false
+            }
+        ) {
+            self.keys.fetch_add(1, Relaxed);
+        }
+        self.inner.read(query).await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.inner.changes(scope, cursor).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bad_scan_page_backs_off_and_later_intent_still_runs() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut f = ReconcileFixture::build(true, 100).await;
+    let mut objects = [
+        f.object,
+        Object {
+            id: id(4010),
+            ..f.object
+        },
+    ];
+    objects.sort_by_key(|object| permanent_assignment(*object, 0));
+    for object in objects {
+        f.object = object;
+        f.create(permanent_spec(PermanentKind::Vm)).await;
+    }
+    let store = FailedScanPage {
+        inner: &f.store,
+        failures: 0.into(),
+        keys: 0.into(),
+    };
+    let mut controller = f.reconciler();
+    for _ in 0..24 {
+        controller.step(&store).await.unwrap();
+    }
+    assert_eq!(store.failures.load(Relaxed), 1);
+    assert_eq!(store.keys.load(Relaxed), 1);
+    assert_eq!(
+        f.view().await.unwrap().resource.observed[0].state,
+        ReplicaState::Ready
+    );
+    let unread = inspect_execution(&f.store, f.node, objects[0])
+        .await
+        .unwrap();
+    assert!(unread.permit.is_none());
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..8 {
+        controller.step(&store).await.unwrap();
+    }
+    assert_eq!(store.failures.load(Relaxed), 2);
+    assert_eq!(store.keys.load(Relaxed), 2);
 }
 
 #[tokio::test]
@@ -3879,14 +4381,20 @@ async fn volume_first_create_waits_for_the_whole_replica_attachment() {
         else {
             panic!("missing copy")
         };
-        assert!(copy.attachment.is_some());
+        assert_eq!(copy.attachment.unwrap().first_dispatch, None);
+        assert!(f
+            .view()
+            .await
+            .unwrap()
+            .runs
+            .iter()
+            .all(|run| run.first_dispatch.is_none()));
         let attach = engine(volume, copy_id, VolumeOperation::Attach, copy.epoch).await;
         finish(volume, copy_id, attach, 2, VolumeEvent::Attached).await;
         f.passes(&mut controller, 24).await;
     }
     f.passes(&mut controller, 24).await;
-    assert_eq!(
-        f.view().await.unwrap().resource.observed[0].state,
-        ReplicaState::Ready
-    );
+    let view = f.view().await.unwrap();
+    assert_eq!(view.resource.observed[0].state, ReplicaState::Ready);
+    assert!(view.runs[0].first_dispatch.is_some());
 }
