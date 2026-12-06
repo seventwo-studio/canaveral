@@ -1299,15 +1299,15 @@ fn client_error(code: Value) -> cap::Error {
 
 struct DelayedClaim {
     inner: Arc<MemoryStore>,
-    entered: tokio::sync::Notify,
-    commit: tokio::sync::Notify,
-    committed: tokio::sync::Notify,
-    first: std::sync::atomic::AtomicBool,
+    proposals: std::sync::atomic::AtomicUsize,
+    issued: std::sync::atomic::AtomicUsize,
+    gates: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    gated_proposals: usize,
 }
 
 impl Store for DelayedClaim {
     async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
-        Ok(true)
+        self.inner.ephemeral_clock_available().await
     }
 
     async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
@@ -1315,18 +1315,22 @@ impl Store for DelayedClaim {
     }
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        use std::sync::atomic::Ordering::SeqCst;
         let Command::V2(ref change) = command;
-        if matches!(change.mutation, Mutation::IssueLeaseKey { .. })
-            && self.first.swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            self.entered.notify_one();
-            self.commit.notified().await;
-            let outcome = self.inner.propose(command).await;
-            self.committed.notify_one();
-            outcome
-        } else {
-            self.inner.propose(command).await
+        if !matches!(change.mutation, Mutation::IssueLeaseKey { .. }) {
+            return self.inner.propose(command).await;
         }
+        let proposal = self.proposals.fetch_add(1, SeqCst);
+        if proposal < self.gated_proposals {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            self.gates.send(release).unwrap();
+            wait.await.unwrap();
+        }
+        let outcome = self.inner.propose(command).await?;
+        if outcome == Applied::Empty.into() {
+            self.issued.fetch_add(1, SeqCst);
+        }
+        Ok(outcome)
     }
 
     async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
@@ -1334,94 +1338,104 @@ impl Store for DelayedClaim {
     }
 }
 
-#[tokio::test]
-async fn claim_retry_after_timeout_and_concurrent_retries_rotate() {
+async fn claim_commit_order(order: &[usize]) {
+    use std::sync::atomic::Ordering::SeqCst;
+
     let f = Fixture::build().await;
     seed_ephemeral_matrix(&f, "submitEphemeral").await;
     let (path, _) = reserve(&f, 910, 911, 1).await;
-    let gated = Arc::new(DelayedClaim {
+    let (gates, mut admitted) = mpsc::unbounded_channel();
+    let store = Arc::new(DelayedClaim {
         inner: f.s.clone(),
-        entered: Default::default(),
-        commit: Default::default(),
-        committed: Default::default(),
-        first: true.into(),
+        proposals: 0.into(),
+        issued: 0.into(),
+        gates,
+        gated_proposals: order.len(),
     });
     let root = tempfile::tempdir().unwrap();
     let (fixture_connector, _) = connector(root.path());
-    let server = start_with_store(
-        gated.clone(),
-        f.node,
-        fixture_connector,
-        ChangeSignal::default(),
-        Limits {
-            request_timeout: Duration::from_secs(1),
-            body_timeout: Duration::from_secs(1),
-            ..Limits::default()
-        },
-    )
-    .await;
+    let changes = ChangeSignal::default();
+    let mut servers = Vec::new();
+    // An API process serializes its own proposals. Retries can land on
+    // different controllers, where the committed store orders the claims.
+    for _ in order {
+        servers.push(
+            start_with_store(
+                store.clone(),
+                f.node,
+                fixture_connector.clone(),
+                changes.clone(),
+                Limits::default(),
+            )
+            .await,
+        );
+    }
     let issue = format!("{path}/key");
-    let operation = Uuid::new_v4();
+    let operation = id(912);
     let owner = Auth::key(&f.key);
-    let send = || server.send_id(Method::PUT, &issue, &owner, None, None, operation);
-    let timed_out = async {
-        gated.entered.notified().await;
-        // The request deadline elapses while its durable proposal is still pending.
-    };
-    let (first, _) = tokio::join!(send(), timed_out);
-    first.code(ErrorCode::RequestTimeout);
-    gated.commit.notify_one();
-    timeout(WAIT, gated.committed.notified()).await.unwrap();
-
-    let ticket = |reply: Reply| {
-        reply.assert_status(201);
-        Auth(Some(format!(
-            "LeaseKey {}",
-            reply.json()["leaseKey"].as_str().unwrap()
-        )))
-    };
-    let original = ticket(send().await);
-    let first_channel = target(&server, &path, &original).await.channel;
-    let mut previous = ws(&server, &path, &original).await;
-    let (a, b) = tokio::join!(send(), send());
-    let a = ticket(a);
-    let b = ticket(b);
-    assert!(a.0 != b.0);
-    assert_eq!(
-        ws_frame(&mut previous).await["problem"]["code"],
-        "capability_lease_ended"
-    );
-    let ad = format!("{path}/capabilities");
-    server
-        .send(Method::GET, &ad, &original, None, None)
-        .await
-        .code(ErrorCode::NotFound);
-    // Exactly one of the returned keys is current. The old session may still
-    // be retiring before the valid key can open a fresh one.
-    let accepted = timeout(WAIT, async {
-        loop {
-            let (a, b) = tokio::join!(
-                server.send(Method::GET, &ad, &a, None, None),
-                server.send(Method::GET, &ad, &b, None, None),
-            );
-            match (a.status, b.status) {
-                (200, 404) => break a,
-                (404, 200) => break b,
-                (404, 503) | (503, 404) => tokio::task::yield_now().await,
-                unexpected => panic!("unexpected statuses {unexpected:?}"),
+    let mut attempts = Vec::new();
+    for server in &servers {
+        let request = server
+            .request(Method::PUT, &issue, &owner)
+            .header("Operation-Id", operation.to_string());
+        let mut upstream =
+            tokio::spawn(async move { collect(request.send().await.unwrap()).await });
+        // The admission gate triggers the application's deadline. The upstream
+        // HTTP request stays alive and can receive the eventual handler response.
+        let release = timeout(WAIT, async {
+            tokio::select! {
+                _ = &mut upstream => panic!("the claim returned before the client deadline"),
+                deadline = admitted.recv() => deadline.unwrap(),
             }
+        })
+        .await
+        .unwrap();
+        attempts.push(Some((upstream, release)));
+    }
+    let mut key = None;
+    for (position, index) in order.iter().enumerate() {
+        let (client, release) = attempts[*index].take().unwrap();
+        release.send(()).unwrap();
+        let reply = timeout(WAIT, client).await.unwrap().unwrap();
+        reply.validate(&Method::PUT, &issue);
+        if position == 0 {
+            key = Some(claim_key(&reply));
+        } else {
+            reply.code(ErrorCode::LeaseKeyClaimRaced);
+            assert_eq!(reply.headers["retry-after"], "1");
         }
-    })
-    .await
-    .unwrap();
-    let fresh: TargetAdvertisement = serde_json::from_slice(&accepted.bytes).unwrap();
-    assert_ne!(fresh.channel, first_channel);
+    }
+    assert_eq!(store.proposals.load(SeqCst), order.len());
+    assert_eq!(store.issued.load(SeqCst), 1);
+
+    let key = key.unwrap();
+    let server = &servers[0];
+    let before = target(&server, &path, &key).await;
     server
-        .send(Method::PUT, &issue, &owner, None, None)
+        .send_id(Method::PUT, &issue, &owner, None, None, operation)
         .await
         .code(ErrorCode::LeaseKeyAlreadyIssued);
-    drop(previous);
-    server.stop().await;
+    assert_eq!(store.issued.load(SeqCst), 1);
+    let after = target(&server, &path, &key).await;
+    assert_eq!(before.channel, after.channel);
+    for server in servers {
+        timeout(WAIT, server.stop()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn claim_orphan_commits_before_retry() {
+    claim_commit_order(&[0, 1]).await;
+}
+
+#[tokio::test]
+async fn claim_retry_commits_before_orphan() {
+    claim_commit_order(&[1, 0]).await;
+}
+
+#[tokio::test]
+async fn claim_three_attempts_keep_the_last_successful_key() {
+    claim_commit_order(&[2, 0, 1]).await;
 }
 
 async fn join_peers(tasks: &Mutex<Vec<JoinHandle<()>>>) {
@@ -2258,14 +2272,10 @@ async fn refused_owner_claim_after_issuance_stays_refused() {
     let original = claim_key(&send(issued).await);
     let duplicate = id(1708);
     send(duplicate).await.code(ErrorCode::LeaseKeyAlreadyIssued);
-    let latest = claim_key(&send(issued).await);
-    server
-        .send(Method::GET, &ad, &original, None, None)
-        .await
-        .code(ErrorCode::NotFound);
+    send(issued).await.code(ErrorCode::LeaseKeyAlreadyIssued);
     send(duplicate).await.code(ErrorCode::LeaseKeyAlreadyIssued);
     server
-        .send(Method::GET, &ad, &latest, None, None)
+        .send(Method::GET, &ad, &original, None, None)
         .await
         .assert_status(200);
     timeout(WAIT, server.stop()).await.unwrap();
@@ -2292,29 +2302,16 @@ impl Store for ClaimRaces {
 
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
         let Command::V2(proposal) = &command;
-        if let Mutation::IssueLeaseKey {
-            scope, previous, ..
-        } = proposal.mutation
-        {
+        if matches!(proposal.mutation, Mutation::IssueLeaseKey { .. }) {
             use std::sync::atomic::Ordering;
             self.proposals.fetch_add(1, Ordering::SeqCst);
-            // Apply a competing command with the same receipt and previous digest.
+            // Simulate transient retries that did not install a key.
             if self
                 .races
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
-                let kind = CredentialKind::LeaseKey;
-                let candidate = kind.verifier(&kind.generate().unwrap()).unwrap();
-                let competing = Command::V2(CommandV2 {
-                    mutation: Mutation::IssueLeaseKey {
-                        scope,
-                        previous,
-                        verifier: candidate,
-                    },
-                    ..proposal.clone()
-                });
-                assert_eq!(self.inner.propose(competing).await?, Applied::Empty.into());
+                return Ok(Applied::Rejected(ErrorCode::LeaseKeyClaimRaced).into());
             }
         }
         self.inner.propose(command).await

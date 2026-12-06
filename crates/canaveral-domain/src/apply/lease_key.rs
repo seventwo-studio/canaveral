@@ -110,6 +110,20 @@ fn verifier_fingerprint(issued: Issued) -> Fingerprint {
     Fingerprint::of(issued.verifier.as_bytes())
 }
 
+fn claimable(
+    reader: &impl Reader,
+    identity: Identity,
+    at: Timestamp,
+    scope: LeaseScope,
+) -> Decision<LeaseCredential> {
+    let credential = credential(reader, object(scope))?;
+    if Owner::of(identity) != Some(credential.owner) {
+        return Err(ErrorCode::NotFound.into());
+    }
+    live(reader, at, scope)?;
+    Ok(credential)
+}
+
 pub(super) fn issue(
     reader: &impl Reader,
     identity: Identity,
@@ -118,46 +132,11 @@ pub(super) fn issue(
     previous: Option<Fingerprint>,
     verifier: Verifier,
 ) -> Decision<Plan> {
-    prepare_issue(reader, identity, at, scope, previous, verifier, false)
-}
-
-pub(super) fn replay(
-    tx: &mut impl Transaction,
-    identity: Identity,
-    at: Timestamp,
-    scope: LeaseScope,
-    previous: Option<Fingerprint>,
-    verifier: Verifier,
-) -> Decision<Outcome> {
-    let plan = prepare_issue(tx, identity, at, scope, previous, verifier, true)?;
-    for (key, value) in plan.writes {
-        tx.put(key, value)?;
+    let mut credential = claimable(reader, identity, at, scope)?;
+    if credential.issued.is_some() {
+        return Err(ErrorCode::LeaseKeyAlreadyIssued.into());
     }
-    Ok(plan.outcome.into())
-}
-
-fn prepare_issue(
-    reader: &impl Reader,
-    identity: Identity,
-    at: Timestamp,
-    scope: LeaseScope,
-    previous: Option<Fingerprint>,
-    verifier: Verifier,
-    replay: bool,
-) -> Decision<Plan> {
-    let object = object(scope);
-    let mut credential = credential(reader, object)?;
-    if Owner::of(identity) != Some(credential.owner) {
-        return Err(ErrorCode::NotFound.into());
-    }
-    live(reader, at, scope)?;
-    match credential.issued {
-        Some(issued) if replay && issued.lease_id == scope.lease_id => {}
-        Some(_) if !replay => return Err(ErrorCode::LeaseKeyAlreadyIssued.into()),
-        None if !replay => {}
-        _ => return Err(ErrorCode::NotFound.into()),
-    }
-    if credential.issued.map(verifier_fingerprint) != previous {
+    if previous.is_some() {
         return Err(ErrorCode::LeaseKeyClaimRaced.into());
     }
     credential.issued = Some(Issued {
@@ -166,10 +145,27 @@ fn prepare_issue(
     });
     let mut plan = Plan::new(Applied::Empty);
     plan.put(
-        RecordKey::LeaseCredential(object),
+        RecordKey::LeaseCredential(object(scope)),
         Record::LeaseCredential(credential),
     );
     Ok(plan)
+}
+
+pub(super) fn replay(
+    reader: &impl Reader,
+    identity: Identity,
+    at: Timestamp,
+    scope: LeaseScope,
+    previous: Option<Fingerprint>,
+) -> Decision<Outcome> {
+    let issued = claimable(reader, identity, at, scope)?
+        .issued
+        .filter(|issued| issued.lease_id == scope.lease_id)
+        .ok_or(ErrorCode::NotFound)?;
+    if Some(verifier_fingerprint(issued)) != previous {
+        return Err(ErrorCode::LeaseKeyClaimRaced.into());
+    }
+    Err(ErrorCode::LeaseKeyAlreadyIssued.into())
 }
 
 pub(super) fn check_key(

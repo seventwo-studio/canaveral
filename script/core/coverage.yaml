@@ -772,6 +772,13 @@ coverage:
           - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
           - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
   - capabilities:
+      - feature:replication-apply-format-negotiation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::predecessor_replication_envelope_is_refused_before_decoding
+          - canaveral_store::replication::tests::tls_processes::predecessor_replication_tls_is_refused_in_both_directions
+  - capabilities:
       - feature:replication-failover
       - feature:replication-seeded-faults
       - feature:replication-receipt-replay
@@ -1423,6 +1430,10 @@ coverage:
         tests:
           - agent_conformance::network::channel_eof_closes_tcp_with_blocked_protocol_output
           - agent_conformance::network::queued_file_request_dispatches_during_network_burst
+          - canaveral_agent::server::tests::saturated_ticks_and_input_dispatch_within_nine_ticks
+      - job: core/capability-windows
+        tests:
+          - canaveral_agent::server::tests::saturated_ticks_and_input_dispatch_within_nine_ticks
   - capabilities:
       - capability-limit:network
       - capability-limit:network.endpoint
@@ -1525,7 +1536,9 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - http::capability_routes::claim_retry_after_timeout_and_concurrent_retries_rotate
+          - http::capability_routes::claim_orphan_commits_before_retry
+          - http::capability_routes::claim_retry_commits_before_orphan
+          - http::capability_routes::claim_three_attempts_keep_the_last_successful_key
           - http::capability_routes::refused_owner_claim_before_admission_stays_refused
           - http::capability_routes::refused_owner_claim_after_issuance_stays_refused
   - capabilities:
@@ -1850,11 +1863,15 @@ coverage:
       - job: core/capability-agent
         tests:
           - node_driver::handshake_negotiates_contract_separately_and_preserves_strict_v1
+          - node_driver::driver_refuses_an_agent_selecting_frame_v1
+          - protocol::frame_v1_is_refused_by_both_roles
           - node_driver::network_has_independent_directions_and_half_closes
           - protocol::bidirectional_network_goldens
       - job: core/capability-windows
         tests:
           - node_driver::handshake_negotiates_contract_separately_and_preserves_strict_v1
+          - node_driver::driver_refuses_an_agent_selecting_frame_v1
+          - protocol::frame_v1_is_refused_by_both_roles
           - node_driver::network_has_independent_directions_and_half_closes
           - protocol::bidirectional_network_goldens
   - capabilities:

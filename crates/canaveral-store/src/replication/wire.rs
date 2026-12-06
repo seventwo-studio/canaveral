@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = b"CNV1";
+const MAGIC: &[u8; 4] = super::WIRE_IDENTITY.0;
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;

@@ -111,20 +111,9 @@ async fn issue<S: Store + 'static>(
     let intent =
         serde_json::to_vec(&("issue_lease_key", scope)).map_err(|_| ErrorCode::Internal)?;
     let fingerprint = Fingerprint::of(&intent);
-    for _ in 0..MAX_LEASE_CLAIM_ATTEMPTS {
-        state.capability_clock.sample(&*state.store).await?;
-        let previous = match state
-            .read(credentials.actor, QueryKind::LeaseKeyPrevious { scope })
-            .await
-        {
-            Ok(view) => match view.value {
-                View::LeaseKeyPrevious(previous) => previous,
-                _ => return Err(ErrorCode::Internal.into()),
-            },
-            // Let replicated apply record the normal refusal for this ID.
-            Err(error) if error.0 == ErrorCode::NotFound => None,
-            Err(error) => return Err(error),
-        };
+    state.capability_clock.sample(&*state.store).await?;
+    let previous = claim_precondition(state, credentials.actor, scope).await?;
+    for attempt in 1..=MAX_LEASE_CLAIM_ATTEMPTS {
         let result = state
             .propose(CommandV2 {
                 actor: credentials.actor,
@@ -144,12 +133,39 @@ async fn issue<S: Store + 'static>(
                     (StatusCode::CREATED, Json(json!({ "leaseKey": token }))).into_response()
                 );
             }
-            Err(error) if error.0 == ErrorCode::LeaseKeyClaimRaced => continue,
+            Err(error) if error.0 == ErrorCode::LeaseKeyClaimRaced => {
+                if attempt == MAX_LEASE_CLAIM_ATTEMPTS {
+                    return Err(error);
+                }
+                state.capability_clock.sample(&*state.store).await?;
+                if claim_precondition(state, credentials.actor, scope).await? != previous {
+                    return Err(error);
+                }
+            }
             Err(error) => return Err(error),
             Ok(_) => return Err(ErrorCode::Internal.into()),
         }
     }
     Err(ErrorCode::LeaseKeyClaimRaced.into())
+}
+
+async fn claim_precondition<S: Store>(
+    state: &State<S>,
+    actor: canaveral_domain::Actor,
+    scope: LeaseScope,
+) -> ApiResult<Option<Fingerprint>> {
+    match state
+        .read(actor, QueryKind::LeaseKeyPrevious { scope })
+        .await
+    {
+        Ok(view) => match view.value {
+            View::LeaseKeyPrevious(previous) => Ok(previous),
+            _ => Err(ErrorCode::Internal.into()),
+        },
+        // Replicated apply records normal refusals for this operation ID.
+        Err(error) if error.0 == ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn bearer(headers: &HeaderMap) -> ApiResult<Verifier> {

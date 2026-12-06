@@ -228,6 +228,7 @@ The submitter can claim a lease key when its request is admitted. Capability
 access uses that key after the environment is ready. The key expires with
 the committed deadline or when the lease ends. [Lease capability routes](capabilities.md#lease-capability-routes)
 
-The queue and lease-key packages use SQLite schema and state format 13 and
-Raft format 10. The command envelope is version 2 and the outcome envelope
+The queue and lease-key packages use SQLite schema and state format 14 and
+Raft format 11. Replication uses TLS ALPN `canaveral-store/2` and frame
+identity `CNV2`. The command envelope is version 2 and the outcome envelope
 is version 1.

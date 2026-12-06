@@ -425,6 +425,8 @@ async fn foreign_or_newer_store_refused() {
         (10, 7),
         (11, 8),
         (12, 9),
+        (13, 10),
+        (database::SCHEMA_VERSION, 10),
         (database::SCHEMA_VERSION, 9),
         (database::SCHEMA_VERSION, 8),
         (database::SCHEMA_VERSION, 7),

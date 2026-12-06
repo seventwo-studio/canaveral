@@ -691,7 +691,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/1".to_vec()];
+        config.alpn_protocols = vec![WIRE_IDENTITY.1.to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -711,6 +711,108 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
             "seed {SEED}: foreign certificate received a reply"
         );
     }
+}
+
+#[tokio::test]
+async fn predecessor_replication_tls_is_refused_in_both_directions() {
+    use rustls::{pki_types::ServerName, server::WebPkiClientVerifier, ClientConfig, ServerConfig};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    const PREDECESSOR: &[u8] = b"canaveral-store/1";
+    let ca = issuer();
+    let bundle = roots(ca.der().clone());
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(218),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let (leaf, key) = certificate(&ca, identity(1));
+    let current = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        bundle.clone(),
+        vec![leaf],
+        key,
+    )
+    .await
+    .unwrap();
+
+    let (leaf, key) = certificate(&ca, identity(2));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut previous_client = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(bundle.clone())
+        .with_client_auth_cert(vec![leaf.clone()], key.clone_key())
+        .unwrap();
+    previous_client.alpn_protocols = vec![PREDECESSOR.to_vec()];
+    let previous_client = TlsConnector::from(Arc::new(previous_client));
+
+    let verify_client =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(bundle), provider.clone())
+            .build()
+            .unwrap();
+    let mut previous_server = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verify_client)
+        .with_single_cert(vec![leaf], key)
+        .unwrap();
+    previous_server.alpn_protocols = vec![PREDECESSOR.to_vec()];
+    let previous_server = TlsAcceptor::from(Arc::new(previous_server));
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let dial = async {
+            let socket = TcpStream::connect(current.local_addr().unwrap())
+                .await
+                .unwrap();
+            let name = ServerName::try_from(current.identity().certificate_dns_name()).unwrap();
+            previous_client.connect(name, socket).await
+        };
+        let (accepted, dialled) = tokio::join!(current.accept(), dial);
+        let Err(error) = dialled else {
+            panic!("predecessor client negotiated a channel");
+        };
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::AlertReceived(
+                    rustls::AlertDescription::NoApplicationProtocol
+                ))
+            ),
+            "unexpected TLS refusal: {error}",
+        );
+        assert!(accepted.is_err(), "current server accepted a predecessor");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Peer {
+            identity: identity(2),
+            addresses: vec![listener.local_addr().unwrap()],
+        };
+        let accept = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            previous_server.accept(socket).await
+        };
+        let (accepted, dialled) = tokio::join!(accept, current.open(&peer));
+        assert!(dialled.is_err(), "current client dialled a predecessor");
+        let Err(error) = accepted else {
+            panic!("predecessor server negotiated a channel");
+        };
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::NoApplicationProtocol)
+            ),
+            "unexpected TLS refusal: {error}",
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

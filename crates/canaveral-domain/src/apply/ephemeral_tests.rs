@@ -2588,19 +2588,15 @@ fn lease_claim_ordering_and_stale_preconditions() {
         );
         assert_eq!(check_key(&tx, stale), Err(ErrorCode::NotFound));
 
-        // In the other order the retry reads the original's committed digest
-        // and can rotate with the same operation ID.
-        if !retry_first {
-            assert_eq!(run(&mut tx, claim(Some(current), retry)), Applied::Empty);
-            assert_eq!(
-                observed(&tx),
-                View::LeaseKeyPrevious(Some(Fingerprint::of(retry.as_bytes())))
-            );
-            assert_eq!(check_key(&tx, original), Err(ErrorCode::NotFound));
-            assert_eq!(
-                check_key(&tx, retry),
-                Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
-            );
-        }
+        assert_eq!(
+            run(&mut tx, claim(Some(current), stale)),
+            Applied::Rejected(ErrorCode::LeaseKeyAlreadyIssued),
+        );
+        assert_eq!(observed(&tx), View::LeaseKeyPrevious(Some(current)));
+        assert_eq!(
+            check_key(&tx, winner),
+            Ok(View::LeaseTarget(LeaseTarget { scope, node: HOST }))
+        );
+        assert_eq!(check_key(&tx, stale), Err(ErrorCode::NotFound));
     }
 }

@@ -834,16 +834,12 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
                 if let (
                     Mutation::IssueLeaseKey {
-                        scope,
-                        previous,
-                        verifier,
+                        scope, previous, ..
                     },
                     Outcome::V1(Applied::Empty),
                 ) = (&command.mutation, &outcome)
                 {
-                    return lease_key::replay(
-                        tx, identity, command.at, *scope, *previous, *verifier,
-                    );
+                    return lease_key::replay(tx, identity, command.at, *scope, *previous);
                 }
                 return Ok(outcome);
             }

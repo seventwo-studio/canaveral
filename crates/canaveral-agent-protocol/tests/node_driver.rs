@@ -411,6 +411,32 @@ fn handshake_negotiates_contract_separately_and_preserves_strict_v1() {
     );
 }
 
+#[tokio::test]
+async fn driver_refuses_an_agent_selecting_frame_v1() {
+    let (node, mut peer) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(node);
+    let predecessor = async {
+        let hello = receive(&mut peer, IO_TIMEOUT).await.unwrap();
+        assert!(matches!(hello, Message::Hello { versions, .. } if !versions.contains(&1)));
+        send(
+            &mut peer,
+            &Message::Ready {
+                version: 1,
+                binding: binding(),
+                advertisement: offer(1),
+            },
+            IO_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    };
+    let (driver, ()) = tokio::join!(
+        NodeDriver::connect(reader, writer, binding(), vec![1], Deadlines::default()),
+        predecessor,
+    );
+    assert!(matches!(driver, Err(Fault::Version)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn slow_reader_and_credit_flood_reach_driver_faults() {
     let (mut driver, mut peer) = connect(Deadlines::default()).await;

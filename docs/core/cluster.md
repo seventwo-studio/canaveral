@@ -212,8 +212,8 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The core writes command envelope version 2 and outcome envelope version 1.
-SQLite schema and state format are both 13. Raft format 10 adds the
-lease-key compare-and-set precondition and records the revised outcomes
-for lease claims, capability lookup and elapsed preemption notices.
-The store rejects earlier prototypes at open.
+SQLite schema and state format are both 14. Raft format 11 makes a
+successful lease-key receipt one-time. The store rejects earlier prototypes
+at open. Peers require TLS ALPN `canaveral-store/2` and replication
+envelopes with identity `CNV2` before exchanging entries.
 For development, use a fresh state directory.

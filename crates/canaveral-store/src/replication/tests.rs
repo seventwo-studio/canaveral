@@ -11,6 +11,23 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+#[test]
+fn predecessor_replication_envelope_is_refused_before_decoding() {
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(1),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let frame =
+        wire::Envelope::encode_request(1, identity(2), identity(3), Request::Barrier).unwrap();
+    assert_eq!(&frame[..4], b"CNV2");
+    assert!(wire::Envelope::parse(&frame).is_ok());
+    let mut predecessor = frame;
+    predecessor[..4].copy_from_slice(b"CNV1");
+    assert!(wire::Envelope::parse(&predecessor).is_err());
+}
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Group {

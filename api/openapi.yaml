@@ -27,13 +27,13 @@ paths:
       x-domain-binding: Mutation::IssueLeaseKey
       summary: Claim the lease key
       description: |
-        Only the submitter can claim the key. Retrying a successful claim with the same
-        Operation-Id returns 201 with a fresh key and revokes the previous key. Send one
-        claim at a time. The key in the last 201 you received is valid. An earlier timed-out
-        proposal that arrives after its retry cannot revoke that key. If the server cannot
-        settle a race within three attempts, it returns lease_key_claim_raced with
-        Retry-After. Retry with the same Operation-Id. A different ID after issuance returns
-        lease_key_already_issued. A refusal recorded in a claim receipt keeps that outcome.
+        Only the submitter can claim the key. After issuance, a claim with the same or a
+        different Operation-Id returns lease_key_already_issued. The server cannot recover
+        the raw key if the 201 response was lost. Each handler pins its previous verifier
+        digest at admission and may propose up to three times while that digest is unchanged.
+        If another handler supersedes that digest, or all attempts race, the response is
+        lease_key_claim_raced with Retry-After. Retry with the same Operation-Id. A refusal
+        recorded in a claim receipt keeps that outcome.
         A receipt with a conflicting fingerprint returns operation_conflict.
       x-authorization:
         - action: use_ephemeral

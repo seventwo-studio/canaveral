@@ -192,6 +192,30 @@ fn handshake_and_keepalive() {
 }
 
 #[test]
+fn frame_v1_is_refused_by_both_roles() {
+    let mut agent = Session::new(Side::Agent, binding()).unwrap();
+    assert_eq!(
+        agent.incoming(&Message::Hello {
+            versions: vec![1],
+            contract_versions: vec![canaveral_capability::VERSION],
+            binding: binding(),
+        }),
+        Err(Fault::Version)
+    );
+
+    let mut node = Session::new(Side::Node, binding()).unwrap();
+    node.outgoing(&hello()).unwrap();
+    assert_eq!(
+        node.incoming(&Message::Ready {
+            version: 1,
+            binding: binding(),
+            advertisement: advertisement(),
+        }),
+        Err(Fault::Version)
+    );
+}
+
+#[test]
 fn request_correlation_and_hostile_peers() {
     let unsolicited = Message::Reply {
         id: 1,

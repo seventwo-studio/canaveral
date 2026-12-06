@@ -49,6 +49,13 @@ use transport::deadline;
 use uuid::Uuid;
 use wire::{Request, Response};
 
+// Bind transport and envelope compatibility to the state machine's apply
+// format. A Raft format change must select new values before this can build.
+const WIRE_IDENTITY: (&[u8; 4], &[u8]) = match crate::database::RAFT_FORMAT {
+    11 => (b"CNV2", b"canaveral-store/2"),
+    _ => panic!("assign a new replication wire identity for this Raft format"),
+};
+
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_APPEND_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_APPEND_ENTRIES: usize = 64;

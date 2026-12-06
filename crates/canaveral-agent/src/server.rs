@@ -6,6 +6,7 @@ use canaveral_capability::{
     TerminalRead,
 };
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -150,12 +151,22 @@ enum Event {
     Dispatch,
 }
 
+trait Tick {
+    fn next(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+impl Tick for tokio::time::Interval {
+    async fn next(&mut self) {
+        self.tick().await;
+    }
+}
+
 async fn active(
     target: &mut impl ServedTarget,
     session: &mut Session,
     incoming: &mut mpsc::Receiver<Message>,
     writer: &mpsc::Sender<Message>,
-    mut tick: tokio::time::Interval,
+    mut tick: impl Tick,
 ) -> protocol::Result<()> {
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
@@ -166,15 +177,38 @@ async fn active(
         .network
         .map(crate::network::Network::new);
     let mut input_while_pending = 0;
+    let mut previous_tick = false;
     loop {
         let message = loop {
-            let event = tokio::select! {
-                biased;
-                _ = tick.tick() => Event::Tick,
-                _ = std::future::ready(()), if input_while_pending >= MAX_INPUT_BEFORE_DISPATCH => Event::Dispatch,
-                result = incoming.recv() => Event::Message(result.ok_or(Fault::Disconnected)?),
-                _ = std::future::ready(()), if !pending.is_empty() => Event::Dispatch,
+            let event = if input_while_pending >= MAX_INPUT_BEFORE_DISPATCH {
+                Event::Dispatch
+            } else {
+                let work = async {
+                    tokio::select! {
+                        biased;
+                        result = incoming.recv() => Ok(Event::Message(result.ok_or(Fault::Disconnected)?)),
+                        _ = std::future::ready(()), if !pending.is_empty() => Ok(Event::Dispatch),
+                    }
+                };
+                let timer = tick.next();
+                tokio::pin!(work, timer);
+                // After one tick, give ready input or dispatch a turn before
+                // ticking again. When work is idle, ticks keep running.
+                if previous_tick {
+                    tokio::select! {
+                        biased;
+                        event = &mut work => event?,
+                        () = &mut timer => Event::Tick,
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = &mut timer => Event::Tick,
+                        event = &mut work => event?,
+                    }
+                }
             };
+            previous_tick = matches!(event, Event::Tick);
             match event {
                 Event::Message(message) => break message,
                 Event::Tick => {
@@ -350,4 +384,129 @@ async fn pump(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaveral_capability::{Advertisement, VERSION};
+    use std::cell::Cell;
+
+    struct BusyTarget<'a> {
+        advertisement: Advertisement,
+        ticks: &'a Cell<usize>,
+        dispatch: &'a Cell<Option<usize>>,
+    }
+
+    impl Target for BusyTarget<'_> {
+        fn advertisement(&self) -> &Advertisement {
+            &self.advertisement
+        }
+
+        fn invoke(&mut self, _: Request) -> Reply {
+            self.dispatch.set(Some(self.ticks.get()));
+            Reply::from_result(Ok(Empty {}))
+        }
+    }
+
+    impl ServedTarget for BusyTarget<'_> {
+        fn accepts(&self, _: &Binding) -> bool {
+            true
+        }
+
+        fn tick(&mut self) -> canaveral_capability::Result<()> {
+            let ticks = self.ticks.get() + 1;
+            self.ticks.set(ticks);
+            if self.dispatch.get().is_none() {
+                assert!(ticks <= 9, "a ready tick starved an ordinary request");
+            }
+            Ok(())
+        }
+    }
+
+    struct ReadyTicks;
+
+    impl Tick for ReadyTicks {
+        async fn next(&mut self) {
+            tokio::task::consume_budget().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_ticks_and_input_dispatch_within_nine_ticks() {
+        let binding: Binding = serde_json::from_value(serde_json::json!({
+            "target": "00000000-0000-0000-0000-000000000001",
+            "generation": 1,
+            "session": "00000000-0000-0000-0000-000000000002",
+        }))
+        .unwrap();
+        let advertisement = Advertisement {
+            version: VERSION,
+            operations: vec![Operation::FilesDelete],
+            limits: Default::default(),
+        };
+        let mut session = Session::new(Side::Agent, binding.clone()).unwrap();
+        session
+            .incoming(&Message::Hello {
+                versions: vec![protocol::VERSION],
+                contract_versions: vec![VERSION],
+                binding: binding.clone(),
+            })
+            .unwrap();
+        session
+            .outgoing(&Message::Ready {
+                version: protocol::VERSION,
+                binding,
+                advertisement: advertisement.clone(),
+            })
+            .unwrap();
+        let ticks = Cell::new(0);
+        let dispatch = Cell::new(None);
+        let mut target = BusyTarget {
+            advertisement,
+            ticks: &ticks,
+            dispatch: &dispatch,
+        };
+        let (input, mut incoming) = mpsc::channel(FRAME_QUEUE_DEPTH);
+        let (output, mut outgoing) = mpsc::channel(FRAME_QUEUE_DEPTH);
+        input
+            .try_send(Message::Request {
+                id: 1,
+                request: Request::new(
+                    Operation::FilesDelete,
+                    Some(1),
+                    serde_json::json!({"path":"entry"}),
+                )
+                .unwrap(),
+            })
+            .unwrap();
+        for nonce in 1..FRAME_QUEUE_DEPTH as u64 {
+            input.try_send(Message::Ping { nonce }).unwrap();
+        }
+        let serve = active(
+            &mut target,
+            &mut session,
+            &mut incoming,
+            &output,
+            ReadyTicks,
+        );
+        let receive = async {
+            for _ in 0..=MAX_INPUT_BEFORE_DISPATCH {
+                match outgoing.recv().await.unwrap() {
+                    Message::Reply {
+                        id: 1,
+                        reply: Reply::Ok(_),
+                    } => return,
+                    Message::Pong { .. } => {}
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+            panic!("an ordinary request did not dispatch within the input bound");
+        };
+        tokio::select! {
+            result = serve => panic!("agent exited: {result:?}"),
+            () = receive => {}
+        }
+        assert!(matches!(dispatch.get(), Some(1..=9)));
+    }
 }

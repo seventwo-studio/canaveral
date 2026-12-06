@@ -201,8 +201,9 @@ The agent reads and writes frames through separate bounded queues of 64
 frames each. A full input queue that cannot accept the next frame within
 one second closes the channel. The reader can observe EOF while the writer
 is blocked. While an ordinary call is queued, the agent selects dispatch
-after at most eight input frames, so bulk Network traffic cannot continually
-take priority over pending calls.
+after at most eight input frames. Under sustained input and ready ticks, a
+request at the head of the queue dispatches within nine ticks, including
+the tick before the agent reads the request.
 
 Frames, advertised limits and file metadata are peer claims. A digest
 proves consistency with a manifest. It cannot authenticate the contents of
@@ -256,16 +257,18 @@ The submitter can claim a lease key once admission assigns a lease ID. Use
 the same account or project key that submitted the request. The key is a
 random 32-byte secret encoded as unpadded base64url with the prefix
 `cnv_lease_`. The state machine stores a SHA-256 verifier. The API returns
-a freshly generated key in a `201` response and disables caching. If the
-response is lost, resend the same `Operation-Id`. The retry returns a new
-key and revokes the previous key in the same transaction. Send one claim
-at a time. The key in the last `201` you received is valid. A timed-out
-proposal already queued for commit can replace only the verifier whose
-digest it read. The API reads again after a race and makes up to three
-attempts per request. On `lease_key_claim_raced`, wait for `Retry-After`
-and retry with the same ID. A different ID after issuance returns
-`lease_key_already_issued`. A refusal recorded in a claim receipt keeps
-that outcome. Fingerprint conflicts keep `operation_conflict`.
+a freshly generated key in a `201` response and disables caching. A replay
+after issuance returns `lease_key_already_issued`, including a replay of
+the successful `Operation-Id`. The server cannot recover the raw key. If
+that response was lost after commit, release the lease through the owner
+API and request a new lease to obtain a new key.
+
+Each handler pins the previous verifier digest at admission. It may make
+up to three proposals while that digest stays the same. A changed digest
+ends the handler with `lease_key_claim_raced` without another proposal.
+On that error, wait for `Retry-After` and retry with the same ID. A refusal
+recorded in a claim receipt keeps that outcome. Fingerprint conflicts keep
+`operation_conflict`.
 
 Set `Authorization: LeaseKey <key>` for every capability request and
 WebSocket upgrade. Access starts when the environment is ready. The claim
@@ -348,6 +351,12 @@ that incarnation. Capped requests receive `capability_busy` and
 | Agent connection and handshake combined | 5 s |
 | Idle host channel and idle WebSocket receive | 5 min each |
 | WebSocket send | 5 s |
+
+Before lease authority is established, HTTP admission is shared. The
+listener defaults to 512 connections across the daemon and 64 per source
+prefix. Header, body and request deadlines default to 10, 5 and 15 seconds.
+An organisation using multiple prefixes can still contend for the shared
+slots before the per-organisation capability caps apply.
 
 The HTTP write timeout still applies to HTTP requests. Stream operation
 frames are paced by replies. An upload chunk reaches the guest only when
