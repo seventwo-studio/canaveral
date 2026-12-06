@@ -1,0 +1,68 @@
+name: Canaveral core
+on:
+  workflow_call:
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  foundation:
+    name: Foundation (${{ matrix.os }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            deny-target: x86_64-unknown-linux-musl
+            deny-sha256: 98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786
+          - os: macos-15
+            deny-target: aarch64-apple-darwin
+            deny-sha256: aa23e2f32eaf0b92efb36de3fc925f3e1b841fdafcc555ddab43d4d146cec251
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: foundation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt -p canaveral-domain -p canaveral-store -p canaverald --check
+      - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
+      - run: cargo test -p canaverald --locked
+      - name: Check the daemon with an embedded dashboard fixture
+        env:
+          CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
+        run: |
+          cargo clippy -p canaverald --all-targets --features embedded-dashboard --locked -- -D warnings
+          cargo test -p canaverald --features embedded-dashboard --locked
+      - name: Install checksum-pinned cargo-deny
+        env:
+          DENY_TARGET: ${{ matrix.deny-target }}
+          DENY_SHA256: ${{ matrix.deny-sha256 }}
+        run: |
+          release="cargo-deny-0.22.0-${DENY_TARGET}"
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/$release.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.0/$release.tar.gz"
+          printf '%s  %s\n' "$DENY_SHA256" "$RUNNER_TEMP/$release.tar.gz" | shasum -a 256 --check
+          tar -xzf "$RUNNER_TEMP/$release.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+      - run: cargo deny --locked check advisories licenses
+  linux-capabilities:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: bash script/core/check-linux.sh
+
+  # Add package-group jobs here. The reusable workflow's caller is required
+  # by ci-required, so new mandatory jobs need no change to validate.yaml.

@@ -362,3 +362,63 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn pending_requests_are_bounded_and_cancel_releases_capacity() {
+    use super::{MemoryNetwork, ReplicationOptions, TokioClock};
+    use crate::{OpenOptions, SqliteStore};
+    use futures_util::poll;
+    use std::task::Poll;
+    use uuid::Uuid;
+
+    let local = PeerIdentity {
+        installation_id: Uuid::from_u128(199),
+        node_id: Uuid::from_u128(1),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let peer = PeerIdentity {
+        node_id: Uuid::from_u128(2),
+        ..local
+    };
+    let network = MemoryNetwork::new(199, Arc::new(TokioClock));
+    let directory = tempfile::tempdir().unwrap();
+    let options = ReplicationOptions::new(network.attach(local).unwrap());
+    let store = SqliteStore::create_replicated(
+        directory.path().join("store.db"),
+        OpenOptions::default(),
+        options,
+    )
+    .await
+    .unwrap();
+    let lane = store.replication.as_ref().unwrap();
+    let (tx, mut outgoing) = mpsc::channel(MAX_IN_FLIGHT);
+    let (closed, _) = watch::channel(false);
+    let session = Session {
+        peer,
+        preferred: false,
+        tx,
+        closed,
+        next: AtomicU64::new(0),
+        replies: Mutex::default(),
+    };
+    let mut pending = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT {
+        let mut call = Box::pin(session.call(lane, Request::Progress, RPC_TIMEOUT));
+        assert!(matches!(poll!(&mut call), Poll::Pending));
+        pending.push(call);
+    }
+    outgoing.recv().await.unwrap();
+    assert!(session
+        .call(lane, Request::Progress, RPC_TIMEOUT)
+        .await
+        .is_err());
+    drop(pending.pop());
+    let mut call = Box::pin(session.call(lane, Request::Progress, RPC_TIMEOUT));
+    assert!(matches!(poll!(&mut call), Poll::Pending));
+    drop(call);
+    drop(pending);
+    assert!(session.replies.lock().unwrap().is_empty());
+    store.shutdown().await.unwrap();
+}

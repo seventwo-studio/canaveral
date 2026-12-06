@@ -199,6 +199,62 @@ async fn domain_conformance() {
 }
 
 #[tokio::test]
+async fn operator_setup_rotation_is_durable_and_single_use() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    store.propose(initialise(store.identity())).await.unwrap();
+
+    let original = verifier(CredentialKind::Setup);
+    let replacement = CredentialKind::Setup
+        .verifier(&format!(
+            "{}{TENANT_TOKEN_BODY}",
+            CredentialKind::Setup.prefix()
+        ))
+        .unwrap();
+    let refresh = command(
+        Actor::Internal,
+        2,
+        None,
+        Mutation::RefreshOperatorSetup {
+            setup: SetupGrant {
+                id: Uuid::from_u128(11),
+                verifier: replacement,
+                expires_at: AT + 100,
+            },
+        },
+    );
+    assert_eq!(
+        store.propose(refresh.clone()).await.unwrap(),
+        Applied::Empty.into()
+    );
+    store.shutdown().await.unwrap();
+
+    let store = open(&path).await;
+    for (verifier, expected) in [(original, false), (replacement, true)] {
+        let result = store
+            .read(Query {
+                actor: Actor::Setup(verifier),
+                at: AT,
+                kind: QueryKind::CheckSetup,
+            })
+            .await
+            .unwrap();
+        if expected {
+            assert!(matches!(result.unwrap().value, View::SetupUsable));
+        } else {
+            assert_eq!(result, Err(ErrorCode::InvalidCredentials));
+        }
+    }
+    redeem(&store, replacement).await;
+    assert_eq!(
+        store.propose(refresh).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into()
+    );
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn restart_after_commit() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
@@ -337,12 +393,15 @@ async fn foreign_or_newer_store_refused() {
     let db = Connection::open(&path).unwrap();
     db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
         .unwrap();
-    db.execute("UPDATE identity SET raft_format = 99", [])
+    db.execute("UPDATE identity SET raft_format = 1", [])
         .unwrap();
     drop(db);
     assert!(matches!(
         SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat { found: 99, .. })
+        Some(OpenError::UnsupportedRaftFormat {
+            found: 1,
+            supported: 2
+        })
     ));
 
     let unrelated = directory.path().join("other.db");
@@ -476,7 +535,7 @@ pub(crate) enum Fault {
     SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
     PauseSnapshot {
         entered: Arc<tokio::sync::Notify>,
-        release: Arc<std::sync::Barrier>,
+        release: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>>,
     },
     ScanWal {
         directory: PathBuf,
@@ -515,8 +574,11 @@ impl Fault {
                 scan_credentials(directory, needles, true);
             }
             Self::PauseSnapshot { entered, release } if point == Point::SnapshotBuild => {
-                entered.notify_one();
-                release.wait();
+                let receiver = release.lock().unwrap().take();
+                if let Some(receiver) = receiver {
+                    entered.notify_one();
+                    receiver.recv_timeout(STARTUP_TIMEOUT).unwrap();
+                }
             }
             _ => {}
         }
@@ -908,7 +970,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn kill_child(path: &Path, case: &str) -> u64 {
+fn kill_child(path: &Path, case: &str, jitter: Duration) -> u64 {
     let snapshot_case = case.starts_with("snapshot_");
     let child_test = if snapshot_case {
         "tests::snapshot_crash_child"
@@ -946,8 +1008,7 @@ fn kill_child(path: &Path, case: &str) -> u64 {
             acked += 1;
         }
         if case == "random" && message == "GO" {
-            let jitter = Uuid::new_v4().as_bytes()[0] as u64;
-            thread::sleep(Duration::from_micros(jitter * 137));
+            thread::sleep(jitter);
             break;
         }
         if message == "PARKED" {
@@ -972,68 +1033,88 @@ fn kill_child(path: &Path, case: &str) -> u64 {
 
 #[tokio::test]
 async fn kill_after_ack() {
-    for case in [
-        "before_append",
-        "after_append",
-        "mid_apply",
-        "after_apply",
-        "random",
-        "random",
-        "random",
-        "random",
-    ] {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("store.db");
-        let store = create(&path).await;
-        bootstrap(&store).await;
-        store.shutdown().await.unwrap();
-
-        let acked = kill_child(&path, case);
-        // Inspect SQLite before Raft gets a chance to finish replaying the
-        // tail. The next edit must have left either all of its rows or none.
-        let db = Connection::open(&path).unwrap();
-        let latest = Rows::new(&db, None).change_bounds().unwrap().1 .0;
-        let applied = latest - 2;
-        let checkpoint = crate::raft::last_applied(&db).unwrap().unwrap().index;
-        let tail: i64 = db
-            .query_row("SELECT max(position) FROM raft_log", [], |row| row.get(0))
-            .unwrap();
-        let pending = u64::try_from(tail).unwrap() - checkpoint;
-        assert!((acked..=acked + 1).contains(&applied), "case {case}");
-        match case {
-            "before_append" => assert_eq!((applied, pending), (acked, 0)),
-            "after_append" | "mid_apply" => assert_eq!((applied, pending), (acked, 1)),
-            "after_apply" => assert_eq!((applied, pending), (acked + 1, 0)),
-            _ => assert!(applied + pending <= acked + 1),
-        }
-        assert_durable_prefix(&db, applied);
-        drop(db);
-
-        let recovered = open(&path).await;
-        recovered
-            .database
-            .run(move |handle| {
-                assert_durable_prefix(&handle.connection, applied + pending);
-                Ok(())
-            })
-            .await
-            .unwrap();
-        for seq in 1..=acked + 1 {
-            let outcome = recovered.propose(edit(seq)).await.unwrap();
-            let value = installed(outcome);
-            assert_eq!(value.version, seq + 1);
-            assert_eq!(value.name, edit_name(seq));
-        }
-        recovered
-            .database
-            .run(move |handle| {
-                assert_durable_prefix(&handle.connection, acked + 1);
-                Ok(())
-            })
-            .await
-            .unwrap();
-        recovered.shutdown().await.unwrap();
+    for case in ["before_append", "after_append", "mid_apply", "after_apply"] {
+        verify_crash_recovery(case, Duration::ZERO).await;
     }
+    crash_windows(4).await;
+}
+
+#[tokio::test]
+#[ignore = "extended seeded crash-window soak"]
+async fn seeded_crash_soak() {
+    crash_windows(32).await;
+}
+
+async fn crash_windows(trials: usize) {
+    let seed: u64 = std::env::var("CANAVERAL_TEST_SEED")
+        .map_or(Ok(1729), |value| value.parse())
+        .expect("CANAVERAL_TEST_SEED must be a u64");
+    println!("Crash-window seed: {seed}");
+    let mut random = seed;
+    for trial in 0..trials {
+        // Fixed LCG for a reproducible sequence of delays after the child's
+        // GO event. The OS still determines the exact instruction interrupted.
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let jitter = Duration::from_micros((random >> 32) % 35_000);
+        println!("Crash-window trial {trial}: {jitter:?}");
+        verify_crash_recovery("random", jitter).await;
+    }
+}
+
+async fn verify_crash_recovery(case: &str, jitter: Duration) {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    bootstrap(&store).await;
+    store.shutdown().await.unwrap();
+
+    let acked = kill_child(&path, case, jitter);
+    // Inspect SQLite before Raft gets a chance to finish replaying the
+    // tail. The next edit must have left either all of its rows or none.
+    let db = Connection::open(&path).unwrap();
+    let latest = Rows::new(&db, None).change_bounds().unwrap().1 .0;
+    let applied = latest - 2;
+    let checkpoint = crate::raft::last_applied(&db).unwrap().unwrap().index;
+    let tail: i64 = db
+        .query_row("SELECT max(position) FROM raft_log", [], |row| row.get(0))
+        .unwrap();
+    let pending = u64::try_from(tail).unwrap() - checkpoint;
+    assert!((acked..=acked + 1).contains(&applied), "case {case}");
+    match case {
+        "before_append" => assert_eq!((applied, pending), (acked, 0)),
+        "after_append" | "mid_apply" => assert_eq!((applied, pending), (acked, 1)),
+        "after_apply" => assert_eq!((applied, pending), (acked + 1, 0)),
+        _ => assert!(applied + pending <= acked + 1),
+    }
+    assert_durable_prefix(&db, applied);
+    drop(db);
+
+    let recovered = open(&path).await;
+    recovered
+        .database
+        .run(move |handle| {
+            assert_durable_prefix(&handle.connection, applied + pending);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for seq in 1..=acked + 1 {
+        let outcome = recovered.propose(edit(seq)).await.unwrap();
+        let value = installed(outcome);
+        assert_eq!(value.version, seq + 1);
+        assert_eq!(value.name, edit_name(seq));
+    }
+    recovered
+        .database
+        .run(move |handle| {
+            assert_durable_prefix(&handle.connection, acked + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    recovered.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1490,6 +1571,69 @@ async fn rejects_invalid_snapshots_without_replacing_state() {
 }
 
 #[tokio::test]
+async fn snapshot_install_enforces_configured_receive_limits() {
+    let source_dir = tempdir().unwrap();
+    let source = create(&source_dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut image = snapshot::build(&source.database).await.unwrap();
+    let size = image.snapshot.metadata().unwrap().len();
+    let receiver_dir = tempdir().unwrap();
+    let receiver = SqliteStore::create_empty_member(
+        receiver_dir.path().join("store.db"),
+        StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        },
+    )
+    .await
+    .unwrap();
+
+    for (limits, expected) in [
+        (
+            SnapshotLimits {
+                total_bytes: size - 1,
+                ..SnapshotLimits::default()
+            },
+            "invalid snapshot size",
+        ),
+        (
+            SnapshotLimits {
+                total_bytes: size,
+                frame_bytes: 1,
+            },
+            "invalid snapshot frame length",
+        ),
+    ] {
+        receiver.set_snapshot_limits(limits);
+        let error = snapshot::install(
+            &receiver.database,
+            image.meta.clone(),
+            copy_snapshot(&mut image.snapshot),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let health = receiver.health().await.unwrap();
+        assert_eq!(health.last_applied, None);
+        assert_eq!(health.snapshot_size_bytes, None);
+    }
+
+    receiver.set_snapshot_limits(SnapshotLimits {
+        total_bytes: size,
+        ..SnapshotLimits::default()
+    });
+    snapshot::install(&receiver.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    let health = receiver.health().await.unwrap();
+    assert_eq!(health.snapshot_size_bytes, Some(size));
+    assert_eq!(health.snapshot_install_limit_bytes, size);
+    assert!(health.snapshot_approaching_limit);
+    receiver.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn phase_zero_layout_can_snapshot_and_restore() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("store.db");
@@ -1666,6 +1810,28 @@ async fn compaction_restarts_and_receipts_survive_restore() {
         }
         await_purge(&store, previous).await;
         previous = purged(&store).await;
+        store
+            .database
+            .run(move |handle| {
+                let meta: snapshot::Meta =
+                    database::raft_state(&handle.connection, snapshot::SNAPSHOT_META)?.unwrap();
+                let last = meta.last_log_id.unwrap().index;
+                let retained: i64 = handle
+                    .connection
+                    .query_row(
+                        "SELECT count(*) FROM raft_log WHERE position > ?1 AND position <= ?2",
+                        [
+                            database::sql_index(last - policy.retained_entries)?,
+                            database::sql_index(last)?,
+                        ],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(retained, database::sql_index(policy.retained_entries)?);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
     store.shutdown().await.unwrap();
 
@@ -1826,7 +1992,7 @@ async fn kill_during_snapshot_publication_and_purge() {
         bootstrap(&store).await;
         let first = store.propose(edit(1)).await.unwrap();
         store.shutdown().await.unwrap();
-        assert_eq!(kill_child(&path, case), 0);
+        assert_eq!(kill_child(&path, case, Duration::ZERO), 0);
         let reopened = open(&path).await;
         assert!(purged(&reopened).await.is_none());
         let published = snapshot::current(&reopened.database).await.unwrap();
@@ -1843,7 +2009,9 @@ async fn kill_during_snapshot_publication_and_purge() {
 #[tokio::test]
 #[ignore = "local phase 1 snapshot and compaction measurement"]
 async fn measure_snapshot_storage() {
-    use canaveral_domain::{Collection, Object, Organisation, OrganisationState, Transaction};
+    use canaveral_domain::{
+        Collection, Object, Organisation, OrganisationState, OwnerSetup, Transaction,
+    };
     let policy = CompactionOptions {
         entries: None,
         bytes: None,
@@ -1882,6 +2050,7 @@ async fn measure_snapshot_storage() {
                             member_count: 0,
                             project_count: 0,
                             version: 1,
+                            owner_setup: OwnerSetup::Complete,
                         })),
                     )?;
                 }
@@ -2147,16 +2316,12 @@ async fn log_byte_probe_does_not_take_writer() {
     store.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn stopping_builder_interrupts_blocking_scan_before_publication() {
-    let dir = tempdir().unwrap();
-    let store = create(&dir.path().join("store.db")).await;
-    bootstrap(&store).await;
+async fn pause_snapshot_build(store: &SqliteStore) -> (Arc<tokio::sync::Notify>, mpsc::Sender<()>) {
     let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(std::sync::Barrier::new(2));
+    let (release, receiver) = mpsc::channel();
     let fault = Fault::PauseSnapshot {
         entered: entered.clone(),
-        release: release.clone(),
+        release: Arc::new(std::sync::Mutex::new(Some(receiver))),
     };
     store
         .database
@@ -2166,13 +2331,46 @@ async fn stopping_builder_interrupts_blocking_scan_before_publication() {
         })
         .await
         .unwrap();
+    (entered, release)
+}
+
+#[tokio::test]
+async fn snapshot_build_keeps_its_view_while_writes_continue() {
+    let dir = tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    let mut before = snapshot::build(&store.database).await.unwrap();
+    let (entered, release) = pause_snapshot_build(&store).await;
+    let db = store.database.clone();
+    let builder = tokio::spawn(async move { snapshot::build(&db).await });
+    tokio::time::timeout(STARTUP_TIMEOUT, entered.notified())
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(STARTUP_TIMEOUT, store.propose(edit(1))).await;
+    release.send(()).unwrap();
+    assert_eq!(installed(result.unwrap().unwrap()).version, 2);
+    let mut image = tokio::time::timeout(STARTUP_TIMEOUT, builder)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_same_snapshot(&mut before.snapshot, &mut image.snapshot);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_builder_interrupts_blocking_scan_before_publication() {
+    let dir = tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    let (entered, release) = pause_snapshot_build(&store).await;
     let db = store.database.clone();
     let builder = tokio::spawn(async move { snapshot::build(&db).await });
     tokio::time::timeout(STARTUP_TIMEOUT, entered.notified())
         .await
         .unwrap();
     store.database.snapshot_build().stop();
-    release.wait();
+    release.send(()).unwrap();
     let result = tokio::time::timeout(STARTUP_TIMEOUT, builder)
         .await
         .unwrap()
@@ -2335,7 +2533,7 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
             &mut fs::File::create(target.path().join("input.snapshot")).unwrap(),
         )
         .unwrap();
-        assert_eq!(kill_child(&path, point), 0);
+        assert_eq!(kill_child(&path, point, Duration::ZERO), 0);
         let reopened = SqliteStore::open(&path, marker).await.unwrap();
         reopened
             .database

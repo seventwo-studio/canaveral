@@ -30,7 +30,7 @@ openraft::declare_raft_types!(
 );
 
 pub(crate) type Node = Raft<Types, Backend>;
-type Entry = EntryOf<Types>;
+pub(crate) type Entry = EntryOf<Types>;
 pub(crate) type LogId = LogIdOf<Types>;
 pub(crate) type Vote = VoteOf<Types>;
 pub(crate) type Membership = StoredMembershipOf<Types>;
@@ -124,7 +124,7 @@ pub(crate) fn running(raft: &Node) -> bool {
     metrics.running_state.is_ok() && metrics.state != openraft::ServerState::Shutdown
 }
 
-const VOTE: &str = "vote";
+pub(crate) const VOTE: &str = "vote";
 pub(crate) const APPLIED: &str = "applied";
 pub(crate) const MEMBERSHIP: &str = "membership";
 pub(crate) const PURGED: &str = "purged";
@@ -190,7 +190,7 @@ impl Drop for SizeMonitor {
 #[derive(Clone)]
 pub(crate) struct Backend(pub(crate) Database);
 
-fn durable_tail(db: &Connection) -> StorageResult<Option<LogId>> {
+pub(crate) fn durable_tail(db: &Connection) -> StorageResult<Option<LogId>> {
     let entry = db
         .query_row(
             "SELECT entry FROM raft_log ORDER BY position DESC LIMIT 1",
@@ -346,24 +346,11 @@ impl RaftLogStorage<Types> for Backend {
                 let change = if let Some((local, _)) = db.gate() {
                     let candidate = vote.leader_id().node_id;
                     let candidate_last = if candidate == local.node_id {
-                        Some(
-                            durable_tail(&tx)?
-                                .as_ref()
-                                .map(crate::replication::LogPosition::from_log_id),
-                        )
+                        Some(durable_tail(&tx)?)
                     } else {
-                        db.candidate_last(vote).map(|id| {
-                            id.as_ref()
-                                .map(crate::replication::LogPosition::from_log_id)
-                        })
+                        db.candidate_last(vote)
                     };
-                    let change = crate::replication::DurableChange::Vote {
-                        local: *local,
-                        candidate,
-                        term: vote.leader_id().term,
-                        committed: vote.is_committed(),
-                        candidate_last,
-                    };
+                    let change = crate::replication::vote_change(*local, vote, candidate_last);
                     authorize_storage(&db, &tx, &change)?;
                     Some(change)
                 } else {
@@ -401,28 +388,9 @@ impl RaftLogStorage<Types> for Backend {
                     fault.reach(crate::tests::Point::BeforeAppend);
                 }
                 let tx = handle.connection.transaction().map_err(sql_error)?;
-                let gate_entries = db.gate().map(|_| {
-                    entries
-                        .iter()
-                        .map(|entry| {
-                            let (command, voter_sets) = match &entry.payload {
-                                EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
-                                EntryPayload::Membership(membership) => {
-                                    (None, Some(membership.get_joint_config().as_slice()))
-                                }
-                                EntryPayload::Blank => (None, None),
-                            };
-                            crate::replication::GateEntry {
-                                index: Some(entry.log_id.index),
-                                position: Some(crate::replication::LogPosition::from_log_id(
-                                    &entry.log_id,
-                                )),
-                                command,
-                                voter_sets,
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                });
+                let gate_entries = db
+                    .gate()
+                    .map(|_| crate::replication::gate_entries(&entries));
                 let change =
                     if let Some(((local, _), entries)) = db.gate().zip(gate_entries.as_ref()) {
                         let change = crate::replication::DurableChange::Append {
@@ -554,7 +522,9 @@ impl RaftLogStorage<Types> for Backend {
                 if let Some(fault) = &handle.fault {
                     fault.reach(crate::tests::Point::SnapshotPurge);
                 }
-                tx.commit().map_err(sql_error)
+                tx.commit().map_err(sql_error)?;
+                notify_storage(&db, &change);
+                Ok(())
             })
             .await
             .map_err(io_error)

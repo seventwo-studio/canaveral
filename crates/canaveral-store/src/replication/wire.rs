@@ -68,6 +68,7 @@ pub(super) enum Response {
     Snapshot(SnapshotResponse<Types>),
     Unit,
     Refused,
+    Deferred,
     MissingHistory,
     Failed,
 }
@@ -394,6 +395,7 @@ pub(super) async fn send_snapshot(
             lane.authorize(peer.identity).await?;
             Ok(response)
         }
+        Response::Deferred => Err(io::ErrorKind::WouldBlock.into()),
         _ => Err(invalid()),
     }
 }
@@ -401,6 +403,7 @@ pub(super) async fn send_snapshot(
 fn unit(response: Response) -> io::Result<()> {
     match response {
         Response::Unit => Ok(()),
+        Response::Deferred => Err(io::ErrorKind::WouldBlock.into()),
         _ => Err(invalid()),
     }
 }

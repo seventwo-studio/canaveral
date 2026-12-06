@@ -24,8 +24,11 @@ user-only file and prints the session metadata. Use `--session-file` for
 separate sign-ins, such as an operator and a tenant owner. To join under an
 existing account, sign in and use `setup --accept` with the invitation token.
 Use `org create --self-owner` to take the initial ownership grant directly.
-A session file
-belongs to the exact API origin that issued it.
+As an operator, use `org replace-setup <organisation-id>` while `ownerSetup`
+is `pending`. The command invalidates the previous credential and prints
+the new one once in `setupCredential`. As an organisation owner, pass the
+pending member ID as the second argument to replace that member's setup.
+A session file belongs to the exact API origin that issued it.
 
 `org` manages organisations and pending first-owner setup. `member
 --organisation UUID` manages organisation members and lists setup audit

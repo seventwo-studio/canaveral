@@ -13,6 +13,7 @@ mod tests;
 
 pub use membership::{Configuration, MembershipError, MembershipView, Revision};
 pub use memory::{FaultAction, MemoryNetwork};
+pub(crate) use persistence::{gate_entries, vote_change};
 pub use persistence::{DurableChange, GateState, LogPosition};
 pub use tls::TlsTransport;
 pub use transport::{Channel, Clock, ReceiveFrames, SendFrames, Task, TokioClock, Transport};
@@ -23,7 +24,7 @@ use crate::{
 };
 use canaveral_domain::{Command, Outcome, StoreError};
 use openraft::{
-    errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
+    errors::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
     raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
     vote::RaftLeaderId,
@@ -62,6 +63,8 @@ const DIAL_TIMEOUT: Duration = Duration::from_millis(750);
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const ELECTION_MIN: Duration = Duration::from_millis(500);
 const ELECTION_JITTER_MS: u64 = 350;
+const DEFER_MIN: Duration = Duration::from_millis(20);
+const DEFER_MAX: Duration = Duration::from_millis(160);
 const REFUSED: &str = "replication peer identity refused";
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -136,10 +139,13 @@ pub enum GateDecision {
 }
 
 pub trait ConsensusGate: Send + Sync {
+    /// Fast policy screen for campaigns, local proposals and inbound requests.
     fn check(&self, _request: GateRequest<'_>) -> GateDecision {
         GateDecision::Allow
     }
 
+    /// Durable policy for an exact change or reply. The receiver first runs
+    /// this in a rollback transaction, then storage repeats it at commit.
     fn authorize(
         &self,
         _change: &DurableChange<'_>,
@@ -148,6 +154,7 @@ pub trait ConsensusGate: Send + Sync {
         Ok(GateDecision::Allow)
     }
 
+    /// Observe one committed change under the writer lock.
     fn persisted(&self, _change: &DurableChange<'_>) {}
 }
 
@@ -194,7 +201,7 @@ pub(crate) struct Replication {
     node: OnceLock<Node>,
     writes: OnceLock<mpsc::Sender<QueuedWrite>>,
     sessions: session::Sessions,
-    pub(super) authority: Mutex<()>,
+    authority: Arc<Mutex<()>>,
     last_contact: StateLock<Instant>,
     has_history: AtomicBool,
     #[cfg(test)]
@@ -230,7 +237,7 @@ impl Replication {
             node: OnceLock::new(),
             writes: OnceLock::new(),
             sessions: session::Sessions::default(),
-            authority: Mutex::new(()),
+            authority: Arc::new(Mutex::new(())),
             last_contact: StateLock::new(started),
             has_history: AtomicBool::new(false),
             #[cfg(test)]
@@ -586,7 +593,7 @@ impl Replication {
     }
 
     async fn dispatch(
-        &self,
+        self: &Arc<Self>,
         from: PeerIdentity,
         request: Request,
         incoming: &mut Option<wire::ReceiveSnapshot>,
@@ -594,7 +601,7 @@ impl Replication {
         let node = self.node()?;
         match request {
             Request::Vote { request, pre_vote } => {
-                let _guard = self.authority.lock().await;
+                let guard = self.authority.clone().lock_owned().await;
                 self.authorize_voter(from).await?;
                 let local = self.local;
                 let may_vote = node
@@ -614,24 +621,38 @@ impl Replication {
                     return Err(refused());
                 }
                 let term = verified_vote(from, &request.vote, false)?;
-                self.gate(GateRequest::Vote {
+                if self.options.gate.check(GateRequest::Vote {
                     candidate: from,
                     term,
                     pre_vote,
-                })?;
-                if !pre_vote {
-                    self.database
-                        .remember_candidate(request.vote, request.last_log_id);
+                }) == GateDecision::Refuse
+                {
+                    return Ok(Response::Deferred);
                 }
-                let response = if pre_vote {
-                    node.pre_vote(request).await
-                } else {
-                    node.vote(request).await
-                };
-                response.map(Response::Vote).map_err(|_| unavailable())
+                let change =
+                    persistence::vote_change(local, request.vote, Some(request.last_log_id));
+                if !persistence::admit(&self.database, move |tx, gate| {
+                    persistence::permits(tx, gate, &change)
+                })
+                .await?
+                {
+                    return Ok(Response::Deferred);
+                }
+                let node = node.clone();
+                let database = self.database.clone();
+                finish_admitted(guard, async move {
+                    let response = if pre_vote {
+                        node.pre_vote(request).await
+                    } else {
+                        database.remember_candidate(request.vote, request.last_log_id);
+                        node.vote(request).await
+                    };
+                    response.map(Response::Vote).map_err(|_| unavailable())
+                })
+                .await
             }
             Request::Append(request, admit_learner) => {
-                let _guard = self.authority.lock().await;
+                let guard = self.authority.clone().lock_owned().await;
                 self.authorize_voter(from).await?;
                 let term = verified_vote(from, &request.vote, true)?;
                 if !admit_learner && !self.has_history().await? {
@@ -644,61 +665,62 @@ impl Replication {
                 }) {
                     return Err(invalid());
                 }
-                let entries = request
-                    .entries
-                    .iter()
-                    .map(|entry| {
-                        let (command, voter_sets) = match &entry.payload {
-                            EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
-                            EntryPayload::Membership(membership) => {
-                                (None, Some(membership.get_joint_config().as_slice()))
-                            }
-                            EntryPayload::Blank => (None, None),
-                        };
-                        GateEntry {
-                            index: Some(entry.log_id.index),
-                            position: Some(crate::replication::LogPosition::from_log_id(
-                                &entry.log_id,
-                            )),
-                            command,
-                            voter_sets,
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                self.gate(GateRequest::Append {
+                let entries = persistence::gate_entries(&request.entries);
+                if self.options.gate.check(GateRequest::Append {
                     leader: from,
                     term,
                     committed_index: request.leader_commit.map(|id| id.index),
                     entries: &entries,
-                })?;
-                let result = node
-                    .append_entries(request)
+                }) == GateDecision::Refuse
+                {
+                    return Ok(Response::Deferred);
+                }
+                let committed = node
+                    .with_raft_state(|state| state.local_committed().copied())
                     .await
                     .map_err(|_| unavailable())?;
-                if let Ok(through) = result {
-                    let database = self.database.clone();
-                    database
-                        .clone()
-                        .run(move |handle| {
-                            let tx = handle
-                                .connection
-                                .transaction()
-                                .map_err(crate::database::sql_error)?;
-                            let acknowledgement = DurableChange::AppendAcknowledgement {
-                                leader: from,
-                                term,
-                                through: through.as_ref().map(LogPosition::from_log_id),
-                            };
-                            crate::raft::authorize_storage(&database, &tx, &acknowledgement)?;
-                            tx.commit().map_err(crate::database::sql_error)?;
-                            crate::raft::notify_storage(&database, &acknowledgement);
-                            Ok(())
-                        })
+                let planned = request.clone();
+                let local = self.local;
+                if !persistence::admit(&self.database, move |tx, gate| {
+                    persistence::admits_append(tx, gate, local, from, &planned, committed)
+                })
+                .await?
+                {
+                    return Ok(Response::Deferred);
+                }
+                let lane = self.clone();
+                let node = node.clone();
+                finish_admitted(guard, async move {
+                    let result = node
+                        .append_entries(request)
                         .await
                         .map_err(|_| unavailable())?;
-                    *self.last_contact.lock().unwrap() = self.clock().now();
-                }
-                Ok(Response::Append(result.map_err(Into::into)))
+                    if let Ok(through) = result {
+                        let database = lane.database.clone();
+                        database
+                            .clone()
+                            .run(move |handle| {
+                                let tx = handle
+                                    .connection
+                                    .transaction()
+                                    .map_err(crate::database::sql_error)?;
+                                let acknowledgement = DurableChange::AppendAcknowledgement {
+                                    leader: from,
+                                    term,
+                                    through: through.as_ref().map(LogPosition::from_log_id),
+                                };
+                                crate::raft::authorize_storage(&database, &tx, &acknowledgement)?;
+                                tx.commit().map_err(crate::database::sql_error)?;
+                                crate::raft::notify_storage(&database, &acknowledgement);
+                                Ok(())
+                            })
+                            .await
+                            .map_err(|_| unavailable())?;
+                        *lane.last_contact.lock().unwrap() = lane.clock().now();
+                    }
+                    Ok(Response::Append(result.map_err(Into::into)))
+                })
+                .await
             }
             Request::Progress => {
                 self.authorize(from).await?;
@@ -743,6 +765,16 @@ impl Replication {
                 if size == 0 || size > limits.total_bytes {
                     return Err(invalid());
                 }
+                {
+                    let _guard = self.authority.lock().await;
+                    self.authorize_voter(from).await?;
+                    if !self
+                        .admit_snapshot(from, vote, meta.last_log_id.ok_or_else(invalid)?)
+                        .await?
+                    {
+                        return Ok(Response::Deferred);
+                    }
+                }
                 *incoming = Some(
                     wire::ReceiveSnapshot::begin(
                         self.database.directory(),
@@ -776,7 +808,7 @@ impl Replication {
                     .await?;
                 #[cfg(test)]
                 tests::pause(&self.pause_install).await;
-                let _guard = self.authority.lock().await;
+                let guard = self.authority.clone().lock_owned().await;
                 self.authorize_voter(from).await?;
                 let position = image.1.meta.last_log_id.ok_or_else(invalid)?;
                 let vote = image.0;
@@ -792,18 +824,46 @@ impl Replication {
                 if !admissible {
                     return Err(invalid());
                 }
-                self.gate(GateRequest::Append {
-                    leader: from,
-                    term: vote.leader_id().term(),
-                    committed_index: Some(position.index),
-                    entries: &[],
-                })?;
-                node.install_full_snapshot(vote, image.1)
-                    .await
-                    .map(Response::Snapshot)
-                    .map_err(|_| unavailable())
+                if !self.admit_snapshot(from, vote, position).await? {
+                    return Ok(Response::Deferred);
+                }
+                let node = node.clone();
+                finish_admitted(guard, async move {
+                    node.install_full_snapshot(vote, image.1)
+                        .await
+                        .map(Response::Snapshot)
+                        .map_err(|_| unavailable())
+                })
+                .await
             }
         }
+    }
+
+    async fn admit_snapshot(
+        &self,
+        from: PeerIdentity,
+        vote: Vote,
+        position: crate::raft::LogId,
+    ) -> io::Result<bool> {
+        if self.options.gate.check(GateRequest::Append {
+            leader: from,
+            term: vote.leader_id().term(),
+            committed_index: Some(position.index),
+            entries: &[],
+        }) == GateDecision::Refuse
+        {
+            return Ok(false);
+        }
+        let local = self.local;
+        let committed = self
+            .node()?
+            .with_raft_state(|state| state.local_committed().copied())
+            .await
+            .map_err(|_| unavailable())?;
+        persistence::admit(&self.database, move |tx, gate| {
+            persistence::admits_snapshot(tx, gate, local, vote, position, committed)
+        })
+        .await
     }
 
     async fn known_leader(&self) -> io::Result<Peer> {
@@ -884,6 +944,20 @@ impl Replication {
 
 pub(crate) struct Workers(Vec<JoinHandle<()>>);
 
+// A caller or session can time out after Raft accepts an RPC. Keep the
+// admission guard until the engine and its post-flush checks have finished.
+async fn finish_admitted(
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    operation: impl Future<Output = io::Result<Response>> + Send + 'static,
+) -> io::Result<Response> {
+    tokio::spawn(async move {
+        let _guard = guard;
+        operation.await
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
 impl Workers {
     pub(crate) async fn stop(mut self) {
         for task in &self.0 {
@@ -960,10 +1034,44 @@ impl RaftNetworkV2<Types> for Client {
         )
         .await
         .map_err(|_| Unreachable::from_string("Raft peer unavailable"))?;
-        match self
-            .call(Request::Append(request, admit_learner), &option)
-            .await?
-        {
+        let clock = lane.clock();
+        let expires = clock.now() + option.hard_ttl().min(RPC_TIMEOUT);
+        let mut backoff = DEFER_MIN;
+        let mut was_deferred = false;
+        let response = loop {
+            let remaining = expires.saturating_duration_since(clock.now());
+            if remaining.is_zero() {
+                return Err(deferred());
+            }
+            let reply = lane
+                .rpc(
+                    &peer,
+                    Request::Append(request.clone(), admit_learner),
+                    remaining,
+                )
+                .await
+                .map_err(|error| {
+                    if was_deferred && error.kind() == io::ErrorKind::TimedOut {
+                        deferred()
+                    } else {
+                        Unreachable::from_string("Raft peer unavailable").into()
+                    }
+                })?;
+            if !matches!(reply, Response::Deferred) {
+                break reply;
+            }
+            was_deferred = true;
+            // Openraft sends empty matching-prefix heartbeats independently.
+            // Retain a single suffix here, without reporting a conflict or match.
+            if request.entries.is_empty()
+                || backoff >= expires.saturating_duration_since(clock.now())
+            {
+                return Err(deferred());
+            }
+            clock.sleep(backoff).await;
+            backoff = (backoff * 2).min(DEFER_MAX);
+        };
+        match response {
             Response::MissingHistory => {
                 Err(Unreachable::from_string("replication peer lost durable history").into())
             }
@@ -988,6 +1096,7 @@ impl RaftNetworkV2<Types> for Client {
             .await?
         {
             Response::Vote(result) => Ok(result),
+            Response::Deferred => Err(deferred()),
             _ => Err(Unreachable::from_string("invalid vote response").into()),
         }
     }
@@ -1008,6 +1117,7 @@ impl RaftNetworkV2<Types> for Client {
             .await?
         {
             Response::Vote(result) => Ok(result),
+            Response::Deferred => Err(deferred()),
             _ => Err(Unreachable::from_string("invalid pre-vote response").into()),
         }
     }
@@ -1026,11 +1136,21 @@ impl RaftNetworkV2<Types> for Client {
         let peer = self.member.peer(lane.local);
         tokio::select! {
             result = deadline(lane.clock(), SNAPSHOT_TIMEOUT, wire::send_snapshot(lane, &peer, vote, snapshot)) => {
-                result.map_err(|_| Unreachable::from_string("snapshot transfer failed").into())
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        lane.clock().sleep(DEFER_MAX).await;
+                        Err(NetworkError::from_string("snapshot admission deferred").into())
+                    }
+                    result => result.map_err(|_| Unreachable::from_string("snapshot transfer failed").into()),
+                }
             }
             error = cancel => Err(error.into()),
         }
     }
+}
+
+fn deferred() -> RPCError<Types> {
+    NetworkError::from_string("consensus admission deferred").into()
 }
 
 pub(crate) fn bounded_command(command: &Command) -> bool {

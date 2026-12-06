@@ -1,6 +1,12 @@
 use super::{GateEntry, PeerIdentity};
-use crate::{database, raft::LogId};
-use rusqlite::Connection;
+use crate::{
+    database,
+    raft::{self, Entry, LogId, Vote},
+    Database,
+};
+use canaveral_domain::StorageResult;
+use openraft::{raft::AppendEntriesRequest, EntryPayload};
+use rusqlite::{Connection, OptionalExtension};
 use std::io;
 use uuid::Uuid;
 
@@ -101,8 +107,14 @@ impl crate::SqliteStore {
         &self,
         edit: impl FnOnce(&mut GateState<'_>) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
+        let admission = if let Some(lane) = &self.replication {
+            Some(lane.authority.clone().lock_owned().await)
+        } else {
+            None
+        };
         self.database
             .run(move |handle| {
+                let _admission = admission;
                 let tx = handle
                     .connection
                     .transaction()
@@ -116,4 +128,209 @@ impl crate::SqliteStore {
             .await
             .map_err(crate::raft::io_error)?
     }
+}
+
+pub(crate) fn gate_entries(entries: &[Entry]) -> Vec<GateEntry<'_>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let (command, voter_sets) = match &entry.payload {
+                EntryPayload::Normal(prepared) => (Some(&prepared.0), None),
+                EntryPayload::Membership(membership) => {
+                    (None, Some(membership.get_joint_config().as_slice()))
+                }
+                EntryPayload::Blank => (None, None),
+            };
+            GateEntry {
+                index: Some(entry.log_id.index),
+                position: Some(LogPosition::from_log_id(&entry.log_id)),
+                command,
+                voter_sets,
+            }
+        })
+        .collect()
+}
+
+fn log_at(tx: &Connection, index: u64) -> StorageResult<Option<LogId>> {
+    let bytes: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT entry FROM raft_log WHERE position = ?1",
+            [database::sql_index(index)?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(database::sql_error)?;
+    if let Some(bytes) = bytes {
+        return Ok(Some(database::decode::<Entry>(&bytes)?.log_id));
+    }
+    let purged: Option<LogId> = database::raft_state(tx, raft::PURGED)?;
+    Ok(purged.filter(|id| id.index == index))
+}
+
+/// Evaluate the same policy that will run in storage, with gate writes visible
+/// to subsequent checks in this admission and rolled back before dispatch.
+pub(super) async fn admit(
+    db: &Database,
+    evaluate: impl FnOnce(&Connection, &dyn super::ConsensusGate) -> StorageResult<bool>
+        + Send
+        + 'static,
+) -> io::Result<bool> {
+    let gate = db.gate().expect("replicated store gate").1.clone();
+    db.run(move |handle| {
+        let tx = handle
+            .connection
+            .transaction()
+            .map_err(database::sql_error)?;
+        let result = evaluate(&tx, gate.as_ref());
+        tx.rollback().map_err(database::sql_error)?;
+        result
+    })
+    .await
+    .map_err(raft::io_error)
+}
+
+pub(super) fn permits(
+    tx: &Connection,
+    gate: &dyn super::ConsensusGate,
+    change: &DurableChange<'_>,
+) -> StorageResult<bool> {
+    gate.authorize(change, &mut GateState::new(tx))
+        .map(|decision| decision == super::GateDecision::Allow)
+        .map_err(|_| canaveral_domain::StoreError::Unavailable)
+}
+
+pub(crate) fn vote_change(
+    local: PeerIdentity,
+    vote: Vote,
+    candidate_last: Option<Option<LogId>>,
+) -> DurableChange<'static> {
+    DurableChange::Vote {
+        local,
+        candidate: vote.leader_id().node_id,
+        term: vote.leader_id().term,
+        committed: vote.is_committed(),
+        candidate_last: candidate_last.map(|id| id.as_ref().map(LogPosition::from_log_id)),
+    }
+}
+
+fn admits_leader_vote(
+    tx: &Connection,
+    gate: &dyn super::ConsensusGate,
+    local: PeerIdentity,
+    vote: Vote,
+) -> StorageResult<bool> {
+    let current: Option<Vote> = database::raft_state(tx, raft::VOTE)?;
+    Ok(current.is_some_and(|current| current >= vote)
+        || permits(tx, gate, &vote_change(local, vote, None))?)
+}
+
+pub(super) fn admits_append(
+    tx: &Connection,
+    gate: &dyn super::ConsensusGate,
+    local: PeerIdentity,
+    leader: PeerIdentity,
+    request: &AppendEntriesRequest<raft::Types>,
+    committed: Option<LogId>,
+) -> StorageResult<bool> {
+    let vote = request.vote;
+    let current: Option<Vote> = database::raft_state(tx, raft::VOTE)?;
+    if current.is_some_and(|current| current > vote) {
+        return Ok(true);
+    }
+    if !admits_leader_vote(tx, gate, local, vote)? {
+        return Ok(false);
+    }
+    let matches = |id: LogId| -> StorageResult<bool> {
+        Ok(committed.is_some_and(|through| id.index <= through.index)
+            || log_at(tx, id.index)? == Some(id))
+    };
+    let tail = raft::durable_tail(tx)?;
+    let truncate = |at: u64| -> StorageResult<(Option<LogId>, bool)> {
+        if tail.is_none_or(|tail| tail.index < at) {
+            return Ok((tail, true));
+        }
+        let keep = match at.checked_sub(1) {
+            Some(index) => log_at(tx, index)?,
+            None => None,
+        };
+        let allowed = permits(
+            tx,
+            gate,
+            &DurableChange::Truncate {
+                keep: keep.as_ref().map(LogPosition::from_log_id),
+            },
+        )?;
+        Ok((keep, allowed))
+    };
+    if let Some(previous) = request.prev_log_id {
+        if !matches(previous)? {
+            return truncate(previous.index).map(|(_, allowed)| allowed);
+        }
+    }
+    for (offset, entry) in request.entries.iter().enumerate() {
+        if !matches(entry.log_id)? {
+            let (previous, allowed) = truncate(entry.log_id.index)?;
+            if !allowed
+                || !permits(
+                    tx,
+                    gate,
+                    &DurableChange::Append {
+                        local,
+                        previous: previous.as_ref().map(LogPosition::from_log_id),
+                        entries: &gate_entries(&request.entries[offset..]),
+                    },
+                )?
+            {
+                return Ok(false);
+            }
+            break;
+        }
+    }
+    permits(
+        tx,
+        gate,
+        &DurableChange::AppendAcknowledgement {
+            leader,
+            term: vote.leader_id().term,
+            through: request
+                .entries
+                .last()
+                .map(|entry| entry.log_id)
+                .or(request.prev_log_id)
+                .as_ref()
+                .map(LogPosition::from_log_id),
+        },
+    )
+}
+
+pub(super) fn admits_snapshot(
+    tx: &Connection,
+    gate: &dyn super::ConsensusGate,
+    local: PeerIdentity,
+    vote: Vote,
+    through: LogId,
+    committed: Option<LogId>,
+) -> StorageResult<bool> {
+    if !admits_leader_vote(tx, gate, local, vote)? {
+        return Ok(false);
+    }
+    if Some(through) > committed
+        && log_at(tx, through.index)?.is_some_and(|id| id != through)
+        && !permits(
+            tx,
+            gate,
+            &DurableChange::Truncate {
+                keep: committed.as_ref().map(LogPosition::from_log_id),
+            },
+        )?
+    {
+        return Ok(false);
+    }
+    permits(
+        tx,
+        gate,
+        &DurableChange::Snapshot {
+            through: LogPosition::from_log_id(&through),
+        },
+    )
 }

@@ -37,6 +37,18 @@ struct Links {
     cuts: HashSet<Direction>,
     rules: HashMap<Direction, VecDeque<FaultAction>>,
     noisy: bool,
+    #[cfg(test)]
+    observed: FaultCounts,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FaultCounts {
+    pub drop: usize,
+    pub delay: usize,
+    pub duplicate: usize,
+    pub reorder: usize,
+    pub partition: usize,
 }
 
 /// An isolated in-memory network with directional, seeded frame faults.
@@ -103,6 +115,11 @@ impl MemoryNetwork {
             .rules
             .get(&(from, to))
             .map_or(0, VecDeque::len)
+    }
+
+    #[cfg(test)]
+    pub(super) fn observed(&self) -> FaultCounts {
+        self.0.network.lock().unwrap().observed
     }
 }
 
@@ -185,6 +202,10 @@ impl SendMemory {
         let mut links = self.network.0.network.lock().unwrap();
         self.ordinal += 1;
         if links.cuts.contains(&self.direction) {
+            #[cfg(test)]
+            {
+                links.observed.partition += 1;
+            }
             return Some(FaultAction::Drop);
         }
         if let Some(rules) = links.rules.get_mut(&self.direction) {
@@ -196,7 +217,10 @@ impl SendMemory {
                     _ => true,
                 };
                 if matches {
-                    return rules.pop_front();
+                    let action = rules.pop_front();
+                    #[cfg(test)]
+                    links.observed.record(action);
+                    return action;
                 }
             }
         }
@@ -204,20 +228,41 @@ impl SendMemory {
             ^ self.ordinal
             ^ self.direction.0.as_u128() as u64
             ^ (self.direction.1.as_u128() as u64).rotate_left(17);
-        if links.noisy {
+        let action = if links.noisy {
             match mix(seed) % 53 {
-                0 => return Some(FaultAction::Drop),
-                1 => return Some(FaultAction::Duplicate),
-                2 => return Some(FaultAction::Reorder),
-                3..=5 => return Some(FaultAction::Delay(Duration::from_millis(1 + seed % 50))),
-                _ => {}
+                0 => Some(FaultAction::Drop),
+                1 => Some(FaultAction::Duplicate),
+                2 => Some(FaultAction::Reorder),
+                3..=5 => Some(FaultAction::Delay(Duration::from_millis(1 + seed % 50))),
+                _ => None,
             }
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if links.noisy {
+            links.observed.record(action);
         }
-        None
+        action
     }
 
     async fn transmit(&self, frame: Vec<u8>) -> io::Result<()> {
         self.sender.send(frame).await.map_err(|_| unavailable())
+    }
+}
+
+#[cfg(test)]
+impl FaultCounts {
+    fn record(&mut self, action: Option<FaultAction>) {
+        match action {
+            Some(
+                FaultAction::Drop | FaultAction::DropAppendReply | FaultAction::DropProposalReply,
+            ) => self.drop += 1,
+            Some(FaultAction::Delay(_)) => self.delay += 1,
+            Some(FaultAction::Duplicate) => self.duplicate += 1,
+            Some(FaultAction::Reorder) => self.reorder += 1,
+            _ => {}
+        }
     }
 }
 

@@ -466,6 +466,11 @@ impl SqliteStore {
         self.marker
     }
 
+    /// Return the receive limits configured for this process.
+    pub fn snapshot_limits(&self) -> SnapshotLimits {
+        self.database.snapshot_limits()
+    }
+
     /// Change this node's receive limits. Local snapshot builds are unbounded.
     pub fn set_snapshot_limits(&self, limits: SnapshotLimits) {
         self.database.set_snapshot_limits(limits);

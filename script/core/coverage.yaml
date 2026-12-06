@@ -1,0 +1,843 @@
+# Stable capability IDs and exact test names. See docs/core/testing.md.
+coverage:
+  - capabilities:
+      - api:getInstallation
+      - api:editInstallation
+      - api:getInstallationDiagnostics
+      - api:listNodes
+      - api:getNode
+      - api:editNode
+      - api:listOrganisations
+      - api:getOrganisation
+      - api:createOrganisation
+      - api:editOrganisation
+      - api:listOrganisationMembers
+      - api:getOrganisationMember
+      - api:createOrganisationMember
+      - api:editOrganisationMember
+      - api:deleteOrganisationMember
+      - api:listSetupAudit
+      - api:getSetupAudit
+      - api:issueSetupCredential
+      - api:issueFirstOwnerSetup
+      - api:listProjects
+      - api:getProject
+      - api:createProject
+      - api:editProject
+      - api:deleteProject
+      - api:listProjectMembers
+      - api:getProjectMember
+      - api:createProjectMember
+      - api:editProjectMember
+      - api:deleteProjectMember
+      - api:listProjectKeys
+      - api:getProjectKey
+      - api:createProjectKey
+      - api:deleteProjectKey
+      - api:listGrantCandidates
+      - api:getMe
+      - api:editMe
+      - api:redeemSetup
+      - api:signIn
+      - api:signOut
+      - api:watchResources
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+  - capabilities:
+      - error:invalid_request
+      - error:method_not_allowed
+      - error:payload_too_large
+      - error:unsupported_media_type
+      - error:upgrade_required
+    checks:
+      - job: core/foundation
+        tests:
+          - http::adapter_rejections_match_openapi
+  - capabilities:
+      - error:unauthenticated
+      - error:not_found
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - http::hidden_nested_objects_are_indistinguishable_from_missing
+  - capabilities:
+      - error:invalid_credentials
+    checks:
+      - job: core/foundation
+        tests:
+          - http::setup_credential_once
+          - http::signin_rate_limit
+  - capabilities:
+      - error:forbidden
+    checks:
+      - job: core/foundation
+        tests:
+          - http::existing_account_accepts_invitation
+  - capabilities:
+      - error:origin_rejected
+    checks:
+      - job: core/foundation
+        tests:
+          - http::origin_checks
+  - capabilities:
+      - error:request_timeout
+    checks:
+      - job: core/foundation
+        tests:
+          - http::request_deadlines_and_header_limits
+  - capabilities:
+      - error:operation_conflict
+      - error:version_conflict
+      - error:precondition_required
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+  - capabilities:
+      - error:already_exists
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+  - capabilities:
+      - error:first_owner_setup_complete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+  - capabilities:
+      - error:parent_not_empty
+      - error:last_owner
+    checks:
+      - job: core/foundation
+        tests:
+          - http::nonempty_parent_and_last_owner_conflicts_match_openapi
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - error:membership_fanout_exceeded
+    checks:
+      - job: core/foundation
+        tests:
+          - http::membership_fanout_boundary_rejects_without_partial_rename
+  - capabilities:
+      - error:cursor_expired
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+  - capabilities:
+      - error:receipt_quota_exceeded
+    checks:
+      - job: core/foundation
+        tests:
+          - http::receipt_quota_still_replays
+  - capabilities:
+      - error:rate_limited
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+          - http::setup_source_budget_is_independent_of_sign_in
+          - http::four_hundred_watches_are_bounded_and_idle_watches_do_not_poll
+  - capabilities:
+      - error:internal
+      - error:unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::store_failures_match_openapi
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:all-error-and-event-schemas
+    checks:
+      - job: core/foundation
+        tests:
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - command:Initialise
+      - command:ReportInventory
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - command:RefreshOperatorSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:IssueFirstOwnerSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - command:EditInstallation
+      - command:EditNode
+      - command:CreateOrganisation
+      - command:EditOrganisation
+      - command:CreateOrganisationMember
+      - command:EditOrganisationMember
+      - command:IssueSetup
+      - command:CreateProject
+      - command:EditProject
+      - command:CreateProjectMember
+      - command:EditProjectMember
+      - command:CreateProjectKey
+      - command:Delete
+      - command:EditMe
+      - command:RedeemSetup
+      - command:AcceptSetup
+      - command:SignIn
+      - command:SignOut
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:LocalNode
+      - query:LocalInstallationStatus
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - durable::system_install_contract
+  - capabilities:
+      - query:CheckSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::setup_credential_once
+          - canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use
+  - capabilities:
+      - query:Login
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+  - capabilities:
+      - query:Session
+    checks:
+      - job: core/foundation
+        tests:
+          - http::revoke_during_watch
+          - http::tenant_matrix
+  - capabilities:
+      - query:WatchCheckpoint
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - query:Get
+      - query:List
+      - query:GrantCandidates
+      - query:Me
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - state:OrganisationState.active
+      - state:OrganisationState.disabled
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - state:OwnerSetup.pending
+      - state:OwnerSetup.complete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - watch-refusal:Unauthenticated
+      - watch-refusal:NoAccess
+      - watch-refusal:StoreUnavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - watch-refusal:CursorExpired
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+  - capabilities:
+      - cli:serve
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - cli:setup-credential
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::pending_foreground_setup_survives_loss_of_runtime_files
+  - capabilities:
+      - cli:setup
+      - cli:login
+      - cli:status
+      - cli:org
+      - cli:org create
+      - cli:org list
+      - cli:org show
+      - cli:org replace-setup
+      - cli:project
+      - cli:project create
+      - cli:project list
+      - cli:key
+      - cli:key create
+      - cli:key list
+    checks:
+      - job: core/foundation
+        tests:
+          - http::cli_end_to_end
+  - capabilities:
+      - cli:logout
+      - cli:whoami
+      - cli:org update
+      - cli:member
+      - cli:member create
+      - cli:member list
+      - cli:member show
+      - cli:member update
+      - cli:member delete
+      - cli:member audit
+      - cli:project show
+      - cli:project update
+      - cli:project delete
+      - cli:key show
+      - cli:key delete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::cli_edits_and_reads_resources
+  - capabilities:
+      - config-limit:max_connections
+      - config-limit:max_connections_per_prefix
+      - config-limit:max_watch_streams
+      - config-limit:max_watches_per_principal
+      - config-limit:watch_ping_seconds
+      - config-limit:watch_missed_pongs
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_configuration_applies_transport_limits
+  - capabilities:
+      - config-limit:snapshot_total_bytes
+      - config-limit:snapshot_frame_bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::config::tests::daemon_reapplies_snapshot_limits_on_startup
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - config-limit:compaction.entries
+      - config-limit:compaction.retained_entries
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+  - capabilities:
+      - config-limit:compaction.bytes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+  - capabilities:
+      - limit:connections
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+          - http::connection_limit_refuses_excess_socket
+  - capabilities:
+      - limit:connections_per_prefix
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::transport::tests::connection_limit_counts_prefixes_and_releases_slots
+  - capabilities:
+      - limit:watch_streams
+      - limit:watches_per_principal
+    checks:
+      - job: core/foundation
+        tests:
+          - http::four_hundred_watches_are_bounded_and_idle_watches_do_not_poll
+          - http::unanswered_watch_pings_release_the_stream_without_store_reads
+  - capabilities:
+      - limit:watch_ping_interval
+      - limit:watch_missed_pongs
+    checks:
+      - job: core/foundation
+        tests:
+          - http::unanswered_watch_pings_release_the_stream_without_store_reads
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+  - capabilities:
+      - limit:header_timeout
+      - limit:body_timeout
+      - limit:request_timeout
+    checks:
+      - job: core/foundation
+        tests:
+          - http::request_deadlines_and_header_limits
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+  - capabilities:
+      - trait:Store.propose
+      - trait:Store.read
+      - trait:Store.changes
+      - trait:Reader.get
+      - trait:Reader.objects
+      - trait:Reader.change_bounds
+      - trait:Reader.change_rows
+      - trait:Transaction.put
+      - trait:Transaction.append_change
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+  - capabilities:
+      - feature:command-wire
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:password-hashing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::credentials::tests::passwords_use_salted_argon2id
+  - capabilities:
+      - feature:credential-formats
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::credentials::tests::credentials_have_canonical_encoding_and_separate_namespaces
+  - capabilities:
+      - feature:credential-redaction
+    checks:
+      - job: core/foundation
+        tests:
+          - http::no_secret_in_output
+          - canaveral_store::tests::no_plaintext_credentials
+  - capabilities:
+      - feature:static-hosting
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::dashboard::tests::dashboard_directory_obeys_hosting_rules_and_overrides_default
+          - canaverald::dashboard::tests::dashboard_without_assets_serves_the_builtin_page
+  - capabilities:
+      - feature:embedded-dashboard
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-embedded::dashboard::tests::embedded_dashboard_obeys_hosting_rules_and_negotiates_gzip
+  - capabilities:
+      - feature:watch-delivery
+      - feature:watch-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::revoke_during_watch
+          - http::watch_survives_project_creation_and_unrelated_membership_removal
+          - canaverald::watch::tests::stalled_frame_delivery_does_not_hold_the_mutation_gate
+  - capabilities:
+      - feature:watch-cursor-isolation
+      - feature:list-cursor-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+          - http::hidden_nested_objects_are_indistinguishable_from_missing
+  - capabilities:
+      - feature:watch-pending-auth-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:member-rename-watch-visibility
+      - feature:invitation-audit-note
+    checks:
+      - job: core/foundation
+        tests:
+          - http::member_rename_and_invitation_note_follow_watch_visibility
+  - capabilities:
+      - feature:first-owner-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - http::cli_end_to_end
+  - capabilities:
+      - feature:receipt-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - http::receipt_isolation
+  - capabilities:
+      - feature:domain-conformance
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - feature:durable-commit
+      - feature:durable-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::effective_durability_settings
+          - canaveral_store::tests::kill_after_ack
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - feature:durable-apply-atomicity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::apply_is_atomic_on_error
+          - canaveral_domain::store::tests::memory_proposal_rolls_back_after_writes
+  - capabilities:
+      - feature:restart-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::store_identity_is_recovered_and_missing_database_fails_closed
+          - durable::nested_runtime_first_boot_and_restart
+          - canaveral_store::tests::restart_after_commit
+  - capabilities:
+      - feature:durable-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::existing_store_refuses_missing_and_empty_files
+          - canaveral_store::tests::corrupt_store_refused
+          - durable::flat_store_is_refused_without_provisioning
+          - durable::state_format_version_is_a_standalone_probe
+          - canaveral_store::tests::phase_zero_layout_can_snapshot_and_restore
+  - capabilities:
+      - feature:snapshot-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::format_version_is_checked_independently_of_checksum
+          - canaveral_store::tests::independently_applied_log_produces_identical_snapshot
+  - capabilities:
+      - feature:snapshot-build-during-apply
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshot_build_keeps_its_view_while_writes_continue
+  - capabilities:
+      - feature:snapshot-install
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::snapshots_round_trip_conformance
+          - canaveral_store::tests::rejects_invalid_snapshots_without_replacing_state
+          - canaveral_store::snapshot::preflight_rejects_malformed_bodies_with_valid_checksums
+          - canaveral_store::tests::snapshot_install_interruptions_leave_old_state
+  - capabilities:
+      - feature:snapshot-compaction
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::compaction_restarts_and_receipts_survive_restore
+          - canaveral_store::tests::purge_beyond_durable_snapshot_preserves_log_and_boundary
+          - canaveral_store::tests::byte_trigger_compacts_after_a_failed_probe
+          - canaveral_store::tests::log_byte_probe_does_not_take_writer
+  - capabilities:
+      - feature:snapshot-crash-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::kill_on_both_sides_of_snapshot_install_commit
+          - canaveral_store::tests::kill_during_snapshot_publication_and_purge
+    # SIGKILL exercises process recovery. Physical power loss requires separate hardware trials.
+  - capabilities:
+      - feature:bootstrap-resume
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_resumes_bootstrap_after_sigkill
+          - canaveral_store::tests::create_resumes_only_pending_bootstrap
+  - capabilities:
+      - feature:empty-member-storage
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::empty_member_startup_and_identity
+  - capabilities:
+      - feature:snapshot-build-backoff
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::snapshot_retry_delay_grows_and_caps
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+  - capabilities:
+      - feature:snapshot-health
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - canaveral_store::tests::optional_snapshot_build_error_retries_without_stopping_raft
+          - canaveral_store::tests::snapshot_install_enforces_configured_receive_limits
+  - capabilities:
+      - feature:snapshot-build-cancellation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::stopping_builder_interrupts_blocking_scan_before_publication
+  - capabilities:
+      - feature:store-lock-release
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::shutdown_releases_duplicated_lock
+  - capabilities:
+      - feature:setup-credential-delivery
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - durable::pending_foreground_setup_survives_loss_of_runtime_files
+  - capabilities:
+      - feature:transport-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::transport::tests::transient_accept_errors_retry_the_listener
+  - capabilities:
+      - feature:tls
+    checks:
+      - job: core/foundation
+        tests:
+          - http::non_loopback_requires_tls
+          - http::tls_sets_secure_cookie
+  - capabilities:
+      - feature:signin-verification-pacing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::auth::tests::sign_in_failure_budget_is_prefix_scoped_and_distributed_failures_are_paced
+  - capabilities:
+      - feature:setup-pool-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::tests::saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget
+  - capabilities:
+      - trait:Clock.now
+      - trait:Clock.sleep
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
+  - capabilities:
+      - trait:Transport.identity
+      - trait:Transport.open
+      - trait:Transport.accept
+      - trait:SendFrames.send
+      - trait:ReceiveFrames.receive
+      - trait:ReceiveFrames.receive_frame
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
+          - canaveral_store::replication::memory::tests::directional_faults_are_ordered_and_seeded
+  - capabilities:
+      - trait:ConsensusGate.check
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote
+          - canaveral_store::replication::tests::local_campaign_can_defer_bootstrap
+  - capabilities:
+      - trait:ConsensusGate.authorize
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::durable_gate_records_self_vote_and_holds_through_apply
+          - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
+  - capabilities:
+      - trait:ConsensusGate.persisted
+      - gate-change:Vote
+      - gate-change:Append
+      - gate-change:AppendAcknowledgement
+      - gate-change:Truncate
+      - gate-change:Purge
+      - gate-change:Snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::every_durable_gate_change_is_observed_once_after_commit
+  - capabilities:
+      - membership-op:view
+      - membership-op:add_learner
+      - membership-op:transition
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
+      - membership-error:Unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+  - capabilities:
+      - membership-error:StaleRevision
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+  - capabilities:
+      - membership-error:InProgress
+      - membership-error:LearnerBehind
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
+      - membership-error:InvalidConfiguration
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::frame_and_membership_identity_are_checked_before_dispatch
+  - capabilities:
+      - replication-limit:MAX_IN_FLIGHT
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::session::pending_requests_are_bounded_and_cancel_releases_capacity
+  - capabilities:
+      - replication-limit:MAX_FRAME_BYTES
+      - replication-limit:MAX_APPEND_BYTES
+      - replication-limit:MAX_APPEND_ENTRIES
+      - replication-limit:MAX_PEERS
+      - replication-limit:MAX_COMMAND_BYTES
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::replication_bounds_frames_appends_commands_and_peers
+  - capabilities:
+      - feature:authenticated-replication
+      - feature:replication-peer-fencing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::frame_and_membership_identity_are_checked_before_dispatch
+          - canaveral_store::replication::tests::stale_voter_cannot_elect_with_a_wiped_incarnation
+          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
+  - capabilities:
+      - feature:replication-trust-replacement
+      - feature:replication-handshake-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::trust_bundle_replacement_disconnects_removed_authority
+          - canaveral_store::replication::tests::tls_processes::stalled_tls_handshake_leaves_capacity_for_a_valid_peer
+  - capabilities:
+      - feature:replication-failover
+      - feature:replication-seeded-faults
+      - feature:replication-receipt-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
+          - canaveral_store::replication::tests::tls_processes::three_tls_processes_fail_over_and_restore_wiped_member
+  - capabilities:
+      - feature:replication-forwarded-reads-and-writes
+      - feature:replication-read-index
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::elect_forward_and_restart_three
+          - canaveral_store::replication::tests::five_nodes_recover_from_one_way_cut_and_lost_reply
+          - canaveral_store::replication::tests::replication_has_no_clock_lease_authority
+  - capabilities:
+      - feature:replication-session-recovery
+      - feature:replication-snapshot-transfer
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::lagging_member_restarts_cut_snapshot_stream
+          - canaveral_store::replication::tests::slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer
+          - canaveral_store::replication::tests::reopen_cleans_only_reserved_snapshot_receive_files
+  - capabilities:
+      - feature:replication-joint-membership
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
+      - feature:replication-gate-repeated-replies
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::durable_hold_defers_duplicate_vote
+          - canaveral_store::replication::tests::durable_hold_defers_already_covered_snapshot_at_finish
+  - capabilities:
+      - feature:replication-gate-deferral
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::suffix_deferral_keeps_matching_prefix_and_other_quorum_progressing
+          - canaveral_store::replication::tests::suffix_deferral_stalls_quorum_until_released
+  - capabilities:
+      - feature:replication-higher-vote-propagation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::raft_applies_higher_vote_from_rejected_append
+  - capabilities:
+      - feature:replication-durable-batching-and-replay
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::concurrent_writes_share_one_full_log_commit
+          - canaveral_store::replication::tests::durable_log_replays_after_state_machine_checkpoint_loss
+  - capabilities:
+      - feature:coverage-registry
+    checks:
+      - job: validate
+        tests:
+          - coverage-checker::missing derived capability fails
+          - coverage-checker::snapshot receiver and compaction limits are derived from Rust
+          - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
+          - coverage-checker::missing or ignored test fails
+          - coverage-checker::nonexistent hosted job fails
+          - coverage-checker::job missing from ci-required fails
+          - coverage-checker::job skipped on pull requests fails
+          - coverage-checker::test command removed from the workflow fails
+          - coverage-checker::undeclared skipped test fails
+          - coverage-checker::expired quarantine fails

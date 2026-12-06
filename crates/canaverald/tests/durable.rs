@@ -832,3 +832,38 @@ fn verbose_version_reports_dashboard_embedding() {
         );
     }
 }
+
+#[tokio::test]
+async fn daemon_configuration_applies_transport_limits() {
+    let work = WorkingDirectory::new();
+    for (name, value) in [
+        ("max_connections", 0),
+        ("max_connections_per_prefix", 0),
+        ("max_watch_streams", 0),
+        ("max_watches_per_principal", 0),
+        ("watch_ping_seconds", 0),
+        ("watch_missed_pongs", 0),
+    ] {
+        for from_file in [true, false] {
+            let config = if from_file {
+                json!({name: value})
+            } else {
+                json!({})
+            };
+            std::fs::write(&work.config, config.to_string()).unwrap();
+            let mut command = Daemon::command(&work, 0);
+            if !from_file {
+                command.args([format!("--{}", name.replace('_', "-")), value.to_string()]);
+            }
+            let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+            assert!(!output.status.success(), "{name} from_file={from_file}");
+            let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert!(
+                diagnostic
+                    .to_string()
+                    .contains("invalid connection, stream or request limits"),
+                "{name} from_file={from_file}"
+            );
+        }
+    }
+}

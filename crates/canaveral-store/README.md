@@ -24,14 +24,20 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 
 ## Disk format
 
-The SQLite application ID identifies Canaveral. Corrupt databases, newer
-schemas and unknown Raft formats are refused. If upgrading a Phase 0 schema 2
-store, **back up first**. The migration is one-way. Schema 3 keeps epoch 1 and
-adds snapshot storage. Schema 4 adds the bootstrap flag and snapshot size.
-A schema 2 binary refuses the upgraded database with `store schema 4 is
-newer than supported schema 2`. The log and vote use Openraft's serialization
-under the exact version pin.
-Changing the pin requires a checked migration and a bump to `raft_format`.
+The SQLite application ID identifies Canaveral. The store refuses corrupt
+databases, newer schemas and unknown Raft formats. Before upgrading a
+Phase 0 schema 2 store with Raft format 2, **back up first**. The migration is
+one-way. Schema 3 keeps epoch 1 and adds snapshot storage. Schema 4 adds the
+bootstrap flag and snapshot size. A schema 2 binary refuses the upgraded
+database with `store schema 4 is newer than supported schema 2`.
+
+Schema 2 adds the `raft_format` field. Format 2 adds the first-owner setup
+state to organisation records and their persisted outcomes and changes.
+The store refuses format 1 and unversioned prototype stores because they
+may carry old domain commands and voter shapes. Voter data carries the node
+ID and an optional address list. The log and vote use Openraft's
+serialization under the exact version pin. Changing the pin requires a
+checked migration of persisted values and a bump to `raft_format`.
 
 | Table | Contents |
 | --- | --- |
@@ -42,8 +48,11 @@ Changing the pin requires a checked migration and a bump to `raft_format`.
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
 
-Collection queries match the complete encoded scope and page over UUID bytes.
-Change reads order integer cursors. Pruning deletes rows inside apply and
+Exact record lookups and pruning use the complete encoded key. Collection
+queries match the complete encoded scope and page over UUID bytes. Retained
+changes page over integer cursors.
+
+Pruning deletes the row inside the apply transaction. SQLite
 `secure_delete=ON` scrubs deleted content from ordinary table pages.
 Older WAL frames may retain prior page images until checkpoint and reuse.
 
@@ -180,26 +189,41 @@ original operation ID and forwards read authorization to the leader. It waits
 for the leader's ReadIndex boundary to apply locally before reading SQLite.
 Transport failures and missing leaders surface as retryable unavailability.
 
-The gate has three synchronous methods. `check(GateRequest)` is an optional,
-fast preflight that can refuse a request before Raft dispatch.
-`authorize(&DurableChange, &mut GateState)` runs under the SQLite writer
-in the same transaction as the guarded vote, append, truncation, purge or
-snapshot install. It also guards successful append acknowledgements,
-including heartbeats and duplicates. Entries have their assigned positions,
-and an append includes the durable predecessor. A vote includes the last
-position from its request or the self-voter's durable tail. A higher vote
-learned without the candidate's position represents it as unknown.
+The gate has three synchronous methods.
 
-Write any hold through `GateState` in the same transaction. An external
-hold uses `SqliteStore::update_gate_state` and takes the same writer.
-The gate can read the durable applied index and refuse incompatible writes
-while a held entry remains unapplied. `persisted(&DurableChange)` runs
-after commit and before the writer is released or Raft is notified.
-A crash can skip that notification after commit, so recovery reads the
-ledger. Keep the methods bounded, synchronous and free of calls back into
-the store. Refusal at persistence fails the local Raft instance closed
-because Openraft 0.10.2 treats storage errors as fatal. The default allows
-all operations.
+- `check(&self, GateRequest<'_>) -> GateDecision` screens campaigns,
+  local writes, and authenticated inbound requests. Local proposals and
+  campaigns use this screen before Raft assigns an index or term.
+- `authorize(&self, &DurableChange<'_>, &mut GateState<'_>) -> io::Result<GateDecision>`
+  checks the exact vote, append suffix, truncation, purge, snapshot or
+  append acknowledgement. A vote includes the candidate's last position
+  when known. An append supplies assigned entry positions and the durable
+  predecessor. Before inbound dispatch, the adapter evaluates this policy
+  under the SQLite writer in a rollback transaction. This also covers
+  duplicate votes, already-covered snapshots and matching-prefix replies.
+  At persistence it re-evaluates the policy in the write transaction.
+- `persisted(&self, &DurableChange<'_>)` runs once after each guarded commit
+  and before the writer is released. Rollback checks and repeats without
+  a commit emit no observation. A process crash can skip an observation
+  after commit, so recovery reads the durable ledger.
+
+Put durable holds in `GateState`. Outside the hooks, use
+`SqliteStore::update_gate_state`. It shares the inbound admission guard.
+The guard stays held through Raft's reply and synchronous commit checks,
+even if the session times out. Policy decisions in `authorize` must derive
+from the change and durable state. Keep effects inside the transaction
+and allow maintenance of an admitted prefix, including its purge.
+An error or inconsistent storage decision fails closed. Openraft 0.10.2
+treats a storage error as fatal.
+
+A routine inbound refusal produces a retryable deferral before Raft sees the
+request. A vote deferral supplies no grant. A suffix deferral supplies no match
+or conflict. The sender retains a single bounded request and retries within
+the RPC deadline with 20, 40, 80 and at most 160 ms between attempts. Empty
+matching-prefix heartbeats run independently and still need authorization for
+the position they acknowledge. Snapshot transfers check admission before
+upload and again after validating the received image. A deferred finish
+discards the staged file. The sender waits 160 ms before asking Raft to retry.
 
 ### Enrolment contract
 
@@ -233,12 +257,13 @@ snapshot size, timings, concurrent write latency and compaction measurements.
 
 ## Hosted regression tests
 
-The required Foundation job in `validate.yaml` runs the store suite on
+The required Foundation job in `core.yaml` runs the store suite on
 Ubuntu and macOS. It covers bounded seeded faults, history-loss recovery,
 gates, membership, TLS processes, trust replacement, crash tests and the
 authority lint. The same job runs the single-node daemon tests. The
-scheduled Store replication soak job in `daemon-acceptance.yaml` runs the
-long seeded schedule on Ubuntu and macOS. Windows is outside the Foundation
+scheduled `core-soak.yaml` workflow runs the long seeded schedule on Ubuntu
+and macOS. The memory schedule restarts seeded nodes during fault injection
+and disables the close-time WAL checkpoint. Windows is outside the Foundation
 platform set and lacks the Unix process fixtures. Hosted tests cover SIGKILL
 and simulated loss of an apply checkpoint. Physical power cuts, hardware
 fsync verification and stable disk-throughput measurements require a

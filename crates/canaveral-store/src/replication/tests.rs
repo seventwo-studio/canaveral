@@ -29,6 +29,10 @@ struct TestGate {
     refuse_votes: AtomicBool,
     refuse_appends: AtomicBool,
     saw_command: AtomicBool,
+    deferred_suffix: tokio::sync::Notify,
+    prefix_ack: tokio::sync::Notify,
+    observe: StateLock<Option<std::path::PathBuf>>,
+    observations: StateLock<[u64; 6]>,
 }
 
 impl ConsensusGate for TestGate {
@@ -58,6 +62,79 @@ impl ConsensusGate for TestGate {
             }
         }
         GateDecision::Allow
+    }
+
+    fn authorize(
+        &self,
+        change: &DurableChange<'_>,
+        state: &mut GateState<'_>,
+    ) -> io::Result<GateDecision> {
+        let held = state.get("hold-kind")?;
+        let refused = matches!(
+            (held.as_deref(), change),
+            (Some(b"vote"), DurableChange::Vote { .. })
+                | (Some(b"snapshot"), DurableChange::Snapshot { .. })
+        );
+        let suffix = if let Some(bytes) = state.get("hold-suffix")? {
+            Some(u64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?))
+        } else {
+            None
+        };
+        let through = match change {
+            DurableChange::Append { entries, .. } => entries.last().and_then(|entry| entry.index),
+            DurableChange::AppendAcknowledgement { through, .. } => through.map(|p| p.index),
+            _ => None,
+        };
+        if refused
+            || suffix
+                .zip(through)
+                .is_some_and(|(hold, through)| through >= hold)
+        {
+            self.deferred_suffix.notify_one();
+            return Ok(GateDecision::Refuse);
+        }
+        if self.observe.lock().unwrap().is_some() {
+            let key = format!("observation-{}", change_kind(change));
+            let count = state
+                .get(&key)?
+                .map_or(0, |bytes| u64::from_be_bytes(bytes.try_into().unwrap()));
+            state.put(&key, &(count + 1).to_be_bytes())?;
+        }
+        Ok(GateDecision::Allow)
+    }
+
+    fn persisted(&self, change: &DurableChange<'_>) {
+        if matches!(change, DurableChange::AppendAcknowledgement { .. }) {
+            self.prefix_ack.notify_one();
+        }
+        if let Some(path) = self.observe.lock().unwrap().as_ref() {
+            let kind = change_kind(change);
+            let mut observed = self.observations.lock().unwrap();
+            observed[kind] += 1;
+            let connection = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert_eq!(
+                GateState::new(&connection)
+                    .get(&format!("observation-{kind}"))
+                    .unwrap(),
+                Some(observed[kind].to_be_bytes().to_vec()),
+                "observation {kind} must follow exactly one commit"
+            );
+        }
+    }
+}
+
+fn change_kind(change: &DurableChange<'_>) -> usize {
+    match change {
+        DurableChange::Vote { .. } => 0,
+        DurableChange::Append { .. } => 1,
+        DurableChange::AppendAcknowledgement { .. } => 2,
+        DurableChange::Truncate { .. } => 3,
+        DurableChange::Purge { .. } => 4,
+        DurableChange::Snapshot { .. } => 5,
     }
 }
 
@@ -378,21 +455,43 @@ async fn elect_forward_and_restart_three() {
 
 #[tokio::test(start_paused = true)]
 async fn five_nodes_recover_from_one_way_cut_and_lost_reply() {
-    for seed in 11..27 {
-        one_way_schedule(seed).await;
-    }
+    seeded_schedules(11..27).await;
 }
 
 #[tokio::test(start_paused = true)]
 #[ignore = "extended seeded partition soak"]
 async fn seeded_replication_soak() {
-    for seed in 100..164 {
-        one_way_schedule(seed).await;
-    }
+    let start = std::env::var("CANAVERAL_TEST_SEED").map_or(100, |seed| {
+        seed.parse::<u64>().expect("a u64 replication seed")
+    });
+    seeded_schedules(start..start.checked_add(64).expect("room for 64 seeds")).await;
 }
 
-async fn one_way_schedule(seed: u64) {
+async fn seeded_schedules(seeds: std::ops::Range<u64>) {
+    let mut totals = [0; 6];
+    for seed in seeds {
+        let (seen, crashes) = one_way_schedule(seed).await;
+        println!("seed {seed}: {seen:?}, restarts={crashes}");
+        for (total, count) in totals.iter_mut().zip([
+            seen.drop,
+            seen.delay,
+            seen.duplicate,
+            seen.reorder,
+            seen.partition,
+            crashes,
+        ]) {
+            *total += count;
+        }
+    }
+    assert!(
+        totals.iter().all(|count| *count > 0),
+        "unexercised fault category: {totals:?}"
+    );
+}
+
+async fn one_way_schedule(seed: u64) -> (memory::FaultCounts, usize) {
     use canaveral_domain::{Actor, Query, QueryKind, Subject};
+    println!("seed {seed}: start");
     let mut group = Group::start(seed, 5).await;
     group
         .network
@@ -469,18 +568,52 @@ async fn one_way_schedule(seed: u64) {
         .last_applied
         .unwrap();
     group.applied(lagging, applied).await;
-    group.stop(lagging).await;
-    group.restart(lagging).await;
     for node in 1..5 {
         group.network.cut(group.id(0), group.id(node), false);
     }
     let mut receipts = vec![lost, second];
+    let crash_round = 3 + mix(seed) % 3;
+    let crashing = (new_leader + 1 + (mix(seed ^ 1) % 4) as usize) % 5;
+    let mut crashes = 0;
     for sequence in 3..=5 {
         let target = ((seed as usize).wrapping_add(sequence as usize)) % 5;
         let other = (target + 1) % 5;
         group.network.set_seeded_faults(true);
         group.network.cut(group.id(target), group.id(other), true);
-        let attempted = group.node(new_leader).propose(edit(sequence)).await;
+        let attempted = if sequence == crash_round {
+            // Stop the process model without draining writes or removing its
+            // membership, while traffic and directional faults are active.
+            println!("seed {seed}: restart node {crashing} in round {sequence}");
+            let crashed = group.nodes[crashing].take().unwrap();
+            crashed
+                .database
+                .run(|handle| {
+                    let disabled = handle
+                        .connection
+                        .set_db_config(
+                            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                            true,
+                        )
+                        .map_err(crate::database::sql_error)?;
+                    assert!(
+                        disabled,
+                        "the crash model must leave WAL recovery to reopen"
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let (attempted, stopped) = tokio::join!(
+                group.node(new_leader).propose(edit(sequence)),
+                crashed.shutdown(),
+            );
+            stopped.unwrap();
+            group.restart(crashing).await;
+            crashes += 1;
+            attempted
+        } else {
+            group.node(new_leader).propose(edit(sequence)).await
+        };
         group.network.cut(group.id(target), group.id(other), false);
         group.network.set_seeded_faults(false);
         let receipt = tokio::time::timeout(TEST_TIMEOUT, async {
@@ -524,7 +657,9 @@ async fn one_way_schedule(seed: u64) {
         );
     }
     group.converge(final_leader).await;
+    let seen = group.network.observed();
     group.close().await;
+    (seen, crashes)
 }
 
 #[tokio::test(start_paused = true)]
@@ -741,7 +876,77 @@ async fn frame_and_membership_identity_are_checked_before_dispatch() {
         "seed {seed}: unauthorized vote changed state"
     );
     group.converge(0).await;
+    let revision = group
+        .node(0)
+        .view()
+        .await
+        .unwrap()
+        .effective
+        .revision
+        .unwrap();
+    assert_eq!(
+        group
+            .node(0)
+            .transition(vec![BTreeSet::new()], revision)
+            .await,
+        Err(MembershipError::InvalidConfiguration)
+    );
     group.close().await;
+}
+
+#[tokio::test]
+async fn replication_bounds_frames_appends_commands_and_peers() {
+    let network = MemoryNetwork::new(197, Arc::new(TokioClock));
+    let identity = |node| PeerIdentity {
+        node_id: Uuid::from_u128(node),
+        installation_id: Uuid::from_u128(197),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let mut peers = Vec::new();
+    for node in 1..=MAX_PEERS as u128 {
+        peers.push(network.attach(identity(node)).unwrap());
+    }
+    assert!(network.attach(identity(MAX_PEERS as u128 + 1)).is_err());
+    let from = peers[0].identity();
+    let to = peers[1].identity();
+    let frame = wire::Envelope::encode_request(1, from, to, Request::Progress).unwrap();
+    let mut oversized = frame;
+    oversized.resize(MAX_FRAME_BYTES + 1, 0);
+    assert!(wire::Envelope::parse(&oversized).is_err());
+
+    let vote = Vote::new_committed(1, from.node_id);
+    let mut command = edit(1);
+    let Command::V1(prepared) = &mut command;
+    prepared.mutation = canaveral_domain::Mutation::EditInstallation {
+        name: "x".repeat(MAX_COMMAND_BYTES),
+    };
+    assert!(!bounded_command(&command));
+    let mut entry = crate::raft::Entry {
+        log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), 0),
+        payload: EntryPayload::Normal(Prepared(command)),
+    };
+    let encode_append = |entry: crate::raft::Entry, n| {
+        wire::Envelope::encode_request(
+            1,
+            from,
+            to,
+            Request::Append(
+                AppendEntriesRequest {
+                    vote,
+                    prev_log_id: None,
+                    entries: vec![entry; n],
+                    leader_commit: None,
+                },
+                false,
+            ),
+        )
+    };
+    assert!(encode_append(entry.clone(), 1).is_ok());
+    assert!(encode_append(entry.clone(), 4).is_err());
+    entry.payload = EntryPayload::Blank;
+    assert!(encode_append(entry.clone(), MAX_APPEND_ENTRIES).is_ok());
+    assert!(encode_append(entry, MAX_APPEND_ENTRIES + 1).is_err());
 }
 
 async fn write_inventory(
@@ -848,11 +1053,7 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
                 &mut incoming,
             )
             .await;
-        assert_eq!(
-            reply.err().unwrap().to_string(),
-            "consensus gate refused",
-            "seed {seed}"
-        );
+        assert!(matches!(reply, Ok(Response::Deferred)), "seed {seed}");
     }
     let mut reader = crate::raft::Backend(group.node(0).database.clone());
     let last = reader.try_get_log_entries(..).await.unwrap().pop().unwrap();
@@ -868,15 +1069,12 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
     let reply = lane
         .dispatch(source, Request::Append(append, false), &mut incoming)
         .await;
-    assert_eq!(
-        reply.err().unwrap().to_string(),
-        "consensus gate refused",
-        "seed {seed}"
-    );
+    assert!(matches!(reply, Ok(Response::Deferred)), "seed {seed}");
     assert!(
         gate.saw_command.load(Ordering::Acquire),
         "seed {seed}: gate did not see append entries"
     );
+    gate.refuse_appends.store(false, Ordering::Release);
     let image = snapshot::build(&group.node(0).database).await.unwrap();
     let too_large = Request::SnapshotBegin {
         vote,
@@ -929,6 +1127,262 @@ async fn authenticated_leader_is_gated_and_failed_preflight_cannot_change_vote()
     gate.refuse_appends.store(false, Ordering::Release);
     gate.refuse_votes.store(false, Ordering::Release);
     group.converge(0).await;
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn durable_hold_defers_duplicate_vote() {
+    let group = Group::start(191, 3).await;
+    let from = group.identities[0];
+    let follower = group.node(1);
+    let lane = follower.replication.as_ref().unwrap();
+    let last = group
+        .node(0)
+        .database
+        .run(|handle| crate::raft::durable_tail(&handle.connection))
+        .await
+        .unwrap();
+    let request = VoteRequest {
+        vote: Vote::new(900, from.node_id),
+        last_log_id: last,
+        leadership_transfer_from: None,
+    };
+    for held in [false, true, false] {
+        follower
+            .update_gate_state(move |state| {
+                if held {
+                    state.put("hold-kind", b"vote")
+                } else {
+                    state.remove("hold-kind")
+                }
+            })
+            .await
+            .unwrap();
+        let result = lane
+            .dispatch(
+                from,
+                Request::Vote {
+                    request: request.clone(),
+                    pre_vote: false,
+                },
+                &mut None,
+            )
+            .await
+            .unwrap();
+        if held {
+            assert!(matches!(result, Response::Deferred));
+        } else {
+            assert!(matches!(result, Response::Vote(reply) if reply.is_granted_to(&request.vote)));
+        }
+    }
+    assert!(follower.health().await.unwrap().raft_running);
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn durable_hold_defers_already_covered_snapshot_at_finish() {
+    use std::io::Read;
+    let group = Group::start(192, 3).await;
+    let from = group.identities[0];
+    let leader = group.node(0);
+    let follower = group.node(1);
+    let lane = follower.replication.as_ref().unwrap();
+    let vote = leader
+        .raft
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
+    let mut image = snapshot::build(&leader.database).await.unwrap();
+    let position = image.meta.last_log_id.unwrap().index;
+    group.applied(1, position).await;
+    let mut bytes = Vec::new();
+    image.snapshot.read_to_end(&mut bytes).unwrap();
+    assert!(snapshot::current(&follower.database)
+        .await
+        .unwrap()
+        .is_none());
+    for held_at_finish in [true, false] {
+        let mut incoming = None;
+        assert!(matches!(
+            lane.dispatch(
+                from,
+                Request::SnapshotBegin {
+                    vote,
+                    meta: image.meta.clone(),
+                    size: bytes.len() as u64,
+                    admit_learner: false,
+                },
+                &mut incoming
+            )
+            .await
+            .unwrap(),
+            Response::Unit
+        ));
+        for (index, chunk) in bytes.chunks(SNAPSHOT_CHUNK).enumerate() {
+            assert!(matches!(
+                lane.dispatch(
+                    from,
+                    Request::SnapshotChunk {
+                        offset: (index * SNAPSHOT_CHUNK) as u64,
+                        bytes: chunk.to_vec(),
+                    },
+                    &mut incoming
+                )
+                .await
+                .unwrap(),
+                Response::Unit
+            ));
+        }
+        if held_at_finish {
+            follower
+                .update_gate_state(|state| state.put("hold-kind", b"snapshot"))
+                .await
+                .unwrap();
+        }
+        let result = lane
+            .dispatch(from, Request::SnapshotFinish, &mut incoming)
+            .await
+            .unwrap();
+        if held_at_finish {
+            assert!(matches!(result, Response::Deferred));
+            follower
+                .update_gate_state(|state| state.remove("hold-kind"))
+                .await
+                .unwrap();
+        } else {
+            assert!(matches!(result, Response::Snapshot(_)));
+        }
+        assert!(snapshot::current(&follower.database)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn suffix_deferral_keeps_matching_prefix_and_other_quorum_progressing() {
+    suffix_deferral_round(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn suffix_deferral_stalls_quorum_until_released() {
+    suffix_deferral_round(true).await;
+}
+
+async fn suffix_deferral_round(needs_held_vote: bool) {
+    let group = Group::start(193 + u64::from(needs_held_vote), 3).await;
+    {
+        let leader = group.node(0);
+        let follower = group.node(1);
+        let gate = &group.gates[1];
+        let prefix = leader.health().await.unwrap().last_applied.unwrap();
+        group.applied(1, prefix).await;
+        group.applied(2, prefix).await;
+        let held = prefix + 2;
+        follower
+            .update_gate_state(move |state| state.put("hold-suffix", &held.to_be_bytes()))
+            .await
+            .unwrap();
+        let first = leader.propose(edit(1)).await.unwrap();
+        group.applied(1, held - 1).await;
+        group.applied(2, held - 1).await;
+        if needs_held_vote {
+            for other in [0, 1] {
+                group.network.cut(group.id(other), group.id(2), true);
+                group.network.cut(group.id(2), group.id(other), true);
+            }
+        }
+
+        use futures_util::FutureExt;
+        let mut proposal = std::pin::pin!(leader.propose(edit(2)));
+        let mut committed = None;
+        let mut held_attempt = std::pin::pin!(async {
+            tokio::time::timeout(TEST_TIMEOUT, gate.deferred_suffix.notified())
+                .await
+                .unwrap();
+            // Consume any earlier notification, then wait for a fresh acknowledgement.
+            let _ = gate.prefix_ack.notified().now_or_never();
+            tokio::time::timeout(TEST_TIMEOUT, gate.prefix_ack.notified())
+                .await
+                .unwrap();
+        });
+        tokio::select! {
+            result = &mut proposal => {
+                assert!(!needs_held_vote, "proposal committed without the required voter");
+                committed = Some(result.unwrap());
+                held_attempt.await;
+            }
+            () = &mut held_attempt => {}
+        }
+        let durable_tail = follower
+            .database
+            .run(|handle| crate::raft::durable_tail(&handle.connection))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(durable_tail.index, held - 1);
+        assert!(follower.health().await.unwrap().raft_running);
+        if needs_held_vote {
+            assert_eq!(leader.health().await.unwrap().last_applied, Some(held - 1));
+            assert!(proposal.as_mut().now_or_never().is_none());
+        } else if committed.is_none() {
+            committed = Some((&mut proposal).await.unwrap());
+        }
+        follower
+            .update_gate_state(|state| state.remove("hold-suffix"))
+            .await
+            .unwrap();
+        let committed = match committed {
+            Some(outcome) => outcome,
+            None => proposal.await.unwrap(),
+        };
+        if needs_held_vote {
+            for other in [0, 1] {
+                group.network.cut(group.id(other), group.id(2), false);
+                group.network.cut(group.id(2), group.id(other), false);
+            }
+        }
+        assert_eq!(leader.propose(edit(1)).await.unwrap(), first);
+        assert_eq!(leader.propose(edit(2)).await.unwrap(), committed);
+        group.converge(0).await;
+    }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_durable_gate_change_is_observed_once_after_commit() {
+    use openraft::storage::RaftLogStorage;
+    let group = Group::start(195, 3).await;
+    let leader = group.node(0);
+    let follower = group.node(1);
+    let gate = group.gates[1].clone();
+    let observer = gate.clone();
+    let path = group.path(1);
+    follower
+        .update_gate_state(move |_| {
+            *observer.observe.lock().unwrap() = Some(path);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    leader.propose(edit(1)).await.unwrap();
+    let image = snapshot::build(&leader.database).await.unwrap();
+    let position = image.meta.last_log_id.unwrap();
+    group.applied(1, position.index).await;
+    let mut backend = crate::raft::Backend(follower.database.clone());
+    let vote = backend.read_vote().await.unwrap().unwrap();
+    backend.save_vote(&vote).await.unwrap();
+    backend.truncate_after(Some(position)).await.unwrap();
+    snapshot::install(&follower.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    backend.purge(position).await.unwrap();
+    backend.purge(position).await.unwrap();
+    assert_eq!(&gate.observations.lock().unwrap()[3..], &[1, 1, 1]);
+    assert!(gate.observations.lock().unwrap()[..3]
+        .iter()
+        .all(|count| *count > 0));
     group.close().await;
 }
 
@@ -1283,6 +1737,9 @@ pub(super) async fn pause(slot: &StateLock<Option<Pause>>) {
 async fn slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer() {
     let seed = 181;
     let group = Group::start(seed, 3).await;
+    for gate in &group.gates {
+        gate.postpone_campaign.store(true, Ordering::Release);
+    }
     let leader = group.node(0);
     let receiver = group.node(2).replication.as_ref().unwrap();
     let lane = leader.replication.as_ref().unwrap();
@@ -1297,7 +1754,7 @@ async fn slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer() {
         .with_raft_state(|state| *state.vote_ref())
         .await
         .unwrap();
-    let transfer = tokio::spawn({
+    let mut transfer = tokio::spawn({
         let lane = lane.clone();
         let peer = peer.clone();
         async move { wire::send_snapshot(&lane, &peer, vote, image).await }
@@ -1312,14 +1769,22 @@ async fn slow_snapshot_install_keeps_channel_live_and_rechecks_removed_peer() {
         ),
         "seed {seed}: snapshot blocked unrelated RPC"
     );
-    for _ in 0..(FRAME_TIMEOUT.as_secs() + 1) * 20 {
-        tokio::time::advance(Duration::from_millis(50)).await;
-        tokio::task::yield_now().await;
+    for _ in 0..FRAME_TIMEOUT.as_secs() + 1 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Check real work between clock steps so simulated heartbeats cannot
+        // fill the session before the scheduler runs its SQLite tasks.
+        assert!(matches!(
+            lane.rpc(&peer, Request::Progress, RPC_TIMEOUT).await,
+            Ok(Response::Progress(_))
+        ));
     }
     before_install.resume.notify_one();
-    tokio::time::timeout(TEST_TIMEOUT, before_reply.entered.notified())
-        .await
-        .unwrap_or_else(|_| panic!("seed {seed}: slow snapshot response never arrived"));
+    tokio::select! {
+        response = &mut transfer => panic!("seed {seed}: snapshot ended before reply recheck: {response:?}"),
+        result = tokio::time::timeout(TEST_TIMEOUT, before_reply.entered.notified()) => {
+            result.unwrap_or_else(|_| panic!("seed {seed}: slow snapshot response never arrived"));
+        }
+    }
     tokio::time::timeout(TEST_TIMEOUT, async {
         let revision = leader.view().await.unwrap().effective.revision.unwrap();
         loop {

@@ -1,0 +1,7 @@
+{
+  "name": "canaveral-core-test-tools",
+  "private": true,
+  "devDependencies": {
+    "yaml": "2.9.1"
+  }
+}

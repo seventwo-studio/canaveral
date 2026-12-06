@@ -64,6 +64,22 @@ pub struct Settings {
     pub snapshot_frame_bytes: Option<u64>,
 }
 
+impl Settings {
+    fn snapshot_limits(&self, file: &Self) -> SnapshotLimits {
+        let defaults = SnapshotLimits::default();
+        SnapshotLimits {
+            total_bytes: self
+                .snapshot_total_bytes
+                .or(file.snapshot_total_bytes)
+                .unwrap_or(defaults.total_bytes),
+            frame_bytes: self
+                .snapshot_frame_bytes
+                .or(file.snapshot_frame_bytes)
+                .unwrap_or(defaults.frame_bytes),
+        }
+    }
+}
+
 #[derive(Args)]
 pub struct Serve {
     #[arg(long, env = "CANAVERAL_CORE_CONFIG")]
@@ -155,6 +171,7 @@ impl Serve {
         let paths = paths(self.system)?;
         let file = read_settings(self.config, &paths.config)?;
         let flags = self.overrides;
+        let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
         let host = flags.host.or(file.host).unwrap_or(true);
         if !control && !host {
@@ -218,18 +235,7 @@ impl Serve {
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let defaults = SnapshotLimits::default();
-        let store = open_store(&state).await?;
-        store.set_snapshot_limits(SnapshotLimits {
-            total_bytes: flags
-                .snapshot_total_bytes
-                .or(file.snapshot_total_bytes)
-                .unwrap_or(defaults.total_bytes),
-            frame_bytes: flags
-                .snapshot_frame_bytes
-                .or(file.snapshot_frame_bytes)
-                .unwrap_or(defaults.frame_bytes),
-        });
+        let store = open_store(&state, snapshot_limits).await?;
         let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
@@ -351,7 +357,13 @@ pub fn inspect_local(
     local_status::inspect(&state, &runtime)
 }
 
-async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
+async fn open_store(state: &Path, snapshot_limits: SnapshotLimits) -> Result<SqliteStore, Failure> {
+    let store = open_store_with_identity(state).await?;
+    store.set_snapshot_limits(snapshot_limits);
+    Ok(store)
+}
+
+async fn open_store_with_identity(state: &Path) -> Result<SqliteStore, Failure> {
     let path = local_status::store_path(state)?;
     let marker = state.join("identity.json");
     let startup_error = |error: canaveral_store::OpenError| Failure::Startup(error.to_string());
@@ -424,5 +436,48 @@ impl Signals {
             _ = self.interrupt.recv() => {}
             _ = self.terminate.recv() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daemon_reapplies_snapshot_limits_on_startup() {
+        let state = tempfile::tempdir().unwrap();
+        let file: Settings =
+            serde_json::from_str(r#"{"snapshot_total_bytes":8192,"snapshot_frame_bytes":2048}"#)
+                .unwrap();
+        let store = open_store(state.path(), Settings::default().snapshot_limits(&file))
+            .await
+            .unwrap();
+        let marker = store.marker();
+        assert_eq!(
+            store.snapshot_limits(),
+            SnapshotLimits {
+                total_bytes: 8192,
+                frame_bytes: 2048,
+            }
+        );
+        store.shutdown().await.unwrap();
+
+        let overrides = Settings {
+            snapshot_total_bytes: Some(4096),
+            snapshot_frame_bytes: Some(1024),
+            ..Settings::default()
+        };
+        let store = open_store(state.path(), overrides.snapshot_limits(&file))
+            .await
+            .unwrap();
+        assert_eq!(store.marker(), marker);
+        assert_eq!(
+            store.snapshot_limits(),
+            SnapshotLimits {
+                total_bytes: 4096,
+                frame_bytes: 1024,
+            }
+        );
+        store.shutdown().await.unwrap();
     }
 }
