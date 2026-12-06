@@ -42,7 +42,7 @@ async function redeemNew(page: Page, setup: string, displayName: string, passwor
   return id;
 }
 
-async function confirmCredential(page: Page, prefix: string, inspect: () => Promise<void>) {
+async function confirmCredential(page: Page, opener: string, prefix: string, inspect: () => Promise<void>) {
   const panel = dialog(page);
   await expect(panel.getByText(/^Copy this/)).toBeFocused();
   const credential = (await panel.locator("code").textContent())?.trim();
@@ -54,6 +54,9 @@ async function confirmCredential(page: Page, prefix: string, inspect: () => Prom
   await inspect();
   await submit(page, "I have copied it");
   await expect(panel).toHaveCount(0);
+  // Radix restores focus after the portal is removed. A subsequent Tab can
+  // otherwise race that restoration even when the focus guards are gone.
+  await expect(button(page, opener)).toBeFocused();
   expect(await page.locator("body").evaluate((body, secret) => body.textContent?.includes(secret), credential!)).toBe(false);
   return credential!;
 }
@@ -119,7 +122,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await button(page, "Create invitation").click();
     await review(page, variant, "create-invitation-" + target);
     await submit(page, "Create invitation");
-    return confirmCredential(page, "cnv_setup_", () => review(page, variant, "issued-invitation-" + target));
+    return confirmCredential(page, "Create invitation", "cnv_setup_", () => review(page, variant, "issued-invitation-" + target));
   }
 
   async function checkConfirmation(page: Page, trigger: string, title: string | RegExp, name: string) {
@@ -128,6 +131,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await review(page, variant, name);
     await button(page, "Cancel").click();
     await expect(dialog(page)).toHaveCount(0);
+    await expect(button(page, trigger)).toBeFocused();
   }
 
   try {
@@ -159,7 +163,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
       await operator.getByLabel("Make me the first owner").uncheck();
       await review(operator, variant, "create-organisation-" + label);
       await submit(operator, "Create organisation");
-      credentials.set(name, await confirmCredential(operator, "cnv_setup_", () =>
+      credentials.set(name, await confirmCredential(operator, "Create organisation", "cnv_setup_", () =>
         review(operator, variant, "first-owner-invitation-" + label)));
       const row = operator.getByRole("listitem").filter({ has: operator.getByRole("heading", { name }) });
       await expect(row.getByRole("term")).toHaveText(["ID", "State", "Created", "Members", "Projects"]);
@@ -190,7 +194,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await expect(dialog(otherOperator)).toHaveAccessibleDescription(/The previous invitation will stop working/);
     await review(otherOperator, variant, "replace-first-owner-invitation");
     await submit(otherOperator, "Replace first-owner invitation");
-    const replacement = await confirmCredential(otherOperator, "cnv_setup_", () =>
+    const replacement = await confirmCredential(otherOperator, "Replace first-owner invitation", "cnv_setup_", () =>
       review(otherOperator, variant, "replacement-first-owner-credential"));
     const old = await request.put(origin + "/api/v1/auth/setup", {
       headers: { "Operation-Id": randomUUID() },
@@ -231,7 +235,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await ownerA.getByLabel("Note (optional)").fill("For the survey team");
     await review(ownerA, variant, "replace-member-invitation");
     await submit(ownerA, "Replace credential");
-    const inviteA = await confirmCredential(ownerA, "cnv_setup_", () =>
+    const inviteA = await confirmCredential(ownerA, "Replace credential", "cnv_setup_", () =>
       review(ownerA, variant, "replacement-member-credential"));
     await checkConfirmation(ownerA, "Revoke invitation", "Revoke invitation", "revoke-invitation");
     await ownerA.getByText("Invitation history", { exact: true }).click();
@@ -265,7 +269,7 @@ test("phase 0 acceptance against a disposable Canaveral installation", async ({ 
     await ownerA.getByLabel("Key name").fill("Survey automation");
     await review(ownerA, variant, "create-project-key");
     await submit(ownerA, "Create key");
-    await confirmCredential(ownerA, "cnv_key_", () => review(ownerA, variant, "issued-project-key"));
+    await confirmCredential(ownerA, "Create key", "cnv_key_", () => review(ownerA, variant, "issued-project-key"));
     await checkConfirmation(ownerA, "Revoke key", "Revoke key", "revoke-project-key");
     await checkConfirmation(ownerA, "Delete project", "Delete project", "delete-project");
 

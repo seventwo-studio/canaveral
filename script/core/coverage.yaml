@@ -1101,7 +1101,7 @@ coverage:
     checks:
       - job: core/foundation-browser
         tests: ["browser-mobile-light::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-dark::phase 0 acceptance against a disposable Canaveral installation"]
-  - capabilities: ["feature:dashboard.contrast-and-keyboard"]
+  - capabilities: ["feature:dashboard.contrast-and-keyboard", "feature:dashboard.dialog-focus-return"]
     checks:
       - job: core/foundation-browser
         tests: *foundation-ui-variants
