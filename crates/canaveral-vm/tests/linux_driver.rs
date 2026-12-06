@@ -21,7 +21,7 @@ mod linux {
             net::UnixListener,
         },
         path::{Path, PathBuf},
-        process::{Child, Command},
+        process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -360,14 +360,49 @@ mod linux {
             .arg(fixture.root())
             .arg(fixture.install.to_string())
             .arg(handle.id.to_string())
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap();
         let mut daemon = ChildGuard(child);
-        eventual(|| dir.join("fixture-armed").exists());
+        eventual(|| {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "fixture daemon exited before publishing the armed deadline"
+            );
+            dir.join("fixture-armed").exists()
+        });
+        let guest = fixture_pidfd(&dir, "fixture-pid");
         daemon.0.kill().unwrap();
         daemon.0.wait().unwrap();
+        assert!(
+            !exited(&guest),
+            "guest expired before the daemon was killed"
+        );
+        // Observe takes the same instance lock as the watchdog's halt-proof
+        // path. Wait for the process independent of that lock so the test
+        // does not turn its own observation into an unverified stop.
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let mut fds = [PollFd::new(&guest, PollFlags::IN)];
+        let ceiling = Instant::now() + Duration::from_secs(8);
+        loop {
+            let remaining = ceiling.saturating_duration_since(Instant::now());
+            let timeout = Timespec {
+                tv_sec: remaining.as_secs() as i64,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(1) => break,
+                Err(rustix::io::Errno::INTR) if !remaining.is_zero() => continue,
+                result => panic!("guest did not exit after the daemon was killed: {result:?}"),
+            }
+        }
+        assert!(exited(&guest), "guest pidfd became ready without exit");
         let driver = fixture.driver();
-        eventual(|| state(&driver, &handle) == Ok(VmState::Stopped));
+        eventual(|| match state(&driver, &handle) {
+            Ok(VmState::Stopped) => true,
+            Err(DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable)) => false,
+            state => panic!("guest exited without the expected watchdog halt proof: {state:?}"),
+        });
         driver.destroy(&handle).unwrap();
     }
 
@@ -665,12 +700,14 @@ mod linux {
         let instant = driver
             .continuous_now()
             .unwrap()
-            .checked_add(Duration::from_millis(1150))
+            .checked_add(Duration::from_secs(3))
             .unwrap();
         driver.arm_deadline(&run, instant, 1).unwrap();
         driver.resume(&run).unwrap();
         fs::write(dir.join("fixture-armed"), b"").unwrap();
-        thread::sleep(Duration::from_secs(10));
+        // Keep the daemon available until the parent test kills it, with
+        // stdin EOF as a cleanup path if the parent exits unexpectedly.
+        let _ = io::stdin().read_line(&mut String::new());
     }
 
     fn image(arguments: &[OsString]) {
