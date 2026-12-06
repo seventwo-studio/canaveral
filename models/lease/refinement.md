@@ -243,24 +243,36 @@ renewal entry. Progress and contact reported by the store are diagnostics.
 
 ## Loss declaration and revocation
 
-The fixed-roster implementation in (d) is cleared to build within the
-authority below. Keep its entry point disabled until the store
-interfaces and implementation tests pass. The model uses Raft's
-leader uniqueness, log matching and leader completeness. It checks
-what evidence the lease path may take from that service.
-
 ### Restricted authority
 
-(d) may record a lost node incarnation and its mesh
-revocation in the committed state. It publishes only applied records.
-Every workload start, replacement, reattachment, new grant for the
-lost incarnation and readmission path remains fenced. Confirmed mesh
-and storage exclusion belong to (g). Use only a fixed applied
-configuration and epoch in an installation that has issued no promise
-or maintenance authority. Refuse joint or changed membership, uncertain
-configuration, and unknown authority left by an earlier mode.
+**Cleared to build.** Record an inert loss for a host-only incarnation
+in a fixed roster and epoch. Refuse a target that holds a control vote
+or is acquiring one, including a learner being promoted. Commit and
+apply the record using the timing rules below. Recheck target eligibility
+at apply. A refusal advances the applied index without a loss record.
+Treat the committed record as a decision
+record with its own status. A record supplies no observation of a
+physical stop. Unprotected workloads may continue to run.
+
+**Gated.** The record has no consumer. It changes no mesh or storage
+permissions, leaves ordinary renewal policy in force, and supplies no
+start, reattachment or readmission
+authority. Package (g) owns later enforcement of committed mesh and
+storage revocations. Before enforcement, require (h) readmission or
+an explicit operator restoration path and a rule that keeps Raft
+transport reachable or durably removes the vote first. Targeting a
+voter or a node acquiring a vote and packages (e)–(h) remain gated.
 
 ### Admission, timing and application
+
+The timed check relies on four obligations. A host cannot extend
+expired execution. Its original local send stamp anchors the
+deadline. Only the leader signs and only after its own local
+application resets its cut-off. Each leader waits from installation.
+The exact applied predecessor and current-term barrier are defence
+in depth for the timed abstraction and required interface checks
+for the real store. The prefix checks do not prove their composition
+with the timed model.
 
 1. Authenticate the installation, epoch, target node and incarnation.
    Bind the operation to the exact applied placement/authority and
@@ -271,14 +283,21 @@ configuration, and unknown authority left by an earlier mode.
    next position after the applied prefix. Serialize grant, loss, and
    membership admission. Bind the timed authorization to the exact
    leader, term, predecessor, subject, and pinned configuration that
-   were checked. If any change before assigned-index admission, repeat
+   were checked, including the durable controller clock origin and
+   cut-off revision. Invalidate admission if elapsed time becomes
+   uncertain between sampling and append, even when term and
+   predecessor still agree. If any input changes, repeat
    authorization. `admit_local` binds the predecessor and leader it
    preflights. The caller must connect that predecessor to the timed
    check. A timestamp sampled from an older read supplies no admission.
 3. Measure on the controller's suspend-counting clock, with a durable
    origin identifier. For the target, take the later of the leader's
    installation sample and that replica's latest applied ordinary grant
-   cut-off. Refuse until at least `W = ceil((b/a)(D+S) + bL + E)`
+   cut-off. A node-wide record uses the maximum conservative bound
+   for every protected execution on that incarnation, with its own
+   last applied grant and applicable stop parameters. Refuse if
+   coverage of any protected execution is uncertain. Refuse until at
+   least `W = ceil((b/a)(D+S) + bL + E)`
    local units have elapsed, including any clock-loss and quantization
    allowances. A clock-origin change or an uncertain elapsed interval
    requires a fresh durable anchor and a full wait. Use the host
@@ -295,7 +314,7 @@ configuration, and unknown authority left by an earlier mode.
    not inherit evidence from the original slot.
 5. Commit through Raft using durable exact-prefix majority evidence for
    the configuration effective at the decision index. Local apply
-   couples revocation, incarnation loss and pin retirement. An
+   couples the inert loss record and pin retirement. An
    inherited loss applies as part of the exact committed prefix using
    its original admission. Its new leader does not rerun the fresh
    loss timer on application. A locally stored or overwritten suffix
@@ -338,8 +357,11 @@ configuration, and unknown authority left by an earlier mode.
 | Two successive elections with a directed partition | The final leader drains from its own installation and applicable cut-off. A fresh request sent only to a deposed leader cannot get a new grant. Captured legitimate replies keep their original deadlines. |
 | Grant/cut-off durability and clock change | Crash across grant application, leader install and loss admission. Apply state and its cut-off recover together. Reboot or inject uncertain elapsed time and require a full fresh wait. |
 | Matching-prefix race | Delay a follower success, overwrite an uncommitted loss, commit a conflict at that index, and retry loss at a later index. An earlier match never authorizes or retires the retry. Add an inherited committed loss case with a current-term barrier and no second timer. |
+| Clock admission race | Pause between sampling and append. Change the clock origin, inject uncertain elapsed time, and separately advance only the cut-off revision with term and predecessor constant. In each case reject the sampled authorization and require a durable fresh wait. |
+| Node-wide coverage | Run two protected executions on one incarnation with different latest grant cut-offs or stop bounds and one unprotected execution. Admit only after the later protected bound. Omit a protected execution from the known inventory and require refusal. The inert record changes none of their physical states. |
+| Voter target refusal | Reject a voter and a promoting learner at both proposal and committed apply before any loss record or consumer effect. Partition a dual-role host while Raft is healthy and verify mesh and Raft access remain. |
 | Configuration and authority refusal | Change effective membership, including an uncommitted entry or a learner. Reject local and inbound loss in the restricted mode. Exercise a stale epoch, incarnation and placement generation, and loss retries with changed bytes. |
-| Pin and revocation boundaries | Crash before and after the durable append, match, apply and snapshot; keep only the correct historical pins and revoke only on committed apply. No replacement or new authority follows. |
+| Pin and revocation boundaries | Crash before and after the durable append, match, apply and snapshot; keep only the correct historical pins and record loss only on committed apply. No mesh or storage changes and no replacement follow. |
 | Native clock and stop bound | Measure controller elapsed time and the host's last instruction under drift, suspend, daemon hang and process kill. Model ticks and configured limits are inputs to this test. |
 
 ## Maintenance installation
@@ -354,7 +376,12 @@ request time. A second confirmation from each supervisor establishes
 that it installed the activation before the planned shutdown. A crash
 before the offer commits or before all acknowledgments leaves every
 ordinary deadline intact. A missing installation confirmation blocks
-the planned shutdown. The controller retains the conservative hold
+the planned shutdown. Check each confirmation against the exact
+installation while the host still has a conservative usable interval
+covering the planned outage. Charge time since the confirmation's
+local freshness sample, delivery delay, and clock uncertainty.
+A cached confirmation whose usable interval has expired cannot
+authorize shutdown. The controller retains the conservative hold
 through the maintenance deadline and stop tail if a confirmation is lost.
 
 The all-host acknowledgment rule follows

@@ -569,12 +569,68 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::lease inventory rejects a missing suite or duplicate check
           - coverage-checker::lease inventory rejects a missing configuration before starting TLC
+          - coverage-checker::lease inventory rejects a positive check with a deleted property
           - coverage-checker::removing a mapped lease mutation fails coverage
           - coverage-checker::a hosted lease check without a capability mapping fails coverage
           - coverage-checker::an uncovered capability requires a reason and cannot also be covered
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
 
+  - capabilities:
+      - feature:lease-model-proof-three-position-application
+    checks:
+      - job: core/lease-proofs
+        tests:
+          - lease-model::proofs/AdjacentApplyThreeBase/none/pass
+          - lease-model::proofs/AdjacentApplyThreeInduction/none/pass
+          - lease-model::proofs/AdjacentApplyThreeRun/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-durable-receipt-production
+    checks:
+      - job: core/lease-mutations
+        tests:
+          - lease-model::mutations/PrefixMatchRun/send-undurable/Inv
+          - lease-model::mutations/PrefixMatchRun/stale-store/Inv
+          - lease-model::mutations/AdjacentApplyRun/unbound-learn/Inv
+  - capabilities:
+      - feature:lease-model-proof-per-window-wake
+    checks:
+      - job: core/lease-proofs
+        tests:
+          - lease-model::proofs/LossDrainWake/none/pass
+          - lease-model::proofs/LossDrainTurnoverWake/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-local-apply-and-clock-domain
+    checks:
+      - job: core/lease-mutations
+        tests:
+          - lease-model::mutations/LossDrain/follower-sign/Guarantee
+          - lease-model::mutations/LossDrain/host-stamp/Guarantee
+          - lease-model::mutations/LossDrainTurnover/rewait-inherited/pass/NoImmediateInheritedLoss
+          - lease-model::mutations/LossDrain/late-predecessor/pass
+          - lease-model::mutations/LossDrain/propose-before-apply/pass
+          - lease-model::mutations/LossDrain/no-barrier/pass
+  - capabilities:
+      - feature:lease-model-witness-immediate-inherited-apply
+    checks:
+      - job: core/lease-witnesses
+        tests:
+          - lease-model::witnesses/LossDrainTurnover/none/NoImmediateInheritedLoss/NoImmediateInheritedLoss
+  - capabilities:
+      - feature:lease-model-mutation-planned-shutdown
+    checks:
+      - job: core/lease-mutations
+        tests:
+          - lease-model::mutations/MaintenanceInstall/missing-shutdown-ack/SafePlannedShutdown
+          - lease-model::mutations/MaintenanceInstall/expired-shutdown-ack/SafePlannedShutdown
+          - lease-model::mutations/MaintenanceRaftTiming/missing-shutdown-ack/SafePlannedShutdown
+          - lease-model::mutations/MaintenanceRaftTiming/expired-shutdown-ack/SafePlannedShutdown
+  - capabilities:
+      - feature:lease-model-witness-planned-shutdown
+    checks:
+      - job: core/lease-witnesses
+        tests:
+          - lease-model::witnesses/MaintenanceRaftTiming/none/NoPlannedShutdown/NoPlannedShutdown
   # Bounded model evidence. The lease acceptance table records the remaining gates.
   - capabilities:
       - feature:lease-model-proof-mixed-authority
@@ -1302,7 +1358,7 @@ coverage:
 # These packages remain gated in the lease acceptance table.
 uncovered:
   - capability: feature:lease-enable-loss-declaration
-    reason: Restricted build is cleared. Store provenance, effective configuration at index, atomic pin retirement, and native cut-off trials are required for enablement.
+    reason: Inert host-only records are cleared to build. Enforcement and voter targets need exact store interfaces, readmission or an operator restoration path, and protected Raft transport or durable vote removal.
   - capability: feature:lease-promises
     reason: Fixed two-voter mixed safety and bounded probe/retry progress are checked. The authenticated follower-solicited proof and durable retry interface still need actual transport integration.
   - capability: feature:lease-maintenance-authority

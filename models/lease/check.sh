@@ -34,6 +34,28 @@ prepare() {
     verify "$jar"
 }
 
+check_properties() {
+    awk -v name="$1" '
+        FNR == NR {
+            if ($1 == name) for (i = 2; i <= NF; i++) required[$i] = 1
+            next
+        }
+        $1 ~ /^INVARIANTS?$/ { for (i = 2; i <= NF; i++) declared["invariant:" $i] = 1 }
+        $1 ~ /^(PROPERTY|PROPERTIES)$/ { for (i = 2; i <= NF; i++) declared["property:" $i] = 1 }
+        END {
+            for (p in required) {
+                count++
+                if (!(p in declared)) {
+                    print name ": missing expected " p
+                    missing++
+                }
+            }
+            if (!count) print name ": no expected properties registered"
+            exit (!count || missing)
+        }
+    ' expected-properties.txt "$1.cfg"
+}
+
 check() (
     name=$1
     module=$2
@@ -48,6 +70,9 @@ check() (
     if [ ! -f "$name.cfg" ] || [ ! -f "$module.tla" ]; then
         printf 'Missing TLC configuration or module: %s.cfg / %s.tla\n' "$name" "$module" >&2
         return 1
+    fi
+    if [ "$expected" = pass ]; then
+        check_properties "$name" >&2 || return 1
     fi
     if [ "${inventory:-false}" = true ]; then
         printf 'lease-model::%s/%s/%s/%s%s\n' "$mode" "$name" "$mutation" "$expected" "${extra:+/$extra}"
@@ -90,6 +115,29 @@ check() (
 )
 
 proofs() {
+    for mutation in send-undurable stale-store; do
+        check PrefixMatchRun PrefixMatch "$mutation" Inv
+    done
+    check AdjacentApplyRun AdjacentApply unbound-learn Inv
+    for mode_name in Base Induction Run; do
+        check "AdjacentApplyThree${mode_name}" AdjacentApply none pass
+    done
+    check LossDrainWake LossDrain none pass
+    check LossDrainTurnoverWake LossDrain none pass
+    for mutation in host-stamp follower-sign; do
+        check LossDrain LossDrain "$mutation" Guarantee
+    done
+    for mutation in late-predecessor propose-before-apply no-barrier; do
+        check LossDrain LossDrain "$mutation" pass
+    done
+    check LossDrainTurnover LossDrain none NoImmediateInheritedLoss NoImmediateInheritedLoss
+    check LossDrainTurnover LossDrain rewait-inherited pass NoImmediateInheritedLoss
+    for name in MaintenanceInstall MaintenanceRaftTiming; do
+        for mutation in missing-shutdown-ack expired-shutdown-ack; do
+            check "$name" "$name" "$mutation" SafePlannedShutdown
+        done
+    done
+    check MaintenanceRaftTiming MaintenanceRaftTiming none NoPlannedShutdown NoPlannedShutdown
     check MixedAuthority RepeatedCarry none pass
     for mutation in renew-clears-maintenance omit-maintenance-check activation-crosses-loss; do
         check MixedAuthority RepeatedCarry "$mutation" Guarantee

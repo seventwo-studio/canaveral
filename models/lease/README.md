@@ -327,7 +327,7 @@ joint cut violated `Guarantee` in the checked layers.
 
 The acceptance table clears (a) the ordinary-grant supervisor, (b) the
 restricted store gate, (c) fixed-roster heartbeat renewal, and (d)
-recording fixed-roster loss and revocation to build within their runtime
+inert fixed-roster host-only loss recording to build within their runtime
 contracts. It names each package's tests before enablement.
 
 For protected runs on QEMU, use paused startup and the driver's armed
@@ -419,9 +419,9 @@ unrestricted one- and two-voter step checks. Mutations check intentionally broke
 Witnesses check reachability by negating the target predicate. Fast runs the routine proofs, mutations and witnesses and omits the
 largest step-limited Raft projections.
 
-The required `core/lease-protocol-model` job uses Linux, Java 21,
-two workers and a 2 GiB heap. It runs `full`, `mutations` and
-`witnesses` separately. The runner verifies the artifact checksum
+The four required lease jobs run `proofs`, `projection`, `mutations` and
+`witnesses` in parallel on Linux with Java 21, two workers and a 2 GiB
+heap per job. The runner verifies the artifact checksum
 on both cache hits and downloads. `check.sh inventory` lists the
 exact check IDs without Java or a download. In the
 [coverage map](../../script/core/coverage.yaml), bounded model
@@ -512,44 +512,38 @@ fixed-roster loss. On every fresh loss, the admission check must
 correspond to the locally applied predecessor and its cutoff.
 ### Induction for fixed-roster loss
 
-Normalize any committed prefix to a checkpoint. Only exact identity
-is observable across the checkpoint. Inside the window, the two
-positions distinguish an immutable loss entry, another immutable loss
-for the same target, and a conflict. The voter and watched entry
-represent arbitrary choices. Every earlier or later position is
-covered by choosing its own window. The only overlap facts are the
-shared prefix identity and the apply frontier. The proofs use base
-and step configurations and also explore from the empty window.
+The prefix checks are finite local inductions. `PrefixMatch` follows
+one arbitrary sender. A receipt copies the term and exact durable
+bytes at send time, retains that evidence across overwrite, and
+credits only the same prefix and term. It neither elects the leader
+nor counts a quorum. `AdjacentApply` carries the checkpoint identity
+through committed notification, local application and pin retirement.
+Two-slot and three-slot configurations check these steps.
 
-- `PrefixMatch` issues a receipt only from local durable bytes. Credit
-  preserves the same term and checkpoint and can shorten the
-  acknowledged prefix to an exact predecessor. It cannot change
-  entry identity. An older receipt remains in flight while the voter
-  learns a higher term and replaces its suffix. An exact match from
-  each distinct voter is sufficient for the fixed-majority count.
-  Raft still chooses a current-term commitment frontier. A shorter
-  acknowledged prefix can be inherited through that frontier.
-- `AdjacentApply` checks the other side of that boundary. The replica
-  learns a committed decision only for a locally matching prefix.
-  Local store protects committed bytes and records a historical pin.
-  Overwrite retains it. Local application of the watched position
-  releases it, including a committed conflict. It revokes only for
-  the exact loss at that position. Application of a neighbor never
-  releases that pin or reuses the decision on a later retry.
-- `LossDrain` consumes those exact commit/apply events. Combine it
-  with the two invariants using the applied predecessor as the
-  cut-off frontier. The fresh timer runs before the authoritative
-  proposal and a committed inherited loss uses that original timed
-  admission. The invariant excludes execution during the old host's
-  last physical stop tail.
+For a real durable log, project an absolute interval after an
+authenticated checkpoint to local indexes 1 through its length.
+Represent each entry by its immutable identity and project the
+applied frontier by clipping the absolute applied index to the
+interval. A historical pin stays keyed to its absolute epoch, index,
+entry and target even when projecting a conflicting suffix. Overlap
+uses the same absolute identity and frontier. On a batched write,
+apply the projection to each newly stored historical pin alongside
+the exact post-splice prefix. The writer must preserve pins outside
+the batch. Apply advances only over an exact committed prefix. A
+snapshot jump must recover the same checkpoint and applied authority,
+prove which absolute positions have been resolved, and retain every
+unresolved local pin. Without that evidence it cannot retire a pin.
 
-This proof assumes authenticated non-Byzantine Raft, a unique leader in
-a term, leader completeness and log matching. It uses a fixed epoch and
-configuration. It does not derive OpenRaft election safety, provide a
-real clock, or prove active membership changes, promises, or a full
-wire trace under every directional partition. Build clearance covers
-recording loss and revocation only. Store and native enablement remain
-gated on the [adapter requirements and tests](refinement.md#loss-declaration-and-revocation).
+This is an interface argument, not a checked reduction of arbitrary
+Raft logs. The store must count distinct authenticated voters for
+the exact immutable prefix under the historical configuration at
+that index. Learner state, configuration provenance, snapshots,
+compaction, per-voter suffix composition and intent then confirmation
+remain store obligations. Do not infer quorum commitment, applied
+authority or elapsed time from the receipt check. `LossDrain` tests
+timing conditional on its commit and apply inputs. It does not cover
+controller restart with an unresolved loss, a host clock that loses
+elapsed time, or liveness.
 
 `MaintenanceInstall` has one controller, two hosts, one offer, nine
 unit-clock ticks, an ordinary deadline at tick 3, a five-tick
@@ -560,7 +554,7 @@ It reaches both crash windows, both hosts surviving a planned outage,
 and a maintenance tail. It assumes atomic commitment and carries no
 promise, Raft membership, or real-clock mechanics.
 
-The required hosted job runs the 21 checks introduced with the timed boundary through `full`,
+The required hosted jobs run the 21 checks introduced with the timed boundary through `proofs`,
 `mutations` and `witnesses`. They added 45.26 s wall on the local Mac
 with two workers and a 1 GiB heap. A single check runs as
 `models/lease/check.sh one CONFIG MODULE MUTATION EXPECTED`.
@@ -735,6 +729,95 @@ must report a violation of the named `Progress` property.
 | `FreshContactSafety` | `NoContactExpires` | 44,932 | 1.43 s | 19 |
 | `FreshContactSafety` | `NoHealedRetry` | 13,732 | 1.10 s | 14 |
 
+### Review checks for loss and planned shutdown
+
+The typed receipt model observes the durable bytes and term at
+send time and retains that observation even when the file is
+overwritten. The receiving model retains the notification's checkpoint.
+Quorum counting is an input. Three positions exercise the same local
+induction with a wider batch, including independent pin identities
+and the committed apply frontier.
+
+The load-bearing checks for timed loss are send-based host deadlines,
+refusal to extend expired execution, signing only after leader-local
+apply advances its cut-off, and the installation wait.
+`host-stamp` tries an offset in the host clock origin as a
+controller anchor. `follower-sign` allows a follower to sign without
+advancing the leader's own cut-off. Both violate `Guarantee`.
+The original receipt and no-resume checks cover the other two rules.
+The additional wait configurations allow a forward error of `E`
+at each new installation or cut-off anchor. The model charges each
+individual anchor's forward allowance at most once.
+
+| Removed defence | Expected result and scope |
+| --- | --- |
+| `late-predecessor` | Passes. An adjacent grant entering after proposal cannot revive execution after the checked drain. The implementation must still bind the exact predecessor. |
+| `propose-before-apply` | Passes. An unapplied grant has supplied no authority and cannot extend expired execution. The store still applies the predecessor before proposing. |
+| `no-barrier` | Passes. The mutation bypasses the fresh proposal's barrier while the installation wait remains. The consensus barrier is still required. |
+
+`NoImmediateInheritedLoss` observes the resolution transition itself
+applying an inherited loss before the new installation timer has
+elapsed. It is reachable with the original admission and disappears
+under `rewait-inherited`. The latter runs as a diagnostic passing
+check with the negated witness asserted.
+
+Both maintenance models distinguish an unplanned crash from the
+planned shutdown. An exact installation reply is issued only
+while the installed grant is live. A shutdown requires every
+named host's acknowledgment and a conservative interval covering
+the intended outage. The drifting-clock model takes a lower bound
+on usable time at confirmation and ages it on the controller
+clock. It uses an exact confirmation input. Delivery latency and
+provenance remain implementation obligations. Renewal during
+maintenance is checked separately in `MixedAuthority`.
+
+The runner validates the declared properties against
+`expected-properties.txt` before inventory and before every
+expected-success run. The coverage checker consumes that validated
+inventory and verifies each required Linux job's own suite.
+`full` remains the combined local positive runner. Hosted proofs
+and wide Raft projections use `proofs` and `projection` separately.
+
+Local measurements for the review revision follow. Counterexample
+counts can vary with search order.
+
+| Configuration | Mutation or target | Distinct states | Wall time | Trace states |
+| --- | --- | ---: | ---: | ---: |
+| `PrefixMatchBase` | `pass` | 2 | 0.57 s | — |
+| `PrefixMatchInduction` | `pass` | 21,320 | 1.39 s | — |
+| `PrefixMatchRun` | `pass` | 4,030 | 0.78 s | — |
+| `PrefixMatchRun` | `send-undurable → Inv` | 54 | 0.50 s | 2 |
+| `PrefixMatchRun` | `stale-store → Inv` | 86 | 0.58 s | 3 |
+| `AdjacentApplyRun` | `unbound-learn → Inv` | 227 | 0.70 s | 3 |
+| `AdjacentApplyThreeBase` | `pass` | 52 | 0.53 s | — |
+| `AdjacentApplyThreeInduction` | `pass` | 67,000 | 6.05 s | — |
+| `AdjacentApplyThreeRun` | `pass` | 33,448 | 4.75 s | — |
+| `LossDrain` | `pass` | 1,046,184 | 29.96 s | — |
+| `LossDrainTurnover` | `pass` | 1,851,990 | 39.33 s | — |
+| `LossDrainWake` | `pass` | 1,168,146 | 18.84 s | — |
+| `LossDrainTurnoverWake` | `pass` | 2,057,214 | 32.42 s | — |
+| `LossDrain` | `host-stamp → Guarantee` | 412,660 | 6.28 s | 14 |
+| `LossDrain` | `follower-sign → Guarantee` | 140,822 | 1.46 s | 14 |
+| `LossDrain` | `late-predecessor → pass` | 1,046,184 | 50.44 s | — |
+| `LossDrain` | `propose-before-apply → pass` | 1,218,876 | 14.21 s | — |
+| `LossDrain` | `no-barrier → pass` | 1,046,256 | 34.47 s | — |
+| `LossDrainTurnover` | `NoImmediateInheritedLoss` | 92,582 | 4.16 s | 12 |
+| `LossDrainTurnover` | `rewait-inherited → pass` (negated witness retained) | 1,847,310 | 41.00 s | — |
+| `MaintenanceInstall` | `pass` | 2,440 | 1.31 s | — |
+| `MaintenanceInstall` | `missing-shutdown-ack → SafePlannedShutdown` | 241 | 1.44 s | 9 |
+| `MaintenanceInstall` | `expired-shutdown-ack → SafePlannedShutdown` | 1,309 | 1.45 s | 16 |
+| `MaintenanceInstall` | `NoMaintenanceOutage` | 1,430 | 1.20 s | 16 |
+| `MaintenanceRaftTiming` | `pass` | 547,432 | 68.86 s | — |
+| `MaintenanceRaftTiming` | `missing-shutdown-ack → SafePlannedShutdown` | 20,918 | 3.06 s | 10 |
+| `MaintenanceRaftTiming` | `expired-shutdown-ack → SafePlannedShutdown` | 209,828 | 32.62 s | 17 |
+| `MaintenanceRaftTiming` | `NoPlannedShutdown` | 123,351 | 13.98 s | 14 |
+| `LossDrain` | `ignore-grant-cutoff → Guarantee` | 205,864 | 4.94 s | 15 |
+| `LossDrain` | `reuse-clock-origin → Guarantee` | 106,224 | 1.80 s | 11 |
+| `LossDrain` | `stale-sign → Guarantee` | 541,157 | 8.70 s | 17 |
+| `MaintenanceInstall` | `commit-arms → LeaseUnchanged` | 10 | 0.33 s | 4 |
+| `MaintenanceRaftTiming` | `replay-ack → ExactInstallation` | 57,032 | 1.21 s | 12 |
+| `MaintenanceRaftTiming` | `NoInheritedActivation` | 156,470 | 2.95 s | 15 |
+
 ## Acceptance table
 
 The package rows govern permission to build. Each lists the evidence for
@@ -760,14 +843,14 @@ distinct TLC states unless the entry is marked native or contract-only.
 | P7. Two-voter split, pin isolation, recovery and return | RecoveryEpoch / TwoSplit, ReturnVoter; RaftLease / TargetPin; eight ticks | Schedules 12 distinct / 00s, 14 distinct / 00s, and witness 32 distinct / 00s. **Open** for composed admission and native trials. | failover, recovery, return |
 | P8. Two survivors compete, restart and old incarnation | RecoveryProof / RecoveryProofInduction and RecoveryWeakCut; EpochAdmission / EpochAdmission | **Open.** Stable induction 85,488 distinct / 04s, cut mutant 38,759 distinct / 00s, and receiver check 49 distinct / 00s. No composed new-group voting, durable re-enrolment or native return. | recovery, return |
 | P9. Relay or ingress expires, then applies missed revocation | EpochAdmission / EpochAdmission; two-host receiver | Workload replay 49 distinct / 00s. **Open** for actual mesh forwarding and revocation enforcement. | return, failover |
-| P10a. Planned maintenance and crashes before commit or installation | MaintenanceInstall, MaintenanceRaftTiming, MixedAuthority | Crash windows, exact offer acknowledgments, inherited activation, and mixed authority at the exact-prefix boundary are checked. Actual wire production and a native planned outage remain open. | maintenance (e), failover (g) |
+| P10a. Planned maintenance and crashes before commit or installation | MaintenanceInstall, MaintenanceRaftTiming, MixedAuthority | Unplanned crashes are independent of planned shutdown. A planned shutdown needs all exact live installation confirmations and sufficient outage coverage. Missing and expired acknowledgements fail. Actual wire production and a native planned outage remain open. | maintenance (e), failover (g) |
 | P10b. Single controller stopped without warning longer than the lease, then restarted | HostTiming / TimingWide4; one grant; RaftLease / RaftSmallFree; one voter, four actions | **Open.** Stop timing has evidence 95,040 distinct / 03s. Restart, current-term reauthorization, and safe start of the expired workload are uncomposed and need the native run. | automatic restart and return (g, h) |
 | P11. Native network soak with no false failover | — | **Open.** Mac and Linux trials and real defaults required. | failover |
 | Phase 4 writer exclusion | — | **Open.** Model assumes an independent durable storage fence. | failover |
 | Ledger: independent clocks and repeated-clock composition | LossDrain, RepeatedCarry, MaintenanceRaftTiming, MixedAuthority | Ordinary cut-offs, maintenance holds and repeated two-voter reservations compose in the fixed-roster timing model. Actual clock and transport integration and joint membership remain open. | promises and maintenance (e), membership (f) |
 | Ledger: repeated delivery, election, challenge and directional flap | RaftLease / RaftProjectionPairSix; two voters, two hosts, six actions | **Open** beyond the bounded projection 1,049,038 distinct / 91s. Multi-round network and incarnation traces are absent. | multi-round failover and readmission (d–h) |
 | Ledger: unified timing and wire refinement; unrestricted core race | PrefixMatch, AdjacentApply, LossDrain, MixedAuthority, FreshContact | Fixed-roster loss and two-voter mixed authority share the exact-prefix interface. The transport must implement the nonce-bound quorum proof and the durable exact retry path. | promises, membership, failover (e–g) |
-| Ledger: commit/abort/application projection on overwritten minority | PrefixMatch and AdjacentApply | Base and step checks for the fixed roster cover identity, historical pins, committed conflicts and adjacent retries. Opening the roster needs configuration certificates and seals. | membership (f), native enablement of (d) |
+| Ledger: commit/abort/application projection on overwritten minority | PrefixMatch and AdjacentApply | Local two- and three-position checks preserve receipt identity, checkpoint and pin retirement. Configuration at index, learners, snapshots, compaction, intent plus confirmation, per-voter suffix composition and distinct-voter quorum calculation are store obligations. | integrated store, membership (f) |
 | Ledger: configuration-at-index certificates, joint quorum and old-list seals | RaftLease / JointBlockingProjection, JointLeaderLoss, UnsealedFinal; ReservationKernel / KernelInduction | **Open.** Per-index projection now derives old/joint and scoped stores. The joint proof trace 42 distinct / 00s and unsealed refusal 48 distinct / 00s leave seal production and new-only final activation open. | loss-sensitive store and membership (d, f) |
 | Ledger: stale terms, durable rejection, delayed higher terms | RaftLease / HigherTermOnly, DeposedHeartbeat; three transition trace and three-voter schedule | Higher-term witness 4 distinct / 00s (individual command). Native vote-store and AppendEntries reject paths open. | loss-sensitive and cross-epoch storage (d, h) |
 | Ledger: epoch and incarnation replays, receipt freshness, issued identities | EpochAdmission / EpochAdmission; two hosts, four cached inputs | Receiver safety 49 distinct / 00s. Composition with authentic issuers, new epoch membership and retries open. | unrestricted renewal and return (h) |
@@ -788,7 +871,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 | Supervisor 7. Measured rate, latency, stop and wake budgets | TimingBound / BoundRealistic; 90s lease example | Arithmetic 9,229 distinct / 00s. Parameters illustrative until measured. | physical failover acceptance (g) |
 | Supervisor 8. Refusal of promise, membership, recovery and maintenance grants | — | **Contract only.** Unsupported native input tests pending. | promises, membership and recovery (e, f, h) |
 | Timing sufficiency versus tightness | PromiseTiming / PromiseTimingSafety and JointTiming / JointTiming; coarse integer lattices | **Sufficient, tightness open.** One unit short also passes 617,076 distinct / 03s and 6,848 distinct / 00s. The retained conservative margin can delay release. | loss and promises (d, e) |
-| Package (d) declaring loss | PrefixMatch, AdjacentApply and LossDrain | **Cleared to build** for fixed-roster applied loss and revocation only. Enablement needs the exact store interfaces, controller tests, and native cut-off and stop trials. Starting replacements remains gated by (g). | enablement of (d) |
+| Package (d) declaring loss | PrefixMatch, AdjacentApply and LossDrain | **Cleared to build:** an inert committed and applied loss record for a host-only target in a fixed roster and epoch. Refuse voters and learners being promoted. The record is distinct from observed physical stop. | **Gated:** mesh or storage enforcement, voter targets, starts, readmission, and (e)–(h). Enforcement belongs to (g) and needs (h) readmission or an explicit operator restoration path, and reachable Raft transport or durable vote removal first. |
 | Package (e) promises and maintenance | RepeatedCarry, MaintenanceRaftTiming, MixedAuthority, FreshContact | **Open for integrated authority.** Fixed two-voter mixed safety and bounded stable retry progress are checked. Implement the authenticated follower-solicited proof and exact durable retry. Three-voter and joint wire evidence and native enablement remain open. | promises and maintenance |
 | Package (f) control membership | RaftLease / UnsealedFinal | **Open.** Produce and project actual old-majority seals and the new-only phase, with final activation and stale-view traffic. | membership |
 | Package (g) failover execution | Derived from loss, timing, fencing and resume gates | **Open.** Compose the controller proof with physical stop, placement, mesh and native storage fencing. | failover |
@@ -802,7 +885,7 @@ can be checked alongside membership. Joint recovery remains refused.
 
 | Package and dependency | Model proof still needed | Store or runtime seam | Hosted build clearance and native enablement |
 | --- | --- | --- | --- |
-| (d) Loss first | Fixed-roster exact prefix and drain checks pass. Joint roster authority remains gated. | Assigned-index admission and ReadIndex exist. Exact command provenance, effective configuration at index and atomic pin retirement are required. | Cleared to build restricted loss and revocation. Measure native drain, stop and suspend before enabling. |
+| (d) Loss first | Fixed-roster timed checks cover the inert record boundary. | Validate the host-only target and refuse a voter or promoting learner at proposal and apply. | Inert records only. Enforcement, starts and readmission stay gated. |
 | (e) Promises and maintenance after the (d) projection | Fixed two-voter mixed authority and bounded transport progress are checked. Refine both to actual Raft and three-voter transport. | Supply authenticated follower-solicited quorum proof, exact deferred retries, and durable maintenance hold application. | Enable only after store integration and measured drift, contact and a native outage. |
 | (f) Membership after (d) and (e) | First produce the exact old-list seal and prove final activation rejects missing or stale seals. Then compose with joint quorum and repeated authority. | Membership prepare/apply/withdraw and trust evidence exist. The store must consume the old-list seal at the exact cut before activating the new-only list. Supervisors and mesh must learn the authenticated view. | Hosted checks can clear a build. Exercise a real directed partition and membership change during live authority before enabling. |
 | (g) Failover after (d) and (e), plus (f) if enabled | Compose loss, physical stop, replacement and fencing across the `RaftLease` and `HostTiming` boundary. | Consume durable loss and revocation. Require mesh session exclusion and storage writer exclusion before scheduler admission. Protected start and resume use the independent supervisor. | Hosted checks can clear a restricted orchestrator build. Enable after Mac/Linux physical-stop and mesh trials, with separate writer-exclusion evidence for each storage engine. |

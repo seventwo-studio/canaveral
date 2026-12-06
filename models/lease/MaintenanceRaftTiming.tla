@@ -8,6 +8,7 @@ M == 5
 S == 1
 L == 1
 E == 2
+Outage == 1
 OrdinaryW == DrainBound(D,S,L,1,2,E)
 MaintenanceW == DrainBound(M,S,L,1,2,E)
 Max(a,b) == IF a >= b THEN a ELSE b
@@ -15,10 +16,13 @@ Init ==
     s = [deadline |-> <<D,D>>, tail |-> <<0,0>>, left |-> <<0,0>>,
          slot |-> "empty", offer |-> 0, inherited |-> FALSE, turnover |-> FALSE,
          prepared |-> {}, ack |-> {}, stale |-> {}, armed |-> {},
-         install |-> OrdinaryW, hold |-> 0, jumped |-> FALSE, revoked |-> FALSE]
+         install |-> OrdinaryW, hold |-> 0, jumped |-> FALSE, revoked |-> FALSE,
+         confirmation |-> <<0,0>>, confirmed |-> {}, planned |-> 0]
 
 Live(h) == s.deadline[h] > 0 \/ s.tail[h] > 0
 Guarantee == s.revoked => \A h \in Hosts: ~Live(h)
+SafePlannedShutdown ==
+    s.planned > 0 => s.confirmed = Hosts /\ (\A h \in Hosts: s.deadline[h] > 2*s.planned)
 ExactInstallation == s.armed # {} => s.prepared = Hosts
 
 Tick ==
@@ -27,13 +31,16 @@ Tick ==
       IN s' = [s EXCEPT !.deadline = [h \in Hosts |-> Remaining(@[h],elapsed[h])],
                    !.left = [h \in Hosts |-> Remaining(@[h],elapsed[h])],
                    !.tail = [h \in Hosts |-> StopTail(s.deadline[h],@[h],elapsed[h],L+S)],
-                   !.install = Remaining(@,dc), !.hold = Remaining(@,dc)]
+                   !.install = Remaining(@,dc), !.hold = Remaining(@,dc),
+                   !.planned = Remaining(@,1),
+                   !.confirmation = [h \in Hosts |-> Remaining(@[h],dc)]]
 Wake ==
     /\ ~s.jumped
-    /\ s' = [s EXCEPT !.jumped = TRUE, !.install = Remaining(@,E), !.hold = Remaining(@,E)]
+    /\ s' = [s EXCEPT !.jumped = TRUE, !.install = Remaining(@,E), !.hold = Remaining(@,E),
+                      !.confirmation = [h \in Hosts |-> Remaining(@[h],E)]]
 Elect ==
-    /\ ~s.revoked
-    /\ s' = [s EXCEPT !.install = OrdinaryW, !.turnover = TRUE, !.jumped = FALSE,
+    /\ ~s.revoked /\ s.planned = 0
+    /\ s' = [s EXCEPT !.install = OrdinaryW, !.turnover = TRUE, !.jumped = FALSE, !.confirmation = <<0,0>>, !.confirmed = {},
          !.inherited = @ \/ s.slot = "activating",
          !.hold = IF Mutation = "forget-inherited-hold" THEN 0
                   ELSE IF s.slot = "active" THEN MaintenanceW ELSE @]
@@ -71,14 +78,28 @@ ApplyConflict ==
 Install(h) ==
     /\ s.slot = "active" /\ s.deadline[h] > 0 /\ s.left[h] > s.deadline[h]
     /\ s' = [s EXCEPT !.armed = @ \cup {h}, !.deadline[h] = s.left[h]]
+(* The exact installation reply supplies a conservative usable
+   interval at the controller. Charge a fast host and age the
+   budget on the controller's clock. *)
+Confirm(h) ==
+    /\ s.slot = "active" /\ h \in s.armed \ s.confirmed /\ s.deadline[h] > 0
+    /\ s' = [s EXCEPT !.confirmed = @ \cup {h},
+         !.confirmation[h] = (s.deadline[h]-1) \div 2]
+Plan ==
+    /\ s.slot = "active" /\ s.planned = 0 /\ ~s.revoked
+    /\ (s.confirmed = Hosts \/ Mutation = "missing-shutdown-ack")
+    /\ (Mutation = "expired-shutdown-ack" \/
+          (\A h \in s.confirmed: s.confirmation[h] >= Outage))
+    /\ s' = [s EXCEPT !.planned = Outage]
 Lose ==
     /\ ~s.revoked /\ s.slot \notin {"intent","activating"}
     /\ s.install = 0 /\ s.hold = 0
     /\ s' = [s EXCEPT !.revoked = TRUE]
 Next == Tick \/ Wake \/ Elect \/ AppendOffer \/ ApplyOffer \/ AppendActivation \/
-        ApplyActivation \/ ApplyConflict \/ Lose \/
-        (\E h \in Hosts: Prepare(h) \/ Acknowledge(h) \/ Install(h))
+        ApplyActivation \/ ApplyConflict \/ Plan \/ Lose \/
+        (\E h \in Hosts: Prepare(h) \/ Acknowledge(h) \/ Install(h) \/ Confirm(h))
 Spec == Init /\ [][Next]_s
+NoPlannedShutdown == ~(s.planned > 0)
 NoInheritedActivation ==
     ~(s.inherited /\ s.turnover /\ s.armed = Hosts /\
        (\E h \in Hosts: s.tail[h] > 0) /\ ~s.revoked)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -103,6 +103,26 @@ test('removing a mapped lease mutation fails coverage', () => {
   const data = leaseFixture();
   data.inventories['core/lease-mutations'].tests.delete(leaseChecks[2]);
   assert.throws(() => checkRegistry(data), /Unknown or ignored test .*volatile-pin/);
+});
+
+test('lease inventory rejects a positive check with a deleted property', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'lease-properties-'));
+  try {
+    const source = new URL('../../models/lease/', import.meta.url);
+    const runner = join(directory, 'check.sh');
+    copyFileSync(new URL('check.sh', source), runner);
+    const empty = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    const [, first, module] = /^Missing TLC configuration or module: (\w+)\.cfg \/ (\w+)\.tla/m.exec(empty.stderr);
+    copyFileSync(new URL('expected-properties.txt', source), join(directory, 'expected-properties.txt'));
+    writeFileSync(join(directory, `${module}.tla`), '');
+    writeFileSync(join(directory, `${first}.cfg`),
+      readFileSync(new URL(`${first}.cfg`, source), 'utf8').replace(/^(?:INVARIANTS?|PROPERT(?:Y|IES)) .*$/gm, ''));
+    const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /missing expected (?:invariant|property):/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('a hosted lease check without a capability mapping fails coverage', () => {

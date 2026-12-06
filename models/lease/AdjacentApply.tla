@@ -1,6 +1,6 @@
 ------------------------------ MODULE AdjacentApply --------------------------
 EXTENDS Naturals, Sequences, LossPins
-CONSTANT Mutation
+CONSTANTS Mutation, Positions
 VARIABLES s, step
 vars == <<s,step>>
 
@@ -9,18 +9,19 @@ vars == <<s,step>>
    immutable loss entries for the watched target. g is a conflict. *)
 Entries == {"a","b","g"}
 Bases == {1,2}
-Logs == UNION {[1..n -> Entries]: n \in 0..2}
+Logs == UNION {[1..n -> Entries]: n \in 0..Positions}
 Watches == {p \in Logs: Len(p) > 0 /\ p[Len(p)] # "g"}
 Inv ==
     /\ Prefix(s.committed,s.log) /\ s.applied <= Len(s.committed)
+    /\ s.learnedBase = s.base
     /\ (Prefix(s.watch,s.log) => s.ever)
     /\ s.pin = (s.ever /\ s.applied < Len(s.watch))
-    /\ s.revoked = (Len(s.watch) <= s.applied /\ Prefix(s.watch,s.committed))
+    /\ s.recorded = (Len(s.watch) <= s.applied /\ Prefix(s.watch,s.committed))
 
 Initial ==
     \E base \in Bases, watch \in Watches:
        s = [base |-> base, watch |-> watch, log |-> <<>>, committed |-> <<>>,
-            applied |-> 0, ever |-> FALSE, pin |-> FALSE, revoked |-> FALSE]
+            applied |-> 0, learnedBase |-> base, ever |-> FALSE, pin |-> FALSE, recorded |-> FALSE]
 Store(i,suffix,base) ==
     LET incoming == Merge(s.log,i,suffix)
         resident == Prefix(s.watch,incoming)
@@ -33,11 +34,11 @@ Store(i,suffix,base) ==
 (* The message is an authenticated committed prefix supplied by Raft.
    Learning a committed index never identifies the bytes at that index. *)
 Learn(prefix,base) ==
-    /\ base = s.base
+    /\ (base = s.base \/ Mutation = "unbound-learn")
     /\ Prefix(s.committed,prefix) /\ Len(prefix) > Len(s.committed)
     /\ IF Mutation = "index-commit" THEN Len(prefix) <= Len(s.log)
        ELSE Prefix(prefix,s.log)
-    /\ s' = [s EXCEPT !.committed = prefix]
+    /\ s' = [s EXCEPT !.committed = prefix, !.learnedBase = base]
 
 Apply ==
     LET i == s.applied + 1
@@ -45,7 +46,7 @@ Apply ==
     IN /\ i <= Len(s.committed)
        /\ s' = [s EXCEPT !.applied = i,
            !.pin = @ /\ i # Len(s.watch) /\ Mutation # "release-neighbor",
-           !.revoked = @ \/ exact \/
+           !.recorded = @ \/ exact \/
                       (Mutation = "revoke-conflict" /\ i = Len(s.watch) /\ s.ever)]
 Next ==
     \/ \E i \in 0..Len(s.log), p \in Logs, base \in Bases: Store(i,p,base)
@@ -58,9 +59,9 @@ InvStates ==
        \E application \in 0..commit:
         \E ever \in IF Prefix(watch,log) THEN {TRUE} ELSE BOOLEAN:
           s = [base |-> base, watch |-> watch, log |-> log,
-               committed |-> SubSeq(log,1,commit), applied |-> application,
+               committed |-> SubSeq(log,1,commit), applied |-> application, learnedBase |-> base,
                ever |-> ever, pin |-> (ever /\ application < Len(watch)),
-               revoked |-> (application >= Len(watch) /\ Prefix(watch,log))]
+               recorded |-> (application >= Len(watch) /\ Prefix(watch,log))]
 
 Base == (Initial /\ step = FALSE) /\ [][UNCHANGED vars]_vars
 Induction == (InvStates /\ step = TRUE) /\ [][step /\ Next /\ step' = FALSE]_vars
@@ -69,8 +70,8 @@ Run == (Initial /\ step = FALSE) /\ [][Next /\ UNCHANGED step]_vars
 NoRetainedOverwrite ==
     ~(s.pin /\ ~Prefix(s.watch,s.log) /\ Len(s.watch) = 2)
 NoConflictApplied ==
-    ~(s.ever /\ Len(s.watch) = 1 /\ s.applied = 1 /\ s.log[1] = "g" /\ ~s.revoked)
+    ~(s.ever /\ Len(s.watch) = 1 /\ s.applied = 1 /\ s.log[1] = "g" /\ ~s.recorded)
 NoAdjacentRetry ==
-    ~(s.ever /\ Len(s.watch) = 1 /\ s.applied = 2 /\ ~s.revoked /\
+    ~(s.ever /\ Len(s.watch) = 1 /\ s.applied = 2 /\ ~s.recorded /\
       s.log[1] = "g" /\ s.log[2] # "g")
 =============================================================================
