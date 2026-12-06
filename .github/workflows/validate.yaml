@@ -118,11 +118,15 @@ jobs:
             ~/.cargo/git
             target
           key: foundation-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: cargo fmt -p canaveral-domain -p canaveral-store -p canaverald --check
-      - run: cargo clippy -p canaveral-domain -p canaveral-store --all-targets --all-features --locked -- -D warnings
+      - run: cargo fmt -p canaveral-domain -p canaveral-store -p canaveral-install -p canaverald --check
+      - run: cargo clippy -p canaveral-domain -p canaveral-store -p canaveral-install --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p canaverald --all-targets --locked -- -D warnings
-      - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
+      - run: cargo test -p canaveral-domain -p canaveral-store -p canaveral-install --all-features --locked
       - run: cargo test -p canaverald --locked
+      - name: Check the daemon without the installer
+        run: |
+          cargo clippy -p canaverald --all-targets --no-default-features --locked -- -D warnings
+          cargo test -p canaverald --no-default-features --locked
       - name: Check the daemon with an embedded dashboard fixture
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard
