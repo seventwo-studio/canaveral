@@ -109,6 +109,8 @@ pub struct LinuxAdapter {
     uplink: u32,
     relay_sockets: BTreeMap<SocketAddr, RelaySocket>,
     mark_sequence: u32,
+    /// Bumped on every close; a fresh admission always closes first.
+    admissions: u64,
 }
 
 impl LinuxAdapter {
@@ -231,6 +233,7 @@ impl LinuxAdapter {
             uplink,
             relay_sockets: BTreeMap::new(),
             mark_sequence: 0,
+            admissions: 0,
         })
     }
 
@@ -459,6 +462,7 @@ impl LinuxAdapter {
     }
 
     fn close(&mut self) -> io::Result<()> {
+        self.admissions += 1;
         self.grant = None;
         self.gate.close()?;
         for entry in self.relay_sockets.values_mut() {
@@ -593,6 +597,10 @@ impl Adapter for LinuxAdapter {
         buffer: &mut [u8],
     ) -> io::Result<Option<(usize, SocketAddr)>> {
         LinuxAdapter::receive_relay(self, listener, buffer)
+    }
+
+    fn admission(&self) -> u64 {
+        self.admissions
     }
 
     fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>> {

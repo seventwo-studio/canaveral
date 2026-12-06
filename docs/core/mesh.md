@@ -214,15 +214,19 @@ and no forwarding. A spoofed datagram that matches a verified tuple can be
 forwarded once and is charged to that tuple. WireGuard at the endpoints
 authenticates and decrypts the datagrams.
 
-The payload carries no admission generation of its own: `Relay::forward`
-judges it under whatever grant is current when it is called. The caller
-contract is therefore that a payload returned by `Mesh::receive_relay` is
-forwarded before any other call on that mesh, and is never held across
-`set_gate`, `apply`, `uninstall` or `configure`. Input still queued in a
-listener when a fresh admission opens is the adapter's: the macOS adapter
-discards it in the admission's fence
-(`fresh_admission_discards_queued_relay_input`). No production caller exists
-yet; the daemon that adds one must keep this contract.
+`Mesh::receive_relay` returns a `RelayReceipt`: the listener, the source,
+the payload's length in the caller's buffer, and the adapter's admission
+generation (`Adapter::admission`) at the read. Only the mesh makes one, and
+`Relay::forward` consumes it. The generation moves on every close and every
+fresh admission and never on an in-place renewal, so a payload held across
+`set_gate(None)`, a fresh grant, `apply` or `uninstall` is refused by one
+comparison, even when the new grant admits
+(`a_relay_receipt_is_refused_once_its_admission_has_ended`). Input still
+queued in a listener when a fresh admission opens is the adapter's: the macOS
+adapter discards it in the admission's fence
+(`fresh_admission_discards_queued_relay_input`). On Linux the generation
+moves with every close of the kernel gate, and the namespace fixture checks
+that it moves exactly when the kernel gate generation does.
 
 Renewal or rebinding within a revision requires a higher registration
 sequence and fresh authorization. The old egress is revoked before a
@@ -333,21 +337,22 @@ host route on the owned utun to an owned peer address or to a local address
 local address. A route that outlived the daemon would otherwise carry
 plaintext. A refused check closes the gate.
 
-Scoped default routes are tolerated, because they are ordinary: macOS keeps
-one per active interface with a router. They cannot carry overlay traffic. When
-a scoped lookup yields a scoped default and the unscoped lookup yields a route
-that is not a default route, XNU uses the unscoped result (`rt_lookup_common`),
-and for an overlay address the unscoped result is the guard or something more
-specific that the scan already allows. The overlay prefixes are dedicated, so
-on a normal Mac the scoped defaults are the only overlapping routes besides the
-guard; link-local, multicast and LAN routes do not intersect them. The two-node
-hosted fixture checks this on the kernel: with a scoped default on a foreign
-utun, a socket bound to that utun reaches an address outside the prefix through
-it, but its send to an overlay address is refused by the guard and nothing
-leaves the utun (`scoped-default-yields-guard`), and read-back still passes
-(`scoped-default-tolerated`). A scoped `/16` covering the prefix on the same
-utun does carry the overlay datagram, and read-back refuses it
-(`scoped-overlap-refused`).
+Scoped default routes are tolerated by the scan, because they are ordinary:
+macOS keeps one per active interface with a router. **This does not keep
+plaintext off the underlay.** The two-node hosted fixture binds a socket to a
+foreign utun that has a scoped default and sends to an overlay address. On
+the hosted kernel the send succeeds past the guard
+(`scoped-default-yields-guard` fails), so a socket scoped to another
+interface reaches overlay addresses whatever the route table holds; XNU keeps
+the unscoped result of a scoped lookup only when it passes the interface
+check. Route changes after a scan cannot all be seen either: a cloned route
+need not emit `RTM_RESOLVE`, and a host entry can lose `RTF_REJECT`. The
+no-plaintext guarantee therefore needs enforcement on the kernel egress path;
+the choice between a packet-filter anchor owned by the daemon and a documented
+limit is open with the owner. The fixture records that failure, runs its
+remaining checks (`scoped-default-tolerated`, and `scoped-overlap-refused`:
+a scoped `/16` covering the prefix carries the overlay datagram and read-back
+refuses it), and then fails.
 
 Between full scans the adapter listens on a `PF_ROUTE` socket. Every message
 type that can alter forwarding for a prefix counts as a change, whatever the
@@ -355,18 +360,22 @@ route is and whoever made it (the guard and the adapter's own routes
 included): `RTM_ADD`, `RTM_CHANGE`, `RTM_DELETE`, `RTM_REDIRECT`,
 `RTM_LOSING`, `RTM_RESOLVE`, `RTM_OLDADD` and `RTM_OLDDEL` for a route inside
 a prefix or a scoped route covering one, and `RTM_NEWADDR` or `RTM_DELADDR`
-for an interface address inside a prefix. Lookups and their replies
-(`RTM_GET` and its variants), misses, metric locks, interface state and
-multicast membership do not change which route a packet takes and are
-ignored. An unknown type, a message that does not parse, a read error, or a
+for an interface address inside a prefix. `RTM_IFINFO` and `RTM_IFINFO2`
+count when the owned utun is no longer up and running (`IFF_UP` and
+`IFF_RUNNING`); every grant's read-back also requires both flags. Lookups and
+their replies (`RTM_GET` and its variants), misses, metric locks, other
+interfaces' state and multicast membership do not change which route a mesh
+packet takes and are ignored. An unknown type, a message that does not parse, a read error, or a
 queue that does not empty counts as a change.
 
 A change bumps the adapter's route generation before the monitor's lock is
 released, and a grant admits only under the generation its full scan was
-taken at. The driver reads the monitor before each batch, a grant before its
-scan, and a relay send on a caller's thread before its admission check. So a
-relay send sees a change that is still queued, and also one the driver has
-read but not yet acted on, with one atomic read. The gate stays closed until a
+taken at. The driver reads the monitor before each batch and a grant before
+its scan. A relay send on a caller's thread holds the monitor lock from
+reading the queued messages through its admission check and its send
+syscall, so a change any thread reads is ordered wholly before the check,
+which then refuses, or wholly after the send
+(`a_route_change_read_during_a_relay_send_is_ordered_after_it`). The gate stays closed until a
 grant passes a full scan again; the grant reads the messages already queued
 before its scan, so its own installs do not close it. The monitor cannot see:
 
@@ -409,8 +418,12 @@ overlay traffic. The daemon holds the returned handle for as long as the mesh
 runs, and dropping or stopping it ends the thread. Each driver has its own stop
 flag, so stopping or dropping an old handle ends only its own thread, never a
 driver started after the adapter was configured again. A handle holds nothing but
-that flag, the thread's join handle and a weak reference used to wake the
-thread, so it keeps no descriptor alive. Uninstall closes the utun and the UDP
+that flag, the thread's join handle and the adapter's stopper slot, a weak
+reference used to wake the thread, so it keeps no descriptor alive. A stopping
+handle holds the slot's lock for as long as it holds the shared state, and
+drop empties the slot first, so a stop running concurrently with drop cannot
+keep the shared state past it
+(`a_concurrent_handle_stop_cannot_keep_the_shared_state_past_drop`). Uninstall closes the utun and the UDP
 socket before it returns. Dropping the adapter closes the devices and the
 relay listeners, stops every driver thread it started and waits until each has
 returned and released the shared state, so the route monitor and the wake pipe
@@ -428,7 +441,8 @@ grow with the peer count; the timer pass is O(peers) every 250 ms, up to the
 
 Adapter methods and the driver share the devices, the relay sockets and the
 admission state under three locks, always taken in that order. The route
-monitor has its own lock, under which nothing else is taken. Closing the
+monitor's lock sits between the relay and admission locks; only a relay send
+holds it while taking another. Closing the
 gate takes the devices lock first, so it returns only after any batch in
 flight has finished. If a batch returns an error or panics, on the driver
 thread or in `drive`, it closes admission and the adapter fails; it then
@@ -555,6 +569,9 @@ Remaining native gaps on macOS:
   address; a run that prints `IPV6_UNAVAILABLE` has not exercised it.
 - The release bound above is userspace: one datagram per checked send in
   flight can leave late after a stall.
+- Plaintext isolation does not hold against a socket scoped to another
+  interface, and the route monitor cannot see every forwarding change (see
+  the route guard section); kernel egress enforcement is an open decision.
 - Two-node negative windows are fixed 300 ms windows, because node 1 runs in
   a child process whose driver counters the fixture cannot read. Downstream kernel and NIC queues, physical suspend,
   and trials 3, 5 and 9 are not covered by the hosted runner.

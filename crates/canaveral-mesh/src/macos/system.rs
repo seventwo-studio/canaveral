@@ -492,6 +492,15 @@ impl Tunnel {
             .map_err(|_| io::Error::other("negative utun MTU"))
     }
 
+    /// The interface flags the kernel reports for the owned utun.
+    pub fn flags(&self) -> io::Result<i32> {
+        let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+        let mut request = self.ifreq()?;
+        ioctl(&control, SIOCGIFFLAGS, &mut request)?;
+        // SAFETY: SIOCGIFFLAGS returns the flags field of the union.
+        Ok(i32::from(unsafe { request.ifr_ifru.ifru_flags }) & 0xffff)
+    }
+
     pub fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.file.read(bytes)
     }
@@ -933,16 +942,16 @@ impl RouteMonitor {
         self.file.as_raw_fd()
     }
 
-    /// Read every pending message. True when an add, change or delete has a
-    /// destination inside one of `prefixes`, a route message cannot be
-    /// parsed, or messages may have been lost (a read error or a queue
-    /// that does not empty).
-    pub fn touched(&self, prefixes: &[OverlayPrefix]) -> bool {
+    /// Read every pending message. True when one can alter forwarding for
+    /// `prefixes` (see `message_touches`), when the owned utun, if any,
+    /// stops forwarding, when a message cannot be parsed, or when messages
+    /// may have been lost (a read error or a queue that does not empty).
+    pub fn touched(&self, prefixes: &[OverlayPrefix], owned: Option<u16>) -> bool {
         let mut buffer = [0u8; 4096];
         let mut touched = false;
         for _ in 0..4096 {
             match (&self.file).read(&mut buffer) {
-                Ok(size) => touched |= route_message_touches(&buffer[..size], prefixes),
+                Ok(size) => touched |= message_touches(&buffer[..size], prefixes, owned),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return touched,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return true,
@@ -970,6 +979,11 @@ const RTM_IFINFO2: u8 = 0x12;
 const RTM_NEWMADDR2: u8 = 0x13;
 const RTM_GET2: u8 = 0x14;
 const RTM_GET_EXT: u8 = 0x15;
+const IFM_FLAGS: usize = offset_of!(libc::if_msghdr, ifm_flags);
+const IFM_INDEX: usize = offset_of!(libc::if_msghdr, ifm_index);
+/// What the owned utun needs to forward: up, and running (its control
+/// socket still attached).
+pub(super) const FORWARDING: i32 = libc::IFF_UP | libc::IFF_RUNNING;
 const IFA_HEADER: usize = size_of::<libc::ifa_msghdr>();
 const IFA_ADDRS: usize = offset_of!(libc::ifa_msghdr, ifam_addrs);
 
@@ -987,12 +1001,18 @@ impl Route {
     }
 }
 
+#[cfg(test)]
+fn route_message_touches(message: &[u8], prefixes: &[OverlayPrefix]) -> bool {
+    message_touches(message, prefixes, None)
+}
+
 /// Whether one routing socket message can alter forwarding for a prefix.
 /// Route changes, redirects, losing and resolve notices, and interface
-/// address changes count when they concern a prefix. Lookups, misses,
-/// metric locks, interface state and multicast membership do not. A
-/// damaged or unknown message counts.
-fn route_message_touches(message: &[u8], prefixes: &[OverlayPrefix]) -> bool {
+/// address changes count when they concern a prefix. Interface state counts
+/// when the owned utun (`owned`, its index) is no longer up and running;
+/// other interfaces' state does not. Lookups, misses, metric locks and
+/// multicast membership do not. A damaged or unknown message counts.
+fn message_touches(message: &[u8], prefixes: &[OverlayPrefix], owned: Option<u16>) -> bool {
     if message.len() < 4
         || message[VERSION] != libc::RTM_VERSION as u8
         || usize::from(u16::from_ne_bytes([message[0], message[1]])) != message.len()
@@ -1015,8 +1035,18 @@ fn route_message_touches(message: &[u8], prefixes: &[OverlayPrefix]) -> bool {
                     .filter_map(sockaddr_ip)
                     .any(|address| prefixes.iter().any(|prefix| prefix.contains(address)))
             }),
-        RTM_GET | RTM_GET2 | RTM_GET_SILENT | RTM_GET_EXT | RTM_MISS | RTM_LOCK | RTM_IFINFO
-        | RTM_IFINFO2 | RTM_NEWMADDR | RTM_DELMADDR | RTM_NEWMADDR2 => false,
+        RTM_IFINFO | RTM_IFINFO2 => {
+            let Some(index) = message.get(IFM_INDEX..IFM_INDEX + 2) else {
+                return true;
+            };
+            let index = u16::from_ne_bytes([index[0], index[1]]);
+            owned == Some(index)
+                && message
+                    .get(IFM_FLAGS..IFM_FLAGS + 4)
+                    .is_none_or(|_| i32_at(message, IFM_FLAGS) & FORWARDING != FORWARDING)
+        }
+        RTM_GET | RTM_GET2 | RTM_GET_SILENT | RTM_GET_EXT | RTM_MISS | RTM_LOCK | RTM_NEWMADDR
+        | RTM_DELMADDR | RTM_NEWMADDR2 => false,
         _ => true,
     }
 }
@@ -1470,6 +1500,61 @@ mod tests {
         bytes
     }
 
+    /// An interface state message for `index` with `flags`.
+    fn interface_message(kind: u8, index: u16, flags: i32) -> Vec<u8> {
+        let length = if kind == RTM_IFINFO2 {
+            size_of::<libc::if_msghdr2>()
+        } else {
+            size_of::<libc::if_msghdr>()
+        };
+        let mut bytes = vec![0; length];
+        bytes[..2].copy_from_slice(&(length as u16).to_ne_bytes());
+        bytes[VERSION] = libc::RTM_VERSION as u8;
+        bytes[TYPE] = kind;
+        bytes[IFM_FLAGS..IFM_FLAGS + 4].copy_from_slice(&flags.to_ne_bytes());
+        bytes[IFM_INDEX..IFM_INDEX + 2].copy_from_slice(&index.to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn route_monitor_closes_when_the_owned_utun_stops_forwarding() {
+        let prefixes = [OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap()];
+        let (owned, other) = (41, 42);
+        let running = FORWARDING | libc::IFF_POINTOPOINT | libc::IFF_MULTICAST;
+        for kind in [RTM_IFINFO, RTM_IFINFO2] {
+            // The owned utun still up and running: no change.
+            assert!(!message_touches(
+                &interface_message(kind, owned, running),
+                &prefixes,
+                Some(owned)
+            ));
+            // Down, or no longer running: the gate closes.
+            for flags in [running & !libc::IFF_UP, running & !libc::IFF_RUNNING, 0] {
+                assert!(message_touches(
+                    &interface_message(kind, owned, flags),
+                    &prefixes,
+                    Some(owned)
+                ));
+                // Another interface going down, or no owned utun: ignored.
+                assert!(!message_touches(
+                    &interface_message(kind, other, flags),
+                    &prefixes,
+                    Some(owned)
+                ));
+                assert!(!message_touches(
+                    &interface_message(kind, owned, flags),
+                    &prefixes,
+                    None
+                ));
+            }
+            // A message too short to name its interface counts.
+            let mut short = interface_message(kind, owned, running);
+            short.truncate(IFM_INDEX);
+            short[..2].copy_from_slice(&(IFM_INDEX as u16).to_ne_bytes());
+            assert!(message_touches(&short, &prefixes, Some(other)));
+        }
+    }
+
     #[test]
     fn route_monitor_closes_on_every_message_that_can_alter_prefix_forwarding() {
         let prefixes = [
@@ -1504,8 +1589,6 @@ mod tests {
             RTM_GET_EXT,
             RTM_MISS,
             RTM_LOCK,
-            RTM_IFINFO,
-            RTM_IFINFO2,
             RTM_NEWMADDR,
             RTM_DELMADDR,
             RTM_NEWMADDR2,
@@ -1646,7 +1729,7 @@ mod tests {
         assert!(route_message_touches(&unparsable, &prefixes));
         // An idle live monitor reports nothing.
         let monitor = RouteMonitor::open().unwrap();
-        assert!(!monitor.touched(&prefixes));
+        assert!(!monitor.touched(&prefixes, None));
     }
 
     #[test]

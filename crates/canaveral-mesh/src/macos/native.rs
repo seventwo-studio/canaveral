@@ -156,9 +156,10 @@ struct Devices {
 }
 
 /// The data plane that the adapter methods and the packet driver share.
-/// Locks are taken in the order devices, relay, admission. The monitor lock is
-/// a leaf: nothing else is taken while it is held. A poisoned lock fails
-/// closed: nothing is admitted until the devices are configured again.
+/// Locks are taken in the order devices, relay, monitor, admission. A relay
+/// send holds the monitor lock through its admission check and syscall;
+/// elsewhere it is released before anything else is taken. A poisoned lock
+/// fails closed: nothing is admitted until the devices are configured again.
 struct Shared {
     clock: MacosClock,
     prefixes: Vec<OverlayPrefix>,
@@ -169,11 +170,17 @@ struct Shared {
     /// change bumps `routes` before releasing this lock.
     monitor: Mutex<RouteMonitor>,
     monitor_descriptor: std::os::fd::RawFd,
+    /// The owned utun's interface index while one is configured, else zero.
+    /// The monitor closes the gate when that interface stops forwarding.
+    owned_tunnel: std::sync::atomic::AtomicU32,
     /// The route generation: bumped on every change the monitor reports. A
     /// grant admits only under the generation its full scan was taken at,
     /// so a caller thread sees a change with one atomic read once anyone
     /// has read it from the monitor.
     routes: AtomicU64,
+    /// The admission generation (`Adapter::admission`): bumped on every
+    /// revoke and every fresh admission, never on an in-place renewal.
+    admissions: AtomicU64,
     /// Nonblocking pipe: the read end, then the write end.
     wake: (File, File),
     /// The adapter has been dropped; every driver ends.
@@ -200,6 +207,10 @@ struct TestHooks {
     renewal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs inside the fresh-admission drain, after the utun queue.
     drain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs in a relay send between the admission check and the syscall.
+    relay_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs while a driver handle that is stopping holds the shared state.
+    stopping: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The next route monitor read reports a change.
     route_change: AtomicBool,
     /// An errno each send in that direction fails with instead of sending,
@@ -244,7 +255,9 @@ impl Shared {
             admission: Mutex::new(Admission::default()),
             monitor_descriptor: monitor.descriptor(),
             monitor: Mutex::new(monitor),
+            owned_tunnel: std::sync::atomic::AtomicU32::new(0),
             routes: AtomicU64::new(0),
+            admissions: AtomicU64::new(0),
             wake: system::pipe().map(|(read, write)| (read.into(), write.into()))?,
             closed: AtomicBool::new(false),
             driving: AtomicBool::new(false),
@@ -285,17 +298,7 @@ impl Shared {
     /// the generation that includes every message read so far.
     fn sync_routes(&self) -> u64 {
         let changed = match self.monitor.lock() {
-            Ok(monitor) => {
-                #[cfg(test)]
-                let injected = self.test.route_change.swap(false, Ordering::SeqCst);
-                #[cfg(not(test))]
-                let injected = false;
-                let changed = monitor.touched(&self.prefixes) | injected;
-                if changed {
-                    self.routes.fetch_add(1, Ordering::SeqCst);
-                }
-                changed
-            }
+            Ok(monitor) => self.read_routes(&monitor),
             // Fails closed until configure clears the poison.
             Err(_) => {
                 self.routes.fetch_add(1, Ordering::SeqCst);
@@ -306,6 +309,24 @@ impl Shared {
             self.revoke();
         }
         self.routes.load(Ordering::SeqCst)
+    }
+
+    /// With the monitor lock held: read every pending message and bump the
+    /// generation on a change. The caller closes admission after releasing
+    /// the lock when this returns true.
+    fn read_routes(&self, monitor: &RouteMonitor) -> bool {
+        #[cfg(test)]
+        let injected = self.test.route_change.swap(false, Ordering::SeqCst);
+        #[cfg(not(test))]
+        let injected = false;
+        let owned = u16::try_from(self.owned_tunnel.load(Ordering::SeqCst))
+            .ok()
+            .filter(|&index| index != 0);
+        let changed = monitor.touched(&self.prefixes, owned) | injected;
+        if changed {
+            self.routes.fetch_add(1, Ordering::SeqCst);
+        }
+        changed
     }
 
     /// Time left on an admitting grant, or `None` while closed.
@@ -347,10 +368,12 @@ impl Shared {
     /// Close admission. The caller either holds the devices lock or does not
     /// need to wait for an in-flight release.
     fn revoke(&self) {
-        self.admission
+        let mut admission = self
+            .admission
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .grant = None;
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.grant = None;
+        self.admissions.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Close admission after any release that is in flight on the driver.
@@ -369,6 +392,8 @@ impl Shared {
 
     /// Install fresh devices (or none), ending any earlier failure.
     fn reset(&self, devices: Option<Devices>) {
+        let owned = devices.as_ref().map_or(0, |devices| devices.tunnel.index());
+        self.owned_tunnel.store(owned.into(), Ordering::SeqCst);
         *self.devices.lock().unwrap_or_else(PoisonError::into_inner) = devices;
         self.devices.clear_poison();
         self.relay.clear_poison();
@@ -404,6 +429,10 @@ pub struct MacosAdapter {
     /// One per driver thread started, disconnected once that thread has
     /// let go of the shared state. Drop waits on each.
     workers: Vec<mpsc::Receiver<()>>,
+    /// What every driver handle uses to wake its thread. A stopping handle
+    /// holds this lock while it holds the shared state; drop empties it
+    /// first, so no handle reaches the shared state afterwards.
+    stoppers: Arc<Mutex<Option<std::sync::Weak<Shared>>>>,
     routing: RefCell<RoutingSocket>,
     _lock: File,
 }
@@ -452,6 +481,7 @@ impl MacosAdapter {
             RoutingSocket::open,
         )?);
         let shared = Arc::new(Shared::new(clock, config.overlay_prefixes.clone())?);
+        let stoppers = Arc::new(Mutex::new(Some(Arc::downgrade(&shared))));
         Ok(Self {
             config,
             clock,
@@ -460,6 +490,7 @@ impl MacosAdapter {
             record: format!("{owner}.utun"),
             shared,
             workers: Vec::new(),
+            stoppers,
             routing,
             _lock: lock,
         })
@@ -500,6 +531,7 @@ impl MacosAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.shared.owned_tunnel.store(0, Ordering::SeqCst);
         self.shared.wake();
         let result = if let Some(devices) = devices {
             devices
@@ -592,6 +624,13 @@ impl MacosAdapter {
                 "owned utun MTU is {mtu}, expected the mesh MTU {MTU}"
             )));
         }
+        // The monitor closes the gate when this stops holding.
+        let flags = devices.tunnel.flags()?;
+        if flags & system::FORWARDING != system::FORWARDING {
+            return Err(io::Error::other(format!(
+                "owned utun is not up and running (flags {flags:#x})"
+            )));
+        }
         for &address in &devices.hosts {
             routing.verify_host(&devices.tunnel, address)?;
         }
@@ -610,6 +649,8 @@ impl MacosAdapter {
 
 impl Drop for MacosAdapter {
     fn drop(&mut self) {
+        // Waits for a handle that is stopping its driver right now.
+        *self.stoppers.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.close();
         // Close the utun, the UDP socket and the relay listeners now rather
@@ -685,6 +726,8 @@ fn admit(
         }
     }
     admission.grant = None;
+    // Relay receipts read under any earlier grant are refused from here.
+    shared.admissions.fetch_add(1, Ordering::SeqCst);
     devices.wire.clear_sessions();
     // Open first, then discard everything queued: whatever is still queued
     // after the drain arrived after the gate opened.
@@ -1184,6 +1227,10 @@ impl Adapter for MacosAdapter {
         Ok(())
     }
 
+    fn admission(&self) -> u64 {
+        self.shared.admissions.load(Ordering::SeqCst)
+    }
+
     fn send_relay(&mut self, packet: RelayDatagram<'_>) -> io::Result<bool> {
         let destination = match packet.direction {
             crate::Direction::FirstToSecond => packet.registration.endpoints[1],
@@ -1201,11 +1248,19 @@ impl Adapter for MacosAdapter {
         let socket = relay
             .get(&packet.registration.listener)
             .ok_or_else(|| invalid("unknown macOS relay listener"))?;
-        // Route messages still queued, or read by the driver but not yet
-        // acted on, close admission before this send, as before a batch.
-        let routes = self.shared.sync_routes();
+        // The monitor lock is held from reading the route messages through
+        // the send. Any thread that reads a change bumps the generation
+        // under this lock, so each change is ordered wholly before this
+        // check, which then refuses, or wholly after the send.
+        let Ok(monitor) = self.shared.monitor.lock() else {
+            self.shared.revoke();
+            return Ok(false);
+        };
+        let changed = self.shared.read_routes(&monitor);
+        let routes = self.shared.routes.load(Ordering::SeqCst);
         // Checked immediately before the syscall, as for overlay release.
-        let admitted = !self.shared.failed.load(Ordering::SeqCst)
+        let admitted = !changed
+            && !self.shared.failed.load(Ordering::SeqCst)
             && self.shared.admission.lock().is_ok_and(|admission| {
                 admission.routes == routes
                     && admission.relay(
@@ -1215,13 +1270,18 @@ impl Adapter for MacosAdapter {
                         packet.registration.deadline,
                     )
             });
-        if !admitted {
-            return Ok(false);
+        let sent = if admitted {
+            #[cfg(test)]
+            TestHooks::run(&self.shared.test.relay_send);
+            nonblocking(socket.send_to(packet.payload, packet.destination))
+        } else {
+            Ok(None)
+        };
+        drop(monitor);
+        if changed {
+            self.shared.revoke();
         }
-        Ok(
-            nonblocking(socket.send_to(packet.payload, packet.destination))?
-                == Some(packet.payload.len()),
-        )
+        Ok(sent? == Some(packet.payload.len()))
     }
 
     /// Start the one thread that encrypts, decrypts and releases overlay
@@ -1242,16 +1302,20 @@ impl Adapter for MacosAdapter {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&self.shared);
         let (done, finished) = mpsc::channel::<()>();
-        // The handle holds only its own stop flag, the join handle and a weak
-        // reference to wake the thread: an old handle keeps no descriptor
-        // alive. If the shared state is gone, so is the thread.
-        let stopper = Arc::downgrade(&self.shared);
+        // The handle holds only its own stop flag, the join handle and the
+        // adapter's stopper slot: an old handle keeps no descriptor alive.
+        // Once the adapter is dropped the slot is empty, and so is the thread.
+        let stopper = Arc::clone(&self.stoppers);
         let own = Arc::clone(&stop);
         let driver = PacketDriver::spawn(
             "canaveral-mesh-macos",
             move || {
                 stop.store(true, Ordering::SeqCst);
-                if let Some(shared) = stopper.upgrade() {
+                let slot = stopper.lock().unwrap_or_else(PoisonError::into_inner);
+                // The strong reference ends before the slot lock is released.
+                if let Some(shared) = slot.as_ref().and_then(std::sync::Weak::upgrade) {
+                    #[cfg(test)]
+                    TestHooks::run(&shared.test.stopping);
                     shared.wake();
                 }
             },
@@ -2172,7 +2236,9 @@ mod tests {
         case.delivered(payload);
 
         // A route message still queued on the monitor: the caller thread
-        // reads it before the send, with no driver running.
+        // reads it before the send, with no driver running. Closing moves
+        // the admission generation that relay receipts carry.
+        let admission = Adapter::admission(&adapter);
         adapter
             .shared
             .test
@@ -2180,6 +2246,7 @@ mod tests {
             .store(true, Ordering::SeqCst);
         assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
         assert_eq!(adapter.shared.admission.lock().unwrap().grant, None);
+        assert!(Adapter::admission(&adapter) > admission);
         // Reopening the grant without a new scan admits nothing.
         adapter.shared.admission.lock().unwrap().grant = Some(case.gate);
         assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
@@ -2243,6 +2310,92 @@ mod tests {
         assert!(UdpSocket::bind(relay).is_ok(), "the relay outlived drop");
         assert!(utun.send(b"x").is_err(), "the utun outlived drop");
         driver.stop().unwrap();
+    }
+
+    #[test]
+    fn the_admission_generation_moves_on_every_close_and_fresh_admission_only() {
+        let mut plane = Plane::new();
+        let admissions = |plane: &Plane| plane.shared.admissions.load(Ordering::SeqCst);
+        plane.open(1_000);
+        let start = admissions(&plane);
+        assert_eq!(plane.admit(plane.gate(60_000)), Admitted::Renewed);
+        assert_eq!(admissions(&plane), start, "a renewal moved the generation");
+        plane.shared.revoke();
+        assert!(admissions(&plane) > start);
+        let closed = admissions(&plane);
+        assert_eq!(plane.admit(plane.gate(60_000)), Admitted::Fresh);
+        assert!(admissions(&plane) > closed);
+    }
+
+    #[test]
+    fn a_route_change_read_during_a_relay_send_is_ordered_after_it() {
+        let runtime = private_runtime();
+        let mut adapter = unprivileged(runtime.path());
+        let case = RelayCase::new(&mut adapter);
+        let payload = b"relay payload";
+        let before = adapter.shared.routes.load(Ordering::SeqCst);
+        // Between the admission check and the syscall, the driver reads a
+        // route change. It must wait for the send: the check and the send
+        // hold the lock the bump takes.
+        let shared = Arc::clone(&adapter.shared);
+        let (reader, finished) = mpsc::channel();
+        *adapter.shared.test.relay_send.lock().unwrap() = Some(Box::new(move || {
+            assert!(
+                matches!(
+                    shared.monitor.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "a relay send checked and sent without the monitor lock"
+            );
+            shared.test.route_change.store(true, Ordering::SeqCst);
+            let driver = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                driver.sync_routes();
+                reader.send(()).unwrap();
+            });
+            assert_eq!(shared.routes.load(Ordering::SeqCst), before);
+        }));
+        assert!(adapter.send_relay(case.datagram(payload)).unwrap());
+        case.delivered(payload);
+        finished.recv().unwrap();
+        // The change took effect after the send, and refuses the next one.
+        assert_eq!(adapter.shared.routes.load(Ordering::SeqCst), before + 1);
+        assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
+        assert_eq!(adapter.shared.admission.lock().unwrap().grant, None);
+    }
+
+    #[test]
+    fn a_concurrent_handle_stop_cannot_keep_the_shared_state_past_drop() {
+        let runtime = private_runtime();
+        let mut adapter = unprivileged(runtime.path());
+        let shared = Arc::downgrade(&adapter.shared);
+        let driver = adapter.packet_driver().unwrap().unwrap();
+        // The handle's stop holds the shared state until released.
+        let (entered, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        *adapter.shared.test.stopping.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released.recv().unwrap();
+        }));
+        let stopping = std::thread::spawn(move || driver.stop());
+        holding.recv().unwrap();
+        // Drop would wait for that stop: the stopper slot is held.
+        assert!(matches!(
+            adapter.stoppers.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        let stoppers = Arc::clone(&adapter.stoppers);
+        let dropping = std::thread::spawn(move || {
+            drop(adapter);
+            shared.upgrade().is_none()
+        });
+        release.send(()).unwrap();
+        assert!(
+            dropping.join().unwrap(),
+            "the shared state outlived drop while a handle was stopping"
+        );
+        stopping.join().unwrap().unwrap();
+        assert!(stoppers.lock().unwrap().is_none());
     }
 
     fn free_port() -> SocketAddr {

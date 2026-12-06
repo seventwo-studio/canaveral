@@ -18,7 +18,8 @@ pub use journal::{FileRevisionStore, RevisionState, RevisionStore, RotationRecor
 pub use path::{Path, PathEvidence, DIRECT_FRESHNESS, PATH_HOLD_DOWN};
 pub use relay::{
     Direction, Pair, Quota, Registration, Relay, RelayAuthority, RelayDatagram, RelayError,
-    RelayLimits, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL, MAX_SOURCES,
+    RelayLimits, RelayReceipt, MAX_DATAGRAM_BYTES, MAX_REGISTRATIONS, MAX_REGISTRATION_TTL,
+    MAX_SOURCES,
 };
 
 use serde::{Deserialize, Serialize};
@@ -288,6 +289,10 @@ pub trait Adapter {
     ) -> io::Result<Option<(usize, SocketAddr)>>;
     fn revoke_relay(&mut self, pair: Pair) -> io::Result<()>;
     fn send_relay(&mut self, packet: RelayDatagram<'_>) -> io::Result<bool>;
+    /// The admission generation: it changes whenever admission closes or a
+    /// fresh admission opens, and never on an in-place renewal. A relay
+    /// receipt carries the value from its read.
+    fn admission(&self) -> u64;
     /// Close admission and remove owned native resources, including after a
     /// prior teardown was interrupted.
     fn uninstall(&mut self) -> io::Result<()>;
@@ -501,18 +506,25 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             .map_err(MeshError::Adapter)
     }
 
-    /// Read one relay datagram, admitted under the current grant. Forward
-    /// it with `Relay::forward` before any other call on this mesh; a
-    /// payload held across a gate or revision change would be judged under
-    /// the new grant (see the contract on `Relay::forward`).
+    /// Read one relay datagram into `buffer`, admitted under the current
+    /// grant. The receipt names the admission it was read under;
+    /// `Relay::forward` drops it once that admission has ended.
     pub fn receive_relay(
         &self,
         listener: SocketAddr,
         buffer: &mut [u8],
-    ) -> Result<Option<(usize, SocketAddr)>, MeshError> {
-        self.adapter
+    ) -> Result<Option<RelayReceipt>, MeshError> {
+        let admission = self.adapter.admission();
+        let read = self
+            .adapter
             .receive_relay(listener, buffer)
-            .map_err(MeshError::Adapter)
+            .map_err(MeshError::Adapter)?;
+        Ok(read.map(|(size, source)| RelayReceipt {
+            listener,
+            source,
+            size,
+            admission,
+        }))
     }
 
     /// Start the adapter's userspace packet thread, if it has one. The daemon

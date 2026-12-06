@@ -298,6 +298,7 @@ fn linux_wire_fixture() {
             ["gate", minimum, lifetime] => {
                 let deadline = clock.now() + Duration::from_millis(lifetime.parse().unwrap());
                 let generation = mesh.adapter.gate.state().unwrap().generation;
+                let admission = mesh.adapter.admission();
                 let started = std::time::Instant::now();
                 mesh.set_gate(Some(Gate {
                     deadline,
@@ -305,9 +306,17 @@ fn linux_wire_fixture() {
                     epoch: scope.epoch,
                 }))
                 .unwrap();
-                if mesh.adapter.gate.state().unwrap().generation == generation {
+                let live = mesh.adapter.gate.state().unwrap().generation == generation;
+                if live {
                     println!("GATE_UPDATE live_us={}", started.elapsed().as_micros());
                 }
+                // Relay receipts follow the kernel gate: the admission
+                // generation moves exactly when the kernel generation does.
+                assert_eq!(
+                    mesh.adapter.admission() == admission,
+                    live,
+                    "the admission generation and the kernel gate generation disagree"
+                );
                 print_gate_state(&mesh.adapter);
                 println!("OK gate {} {minimum} {lifetime}", deadline.as_millis());
             }

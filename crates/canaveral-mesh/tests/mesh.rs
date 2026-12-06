@@ -171,7 +171,7 @@ fn mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle() {
     let listener = address(10);
     mesh.bind_relay(listener).unwrap();
     let mut bytes = [0; MAX_DATAGRAM_BYTES + 1];
-    assert_eq!(mesh.receive_relay(listener, &mut bytes).unwrap(), None);
+    assert!(mesh.receive_relay(listener, &mut bytes).unwrap().is_none());
     assert_eq!(
         mesh.kernel_endpoints().unwrap()[&peer.identity.public_key],
         None

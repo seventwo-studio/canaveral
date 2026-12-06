@@ -54,6 +54,24 @@ fn fail(label: &str, detail: impl std::fmt::Display) -> ! {
     panic!("{label}: {detail}");
 }
 
+/// Assertions that failed but let the fixture go on, so the checks after
+/// them still run. Each prints its label when it fails; the fixture fails at
+/// its end if any did.
+#[derive(Default)]
+struct Deferred(Vec<String>);
+
+impl Deferred {
+    fn fail(&mut self, label: &str, detail: impl std::fmt::Display) {
+        println!("WIRE_ASSERT_FAIL {label}");
+        eprintln!("{label}: {detail}");
+        self.0.push(format!("{label}: {detail}"));
+    }
+
+    fn finish(self) {
+        assert!(self.0.is_empty(), "failed assertions: {:?}", self.0);
+    }
+}
+
 /// A negative window observed egress: the lo0 capture recorded `captured`
 /// datagrams from the watched socket. Only this line qualifies a mutation
 /// run; a timeout or a missing precondition is a plain fixture failure.
@@ -1299,11 +1317,13 @@ fn macos_wire_fixture() {
     delivery(&source, &destination, "restart-delivery");
 
     println!("ASSERT a scoped default elsewhere cannot carry overlay traffic; a scoped overlap is refused");
+    // A failure here is evidence about the route guard, not a broken
+    // fixture: it is recorded and the checks after it still run.
+    let mut deferred = Deferred::default();
     {
-        // Every Mac has per-interface scoped default routes. XNU prefers the
-        // unscoped result when a scoped lookup yields a scoped default and
-        // the unscoped result is more specific, so the guard still wins
-        // for a socket bound to that interface.
+        // Every Mac has per-interface scoped default routes. This checks
+        // whether the guard still wins for a socket bound to such an
+        // interface.
         let interface = foreign.name().to_str().unwrap().to_owned();
         let bound = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
             .expect("bind a UDP socket to the foreign utun");
@@ -1316,18 +1336,23 @@ fn macos_wire_fixture() {
             carried(&mut foreign, outside),
             "fixture failure: the scoped default did not carry the control datagram"
         );
-        if bound
-            .send_to(b"overlay datagram", SocketAddr::new(ip(78), 9))
-            .is_ok()
-            || carried(&mut foreign, ip(78))
-        {
-            fail(
+        let sent = bound.send_to(b"overlay datagram", SocketAddr::new(ip(78), 9));
+        let carried_out = carried(&mut foreign, ip(78));
+        println!(
+            "EVIDENCE scoped-default bound send to the overlay: send={}, left the foreign utun={carried_out}",
+            match &sent {
+                Ok(size) => format!("ok({size})"),
+                Err(error) => format!("{error}"),
+            }
+        );
+        if sent.is_ok() || carried_out {
+            deferred.fail(
                 "scoped-default-yields-guard",
                 "a socket bound to another interface sent overlay traffic past the guard",
             );
         }
         if let Err(error) = b.read_back() {
-            fail("scoped-default-tolerated", error);
+            deferred.fail("scoped-default-tolerated", error);
         }
         scoped_default.delete();
 
@@ -1342,7 +1367,7 @@ fn macos_wire_fixture() {
             "fixture failure: the covering scoped route did not carry the datagram"
         );
         if b.read_back().is_ok() {
-            fail(
+            deferred.fail(
                 "scoped-overlap-refused",
                 "a scoped route covering the prefix passed read-back",
             );
@@ -1360,7 +1385,7 @@ fn macos_wire_fixture() {
     routing.verify_host(&foreign, foreign_host).unwrap();
     assert!(routing.verify_guard(foreign_host, prefix()).is_err());
     if b.read_back().is_ok() {
-        fail(
+        deferred.fail(
             "foreign-route-read-back",
             "a shadowing route passed read-back",
         );
@@ -1383,6 +1408,7 @@ fn macos_wire_fixture() {
             .extension()
             .is_some_and(|ext| ext == "utun"))
     );
+    deferred.finish();
 }
 
 /// The designated errnos that mean the runner does not permit IPv6 here,
