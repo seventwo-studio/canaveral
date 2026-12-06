@@ -1306,8 +1306,9 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     };
     use canaveral_domain::{
         Actor, Applied, Collection, HostRole, Mutation, NodeBudgets, NodeRoles, NodeTenancy,
-        Object, Outcome, PermanentKind, PermanentManager, PermanentSpec, PermanentState, Query,
-        QueryKind, ReplicaReport, ReplicaState, Resources, Store, View,
+        Object, Outcome, PermanentHold, PermanentKind, PermanentManager, PermanentRunUpdate,
+        PermanentSpec, PermanentState, PermanentWork, Query, QueryKind, ReplicaReport,
+        ReplicaState, Resources, Store, View,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1472,21 +1473,6 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 "restartPolicy":"never","volumes":[],"secrets":[]}]}}),
         ),
     ];
-    let View::Resource(Resource::Node(host)) = source
-        .read(Query {
-            actor: Actor::Internal,
-            at: 0,
-            kind: QueryKind::LocalNode {
-                node_id: node.node_id,
-            },
-        })
-        .await
-        .unwrap()
-        .unwrap()
-        .value
-    else {
-        unreachable!()
-    };
     let mut replay = None;
     for (offset, (id, resource_kind, workload)) in specs.into_iter().enumerate() {
         let object = Object {
@@ -1534,11 +1520,12 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 Actor::Node(node),
                 base + 1,
                 None,
-                Mutation::Assign {
+                Mutation::AssignPermanent {
                     node,
                     expected_revision: ledger.revision,
-                    workload_id: canaveral_domain::permanent_assignment(object, 0),
-                    request: spec.placement_for(project, &host).unwrap(),
+                    object,
+                    replica: 0,
+                    generation: 1,
                 },
             ))
             .await
@@ -1601,12 +1588,35 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                     .unwrap(),
                 Outcome::V1(Applied::Resource(_))
             ));
+            let work = PermanentWork {
+                object,
+                replica: 0,
+                permit,
+            };
+            for (offset, update) in [
+                PermanentRunUpdate::Track { retiring: true },
+                PermanentRunUpdate::Hold(PermanentHold::Destroy),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Outcome::V1(outcome) = source
+                    .propose(command(
+                        Actor::Node(node),
+                        base + 5 + offset as u64,
+                        None,
+                        Mutation::UpdatePermanentRun { work, update },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+            }
         }
     }
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 12);
+    assert_eq!(header.raft_format, 13);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,
@@ -1626,6 +1636,31 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                         if revision > 0 =>
                     {
                         present.insert("reservation-instance");
+                    }
+                    (RecordKey::PermanentReservation(_), Record::PermanentReservation(value))
+                        if value.object.id == vm && value.node == node && value.generation == 1 =>
+                    {
+                        present.insert("declarative-reservation");
+                    }
+                    (
+                        RecordKey::Subject(Subject::Object(index)),
+                        Record::PermanentObject(object),
+                    ) if index.collection == Collection::PermanentReconcile && object.id == vm => {
+                        present.insert("reconcile-index");
+                    }
+                    (RecordKey::Subject(Subject::Object(index)), Record::PermanentWork(work))
+                        if index.collection == (Collection::PermanentRuns { node })
+                            && work.object.id == service =>
+                    {
+                        present.insert("run-index");
+                    }
+                    (RecordKey::PermanentRuns(object), Record::PermanentRuns(runs))
+                        if object.id == service
+                            && runs
+                                .iter()
+                                .any(|run| run.hold == Some(PermanentHold::Destroy)) =>
+                    {
+                        present.insert("held-cleanup");
                     }
                     (RecordKey::PermanentUsage(_), Record::PermanentUsage(value))
                         if value.count == 3 =>
@@ -1697,7 +1732,11 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             "service-deleting",
             "fence",
             "permit-sequence",
-            "reservation-instance"
+            "reservation-instance",
+            "declarative-reservation",
+            "reconcile-index",
+            "run-index",
+            "held-cleanup"
         ]
         .into_iter()
         .collect()

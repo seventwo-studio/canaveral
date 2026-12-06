@@ -121,6 +121,9 @@ pub enum QueryKind {
         after: Option<Uuid>,
         limit: u16,
     },
+    PermanentRunScan {
+        after: Option<Uuid>,
+    },
     PermanentExecution {
         object: Object,
         replica: u16,
@@ -189,6 +192,10 @@ pub enum View {
         next_after: Option<Uuid>,
     },
     PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentRunScan {
+        work: Option<crate::PermanentWork>,
+        next_after: Option<Uuid>,
+    },
     Clock(Timestamp),
     LocalCluster {
         installation_id: Uuid,

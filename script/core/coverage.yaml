@@ -1533,6 +1533,7 @@ coverage:
           - http::reconcile_cases::reconciled_workload_occupies_capacity_and_quota_until_cleanup
           - http::reconcile_cases::scale_keeps_slot_identity_and_retires_old_generations
           - http::reconcile_cases::protected_and_superseded_grants_cannot_dispatch
+          - http::reconcile_cases::committed_protection_is_refused_before_any_host_call
           - http::reconcile_cases::supersession_between_observation_and_effect_blocks_the_driver
 
   - capabilities:
@@ -1568,3 +1569,54 @@ coverage:
           - http::reconcile_cases::observed_container_exit_applies_restart_policy_and_backoff
           - http::reconcile_cases::durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report
           - http::reconcile_cases::control_api_and_local_host_share_committed_notifications
+
+  - capabilities:
+      - command:SetPermanentProtection
+      - state:PermanentProtection.Local
+      - state:PermanentProtection.FailoverProtected
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::committed_protection_is_refused_before_any_host_call
+          - canaveral_domain::apply::cluster_tests::permanent_tests::report_permit_captures_the_committed_protection_class
+
+  - capabilities:
+      - command:UpdatePermanentRun
+      - query:PermanentRunScan
+      - state:PermanentRunUpdate.Track
+      - state:PermanentRunUpdate.Hold
+      - state:PermanentRunUpdate.Resolve
+      - state:PermanentRunUpdate.Cleaned
+      - state:PermanentHold.Create
+      - state:PermanentHold.Start
+      - state:PermanentHold.Stop
+      - state:PermanentHold.Destroy
+      - state:PermanentHold.Observe
+      - state:PermanentResolution.Running
+      - state:PermanentResolution.Stopped
+      - state:PermanentResolution.Absent
+      - state:PermanentResolution.Operator
+      - state:DriverState.Unknown
+      - feature:local-reconcile-terminal-retirement
+      - feature:local-reconcile-superseded-cleanup
+      - feature:local-reconcile-positive-stop-proof
+      - feature:local-reconcile-fair-scan
+      - feature:local-reconcile-operator-issue
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::stopped_permit_cannot_dispatch_after_drain_is_cleared
+          - http::reconcile_cases::clearing_drain_before_first_observation_never_reopens_a_permit
+          - http::reconcile_cases::clearing_drain_mid_teardown_cannot_reuse_completed_start
+          - http::reconcile_cases::superseded_permit_remains_in_cleanup_scan
+          - http::reconcile_cases::transient_observation_failure_recovers_without_operator
+          - http::reconcile_cases::timeouts_indeterminate_and_forgotten_execution_never_prove_stop
+          - http::reconcile_cases::absent_after_exit_does_not_create_again_and_backoff_caps_at_64_seconds
+          - http::reconcile_cases::role_loss_requires_draining_a_live_replica_and_retires_its_permit
+          - http::reconcile_cases::rejected_engine_counters_are_operator_readable
+          - http::reconcile_cases::healthy_replicas_do_not_delay_a_full_reconcile_scan
+          - http::reconcile_cases::seeded_workloads_check_every_effect_and_quota_against_an_independent_oracle
+          - http::reconcile_cases::automatic_hold_resolution_requires_a_definite_replica_state
+          - http::reconcile_cases::stale_observation_and_exit_proof_cannot_discharge_owned_cleanup
+          - canaveral_domain::apply::cluster_tests::permanent_tests::runnable_grant_requires_the_exact_declarative_reservation_revision
+          - canaveral_domain::apply::cluster_tests::permanent_tests::granting_refuses_wrong_reservation_generation_or_incarnation

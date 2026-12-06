@@ -90,16 +90,28 @@ export function replicationCapabilities() {
 export function workloadCapabilities() {
   const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
   const sources = [
-    ['workload_host.rs', ['DriverState', 'DriverStep', 'OperationStatus']],
-    ['reconcile.rs', ['ReconcileStep']],
+    [`${daemon}/workload_host.rs`, ['DriverState', 'DriverStep', 'OperationStatus']],
+    [`${daemon}/reconcile.rs`, ['ReconcileStep']],
+    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate']],
   ];
   return {
     state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
-      rustMembers(`${daemon}/${file}`, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
+      rustMembers(file, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
     trait: rustMembers(`${daemon}/workload_host.rs`, 'pub trait WorkloadDriver\\b', /^    (?:async )?fn (\w+)\b/gm)
       .map(method => `WorkloadDriver.${method}`),
   };
 }
+
+const workloadEvidence = Object.fromEntries(Object.entries({
+  'local-reconcile-terminal-retirement': 'stopped_permit_cannot_dispatch_after_drain_is_cleared',
+  'local-reconcile-superseded-cleanup': 'superseded_permit_remains_in_cleanup_scan',
+  'local-reconcile-positive-stop-proof': 'timeouts_indeterminate_and_forgotten_execution_never_prove_stop',
+  'local-reconcile-protected-refusal': 'committed_protection_is_refused_before_any_host_call',
+  'local-reconcile-fair-scan': 'healthy_replicas_do_not_delay_a_full_reconcile_scan',
+  'local-reconcile-operator-issue': 'rejected_engine_counters_are_operator_readable',
+  'local-reconcile-durable-hold': 'local_reconciliation_holds_each_uncertain_effect_until_cleared',
+  'local-reconcile-crash-recovery': 'durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report',
+}).map(([feature, test]) => [`feature:${feature}`, { job: foundation, test: `http::reconcile_cases::${test}` }]));
 
 function deriveCapabilities(contract, cli) {
   const sources = {};
@@ -160,7 +172,7 @@ function workflowCommands(job) {
     })));
 }
 
-export function checkRegistry({ map, sources, inventories, validate, core, selectedJob }) {
+export function checkRegistry({ map, sources, inventories, validate, core, selectedJob, requiredEvidence = {} }) {
   const issues = [];
   const workflows = { ...validate.jobs };
   for (const [id, job] of Object.entries(core.jobs)) workflows[`${caller}/${id}`] = job;
@@ -237,6 +249,13 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
   }
   for (const capability of known) {
     if (!seen.has(capability) && !uncovered.has(capability)) issues.push(`Missing capability ${capability}`);
+  }
+  for (const [capability, { job, test }] of Object.entries(requiredEvidence)) {
+    if (selectedJob && selectedJob !== job) continue;
+    if (!map.coverage.some(group => group.capabilities?.includes(capability)
+      && group.checks?.some(check => check.job === job && check.tests?.includes(test)))) {
+      issues.push(`${capability} requires ${test} in ${job}`);
+    }
   }
   if (issues.length) throw new Error([...new Set(issues)].join('\n'));
 }
@@ -395,6 +414,7 @@ async function main() {
     inventories,
     validate: readYaml('.github/workflows/validate.yaml'),
     core: readYaml('.github/workflows/core.yaml'),
+    requiredEvidence: workloadEvidence,
     selectedJob,
   });
   const counts = Object.entries(sources).map(([name, ids]) => `${name}=${ids.length}`);

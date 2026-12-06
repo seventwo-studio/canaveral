@@ -32,6 +32,9 @@ pub enum Collection {
         resource_kind: PermanentKind,
     },
     PermanentReconcile,
+    PermanentRuns {
+        node: NodeActor,
+    },
     PermanentLive {
         project: ProjectScope,
         resource_kind: PermanentKind,
@@ -487,6 +490,14 @@ pub enum Mutation {
     ReportPermanent {
         object: Object,
         report: ReplicaReport,
+    },
+    SetPermanentProtection {
+        object: Object,
+        protection: crate::PermanentProtection,
+    },
+    UpdatePermanentRun {
+        work: crate::PermanentWork,
+        update: crate::PermanentRunUpdate,
     },
     FencePermanentExecution {
         object: Object,

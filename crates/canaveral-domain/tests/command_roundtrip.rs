@@ -647,7 +647,53 @@ fn samples() -> Golden {
         restarts: 0,
         stop_evidence: Some(StopEvidence::ExitConfirmed),
     };
+    let work = PermanentWork {
+        object: permanent_object,
+        replica: 0,
+        permit: ReportPermit {
+            id: 1,
+            generation: 1,
+            node,
+            reservation_revision: Some(2),
+            protection: PermanentProtection::Local,
+        },
+    };
     let permanent_mutations = [
+        (
+            Actor::Node(node),
+            Mutation::SetPermanentProtection {
+                object: permanent_object,
+                protection: PermanentProtection::FailoverProtected,
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Track { retiring: true },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Hold(PermanentHold::Destroy),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Resolve(PermanentResolution::Absent),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Cleaned,
+            },
+        ),
         (
             Actor::Node(node),
             Mutation::FencePermanentExecution {
@@ -894,7 +940,7 @@ fn samples() -> Golden {
                 expires_at,
             }),
             Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: at + 15 }]),
-            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1 }),
+            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1, protection: PermanentProtection::Local }),
             Applied::PermanentReceipt { version: 1 },
             Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },

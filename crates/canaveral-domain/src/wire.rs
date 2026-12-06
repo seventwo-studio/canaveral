@@ -193,6 +193,7 @@ impl From<Object> for WireSubject {
             },
             Collection::Ephemeral { .. } => "ephemeral",
             Collection::PermanentLive { .. }
+            | Collection::PermanentRuns { .. }
             | Collection::PermanentReconcile
             | Collection::EphemeralWaiting => {
                 unreachable!("internal row has no watch subject")

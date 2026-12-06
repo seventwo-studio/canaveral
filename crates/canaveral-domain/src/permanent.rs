@@ -287,11 +287,86 @@ pub struct PermanentResource {
     pub conditions: Vec<PermanentCondition>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermanentProtection {
+    #[default]
+    Local,
+    FailoverProtected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentWork {
+    pub object: Object,
+    pub replica: u16,
+    pub permit: ReportPermit,
+}
+
+impl PermanentWork {
+    pub fn node(self) -> crate::NodeActor {
+        self.permit.node
+    }
+    pub fn generation(self) -> Version {
+        self.permit.generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermanentHold {
+    Create,
+    Start,
+    Stop,
+    Destroy,
+    Observe,
+}
+
+impl PermanentHold {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Create => "execution_create_indeterminate",
+            Self::Start => "execution_start_indeterminate",
+            Self::Stop => "execution_stop_indeterminate",
+            Self::Destroy => "execution_destroy_indeterminate",
+            Self::Observe => "execution_observation_indeterminate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermanentResolution {
+    Running,
+    Stopped,
+    Absent,
+    Operator,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum PermanentRunUpdate {
+    Track { retiring: bool },
+    Hold(PermanentHold),
+    Resolve(PermanentResolution),
+    Cleaned,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentRun {
+    pub work: PermanentWork,
+    pub retiring: bool,
+    pub hold: Option<PermanentHold>,
+    pub resolution: Option<PermanentResolution>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportPermit {
     pub id: Version,
     pub reservation_revision: Option<Version>,
+    pub protection: PermanentProtection,
     pub node: NodeActor,
     pub generation: Version,
 }
@@ -313,6 +388,9 @@ pub struct PermanentExecution {
     pub permit: Option<ReportPermit>,
     pub runnable: bool,
     pub reservation: Option<PermanentReservation>,
+    pub reservation_revision: Option<Version>,
+    pub protection: PermanentProtection,
+    pub runs: Vec<PermanentRun>,
 }
 
 impl PermanentSpec {

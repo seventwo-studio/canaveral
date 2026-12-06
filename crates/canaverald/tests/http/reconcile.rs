@@ -11,6 +11,7 @@ use canaverald::{
 enum Fault {
     LostReply,
     RefuseBeforeEffect,
+    Timeout,
     Indeterminate,
 }
 
@@ -23,6 +24,10 @@ struct Engine {
     observations: Vec<Option<DriverOperation>>,
     fault: Option<(DriverStep, Fault)>,
     unknown: Option<DriverOperation>,
+    observe_failures: u8,
+    observe_timeouts: u8,
+    sealed: BTreeSet<Uuid>,
+    wrong_observation: Option<Execution>,
 }
 
 impl Default for Engine {
@@ -35,6 +40,10 @@ impl Default for Engine {
             observations: Vec::new(),
             fault: None,
             unknown: None,
+            observe_failures: 0,
+            observe_timeouts: 0,
+            sealed: BTreeSet::new(),
+            wrong_observation: None,
         }
     }
 }
@@ -67,7 +76,7 @@ impl Fake {
             }
             match fault {
                 Some((_, Fault::RefuseBeforeEffect)) => return,
-                Some((_, Fault::Indeterminate)) => {
+                Some((_, Fault::Indeterminate | Fault::Timeout)) => {
                     engine.unknown = Some(operation);
                     return;
                 }
@@ -107,6 +116,21 @@ impl Fake {
         });
         result
     }
+
+    async fn operation(&self, operation: DriverOperation) -> Result<(), DriverFault> {
+        let mut timeout = false;
+        self.change(operation.execution, |engine| {
+            timeout = engine.fault.is_some_and(|(step, fault)| {
+                step == operation.step && matches!(fault, Fault::Timeout)
+            });
+        });
+        let result = self.perform(operation);
+        if timeout {
+            std::future::pending().await
+        } else {
+            result
+        }
+    }
 }
 
 impl WorkloadDriver for Fake {
@@ -116,23 +140,41 @@ impl WorkloadDriver for Fake {
         pending: Option<DriverOperation>,
     ) -> Result<DriverObservation, DriverFault> {
         let mut result = None;
+        let mut timeout = false;
         self.change(execution, |engine| {
             engine.observations.push(pending);
+            if engine.observe_timeouts > 0 {
+                engine.observe_timeouts -= 1;
+                timeout = true;
+                return;
+            }
+            if engine.observe_failures > 0 {
+                engine.observe_failures -= 1;
+                return;
+            }
             let resolution = if pending.is_some() && pending == engine.unknown {
                 OperationStatus::Indeterminate
             } else if pending.is_some_and(|operation| engine.calls.contains(&operation)) {
                 OperationStatus::Applied
             } else {
+                if let Some(operation) = pending {
+                    engine.sealed.insert(operation.id);
+                }
                 OperationStatus::NotApplied
             };
             result = Some(DriverObservation {
+                execution: engine.wrong_observation.unwrap_or(execution),
                 state: engine.state.clone(),
                 pending: resolution,
                 exits: engine.exits,
                 restarts: engine.restarts,
             });
         });
-        Ok(result.unwrap())
+        if timeout {
+            std::future::pending().await
+        } else {
+            result.ok_or(DriverFault)
+        }
     }
 
     async fn create(
@@ -140,19 +182,19 @@ impl WorkloadDriver for Fake {
         operation: DriverOperation,
         _: &PermanentSpec,
     ) -> Result<(), DriverFault> {
-        self.perform(operation)
+        self.operation(operation).await
     }
 
     async fn start(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
-        self.perform(operation)
+        self.operation(operation).await
     }
 
     async fn stop(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
-        self.perform(operation)
+        self.operation(operation).await
     }
 
     async fn destroy(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
-        self.perform(operation)
+        self.operation(operation).await
     }
 }
 
@@ -487,12 +529,17 @@ async fn local_reconciliation_replays_and_cleans_up_with_a_restarted_controller(
 
 #[tokio::test]
 async fn local_reconciliation_holds_each_uncertain_effect_until_cleared() {
-    for step in [DriverStep::Start, DriverStep::Stop, DriverStep::Destroy] {
+    for step in [
+        DriverStep::Create,
+        DriverStep::Start,
+        DriverStep::Stop,
+        DriverStep::Destroy,
+    ] {
         let f = ReconcileFixture::build(true, 100).await;
         f.create(permanent_spec(PermanentKind::Vm)).await;
         let mut controller = f.reconciler();
         let grant = f.grant(&mut controller).await;
-        if step != DriverStep::Start {
+        if matches!(step, DriverStep::Stop | DriverStep::Destroy) {
             f.passes(&mut controller, 12).await;
             f.delete().await;
         }
@@ -515,7 +562,7 @@ async fn local_reconciliation_holds_each_uncertain_effect_until_cleared() {
         f.fake.change(grant, |engine| engine.unknown = None);
         assert!(restarted.clear_hold(pending).unwrap());
         f.passes(&mut restarted, 16).await;
-        if step == DriverStep::Start {
+        if matches!(step, DriverStep::Create | DriverStep::Start) {
             assert_eq!(
                 f.view().await.unwrap().resource.observed[0].state,
                 ReplicaState::Ready
@@ -524,7 +571,8 @@ async fn local_reconciliation_holds_each_uncertain_effect_until_cleared() {
             assert!(f.view().await.is_none());
         }
         f.fake.change(grant, |engine| {
-            assert!(engine.calls.contains(&pending));
+            assert!(!engine.calls.contains(&pending));
+            assert!(engine.calls.iter().any(|op| op.step == pending.step));
             assert!(
                 engine
                     .observations
@@ -650,7 +698,11 @@ async fn observe_before_retry_and_seeded_restarts_keep_effects_and_capacity_cons
                     <= 1
             );
             if let Some(start) = engine.calls.iter().find(|op| op.step == DriverStep::Start) {
-                assert!(engine.observations.contains(&Some(*start)));
+                assert!(engine
+                    .observations
+                    .iter()
+                    .flatten()
+                    .any(|op| op.step == DriverStep::Start && op.id != start.id));
                 if starts == 0 {
                     let prior = prior.as_ref().unwrap();
                     assert!(prior.runnable);
@@ -881,16 +933,50 @@ struct ProcessDriver {
     checkpoint: String,
 }
 
+type ProcessEngines = std::collections::BTreeMap<Version, Engine>;
+
+fn change_process_engine(
+    file: &std::path::Path,
+    permit: Version,
+    change: impl FnOnce(&mut Engine),
+) {
+    use std::io::Write;
+    let mut engines: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    change(engines.entry(permit).or_default());
+    let mut temporary = tempfile::NamedTempFile::new_in(file.parent().unwrap()).unwrap();
+    temporary
+        .write_all(&serde_json::to_vec(&engines).unwrap())
+        .unwrap();
+    temporary.as_file().sync_all().unwrap();
+    temporary.persist(file).unwrap();
+    std::fs::File::open(file.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+}
+
 impl ProcessDriver {
     fn load(&self, execution: Execution) -> Fake {
         let engine = match std::fs::read(&self.file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Engine::default(),
+            Ok(bytes) => serde_json::from_slice::<ProcessEngines>(&bytes)
+                .unwrap()
+                .remove(&execution.permit.id)
+                .unwrap_or_default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Engine {
+                state: DriverState::Unknown,
+                ..Engine::default()
+            },
             Err(error) => panic!("read engine fixture: {error}"),
         };
         let fake = Fake::default();
         fake.change(execution, |saved| *saved = engine);
         fake
+    }
+
+    fn persist(&self, execution: Execution, fake: &Fake) {
+        let engine = fake.0.lock().unwrap().remove(&execution.permit.id).unwrap();
+        change_process_engine(&self.file, execution.permit.id, |target| *target = engine);
     }
 
     async fn operation(&self, operation: DriverOperation) -> Result<(), DriverFault> {
@@ -899,20 +985,7 @@ impl ProcessDriver {
         }
         let fake = self.load(operation.execution);
         let result = fake.perform(operation);
-        fake.change(operation.execution, |engine| {
-            use std::io::Write;
-            let mut temporary =
-                tempfile::NamedTempFile::new_in(self.file.parent().unwrap()).unwrap();
-            temporary
-                .write_all(&serde_json::to_vec(engine).unwrap())
-                .unwrap();
-            temporary.as_file().sync_all().unwrap();
-            temporary.persist(&self.file).unwrap();
-            std::fs::File::open(self.file.parent().unwrap())
-                .unwrap()
-                .sync_all()
-                .unwrap();
-        });
+        self.persist(operation.execution, &fake);
         if self.checkpoint == format!("after_{:?}", operation.step) {
             child_checkpoint().await;
         }
@@ -926,7 +999,12 @@ impl WorkloadDriver for ProcessDriver {
         execution: Execution,
         pending: Option<DriverOperation>,
     ) -> Result<DriverObservation, DriverFault> {
-        self.load(execution).observe(execution, pending).await
+        let mut fake = self.load(execution);
+        let result = fake.observe(execution, pending).await;
+        if self.file.exists() {
+            self.persist(execution, &fake);
+        }
+        result
     }
 
     async fn create(
@@ -987,6 +1065,47 @@ async fn inspect_execution(
     Ok(view)
 }
 
+struct ChildStore<'a> {
+    store: &'a canaveral_store::SqliteStore,
+    checkpoint: &'a str,
+}
+
+impl Store for ChildStore<'_> {
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        let Command::V2(ref body) = command;
+        if matches!(
+            (self.checkpoint, &body.mutation),
+            (
+                "hold_saved",
+                Mutation::UpdatePermanentRun {
+                    update: PermanentRunUpdate::Hold(_),
+                    ..
+                }
+            ) | (
+                "exit_timestamp",
+                Mutation::ReportPermanent {
+                    report: ReplicaReport {
+                        state: ReplicaState::NotReady,
+                        ..
+                    },
+                    ..
+                }
+            )
+        ) {
+            child_checkpoint().await;
+        }
+        self.store.propose(command).await
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        self.store.read(query).await
+    }
+
+    async fn changes(&self, scope: Scope, cursor: Cursor) -> ReadResult<Batch> {
+        self.store.changes(scope, cursor).await
+    }
+}
+
 #[tokio::test]
 async fn reconcile_process_child() {
     let Some(directory) = std::env::var_os(CHILD_DIRECTORY).map(PathBuf::from) else {
@@ -1015,7 +1134,11 @@ async fn reconcile_process_child() {
         checkpoint: checkpoint.clone(),
     };
     let mut reconciler = Reconciler::new(node, directory.join("journal"), driver);
-    for _ in 0..30 {
+    let injected = ChildStore {
+        store: &store,
+        checkpoint: &checkpoint,
+    };
+    for _ in 0..128 {
         let view = inspect_execution(&store, node, object).await;
         let reached = match (checkpoint.as_str(), &view) {
             ("desired", Ok(view)) => view.reservation.is_none(),
@@ -1026,6 +1149,24 @@ async fn reconcile_process_child() {
                 .observed
                 .iter()
                 .any(|report| report.state == ReplicaState::Ready),
+            ("held", Ok(view)) => view
+                .resource
+                .conditions
+                .iter()
+                .any(|condition| condition.reason == PermanentHold::Start.reason()),
+            ("restart_ready", Ok(view)) => view
+                .resource
+                .observed
+                .iter()
+                .any(|report| report.state == ReplicaState::Ready && report.restarts == 1),
+            ("generation_ready", Ok(view)) => view
+                .resource
+                .observed
+                .iter()
+                .any(|report| report.state == ReplicaState::Ready && report.generation == 2),
+            ("unassigned_for_generation", Ok(view)) => {
+                view.resource.generation == 2 && view.reservation.is_none()
+            }
             ("stopped", Ok(view)) => view
                 .resource
                 .observed
@@ -1040,7 +1181,7 @@ async fn reconcile_process_child() {
         if reached {
             child_checkpoint().await;
         }
-        reconciler.step(&store).await.unwrap();
+        reconciler.step(&injected).await.unwrap();
     }
     panic!("failed to reach {checkpoint}");
 }
@@ -1060,16 +1201,16 @@ async fn kill_at(directory: &std::path::Path, at: &str) {
         .spawn()
         .unwrap();
     let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while let Some(line) = output.next_line().await.unwrap() {
-            if line.contains("reconcile-checkpoint") {
-                return;
-            }
+    loop {
+        let line = output
+            .next_line()
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("child exited before {at}"));
+        if line.contains("reconcile-checkpoint") {
+            break;
         }
-        panic!("child exited before {at}");
-    })
-    .await
-    .expect("child checkpoint timed out");
+    }
     child.kill().await.unwrap();
     assert!(!child.wait().await.unwrap().success());
 }
@@ -1081,6 +1222,11 @@ async fn durable_reconciliation_survives_sigkill_across_commit_dispatch_and_repo
     let store = canaveral_store::SqliteStore::create(root.join("store.db"), durable_identity())
         .await
         .unwrap();
+    std::fs::write(
+        root.join("engine.json"),
+        serde_json::to_vec(&ProcessEngines::default()).unwrap(),
+    )
+    .unwrap();
     let (node, owner, object) = seed_local(&store, id(100), id(101), true, 100).await;
     commit(
         &store,
@@ -1101,11 +1247,68 @@ async fn durable_reconciliation_survives_sigkill_across_commit_dispatch_and_repo
         "before_Create",
         "after_Create",
         "before_Start",
-        "after_Start",
-        "ready",
     ] {
         kill_at(root, at).await;
     }
+
+    let engine_file = root.join("engine.json");
+    change_process_engine(&engine_file, 1, |engine| {
+        engine.fault = Some((DriverStep::Start, Fault::Indeterminate))
+    });
+    kill_at(root, "hold_saved").await;
+    kill_at(root, "held").await;
+    change_process_engine(&engine_file, 1, |engine| engine.unknown = None);
+    kill_at(root, "after_Start").await;
+    kill_at(root, "ready").await;
+
+    change_process_engine(&engine_file, 1, |engine| {
+        engine.state = DriverState::Exited {
+            container: None,
+            failed: true,
+        };
+        engine.exits = 1;
+    });
+    kill_at(root, "exit_timestamp").await;
+    let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    let View::Clock(at) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no clock");
+    };
+    testing::tick_to(&store, at + 2).await;
+    store.shutdown().await.unwrap();
+    for at in ["before_Start", "after_Start", "restart_ready"] {
+        kill_at(root, at).await;
+    }
+
+    let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
+        .await
+        .unwrap();
+    let ready = inspect_execution(&store, node, object).await.unwrap();
+    commit(
+        &store,
+        owner,
+        Mutation::EditPermanent {
+            object,
+            patch: json!({"name":"next"}),
+            manager: PermanentManager::Direct,
+        },
+        Some(ready.resource.version),
+    )
+    .await;
+    store.shutdown().await.unwrap();
+    kill_at(root, "unassigned_for_generation").await;
+    kill_at(root, "generation_ready").await;
 
     let store = canaveral_store::SqliteStore::open(root.join("store.db"), durable_identity())
         .await
@@ -1131,9 +1334,23 @@ async fn durable_reconciliation_survives_sigkill_across_commit_dispatch_and_repo
         "removed",
     ] {
         kill_at(root, at).await;
+        if at == "stopped" {
+            assert_eq!(std::fs::read_dir(root.join("journal")).unwrap().count(), 0);
+        }
     }
-    let engine: Engine =
-        serde_json::from_slice(&std::fs::read(root.join("engine.json")).unwrap()).unwrap();
+    let engines: ProcessEngines =
+        serde_json::from_slice(&std::fs::read(&engine_file).unwrap()).unwrap();
+    let old = &engines[&1];
+    assert_eq!(old.state, DriverState::Absent);
+    assert_eq!(
+        old.calls
+            .iter()
+            .filter(|op| op.step == DriverStep::Start)
+            .count(),
+        2
+    );
+    assert_eq!(old.restarts, 1);
+    let engine = &engines[&ready.permit.unwrap().id];
     assert_eq!(engine.state, DriverState::Absent);
     assert_eq!(
         engine
@@ -1297,6 +1514,31 @@ async fn scale_keeps_slot_identity_and_retires_old_generations() {
         Some(f.view().await.unwrap().resource.version),
     )
     .await;
+    // The host captured this Ready before the edit committed. Its authority
+    // is stale while the old assignment is still in the retirement path.
+    let in_flight = attempt(
+        &f.store,
+        Actor::Node(f.node),
+        Mutation::ReportPermanent {
+            object: f.object,
+            report: ReplicaReport {
+                permit_id: first.permit.id,
+                replica: 0,
+                generation: first.generation(),
+                sequence: 10,
+                exits: 0,
+                restarts: 0,
+                state: ReplicaState::Ready,
+                stop_evidence: None,
+            },
+        },
+        None,
+    )
+    .await;
+    assert_eq!(
+        in_flight,
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
     f.passes(&mut controller, 40).await;
     let current = f.view().await.unwrap();
     assert_eq!(current.resource.generation, 2);
@@ -1360,7 +1602,7 @@ async fn scale_keeps_slot_identity_and_retires_old_generations() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn control_api_and_local_host_share_committed_notifications() {
     let f = ReconcileFixture::build(true, 100).await;
     f.create(permanent_spec(PermanentKind::Vm)).await;
@@ -1420,6 +1662,23 @@ async fn control_api_and_local_host_share_committed_notifications() {
     })
     .await
     .expect("local driver did not converge while the API was serving");
+    holds.drain(true).await.unwrap();
+    let View::Resource(Resource::Node(host)) = store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::LocalNode {
+                node_id: node.node_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no node");
+    };
+    assert!(host.cluster.placement.draining);
     stop.send(()).unwrap();
     daemon.await.unwrap().unwrap();
     drop(directory);
@@ -1550,4 +1809,1014 @@ async fn assignment_commit_with_lost_reply_is_replayed_with_original_operation()
         panic!("no ledger");
     };
     assert_eq!(ledger.reservations.len(), 1);
+}
+
+#[tokio::test]
+async fn stopped_permit_cannot_dispatch_after_drain_is_cleared() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    controller.set_draining(&f.store, true).await.unwrap();
+    for _ in 0..16 {
+        if f.view()
+            .await
+            .unwrap()
+            .resource
+            .observed
+            .iter()
+            .any(|r| r.state == ReplicaState::Stopped)
+        {
+            break;
+        }
+        controller.step(&f.store).await.unwrap();
+    }
+    assert!(f
+        .view()
+        .await
+        .unwrap()
+        .resource
+        .observed
+        .iter()
+        .any(|r| r.state == ReplicaState::Stopped));
+    assert_eq!(
+        f.read(QueryKind::AssignmentNode {
+            workload_id: permanent_assignment(f.object, 0)
+        })
+        .await,
+        Ok(View::AssignmentNode(Some(f.node)))
+    );
+    controller.set_draining(&f.store, false).await.unwrap();
+    assert!(matches!(
+        controller
+            .dispatch(&f.store, grant, ExecutionPath::Local)
+            .await,
+        Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale))
+    ));
+}
+
+#[tokio::test]
+async fn clearing_drain_mid_teardown_cannot_reuse_completed_start() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    controller.set_draining(&f.store, true).await.unwrap();
+    for _ in 0..16 {
+        let mut stopped = false;
+        f.fake.change(grant, |engine| {
+            stopped = engine
+                .calls
+                .last()
+                .is_some_and(|op| op.step == DriverStep::Stop)
+        });
+        if stopped {
+            break;
+        }
+        controller.step(&f.store).await.unwrap();
+    }
+    f.fake.change(grant, |engine| {
+        assert_eq!(engine.state, DriverState::Stopped)
+    });
+    controller.set_draining(&f.store, false).await.unwrap();
+    f.passes(&mut controller, 24).await;
+    f.fake.change(grant, |engine| {
+        assert_eq!(
+            engine.calls.iter().map(|op| op.step).collect::<Vec<_>>(),
+            [
+                DriverStep::Create,
+                DriverStep::Start,
+                DriverStep::Stop,
+                DriverStep::Destroy
+            ]
+        );
+        assert_eq!(
+            engine
+                .calls
+                .iter()
+                .map(|op| op.id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            engine.calls.len()
+        );
+    });
+    let new = f.view().await.unwrap().permit.unwrap();
+    assert_ne!(new.id, grant.permit.id);
+    assert_eq!(
+        f.view().await.unwrap().resource.observed[0].state,
+        ReplicaState::Ready
+    );
+}
+
+async fn ledger_revision(f: &ReconcileFixture) -> Version {
+    let View::CapacityLedger(ledger) = f
+        .store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::CapacityLedger { node: f.node },
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("no ledger");
+    };
+    ledger.revision
+}
+
+#[tokio::test]
+async fn superseded_permit_remains_in_cleanup_scan() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let older = f.grant(&mut controller).await;
+    f.passes(&mut controller, 10).await;
+    let actor = Actor::Node(f.node);
+    commit(
+        &f.store,
+        actor,
+        Mutation::FencePermanentExecution {
+            object: f.object,
+            replica: 0,
+            permit_id: older.permit.id,
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::Unassign {
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+            workload_id: permanent_assignment(f.object, 0),
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::AssignPermanent {
+            object: f.object,
+            replica: 0,
+            generation: older.generation(),
+            node: f.node,
+            expected_revision: ledger_revision(&f).await,
+        },
+        None,
+    )
+    .await;
+    commit(
+        &f.store,
+        actor,
+        Mutation::PermitPermanentReport {
+            object: f.object,
+            replica: 0,
+            generation: older.generation(),
+            node: f.node,
+        },
+        None,
+    )
+    .await;
+    f.passes(&mut f.reconciler(), 32).await;
+    f.fake.change(older, |engine| {
+        assert_eq!(engine.state, DriverState::Absent);
+        assert!(engine.calls.iter().any(|op| op.step == DriverStep::Destroy));
+    });
+}
+
+#[tokio::test]
+async fn transient_observation_failure_recovers_without_operator() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    f.fake.change(grant, |engine| {
+        engine.fault = Some((DriverStep::Start, Fault::LostReply))
+    });
+    for _ in 0..12 {
+        let mut started = false;
+        f.fake.change(grant, |engine| {
+            started = engine.state == DriverState::Running { ready: true }
+        });
+        if started {
+            break;
+        }
+        controller.step(&f.store).await.unwrap();
+    }
+    f.fake.change(grant, |engine| {
+        assert_eq!(engine.state, DriverState::Running { ready: true });
+        engine.observe_failures = 1;
+    });
+    f.passes(&mut controller, 16).await;
+    assert_eq!(controller.hold(grant).unwrap(), None);
+    assert_eq!(
+        f.view().await.unwrap().resource.observed[0].state,
+        ReplicaState::Ready
+    );
+}
+
+#[tokio::test]
+async fn committed_protection_is_refused_before_any_host_call() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let actor = Actor::Node(f.node);
+    let set = |protection| Mutation::SetPermanentProtection {
+        object: f.object,
+        protection,
+    };
+    commit(
+        &f.store,
+        actor,
+        set(PermanentProtection::FailoverProtected),
+        None,
+    )
+    .await;
+    let mut controller = f.reconciler();
+    assert!(matches!(
+        controller.step(&f.store).await,
+        Err(ReconcileError::ProtectionUnavailable)
+    ));
+    assert!(f.fake.0.lock().unwrap().is_empty());
+    assert_eq!(
+        f.view().await.unwrap().protection,
+        PermanentProtection::FailoverProtected
+    );
+    assert_eq!(
+        f.read(QueryKind::AssignmentNode {
+            workload_id: permanent_assignment(f.object, 0)
+        })
+        .await,
+        Ok(View::AssignmentNode(None))
+    );
+    commit(&f.store, actor, set(PermanentProtection::Local), None).await;
+    let grant = f.grant(&mut controller).await;
+    commit(
+        &f.store,
+        actor,
+        set(PermanentProtection::FailoverProtected),
+        None,
+    )
+    .await;
+    assert!(!f.view().await.unwrap().runnable);
+    assert!(matches!(
+        controller
+            .dispatch(&f.store, grant, ExecutionPath::Local)
+            .await,
+        Err(ReconcileError::ProtectionUnavailable)
+    ));
+    for _ in 0..24 {
+        let _ = controller.step(&f.store).await;
+    }
+    f.fake
+        .change(grant, |engine| assert!(engine.calls.is_empty()));
+    assert_eq!(
+        f.read(QueryKind::AssignmentNode {
+            workload_id: permanent_assignment(f.object, 0)
+        })
+        .await,
+        Ok(View::AssignmentNode(None))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeouts_indeterminate_and_forgotten_execution_never_prove_stop() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler().with_driver_timeout(Duration::from_secs(2));
+    let grant = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    f.delete().await;
+    let retains_assignment = || async {
+        let view = f.view().await.unwrap();
+        assert_eq!(view.resource.state, PermanentState::Deleting);
+        assert!(view
+            .resource
+            .observed
+            .iter()
+            .all(|report| report.state != ReplicaState::Stopped));
+        assert_eq!(
+            f.read(QueryKind::AssignmentNode {
+                workload_id: permanent_assignment(f.object, 0)
+            })
+            .await,
+            Ok(View::AssignmentNode(Some(f.node)))
+        );
+    };
+    f.fake.change(grant, |engine| engine.observe_failures = 8);
+    f.passes(&mut controller, 16).await;
+    retains_assignment().await;
+    f.fake.change(grant, |engine| {
+        engine.observe_failures = 0;
+        engine.observe_timeouts = 8;
+    });
+    let started = tokio::time::Instant::now();
+    f.passes(&mut controller, 24).await;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    retains_assignment().await;
+    for state in [DriverState::Unknown, DriverState::Indeterminate] {
+        f.fake.change(grant, |engine| {
+            engine.observe_timeouts = 0;
+            engine.state = state;
+        });
+        f.passes(&mut controller, 24).await;
+        retains_assignment().await;
+        assert!(f
+            .view()
+            .await
+            .unwrap()
+            .resource
+            .conditions
+            .iter()
+            .any(|condition| condition.reason == PermanentHold::Observe.reason()));
+        f.fake
+            .change(grant, |engine| assert_eq!(engine.calls.len(), 2));
+    }
+    f.fake.change(grant, |engine| {
+        engine.state = DriverState::Running { ready: false };
+        engine.fault = Some((DriverStep::Stop, Fault::Timeout));
+    });
+    let started = tokio::time::Instant::now();
+    f.passes(&mut controller, 24).await;
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    retains_assignment().await;
+    assert!(f
+        .view()
+        .await
+        .unwrap()
+        .resource
+        .conditions
+        .iter()
+        .any(|condition| condition.reason == PermanentHold::Stop.reason()));
+    let observations = {
+        let engine = f.fake.0.lock().unwrap();
+        engine[&grant.permit.id].observations.len()
+    };
+    f.passes(&mut controller, 24).await;
+    f.fake.change(grant, |engine| {
+        assert!(engine.observations.len() > observations);
+        assert_eq!(engine.calls.len(), 2);
+        engine.unknown = None;
+    });
+    f.passes(&mut controller, 32).await;
+    assert!(f.view().await.is_none());
+}
+
+#[tokio::test]
+async fn absent_after_exit_does_not_create_again_and_backoff_caps_at_64_seconds() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    f.fake.change(grant, |engine| {
+        engine.state = DriverState::Absent;
+        engine.exits = 10;
+    });
+    f.passes(&mut controller, 16).await;
+    f.fake.change(grant, |engine| {
+        assert_eq!(engine.calls.len(), 2);
+        engine.state = DriverState::Exited {
+            container: None,
+            failed: true,
+        };
+    });
+    assert_eq!(
+        f.view().await.unwrap().resource.observed[0].state,
+        ReplicaState::Uncertain
+    );
+    f.passes(&mut controller, 12).await;
+    let View::Clock(at) = f
+        .store
+        .read(Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("clock missing");
+    };
+    testing::tick_to(&f.store, at + 63).await;
+    f.passes(&mut controller, 12).await;
+    f.fake
+        .change(grant, |engine| assert_eq!(engine.restarts, 0));
+    testing::tick_to(&f.store, at + 64).await;
+    f.passes(&mut controller, 12).await;
+    f.fake
+        .change(grant, |engine| assert_eq!(engine.restarts, 1));
+}
+
+#[tokio::test]
+async fn role_loss_requires_draining_a_live_replica_and_retires_its_permit() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    let rev = || async {
+        let View::Resource(Resource::Node(host)) = f
+            .store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::LocalNode {
+                    node_id: f.node.node_id,
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+        else {
+            panic!("node missing");
+        };
+        host.version
+    };
+    let lose_role = || Mutation::ConfigureNode {
+        node: f.node,
+        name: None,
+        roles: Some(NodeRoles {
+            control: true,
+            host: Default::default(),
+        }),
+        budgets: None,
+        tenancy: None,
+    };
+    assert_eq!(
+        attempt(&f.store, f.owner, lose_role(), Some(rev().await)).await,
+        Applied::Rejected(ErrorCode::RoleHasReservations)
+    );
+    controller.set_draining(&f.store, true).await.unwrap();
+    f.passes(&mut controller, 32).await;
+    f.fake.change(grant, |engine| {
+        assert_eq!(engine.state, DriverState::Absent)
+    });
+    commit(&f.store, f.owner, lose_role(), Some(rev().await)).await;
+    controller.set_draining(&f.store, false).await.unwrap();
+    assert!(matches!(
+        controller
+            .dispatch(&f.store, grant, ExecutionPath::Local)
+            .await,
+        Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale))
+    ));
+    let mut blocked = false;
+    for _ in 0..8 {
+        blocked |= controller.step(&f.store).await.unwrap()
+            == ReconcileStep::PlacementBlocked(ErrorCode::NoRole);
+    }
+    assert!(blocked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_engine_counters_are_operator_readable() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let work = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    f.fake.change(work, |engine| engine.exits = 1);
+    f.passes(&mut controller, 12).await;
+    assert_eq!(f.view().await.unwrap().resource.observed[0].exits, 1);
+    f.fake.change(work, |engine| engine.exits = 0);
+    let signal = canaverald::ChangeSignal::default();
+    let operator = controller.holds();
+    let check = async {
+        for _ in 0..8 {
+            if let Some(issue) = operator.issue().await.unwrap() {
+                assert_eq!(issue.object, Some(f.object));
+                assert_eq!(issue.code, Some(ErrorCode::PermanentReportStale));
+                return;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        panic!("report rejection never surfaced");
+    };
+    tokio::select! {
+        () = check => {},
+        () = controller.run(&f.store, &signal) => panic!("reconciler exited"),
+    }
+}
+
+const WIDE_REPLICAS: u16 = 2_144;
+
+struct WideStore {
+    template: PermanentExecution,
+    engine: Arc<WideEngine>,
+}
+
+#[derive(Default)]
+struct WideEngine {
+    observed: std::sync::atomic::AtomicUsize,
+    at_restart: std::sync::atomic::AtomicUsize,
+    clock_reads: std::sync::atomic::AtomicUsize,
+    restarted: tokio::sync::Notify,
+}
+
+impl Store for WideStore {
+    async fn propose(&self, command: Command) -> StorageResult<Outcome> {
+        let Command::V2(command) = command;
+        assert!(matches!(command.mutation, Mutation::ReportPermanent { .. }));
+        Ok(Applied::Empty.into())
+    }
+
+    async fn read(&self, query: Query) -> ReadResult<Versioned<View>> {
+        use std::sync::atomic::Ordering;
+        let view = match query.kind {
+            QueryKind::PermanentReconcile { after, .. } => {
+                let position = after.map_or(1, |id| id.as_u128() + 1);
+                let items = (position <= u128::from(WIDE_REPLICAS)).then_some(Object {
+                    collection: self.template.reservation.unwrap().object.collection,
+                    id: id(position),
+                });
+                View::PermanentReconcile {
+                    items: items.into_iter().collect(),
+                    next_after: items.map(|object| object.id),
+                }
+            }
+            QueryKind::PermanentRunScan { .. } => View::PermanentRunScan {
+                work: None,
+                next_after: None,
+            },
+            QueryKind::AssignmentNode { .. } => {
+                View::AssignmentNode(Some(self.template.reservation.unwrap().node))
+            }
+            QueryKind::PermanentExecution { object, replica } => {
+                let mut view = self.template.clone();
+                view.resource.id = object.id;
+                let permit = ReportPermit {
+                    id: object.id.as_u128() as u64,
+                    ..view.permit.unwrap()
+                };
+                view.resource.observed[0].permit_id = permit.id;
+                view.permit = Some(permit);
+                view.reservation.as_mut().unwrap().object = object;
+                view.runs = vec![PermanentRun {
+                    work: Execution {
+                        object,
+                        replica,
+                        permit,
+                    },
+                    retiring: false,
+                    hold: None,
+                    resolution: None,
+                }];
+                View::PermanentExecution(Box::new(view))
+            }
+            QueryKind::Clock => View::Clock(
+                100 + (2 * self.engine.clock_reads.fetch_add(1, Ordering::Relaxed)) as u64,
+            ),
+            _ => panic!("unexpected scan query"),
+        };
+        Ok(Ok(Versioned {
+            cursor: Cursor(0),
+            value: view,
+        }))
+    }
+
+    async fn changes(&self, _: Scope, _: Cursor) -> ReadResult<Batch> {
+        panic!("scan used watch transport")
+    }
+}
+
+struct WideDriver(Arc<WideEngine>);
+
+impl WorkloadDriver for WideDriver {
+    async fn observe(
+        &mut self,
+        work: Execution,
+        _: Option<DriverOperation>,
+    ) -> Result<DriverObservation, DriverFault> {
+        use std::sync::atomic::Ordering;
+        self.0.observed.fetch_add(1, Ordering::Relaxed);
+        let last = work.permit.id == u64::from(WIDE_REPLICAS);
+        Ok(DriverObservation {
+            execution: work,
+            state: if last {
+                DriverState::Exited {
+                    container: None,
+                    failed: true,
+                }
+            } else {
+                DriverState::Running { ready: true }
+            },
+            pending: OperationStatus::Applied,
+            exits: u32::from(last),
+            restarts: 0,
+        })
+    }
+
+    async fn create(&mut self, _: DriverOperation, _: &PermanentSpec) -> Result<(), DriverFault> {
+        panic!("scan unexpectedly created workload")
+    }
+    async fn start(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        use std::sync::atomic::Ordering;
+        assert_eq!(operation.execution.permit.id, u64::from(WIDE_REPLICAS));
+        let _ = self.0.at_restart.compare_exchange(
+            0,
+            self.0.observed.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        self.0.restarted.notify_one();
+        Ok(())
+    }
+    async fn stop(&mut self, _: DriverOperation) -> Result<(), DriverFault> {
+        panic!("scan unexpectedly stopped workload")
+    }
+    async fn destroy(&mut self, _: DriverOperation) -> Result<(), DriverFault> {
+        panic!("scan unexpectedly destroyed workload")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn healthy_replicas_do_not_delay_a_full_reconcile_scan() {
+    use std::sync::atomic::Ordering;
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut existing = f.reconciler();
+    f.grant(&mut existing).await;
+    f.passes(&mut existing, 16).await;
+    let engine = Arc::new(WideEngine::default());
+    let signal = canaverald::ChangeSignal::default();
+    let store = WideStore {
+        template: f.view().await.unwrap(),
+        engine: engine.clone(),
+    };
+    let mut controller = Reconciler::new(
+        f.node,
+        f.directory.path().join("wide"),
+        WideDriver(engine.clone()),
+    );
+    let start = tokio::time::Instant::now();
+    tokio::select! {
+        () = controller.run(&store, &signal) => panic!("runner exited"),
+        () = async {
+            tokio::time::timeout(Duration::from_secs(3), engine.restarted.notified()).await.unwrap();
+        } => {}
+    }
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let observed = engine.at_restart.load(Ordering::Relaxed);
+    assert!(
+        (usize::from(WIDE_REPLICAS)..=usize::from(WIDE_REPLICAS) * 2).contains(&observed),
+        "{observed}"
+    );
+}
+
+struct AuditedDriver {
+    fake: Fake,
+    store: Arc<MemoryStore>,
+}
+
+impl AuditedDriver {
+    async fn assert_authority(&self, operation: DriverOperation) {
+        let work = operation.execution;
+        let view = inspect_execution(&*self.store, work.node(), work.object)
+            .await
+            .unwrap();
+        if matches!(operation.step, DriverStep::Create | DriverStep::Start) {
+            assert!(view.runnable);
+            assert_eq!(view.permit, Some(work.permit));
+            assert_eq!(view.reservation_revision, work.permit.reservation_revision);
+        } else {
+            assert!(view.runs.iter().any(|run| run.work == work && run.retiring));
+        }
+    }
+}
+
+impl WorkloadDriver for AuditedDriver {
+    async fn observe(
+        &mut self,
+        work: Execution,
+        pending: Option<DriverOperation>,
+    ) -> Result<DriverObservation, DriverFault> {
+        self.fake.observe(work, pending).await
+    }
+    async fn create(
+        &mut self,
+        operation: DriverOperation,
+        spec: &PermanentSpec,
+    ) -> Result<(), DriverFault> {
+        self.assert_authority(operation).await;
+        self.fake.create(operation, spec).await
+    }
+    async fn start(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.assert_authority(operation).await;
+        self.fake.start(operation).await
+    }
+    async fn stop(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.assert_authority(operation).await;
+        self.fake.stop(operation).await
+    }
+    async fn destroy(&mut self, operation: DriverOperation) -> Result<(), DriverFault> {
+        self.assert_authority(operation).await;
+        self.fake.destroy(operation).await
+    }
+}
+
+#[tokio::test]
+async fn seeded_workloads_check_every_effect_and_quota_against_an_independent_oracle() {
+    let store = Arc::new(MemoryStore::default());
+    let (node, owner, object) = seed_local(&*store, id(100), id(101), true, 300).await;
+    let directory = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let mut ceiling = EphemeralPolicy::default();
+    ceiling.held.count = 3;
+    commit(
+        &*store,
+        owner,
+        Mutation::SetEphemeralCeiling {
+            organisation_id: id(3),
+            policy: ceiling,
+        },
+        None,
+    )
+    .await;
+    let objects = [
+        object,
+        Object {
+            id: id(4010),
+            ..object
+        },
+        Object {
+            id: id(4020),
+            ..object
+        },
+    ];
+    let create = |object| Mutation::CreatePermanent {
+        object,
+        spec: Box::new(permanent_spec(PermanentKind::Vm)),
+        manager: PermanentManager::Direct,
+    };
+    for object in objects {
+        commit(&*store, owner, create(object), None).await;
+    }
+    let fresh = || {
+        Reconciler::new(
+            node,
+            directory.path().join("journal"),
+            AuditedDriver {
+                fake: fake.clone(),
+                store: store.clone(),
+            },
+        )
+    };
+    let mut controller = fresh();
+    let mut rng: u64 = std::env::var("CANAVERAL_TEST_SEED")
+        .ok()
+        .map_or(47, |value| value.parse().unwrap());
+    eprintln!("multi-workload seed {rng}");
+    let demand = objects.map(|object| permanent_assignment(object, 0));
+    let mut deleting = BTreeSet::new();
+    let mut scripted = BTreeSet::new();
+    let mut quota_probed = false;
+    for turn in 0..180 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        // Keep enough uninterrupted turns for all cursors to cycle.
+        if rng >> 62 == 1 {
+            controller = fresh();
+        }
+        for object in objects {
+            let Ok(view) = inspect_execution(&*store, node, object).await else {
+                continue;
+            };
+            if let Some(permit) = view.permit {
+                if scripted.insert(permit.id) {
+                    fake.change(
+                        Execution {
+                            object,
+                            replica: 0,
+                            permit,
+                        },
+                        |engine| {
+                            engine.fault = Some((DriverStep::Start, Fault::LostReply));
+                        },
+                    );
+                }
+            }
+        }
+        let count_before_delete = objects
+            .iter()
+            .filter(|object| !deleting.contains(*object))
+            .count();
+        if turn >= 70 && count_before_delete > 0 && (turn % 7 == 0) {
+            let object = objects
+                .into_iter()
+                .filter(|object| !deleting.contains(object))
+                .nth((rng % count_before_delete as u64) as usize)
+                .unwrap();
+            let version = inspect_execution(&*store, node, object)
+                .await
+                .unwrap()
+                .resource
+                .version;
+            commit(
+                &*store,
+                owner,
+                Mutation::DeletePermanent { object },
+                Some(version),
+            )
+            .await;
+            deleting.insert(object);
+            if !quota_probed {
+                let other = Object {
+                    id: id(4030),
+                    ..object
+                };
+                assert_eq!(
+                    attempt(&*store, owner, create(other), None).await,
+                    Applied::Rejected(ErrorCode::PermanentQuota)
+                );
+                quota_probed = true;
+            }
+        }
+        controller.step(&*store).await.unwrap();
+        let View::CapacityLedger(ledger) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::CapacityLedger { node },
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+        else {
+            panic!("no ledger");
+        };
+        assert!(ledger.reservations.keys().all(|id| demand.contains(id)));
+        assert_eq!(
+            ledger
+                .reservations
+                .values()
+                .map(|row| row.resources.cpu_millicores)
+                .sum::<u64>(),
+            100 * ledger.reservations.len() as u64
+        );
+        for engine in fake.0.lock().unwrap().values() {
+            assert!(
+                engine
+                    .calls
+                    .iter()
+                    .filter(|op| op.step == DriverStep::Start)
+                    .count()
+                    <= 1
+            );
+            if matches!(engine.state, DriverState::Running { .. }) {
+                let work = engine.calls.last().unwrap().execution;
+                assert!(ledger
+                    .reservations
+                    .contains_key(&permanent_assignment(work.object, work.replica)));
+            }
+        }
+    }
+    assert!(quota_probed);
+    for object in objects {
+        assert_eq!(
+            inspect_execution(&*store, node, object).await,
+            Err(ErrorCode::NotFound)
+        );
+        let replacement = Object {
+            id: id(object.id.as_u128() + 100),
+            ..object
+        };
+        commit(&*store, owner, create(replacement), None).await;
+    }
+    for id in demand {
+        let view = store
+            .read(Query {
+                actor: Actor::Node(node),
+                at: 0,
+                kind: QueryKind::AssignmentNode { workload_id: id },
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        assert_eq!(view, View::AssignmentNode(None));
+    }
+}
+
+#[tokio::test]
+async fn automatic_hold_resolution_requires_a_definite_replica_state() {
+    for final_state in [
+        DriverState::Running { ready: false },
+        DriverState::Stopped,
+        DriverState::Absent,
+    ] {
+        let f = ReconcileFixture::build(true, 100).await;
+        f.create(permanent_spec(PermanentKind::Vm)).await;
+        let mut controller = f.reconciler();
+        let grant = f.grant(&mut controller).await;
+        f.passes(&mut controller, 16).await;
+        f.delete().await;
+        f.fake
+            .change(grant, |engine| engine.state = DriverState::Indeterminate);
+        f.passes(&mut controller, 12).await;
+        let holds = || async {
+            f.view()
+                .await
+                .unwrap()
+                .resource
+                .conditions
+                .iter()
+                .any(|condition| condition.reason == PermanentHold::Observe.reason())
+        };
+        assert!(holds().await);
+        f.fake.change(grant, |engine| {
+            engine.state = DriverState::Exited {
+                container: Some("partial".into()),
+                failed: true,
+            }
+        });
+        f.passes(&mut controller, 16).await;
+        assert!(holds().await);
+        f.fake.change(grant, |engine| {
+            assert_eq!(engine.calls.len(), 2);
+            engine.state = final_state;
+        });
+        f.passes(&mut controller, 32).await;
+        assert!(f.view().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn clearing_drain_before_first_observation_never_reopens_a_permit() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    controller.set_draining(&f.store, true).await.unwrap();
+    controller.set_draining(&f.store, false).await.unwrap();
+    assert!(!f.view().await.unwrap().runnable);
+    assert!(matches!(
+        controller
+            .dispatch(&f.store, grant, ExecutionPath::Local)
+            .await,
+        Err(ReconcileError::Rejected(ErrorCode::PermanentReportStale))
+    ));
+    assert!(f.fake.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stale_observation_and_exit_proof_cannot_discharge_owned_cleanup() {
+    let f = ReconcileFixture::build(true, 100).await;
+    f.create(permanent_spec(PermanentKind::Vm)).await;
+    let mut controller = f.reconciler();
+    let grant = f.grant(&mut controller).await;
+    f.passes(&mut controller, 16).await;
+    f.delete().await;
+    f.fake.change(grant, |engine| {
+        engine.state = DriverState::Absent;
+        engine.wrong_observation = Some(Execution {
+            permit: ReportPermit {
+                generation: grant.generation() + 1,
+                ..grant.permit
+            },
+            ..grant
+        });
+    });
+    f.passes(&mut controller, 16).await;
+    let old = f.view().await.unwrap().resource.observed[0].clone();
+    assert_ne!(old.state, ReplicaState::Stopped);
+    assert_eq!(
+        f.read(QueryKind::AssignmentNode {
+            workload_id: permanent_assignment(f.object, 0)
+        })
+        .await,
+        Ok(View::AssignmentNode(Some(f.node)))
+    );
+    f.fake.change(grant, |engine| {
+        engine.state = DriverState::Stopped;
+        engine.wrong_observation = None;
+    });
+    commit(
+        &f.store,
+        Actor::Node(f.node),
+        Mutation::ReportPermanent {
+            object: f.object,
+            report: ReplicaReport {
+                sequence: old.sequence + 1,
+                state: ReplicaState::Stopped,
+                stop_evidence: Some(StopEvidence::ExitConfirmed),
+                ..old
+            },
+        },
+        None,
+    )
+    .await;
+    f.passes(&mut controller, 32).await;
+    assert!(f.view().await.is_none());
+    f.fake.change(grant, |engine| {
+        assert!(engine.calls.iter().any(|op| op.step == DriverStep::Destroy));
+        assert_eq!(engine.state, DriverState::Absent);
+    });
 }

@@ -747,7 +747,8 @@ pub(super) fn prepare(
             expected_revision,
         } => {
             let resource = permanent::row(reader, *object)?;
-            if resource.state != PermanentState::Desired
+            if permanent::protection(reader, *object)? != PermanentProtection::Local
+                || resource.state != PermanentState::Desired
                 || resource.generation != *generation
                 || *replica >= resource.spec.replica_count()
             {
@@ -871,6 +872,9 @@ pub(super) fn prepare(
                 ledger.reservations.clear();
             }
             let mut plan = write_ledger(value, ledger, at)?;
+            if hold.draining {
+                permanent::drain(&mut plan, reader, *node)?;
+            }
             if hold.fenced {
                 permanent::fence(&mut plan, reader, *node)?;
             }

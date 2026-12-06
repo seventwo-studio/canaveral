@@ -1,26 +1,9 @@
-use canaveral_domain::{NodeActor, Object, PermanentSpec, ReportPermit, Version};
+use canaveral_domain::PermanentSpec;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use uuid::Uuid;
 
-/// The engine must label all effects with this identity before exposing
-/// them. An adapter may use a supervisor and persistent engine metadata.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Execution {
-    pub object: Object,
-    pub replica: u16,
-    pub permit: ReportPermit,
-}
-
-impl Execution {
-    pub fn node(self) -> NodeActor {
-        self.permit.node
-    }
-
-    pub fn generation(self) -> Version {
-        self.permit.generation
-    }
-}
+pub use canaveral_domain::PermanentWork as Execution;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,17 +40,22 @@ pub enum DriverState {
     },
     /// The engine cannot establish its state or ownership.
     Indeterminate,
+    /// No authoritative record for this execution identity.
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationStatus {
     Applied,
+    /// This operation did not apply and is sealed against later execution.
     NotApplied,
     Indeterminate,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DriverObservation {
+    /// The identity established by the adapter, which must match the request.
+    pub execution: Execution,
     pub state: DriverState,
     pub pending: OperationStatus,
     pub exits: u32,
@@ -77,10 +65,15 @@ pub struct DriverObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DriverFault;
 
-/// An operation ID must be replayable across process restarts. Observe must
-/// distinguish positive proof from an unavailable engine, missing PID or lost
-/// reply. A service adapter owns the whole replica and names the exited
-/// container when reporting an observed exit.
+/// Bind every effect and observation to the full execution identity. The
+/// engine must deduplicate repeated operation IDs across daemon restarts.
+/// The driver observes a pending ID before any retry. Once it reports
+/// `NotApplied`, it refuses that ID permanently, including delayed calls.
+/// The reconciler can then issue a new attempt if intent still requires it.
+/// Unknown ownership, a missing PID, a timeout and a lost reply provide no
+/// stop or cleanup proof. The engine never restarts workloads on its own.
+/// `start` returns after dispatch, before boot or readiness. A service adapter
+/// owns the whole replica and names the exited container in its observation.
 pub trait WorkloadDriver: Send + Sync {
     fn observe(
         &mut self,

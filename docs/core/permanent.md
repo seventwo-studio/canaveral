@@ -138,7 +138,7 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 15 and Raft format 12. Open refuses
+The store uses schema and state format 16 and Raft format 13. Open refuses
 earlier stores before replay. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
 
@@ -212,3 +212,57 @@ exact committed grant and its own incarnation before acting. Delivery and
 old replies carry no independent execution authority. Protected dispatch is
 refused before the local driver runs. P10 owns the lease and fencing checks
 that would authorize it.
+
+### Retirement, holds and recovery
+
+A permit starts at most one execution generation. Desired generation changes,
+deletion, fencing and a committed drain make the old grant unrunnable. The
+drain stores a permit watermark and clearing it does not restore authority.
+Once local retirement starts, it is also committed before a cleanup effect.
+After positive destruction and unassignment, the slot can receive a new
+permit and reservation instance. The desired revision can remain the same.
+A separate per-incarnation index keeps dispatched grants visible after
+supersession. The host can stop and destroy those grants, and records
+confirmed cleanup. The resource remains readable until tracked cleanup is
+complete. A replacement local grant stays blocked while an older grant for
+its slot has outstanding cleanup.
+
+The host keeps observing holds with bounded backoff. An observation call
+that fails or times out is retried and does not by itself create operator
+work. An indeterminate or unknown driver state records a hold with the
+step for both live and retiring executions. The same condition is available
+while deleting or cleaning up a superseded grant. A definite observation
+with a resolved pending operation clears the hold and records its reason.
+A named service-container exit alone does not establish that the replica
+has stopped. `WorkloadHolds` also permits an explicit operator clear and
+committed drain during daemon operation. A rejected observation is logged
+and remains readable through the local issue handle. The loop completes a
+scan in yielding batches of at most 64 turns before waiting for a change
+or the next periodic tick.
+
+Absent means the engine can authoritatively account for the execution and
+confirm that none of its owned objects remains. An engine that has forgotten
+an execution reports unknown. Process absence, a missing PID, loss of a
+connection and an uncertain helper exit are insufficient. Positive absence
+after an observed exit does not authorize creating an instance again under
+the same permit. An engine must never restart work on its own. It seals an
+operation ID forever when reporting final non-application. The reconciler
+can issue a fresh attempt ID after that proof. It observes before deciding
+and never reuses a completed or sealed ID for another effect. The original
+control proposal ID still gets replayed after a lost commit reply.
+
+A failover-protected class is committed alongside the resource and captured
+by every permit. Changing that class advances desired generation. Ordinary
+placement and dispatch refuse protected execution. No public protection
+write is exposed by this package.
+
+### VM adapter specification
+
+Resolve immutable media before dispatch. Derive the VM instance identity
+from the complete execution identity and durably associate operation IDs
+with `InstanceHandle`, `RunRef`, exit counts and restart counts. Serialize
+blocking engine calls and observe before deciding whether an operation can
+be retried. Start acknowledges dispatch before guest boot. Running and
+paused guests have separate readiness observations. Require positive
+generation-matched stop and scoped cleanup evidence. `NotOwned`, a missing
+PID and an uncertain Apple helper exit require further evidence.

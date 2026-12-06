@@ -248,7 +248,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                 id: 1,
                 node: HOST,
                 generation: 2,
-                reservation_revision: assignment.map(|_| 2)
+                reservation_revision: assignment.map(|_| 2),
+                protection: PermanentProtection::Local
             })
         );
         let report = ReplicaReport {
@@ -1050,7 +1051,8 @@ fn generated_host_report_sequences_reject_stale_versions_without_changes() {
                 id: 1,
                 node: HOST,
                 generation: 1,
-                reservation_revision: None
+                reservation_revision: None,
+                protection: PermanentProtection::Local
             })
         );
         let mut last_sequence = 0;
@@ -2368,4 +2370,140 @@ fn node_receipt_conflicts_ignore_every_pair_of_accounting_classes() {
             assert_eq!(maintenance::count(&tx, prior).unwrap(), 0);
         }
     }
+}
+
+#[test]
+fn runnable_grant_requires_the_exact_declarative_reservation_revision() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1050);
+    let intent = spec(PermanentKind::Vm, 10);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    ));
+    let id = assign(&mut tx, vm, &intent, project, 2);
+    let key = RecordKey::PermanentReservation(id);
+    tx.put(
+        key,
+        Record::PermanentReservation(PermanentReservation {
+            object: vm,
+            replica: 0,
+            generation: 1,
+            node: HOST,
+        }),
+    )
+    .unwrap();
+    let grant = permit(&mut tx, vm, HOST, 0, 1, 3);
+    let query = QueryKind::PermanentExecution {
+        object: vm,
+        replica: 0,
+    };
+    let View::PermanentExecution(view) = read_as(&tx, Actor::Node(HOST), query.clone()).unwrap()
+    else {
+        panic!("no execution");
+    };
+    assert!(view.runnable);
+    tx.put(
+        RecordKey::AssignmentRevision(id),
+        Record::ExecutionRevision(grant.reservation_revision.unwrap() + 1),
+    )
+    .unwrap();
+    let View::PermanentExecution(view) = read_as(&tx, Actor::Node(HOST), query).unwrap() else {
+        panic!("no execution");
+    };
+    assert!(!view.runnable);
+}
+
+#[test]
+fn granting_refuses_wrong_reservation_generation_or_incarnation() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1051);
+    let intent = spec(PermanentKind::Vm, 10);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, intent.clone(), PermanentManager::Direct),
+        ),
+    ));
+    let id = assign(&mut tx, vm, &intent, project, 2);
+    let key = RecordKey::PermanentReservation(id);
+    for (offset, (generation, incarnation)) in [(2, HOST.incarnation), (1, HOST.incarnation + 1)]
+        .into_iter()
+        .enumerate()
+    {
+        tx.put(
+            key.clone(),
+            Record::PermanentReservation(PermanentReservation {
+                object: vm,
+                replica: 0,
+                generation,
+                node: NodeActor {
+                    incarnation,
+                    ..HOST
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            run(
+                &mut tx,
+                command(
+                    Actor::Node(CONTROL),
+                    3 + offset as u64,
+                    None,
+                    Mutation::PermitPermanentReport {
+                        object: vm,
+                        replica: 0,
+                        generation: 1,
+                        node: HOST
+                    }
+                )
+            ),
+            Applied::Rejected(ErrorCode::PermanentReportAuthority)
+        );
+    }
+}
+
+#[test]
+fn report_permit_captures_the_committed_protection_class() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1052);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let protected = resource_reply(run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            2,
+            None,
+            Mutation::SetPermanentProtection {
+                object: route,
+                protection: PermanentProtection::FailoverProtected,
+            },
+        ),
+    ));
+    assert_eq!(protected.generation, 2);
+    let permit = permit(&mut tx, route, HOST, 0, protected.generation, 3);
+    assert_eq!(permit.protection, PermanentProtection::FailoverProtected);
+    assert_eq!(permit.generation, protected.generation);
 }
