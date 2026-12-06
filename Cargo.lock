@@ -413,6 +413,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-install"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-libvirt-native"
 version = "0.1.0"
 dependencies = [
