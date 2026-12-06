@@ -337,12 +337,15 @@ async fn foreign_or_newer_store_refused() {
     let db = Connection::open(&path).unwrap();
     db.pragma_update(None, "user_version", database::SCHEMA_VERSION)
         .unwrap();
-    db.execute("UPDATE identity SET raft_format = 99", [])
+    db.execute("UPDATE identity SET raft_format = 1", [])
         .unwrap();
     drop(db);
     assert!(matches!(
         SqliteStore::open(&path, OpenOptions::default()).await.err(),
-        Some(OpenError::UnsupportedRaftFormat { found: 99, .. })
+        Some(OpenError::UnsupportedRaftFormat {
+            found: 1,
+            supported: 2
+        })
     ));
 
     let unrelated = directory.path().join("other.db");

@@ -1,6 +1,6 @@
 use canaveral_domain::{
     authorise, Action, ErrorCode, Organisation, OrganisationProjection, OrganisationRole,
-    OrganisationState, Principal, ProjectRole, Visibility, HTTP_ROUTES,
+    OrganisationState, OwnerSetup, Principal, ProjectRole, Visibility, HTTP_ROUTES,
     OPERATOR_ORGANISATION_FIELDS,
 };
 use serde::Deserialize;
@@ -27,7 +27,6 @@ fn session(organisation: Option<OrganisationRole>, project: Option<ProjectRole>)
         operator: false,
         organisation,
         project,
-        pending_first_owner: false,
     }
 }
 
@@ -40,16 +39,6 @@ fn actors() -> Vec<Actor> {
                 operator: true,
                 organisation: None,
                 project: None,
-                pending_first_owner: false,
-            },
-        ),
-        (
-            "operator_pending_first_owner",
-            Principal::Session {
-                operator: true,
-                organisation: None,
-                project: None,
-                pending_first_owner: true,
             },
         ),
         (
@@ -262,13 +251,7 @@ fn contract_lint() {
                     "{id}"
                 );
                 for actor in &actors {
-                    // In this fixture, the second operator is also allowed wherever the
-                    // ordinary operator is allowed. Only setup issuance separates them.
-                    let expected = rule.actors.iter().any(|allowed| {
-                        allowed == actor.name
-                            || (allowed == "operator"
-                                && actor.name == "operator_pending_first_owner")
-                    });
+                    let expected = rule.actors.iter().any(|allowed| allowed == actor.name);
                     let visibility = if rule.scope != "visible"
                         && matches!(
                             actor.name,
@@ -321,6 +304,7 @@ fn contract_lint() {
         version: 3,
         member_count: 7,
         project_count: 2,
+        owner_setup: OwnerSetup::Pending,
     }))
     .unwrap();
     assert_eq!(
