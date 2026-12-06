@@ -2420,6 +2420,7 @@ coverage:
       - lease-wire-refusal:NotAdmitted
       - lease-wire-refusal:RenewalMembershipChanged
       - feature:lease-wire-canonical-signature-and-goldens
+      - feature:lease-wire-signing-domain
     checks:
       - job: core/host-supervisor
         tests: [supervision::renewal_tests::signed_envelope_goldens_and_refusals]
@@ -2435,6 +2436,7 @@ coverage:
       - supervisor-outcome:WrongExecution
       - supervisor-outcome:WrongRenewalPolicy
       - feature:lease-node-renewal-scope-and-revocation
+      - feature:lease-node-live-placement-watermarks
     checks:
       - job: core/host-supervisor
         tests: [supervision::renewal_tests::renewal_checks_execution_admission_and_local_journal]
@@ -2462,6 +2464,31 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::renewal_tests::file_journal_and_term_floor_are_durable_before_exposure]
+
+  - capabilities:
+      - feature:lease-renewal-applied-trust-revision
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::applied_keys_bind_both_verification_and_consumption]
+  - capabilities:
+      - trait:SupervisorStore.save_expiry
+      - trait:SupervisorStore.load_expiries
+      - feature:lease-expiry-durable-evidence-history
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - supervision::renewal_tests::expiry_is_published_only_after_durable_evidence_and_keeps_history
+          - canaveral_supervisor::record::tests::expiry_files_survive_boot_changes_and_deduplicate_by_execution
+  - capabilities:
+      - feature:lease-renewal-stalled-storage-stop
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::storage_stall_stops_without_a_working_driver_timer]
+  - capabilities:
+      - feature:lease-renewal-durable-write-crash-cuts
+    checks:
+      - job: core/host-supervisor
+        tests: [canaveral_supervisor::record::tests::renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm]
 
 unhosted:
   - capability: vm-native-kvm-boot

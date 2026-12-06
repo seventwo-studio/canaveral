@@ -2,11 +2,13 @@
 use crate::{Instant, Placement, Request, Target};
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const VERSION: u8 = 1;
 const MAX_ENVELOPE: usize = 4096;
+const SIGNING_CONTEXT: &[u8] = b"canaveral/renewal/v1\0";
 pub const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 pub const JOURNAL_LIMIT: usize = 32;
 
@@ -27,6 +29,8 @@ pub struct LogId {
 pub struct RenewalPolicy {
     pub roster: LogId,
     pub duration: LeaseDuration,
+    #[serde(default)]
+    pub voter_keys_digest: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -86,6 +90,11 @@ struct Envelope {
     message: Message,
 }
 
+#[derive(Deserialize)]
+struct Version {
+    version: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireError {
     Encoding,
@@ -111,14 +120,20 @@ impl Message {
         if bytes.len() > MAX_ENVELOPE {
             return Err(WireError::Encoding);
         }
-        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| WireError::Encoding)?;
-        if envelope.version != VERSION {
+        let version: Version = serde_json::from_slice(bytes).map_err(|_| WireError::Encoding)?;
+        if version.version != u64::from(VERSION) {
             return Err(WireError::UnsupportedVersion);
         }
+        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| WireError::Encoding)?;
         if envelope.message.encode()? != bytes {
             return Err(WireError::Encoding);
         }
         Ok(envelope.message)
+    }
+
+    /// What a control signer signs, paired with the canonical wire bytes.
+    pub fn signing_bytes(canonical: &[u8]) -> Vec<u8> {
+        [SIGNING_CONTEXT, canonical].concat()
     }
 }
 
@@ -131,8 +146,44 @@ pub struct Roster {
     pub keys: BTreeMap<Uuid, Vec<u8>>,
 }
 
+impl Roster {
+    /// The caller must obtain this roster and duration from authenticated
+    /// applied configuration, independently of any incoming renewal.
+    pub fn applied_trust(&self, duration: LeaseDuration) -> AppliedRenewalTrust {
+        let mut digest = Sha256::new();
+        digest.update(b"canaveral/renewal/voter-keys/v1\0");
+        for (voter, key) in &self.keys {
+            digest.update(voter.as_bytes());
+            digest.update((key.len() as u64).to_be_bytes());
+            digest.update(key);
+        }
+        AppliedRenewalTrust {
+            installation: self.installation,
+            epoch: self.epoch,
+            policy: RenewalPolicy {
+                roster: self.id,
+                duration,
+                voter_keys_digest: digest.finalize().into(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VerifiedEnvelope(Message);
+pub struct AppliedRenewalTrust {
+    pub(crate) installation: Uuid,
+    pub(crate) epoch: u64,
+    pub(crate) policy: RenewalPolicy,
+}
+
+impl AppliedRenewalTrust {
+    pub fn policy(self) -> RenewalPolicy {
+        self.policy
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedEnvelope(Message, AppliedRenewalTrust);
 
 impl VerifiedEnvelope {
     pub fn verify(bytes: &[u8], signature: &[u8], roster: &Roster) -> Result<Self, WireError> {
@@ -145,7 +196,8 @@ impl VerifiedEnvelope {
             Message::Refusal(reply) => (reply.heartbeat, reply.issuer, reply.term),
             Message::Request(_) => return Err(WireError::UnexpectedRequest),
         };
-        if heartbeat.policy.roster != roster.id
+        let trust = roster.applied_trust(heartbeat.policy.duration);
+        if heartbeat.policy != trust.policy
             || heartbeat.execution.target.installation != roster.installation
             || heartbeat.execution.placement.epoch != roster.epoch
         {
@@ -161,13 +213,17 @@ impl VerifiedEnvelope {
         }
         let key = roster.keys.get(&issuer).ok_or(WireError::WrongIssuer)?;
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key)
-            .verify(bytes, signature)
+            .verify(&Message::signing_bytes(bytes), signature)
             .map_err(|_| WireError::BadSignature)?;
-        Ok(Self(message))
+        Ok(Self(message, trust))
     }
 
     pub fn message(self) -> Message {
         self.0
+    }
+
+    pub(crate) fn trust(self) -> AppliedRenewalTrust {
+        self.1
     }
 }
 

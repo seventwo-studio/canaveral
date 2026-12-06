@@ -27,6 +27,7 @@ type Block = (mpsc::Sender<()>, mpsc::Receiver<()>);
 pub struct ManualWait {
     expiry: Mutex<Option<(usize, mpsc::Receiver<()>)>>,
     pub elapsed: AtomicU64,
+    pub blocked_save: Mutex<Option<(mpsc::Receiver<()>, TestVm)>>,
 }
 
 impl ManualWait {
@@ -63,6 +64,22 @@ impl DriverWaitClock for ManualWait {
             true
         }
     }
+
+    fn wait_for_save(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool {
+        let blocked = self.blocked_save.lock().unwrap().take();
+        if let Some((entered, vm)) = blocked {
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let elapsed = budget.as_nanos().try_into().unwrap();
+            vm.advance(elapsed);
+            self.elapsed.fetch_add(elapsed, Relaxed);
+            return false;
+        }
+        assert_ne!(
+            completed.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -79,6 +96,7 @@ pub struct TestVm {
     pub watchdog_pad: Arc<AtomicU64>,
     pub block_observe: Arc<Mutex<Option<Block>>>,
     pub block_start: Arc<Mutex<Option<Block>>>,
+    pub stop_signal: Arc<Mutex<Option<mpsc::Sender<Instant>>>>,
 }
 
 impl TestVm {
@@ -126,6 +144,7 @@ impl TestVm {
             watchdog_pad: Arc::new(PAD.into()),
             block_observe: Arc::default(),
             block_start: Arc::default(),
+            stop_signal: Arc::default(),
         }
     }
 
@@ -230,7 +249,11 @@ impl Driver for TestVm {
         if self.helper_gone.load(Relaxed) {
             return Ok(StopOutcome::ExitedUnverified);
         }
-        self.memory.force_stop(run)
+        let result = self.memory.force_stop(run);
+        if let Some(signal) = self.stop_signal.lock().unwrap().take() {
+            let _ = signal.send(self.now());
+        }
+        result
     }
     fn observe(&self, instance: &InstanceHandle) -> canaveral_vm::Result<Observation> {
         let blocked = self.block_observe.lock().unwrap().take();
@@ -269,6 +292,9 @@ pub struct MemoryStore {
     pub crash_on_request: Option<Request>,
     pub fail: bool,
     pub fail_next: Arc<AtomicBool>,
+    pub expiries: Vec<ProtectedLeaseExpired>,
+    pub fail_expiry: Arc<AtomicBool>,
+    pub block_save: Arc<Mutex<Option<Block>>>,
 }
 
 impl Store for MemoryStore {
@@ -277,6 +303,11 @@ impl Store for MemoryStore {
     }
 
     fn save(&mut self, record: &Record) -> std::result::Result<(), RecordError> {
+        let block = self.block_save.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         if self.fail || self.fail_next.swap(false, Relaxed) {
             return Err(RecordError::Malformed);
         }
@@ -286,6 +317,23 @@ impl Store for MemoryStore {
             "power cut after store commit"
         );
         Ok(())
+    }
+
+    fn save_expiry(
+        &mut self,
+        expiry: ProtectedLeaseExpired,
+    ) -> std::result::Result<(), RecordError> {
+        if self.fail_expiry.swap(false, Relaxed) {
+            return Err(RecordError::Malformed);
+        }
+        if !self.expiries.contains(&expiry) {
+            self.expiries.push(expiry);
+        }
+        Ok(())
+    }
+
+    fn load_expiries(&self) -> std::result::Result<Vec<ProtectedLeaseExpired>, RecordError> {
+        Ok(self.expiries.clone())
     }
 }
 
@@ -363,7 +411,7 @@ pub fn open<'a, T: Store>(
         workload: vm.handle.id,
         ..TARGET
     };
-    DriverBinding::recover(
+    DriverBinding::recover_with_wait_clock(
         Arc::new(vm.clone()),
         store,
         vm.handle.clone(),
@@ -375,6 +423,7 @@ pub fn open<'a, T: Store>(
             has_other_node,
         },
         timeout,
+        Arc::new(ManualWait::default()),
     )
     .unwrap()
 }
@@ -409,7 +458,7 @@ pub fn envelope(
 }
 
 pub fn mint(
-    binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
+    binding: &mut DriverBinding<'_, TestVm, impl Store>,
     place: Placement,
     ns: u64,
 ) -> PlacementAuthority {
@@ -424,7 +473,7 @@ pub fn mint(
 }
 
 pub fn launch(
-    binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
+    binding: &mut DriverBinding<'_, TestVm, impl Store>,
     duration: u64,
 ) -> PlacementAuthority {
     assert_eq!(

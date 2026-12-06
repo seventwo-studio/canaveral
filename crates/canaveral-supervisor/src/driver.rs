@@ -1,7 +1,7 @@
-use crate::renewal::{Heartbeat, RenewalPolicy};
+use crate::renewal::{AppliedRenewalTrust, Heartbeat};
 use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
-    Report, Request, Store,
+    ProtectedLeaseExpired, Record, RecordError, Report, Request, Store,
 };
 use canaveral_vm::{
     ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, RunRef, StopOutcome,
@@ -22,6 +22,10 @@ type StopResult = (Option<Uuid>, EmergencyStopResult);
 /// Controls the wait budget independently of the VM's authority clock.
 pub trait DriverWaitClock: Send + Sync {
     fn wait(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool;
+
+    fn wait_for_save(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool {
+        SystemWaitClock.wait(completed, budget)
+    }
 }
 
 struct SystemWaitClock;
@@ -137,7 +141,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             return Ok(binding);
         }
         if let Some(record) = binding.machine.startup_record() {
-            if binding.store.save(&record).is_ok() {
+            if binding.save(&record).is_ok() {
                 binding.machine.startup_committed();
             }
         }
@@ -150,6 +154,11 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             }
             Err(_) => {
                 binding.disable(Outcome::DriverTimedOut);
+            }
+        }
+        if let Ok(evidence) = binding.expiry_evidence() {
+            if let Some(latest) = evidence.last() {
+                binding.machine.expiry_saved(*latest);
             }
         }
         Ok(binding)
@@ -176,11 +185,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
 
     /// Register a new heartbeat before exposing it, or recover the original
     /// bytes' inputs for a retry of the same outstanding challenge.
-    pub fn record_request(
-        &mut self,
-        policy: RenewalPolicy,
-        retry: Option<u64>,
-    ) -> Result<Heartbeat, Outcome> {
+    pub fn record_request(&mut self, retry: Option<u64>) -> Result<Heartbeat, Outcome> {
         if let Some(outcome) = self.offline {
             return Err(outcome);
         }
@@ -190,23 +195,46 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         let now = self.clock().inspect_err(|&outcome| {
             self.disable(outcome);
         })?;
-        let (heartbeat, record) = self
-            .machine
-            .prepare_heartbeat(now, policy, retry)
-            .inspect_err(|&outcome| {
-                if outcome == Outcome::ClockUncertain {
-                    self.disable(outcome);
-                }
-            })?;
+        let (heartbeat, record) =
+            self.machine
+                .prepare_heartbeat(now, retry)
+                .inspect_err(|&outcome| {
+                    if outcome == Outcome::ClockUncertain {
+                        self.disable(outcome);
+                    }
+                })?;
         if let Some(record) = record {
-            if self.store.save(&record).is_err() {
-                let decision = self.machine.persistence_failed();
-                self.drive(decision);
+            if self.save_renewal_state(record).is_err() {
                 return Err(Outcome::DurableStateUnavailable);
             }
-            self.machine.heartbeat_committed(record);
         }
         Ok(heartbeat)
+    }
+
+    /// Feed authenticated applied configuration from the control client.
+    /// Verification of an individual reply cannot set this input.
+    pub fn apply_renewal_trust(
+        &mut self,
+        trust: Option<AppliedRenewalTrust>,
+    ) -> Result<(), Outcome> {
+        if let Some(outcome) = self.offline {
+            return Err(outcome);
+        }
+        if let Some(record) = self.machine.apply_renewal_trust(trust)? {
+            self.save_renewal_state(record)?;
+        }
+        Ok(())
+    }
+
+    fn save_renewal_state(&mut self, record: Record) -> Result<(), Outcome> {
+        if self.save(&record).is_err() {
+            let decision = self.machine.persistence_failed();
+            self.drive(decision);
+            self.flush_expiry();
+            return Err(Outcome::DurableStateUnavailable);
+        }
+        self.machine.renewal_state_committed(record);
+        Ok(())
     }
 
     pub fn record_placement_request(&mut self) -> Result<Request, Outcome> {
@@ -226,7 +254,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             }
             result => result?,
         };
-        if self.store.save(&record).is_err() {
+        if self.save(&record).is_err() {
             let decision = self.machine.persistence_failed();
             self.drive(decision);
             return Err(Outcome::DurableStateUnavailable);
@@ -247,6 +275,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         if let Some(outcome) = self.offline {
             if event == Event::Tick {
                 self.escalate(self.machine.report().inventory.generation, outcome);
+                self.flush_expiry();
             }
             return self.result(Some(outcome));
         }
@@ -259,15 +288,33 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         };
         let decision = self.machine.step(now, event);
         let mut result = self.drive(decision);
+        self.flush_expiry();
         if let Some(record) = self.machine.report_to_persist() {
-            if self.store.save(&record).is_err() {
+            if self.save(&record).is_err() {
                 let decision = self.machine.persistence_failed();
                 result = self.drive(decision);
             } else {
                 self.machine.report_saved(record);
             }
         }
-        result
+        self.result(result.outcome)
+    }
+
+    fn flush_expiry(&mut self) {
+        if let Some(expiry) = self.machine.pending_expiry() {
+            if self
+                .guard_storage(|store| store.save_expiry(expiry))
+                .is_ok()
+            {
+                self.machine.expiry_saved(expiry);
+            }
+        }
+    }
+
+    /// Recover all durable occurrences, including watchdog expiries from
+    /// earlier boots. Consumers deduplicate by execution UUID.
+    pub fn expiry_evidence(&self) -> Result<Vec<ProtectedLeaseExpired>, RecordError> {
+        self.store.load_expiries()
     }
 
     /// Call before ordinary reconciliation requests a driver start. Protected
@@ -483,16 +530,59 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         // A grant write could have committed immediately before a clock failure.
         // Read the latest disk record so reporting cannot roll its floors back.
         let report = self.report();
+        let pending_expiry = self.machine.pending_expiry();
         if let Ok(mut record) = self.store.load() {
             if record.target == report.target
                 && record.process_counter == report.origin.supervisor
-                && record.last_report != Some(report)
+                && (record.last_report != Some(report) || record.pending_expiry != pending_expiry)
             {
                 record.last_report = Some(report);
                 record.outstanding = None;
+                record.pending_expiry = pending_expiry;
                 let _ = self.store.save(&record);
             }
         }
+    }
+
+    fn save(&mut self, record: &Record) -> Result<(), RecordError> {
+        self.guard_storage(|store| store.save(record))
+    }
+
+    fn guard_storage(
+        &mut self,
+        write: impl FnOnce(&mut S) -> Result<(), RecordError>,
+    ) -> Result<(), RecordError> {
+        let report = self.machine.report();
+        let (Some(generation), Some(owner)) = (report.armed_generation, self.owner) else {
+            return write(self.store);
+        };
+        let budget = self.timeout.min(self.machine.storage_wait_budget());
+        let instance = self.instance.clone();
+        let driver = &self.driver;
+        let wait_clock = &self.wait_clock;
+        // A stalled write cannot postpone the fallback stop on this run. The
+        // scoped worker never borrows the store and is joined before any arm.
+        std::thread::scope(|scope| {
+            let (done, completed) = mpsc::channel();
+            let guard = std::thread::Builder::new().spawn_scoped(scope, move || {
+                if wait_clock.wait_for_save(&completed, budget) {
+                    return false;
+                }
+                let run = RunRef {
+                    instance,
+                    generation,
+                };
+                let _ = driver.for_supervisor(&owner).force_stop(&run);
+                true
+            })?;
+            let saved = write(self.store);
+            let _ = done.send(());
+            if guard.join().unwrap_or(true) {
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            } else {
+                saved
+            }
+        })
     }
 
     fn worker<T: Send + 'static>(
@@ -531,7 +621,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     fn execute(&mut self, command: Command) -> Result<Completion, Outcome> {
         if command == Command::Persist {
             let record = self.machine.record_to_commit().expect("pending record");
-            return Ok(match self.store.save(&record) {
+            return Ok(match self.save(&record) {
                 Ok(()) => Completion::Persisted,
                 Err(_) => Completion::Failed,
             });

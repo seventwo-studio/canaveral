@@ -470,10 +470,11 @@ fn durable_request_precedes_arming_and_survives_write_then_crash() {
             Recovery::Provision,
         );
         launch(&mut supervisor, renewal_tests::POLICY.duration.0);
-        vm.advance(SECOND);
-        let heartbeat = supervisor
-            .record_request(renewal_tests::POLICY, None)
+        supervisor
+            .apply_renewal_trust(Some(renewal_tests::ScriptedControl::new().trust()))
             .unwrap();
+        vm.advance(SECOND);
+        let heartbeat = supervisor.record_request(None).unwrap();
         let reply = renewal_tests::ScriptedControl::new().grant(heartbeat, 1);
         supervisor.dispatch(Event::Renewal(&reply));
     }));
@@ -802,10 +803,11 @@ fn arm_with_unknown_ack_fences_and_cannot_replay_into_execution() {
         Recovery::Provision,
     );
     launch(&mut supervisor, renewal_tests::POLICY.duration.0);
-    vm.advance(SECOND);
-    let heartbeat = supervisor
-        .record_request(renewal_tests::POLICY, None)
+    supervisor
+        .apply_renewal_trust(Some(renewal_tests::ScriptedControl::new().trust()))
         .unwrap();
+    vm.advance(SECOND);
+    let heartbeat = supervisor.record_request(None).unwrap();
     let renewal = renewal_tests::ScriptedControl::new().grant(heartbeat, 1);
     // The timer changes, but a lost reply gives no proof the renewal took.
     vm.memory.inject(

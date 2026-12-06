@@ -1,5 +1,5 @@
 use crate::renewal::{
-    Execution, Heartbeat, Journal, Message, RenewalPolicy, VerifiedEnvelope, JOURNAL_LIMIT,
+    AppliedRenewalTrust, Execution, Heartbeat, Journal, Message, VerifiedEnvelope, JOURNAL_LIMIT,
 };
 use crate::{Deadline, Instant, Record, Timing};
 use canaveral_vm::{DriverError, Observation, StopOutcome, VmState};
@@ -234,6 +234,7 @@ pub struct Machine {
     durable: Option<Record>,
     staged: Option<Record>,
     renewal_journal: Option<Journal>,
+    applied_renewal_trust: Option<AppliedRenewalTrust>,
     renewal_pending: bool,
     pause_requested: Option<Instant>,
     // Authority usable for the current placement. Recovery never restores it.
@@ -241,6 +242,7 @@ pub struct Machine {
     pending: Option<Command>,
     sleeping: bool,
     report: Report,
+    pending_expiry: Option<ProtectedLeaseExpired>,
 }
 
 impl Machine {
@@ -278,11 +280,13 @@ impl Machine {
             durable,
             staged: None,
             renewal_journal: durable.and_then(|record| record.renewal_journal),
+            applied_renewal_trust: None,
             renewal_pending: false,
             pause_requested: None,
             eligible: None,
             pending: None,
             sleeping: false,
+            pending_expiry: durable.and_then(|record| record.pending_expiry),
             report: Report {
                 target,
                 origin,
@@ -359,6 +363,10 @@ impl Machine {
         std::time::Duration::from_nanos(self.timing.completion_host_ns())
     }
 
+    pub(crate) fn storage_wait_budget(&self) -> std::time::Duration {
+        self.timing.storage_wait_budget()
+    }
+
     pub(crate) fn report_to_persist(&self) -> Option<Record> {
         let mut record = self.durable?;
         let same = record.last_report.is_some_and(|mut previous| {
@@ -368,13 +376,15 @@ impl Machine {
         if self.blocked
             || (same
                 && record.outstanding == self.outstanding
-                && record.renewal_journal == self.renewal_journal)
+                && record.renewal_journal == self.renewal_journal
+                && record.pending_expiry == self.pending_expiry)
         {
             return None;
         }
         record.last_report = Some(self.report);
         record.outstanding = self.outstanding;
         record.renewal_journal = self.renewal_journal;
+        record.pending_expiry = self.pending_expiry;
         Some(record)
     }
 
@@ -423,7 +433,6 @@ impl Machine {
     pub(crate) fn prepare_heartbeat(
         &mut self,
         now: Instant,
-        policy: RenewalPolicy,
         retry: Option<u64>,
     ) -> Result<(Heartbeat, Option<Record>), Outcome> {
         if !self.note_clock(now) {
@@ -431,13 +440,16 @@ impl Machine {
         }
         let execution = self.live_execution().ok_or(Outcome::StartRefused)?;
         let mut record = self.durable.ok_or(Outcome::DurableStateUnavailable)?;
+        let policy = self
+            .renewal_trust(&record)
+            .ok_or(Outcome::WrongRenewalPolicy)?
+            .policy;
         if self
             .report
             .armed
             .is_none_or(|armed| armed.duration_ns != policy.duration.0)
             || now.0.checked_add(policy.duration.0).is_none()
             || policy.roster.term == 0
-            || record.renewal_policy.is_some_and(|pinned| pinned != policy)
             || self.timing.deadline(now, policy.duration.0).is_none()
         {
             return Err(Outcome::WrongRenewalPolicy);
@@ -480,14 +492,48 @@ impl Machine {
             term_floor: record.renewal_term,
         };
         *entry = Some(heartbeat);
-        record.renewal_policy = Some(policy);
         record.renewal_journal = Some(journal);
         Ok((heartbeat, Some(record)))
     }
 
-    pub(crate) fn heartbeat_committed(&mut self, record: Record) {
+    pub(crate) fn renewal_state_committed(&mut self, record: Record) {
         self.renewal_journal = record.renewal_journal;
         self.durable = Some(record);
+    }
+
+    pub(crate) fn apply_renewal_trust(
+        &mut self,
+        trust: Option<AppliedRenewalTrust>,
+    ) -> Result<Option<Record>, Outcome> {
+        self.applied_renewal_trust = trust;
+        let mut record = self.durable.ok_or(Outcome::DurableStateUnavailable)?;
+        let Some(trust) = trust else {
+            return Ok(None);
+        };
+        if trust.installation != self.target.installation || trust.epoch != record.placement.epoch {
+            self.applied_renewal_trust = None;
+            return Err(Outcome::WrongRenewalPolicy);
+        }
+        if self.blocked || record.renewal_disabled {
+            return Err(Outcome::WrongRenewalPolicy);
+        }
+        match record.renewal_policy {
+            Some(pinned) if pinned == trust.policy => return Ok(None),
+            Some(_) => {
+                record.renewal_disabled = true;
+                record.renewal_journal = None;
+            }
+            None => record.renewal_policy = Some(trust.policy),
+        }
+        Ok(Some(record))
+    }
+
+    fn renewal_trust(&self, record: &Record) -> Option<AppliedRenewalTrust> {
+        self.applied_renewal_trust.filter(|trust| {
+            !record.renewal_disabled
+                && trust.epoch == record.placement.epoch
+                && record.renewal_policy == Some(trust.policy)
+        })
     }
 
     fn live_execution(&self) -> Option<Execution> {
@@ -516,14 +562,14 @@ impl Machine {
             Message::Refusal(reply) => (reply.heartbeat, reply.term),
             Message::Request(_) => unreachable!("only signed replies can be verified"),
         };
-        if heartbeat.execution != execution {
-            return Self::outcome(Outcome::WrongExecution);
-        }
         if heartbeat.request.origin != self.origin {
             return Self::outcome(Outcome::ForeignOrigin);
         }
+        if heartbeat.execution != execution {
+            return Self::outcome(Outcome::WrongExecution);
+        }
         let mut record = self.durable.expect("live execution has durable placement");
-        if record.renewal_policy != Some(heartbeat.policy) {
+        if self.renewal_trust(&record) != Some(envelope.trust()) {
             return Self::outcome(Outcome::WrongRenewalPolicy);
         }
         if term < record.renewal_term {
@@ -598,17 +644,29 @@ impl Machine {
     fn note_expiry(&mut self) {
         if let (Some(armed), Some(generation)) = (self.report.armed, self.report.armed_generation) {
             if armed.due <= self.now
+                && self.pending_expiry.is_none()
                 && self
                     .report
                     .protected_lease_expired
                     .is_none_or(|expiry| expiry.execution != generation)
             {
-                self.report.protected_lease_expired = Some(ProtectedLeaseExpired {
+                self.pending_expiry = Some(ProtectedLeaseExpired {
                     execution: generation,
                     origin: self.report.armed_origin.unwrap_or(self.origin),
                     due: armed.due,
                 });
             }
+        }
+    }
+
+    pub(crate) fn pending_expiry(&self) -> Option<ProtectedLeaseExpired> {
+        self.pending_expiry
+    }
+
+    pub(crate) fn expiry_saved(&mut self, expiry: ProtectedLeaseExpired) {
+        self.report.protected_lease_expired = Some(expiry);
+        if self.pending_expiry == Some(expiry) {
+            self.pending_expiry = None;
         }
     }
 
@@ -625,9 +683,6 @@ impl Machine {
         if let Some(journal) = &mut self.renewal_journal {
             journal.prune(now);
         }
-        if let Event::Unsupported(kind) = event {
-            return Self::outcome(Outcome::NotSupportedYet(kind));
-        }
         if self.expired(now)
             && !matches!(event, Event::Wake | Event::PrepareSleep)
             && !(event == Event::Tick && self.report.inventory.state == VmState::Unknown)
@@ -643,7 +698,7 @@ impl Machine {
             Event::Start => self.start(),
             Event::Authority(envelope) => self.authority(*envelope),
             Event::Renewal(envelope) => self.renewal(*envelope),
-            Event::Unsupported(_) => unreachable!(),
+            Event::Unsupported(kind) => Self::outcome(Outcome::NotSupportedYet(kind)),
         }
     }
 
@@ -828,9 +883,9 @@ impl Machine {
             if let Some((next, current)) = deadline.zip(self.report.armed) {
                 if next.due > current.due {
                     match self.report.inventory.state {
-                        VmState::Running => return Self::outcome(Outcome::StartRefused),
-                        VmState::Paused => {
-                            // Wake admission can release the pause. It cannot renew the run.
+                        VmState::Running | VmState::Paused => {
+                            // Admission updates can release a wake pause or advance
+                            // revocations. Only a renewal can extend the arm.
                             let Some(request) = self.report.armed_request else {
                                 return self.fence(Some(Condition::InventoryUnknown));
                             };
@@ -862,7 +917,9 @@ impl Machine {
             last_report: Some(self.report),
             renewal_policy: same_epoch.and_then(|record| record.renewal_policy),
             renewal_term: same_epoch.map_or(0, |record| record.renewal_term),
+            renewal_disabled: same_epoch.is_some_and(|record| record.renewal_disabled),
             renewal_journal: self.renewal_journal,
+            pending_expiry: self.pending_expiry,
         };
         self.staged = Some(record);
         self.issue(Command::Persist)
@@ -947,6 +1004,7 @@ impl Machine {
 
     fn start(&mut self) -> Decision {
         if self.blocked
+            || self.pending_expiry.is_some()
             || self.sleeping
             || !self.can_accept_at(self.now)
             || self
