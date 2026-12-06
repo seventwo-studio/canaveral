@@ -52,21 +52,29 @@ impl WorkingDirectory {
         }
     }
 
-    async fn local_status(&self) -> Value {
-        let output = Command::new(BIN)
-            .args([
-                "--output", "json", "status", "--local", "--system", "--config",
-            ])
+    fn status_command(&self) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .args(["--output", "json", "status", "--local", "--config"])
             .arg(&self.config)
             .arg("--state-dir")
             .arg(self.path().join("state"))
-            .arg("--runtime-dir")
-            .arg(self.path().join("run"))
             .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .unwrap();
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn local_status(&self) -> Value {
+        self.read_status(
+            self.status_command()
+                .args(["--system", "--runtime-dir"])
+                .arg(self.path().join("run")),
+        )
+        .await
+    }
+
+    async fn read_status(&self, command: &mut Command) -> Value {
+        let output = command.output().await.unwrap();
         assert!(output.status.success());
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -85,6 +93,12 @@ struct Daemon {
 
 impl Daemon {
     fn command(work: &WorkingDirectory, port: u16) -> Command {
+        let mut command = Self::base_command(work, port);
+        command.arg("--runtime-dir").arg(work.path().join("run"));
+        command
+    }
+
+    fn base_command(work: &WorkingDirectory, port: u16) -> Command {
         let mut command = Command::new(BIN);
         command
             .args([
@@ -98,8 +112,6 @@ impl Daemon {
             .arg(&work.config)
             .arg("--state-dir")
             .arg(work.path().join("state"))
-            .arg("--runtime-dir")
-            .arg(work.path().join("run"))
             .args(["--control", "true", "--host", "false"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -436,9 +448,15 @@ async fn store_identity_is_recovered_and_missing_database_fails_closed() {
 
     let work = WorkingDirectory::new();
     let directory = work.path().join("state");
-    let database = directory.join("state.sqlite3");
+    let store_directory = directory.join("store");
+    let database = store_directory.join("state.sqlite3");
     let marker = directory.join("identity.json");
-    std::fs::create_dir(&directory).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&store_directory)
+        .unwrap();
     let store = SqliteStore::create(&database, OpenOptions::default())
         .await
         .unwrap();
@@ -482,6 +500,12 @@ async fn store_identity_is_recovered_and_missing_database_fails_closed() {
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(&marker).unwrap()).unwrap(),
         restored
+    );
+    std::fs::remove_dir_all(&store_directory).unwrap();
+    fail("existing store database is missing").await;
+    assert!(
+        !store_directory.exists(),
+        "startup recreated a missing store directory"
     );
 }
 
@@ -573,6 +597,115 @@ async fn system_install_contract() {
     assert_eq!(offline["daemonRunning"], false);
     assert!(offline["raftRunning"].is_null());
     assert!(offline.get("installationName").is_none());
+    let process = Daemon::command(&work, 0).arg("--system").spawn().unwrap();
+    let daemon = Daemon::from_child(process).await;
+    timeout(TIMEOUT, async {
+        loop {
+            let status = work.local_status().await;
+            if status["raftRunning"] == true {
+                assert_eq!(status["installationName"], "Installer fixture");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("system daemon did not reopen its store");
+    assert!(!setup.exists());
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn nested_runtime_first_boot_and_restart() {
+    let work = WorkingDirectory::new();
+    let state = work.path().join("state");
+    let runtime = state.join("runtime");
+    let store = state.join("store");
+    // macOS keeps its normal sibling runtime default. Use configuration to
+    // exercise the same nested layout when running this test there.
+    if cfg!(target_os = "macos") {
+        std::fs::write(
+            &work.config,
+            serde_json::to_vec(&json!({"runtime_dir": runtime})).unwrap(),
+        )
+        .unwrap();
+    }
+    let start = || {
+        Daemon::base_command(&work, 0)
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("CANAVERAL_CORE_RUNTIME_DIR")
+            .spawn()
+            .unwrap()
+    };
+    let mut daemon = Daemon::from_child(start()).await;
+    let setup = daemon.setup_path().await;
+    assert_eq!(setup, state.join("operator-setup.token"));
+    let token = std::fs::read_to_string(&setup).unwrap();
+    assert!(runtime.join("status.lock").is_file());
+    assert!(store.join("state.sqlite3").is_file());
+    assert_eq!(
+        std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(state.join("identity.json").is_file());
+    assert!(!store.join("status.lock").exists());
+    let marker = std::fs::read(state.join("identity.json")).unwrap();
+    daemon.stop("-TERM").await;
+
+    let daemon = Daemon::from_child(start()).await;
+    timeout(TIMEOUT, async {
+        loop {
+            let status = work
+                .read_status(
+                    work.status_command()
+                        .env_remove("XDG_RUNTIME_DIR")
+                        .env_remove("CANAVERAL_CORE_RUNTIME_DIR"),
+                )
+                .await;
+            if status["raftRunning"] == true {
+                assert_eq!(status["storePresent"], true);
+                assert!(status["sizeBytes"].as_u64().unwrap() > 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("restarted daemon did not report nested store health");
+    let recovered = daemon
+        .cli(
+            &work,
+            &["setup-credential", "--state-dir", state.to_str().unwrap()],
+        )
+        .await;
+    assert!(
+        recovered["setupCredential"].as_str() == Some(&token),
+        "setup credential changed"
+    );
+    assert_eq!(std::fs::read(state.join("identity.json")).unwrap(), marker);
+    daemon.stop("-TERM").await;
+}
+
+#[tokio::test]
+async fn flat_store_is_refused_without_provisioning() {
+    let work = WorkingDirectory::new();
+    let state = work.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let database = state.join("state.sqlite3");
+    for flat_file in [&database, &state.join("state.sqlite3-wal")] {
+        std::fs::write(flat_file, b"old development store").unwrap();
+        let output = Daemon::command(&work, 0).output().await.unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("old flat-layout store"));
+        assert!(error.contains("--state-dir"));
+        assert_eq!(std::fs::read(flat_file).unwrap(), b"old development store");
+        for path in ["store", "identity.json", "operator-setup.token"] {
+            assert!(!state.join(path).exists());
+        }
+        std::fs::remove_file(flat_file).unwrap();
+    }
 }
 
 #[tokio::test]
