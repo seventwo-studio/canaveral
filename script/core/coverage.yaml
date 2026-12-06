@@ -1269,3 +1269,899 @@ coverage:
         tests:
           - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
           - durable::acknowledged_cli_writes_survive_sigkill
+
+  # The workflows check the generated contract, SDK and dashboard independently of the daemon’s Rust tests.
+  - capabilities: ["sdk-method:getInstallation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getInstallation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getInstallation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editInstallation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editInstallation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editInstallation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getInstallationDiagnostics"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getInstallationDiagnostics"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getInstallationDiagnostics"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listNodes"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listNodes"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listNodes"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getNode"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getNode"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getNode"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editNode"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editNode"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editNode"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listOrganisations"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listOrganisations"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listOrganisations"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getOrganisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getOrganisation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getOrganisation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createOrganisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createOrganisation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createOrganisation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editOrganisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editOrganisation"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editOrganisation"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listOrganisationMembers"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listOrganisationMembers"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listOrganisationMembers"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteOrganisationMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteOrganisationMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteOrganisationMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listSetupAudit"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listSetupAudit"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listSetupAudit"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getSetupAudit"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getSetupAudit"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getSetupAudit"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:issueSetupCredential"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods issueSetupCredential"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods issueSetupCredential"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:issueFirstOwnerSetup"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods issueFirstOwnerSetup"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods issueFirstOwnerSetup"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listProjects"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listProjects"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listProjects"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteProject"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteProject"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteProject"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listProjectMembers"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listProjectMembers"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listProjectMembers"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteProjectMember"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteProjectMember"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteProjectMember"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listProjectKeys"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listProjectKeys"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listProjectKeys"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getProjectKey"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getProjectKey"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getProjectKey"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:createProjectKey"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createProjectKey"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createProjectKey"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:deleteProjectKey"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods deleteProjectKey"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods deleteProjectKey"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:listGrantCandidates"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listGrantCandidates"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listGrantCandidates"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:getMe"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getMe"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getMe"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:editMe"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods editMe"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods editMe"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:redeemSetup"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods redeemSetup"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods redeemSetup"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:signIn"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods signIn"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods signIn"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:signOut"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods signOut"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods signOut"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["sdk-method:watchResources"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::resumes from checkpoints and relists only after a 4409 close","sdk-unit::closes an incompatible watch without delivering its frame or reconnecting","sdk-unit::cancels a watch while a reconnect is pending"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::resumes from checkpoints and relists only after a 4409 close","sdk-unit::closes an incompatible watch without delivering its frame or reconnecting","sdk-unit::cancels a watch while a reconnect is pending"]
+      - job: core/foundation-browser
+        tests: &foundation-ui-variants ["browser-desktop-light::phase 0 acceptance against a disposable Canaveral installation","browser-desktop-dark::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-light::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-dark::phase 0 acceptance against a disposable Canaveral installation"]
+  - capabilities: ["feature:sdk.generated-contract"]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix sdk/typescript run check:generated","npm --prefix sdk/typescript run docs:api"]
+  - capabilities: ["feature:sdk.pagination","feature:sdk.credentials","feature:sdk.uncertain-mutations"]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::iterates all pages and retains the first checkpoint","sdk-unit::derives the setup login ID with RFC version 8 and generates canonical credentials","sdk-unit::replays generated IDs, preconditions and serialized input without exposing the prepared request","sdk-unit::uses the chosen Node authentication scheme and never redirects credentialed requests"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::iterates all pages and retains the first checkpoint","sdk-unit::derives the setup login ID with RFC version 8 and generates canonical credentials","sdk-unit::replays generated IDs, preconditions and serialized input without exposing the prepared request","sdk-unit::uses the chosen Node authentication scheme and never redirects credentialed requests"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: ["feature:dashboard.embedded-assets"]
+    checks:
+      - job: core/foundation-browser
+        commands: ["npm --prefix dashboard/foundation run test:embedded"]
+  - capabilities: ["feature:dashboard.bundle-budget-and-licences"]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix dashboard/foundation run build","npm --prefix dashboard/foundation run size"]
+      - job: core/foundation-web-portable
+        commands: ["npm --prefix dashboard/foundation run build","npm --prefix dashboard/foundation run size"]
+  - capabilities: ["feature:dashboard.view.sign-in","feature:dashboard.view.first-run","feature:dashboard.view.account","feature:dashboard.view.account-id-recovery"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::redeems setup with a password, signs in with an account ID, and signs out","dashboard-unit::recovers a lost setup response and checks authentication after a lost sign-out"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::redeems setup with a password, signs in with an account ID, and signs out","dashboard-unit::recovers a lost setup response and checks authentication after a lost sign-out"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.memberships","feature:dashboard.dialog.accept-invitation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: false)","dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: true)"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: false)","dashboard-unit::shows a joined organisation after sign-in invitation acceptance (lost response: true)"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.session-ended"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::returns to sign-in when the session reaches its expiry time"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::returns to sign-in when the session reaches its expiry time"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.sign-in-rate-limit"]
+    checks:
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.installation","feature:dashboard.view.node-inventory","feature:dashboard.view.operator-organisations","feature:dashboard.dialog.create-organisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::loads inventory and operator metadata, retries the same create intent and handles a stale state"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::loads inventory and operator metadata, retries the same create intent and handles a stale state"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.node-diagnostics", "feature:dashboard.diagnostics-retry"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows answering-node diagnostics only on the operator installation screen","dashboard-unit::keeps installation inventory available when diagnostics fail and lets the operator retry"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows answering-node diagnostics only on the operator installation screen","dashboard-unit::keeps installation inventory available when diagnostics fail and lets the operator retry"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.operator-organisation-detail","feature:dashboard.dialog.replace-first-owner-invitation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::refreshes operator organisation details and explains when first-owner setup completes before replacement"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::refreshes operator organisation details and explains when first-owner setup completes before replacement"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.disable-organisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.re-enable-organisation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::disables and re-enables an organisation using the latest version"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.organisation-owner","feature:dashboard.view.organisation-member","feature:dashboard.view.projects","feature:dashboard.view.members","feature:dashboard.view.invitations"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.invitation-history"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows visible invitation actors by name, keeps unknown IDs and lets an owner copy a named actor's ID"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows visible invitation actors by name, keeps unknown IDs and lets an owner copy a named actor's ID"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.create-invitation","feature:dashboard.dialog.revoke-invitation","feature:dashboard.dialog.save-invitation","feature:dashboard.credential-copy-denial"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::issues a pending invitation, shows its credential once, and revokes the seat"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.replace-credential"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::offers invitation notes only for operations whose schema accepts them"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::offers invitation notes only for operations whose schema accepts them"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.change-organisation-role","feature:dashboard.dialog.remove-member"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::changes an organisation member's role and removes them"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::changes an organisation member's role and removes them"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.create-project"]
+    checks:
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.delete-project-detail"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::deletes a project from its detail after a dependency conflict clears"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::deletes a project from its detail after a dependency conflict clears"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.delete-project-list"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::deletes a project from its list after a dependency conflict clears"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::deletes a project from its list after a dependency conflict clears"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.project-owner","feature:dashboard.view.project-member","feature:dashboard.view.project-grants","feature:dashboard.view.project-keys"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.grant-access","feature:dashboard.dialog.change-project-role"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::searches across grant candidate pages, selects a display name, and changes the granted role"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::searches across grant candidate pages, selects a display name, and changes the granted role"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.remove-grant"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::identifies colliding people by name and disambiguates destructive member and grant confirmations"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::identifies colliding people by name and disambiguates destructive member and grant confirmations"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.create-key","feature:dashboard.dialog.revoke-key","feature:dashboard.dialog.save-project-key"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows grants, creates and revokes a one-time project key, and explains receipt quota"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.save-first-owner-invitation"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::issues a first-owner invitation when the operator chooses another owner"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::issues a first-owner invitation when the operator chooses another owner"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.edit-profile", "feature:dashboard.rename-fanout-rejection"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::explains the rename fan-out limit and preserves the current and proposed names"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::explains the rename fan-out limit and preserves the current and proposed names"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.view.organisation-unavailable","feature:dashboard.view.project-unavailable"]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::keeps a displayed project key after the watch is revoked and the project view loses access"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::keeps a displayed project key after the watch is revoked and the project view loses access"]
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+  - capabilities: ["feature:dashboard.dialog.mobile-navigation"]
+    checks:
+      - job: core/foundation-browser
+        tests: ["browser-mobile-light::phase 0 acceptance against a disposable Canaveral installation","browser-mobile-dark::phase 0 acceptance against a disposable Canaveral installation"]
+  - capabilities: ["feature:dashboard.contrast-and-keyboard", "feature:dashboard.dialog-focus-return"]
+    checks:
+      - job: core/foundation-browser
+        tests: *foundation-ui-variants
+
+  # Cluster SDK operations and the operator dashboard.
+  - capabilities: [sdk-method:explainPlacement]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods explainPlacement"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods explainPlacement"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:sdk.cluster.placement-filters]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::omits an empty placement exclusion list"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::omits an empty placement exclusion list"]
+  - capabilities: [sdk-method:removeNode]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods removeNode"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods removeNode"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:getNodeDefaults]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getNodeDefaults"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getNodeDefaults"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:setNodeDefaults]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods setNodeDefaults"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods setNodeDefaults"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:rotateNodeIdentity]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods rotateNodeIdentity"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods rotateNodeIdentity"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:listJoinTokens]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods listJoinTokens"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods listJoinTokens"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:createJoinToken]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods createJoinToken"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods createJoinToken"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:revokeJoinToken]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods revokeJoinToken"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods revokeJoinToken"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:sdk.cluster.join-string]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::encodes the CLI cnv1 enrolment offer byte for byte"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::encodes the CLI cnv1 enrolment offer byte for byte"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:sdk.cluster.join-token-replay]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::replays the same join-token creation after a lost response and keeps structured cluster refusals"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::replays the same join-token creation after a lost response and keeps structured cluster refusals"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:dashboard.cluster.nodes]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::shows cluster inventory, configured budgets and read-only scheduling flags"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::shows cluster inventory, configured budgets and read-only scheduling flags"]
+      - job: core/foundation-browser
+        tests: &cluster-ui-variants
+          - "browser-desktop-light::cluster operator views, revision recovery and tenant isolation"
+          - "browser-desktop-dark::cluster operator views, revision recovery and tenant isolation"
+          - "browser-mobile-light::cluster operator views, revision recovery and tenant isolation"
+          - "browser-mobile-dark::cluster operator views, revision recovery and tenant isolation"
+  - capabilities: [feature:dashboard.cluster.node-detail]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.node-configuration-dialog]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.node-removal-dialog]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.defaults]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::reads and edits node defaults with their own version"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::reads and edits node defaults with their own version"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.defaults-dialog]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::reads and edits node defaults with their own version"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::reads and edits node defaults with their own version"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.join-tokens]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::lists join token metadata and revokes a token without displaying its secret"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::lists join token metadata and revokes a token without displaying its secret"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.join-token-revoke-dialog]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::lists join token metadata and revokes a token without displaying its secret"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::lists join token metadata and revokes a token without displaying its secret"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.placement]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::previews placement failures per node and shows an empty search result"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::previews placement failures per node and shows an empty search result"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.tenant-isolation]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::keeps cluster data and requests out of tenant view placement"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::keeps cluster data and requests out of tenant view placement"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.loading-empty-and-failure]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::handles empty nodes results and access failures on refresh"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::handles empty nodes results and access failures on refresh"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [sdk-method:getNodeUsage]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getNodeUsage"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getNodeUsage"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:getJoinMaterial]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getJoinMaterial"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getJoinMaterial"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:sdk.cluster.join-material-golden]
+    checks:
+      - job: core/foundation
+        tests: ["canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden"]
+      - job: core/foundation-web
+        tests: ["sdk-unit::encodes the CLI cnv1 enrolment offer byte for byte"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::encodes the CLI cnv1 enrolment offer byte for byte"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:dashboard.cluster.capacity-snapshot]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::renders one node usage snapshot even when node metadata is older"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::renders one node usage snapshot even when node metadata is older"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.join-token-creation]
+    checks:
+      - job: core/foundation-web
+        tests:
+          - "dashboard-unit::replays join token creation with the same intent and offers the join string once"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (200)"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (503)"
+      - job: core/foundation-web-portable
+        tests:
+          - "dashboard-unit::replays join token creation with the same intent and offers the join string once"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (200)"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (503)"
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.join-string-cleanup]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::clears the credential object when its confirmation closes"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::clears the credential object when its confirmation closes"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.operator-read-isolation]
+    checks:
+      - job: core/foundation-web
+        tests:
+          - "dashboard-unit::keeps cluster data and requests out of tenant view nodes/00000000-0000-4000-8000-000000000002"
+          - "dashboard-unit::keeps cluster data and requests out of tenant view join-tokens"
+      - job: core/foundation-web-portable
+        tests:
+          - "dashboard-unit::keeps cluster data and requests out of tenant view nodes/00000000-0000-4000-8000-000000000002"
+          - "dashboard-unit::keeps cluster data and requests out of tenant view join-tokens"
+      - job: core/foundation-browser
+        tests:
+          - "browser-sdk::TypeScript SDK HTTP methods against the real daemon"
+          - "browser-desktop-light::cluster operator views, revision recovery and tenant isolation"
+          - "browser-desktop-dark::cluster operator views, revision recovery and tenant isolation"
+          - "browser-mobile-light::cluster operator views, revision recovery and tenant isolation"
+          - "browser-mobile-dark::cluster operator views, revision recovery and tenant isolation"
+  - capabilities: [feature:dashboard.cluster.operator-revocation]
+    checks:
+      - job: core/foundation-web
+        tests: &operator-revocation-tests
+          - "dashboard-unit::clears an open join offer when the same account loses operator access"
+          - "dashboard-unit::clears an in flight join offer when the same account loses operator access"
+          - "dashboard-unit::clears rendered inventory as soon as the installation watch refuses access"
+          - "dashboard-unit::clears the operator scope on an operator read returning 403"
+      - job: core/foundation-web-portable
+        tests: *operator-revocation-tests
+  - capabilities: [feature:sdk.runtime-response-validation]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix sdk/typescript run check:generated"]
+        tests: &runtime-validation-tests
+          - "sdk-unit::validates response status and required fields while discarding additive properties"
+          - "sdk-unit::rejects malformed problems and exposes only validated problem fields"
+          - "sdk-unit::rejects a partial node watch frame even when its resource matches another kind"
+          - "sdk-unit::preserves safe replay when a mutation returns malformed success data"
+      - job: core/foundation-web-portable
+        tests: *runtime-validation-tests
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:dashboard.cluster.action-recovery]
+    checks:
+      - job: core/foundation-web
+        tests: &action-recovery-tests
+          - "dashboard-unit::retains a node removal receipt retry across a removal watch update"
+          - "dashboard-unit::keeps a revoke retry after a list refresh reports the token revoked"
+          - "dashboard-unit::retains the open node configuration when a watch marks the node removed"
+          - "dashboard-unit::reloads conflicting node defaults and accepts only one concurrent submit"
+      - job: core/foundation-web-portable
+        tests: *action-recovery-tests
+  - capabilities: [feature:dashboard.cluster.destructive-confirmations]
+    checks:
+      - job: core/foundation-web
+        tests: &destructive-confirmation-tests
+          - "dashboard-unit::retains a node removal receipt retry across a removal watch update"
+          - "dashboard-unit::keeps a revoke retry after a list refresh reports the token revoked"
+      - job: core/foundation-web-portable
+        tests: *destructive-confirmation-tests
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:sdk.cluster.join-socket-validation]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::rejects invalid and non-canonical enrolment sockets"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::rejects invalid and non-canonical enrolment sockets"]
+  - capabilities: [feature:dashboard.cluster.large-inventory]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::renders 1000 paginated nodes within the inventory time budget"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::renders 1000 paginated nodes within the inventory time budget"]
+  - capabilities: [sdk-method:getControlSet]
+    checks:
+      - job: core/foundation-web
+        tests: &control-set-sdk-tests
+          - "sdk-unit::contract methods getControlSet"
+          - "sdk-unit::rejects empty voter sets and empty constituent committees"
+      - job: core/foundation-web-portable
+        tests: *control-set-sdk-tests
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:sdk.complete-schema-keyword-audit]
+    checks:
+      - job: core/foundation-web
+        commands: ["npm --prefix sdk/typescript run check:generated"]
+        tests: &schema-keyword-tests
+          - "sdk-unit::audits the complete OpenAPI schema keyword set"
+          - "sdk-unit::refuses unknown schema keywords with their OpenAPI pointer"
+      - job: core/foundation-web-portable
+        tests: *schema-keyword-tests
+  - capabilities: [feature:dashboard.cluster.control-set]
+    checks:
+      - job: core/foundation-web
+        tests: &control-set-view-tests
+          - "dashboard-unit::shows control set confirmations and pending intents and refreshes the report"
+          - "dashboard-unit::clears the control set on watch denial and discards a late refresh"
+          - "dashboard-unit::keeps cluster data and requests out of tenant view control-set"
+      - job: core/foundation-web-portable
+        tests: *control-set-view-tests
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.concealed-operator-access-loss]
+    checks:
+      - job: core/foundation-web
+        tests: &concealed-operator-tests
+          - "dashboard-unit::clears token metadata when join material conceals lost operator access"
+          - "dashboard-unit::treats a concealed node-defaults report as loss of access"
+          - "dashboard-unit::treats a concealed join-tokens report as loss of access"
+          - "dashboard-unit::treats a concealed control-set report as loss of access"
+          - "dashboard-unit::checks the account before rendering a concealed node usage error"
+          - "dashboard-unit::checks the account after a concealed revoke before showing the error"
+          - "dashboard-unit::keeps a committed tenant invitation open after the operator role is lost"
+      - job: core/foundation-web-portable
+        tests: *concealed-operator-tests
+  - capabilities: [feature:dashboard.cluster.safe-configuration-writes]
+    checks:
+      - job: core/foundation-web
+        tests: &safe-config-tests
+          - "dashboard-unit::blocks a node configuration write after projecting unknown fields"
+          - "dashboard-unit::blocks a defaults configuration write after projecting unknown fields"
+          - "dashboard-unit::patches only the changed top-level node configuration fields"
+      - job: core/foundation-web-portable
+        tests: *safe-config-tests
