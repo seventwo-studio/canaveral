@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP08";
+const MAGIC: &[u8; 8] = b"CNVSNP09";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -685,6 +685,13 @@ pub(crate) async fn install(
             crate::replication::save_pending(&tx, &header.leader_command).map_err(io_error)?;
             save_raft_state(&tx, APPLIED, &header.meta.last_log_id.unwrap()).map_err(io_error)?;
             save_raft_state(&tx, MEMBERSHIP, &header.meta.last_membership).map_err(io_error)?;
+            crate::replication::renewal::installed(
+                &tx,
+                &gated_db,
+                header.meta.last_log_id.unwrap(),
+                &header.meta.last_membership,
+            )
+            .map_err(io_error)?;
             tx.execute(
                 "UPDATE change_bounds SET floor = ?1, latest = ?2 WHERE singleton = 1",
                 params![
@@ -830,7 +837,7 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    for magic in [b"CNVSNP03", b"CNVSNP06", b"CNVSNP07"] {
+    for magic in [b"CNVSNP03", b"CNVSNP06", b"CNVSNP07", b"CNVSNP08"] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();
         finish(&mut legacy, || Ok(())).unwrap();

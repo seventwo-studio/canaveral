@@ -389,6 +389,9 @@ impl SqliteStore {
                 .map(|options| replication::Replication::new(database.clone(), options))
                 .transpose()
                 .map_err(|_| OpenError::RaftStartup)?;
+            replication::renewal::startup(&database)
+                .await
+                .map_err(OpenError::Storage)?;
             let backend = raft::Backend(database.clone());
             let raft = raft::Node::new(
                 marker.node_id,

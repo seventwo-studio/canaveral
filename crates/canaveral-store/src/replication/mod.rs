@@ -26,6 +26,8 @@ pub use control::{
 };
 mod memory;
 mod persistence;
+pub(crate) mod renewal;
+pub use renewal::{RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant};
 mod session;
 mod tls;
 mod transport;
@@ -206,6 +208,28 @@ pub trait ConsensusGate: Send + Sync {
         Ok(())
     }
 
+    /// Classify renewal commands identically on every replica. This class
+    /// uses the leader proof path and requires durable admission.
+    fn is_renewal(&self, _command: &Command) -> bool {
+        false
+    }
+
+    /// Read this replica's suspend-counting clock. Return None if continuity
+    /// is uncertain. This callback must be fast, local and safe to call in apply.
+    fn renewal_clock(&self) -> Option<RenewalInstant> {
+        None
+    }
+
+    /// Recheck the exact request against applied placement and authority in
+    /// the signing transaction. The caller owns the domain eligibility rule.
+    fn validate_renewal_signing(
+        &self,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
     /// Voter relay is explicit and scoped to the exact authenticated sender,
     /// requested node actor and command. Learners can speak only for themselves.
     fn allow_node_relay(
@@ -299,6 +323,8 @@ pub(crate) struct Replication {
     #[cfg(test)]
     pause_membership_submission: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
+    pause_leader_confirmation: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
 }
 
@@ -358,6 +384,8 @@ impl Replication {
             pause_install: StateLock::default(),
             #[cfg(test)]
             pause_membership_submission: StateLock::default(),
+            #[cfg(test)]
+            pause_leader_confirmation: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
         }))
@@ -626,7 +654,10 @@ impl Replication {
             })
             .await
             .map_err(|_| unavailable())?;
-        if !voter {
+        if !voter
+            || (entries.iter().any(|entry| entry.voter_sets.is_some())
+                && renewal::membership_fenced(&self.database).await?)
+        {
             return Err(refused());
         }
         self.gate(GateRequest::Append {
@@ -671,6 +702,7 @@ impl Replication {
     pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
         self.options.gate.requires_leader_proof(command)
             || self.options.gate.requires_single_voter(command)
+            || self.options.gate.is_renewal(command)
     }
 
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
@@ -741,17 +773,18 @@ impl Replication {
         use futures_util::StreamExt;
         use openraft::raft::WriteOption;
         let node = self.node()?;
-        let single_voter = commands.iter().any(|prepared| {
-            let command = match prepared {
-                Prepared::Command(command) => command.as_ref(),
-                Prepared::LeaderIntent(request) | Prepared::LeaderConfirmation { request, .. } => {
-                    request.command()
-                }
-                _ => return false,
-            };
-            self.options.gate.requires_single_voter(command)
+        let mut commands_for_policy = commands.iter().filter_map(|prepared| match prepared {
+            Prepared::Command(command) => Some(command.as_ref()),
+            Prepared::LeaderIntent(request) | Prepared::LeaderConfirmation { request, .. } => {
+                Some(request.command())
+            }
+            _ => None,
         });
-        if single_voter && stamped.is_none() {
+        let single_voter = commands_for_policy
+            .clone()
+            .any(|command| self.options.gate.requires_single_voter(command));
+        let renewal = commands_for_policy.any(|command| self.options.gate.is_renewal(command));
+        if (single_voter || renewal) && stamped.is_none() {
             return Err(refused());
         }
         let guard = if self.database.gate().is_some() || stamped.is_some() {
@@ -760,15 +793,25 @@ impl Replication {
             None
         };
         let (expected, mut flushed, options) = if guard.is_some() {
-            let (vote, membership, stable_single, engine_tail) = node
+            let pinned = if renewal {
+                Some(self.signing_roster().await.map_err(|_| refused())?)
+            } else {
+                None
+            };
+            let (vote, membership, stable_single, engine_tail, roster_matches) = node
                 .with_raft_state(move |state| {
                     let effective = state.membership_state.effective();
                     let stable_single = matches!(effective.get_joint_config().as_slice(), [voters] if voters.len() == 1)
                         && state.membership_state.committed().log_id() == effective.log_id();
-                    (*state.vote_ref(), effective.log_id().map(Revision::from_log_id), stable_single, state.log_ids.last().copied())
+                    (*state.vote_ref(), effective.log_id().map(Revision::from_log_id), stable_single,
+                        state.log_ids.last().copied(), pinned.is_none_or(|roster| renewal::agrees(state, &roster)))
                 })
                 .await
                 .map_err(|_| unavailable())?;
+            if !roster_matches {
+                self.refuse_renewal().await.map_err(|_| unavailable())?;
+                return Err(refused());
+            }
             if !vote.is_committed()
                 || *vote.leader_id().node_id() != self.local.node_id
                 || (single_voter && !stable_single)
@@ -796,7 +839,7 @@ impl Replication {
             else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
-            if single_voter && Some(tail) != engine_tail {
+            if (single_voter || renewal) && Some(tail) != engine_tail {
                 return Err(unavailable());
             }
             let options =
@@ -958,12 +1001,14 @@ impl Replication {
                     return Err(invalid());
                 }
                 let entries = persistence::gate_entries(&request.entries);
-                if self.options.gate.check(GateRequest::Append {
-                    leader: from,
-                    term,
-                    committed_index: request.leader_commit.map(|id| id.index),
-                    entries: &entries,
-                }) == GateDecision::Refuse
+                if (entries.iter().any(|entry| entry.voter_sets.is_some())
+                    && renewal::membership_fenced(&self.database).await?)
+                    || self.options.gate.check(GateRequest::Append {
+                        leader: from,
+                        term,
+                        committed_index: request.leader_commit.map(|id| id.index),
+                        entries: &entries,
+                    }) == GateDecision::Refuse
                 {
                     return Ok(Response::Deferred);
                 }
