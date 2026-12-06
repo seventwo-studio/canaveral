@@ -13,3 +13,9 @@ the `core/host-supervisor` matrix job in the required core workflow. The
 process entry point, driver interlocks and native timing trials remain integration
 requirements. The supervisor handles only the host's self-stop layer of
 [cluster fencing](../architecture.md#fencing).
+
+Ordinary renewal binds authenticated requests and signed replies to one live execution and
+one pinned roster. The supervisor persists outstanding requests before sending
+and retains the greatest valid send-time deadline. The report carries a durable
+`ProtectedLeaseExpired` occurrence per expired execution. The daemon owns
+transport, control signing, and API and dashboard projection.

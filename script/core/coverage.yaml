@@ -2404,6 +2404,65 @@ coverage:
         tests:
           - lease-model::witnesses/TimingWide4/none/NoAwakeReplacement/NoAwakeReplacement
 
+  - capabilities:
+      - lease-wire-message:Request
+      - lease-wire-message:Grant
+      - lease-wire-message:Refusal
+      - lease-wire-error:Encoding
+      - lease-wire-error:UnsupportedVersion
+      - lease-wire-error:WrongRoster
+      - lease-wire-error:WrongIssuer
+      - lease-wire-error:BadSignature
+      - lease-wire-error:InvalidTerm
+      - lease-wire-error:InvalidRenewalPosition
+      - lease-wire-error:UnexpectedRequest
+      - lease-wire-refusal:NotLeader
+      - lease-wire-refusal:NotAdmitted
+      - lease-wire-refusal:RenewalMembershipChanged
+      - feature:lease-wire-canonical-signature-and-goldens
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::signed_envelope_goldens_and_refusals]
+  - capabilities:
+      - supervisor-event:Renewal
+      - supervisor-outcome:StaleRenewalTerm
+      - feature:lease-node-retry-and-max-send-time
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::renewal_retries_and_reordered_grants_follow_send_time_maximum]
+  - capabilities:
+      - supervisor-outcome:RenewalRefused
+      - supervisor-outcome:WrongExecution
+      - supervisor-outcome:WrongRenewalPolicy
+      - feature:lease-node-renewal-scope-and-revocation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::renewal_checks_execution_admission_and_local_journal]
+  - capabilities:
+      - supervisor-outcome:JournalFull
+      - feature:lease-node-bounded-journal
+      - feature:lease-node-expiry-report
+      - feature:lease-node-alternate-start-refusal
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::journal_is_bounded_and_renewal_never_reopens_a_fenced_vm]
+  - capabilities:
+      - feature:lease-node-renewal-restart-reboot-and-suspend
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::renewal_restarts_and_suspend_at_every_boundary]
+  - capabilities:
+      - feature:lease-node-generated-receive-oracle
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::generated_renewal_schedules_match_receive_in_the_model]
+
+  - capabilities:
+      - feature:lease-node-durable-journal-and-term-floor
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::renewal_tests::file_journal_and_term_floor_are_durable_before_exposure]
+
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs

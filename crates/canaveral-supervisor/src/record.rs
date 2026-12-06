@@ -1,4 +1,7 @@
-use crate::{AppliedPlacement, Deadline, Placement, Report, Request, Target};
+use crate::renewal::{Journal, RenewalPolicy};
+use crate::{
+    AppliedPlacement, Deadline, Placement, ProtectedLeaseExpired, Report, Request, Target,
+};
 use canaveral_vm::SupervisorToken;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -12,7 +15,7 @@ const MAGIC: &[u8; 4] = b"CNVS";
 const VERSION: u8 = 3;
 const LEGACY_VERSION: u8 = 2;
 const HEADER: usize = MAGIC.len() + 1 + 32;
-const MAX_SIZE: usize = 8192;
+const MAX_SIZE: usize = 32768;
 const DIGEST_SIZE: usize = 32;
 const TRANSITION_MAGIC: &[u8; 4] = b"CNVT";
 
@@ -23,6 +26,12 @@ struct Floor {
     required_revocation: u64,
     applied_revocation: u64,
     process_counter: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal_policy: Option<RenewalPolicy>,
+    #[serde(default)]
+    renewal_term: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_expiry: Option<ProtectedLeaseExpired>,
 }
 
 impl From<&Record> for Floor {
@@ -33,6 +42,11 @@ impl From<&Record> for Floor {
             required_revocation: record.required_revocation,
             applied_revocation: record.applied_revocation,
             process_counter: record.process_counter,
+            renewal_policy: record.renewal_policy,
+            renewal_term: record.renewal_term,
+            last_expiry: record
+                .last_report
+                .and_then(|report| report.protected_lease_expired),
         }
     }
 }
@@ -45,7 +59,11 @@ impl Floor {
             && next.process_counter >= self.process_counter
             && (next.placement.epoch != self.placement.epoch
                 || (next.required_revocation >= self.required_revocation
-                    && next.applied_revocation >= self.applied_revocation))
+                    && next.applied_revocation >= self.applied_revocation
+                    && next.renewal_term >= self.renewal_term
+                    && self
+                        .renewal_policy
+                        .is_none_or(|policy| next.renewal_policy == Some(policy))))
             && (self.admitted
                 || !next.admitted
                 || next.placement != self.placement
@@ -58,6 +76,12 @@ impl Floor {
         record.required_revocation = self.required_revocation;
         record.applied_revocation = self.applied_revocation;
         record.process_counter = self.process_counter;
+        record.renewal_policy = self.renewal_policy;
+        record.renewal_term = self.renewal_term;
+        record.renewal_journal = None;
+        if let Some(report) = &mut record.last_report {
+            report.protected_lease_expired = self.last_expiry;
+        }
         // The predecessor contributes identity and physical inventory evidence.
         // Its request, admission proof and deadline cannot authorize this floor.
         record.caught_up = false;
@@ -114,6 +138,12 @@ pub struct Record {
     pub duration_ns: u64,
     pub deadline: Option<Deadline>,
     pub last_report: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) renewal_policy: Option<RenewalPolicy>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) renewal_term: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) renewal_journal: Option<Journal>,
 }
 
 #[derive(Debug)]
@@ -129,6 +159,10 @@ impl From<io::Error> for RecordError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
     }
+}
+
+fn is_zero(number: &u64) -> bool {
+    *number == 0
 }
 
 impl Record {
@@ -210,6 +244,9 @@ impl FirstPlacement {
             duration_ns: 0,
             deadline: None,
             last_report: None,
+            renewal_policy: None,
+            renewal_term: 0,
+            renewal_journal: None,
         }
     }
 }

@@ -9,7 +9,7 @@ supervisor contract in `models/lease/refinement.md`.
 
 ## Authority and execution
 
-`DriverBinding::record_request` stamps a challenge with the suspend-inclusive
+`DriverBinding::record_placement_request` stamps an initial placement challenge with the suspend-inclusive
 host clock, then durably writes it before returning it to the sender. A slow
 write can only make the send stamp earlier than network transmission. The
 origin combines the boot clock with a counter incremented and durably saved
@@ -20,7 +20,7 @@ authority. An exact replay of the most recent usable envelope returns its
 original deadline without persisting an extension, arming again, or starting
 the VM. An older response cannot consume a newer challenge.
 
-`VerifiedEnvelope::from_verified` is a trust boundary. The control client
+`PlacementAuthority::from_verified` is a separate placement trust boundary. The control client
 must authenticate the issuing authority and bind its reply to the installation,
 host, workload, epoch, incarnation, placement generation, exact request and
 duration. It must separately establish that the current committed placement
@@ -65,6 +65,64 @@ and independent stop initiation, and bounds pause confirmation from the
 supervisor's request in the fixture. A native unannounced-suspend pause bound is
 still unmeasured. Being able to stop within `L` after wake cannot establish
 that no instruction executed in the intervening interval.
+
+## Ordinary renewal
+
+The `canaveral_supervisor::renewal` module is shared by the node and the
+future control signer. It has no daemon or store dependency. Version 1 is
+compact UTF-8 JSON with the field order in the golden files. Decoding re-encodes
+the message and requires byte equality. The signer signs those exact bytes.
+Replies use ECDSA P-256 with SHA-256 and ASN.1 signatures. Verification needs
+the pinned roster ID, installation and epoch, and voter public keys from
+authenticated control trust. Signer code exists only in tests here.
+
+The request binds the workload and host, authoritative placement generation,
+driver execution UUID, epoch, incarnation, roster log ID, fixed duration,
+and the node's boot/process origin, challenge and original send stamp. Grants
+echo it and add the issuer, committed renewal log ID and required applied
+revocation position. Refusals echo it with the issuer, term and named reason.
+Log positions and term floors are ordinal. Stamps are nanoseconds on the
+node's boot-local continuous clock. `LeaseDuration` is a host duration in
+nanoseconds. The wire carries no controller time or receipt time.
+
+Use `DriverBinding::record_request` at the five-second heartbeat cadence.
+It requires a live armed execution and syncs each new request before sending.
+A retry supplies the original challenge and returns the original request.
+The journal admits up to 32 simultaneous requests and never evicts a still
+eligible request to make room. It expires entries against the continuous
+clock. A durable per-epoch policy pins the roster and duration. Restart
+preserves the on-disk journal until recovery fences it. Restart, reboot,
+sleep fencing and changes to execution invalidate outstanding requests rather
+than moving their deadlines to a new origin.
+
+`Event::Renewal` accepts only a verified reply for the current execution and
+matching persisted request. Required revocations must already be applied
+locally. A grant below the highest accepted term is refused, and a refusal
+leaves the installed deadline alone. Following `OrdinaryRenewal.Receive`,
+the supervisor keeps the maximum of the installed deadline and the new
+send-time deadline. `Timing::deadline` charges lost elapsed time and timer
+quantization before arming. Renewal only issues an arm. Initial placement is
+a separate supervisor capability and cannot extend a live VM. Wake admission
+can resume a paused execution only within its existing deadline. Phase 3
+reconciliation calls `DriverBinding::allow_reconciler_start` before any
+ordinary driver start. It refuses protected workloads.
+
+Expiry latches `Report::protected_lease_expired`, a durable
+`ProtectedLeaseExpired` with the execution UUID, clock origin and due instant.
+Repeated reads return the same occurrence. API and dashboard consumers should
+key it by execution UUID. Stop and proof reporting proceed independently.
+
+The control signer must recover the epoch and pinned configuration, commit
+and locally apply a leadership barrier and the exact renewal in its own term
+after durable majority storage, persist that replica's boot-local cutoff with
+apply, and revalidate leadership and effective membership before signing.
+The control side must deduplicate identical requests within a term and
+refuse reuse of an ID with different contents. Retrying in a new term needs a
+new committed renewal with the same original host stamp. A detected roster
+change must durably disable signing for the epoch before issuing a
+`RenewalMembershipChanged` refusal. Authenticated refusals never authorize execution. The mesh gate needs a
+verified mapping from committed revocation positions to enforced revisions,
+plus a deadline in the same local boot clock. Mesh owns packet enforcement.
 
 ## Timing and durable ordering
 

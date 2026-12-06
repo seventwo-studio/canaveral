@@ -1,3 +1,6 @@
+use crate::renewal::{
+    Execution, Heartbeat, Journal, Message, RenewalPolicy, VerifiedEnvelope, JOURNAL_LIMIT,
+};
 use crate::{Deadline, Instant, Record, Timing};
 use canaveral_vm::{DriverError, Observation, StopOutcome, VmState};
 use serde::{Deserialize, Serialize};
@@ -57,13 +60,13 @@ pub struct Admission {
 /// An assertion by the trusted control client, which must verify all three
 /// inputs independently. There is deliberately no deserialization path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VerifiedEnvelope {
+pub struct PlacementAuthority {
     grant: Grant,
     applied: AppliedPlacement,
     admission: Admission,
 }
 
-impl VerifiedEnvelope {
+impl PlacementAuthority {
     pub fn from_verified(grant: Grant, applied: AppliedPlacement, admission: Admission) -> Self {
         Self {
             grant,
@@ -87,7 +90,8 @@ pub enum Event<'a> {
     PrepareSleep,
     Wake,
     Start,
-    Authority(&'a VerifiedEnvelope),
+    Authority(&'a PlacementAuthority),
+    Renewal(&'a VerifiedEnvelope),
     Unsupported(UnsupportedAuthority),
 }
 
@@ -115,6 +119,13 @@ pub enum EmergencyStopResult {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ProtectedLeaseExpired {
+    pub execution: Uuid,
+    pub origin: ClockOrigin,
+    pub due: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Report {
     pub target: Target,
     pub origin: ClockOrigin,
@@ -123,6 +134,10 @@ pub struct Report {
     pub armed: Option<Deadline>,
     pub armed_epoch: Option<u64>,
     pub armed_generation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_origin: Option<ClockOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_request: Option<Request>,
     pub inventory: Observation,
     pub observed_at: Option<Instant>,
     pub paused_at: Option<Instant>,
@@ -132,6 +147,8 @@ pub struct Report {
     pub stop_completed: Option<Instant>,
     pub emergency_stop: Option<EmergencyStopResult>,
     pub condition: Option<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_lease_expired: Option<ProtectedLeaseExpired>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +171,11 @@ pub enum Outcome {
     ClockUncertain,
     DurableStateUnavailable,
     DriverTimedOut,
+    RenewalRefused(crate::renewal::RefusalReason),
+    JournalFull,
+    WrongExecution,
+    WrongRenewalPolicy,
+    StaleRenewalTerm,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,9 +230,11 @@ pub struct Machine {
     now: Instant,
     next_challenge: u64,
     outstanding: Option<Request>,
-    last_replay: Option<(VerifiedEnvelope, Deadline)>,
+    last_replay: Option<(PlacementAuthority, Deadline)>,
     durable: Option<Record>,
     staged: Option<Record>,
+    renewal_journal: Option<Journal>,
+    renewal_pending: bool,
     pause_requested: Option<Instant>,
     // Authority usable for the current placement. Recovery never restores it.
     eligible: Option<Deadline>,
@@ -253,6 +277,8 @@ impl Machine {
             last_replay: None,
             durable,
             staged: None,
+            renewal_journal: durable.and_then(|record| record.renewal_journal),
+            renewal_pending: false,
             pause_requested: None,
             eligible: None,
             pending: None,
@@ -265,6 +291,8 @@ impl Machine {
                 armed: prior_run.and_then(|report| report.armed),
                 armed_epoch: prior_run.and_then(|report| report.armed_epoch),
                 armed_generation: prior_run.and_then(|report| report.armed_generation),
+                armed_origin: prior_run.map(|report| report.armed_origin.unwrap_or(report.origin)),
+                armed_request: prior_run.and_then(|report| report.armed_request),
                 inventory: Observation::new(
                     VmState::Unknown,
                     prior_run.and_then(|report| report.inventory.generation),
@@ -276,6 +304,9 @@ impl Machine {
                 stop_completed: None,
                 emergency_stop: None,
                 condition: blocked.then_some(Condition::DurableStateUnavailable),
+                protected_lease_expired: durable
+                    .and_then(|record| record.last_report)
+                    .and_then(|report| report.protected_lease_expired),
             },
         }
     }
@@ -334,11 +365,16 @@ impl Machine {
             previous.observed_at = self.report.observed_at;
             previous == self.report
         });
-        if self.blocked || (same && record.outstanding == self.outstanding) {
+        if self.blocked
+            || (same
+                && record.outstanding == self.outstanding
+                && record.renewal_journal == self.renewal_journal)
+        {
             return None;
         }
         record.last_report = Some(self.report);
         record.outstanding = self.outstanding;
+        record.renewal_journal = self.renewal_journal;
         Some(record)
     }
 
@@ -384,6 +420,198 @@ impl Machine {
         request
     }
 
+    pub(crate) fn prepare_heartbeat(
+        &mut self,
+        now: Instant,
+        policy: RenewalPolicy,
+        retry: Option<u64>,
+    ) -> Result<(Heartbeat, Option<Record>), Outcome> {
+        if !self.note_clock(now) {
+            return Err(Outcome::ClockUncertain);
+        }
+        let execution = self.live_execution().ok_or(Outcome::StartRefused)?;
+        let mut record = self.durable.ok_or(Outcome::DurableStateUnavailable)?;
+        if self
+            .report
+            .armed
+            .is_none_or(|armed| armed.duration_ns != policy.duration.0)
+            || now.0.checked_add(policy.duration.0).is_none()
+            || policy.roster.term == 0
+            || record.renewal_policy.is_some_and(|pinned| pinned != policy)
+            || self.timing.deadline(now, policy.duration.0).is_none()
+        {
+            return Err(Outcome::WrongRenewalPolicy);
+        }
+        let mut journal = self
+            .renewal_journal
+            .filter(|journal| journal.execution == execution)
+            .unwrap_or(Journal {
+                execution,
+                policy,
+                entries: [None; JOURNAL_LIMIT],
+            });
+        journal.prune(now);
+        if let Some(challenge) = retry {
+            return journal
+                .entries
+                .into_iter()
+                .flatten()
+                .find(|h| h.request.challenge == challenge && h.request.origin == self.origin)
+                .map(|heartbeat| (heartbeat, None))
+                .ok_or(Outcome::NoOutstandingRequest);
+        }
+        let entry = journal
+            .entries
+            .iter_mut()
+            .find(|entry| entry.is_none())
+            .ok_or(Outcome::JournalFull)?;
+        self.next_challenge = self
+            .next_challenge
+            .checked_add(1)
+            .ok_or(Outcome::StartRefused)?;
+        let heartbeat = Heartbeat {
+            execution,
+            request: Request {
+                origin: self.origin,
+                challenge: self.next_challenge,
+                sent: now,
+            },
+            policy,
+            term_floor: record.renewal_term,
+        };
+        *entry = Some(heartbeat);
+        record.renewal_policy = Some(policy);
+        record.renewal_journal = Some(journal);
+        Ok((heartbeat, Some(record)))
+    }
+
+    pub(crate) fn heartbeat_committed(&mut self, record: Record) {
+        self.renewal_journal = record.renewal_journal;
+        self.durable = Some(record);
+    }
+
+    fn live_execution(&self) -> Option<Execution> {
+        let generation = self.report.inventory.generation?;
+        let placement = self.report.placement?;
+        (!self.blocked
+            && !self.sleeping
+            && self.report.inventory.state == VmState::Running
+            && self.report.armed_generation == Some(generation)
+            && self.report.armed_epoch == Some(placement.epoch)
+            && self.report.armed.is_some()
+            && !self.expired(self.now))
+        .then_some(Execution {
+            target: self.target,
+            placement,
+            generation,
+        })
+    }
+
+    fn renewal(&mut self, envelope: VerifiedEnvelope) -> Decision {
+        let Some(execution) = self.live_execution() else {
+            return Self::outcome(Outcome::WrongExecution);
+        };
+        let (heartbeat, term) = match envelope.message() {
+            Message::Grant(grant) => (grant.heartbeat, grant.renewal.term),
+            Message::Refusal(reply) => (reply.heartbeat, reply.term),
+            Message::Request(_) => unreachable!("only signed replies can be verified"),
+        };
+        if heartbeat.execution != execution {
+            return Self::outcome(Outcome::WrongExecution);
+        }
+        if heartbeat.request.origin != self.origin {
+            return Self::outcome(Outcome::ForeignOrigin);
+        }
+        let mut record = self.durable.expect("live execution has durable placement");
+        if record.renewal_policy != Some(heartbeat.policy) {
+            return Self::outcome(Outcome::WrongRenewalPolicy);
+        }
+        if term < record.renewal_term {
+            return Self::outcome(Outcome::StaleRenewalTerm);
+        }
+        let Some(deadline) = self
+            .timing
+            .deadline(heartbeat.request.sent, heartbeat.policy.duration.0)
+        else {
+            return Self::outcome(Outcome::InvalidDeadline);
+        };
+        if deadline.due <= self.now {
+            return Self::outcome(Outcome::Expired);
+        }
+        if !self
+            .renewal_journal
+            .is_some_and(|j| j.entries.contains(&Some(heartbeat)))
+        {
+            return Self::outcome(Outcome::NoOutstandingRequest);
+        }
+        let grant = match envelope.message() {
+            Message::Grant(grant) => grant,
+            Message::Refusal(reply) => return Self::outcome(Outcome::RenewalRefused(reply.reason)),
+            Message::Request(_) => unreachable!("only signed replies can be verified"),
+        };
+        if !record.admitted || grant.required_revocation > record.applied_revocation {
+            return Self::outcome(Outcome::RevocationsMissing);
+        }
+        let current = self.report.armed.expect("live execution is armed");
+        let later = if deadline.due > current.due {
+            deadline
+        } else {
+            current
+        };
+        if later == current && term == record.renewal_term {
+            return Self::outcome(Outcome::Replay(current));
+        }
+        record.renewal_term = term;
+        record.required_revocation = record.required_revocation.max(grant.required_revocation);
+        if later != current {
+            record.request = Some(heartbeat.request);
+            record.duration_ns = deadline.duration_ns;
+            record.deadline = Some(deadline);
+        }
+        record.renewal_journal = self.renewal_journal;
+        record.last_report = Some(self.report);
+        self.staged = Some(record);
+        self.renewal_pending = true;
+        self.issue(Command::Persist)
+    }
+
+    fn persisted_renewal(&mut self, record: Record) -> Decision {
+        self.durable = Some(record);
+        let Some(execution) = self.live_execution() else {
+            return self.fence(None);
+        };
+        let deadline = record.deadline.expect("renewal persisted its deadline");
+        if self.report.armed == Some(deadline) {
+            return Self::outcome(Outcome::Replay(deadline));
+        }
+        self.report.authority = Some(deadline);
+        let mut decision = self.issue(Command::Arm {
+            generation: execution.generation,
+            epoch: execution.placement.epoch,
+            deadline,
+            resume_after_arm: false,
+        });
+        decision.outcome = Some(Outcome::Accepted(deadline));
+        decision
+    }
+
+    fn note_expiry(&mut self) {
+        if let (Some(armed), Some(generation)) = (self.report.armed, self.report.armed_generation) {
+            if armed.due <= self.now
+                && self
+                    .report
+                    .protected_lease_expired
+                    .is_none_or(|expiry| expiry.execution != generation)
+            {
+                self.report.protected_lease_expired = Some(ProtectedLeaseExpired {
+                    execution: generation,
+                    origin: self.report.armed_origin.unwrap_or(self.origin),
+                    due: armed.due,
+                });
+            }
+        }
+    }
+
     pub fn step(&mut self, now: Instant, event: Event<'_>) -> Decision {
         assert!(self.pending.is_none(), "complete the pending command first");
         if !self.managed {
@@ -393,6 +621,10 @@ impl Machine {
             return self.lose_clock();
         }
 
+        self.note_expiry();
+        if let Some(journal) = &mut self.renewal_journal {
+            journal.prune(now);
+        }
         if let Event::Unsupported(kind) = event {
             return Self::outcome(Outcome::NotSupportedYet(kind));
         }
@@ -410,6 +642,7 @@ impl Machine {
             Event::Wake => self.wake(),
             Event::Start => self.start(),
             Event::Authority(envelope) => self.authority(*envelope),
+            Event::Renewal(envelope) => self.renewal(*envelope),
             Event::Unsupported(_) => unreachable!(),
         }
     }
@@ -422,6 +655,7 @@ impl Machine {
         if !self.note_clock(now) {
             return self.lose_clock();
         }
+        self.note_expiry();
         match (command, result) {
             (Command::Observe, Completion::Observed(observation)) => self.observed(observation),
             (Command::Observe, Completion::Failed) => self.fence(Some(Condition::InventoryUnknown)),
@@ -430,7 +664,12 @@ impl Machine {
                     .staged
                     .take()
                     .expect("record staged before persistence");
-                self.persisted(record)
+                if std::mem::take(&mut self.renewal_pending) {
+                    self.note_expiry();
+                    self.persisted_renewal(record)
+                } else {
+                    self.persisted(record)
+                }
             }
             (Command::Persist, Completion::Failed) => self.persistence_failed(),
             (Command::StartPaused, Completion::Started(generation)) => {
@@ -458,6 +697,8 @@ impl Machine {
                 self.report.armed = Some(deadline);
                 self.report.armed_epoch = Some(epoch);
                 self.report.armed_generation = Some(generation);
+                self.report.armed_origin = Some(self.origin);
+                self.report.armed_request = self.durable.and_then(|record| record.request);
                 if prior_expired || self.expired(now) {
                     return self.fence(None);
                 }
@@ -516,8 +757,8 @@ impl Machine {
         }
     }
 
-    fn authority(&mut self, envelope: VerifiedEnvelope) -> Decision {
-        let VerifiedEnvelope {
+    fn authority(&mut self, envelope: PlacementAuthority) -> Decision {
+        let PlacementAuthority {
             grant,
             applied,
             admission,
@@ -576,7 +817,32 @@ impl Machine {
                 && !old.admitted
                 && applied <= old.required_revocation.max(old.applied_revocation)
         });
-        let deadline = self.timing.deadline(grant.request.sent, grant.duration_ns);
+        let mut deadline = self.timing.deadline(grant.request.sent, grant.duration_ns);
+        let mut origin_request = grant.request;
+        let mut duration_ns = grant.duration_ns;
+        if self.report.placement == Some(p)
+            && admission.admitted
+            && !still_denied
+            && applied >= required
+        {
+            if let Some((next, current)) = deadline.zip(self.report.armed) {
+                if next.due > current.due {
+                    match self.report.inventory.state {
+                        VmState::Running => return Self::outcome(Outcome::StartRefused),
+                        VmState::Paused => {
+                            // Wake admission can release the pause. It cannot renew the run.
+                            let Some(request) = self.report.armed_request else {
+                                return self.fence(Some(Condition::InventoryUnknown));
+                            };
+                            origin_request = request;
+                            duration_ns = current.duration_ns;
+                            deadline = Some(current);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         self.last_replay = deadline
             .filter(|_| admission.admitted && !still_denied && applied >= required)
             .map(|deadline| (envelope, deadline));
@@ -590,10 +856,13 @@ impl Machine {
             caught_up: applied >= required,
             process_counter: self.origin.supervisor,
             outstanding: None,
-            request: Some(grant.request),
-            duration_ns: grant.duration_ns,
+            request: Some(origin_request),
+            duration_ns,
             deadline,
             last_report: Some(self.report),
+            renewal_policy: same_epoch.and_then(|record| record.renewal_policy),
+            renewal_term: same_epoch.map_or(0, |record| record.renewal_term),
+            renewal_journal: self.renewal_journal,
         };
         self.staged = Some(record);
         self.issue(Command::Persist)
@@ -848,6 +1117,8 @@ impl Machine {
             self.report.armed = None;
             self.report.armed_epoch = None;
             self.report.armed_generation = None;
+            self.report.armed_origin = None;
+            self.report.armed_request = None;
         } else {
             self.report.inventory.state = VmState::Unknown;
             if clock_valid {
@@ -897,6 +1168,7 @@ impl Machine {
         self.eligible = None;
         self.outstanding = None;
         self.last_replay = None;
+        self.renewal_journal = None;
     }
 
     fn inventory(&mut self, state: VmState, generation: Option<Uuid>) {
@@ -919,6 +1191,8 @@ impl Machine {
         self.report.armed = None;
         self.report.armed_epoch = None;
         self.report.armed_generation = None;
+        self.report.armed_origin = None;
+        self.report.armed_request = None;
         if deadline_missed || stop_late {
             self.report.condition = Some(Condition::StopBoundUnproven);
         }

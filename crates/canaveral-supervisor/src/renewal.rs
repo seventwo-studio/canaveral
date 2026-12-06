@@ -1,0 +1,195 @@
+//! Shared authenticated ordinary-renewal wire format.
+use crate::{Instant, Placement, Request, Target};
+use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+const VERSION: u8 = 1;
+const MAX_ENVELOPE: usize = 4096;
+pub const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+pub const JOURNAL_LIMIT: usize = 32;
+
+/// Fixed installation duration D, in host continuous-clock nanoseconds.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LeaseDuration(pub u64);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogId {
+    pub term: u64,
+    pub index: u64,
+    pub leader: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalPolicy {
+    pub roster: LogId,
+    pub duration: LeaseDuration,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Execution {
+    pub target: Target,
+    pub placement: Placement,
+    pub generation: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Heartbeat {
+    pub execution: Execution,
+    pub request: Request,
+    pub policy: RenewalPolicy,
+    pub term_floor: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalGrant {
+    pub heartbeat: Heartbeat,
+    pub issuer: Uuid,
+    pub renewal: LogId,
+    pub required_revocation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum RefusalReason {
+    NotLeader,
+    NotAdmitted,
+    RenewalMembershipChanged,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub heartbeat: Heartbeat,
+    pub issuer: Uuid,
+    pub term: u64,
+    pub reason: RefusalReason,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "body", rename_all = "snake_case")]
+pub enum Message {
+    Request(Heartbeat),
+    Grant(RenewalGrant),
+    Refusal(Refusal),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    version: u8,
+    message: Message,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireError {
+    Encoding,
+    UnsupportedVersion,
+    WrongRoster,
+    WrongIssuer,
+    BadSignature,
+    InvalidTerm,
+    InvalidRenewalPosition,
+    UnexpectedRequest,
+}
+
+impl Message {
+    pub fn encode(self) -> Result<Vec<u8>, WireError> {
+        serde_json::to_vec(&Envelope {
+            version: VERSION,
+            message: self,
+        })
+        .map_err(|_| WireError::Encoding)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        if bytes.len() > MAX_ENVELOPE {
+            return Err(WireError::Encoding);
+        }
+        let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| WireError::Encoding)?;
+        if envelope.version != VERSION {
+            return Err(WireError::UnsupportedVersion);
+        }
+        if envelope.message.encode()? != bytes {
+            return Err(WireError::Encoding);
+        }
+        Ok(envelope.message)
+    }
+}
+
+/// Supplied by the authenticated control-plane trust source. Only current
+/// pinned voters' uncompressed SEC1 P-256 public keys belong in this map.
+pub struct Roster {
+    pub installation: Uuid,
+    pub epoch: u64,
+    pub id: LogId,
+    pub keys: BTreeMap<Uuid, Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedEnvelope(Message);
+
+impl VerifiedEnvelope {
+    pub fn verify(bytes: &[u8], signature: &[u8], roster: &Roster) -> Result<Self, WireError> {
+        let message = Message::decode(bytes)?;
+        let (heartbeat, issuer, term) = match message {
+            Message::Grant(grant) if grant.renewal.leader == grant.issuer => {
+                (grant.heartbeat, grant.issuer, grant.renewal.term)
+            }
+            Message::Grant(_) => return Err(WireError::WrongIssuer),
+            Message::Refusal(reply) => (reply.heartbeat, reply.issuer, reply.term),
+            Message::Request(_) => return Err(WireError::UnexpectedRequest),
+        };
+        if heartbeat.policy.roster != roster.id
+            || heartbeat.execution.target.installation != roster.installation
+            || heartbeat.execution.placement.epoch != roster.epoch
+        {
+            return Err(WireError::WrongRoster);
+        }
+        if term == 0 || term < heartbeat.term_floor || term < roster.id.term {
+            return Err(WireError::InvalidTerm);
+        }
+        if let Message::Grant(grant) = message {
+            if grant.renewal.index <= roster.id.index {
+                return Err(WireError::InvalidRenewalPosition);
+            }
+        }
+        let key = roster.keys.get(&issuer).ok_or(WireError::WrongIssuer)?;
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key)
+            .verify(bytes, signature)
+            .map_err(|_| WireError::BadSignature)?;
+        Ok(Self(message))
+    }
+
+    pub fn message(self) -> Message {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Journal {
+    pub execution: Execution,
+    pub policy: RenewalPolicy,
+    pub entries: [Option<Heartbeat>; JOURNAL_LIMIT],
+}
+
+impl Journal {
+    pub fn prune(&mut self, now: Instant) {
+        for entry in &mut self.entries {
+            if entry.is_some_and(|h| {
+                h.request
+                    .sent
+                    .0
+                    .checked_add(self.policy.duration.0)
+                    .is_none_or(|end| end <= now.0)
+            }) {
+                *entry = None;
+            }
+        }
+    }
+}

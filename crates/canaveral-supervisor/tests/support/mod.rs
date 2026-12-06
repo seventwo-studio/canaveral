@@ -386,8 +386,8 @@ pub fn envelope(
     applied: u64,
     required: u64,
     admitted: bool,
-) -> VerifiedEnvelope {
-    VerifiedEnvelope::from_verified(
+) -> PlacementAuthority {
+    PlacementAuthority::from_verified(
         Grant {
             target: TARGET,
             placement: place,
@@ -412,14 +412,21 @@ pub fn mint(
     binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
     place: Placement,
     ns: u64,
-) -> VerifiedEnvelope {
-    envelope(binding.record_request().unwrap(), place, ns, 4, 4, true)
+) -> PlacementAuthority {
+    envelope(
+        binding.record_placement_request().unwrap(),
+        place,
+        ns,
+        4,
+        4,
+        true,
+    )
 }
 
 pub fn launch(
     binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
     duration: u64,
-) -> VerifiedEnvelope {
+) -> PlacementAuthority {
     assert_eq!(
         binding.dispatch(Event::Tick).report.inventory.state,
         VmState::Stopped

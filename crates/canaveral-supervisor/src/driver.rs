@@ -1,3 +1,4 @@
+use crate::renewal::{Heartbeat, RenewalPolicy};
 use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
     Report, Request, Store,
@@ -173,7 +174,42 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         })
     }
 
-    pub fn record_request(&mut self) -> Result<Request, Outcome> {
+    /// Register a new heartbeat before exposing it, or recover the original
+    /// bytes' inputs for a retry of the same outstanding challenge.
+    pub fn record_request(
+        &mut self,
+        policy: RenewalPolicy,
+        retry: Option<u64>,
+    ) -> Result<Heartbeat, Outcome> {
+        if let Some(outcome) = self.offline {
+            return Err(outcome);
+        }
+        if !self.machine.managed() {
+            return Err(Outcome::Unmanaged);
+        }
+        let now = self.clock().inspect_err(|&outcome| {
+            self.disable(outcome);
+        })?;
+        let (heartbeat, record) = self
+            .machine
+            .prepare_heartbeat(now, policy, retry)
+            .inspect_err(|&outcome| {
+                if outcome == Outcome::ClockUncertain {
+                    self.disable(outcome);
+                }
+            })?;
+        if let Some(record) = record {
+            if self.store.save(&record).is_err() {
+                let decision = self.machine.persistence_failed();
+                self.drive(decision);
+                return Err(Outcome::DurableStateUnavailable);
+            }
+            self.machine.heartbeat_committed(record);
+        }
+        Ok(heartbeat)
+    }
+
+    pub fn record_placement_request(&mut self) -> Result<Request, Outcome> {
         if let Some(outcome) = self.offline {
             return Err(outcome);
         }
@@ -199,6 +235,15 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     }
 
     pub fn dispatch(&mut self, event: Event<'_>) -> Dispatch {
+        if matches!(event, Event::Renewal(_)) && self.report().inventory.state == VmState::Running {
+            let checked = self.dispatch(Event::Tick);
+            if checked.outcome.is_some() {
+                return checked;
+            }
+            if checked.report.inventory.state != VmState::Running {
+                return self.result(Some(Outcome::WrongExecution));
+            }
+        }
         if let Some(outcome) = self.offline {
             if event == Event::Tick {
                 self.escalate(self.machine.report().inventory.generation, outcome);
@@ -223,6 +268,16 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             }
         }
         result
+    }
+
+    /// Call before ordinary reconciliation requests a driver start. Protected
+    /// starts require separate placement authority through this supervisor.
+    pub fn allow_reconciler_start(&self) -> Result<(), Outcome> {
+        if self.machine.managed() {
+            Err(Outcome::StartRefused)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn report(&self) -> Report {
