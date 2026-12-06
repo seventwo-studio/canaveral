@@ -1,4 +1,4 @@
-use crate::{Deadline, Placement, Report, Request, Target};
+use crate::{AppliedPlacement, Deadline, Placement, Report, Request, Target};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +8,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 4] = b"CNVS";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 8192;
 
@@ -20,10 +20,12 @@ pub struct Record {
     pub required_revocation: u64,
     pub applied_revocation: u64,
     pub caught_up: bool,
-    pub request: Request,
+    pub process_counter: u64,
+    pub outstanding: Option<Request>,
+    pub request: Option<Request>,
     pub duration_ns: u64,
     pub deadline: Option<Deadline>,
-    pub last_report: Report,
+    pub last_report: Option<Report>,
 }
 
 #[derive(Debug)]
@@ -64,9 +66,14 @@ impl Record {
             return Err(RecordError::Checksum);
         }
         let record: Self = serde_json::from_slice(payload).map_err(|_| RecordError::Malformed)?;
-        if record.last_report.target != record.target
+        if record
+            .last_report
+            .is_some_and(|report| report.target != record.target)
             || record.deadline.is_some_and(|deadline| {
-                deadline.sent != record.request.sent || deadline.duration_ns != record.duration_ns
+                record
+                    .request
+                    .is_none_or(|request| request.sent != deadline.sent)
+                    || deadline.duration_ns != record.duration_ns
             })
         {
             return Err(RecordError::Malformed);
@@ -78,7 +85,35 @@ impl Record {
 /// A successful save means the new record is durable, including its name.
 /// A single supervisor owns the trusted directory and is the only writer.
 pub trait Store {
+    fn load(&self) -> Result<Record, RecordError>;
     fn save(&mut self, record: &Record) -> Result<(), RecordError>;
+}
+
+/// One-use capability issued by the placement path for a newly placed workload.
+/// Recreating it for an existing placement requires operator reprovisioning.
+pub struct FirstPlacement(AppliedPlacement);
+
+impl FirstPlacement {
+    pub fn from_verified_new_placement(placement: AppliedPlacement) -> Self {
+        Self(placement)
+    }
+
+    pub fn initial_record(self) -> Record {
+        Record {
+            target: self.0.target,
+            placement: self.0.placement,
+            admitted: true,
+            required_revocation: 0,
+            applied_revocation: 0,
+            caught_up: false,
+            process_counter: 0,
+            outstanding: None,
+            request: None,
+            duration_ns: 0,
+            deadline: None,
+            last_report: None,
+        }
+    }
 }
 
 pub struct FileStore {
@@ -91,27 +126,62 @@ impl FileStore {
         Self { path }
     }
 
-    pub fn load(&self) -> Result<Record, RecordError> {
+    /// Atomically create the first record without replacing an existing one.
+    pub fn provision(&mut self, placement: FirstPlacement) -> Result<(), RecordError> {
+        let directory = self.directory()?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Keep a separate one-shot receipt so deleting the authority record
+        // cannot make an earlier first-placement request usable a second time.
+        let mut marker = self.path.as_os_str().to_os_string();
+        marker.push(".placed");
+        let staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.as_file().sync_all()?;
+        staged
+            .persist_noclobber(marker)
+            .map_err(|error| error.error)?;
+        File::open(directory)?.sync_all()?;
+        self.write(&placement.initial_record(), false)
+    }
+
+    fn directory(&self) -> Result<&std::path::Path, RecordError> {
+        self.path
+            .parent()
+            .filter(|parent| parent.is_absolute())
+            .ok_or(RecordError::Malformed)
+    }
+
+    fn write(&mut self, record: &Record, replace: bool) -> Result<(), RecordError> {
+        let directory = self.directory()?;
+        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.write_all(&record.encode()?)?;
+        staged.as_file().sync_all()?;
+        if replace {
+            staged.persist(&self.path).map_err(|error| error.error)?;
+        } else {
+            staged
+                .persist_noclobber(&self.path)
+                .map_err(|error| error.error)?;
+        }
+        File::open(directory)?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Store for FileStore {
+    fn load(&self) -> Result<Record, RecordError> {
         let mut bytes = Vec::new();
         File::open(&self.path)?
             .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
         Record::decode(&bytes)
     }
-}
 
-impl Store for FileStore {
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
-        let directory = self
-            .path
-            .parent()
-            .filter(|parent| parent.is_absolute())
-            .ok_or(RecordError::Malformed)?;
-        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-        staged.write_all(&record.encode()?)?;
-        staged.as_file().sync_all()?;
-        staged.persist(&self.path).map_err(|error| error.error)?;
-        File::open(directory)?.sync_all()?;
-        Ok(())
+        File::open(&self.path)?;
+        self.write(record, true)
     }
 }

@@ -1,7 +1,9 @@
 use crate::{
-    Command, Completion, Decision, Event, Instant, Machine, Outcome, Report, Request, Store,
+    Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
+    Report, Request, Store,
 };
-use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef};
+use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef, StopOutcome};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -11,205 +13,360 @@ pub struct Dispatch {
     pub outcome: Option<Outcome>,
 }
 
-/// Serial executor for one owned VM. The driver retains an armed deadline
-/// independently. Keep this binding off the daemon's execution path.
+type StopResult = (Option<Uuid>, EmergencyStopResult);
+
+/// One isolated executor per owned VM. A timed-out driver worker is never
+/// reused. An independent escalation worker can still attempt physical stop.
 pub struct DriverBinding<'a, D, S> {
-    driver: &'a D,
+    driver: Arc<D>,
     store: &'a mut S,
-    instance: &'a InstanceHandle,
+    instance: InstanceHandle,
     machine: Machine,
+    timeout: Duration,
+    offline: Option<Outcome>,
+    escalation: Option<mpsc::Receiver<StopResult>>,
 }
 
-impl<'a, D: Driver, S: Store> DriverBinding<'a, D, S> {
-    pub fn new(
-        driver: &'a D,
+impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
+    /// Recover existing placement state. Every load failure leaves the VM
+    /// fenced. First placement is a separate store operation.
+    pub fn recover(
+        driver: Arc<D>,
         store: &'a mut S,
-        instance: &'a InstanceHandle,
-        machine: Machine,
+        instance: InstanceHandle,
+        config: Config,
+        timeout: Duration,
     ) -> Result<Self, Outcome> {
-        let target = machine.report().target;
-        if instance.id != target.workload || instance.installation != target.installation {
+        if instance.id != config.target.workload
+            || instance.installation != config.target.installation
+        {
             return Err(Outcome::WrongTarget);
         }
-        if machine.managed() && driver.stop_bound() > machine.stop_bound() {
-            return Err(Outcome::InvalidDeadline);
-        }
+        let record = if config.protected && config.has_other_node {
+            store.load().ok()
+        } else {
+            None
+        };
+        let machine = Machine::recover(config, Instant(0), record.as_ref());
         let mut binding = Self {
             driver,
             store,
             instance,
             machine,
+            timeout,
+            offline: None,
+            escalation: None,
         };
-        binding.dispatch(Event::Tick);
+        if !binding.machine.managed() {
+            return Ok(binding);
+        }
+        if let Some(record) = binding.machine.startup_record() {
+            if binding.store.save(&record).is_ok() {
+                binding.machine.startup_committed();
+            }
+        }
+        match binding.call(timeout, |driver, _| driver.stop_bound()) {
+            Ok(bound) if bound <= binding.machine.stop_bound() && !timeout.is_zero() => {
+                binding.dispatch(Event::Tick);
+            }
+            Ok(_) => {
+                binding.disable(Outcome::InvalidDeadline);
+            }
+            Err(_) => {
+                binding.disable(Outcome::DriverTimedOut);
+            }
+        }
         Ok(binding)
     }
 
+    /// Run one binding on its own thread. The runner receives its recovered
+    /// binding and owns event delivery and deadline ticks for this instance.
+    pub fn spawn<T: Send + 'static>(
+        driver: Arc<D>,
+        mut store: S,
+        instance: InstanceHandle,
+        config: Config,
+        timeout: Duration,
+        run: impl for<'store> FnOnce(DriverBinding<'store, D, S>) -> T + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<Result<T, Outcome>>>
+    where
+        S: Send + 'static,
+    {
+        std::thread::Builder::new().spawn(move || {
+            // Use the binding associated with the store's actual loan lifetime.
+            DriverBinding::recover(driver, &mut store, instance, config, timeout).map(run)
+        })
+    }
+
     pub fn record_request(&mut self) -> Result<Request, Outcome> {
+        if let Some(outcome) = self.offline {
+            return Err(outcome);
+        }
         if !self.machine.managed() {
             return Err(Outcome::Unmanaged);
         }
-        let Some(now) = self.clock() else {
-            self.lose_clock();
-            return Err(Outcome::ClockUncertain);
+        let now = self.clock().inspect_err(|&outcome| {
+            self.disable(outcome);
+        })?;
+        let record = match self.machine.prepare_request(now) {
+            Err(Outcome::ClockUncertain) => {
+                self.disable(Outcome::ClockUncertain);
+                return Err(Outcome::ClockUncertain);
+            }
+            result => result?,
         };
-        let request = self.machine.record_request(now);
-        if request == Err(Outcome::ClockUncertain) {
-            self.lose_clock();
+        if self.store.save(&record).is_err() {
+            let decision = self.machine.persistence_failed();
+            self.drive(decision);
+            return Err(Outcome::DurableStateUnavailable);
         }
-        request
+        Ok(self.machine.request_committed(record))
     }
 
     pub fn dispatch(&mut self, event: Event<'_>) -> Dispatch {
-        if !self.machine.managed() {
-            return Dispatch {
-                report: self.machine.report(),
-                outcome: Some(Outcome::Unmanaged),
-            };
+        if let Some(outcome) = self.offline {
+            if event == Event::Tick {
+                self.escalate(self.machine.report().inventory.generation, outcome);
+            }
+            return self.result(Some(outcome));
         }
-        let Some(now) = self.clock() else {
-            return self.lose_clock();
+        if !self.machine.managed() {
+            return self.result(Some(Outcome::Unmanaged));
+        }
+        let now = match self.clock() {
+            Ok(now) => now,
+            Err(outcome) => return self.disable(outcome),
         };
         let decision = self.machine.step(now, event);
-        let mut dispatch = self.drive(decision);
+        let mut result = self.drive(decision);
         if let Some(record) = self.machine.report_to_persist() {
             if self.store.save(&record).is_err() {
                 let decision = self.machine.persistence_failed();
-                dispatch = self.drive(decision);
+                result = self.drive(decision);
             } else {
                 self.machine.report_saved(record);
             }
         }
-        dispatch
+        result
     }
 
     pub fn report(&self) -> Report {
         self.machine.report()
     }
 
-    fn clock(&self) -> Option<Instant> {
-        let reading = self.driver.continuous_now().ok()?;
+    fn result(&self, outcome: Option<Outcome>) -> Dispatch {
+        Dispatch {
+            report: self.report(),
+            outcome,
+        }
+    }
+
+    fn clock(&self) -> Result<Instant, Outcome> {
+        let reading = self
+            .call(self.timeout, |driver, _| driver.continuous_now())
+            .map_err(|_| Outcome::DriverTimedOut)?
+            .map_err(|_| Outcome::ClockUncertain)?;
         u64::try_from(reading.elapsed().as_nanos())
-            .ok()
             .map(Instant)
+            .map_err(|_| Outcome::ClockUncertain)
     }
 
     fn drive(&mut self, mut decision: Decision) -> Dispatch {
         let mut outcome = decision.outcome;
         while let Some(command) = decision.command {
-            if let Command::EmergencyStop(generation) = command {
-                return self.emergency_stop(generation);
+            if matches!(command, Command::EmergencyStop(_)) {
+                return self.disable(outcome.unwrap_or(Outcome::ClockUncertain));
             }
             let execution_due = match command {
                 Command::Arm { deadline, .. } => Some(
-                    self.machine
-                        .report()
+                    self.report()
                         .armed
                         .map_or(deadline.due, |old| old.due.min(deadline.due)),
                 ),
-                Command::Resume(_) => Some(
-                    self.machine
-                        .report()
-                        .armed
-                        .expect("resume requires an arm")
-                        .due,
-                ),
+                Command::Resume(_) => {
+                    Some(self.report().armed.expect("resume requires an arm").due)
+                }
                 _ => None,
             };
-            let completion = if let Some(due) = execution_due {
-                let Some(now) = self.clock() else {
-                    return self.lose_clock();
+            let mut in_time = true;
+            if let Some(due) = execution_due {
+                let now = match self.clock() {
+                    Ok(now) => now,
+                    Err(outcome) => return self.disable(outcome),
                 };
                 if !self.machine.note_clock(now) {
-                    return self.lose_clock();
+                    return self.disable(Outcome::ClockUncertain);
                 }
-                if now < due {
-                    self.execute(command)
-                } else {
-                    Completion::Failed
+                in_time = now < due;
+            }
+            let completion = if in_time {
+                match self.execute(command) {
+                    Ok(completion) => completion,
+                    Err(outcome) => return self.disable(outcome),
                 }
             } else {
-                self.execute(command)
+                Completion::Failed
             };
-            let Some(now) = self.clock() else {
-                return self.lose_clock();
+            let now = match self.clock() {
+                Ok(now) => now,
+                Err(outcome) => return self.disable(outcome),
             };
             decision = self.machine.complete(now, completion);
             outcome = decision.outcome.or(outcome);
         }
-        Dispatch {
-            report: self.machine.report(),
-            outcome,
+        self.result(outcome)
+    }
+
+    fn disable(&mut self, outcome: Outcome) -> Dispatch {
+        self.offline = Some(outcome);
+        let decision = if outcome == Outcome::ClockUncertain {
+            self.machine.lose_clock()
+        } else {
+            self.machine.driver_timed_out()
+        };
+        if let Some(Command::EmergencyStop(generation)) = decision.command {
+            self.escalate(generation, outcome);
+        }
+        self.result(Some(outcome))
+    }
+
+    fn escalate(&mut self, generation: Option<Uuid>, outcome: Outcome) {
+        if self.report().emergency_stop == Some(EmergencyStopResult::Driver(StopOutcome::Stopped)) {
+            return;
+        }
+        if self.escalation.is_none() {
+            self.escalation = self.worker(move |driver, instance| {
+                let generation = generation.or_else(|| {
+                    driver
+                        .observe(&instance)
+                        .ok()
+                        .and_then(|obs| obs.generation)
+                });
+                let stop = match generation {
+                    Some(generation) => match driver.force_stop(&RunRef {
+                        instance,
+                        generation,
+                    }) {
+                        Ok(stop) => EmergencyStopResult::Driver(stop),
+                        Err(error) => EmergencyStopResult::DriverError(error),
+                    },
+                    None => EmergencyStopResult::GenerationUnknown,
+                };
+                (generation, stop)
+            });
+        }
+        if let Some(worker) = &self.escalation {
+            let stop_timeout = self.timeout.min(self.machine.stop_bound());
+            let (generation, stop) = match worker.recv_timeout(stop_timeout) {
+                Ok(result) => {
+                    self.escalation = None;
+                    result
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.escalation = None;
+                    (generation, EmergencyStopResult::TimedOut)
+                }
+                // The worker still owns the attempt. A later tick collects
+                // its proof or retries a completed, inconclusive attempt.
+                Err(mpsc::RecvTimeoutError::Timeout) => (generation, EmergencyStopResult::TimedOut),
+            };
+            self.machine
+                .emergency_result(generation, stop, outcome != Outcome::ClockUncertain);
+            self.save_emergency_report();
         }
     }
 
-    fn lose_clock(&mut self) -> Dispatch {
-        let decision = self.machine.lose_clock();
-        self.drive(decision)
-    }
-
-    fn emergency_stop(&self, generation: Option<Uuid>) -> Dispatch {
-        let generation = generation.or_else(|| {
-            self.driver
-                .observe(self.instance)
-                .ok()
-                .and_then(|obs| obs.generation)
-        });
-        if let Some(generation) = generation {
-            let _ = self.driver.force_stop(&self.run(generation));
-        }
-        Dispatch {
-            report: self.machine.report(),
-            outcome: Some(Outcome::ClockUncertain),
-        }
-    }
-
-    fn run(&self, generation: Uuid) -> RunRef {
-        RunRef {
-            instance: self.instance.clone(),
-            generation,
-        }
-    }
-
-    fn execute(&mut self, command: Command) -> Completion {
-        match command {
-            Command::Observe => self
-                .driver
-                .observe(self.instance)
-                .map(Completion::Observed)
-                .unwrap_or(Completion::Failed),
-            Command::Persist => match self
-                .store
-                .save(&self.machine.record_to_commit().expect("pending record"))
+    fn save_emergency_report(&mut self) {
+        // A grant write could have committed immediately before a clock failure.
+        // Read the latest disk record so reporting cannot roll its floors back.
+        let report = self.report();
+        if let Ok(mut record) = self.store.load() {
+            if record.target == report.target
+                && record.process_counter == report.origin.supervisor
+                && record.last_report != Some(report)
             {
+                record.last_report = Some(report);
+                record.outstanding = None;
+                let _ = self.store.save(&record);
+            }
+        }
+    }
+
+    fn worker<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(Arc<D>, InstanceHandle) -> T + Send + 'static,
+    ) -> Option<mpsc::Receiver<T>> {
+        let (send, receive) = mpsc::sync_channel(1);
+        let driver = Arc::clone(&self.driver);
+        let instance = self.instance.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(call(driver, instance));
+            })
+            .ok()?;
+        Some(receive)
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        call: impl FnOnce(Arc<D>, InstanceHandle) -> T + Send + 'static,
+    ) -> Result<T, ()> {
+        self.worker(call)
+            .ok_or(())?
+            .recv_timeout(timeout)
+            .map_err(|_| ())
+    }
+
+    fn execute(&mut self, command: Command) -> Result<Completion, Outcome> {
+        if command == Command::Persist {
+            let record = self.machine.record_to_commit().expect("pending record");
+            return Ok(match self.store.save(&record) {
                 Ok(()) => Completion::Persisted,
                 Err(_) => Completion::Failed,
-            },
-            Command::StartPaused => self
-                .driver
-                .start_paused(self.instance)
-                .map(|run| Completion::Started(run.generation))
-                .unwrap_or(Completion::Failed),
-            Command::Arm {
-                generation,
-                epoch,
-                deadline,
-                ..
-            } => {
-                let instant = ContinuousInstant::from_elapsed(Duration::from_nanos(deadline.due.0));
-                acknowledge(
-                    self.driver
-                        .arm_deadline(&self.run(generation), instant, epoch),
-                )
-            }
-            Command::Pause(generation) => acknowledge(self.driver.pause(&self.run(generation))),
-            Command::Resume(generation) => acknowledge(self.driver.resume(&self.run(generation))),
-            Command::ForceStop(generation) => self
-                .driver
-                .force_stop(&self.run(generation))
-                .map(Completion::Stopped)
-                .unwrap_or(Completion::Failed),
-            Command::EmergencyStop(_) => unreachable!("emergency stop bypasses the clock"),
+            });
         }
+        let timeout = if matches!(command, Command::ForceStop(_)) {
+            self.timeout.min(self.machine.stop_bound())
+        } else {
+            self.timeout
+        };
+        self.call(timeout, move |driver, instance| {
+            let run = |generation| RunRef {
+                instance: instance.clone(),
+                generation,
+            };
+            match command {
+                Command::Observe => driver
+                    .observe(&instance)
+                    .map(Completion::Observed)
+                    .unwrap_or(Completion::Failed),
+                Command::StartPaused => driver
+                    .start_paused(&instance)
+                    .map(|run| Completion::Started(run.generation))
+                    .unwrap_or(Completion::Failed),
+                Command::Arm {
+                    generation,
+                    epoch,
+                    deadline,
+                    ..
+                } => {
+                    let instant =
+                        ContinuousInstant::from_elapsed(Duration::from_nanos(deadline.due.0));
+                    acknowledge(driver.arm_deadline(&run(generation), instant, epoch))
+                }
+                Command::Pause(generation) => acknowledge(driver.pause(&run(generation))),
+                Command::Resume(generation) => acknowledge(driver.resume(&run(generation))),
+                Command::ForceStop(generation) => driver
+                    .force_stop(&run(generation))
+                    .map(Completion::Stopped)
+                    .unwrap_or(Completion::Failed),
+                Command::Persist | Command::EmergencyStop(_) => {
+                    unreachable!("command is handled outside the driver worker")
+                }
+            }
+        })
+        .map_err(|_| Outcome::DriverTimedOut)
     }
 }
 

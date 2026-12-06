@@ -1,107 +1,572 @@
 use super::*;
+use canaveral_vm::{Observation, StopOutcome};
+use uuid::Uuid;
 
 const STEP: u64 = SECOND / 5;
 
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Request {
-        placement_field: u8,
-        value: u64,
+        field: u8,
+        epoch: u64,
         ticks: u64,
-        applies_revocation: bool,
+        applied: u64,
+        admitted: bool,
     },
-    Latest,
-    Previous,
+    Reply(usize),
     Advance(u64),
+    LostTime(u64),
     Start,
     Poll,
-    Sleep,
+    Sleep(u64),
     Wake,
-    FrozenWake(u64),
-    SupervisorRestart,
-    MachineRestart,
-    StopTimesOut,
-    InventoryBusy,
-    Promise,
+    Restart,
+    Reboot,
+    FailWrite,
+    CrashAfterWrite,
+    Regress(u64),
+    HelperMissing(bool),
+    TimerBlocked(bool),
+}
+
+impl Action {
+    fn smaller(self) -> Option<Self> {
+        match self {
+            Self::Request {
+                field,
+                epoch,
+                ticks,
+                applied,
+                admitted,
+            } if ticks > 1 => Some(Self::Request {
+                field,
+                epoch,
+                ticks: ticks / 2,
+                applied,
+                admitted,
+            }),
+            Self::Request {
+                field,
+                epoch,
+                ticks,
+                applied,
+                admitted,
+            } if epoch > 2 => Some(Self::Request {
+                field,
+                epoch: epoch - 1,
+                ticks,
+                applied,
+                admitted,
+            }),
+            Self::Request {
+                field,
+                epoch,
+                ticks,
+                applied,
+                admitted,
+            } if applied > 0 => Some(Self::Request {
+                field,
+                epoch,
+                ticks,
+                applied: applied - 1,
+                admitted,
+            }),
+            Self::Reply(depth) if depth > 0 => Some(Self::Reply(depth - 1)),
+            Self::Advance(n) if n > 1 => Some(Self::Advance(n / 2)),
+            Self::LostTime(n) if n > 1 => Some(Self::LostTime(n / 2)),
+            Self::Sleep(n) if n > 0 => Some(Self::Sleep(n / 2)),
+            Self::Regress(n) if n > 1 => Some(Self::Regress(n / 2)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Parameters {
+    lost: u64,
+    quantum: u64,
+    fast: u32,
+}
+
+impl Parameters {
+    fn timing(self) -> Timing {
+        Timing::new(TimingLimits {
+            lost_host_ns: self.lost,
+            timer_quantum_ns: self.quantum,
+            fast_rate_ppm: self.fast,
+            ..limits()
+        })
+        .unwrap()
+    }
+
+    fn local_latency(self) -> u64 {
+        // Independent fixed-point conversion with a remainder.
+        let scaled = u64::from(self.fast) * L;
+        scaled / 1_000_000 + u64::from(!scaled.is_multiple_of(1_000_000))
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Reply {
     wire: VerifiedEnvelope,
-    request: Request,
+    sent: Request,
     placement: Placement,
     duration: u64,
-    caught_up: bool,
+    applied: u64,
+    admitted: bool,
 }
 
-#[derive(Default)]
-struct Oracle {
-    tracked_request: Option<Request>,
-    floor: Option<Placement>,
-    // Absolute physical execution limit derived only from host sends and
-    // valid replies in the script. It is never read from a supervisor report.
-    execution_limit: Option<u64>,
-    may_start: bool,
+#[derive(Clone, Copy)]
+struct Authority {
+    reply: Reply,
+    due: u64,
 }
 
-impl Oracle {
-    fn deliver(
-        &mut self,
-        now: u64,
-        reply: Reply,
-        outcome: Option<Outcome>,
-    ) -> Result<(), &'static str> {
-        let accepted = matches!(outcome, Some(Outcome::Accepted(_)));
-        if !matches!(
-            outcome,
-            Some(Outcome::Accepted(_) | Outcome::RevocationsMissing | Outcome::NonForwardDeadline)
-        ) {
-            return Ok(());
+#[derive(Clone, Copy)]
+struct Execution {
+    run: Uuid,
+    authority: Authority,
+    physical_limit: u64,
+}
+
+struct Scenario {
+    config: Config,
+    machine: Machine,
+    record: Record,
+    parameters: Parameters,
+    host: u64,
+    elapsed: u64,
+    missing: u64,
+    next_run: u128,
+    physical: Observation,
+    replies: Vec<Reply>,
+    // Independent authority ledger. Populated from the scripted requests,
+    // reply facts and disk fault, without reading any supervisor outcome.
+    outstanding: Option<Request>,
+    floor: Placement,
+    applied: u64,
+    denied: bool,
+    may_start: Option<Authority>,
+    // Holds only the arm for this physical generation. No historical maximum.
+    armed: Option<Execution>,
+    execution: Option<Execution>,
+    asleep: bool,
+    fenced: bool,
+    failed: bool,
+    fail_write: bool,
+    crash_write: bool,
+    crashed: bool,
+    missing_helper: bool,
+    timer_blocked: bool,
+    interlocks: bool,
+}
+
+impl Scenario {
+    fn new(parameters: Parameters, interlocks: bool) -> Self {
+        let config = Config {
+            target: TARGET,
+            boot: origin(8, 0).boot,
+            timing: parameters.timing(),
+            protected: true,
+            has_other_node: true,
+        };
+        let record = initial_record(TARGET, PLACEMENT);
+        let mut machine = Machine::recover(config, Instant(0), Some(&record));
+        let record = machine.startup_record().unwrap();
+        machine.startup_committed();
+        Self {
+            config,
+            machine,
+            record,
+            parameters,
+            interlocks,
+            host: 0,
+            elapsed: 0,
+            missing: 0,
+            next_run: 10,
+            physical: Observation::new(VmState::Stopped, None),
+            replies: vec![],
+            outstanding: None,
+            floor: PLACEMENT,
+            applied: 0,
+            denied: false,
+            may_start: None,
+            armed: None,
+            execution: None,
+            asleep: false,
+            fenced: false,
+            failed: false,
+            fail_write: false,
+            crash_write: false,
+            crashed: false,
+            missing_helper: false,
+            timer_blocked: false,
         }
-        if self.tracked_request != Some(reply.request) {
-            return Err("supervisor admitted a reply without a matching challenge");
-        }
-        let p = reply.placement;
-        if let Some(old) = self.floor {
-            if p.epoch < old.epoch
-                || p.incarnation < old.incarnation
-                || p.generation < old.generation
-            {
-                return Err("supervisor rolled placement backwards");
-            }
-        }
-        self.tracked_request = None;
-        self.floor = Some(p);
-        let due = reply.request.sent.0 + reply.duration;
-        if accepted && (!reply.caught_up || now >= due) {
-            return Err("supervisor admitted expired or revocation-stale authority");
-        }
-        self.may_start = accepted;
-        if self.may_start {
-            self.execution_limit = Some(self.execution_limit.unwrap_or(0).max(due + PAD));
-        }
-        Ok(())
     }
 
     fn gate(&mut self) {
-        self.may_start = false;
-        self.tracked_request = None;
+        self.outstanding = None;
+        self.may_start = None;
+        self.fenced = true;
     }
 
-    fn check(&self, vm: &TestVm, asleep: bool) -> Result<(), &'static str> {
-        if vm.physical().state == VmState::Running {
-            if asleep {
-                return Err("guest executed across the wake gate");
+    fn expired(&self) -> bool {
+        self.armed.is_some_and(|arm| self.host >= arm.authority.due)
+    }
+
+    fn authority(&mut self, reply: Reply) {
+        if self.failed
+            || self.expired()
+            || self.outstanding != Some(reply.sent)
+            || reply.placement.epoch < self.floor.epoch
+            || reply.placement.incarnation < self.floor.incarnation
+            || reply.placement.generation < self.floor.generation
+        {
+            return;
+        }
+        self.outstanding = None;
+        self.may_start = None;
+        if self.fail_write {
+            self.gate();
+            return;
+        }
+        let changed = self.floor != reply.placement;
+        let new_epoch = self.floor.epoch != reply.placement.epoch;
+        let denied =
+            !reply.admitted || (self.denied && !changed && reply.applied <= self.applied.max(4));
+        let required = if new_epoch { 4 } else { self.applied.max(4) };
+        self.floor = reply.placement;
+        self.applied = reply.applied.max(if new_epoch { 0 } else { self.applied });
+        self.denied = denied;
+        let raw = reply.sent.sent.0 + reply.duration;
+        let Some(usable) = raw.checked_sub(self.parameters.lost) else {
+            return;
+        };
+        let due = usable / self.parameters.quantum * self.parameters.quantum;
+        if !denied
+            && reply.applied >= required
+            && due > self.host
+            && !self.asleep
+            && (!changed || self.physical.state == VmState::Stopped)
+            && self.armed.is_none_or(|old| due >= old.authority.due)
+        {
+            self.may_start = Some(Authority { reply, due });
+            self.fenced = false;
+        }
+    }
+
+    fn advance(&mut self, host: u64, physical: u64) -> Result<(), &'static str> {
+        self.host += host;
+        self.elapsed += physical;
+        // The modeled watchdog only drives physical state. The command oracle
+        // below runs with it disabled in a second variant.
+        if self.interlocks
+            && !self.timer_blocked
+            && self.armed.is_some_and(|arm| {
+                self.host >= arm.authority.due + self.parameters.local_latency() + S
+            })
+        {
+            self.physical.state = VmState::Stopped;
+            self.execution = None;
+        }
+        if self.interlocks && self.physical.state == VmState::Running {
+            if self.asleep {
+                return Err("physical execution while asleep");
             }
-            if self.execution_limit.is_none_or(|limit| vm.now().0 > limit) {
-                return Err("guest executed beyond independently calculated stop horizon");
+            let run = self
+                .execution
+                .ok_or("execution started without a validated resume")?;
+            if self.physical.generation != Some(run.run) {
+                return Err("execution acquired a different run's budget");
+            }
+            if !self.timer_blocked && self.elapsed > run.physical_limit {
+                return Err("execution exceeded the independently derived bound");
             }
         }
         Ok(())
     }
+
+    fn execute(&mut self, mut decision: Decision, pause_delay: u64) -> Result<bool, &'static str> {
+        let mut issued_stop = false;
+        while let Some(command) = decision.command {
+            let completion = match command {
+                Command::Persist => {
+                    if std::mem::take(&mut self.fail_write) {
+                        self.failed = true;
+                        self.gate();
+                        Completion::Failed
+                    } else {
+                        self.record = self
+                            .machine
+                            .record_to_commit()
+                            .ok_or("no staged authority")?;
+                        if std::mem::take(&mut self.crash_write) {
+                            self.crashed = true;
+                            return Ok(issued_stop);
+                        }
+                        Completion::Persisted
+                    }
+                }
+                Command::Observe if self.missing_helper => {
+                    self.gate();
+                    Completion::Observed(Observation::new(
+                        VmState::ExitedUnverified,
+                        self.physical.generation,
+                    ))
+                }
+                Command::Observe => Completion::Observed(self.physical),
+                Command::StartPaused => {
+                    self.require_authority()?;
+                    if self.physical.state != VmState::Stopped {
+                        return Err("new generation started before physical halt");
+                    }
+                    self.next_run += 1;
+                    let generation = Uuid::from_u128(self.next_run);
+                    self.physical = Observation::new(VmState::Paused, Some(generation));
+                    self.armed = None;
+                    self.execution = None;
+                    Completion::Started(generation)
+                }
+                Command::Arm {
+                    generation,
+                    epoch,
+                    deadline,
+                    ..
+                } => {
+                    let authority = self.require_authority()?;
+                    if self.physical.generation != Some(generation)
+                        || epoch != authority.reply.placement.epoch
+                        || deadline.due.0 != authority.due
+                        || deadline.sent != authority.reply.sent.sent
+                        || deadline.initiate_by.0 != authority.due + self.parameters.local_latency()
+                        || deadline.complete_by.0
+                            != authority.due + self.parameters.local_latency() + S
+                        || self.expired()
+                    {
+                        return Err("invalid or late watchdog arm");
+                    }
+                    if self.execution.is_some_and(|run| {
+                        run.authority.reply.placement != authority.reply.placement
+                    }) {
+                        return Err("old execution acquired the newer placement's horizon");
+                    }
+                    let run = Execution {
+                        run: generation,
+                        authority,
+                        physical_limit: authority.reply.sent.sent.0
+                            + self.parameters.lost
+                            + (authority.due - authority.reply.sent.sent.0)
+                            + self.parameters.local_latency()
+                            + S,
+                    };
+                    self.armed = Some(run);
+                    if self.physical.state == VmState::Running {
+                        self.execution = Some(run);
+                    }
+                    Completion::Acknowledged
+                }
+                Command::Resume(generation) => {
+                    let authority = self.require_authority()?;
+                    let arm = self.armed.ok_or("resume without a watchdog arm")?;
+                    if self.physical.state != VmState::Paused
+                        || self.physical.generation != Some(generation)
+                        || arm.run != generation
+                        || arm.authority.reply.placement != authority.reply.placement
+                        || arm.authority.due != authority.due
+                    {
+                        return Err("resume reused an unrelated run or placement's timer");
+                    }
+                    self.physical.state = VmState::Running;
+                    self.execution = Some(arm);
+                    Completion::Acknowledged
+                }
+                Command::Pause(generation) => {
+                    if self.physical.generation != Some(generation) {
+                        return Err("pause for foreign run");
+                    }
+                    self.advance(pause_delay, pause_delay)?;
+                    if self.physical.state == VmState::Stopped {
+                        Completion::Failed
+                    } else {
+                        self.physical.state = VmState::Paused;
+                        self.execution = None;
+                        Completion::Acknowledged
+                    }
+                }
+                Command::ForceStop(generation) => {
+                    issued_stop = true;
+                    self.gate();
+                    if self.physical.generation != Some(generation) {
+                        return Err("stop for foreign run");
+                    }
+                    if self.missing_helper {
+                        Completion::Stopped(StopOutcome::ExitedUnverified)
+                    } else {
+                        self.physical.state = VmState::Stopped;
+                        self.execution = None;
+                        self.armed = None;
+                        Completion::Stopped(StopOutcome::Stopped)
+                    }
+                }
+                Command::EmergencyStop(_) => {
+                    self.failed = true;
+                    self.gate();
+                    if !self.missing_helper {
+                        self.physical.state = VmState::Stopped;
+                        self.execution = None;
+                        self.armed = None;
+                    }
+                    return Ok(true);
+                }
+            };
+            decision = self.machine.complete(Instant(self.host), completion);
+        }
+        Ok(issued_stop)
+    }
+
+    fn require_authority(&self) -> Result<Authority, &'static str> {
+        self.may_start
+            .filter(|grant| self.host < grant.due && !self.fenced && !self.asleep && !self.failed)
+            .ok_or("execution command crossed a closed authority gate")
+    }
+
+    fn restart(&mut self, reboot: bool) -> Result<(), &'static str> {
+        self.gate();
+        self.asleep = false;
+        self.failed = false;
+        if reboot {
+            self.config.boot = Uuid::from_u128(self.config.boot.as_u128() + 1);
+            self.host = 0;
+            self.elapsed = 0;
+            self.missing = 0;
+            self.physical = Observation::new(VmState::Stopped, None);
+            self.execution = None;
+            self.armed = None;
+        } else if self.interlocks && self.physical.state == VmState::Running {
+            self.physical.state = VmState::Paused;
+            self.execution = None;
+        }
+        self.machine = Machine::recover(self.config, Instant(self.host), Some(&self.record));
+        self.record = self.machine.startup_record().unwrap();
+        self.machine.startup_committed();
+        self.event(Event::Tick, 0)
+    }
+
+    fn event(&mut self, event: Event<'_>, delay: u64) -> Result<(), &'static str> {
+        let live_overdue = self.expired() && self.physical.state == VmState::Running;
+        let decision = self.machine.step(Instant(self.host), event);
+        let stopped = self.execute(decision, delay)?;
+        if live_overdue
+            && matches!(event, Event::Tick | Event::Wake | Event::PrepareSleep)
+            && !stopped
+            && self.physical.state == VmState::Running
+        {
+            return Err("supervisor failed to ask for stop on an overdue live run");
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, action: Action) -> Result<(), &'static str> {
+        match action {
+            Action::Request {
+                field,
+                epoch,
+                ticks,
+                applied,
+                admitted,
+            } => {
+                if let Ok(staged) = self.machine.prepare_request(Instant(self.host)) {
+                    if std::mem::take(&mut self.fail_write) {
+                        // Model the adapter refusing the request and driving
+                        // containment on a failed request write.
+                        self.gate();
+                        self.failed = true;
+                        let decision = self.machine.persistence_failed();
+                        self.execute(decision, 0)?;
+                        return Ok(());
+                    }
+                    self.record = staged;
+                    let sent = self.machine.request_committed(staged);
+                    if sent.sent != Instant(self.host)
+                        || sent.origin.supervisor != self.record.process_counter
+                    {
+                        return Err("challenge lost its send stamp or process counter");
+                    }
+                    let mut placement = self.floor;
+                    match field {
+                        0 => placement.epoch = epoch,
+                        1 => placement.incarnation = epoch,
+                        _ => placement.generation = epoch,
+                    }
+                    let duration = ticks * STEP;
+                    let wire = envelope(sent, placement, duration, applied, 4, admitted);
+                    self.replies.push(Reply {
+                        wire,
+                        sent,
+                        placement,
+                        duration,
+                        applied,
+                        admitted,
+                    });
+                    self.outstanding = Some(sent);
+                }
+            }
+            Action::Reply(depth) => {
+                if let Some(reply) = self.replies.iter().rev().nth(depth).copied() {
+                    self.authority(reply);
+                    self.event(Event::Authority(&reply.wire), 0)?;
+                }
+            }
+            Action::Advance(ticks) => {
+                for _ in 0..ticks {
+                    self.advance(STEP, STEP)?;
+                }
+            }
+            Action::LostTime(ticks) => {
+                let lost = (ticks * 73).min(self.parameters.lost - self.missing);
+                self.missing += lost;
+                self.advance(STEP, STEP + lost)?;
+            }
+            Action::Start => self.event(Event::Start, 0)?,
+            Action::Poll => self.event(Event::Tick, 0)?,
+            Action::Sleep(ticks) => {
+                self.gate();
+                self.event(Event::PrepareSleep, ticks * STEP)?;
+                self.asleep = self.physical.state != VmState::Running;
+            }
+            Action::Wake => {
+                if self.interlocks && self.physical.state == VmState::Running {
+                    self.physical.state = VmState::Paused;
+                    self.execution = None;
+                }
+                self.gate();
+                self.asleep = false;
+                self.event(Event::Wake, 0)?;
+            }
+            Action::Restart => self.restart(false)?,
+            Action::Reboot => self.restart(true)?,
+            Action::FailWrite => self.fail_write = true,
+            Action::CrashAfterWrite => self.crash_write = true,
+            Action::Regress(ticks) if self.host > 0 => {
+                self.gate();
+                let decision = self
+                    .machine
+                    .step(Instant(self.host.saturating_sub(ticks)), Event::Tick);
+                self.execute(decision, 0)?;
+            }
+            Action::Regress(_) => {}
+            Action::HelperMissing(missing) => self.missing_helper = missing,
+            Action::TimerBlocked(blocked) => self.timer_blocked = blocked,
+        }
+        if self.crashed {
+            self.crashed = false;
+            self.restart(false)?;
+        }
+        self.advance(0, 0)
+    }
 }
 
-fn actions(seed: u64) -> Vec<Action> {
+fn history(seed: u64) -> (Parameters, Vec<Action>) {
     let mut entropy = seed;
     let mut number = || {
         entropy = entropy
@@ -109,212 +574,101 @@ fn actions(seed: u64) -> Vec<Action> {
             .wrapping_add(1);
         entropy >> 32
     };
-    (0..100)
-        .map(|_| match number() % 24 {
-            0..=4 => Action::Request {
-                placement_field: (number() % 5) as u8,
-                value: number() % 5,
-                ticks: number() % 14 + 1,
-                applies_revocation: number() % 5 != 0,
-            },
-            5..=7 => Action::Latest,
-            8 => Action::Previous,
-            9..=11 => Action::Start,
-            12..=14 => Action::Advance(number() % 22 + 1),
-            15 => Action::Poll,
-            16 => Action::Sleep,
-            17 => Action::Wake,
-            18 => Action::FrozenWake(number() % 20 + 1),
-            19 => Action::SupervisorRestart,
-            20 => Action::MachineRestart,
-            21 => Action::StopTimesOut,
-            22 => Action::InventoryBusy,
-            _ => Action::Promise,
-        })
-        .collect()
+    let parameters = Parameters {
+        lost: number() % 741,
+        quantum: number() % 983 + 1,
+        fast: 1_000_000 + (number() % 30_000) as u32,
+    };
+    let mut actions = vec![
+        Action::Request {
+            field: 0,
+            epoch: 2,
+            ticks: 10,
+            applied: 4,
+            admitted: true,
+        },
+        Action::Reply(0),
+        Action::Start,
+    ];
+    actions.extend((0..110).map(|_| match number() % 28 {
+        0..=4 => Action::Request {
+            field: (number() % 3) as u8,
+            epoch: 2 + number() % 4,
+            ticks: number() % 14 + 1,
+            applied: 3 + number() % 5,
+            admitted: number() % 6 != 0,
+        },
+        5..=7 => Action::Reply(0),
+        8 => Action::Reply((number() % 8 + 1) as usize),
+        9..=11 => Action::Start,
+        12..=14 => Action::Advance(number() % 22 + 1),
+        15 => Action::Poll,
+        16 => Action::Sleep(number() % 4),
+        17 => Action::Wake,
+        18 => Action::Restart,
+        19 => Action::Reboot,
+        20 => Action::FailWrite,
+        21 => Action::CrashAfterWrite,
+        22 => Action::Regress(number() % 99 + 1),
+        23 => Action::HelperMissing(true),
+        24 => Action::HelperMissing(false),
+        25 => Action::TimerBlocked(true),
+        26 => Action::TimerBlocked(false),
+        _ => Action::LostTime(number() % 8 + 1),
+    }));
+    (parameters, actions)
 }
 
-fn run(actions: &[Action]) -> Result<(), &'static str> {
-    let mut vm = TestVm::new();
-    let mut store = MemoryStore::default();
-    let mut process = 1;
-    let mut boot = 8;
-    let mut oracle = Oracle::default();
-    let mut asleep = false;
-    let mut replies = Vec::<Reply>::new();
-    let mut remaining = actions.iter().copied();
-    loop {
-        let restored = store.record;
-        let recovery = restored
-            .as_ref()
-            .map(Recovery::Restored)
-            .unwrap_or(Recovery::Provision);
-        let restart = {
-            let mut supervisor =
-                binding(&vm, &mut store, origin(boot, process), true, true, recovery);
-            supervisor.dispatch(Event::Tick);
-            let mut restart = None;
-            for action in remaining.by_ref() {
-                let before = vm.physical().state;
-                match action {
-                    Action::Request {
-                        placement_field,
-                        value,
-                        ticks,
-                        applies_revocation,
-                    } => {
-                        if let Ok(request) = supervisor.record_request() {
-                            let mut placement = oracle.floor.unwrap_or(PLACEMENT);
-                            match placement_field {
-                                0 => placement.epoch = value,
-                                1 => placement.incarnation = value,
-                                2 => placement.generation = value,
-                                _ => {}
-                            }
-                            let duration = ticks * STEP;
-                            let wire = envelope(
-                                request,
-                                placement,
-                                duration,
-                                if applies_revocation { 4 } else { 3 },
-                                4,
-                                true,
-                            );
-                            replies.push(Reply {
-                                wire,
-                                request,
-                                placement,
-                                duration,
-                                caught_up: applies_revocation,
-                            });
-                            oracle.tracked_request = Some(request);
-                        }
-                    }
-                    Action::Latest | Action::Previous => {
-                        let index = if matches!(action, Action::Latest) {
-                            0
-                        } else {
-                            1
-                        };
-                        if let Some(reply) = replies.iter().rev().nth(index).copied() {
-                            let result = supervisor.dispatch(Event::Authority(&reply.wire));
-                            oracle.deliver(vm.now().0, reply, result.outcome)?;
-                        }
-                    }
-                    Action::Advance(ticks) => {
-                        for _ in 0..ticks {
-                            vm.advance(STEP);
-                            oracle.check(&vm, asleep)?;
-                        }
-                    }
-                    Action::Start => {
-                        supervisor.dispatch(Event::Start);
-                        if before != VmState::Running
-                            && vm.physical().state == VmState::Running
-                            && !oracle.may_start
-                        {
-                            return Err("guest started without an eligible grant");
-                        }
-                    }
-                    Action::Poll => {
-                        supervisor.dispatch(Event::Tick);
-                    }
-                    Action::Sleep => {
-                        supervisor.dispatch(Event::PrepareSleep);
-                        // Sleep is allowed only after physical pause or stop.
-                        asleep = vm.physical().state != VmState::Running;
-                        oracle.gate();
-                    }
-                    Action::Wake | Action::FrozenWake(_) => {
-                        // A simulated independent platform gate owns the
-                        // interval before the supervisor runs on wake.
-                        vm.interlock_before_wake();
-                        oracle.gate();
-                        if let Action::FrozenWake(ticks) = action {
-                            for _ in 0..ticks {
-                                vm.advance(STEP);
-                                oracle.check(&vm, true)?;
-                            }
-                        }
-                        supervisor.dispatch(Event::Wake);
-                        oracle.check(&vm, true)?;
-                        asleep = false;
-                    }
-                    Action::SupervisorRestart | Action::MachineRestart => {
-                        restart = Some(action);
-                        break;
-                    }
-                    Action::StopTimesOut => vm.memory.inject(
-                        Operation::ForceStop,
-                        Injection::Before,
-                        DriverError::OutcomeUnknown(ErrorCode::StopTimedOut),
-                    ),
-                    Action::InventoryBusy => {
-                        vm.observe_busy.store(true, Relaxed);
-                        supervisor.dispatch(Event::Tick);
-                    }
-                    Action::Promise => {
-                        supervisor.dispatch(Event::Unsupported(UnsupportedAuthority::Promise));
-                    }
-                }
-                oracle.check(&vm, asleep)?;
-                if supervisor.report().inventory.state == VmState::Unknown
-                    || (before == VmState::Running && vm.physical().state != VmState::Running)
-                {
-                    oracle.gate();
-                }
-            }
-            restart
-        };
-        match restart {
-            Some(Action::MachineRestart) => {
-                vm = TestVm::new();
-                boot += 1;
-                oracle.execution_limit = None;
-            }
-            Some(Action::SupervisorRestart) => vm.interlock_before_wake(),
-            _ => break,
-        }
-        oracle.gate();
-        asleep = false;
-        process += 1;
+fn run(parameters: Parameters, interlocks: bool, actions: &[Action]) -> Result<(), &'static str> {
+    let mut scenario = Scenario::new(parameters, interlocks);
+    scenario.event(Event::Tick, 0)?;
+    for &action in actions {
+        scenario.apply(action)?;
     }
-    // Always exercise the last armed watchdog, even when the sequence ends
-    // before expiry and the supervisor never gets another instruction.
     for _ in 0..120 {
-        vm.advance(STEP);
-        oracle.check(&vm, asleep)?;
+        scenario.advance(STEP, STEP)?;
     }
-    Ok(())
+    scenario.event(Event::Tick, 0)
 }
 
 #[test]
-fn generated_histories_do_not_execute_past_the_send_time_stop_bound() {
-    for seed in 1..=192 {
-        eprintln!("supervisor sequence seed {seed}");
-        let mut trace = actions(seed);
-        if run(&trace).is_ok() {
-            continue;
-        }
-        // Delta debugging: drop progressively smaller contiguous ranges.
-        let mut chunk = trace.len() / 2;
-        while chunk > 0 {
-            let mut offset = 0;
-            while offset < trace.len() {
-                let end = (offset + chunk).min(trace.len());
-                let candidate: Vec<_> = trace[..offset]
-                    .iter()
-                    .chain(&trace[end..])
-                    .copied()
-                    .collect();
-                if run(&candidate).is_err() {
-                    trace = candidate;
-                } else {
-                    offset += chunk;
+fn generated_histories_validate_physical_runs_and_commands_without_interlocks() {
+    for interlocks in [false, true] {
+        for seed in 1..=192 {
+            eprintln!("supervisor sequence seed {seed}, interlocks {interlocks}");
+            let (parameters, mut trace) = history(seed);
+            let fails = |actions: &[Action]| run(parameters, interlocks, actions).is_err();
+            if !fails(&trace) {
+                continue;
+            }
+            let mut chunk = trace.len() / 2;
+            while chunk > 0 {
+                let mut offset = 0;
+                while offset < trace.len() {
+                    let end = (offset + chunk).min(trace.len());
+                    let candidate: Vec<_> = trace[..offset]
+                        .iter()
+                        .chain(&trace[end..])
+                        .copied()
+                        .collect();
+                    if fails(&candidate) {
+                        trace = candidate;
+                    } else {
+                        offset += chunk;
+                    }
+                }
+                chunk /= 2;
+            }
+            for index in 0..trace.len() {
+                while let Some(smaller) = trace[index].smaller() {
+                    let old = std::mem::replace(&mut trace[index], smaller);
+                    if !fails(&trace) {
+                        trace[index] = old;
+                        break;
+                    }
                 }
             }
-            chunk /= 2;
+            panic!("seed {seed}, interlocks {interlocks}, parameters {parameters:?}: {:?}\nminimal trace: {trace:#?}", run(parameters, interlocks, &trace));
         }
-        panic!("seed {seed}: {:?}\nminimal trace: {trace:#?}", run(&trace));
     }
 }

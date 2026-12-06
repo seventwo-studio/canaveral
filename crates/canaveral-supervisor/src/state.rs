@@ -1,5 +1,5 @@
 use crate::{Deadline, Instant, Record, Timing};
-use canaveral_vm::{Observation, StopOutcome, VmState};
+use canaveral_vm::{DriverError, Observation, StopOutcome, VmState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,11 +17,11 @@ pub struct Placement {
     pub generation: u64,
 }
 
-/// boot identifies the clock epoch; supervisor is a unique process token.
+/// The boot identifies the clock epoch. The supervisor counter is allocated on disk.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClockOrigin {
     pub boot: Uuid,
-    pub supervisor: Uuid,
+    pub supervisor: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -106,6 +106,14 @@ pub enum Condition {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum EmergencyStopResult {
+    Driver(StopOutcome),
+    DriverError(DriverError),
+    GenerationUnknown,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Report {
     pub target: Target,
     pub origin: ClockOrigin,
@@ -113,6 +121,7 @@ pub struct Report {
     pub authority: Option<Deadline>,
     pub armed: Option<Deadline>,
     pub armed_epoch: Option<u64>,
+    pub armed_generation: Option<Uuid>,
     pub inventory: Observation,
     pub observed_at: Option<Instant>,
     pub paused_at: Option<Instant>,
@@ -120,6 +129,7 @@ pub struct Report {
     /// Upper bound from pause, halt, or process containment evidence.
     pub last_execution_by: Option<Instant>,
     pub stop_completed: Option<Instant>,
+    pub emergency_stop: Option<EmergencyStopResult>,
     pub condition: Option<Condition>,
 }
 
@@ -142,6 +152,7 @@ pub enum Outcome {
     StartRefused,
     ClockUncertain,
     DurableStateUnavailable,
+    DriverTimedOut,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -158,7 +169,7 @@ pub enum Command {
     Pause(Uuid),
     Resume(Uuid),
     ForceStop(Uuid),
-    /// Clock failure prevents timestamping any result; no completion follows.
+    /// An independent stop attempt. The executor records proof without inventing timestamps.
     EmergencyStop(Option<Uuid>),
 }
 
@@ -178,11 +189,13 @@ pub struct Decision {
     pub outcome: Option<Outcome>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Recovery<'a> {
-    Provision,
-    Restored(&'a Record),
-    Unavailable,
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub target: Target,
+    pub boot: Uuid,
+    pub timing: Timing,
+    pub protected: bool,
+    pub has_other_node: bool,
 }
 
 pub struct Machine {
@@ -206,26 +219,27 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn new(
-        target: Target,
-        origin: ClockOrigin,
-        timing: Timing,
-        protected: bool,
-        has_other_node: bool,
-        now: Instant,
-        recovery: Recovery<'_>,
-    ) -> Self {
+    pub fn recover(config: Config, now: Instant, record: Option<&Record>) -> Self {
+        let Config {
+            target,
+            boot,
+            timing,
+            protected,
+            has_other_node,
+        } = config;
         let managed = protected && has_other_node;
-        let (durable, blocked) = match recovery {
-            Recovery::Provision => (None, false),
-            Recovery::Restored(record) if record.target == target => {
-                (Some(*record), record.request.origin == origin)
-            }
-            _ => (None, managed),
+        let durable = record.copied().filter(|record| record.target == target);
+        let counter = durable.and_then(|record| record.process_counter.checked_add(1));
+        let blocked = managed;
+        let origin = ClockOrigin {
+            boot,
+            supervisor: counter.unwrap_or(0),
         };
-        let prior_run = durable.map(|record| record.last_report).filter(|report| {
-            report.origin.boot == origin.boot && report.inventory.state != VmState::Stopped
-        });
+        let prior_run = durable
+            .and_then(|record| record.last_report)
+            .filter(|report| {
+                report.origin.boot == origin.boot && report.inventory.state != VmState::Stopped
+            });
         Self {
             target,
             origin,
@@ -249,6 +263,7 @@ impl Machine {
                 authority: None,
                 armed: prior_run.and_then(|report| report.armed),
                 armed_epoch: prior_run.and_then(|report| report.armed_epoch),
+                armed_generation: prior_run.and_then(|report| report.armed_generation),
                 inventory: Observation::new(
                     VmState::Unknown,
                     prior_run.and_then(|report| report.inventory.generation),
@@ -258,8 +273,31 @@ impl Machine {
                 stop_initiated_at: None,
                 last_execution_by: None,
                 stop_completed: None,
+                emergency_stop: None,
                 condition: blocked.then_some(Condition::DurableStateUnavailable),
             },
+        }
+    }
+
+    pub fn startup_record(&self) -> Option<Record> {
+        let mut record = self.durable?;
+        if self.origin.supervisor == 0
+            || !self.managed
+            || record.process_counter >= self.origin.supervisor
+        {
+            return None;
+        }
+        record.process_counter = self.origin.supervisor;
+        record.outstanding = None;
+        Some(record)
+    }
+
+    /// Acknowledge only after the startup record has been durably saved.
+    pub fn startup_committed(&mut self) {
+        if let Some(record) = self.startup_record() {
+            self.durable = Some(record);
+            self.blocked = false;
+            self.report.condition = None;
         }
     }
 
@@ -291,12 +329,15 @@ impl Machine {
 
     pub(crate) fn report_to_persist(&self) -> Option<Record> {
         let mut record = self.durable?;
-        let mut previous = record.last_report;
-        previous.observed_at = self.report.observed_at;
-        if self.blocked || previous == self.report {
+        let same = record.last_report.is_some_and(|mut previous| {
+            previous.observed_at = self.report.observed_at;
+            previous == self.report
+        });
+        if self.blocked || (same && record.outstanding == self.outstanding) {
             return None;
         }
-        record.last_report = self.report;
+        record.last_report = Some(self.report);
+        record.outstanding = self.outstanding;
         Some(record)
     }
 
@@ -305,7 +346,7 @@ impl Machine {
     }
 
     /// Register before transmitting. A newer request supersedes the earlier one.
-    pub fn record_request(&mut self, now: Instant) -> Result<Request, Outcome> {
+    pub fn prepare_request(&mut self, now: Instant) -> Result<Record, Outcome> {
         if !self.managed {
             return Err(Outcome::Unmanaged);
         }
@@ -329,8 +370,17 @@ impl Machine {
             challenge: self.next_challenge,
             sent: now,
         };
+        let mut record = self.durable.ok_or(Outcome::DurableStateUnavailable)?;
+        record.outstanding = Some(request);
+        Ok(record)
+    }
+
+    /// Expose the challenge only after its record has been committed.
+    pub fn request_committed(&mut self, record: Record) -> Request {
+        let request = record.outstanding.expect("prepared request");
         self.outstanding = Some(request);
-        Ok(request)
+        self.durable = Some(record);
+        request
     }
 
     pub fn step(&mut self, now: Instant, event: Event<'_>) -> Decision {
@@ -406,6 +456,7 @@ impl Machine {
                 let prior_expired = self.expired(now);
                 self.report.armed = Some(deadline);
                 self.report.armed_epoch = Some(epoch);
+                self.report.armed_generation = Some(generation);
                 if prior_expired || self.expired(now) {
                     return self.fence(None);
                 }
@@ -535,10 +586,12 @@ impl Machine {
             required_revocation: required,
             applied_revocation: applied.max(same_epoch.map_or(0, |old| old.applied_revocation)),
             caught_up: applied >= required,
-            request: grant.request,
+            process_counter: self.origin.supervisor,
+            outstanding: None,
+            request: Some(grant.request),
             duration_ns: grant.duration_ns,
             deadline,
-            last_report: self.report,
+            last_report: Some(self.report),
         };
         self.staged = Some(record);
         self.issue(Command::Persist)
@@ -651,7 +704,10 @@ impl Machine {
         if deadline.due <= self.now || self.expired(self.now) || self.sleeping || self.blocked {
             return self.fence(None);
         }
-        if self.report.armed.is_some_and(|old| old.due == deadline.due) {
+        if self.report.armed.is_some_and(|old| old.due == deadline.due)
+            && self.report.armed_generation == Some(generation)
+            && self.report.armed_epoch == self.report.placement.map(|p| p.epoch)
+        {
             return if resume_after_arm {
                 self.issue(Command::Resume(generation))
             } else {
@@ -753,12 +809,49 @@ impl Machine {
         }
     }
 
-    pub(crate) fn persistence_failed(&mut self) -> Decision {
+    pub fn persistence_failed(&mut self) -> Decision {
         self.blocked = true;
         self.staged = None;
         let mut decision = self.fence(Some(Condition::DurableStateUnavailable));
         decision.outcome = Some(Outcome::DurableStateUnavailable);
         decision
+    }
+
+    pub(crate) fn driver_timed_out(&mut self) -> Decision {
+        self.blocked = true;
+        self.pending = None;
+        self.staged = None;
+        self.invalidate();
+        self.report.inventory.state = VmState::Unknown;
+        self.report.condition = Some(Condition::StopUnconfirmed);
+        Decision {
+            command: Some(Command::EmergencyStop(self.report.inventory.generation)),
+            outcome: Some(Outcome::DriverTimedOut),
+        }
+    }
+
+    pub(crate) fn emergency_result(
+        &mut self,
+        generation: Option<Uuid>,
+        result: EmergencyStopResult,
+        clock_valid: bool,
+    ) {
+        self.report.emergency_stop = Some(result);
+        self.report.inventory.generation = generation;
+        if result == EmergencyStopResult::Driver(StopOutcome::Stopped) {
+            self.report.inventory.state = VmState::Stopped;
+            if clock_valid {
+                self.report.condition = Some(Condition::DriverOperationFailed);
+            }
+            self.report.armed = None;
+            self.report.armed_epoch = None;
+            self.report.armed_generation = None;
+        } else {
+            self.report.inventory.state = VmState::Unknown;
+            if clock_valid {
+                self.report.condition = Some(Condition::StopUnconfirmed);
+            }
+        }
     }
 
     pub(crate) fn lose_clock(&mut self) -> Decision {
@@ -823,6 +916,7 @@ impl Machine {
         self.report.stop_completed = Some(self.now);
         self.report.armed = None;
         self.report.armed_epoch = None;
+        self.report.armed_generation = None;
         if deadline_missed || stop_late {
             self.report.condition = Some(Condition::StopBoundUnproven);
         }

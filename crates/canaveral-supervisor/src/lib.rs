@@ -6,10 +6,10 @@ mod state;
 mod timing;
 
 pub use driver::{Dispatch, DriverBinding};
-pub use record::{FileStore, Record, RecordError, Store};
+pub use record::{FileStore, FirstPlacement, Record, RecordError, Store};
 pub use state::{
-    Admission, AppliedPlacement, ClockOrigin, Command, Completion, Condition, Decision, Event,
-    Grant, Machine, Outcome, Placement, Recovery, Report, Request, Target, UnsupportedAuthority,
-    VerifiedEnvelope,
+    Admission, AppliedPlacement, ClockOrigin, Command, Completion, Condition, Config, Decision,
+    EmergencyStopResult, Event, Grant, Machine, Outcome, Placement, Report, Request, Target,
+    UnsupportedAuthority, VerifiedEnvelope,
 };
 pub use timing::{Deadline, Instant, InvalidTiming, Timing, TimingLimits};

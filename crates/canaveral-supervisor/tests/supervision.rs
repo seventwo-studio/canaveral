@@ -475,7 +475,10 @@ fn durable_request_precedes_arming_and_survives_write_then_crash() {
     assert!(crash.is_err());
     let saved = store.record.unwrap();
     assert_eq!(saved.deadline.unwrap().due, Instant(10 * SECOND));
-    assert_eq!(saved.last_report.armed.unwrap().due, Instant(SECOND));
+    assert_eq!(
+        saved.last_report.unwrap().armed.unwrap().due,
+        Instant(SECOND)
+    );
     vm.advance(SECOND + PAD);
     assert_eq!(vm.physical().state, VmState::Stopped);
     store.crash_on_request = None;
@@ -513,6 +516,9 @@ fn record_roundtrip_detects_torn_older_and_corrupt_state() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("authority");
     let mut file_store = FileStore::new(path.clone());
+    assert!(file_store.save(&record).is_err());
+    file_store.provision(first_placement(TARGET)).unwrap();
+    assert!(file_store.provision(first_placement(TARGET)).is_err());
     file_store.save(&record).unwrap();
     assert_eq!(file_store.load().unwrap(), record);
 
@@ -675,7 +681,7 @@ fn authenticated_grant_does_not_replace_applied_placement_evidence() {
         Some(Outcome::StartRefused)
     );
     assert_eq!(vm.physical().state, VmState::Stopped);
-    assert_eq!(store.record, None);
+    assert_eq!(store.record.unwrap().request, None);
 }
 
 #[test]
@@ -718,7 +724,12 @@ fn failed_durable_write_and_unreadable_clock_force_fencing() {
         );
         let stopped = supervisor.dispatch(Event::Tick);
         assert_eq!(stopped.outcome, Some(Outcome::ClockUncertain));
-        assert_eq!(stopped.report.inventory.state, VmState::Unknown);
+        assert_eq!(
+            stopped.report.emergency_stop,
+            Some(EmergencyStopResult::Driver(
+                canaveral_vm::StopOutcome::Stopped
+            ))
+        );
         assert_eq!(stopped.report.stop_completed, None);
         assert_eq!(vm.physical().state, VmState::Stopped);
     }
@@ -739,10 +750,8 @@ fn failed_durable_write_and_unreadable_clock_force_fencing() {
     );
 
     let vm = TestVm::new();
-    let mut store = MemoryStore {
-        fail: true,
-        ..MemoryStore::default()
-    };
+    let mut store = MemoryStore::default();
+    let fail = store.fail_next.clone();
     let mut supervisor = binding(
         &vm,
         &mut store,
@@ -751,11 +760,11 @@ fn failed_durable_write_and_unreadable_clock_force_fencing() {
         true,
         Recovery::Provision,
     );
-    supervisor.dispatch(Event::Tick);
-    let grant = mint(&mut supervisor, PLACEMENT, 8 * SECOND);
+    launch(&mut supervisor, 8 * SECOND);
+    fail.store(true, Relaxed);
     assert_eq!(
-        supervisor.dispatch(Event::Authority(&grant)).outcome,
-        Some(Outcome::DurableStateUnavailable)
+        supervisor.record_request(),
+        Err(Outcome::DurableStateUnavailable)
     );
     assert_eq!(
         supervisor.dispatch(Event::Start).outcome,
@@ -840,3 +849,261 @@ fn placement_change_fences_the_old_run_before_new_admission() {
 
 #[path = "supervision/sequences.rs"]
 mod sequences;
+
+fn first_placement(target: Target) -> FirstPlacement {
+    FirstPlacement::from_verified_new_placement(AppliedPlacement {
+        target,
+        placement: PLACEMENT,
+    })
+}
+
+#[test]
+fn crash_between_send_and_reply_rotates_the_durable_process_counter() {
+    let vm = TestVm::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = FileStore::new(dir.path().join("authority"));
+    store.provision(first_placement(TARGET)).unwrap();
+    let timeout = std::time::Duration::from_secs(2);
+    let same_boot = origin(8, 0).boot;
+    let sent = {
+        let mut supervisor = open(&vm, &mut store, same_boot, limits(), true, true, timeout);
+        supervisor.record_request().unwrap()
+    };
+    let written = store.load().unwrap();
+    assert_eq!(written.outstanding, Some(sent));
+    assert_eq!(written.process_counter, 1);
+    let fresh = {
+        let mut supervisor = open(&vm, &mut store, same_boot, limits(), true, true, timeout);
+        let fresh = supervisor.record_request().unwrap();
+        assert_eq!((fresh.challenge, fresh.sent), (sent.challenge, sent.sent));
+        assert_eq!(fresh.origin.supervisor, 2);
+        let old = envelope(sent, PLACEMENT, SECOND, 4, 4, true);
+        assert_eq!(
+            supervisor.dispatch(Event::Authority(&old)).outcome,
+            Some(Outcome::ForeignOrigin)
+        );
+        assert_eq!(
+            supervisor.dispatch(Event::Start).outcome,
+            Some(Outcome::StartRefused)
+        );
+        fresh
+    };
+    assert_eq!(store.load().unwrap().outstanding, Some(fresh));
+}
+
+#[test]
+fn file_recovery_fences_on_every_load_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let mut store = FileStore::new(path.clone());
+    store.provision(first_placement(TARGET)).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut older = bytes.clone();
+    older[4] = 1;
+    let mut corrupt = bytes.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut foreign = store.load().unwrap();
+    foreign.target.host = origin(99, 0).boot;
+    let foreign = foreign.encode().unwrap();
+    let timeout = std::time::Duration::from_secs(2);
+    for contents in [
+        Some(older.as_slice()),
+        Some(corrupt.as_slice()),
+        Some(&bytes[..20]),
+        Some(foreign.as_slice()),
+        None,
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(&path, contents).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let vm = TestVm::new();
+        // Simulate recovery of a previously running workload.
+        vm.memory.start(&vm.handle).unwrap();
+        let mut supervisor = open(
+            &vm,
+            &mut store,
+            origin(8, 0).boot,
+            limits(),
+            true,
+            true,
+            timeout,
+        );
+        assert_eq!(vm.physical().state, VmState::Stopped);
+        assert_eq!(
+            supervisor.record_request(),
+            Err(Outcome::DurableStateUnavailable)
+        );
+        assert_eq!(
+            supervisor.dispatch(Event::Start).outcome,
+            Some(Outcome::StartRefused)
+        );
+    }
+    assert!(matches!(store.provision(first_placement(TARGET)),
+        Err(RecordError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
+    assert!(!path.exists());
+}
+
+#[test]
+fn blocked_driver_times_out_while_the_other_instance_stops() {
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+
+    let first = TestVm::new();
+    let other_id = origin(95, 0).boot;
+    let other = TestVm::with_memory(first.memory.clone(), other_id);
+    let first_store = MemoryStore {
+        record: Some(initial_record(TARGET, PLACEMENT)),
+        ..MemoryStore::default()
+    };
+    let other_target = Target {
+        workload: other_id,
+        ..TARGET
+    };
+    let mut other_store = MemoryStore {
+        record: Some(initial_record(other_target, PLACEMENT)),
+        ..MemoryStore::default()
+    };
+    let timeout = Duration::from_millis(300);
+    let boot = origin(8, 0).boot;
+    let (entered, call_started) = mpsc::channel();
+    let (release, stay_blocked) = mpsc::channel();
+    let (begin, continue_first) = mpsc::channel();
+    let (reported, first_result) = mpsc::channel();
+    let (retry, retry_first) = mpsc::channel();
+
+    let mut independent = open(
+        &other,
+        &mut other_store,
+        boot,
+        limits(),
+        true,
+        true,
+        timeout,
+    );
+    let request = independent.record_request().unwrap();
+    let grant = VerifiedEnvelope::from_verified(
+        Grant {
+            target: other_target,
+            placement: PLACEMENT,
+            request,
+            duration_ns: SECOND,
+        },
+        AppliedPlacement {
+            target: other_target,
+            placement: PLACEMENT,
+        },
+        Admission {
+            target: other_target,
+            placement: PLACEMENT,
+            admitted: true,
+            applied_revocation: 4,
+            required_revocation: 4,
+        },
+    );
+    independent.dispatch(Event::Authority(&grant));
+    assert_eq!(
+        independent.dispatch(Event::Start).report.inventory.state,
+        VmState::Running
+    );
+    let first_vm = first.clone();
+    let runner = DriverBinding::spawn(
+        Arc::new(first.clone()),
+        first_store,
+        first.handle.clone(),
+        Config {
+            target: TARGET,
+            boot,
+            timing: Timing::new(limits()).unwrap(),
+            protected: true,
+            has_other_node: true,
+        },
+        timeout,
+        move |mut blocked| {
+            launch(&mut blocked, 8 * SECOND);
+            continue_first.recv().unwrap();
+            first_vm.helper_gone.store(true, Relaxed);
+            *first_vm.block_observe.lock().unwrap() = Some((entered, stay_blocked));
+            reported.send(blocked.dispatch(Event::Tick)).unwrap();
+            assert_eq!(blocked.record_request(), Err(Outcome::DriverTimedOut));
+            retry_first.recv().unwrap();
+            first_vm.helper_gone.store(false, Relaxed);
+            blocked.dispatch(Event::Tick).report
+        },
+    )
+    .unwrap();
+
+    begin.send(()).unwrap();
+    call_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    // The first worker is still waiting on the channel. The second stops
+    // through its own binding before the simulated watchdog fires.
+    other.advance(SECOND);
+    assert_eq!(
+        independent.dispatch(Event::Tick).report.inventory.state,
+        VmState::Stopped
+    );
+    let result = first_result.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(result.outcome, Some(Outcome::DriverTimedOut));
+    assert_eq!(result.report.inventory.state, VmState::Unknown);
+    assert_eq!(
+        result.report.emergency_stop,
+        Some(EmergencyStopResult::Driver(
+            canaveral_vm::StopOutcome::ExitedUnverified
+        ))
+    );
+    assert_eq!(first.physical().state, VmState::Running);
+    release.send(()).unwrap();
+    retry.send(()).unwrap();
+    let confirmed = runner.join().unwrap().unwrap();
+    assert_eq!(
+        confirmed.emergency_stop,
+        Some(EmergencyStopResult::Driver(
+            canaveral_vm::StopOutcome::Stopped
+        ))
+    );
+    assert_eq!(first.physical().state, VmState::Stopped);
+}
+
+#[test]
+fn equal_due_reuses_only_the_current_run_and_epoch() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut supervisor = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Provision,
+    );
+    launch(&mut supervisor, 8 * SECOND);
+    let run = vm.physical().generation;
+    vm.advance(SECOND);
+    let equal = mint(&mut supervisor, PLACEMENT, 7 * SECOND);
+    vm.memory.inject(
+        Operation::ArmDeadline,
+        Injection::Before,
+        DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure),
+    );
+    let reused = supervisor.dispatch(Event::Authority(&equal)).report;
+    assert_eq!(reused.armed_generation, run);
+    assert_eq!(reused.armed_epoch, Some(PLACEMENT.epoch));
+    assert_eq!(reused.inventory.state, VmState::Running);
+
+    let next = Placement {
+        epoch: PLACEMENT.epoch + 1,
+        ..PLACEMENT
+    };
+    let replaces = mint(&mut supervisor, next, 7 * SECOND);
+    supervisor.dispatch(Event::Authority(&replaces));
+    let fresh = mint(&mut supervisor, next, 7 * SECOND);
+    supervisor.dispatch(Event::Authority(&fresh));
+    // The injected error is still pending. A new run cannot reuse the old arm.
+    assert_eq!(
+        supervisor.dispatch(Event::Start).report.inventory.state,
+        VmState::Stopped
+    );
+}

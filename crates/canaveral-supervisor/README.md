@@ -9,10 +9,12 @@ supervisor contract in `models/lease/refinement.md`.
 
 ## Authority and execution
 
-`Machine::record_request` stamps a challenge with the suspend-inclusive host
-clock and remembers it before the control client transmits it. The origin binds
-the boot clock to a unique supervisor process. Each new challenge supersedes the
-one outstanding for that workload. A reply must echo the entire challenge.
+`DriverBinding::record_request` stamps a challenge with the suspend-inclusive
+host clock, then durably writes it before returning it to the sender. A slow
+write can only make the send stamp earlier than network transmission. The
+origin combines the boot clock with a counter incremented and durably saved
+before the binding calls the driver or accepts events. Each new challenge
+supersedes the one outstanding for that workload. A reply must echo the entire challenge.
 After a restart the supervisor starts with no outstanding challenge or usable
 authority. An exact replay of the most recent usable envelope returns its
 original deadline without persisting an extension, arming again, or starting
@@ -58,10 +60,10 @@ A planned sleep must wait for pause or stop proof. Pause invalidates the usable
 grant and its challenges. Wake requires a new challenge, current placement and
 admission, revocation catch-up, and time remaining before resume. An unannounced
 wake forces stop. The native platform has to inhibit vCPU execution before
-userspace wakes, including for unexpected sleep. (L) bounds wake detection
+userspace wakes, including for unexpected sleep. `L` bounds wake detection
 and independent stop initiation, and bounds pause confirmation from the
 supervisor's request in the fixture. A native unannounced-suspend pause bound is
-still unmeasured. Being able to stop within (L) after wake cannot establish
+still unmeasured. Being able to stop within `L` after wake cannot establish
 that no instruction executed in the intervening interval.
 
 ## Timing and durable ordering
@@ -77,14 +79,15 @@ lost time cannot supervise a protected workload.
 
 | Trial parameter | Units and role |
 | --- | --- |
-| (a, b) | Lower and upper clock rates relative to real time. The host configuration uses (b) as integer parts per million at or above 1,000,000. |
-| (E) | Cumulative forward error over a hold, in controller-clock nanoseconds. |
-| (L) | Maximum real nanoseconds from due instant to independent stop initiation, including wake and timer dispatch. The host reports the initiation bound using `ceil(b * L)` with (b) expressed as a ratio. |
-| (S) | Maximum host-clock nanoseconds from initiation to physical power-off. The binding requires the driver's declared stop bound to fit this budget. |
+| `a, b` | Lower and upper clock rates relative to real time. The host configuration uses `b` as integer parts per million at or above 1,000,000. |
+| `E` | Cumulative forward error over a hold, in controller-clock nanoseconds. |
+| `L` | Maximum real nanoseconds from due instant to independent stop initiation, including wake and timer dispatch. The host reports the initiation bound using `ceil(b * L)` with `b` expressed as a ratio. |
+| `S` | Maximum host-clock nanoseconds from initiation to physical power-off. The binding requires the driver's declared stop bound to fit this budget. |
 
-The completion bound adds (S) to the initiation bound. Bounds on evidence
-round up. Timer admission rounds toward earlier stop. Charge the native
-timer and clock resolution and any bounded elapsed time lost across sleep.
+The completion bound adds `S` to the initiation bound. Bounds on evidence
+round up. Timer admission rounds toward earlier stop. This rounding assumes
+timer dispatch latency is included in `L`. Charge the native timer and clock
+resolution and any bounded elapsed time lost across sleep.
 The architecture's 90-second ordinary lease plus 15-second margin gives the
 default controller hold. Those figures and the fixture timings are
 illustrative until native trials establish the bounds. Deployments must
@@ -93,16 +96,21 @@ controller reservation and proposal formulas are inputs to that calibration
 and remain on the controller side.
 
 Before an arm or extension, the binding must successfully commit the record.
-Version 1 has a bounded JSON payload and a SHA-256 checksum in a versioned
+Version 2 has a bounded JSON payload and a SHA-256 checksum in a versioned
 header. The local store writes a private temporary file, syncs it, atomically
 renames it over the record, and syncs the containing directory. The directory
 must be trusted, owner-only, and have one writer. The record carries placement
-and admission watermarks, send origin and duration, candidate deadline, and
-last report. A successful write followed by a crash may leave only the older
-timer armed. Recovery uses the record as a floor and collects inventory before
-taking any new authority. Missing, torn, corrupt or incompatible state for an
-existing instance blocks new execution. Only trusted initial provisioning of a
-new instance may choose `Recovery::Provision`.
+and admission watermarks, the process counter, outstanding challenge, original
+send time and accepted grant, candidate deadline, and last report. A successful
+write followed by a crash may leave only the older timer armed. `DriverBinding::recover`
+uses the record as a floor and collects inventory before taking any new
+authority. All load failures, including a missing record, fence the workload.
+Only the placement path can initialize a record through `FileStore::provision`
+with a `FirstPlacement` marker asserting verified first placement. Provisioning
+durably claims a separate one-shot receipt before creating the authority file.
+Both writes refuse replacement. A missing authority file with a receipt requires
+operator-level reconciliation of the previous authority and an advanced floor,
+including if the process crashed during initial provisioning.
 
 Reports carry the identities, latest authority and armed deadline separately,
 including the armed epoch. They include inventory and its sample time, pause
@@ -113,18 +121,30 @@ initiation. A failed operation or a missing halt proof is a named condition. A s
 completion beyond the bound leaves the physical timing unproven.
 `ExitedUnverified` is mapped to possible execution. If stop or observation is
 unconfirmed, the binding leaves the workload ineligible and retries with a
-fresh observation on the next tick. An unresolved report requires the service
+fresh observation on the next tick. Clock failure and driver timeouts record the
+separate escalation result, including unverified exit or an unanswered attempt.
+When clock evidence is unavailable, the report carries proof without a
+completion timestamp. An unresolved report requires the service
 manager or operator to escalate outside this library.
 
 ## Process and native admission
 
 Run the binding in a small supervised process separate from the daemon. The
 daemon may hand it verified input and request a protected start. Only the
-supervisor holds protected run mutation handles, owns the durable record,
-samples the boot clock, handles sleep and wake, and schedules ticks at the
-earliest armed deadline. Use a dedicated privileged boundary or service
-identity and prevent daemon or hypervisor auto-start. Daemon crash leaves this
-process, its durable floor, and the independently armed timer in place.
+supervisor may hold mutation handles for a protected instance. It owns the
+durable record, samples the boot clock, handles sleep and wake, and schedules
+ticks at the earliest armed deadline. Use `DriverBinding::spawn` to give
+each instance a separate runner thread and keep its stop independent of
+another binding's call. A lock inside a shared driver can still time out
+multiple instances, so the platform watchdog remains necessary. Each
+synchronous driver call has a bounded wait. Expiry of that wait disables further admission on the binding
+and starts a separate escalation attempt. Rust cannot cancel a blocked driver
+call. The service must quiesce or contain lingering workers before replacing
+the binding, and the driver must reject late mutations to stopped or
+superseded generations. Include scheduling, driver calls and worker timeouts
+when qualifying the `L` and `S` budgets. Use a dedicated privileged boundary
+or service identity and prevent daemon or hypervisor auto-start. Daemon crash
+leaves this process, its durable floor, and the independently armed timer in place.
 Supervisor crash requires a service-level interlock that inhibits an existing
 VM before any replacement supervisor takes requests. The replacement forces
 stop on surviving execution and takes fresh authority only after proof. The
@@ -134,15 +154,17 @@ unresponsive.
 
 | Driver | Execution gate | Native work required |
 | --- | --- | --- |
+| Protected mutation handles | Restrict them to the supervisor process. | A second holder can call ordinary `Driver::start` on a prepared instance before supervised start, and can call `arm_deadline` with a later instant in the same epoch. The driver needs durable supervised configuration and caller-bound renewal authority to reject those bypasses. |
 | Linux QEMU | The supervisor owns the paused start, arm and resume sequence. The QEMU watchdog uses a boot-time timer and the VM must run outside any auto-restart unit. | Qualify the generation-bound stop and timer checks at arm and resume, supervise helper and VM containment, and provide pre-wake and supervisor-loss interlocks. A userspace timerfd can react only after an unannounced wake. Test dedicated identity and common-cgroup freeze behavior. |
 | Apple Virtualization | The supervisor configures a supervised, unstarted VM, arms it and then resumes it through the helper. Sleep notifications leave it paused until checked. A successor must never resume on attach alone. | A dead helper does not prove its separate VM service stopped. Qualify an independently runnable timer and physical power-off path even if the helper's main actor blocks. Lost helper and cross-instance contention can leave driver calls uncertain. |
 
 The library and hosted fixtures supply the host state machine and driver
 binding. A service entry point, IPC, independent interlocks, and the native
-timing and physical-containment trials are integration work. The portable
-unannounced-wake fixture supplies a pre-wake interlock and the watchdog
-fixture can run to the full completion bound without supervisor progress.
-They do not qualify either native driver.
+timing and physical-containment trials are integration work. Hosted histories
+use a script-derived authority ledger and check each physical generation and its execution horizon with simulated interlocks. A separate mode
+removes both interlocks and the fixture watchdog and audits the supervisor's
+execution and stop commands. A real blocked call test runs two bindings against
+the same in-memory driver. Native timing and containment require hardware trials.
 
 Promise carrying, membership activation, recovery and maintenance grants
 return `NotSupportedYet` without changing the deadline while the model

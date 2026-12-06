@@ -1,6 +1,7 @@
 use canaveral_supervisor::*;
 use canaveral_vm::{testing::MemoryDriver, *};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -20,20 +21,29 @@ pub const PLACEMENT: Placement = Placement {
     generation: 2,
 };
 
+type Block = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+#[derive(Clone)]
 pub struct TestVm {
     pub memory: MemoryDriver,
     pub handle: InstanceHandle,
     /// Helper is gone while the framework's VM service keeps running.
-    pub helper_gone: AtomicBool,
+    pub helper_gone: Arc<AtomicBool>,
     /// Model a main actor stuck in a driver whose timer shares the actor.
-    pub timer_blocked: AtomicBool,
-    pub observe_busy: AtomicBool,
-    pub pause_delay: AtomicU64,
+    pub timer_blocked: Arc<AtomicBool>,
+    pub observe_busy: Arc<AtomicBool>,
+    pub pause_delay: Arc<AtomicU64>,
+    pub clock_loss: Arc<AtomicU64>,
+    pub watchdog_pad: Arc<AtomicU64>,
+    pub block_observe: Arc<Mutex<Option<Block>>>,
 }
 
 impl TestVm {
     pub fn new() -> Self {
-        let memory = MemoryDriver::new(INSTALLATION);
+        Self::with_memory(MemoryDriver::new(INSTALLATION), TARGET.workload)
+    }
+
+    pub fn with_memory(memory: MemoryDriver, workload: Uuid) -> Self {
         let spec = VmSpec {
             architecture: Architecture::Aarch64,
             vcpus: 1,
@@ -47,14 +57,17 @@ impl TestVm {
             serial_log: false,
             agent_channel: false,
         };
-        let handle = memory.prepare(TARGET.workload, &spec).unwrap().instance;
+        let handle = memory.prepare(workload, &spec).unwrap().instance;
         Self {
             memory,
             handle,
-            helper_gone: false.into(),
-            timer_blocked: false.into(),
-            observe_busy: false.into(),
-            pause_delay: 0.into(),
+            helper_gone: Arc::new(false.into()),
+            timer_blocked: Arc::new(false.into()),
+            observe_busy: Arc::new(false.into()),
+            pause_delay: Arc::new(0.into()),
+            clock_loss: Arc::new(0.into()),
+            watchdog_pad: Arc::new(PAD.into()),
+            block_observe: Arc::default(),
         }
     }
 
@@ -108,7 +121,12 @@ impl Driver for TestVm {
         self.memory.start_paused(instance)
     }
     fn continuous_now(&self) -> canaveral_vm::Result<ContinuousInstant> {
-        self.memory.continuous_now()
+        self.memory.continuous_now().map(|now| {
+            ContinuousInstant::from_elapsed(
+                now.elapsed()
+                    .saturating_sub(Duration::from_nanos(self.clock_loss.load(Relaxed))),
+            )
+        })
     }
     fn arm_deadline(
         &self,
@@ -121,7 +139,7 @@ impl Driver for TestVm {
         let delay = if self.timer_blocked.load(Relaxed) {
             1000 * SECOND
         } else {
-            PAD
+            self.watchdog_pad.load(Relaxed)
         };
         self.memory.arm_deadline(
             run,
@@ -143,6 +161,11 @@ impl Driver for TestVm {
         self.memory.force_stop(run)
     }
     fn observe(&self, instance: &InstanceHandle) -> canaveral_vm::Result<Observation> {
+        let blocked = self.block_observe.lock().unwrap().take();
+        if let Some((entered, release)) = blocked {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         if self.observe_busy.swap(false, Relaxed) {
             return Err(DriverError::OutcomeUnknown(
                 ErrorCode::InstanceLockUnavailable,
@@ -173,17 +196,21 @@ pub struct MemoryStore {
     pub record: Option<Record>,
     pub crash_on_request: Option<Request>,
     pub fail: bool,
+    pub fail_next: Arc<AtomicBool>,
 }
 
 impl Store for MemoryStore {
+    fn load(&self) -> std::result::Result<Record, RecordError> {
+        self.record.ok_or(RecordError::Malformed)
+    }
+
     fn save(&mut self, record: &Record) -> std::result::Result<(), RecordError> {
-        if self.fail {
+        if self.fail || self.fail_next.swap(false, Relaxed) {
             return Err(RecordError::Malformed);
         }
         self.record = Some(*record);
-        assert_ne!(
-            self.crash_on_request,
-            Some(record.request),
+        assert!(
+            self.crash_on_request.is_none() || self.crash_on_request != record.request,
             "power cut after store commit"
         );
         Ok(())
@@ -204,8 +231,19 @@ pub fn limits() -> TimingLimits {
 pub fn origin(boot: u128, supervisor: u128) -> ClockOrigin {
     ClockOrigin {
         boot: Uuid::from_u128(boot),
-        supervisor: Uuid::from_u128(supervisor),
+        supervisor: supervisor.try_into().unwrap(),
     }
+}
+
+pub enum Recovery<'a> {
+    Provision,
+    Restored(&'a Record),
+    Unavailable,
+}
+
+pub fn initial_record(target: Target, placement: Placement) -> Record {
+    FirstPlacement::from_verified_new_placement(AppliedPlacement { target, placement })
+        .initial_record()
 }
 
 pub fn binding<'a>(
@@ -216,16 +254,49 @@ pub fn binding<'a>(
     has_other_node: bool,
     recovery: Recovery<'_>,
 ) -> DriverBinding<'a, TestVm, MemoryStore> {
-    let machine = Machine::new(
-        TARGET,
-        clock,
-        Timing::new(limits()).unwrap(),
+    store.record = match recovery {
+        Recovery::Provision => Some(initial_record(TARGET, PLACEMENT)),
+        Recovery::Restored(record) => Some(*record),
+        Recovery::Unavailable => None,
+    };
+    open(
+        vm,
+        store,
+        clock.boot,
+        limits(),
         protected,
         has_other_node,
-        vm.now(),
-        recovery,
-    );
-    DriverBinding::new(vm, store, &vm.handle, machine).unwrap()
+        Duration::from_secs(2),
+    )
+}
+
+pub fn open<'a, T: Store>(
+    vm: &TestVm,
+    store: &'a mut T,
+    boot: Uuid,
+    timing: TimingLimits,
+    protected: bool,
+    has_other_node: bool,
+    timeout: Duration,
+) -> DriverBinding<'a, TestVm, T> {
+    let target = Target {
+        workload: vm.handle.id,
+        ..TARGET
+    };
+    DriverBinding::recover(
+        Arc::new(vm.clone()),
+        store,
+        vm.handle.clone(),
+        Config {
+            target,
+            boot,
+            timing: Timing::new(timing).unwrap(),
+            protected,
+            has_other_node,
+        },
+        timeout,
+    )
+    .unwrap()
 }
 
 pub fn envelope(
