@@ -160,6 +160,7 @@ struct TestGate {
     refuse_votes: AtomicBool,
     refuse_appends: AtomicBool,
     refuse_membership_appends: AtomicBool,
+    defer_commit_after: StateLock<Option<u64>>,
     saw_command: AtomicBool,
     renewal_instant: StateLock<Option<RenewalInstant>>,
     refuse_renewal_signing: AtomicBool,
@@ -253,11 +254,22 @@ impl ConsensusGate for TestGate {
         {
             return GateDecision::Refuse;
         }
-        if let GateRequest::Append { entries, .. } = request {
+        if let GateRequest::Append {
+            entries,
+            committed_index,
+            ..
+        } = request
+        {
             if entries.iter().any(|entry| entry.command.is_some()) {
                 self.saw_command.store(true, Ordering::Release);
             }
             if self.refuse_appends.load(Ordering::Acquire)
+                || self
+                    .defer_commit_after
+                    .lock()
+                    .unwrap()
+                    .zip(committed_index)
+                    .is_some_and(|(after, committed)| committed > after)
                 || (self.refuse_membership_appends.load(Ordering::Acquire)
                     && entries.iter().any(|entry| entry.voter_sets.is_some()))
             {
@@ -5342,6 +5354,19 @@ async fn membership_apply_refuses_a_final_step_with_an_unarchived_joint_checkpoi
         store.apply_membership(intent.operation_id, revision).await,
         Err(MembershipError::CheckpointRequired(_))
     ));
+    let joint = store.view().await.unwrap().committed.revision.unwrap();
+    group.applied(learner, joint.index).await;
+    // Allow replication of the final entry while withholding later commit
+    // notifications, as can happen when the leader fails apply first.
+    *group.gates[learner].defer_commit_after.lock().unwrap() = Some(joint.index);
+    group.gates[learner]
+        .postpone_campaign
+        .store(true, Ordering::Release);
+    let vote = store
+        .raft
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
     let local = group.identities[0];
     let (target, effect) = store
         .database
@@ -5364,7 +5389,7 @@ async fn membership_apply_refuses_a_final_step_with_an_unarchived_joint_checkpoi
         })
         .await
         .unwrap();
-    let result = tokio::time::timeout(
+    let error = tokio::time::timeout(
         TEST_TIMEOUT,
         store.raft.append_membership(
             target,
@@ -5373,19 +5398,71 @@ async fn membership_apply_refuses_a_final_step_with_an_unarchived_joint_checkpoi
         ),
     )
     .await
+    .unwrap()
+    .expect_err("raw final entry without archives applied");
+
+    let follower = group.node(learner);
+    let final_id = follower
+        .database
+        .run(|handle| crate::raft::durable_tail(&handle.connection))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        final_id,
+        crate::raft::LogId::new(vote.leader_id().to_committed(), joint.index + 1)
+    );
+    let corrupt_apply =
+        openraft::errors::Fatal::StorageError(openraft::StorageError::from_io_error(
+            openraft::ErrorSubject::Apply(final_id),
+            openraft::ErrorVerb::Write,
+            crate::raft::io_error(StoreError::Corrupt),
+        ));
+    assert_eq!(error.fatal(), Some(&corrupt_apply));
+    let follower_commit = follower
+        .raft
+        .with_raft_state(|state| state.local_committed().map(|id| id.index))
+        .await
+        .unwrap();
+    assert_eq!(follower_commit, Some(joint.index));
+    assert_eq!(
+        follower.health().await.unwrap().last_applied,
+        Some(joint.index)
+    );
+
+    // The leader proved commitment by attempting apply. Drive that commit
+    // notification explicitly, since its fatal error can stop replication
+    // before the follower learns about the commit.
+    let reply = tokio::time::timeout(
+        TEST_TIMEOUT,
+        follower.raft.append_entries(AppendEntriesRequest {
+            vote,
+            prev_log_id: Some(final_id),
+            entries: vec![],
+            leader_commit: Some(final_id),
+        }),
+    )
+    .await
     .unwrap();
-    assert!(result.is_err(), "raw final entry without archives applied");
-    for index in 0..2 {
-        group
-            .node(index)
-            .raft
-            .wait(Some(TEST_TIMEOUT))
-            .metrics(
-                |metrics| metrics.running_state.is_err(),
-                "unarchived final membership must stop apply",
-            )
-            .await
-            .unwrap();
+    match reply {
+        Ok(result) => assert_eq!(result, Ok(Some(final_id))),
+        Err(error) => assert_eq!(error.fatal(), Some(&corrupt_apply)),
+    }
+    let stopped = follower
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.running_state.is_err(),
+            "unarchived final membership must stop apply",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.running_state, Err(corrupt_apply));
+    for replica in [store, follower] {
+        assert_eq!(
+            replica.health().await.unwrap().last_applied,
+            Some(joint.index)
+        );
     }
     group.close().await;
 }
