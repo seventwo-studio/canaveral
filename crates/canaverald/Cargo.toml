@@ -13,6 +13,8 @@ installer = []
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
+canaveral-capability = { path = "../canaveral-capability" }
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-store = { path = "../canaveral-store" }
 clap = { version = "4", features = ["derive", "env"] }

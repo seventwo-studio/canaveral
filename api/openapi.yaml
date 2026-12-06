@@ -5,8 +5,8 @@ info:
   description: |
     Canaveral's versioned phase 0 API. Requests and successful responses use JSON
     except for empty results and the WebSocket upgrade. Errors use RFC 9457
-    problem details. Use Operation-Id on every mutation and preserve it across
-    retries of the same intent. Browser cookie mutations require the configured
+    problem details. Use Operation-Id on control plane mutations and preserve it
+    across retries. Target mutations use their capability request number. Browser cookie mutations require the configured
     Origin. A foreign object and a missing object have the same problem body.
     Resource ETags are quoted versions. For lists, nextCursor resumes the same
     collection. watchCursor is the page's change checkpoint where applicable.
@@ -21,6 +21,160 @@ info:
 servers:
   - url: /api/v1
 paths:
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/key:
+    put:
+      operationId: issueLeaseKey
+      x-domain-binding: Mutation::IssueLeaseKey
+      summary: Claim the lease key once
+      description: Only the principal who submitted the admitted request can claim its key. A repeat never includes secret material.
+      x-authorization:
+        - action: use_ephemeral
+          actors: [project_owner, member, project_key]
+          scope: project
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+        - projectKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      responses:
+        "201":
+          description: The key is returned once and must be kept private.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedLeaseKey'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities:
+    get:
+      operationId: getCapabilities
+      x-domain-binding: QueryKind::LeaseTarget
+      summary: Discover a lease's target capabilities
+      description: The returned channel identifies the host's session and must accompany every operation.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Agent contract version, supported operations and limits.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TargetCapabilities'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capabilities/{capabilityOperation}:
+    put:
+      operationId: invokeCapability
+      x-domain-binding: CapabilityHop::invoke
+      summary: Invoke a target operation
+      description: |
+        Use the capability contract's typed arguments and ordered mutation number. A retry uses
+        the original channel and mutation. Use the capability WebSocket for files.upload,
+        files.download, commands.inspect, terminal.attach, terminal.reconnect and terminal.write.
+        Directory creation uses files.write as its path and files.mkdir as its request operation.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - in: path
+          name: capabilityOperation
+          required: true
+          schema:
+            type: string
+            enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CapabilityCall'}
+      responses:
+        "200":
+          description: The contract-specific JSON result.
+          content:
+            application/json:
+              schema: {}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "422": {$ref: '#/components/responses/Problem422'}
+        "426": {$ref: '#/components/responses/Problem426'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "502": {$ref: '#/components/responses/Problem502'}
+        "503": {$ref: '#/components/responses/Problem503'}
+        "504": {$ref: '#/components/responses/Problem504'}
+  /organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/leases/{leaseId}/capability-stream:
+    get:
+      operationId: streamCapabilities
+      x-domain-binding: CapabilityHop::invoke
+      summary: Exchange capability requests and results over WebSocket
+      description: |
+        Negotiate canaveral.capability.v1. Send one CapabilityCall JSON text frame at a time
+        and wait for its CapabilityFrame response before sending another. Use the transfer or
+        output cursor from the last acknowledged result when reconnecting on the same channel.
+      x-authorization:
+        - action: invoke_capability
+          actors: [lease_key]
+          scope: project
+      security:
+        - leaseKey: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: requestId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {in: path, name: leaseId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      x-websocket-request: {$ref: '#/components/schemas/CapabilityCall'}
+      x-websocket-response: {$ref: '#/components/schemas/CapabilityFrame'}
+      responses:
+        "101":
+          description: WebSocket upgrade accepted.
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "426": {$ref: '#/components/responses/Problem426'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
   /organisations/{organisationId}/projects/{projectId}/ephemeral-requests:
     get:
       operationId: listEphemeral
@@ -2458,6 +2612,11 @@ components:
       in: header
       name: Authorization
       description: Use ProjectKey followed by one space and the cnv_key_ token.
+    leaseKey:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: Use LeaseKey followed by one space and the cnv_lease_ token.
   parameters:
     nodeId:
       name: nodeId
@@ -2538,7 +2697,7 @@ components:
                   status:
                     const: 400
                   code:
-                    enum: [invalid_request]
+                    enum: [invalid_request, invalid_path]
     Problem401:
       description: Authentication required or credentials invalid
       content:
@@ -2562,7 +2721,7 @@ components:
                   status:
                     const: 403
                   code:
-                    enum: [forbidden, origin_rejected, certificate_change_forbidden]
+                    enum: [forbidden, origin_rejected, certificate_change_forbidden, permission_denied]
     Problem404:
       description: Resource not found
       content:
@@ -2610,7 +2769,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
+                    enum: [ephemeral_intent_conflict, ephemeral_transition, ephemeral_quota, ephemeral_policy_denied, ephemeral_unsatisfiable, ephemeral_admission_changed, operation_conflict, already_exists, first_owner_setup_complete, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active, lease_key_already_issued, conflict, cancelled]
     Problem410:
       description: Cursor expired
       content:
@@ -2622,7 +2781,7 @@ components:
                   status:
                     const: 410
                   code:
-                    enum: [cursor_expired]
+                    enum: [cursor_expired, capability_lease_ended]
     Problem412:
       description: Resource version changed
       content:
@@ -2660,16 +2819,21 @@ components:
                   code:
                     enum: [unsupported_media_type]
     Problem422:
-      description: Invalid node budget. The field pointer identifies the offending budget.
+      description: Invalid node budget or target capability refusal.
       content:
         application/problem+json:
           schema:
             allOf:
               - {$ref: '#/components/schemas/Problem'}
-              - required: [field]
-                properties:
+              - properties:
                   status: {const: 422}
-                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
+                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve, capability_unsupported, limit_exceeded, integrity_mismatch]}
+                anyOf:
+                  - required: [field]
+                    properties:
+                      code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
+                  - properties:
+                      code: {enum: [capability_unsupported, limit_exceeded, integrity_mismatch]}
     Problem426:
       description: WebSocket upgrade required
       content:
@@ -2705,7 +2869,7 @@ components:
                   status:
                     const: 429
                   code:
-                    enum: [receipt_quota_exceeded, rate_limited]
+                    enum: [receipt_quota_exceeded, rate_limited, capability_busy]
       headers:
         Retry-After:
           schema:
@@ -2736,8 +2900,106 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable, ephemeral_clock_unavailable]
+                    enum: [unavailable, ephemeral_clock_unavailable, capability_unavailable, capability_remote, capability_channel_lost]
+    Problem502:
+      description: Target capability I/O failed
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status: {const: 502}
+                  code: {enum: [io]}
+    Problem504:
+      description: Capability deadline exceeded
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - {$ref: '#/components/schemas/Problem'}
+              - properties:
+                  status: {const: 504}
+                  code: {enum: [deadline_exceeded]}
   schemas:
+    IssuedLeaseKey:
+      type: object
+      additionalProperties: false
+      required: [leaseKey]
+      properties:
+        leaseKey: {type: string, pattern: '^cnv_lease_[A-Za-z0-9_-]{43}$'}
+    CapabilityOperation:
+      type: string
+      enum: [files.list, files.stat, files.read, files.write, files.upload, files.download, files.delete, files.mkdir, terminal.open, terminal.attach, terminal.resize, terminal.write, terminal.reconnect, terminal.close, commands.run, commands.inspect, commands.cancel, display.open, display.frames, display.close, input.pointer, input.keys, input.text, input.gestures, accessibility.tree, accessibility.query, accessibility.act, apps.install, apps.launch, apps.terminate, apps.list, network.tunnel, network.forward, lifecycle.start, lifecycle.stop, lifecycle.restart, lifecycle.snapshot, lifecycle.restore]
+    CapabilityCall:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          type: object
+          additionalProperties: false
+          required: [version, operation, arguments]
+          properties:
+            version: {const: 1}
+            operation: {$ref: '#/components/schemas/CapabilityOperation'}
+            mutation: {type: integer, minimum: 1, maximum: 18446744073709551615}
+            arguments: {type: object, description: Operation-specific arguments from the capability contract.}
+    CapabilityFrame:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, value]
+          properties:
+            type: {const: result}
+            value: {}
+        - type: object
+          additionalProperties: false
+          required: [type, problem]
+          properties:
+            type: {const: problem}
+            problem: {$ref: '#/components/schemas/Problem'}
+    TargetCapabilities:
+      type: object
+      additionalProperties: false
+      required: [channel, advertisement]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        advertisement:
+          type: object
+          additionalProperties: false
+          required: [version, operations, limits]
+          properties:
+            version: {const: 1}
+            operations:
+              type: array
+              uniqueItems: true
+              items: {$ref: '#/components/schemas/CapabilityOperation'}
+            limits:
+              type: object
+              additionalProperties: false
+              properties:
+                list_entries: {type: integer, minimum: 0}
+                list_bytes: {type: integer, minimum: 0}
+                directory_scan_entries: {type: integer, minimum: 0}
+                file_bytes: {type: integer, minimum: 0}
+                transfer_bytes: {type: integer, minimum: 0}
+                chunk_bytes: {type: integer, minimum: 0}
+                concurrent_transfers: {type: integer, minimum: 0}
+                concurrent_commands: {type: integer, minimum: 0}
+                concurrent_terminals: {type: integer, minimum: 0}
+                process_output_bytes: {type: integer, minimum: 0}
+                terminal_replay_bytes: {type: integer, minimum: 0}
+                timeout_ms: {type: integer, minimum: 0}
+                idle_ms: {type: integer, minimum: 0}
+                absolute_ms: {type: integer, minimum: 0}
+                env_entries: {type: integer, minimum: 0}
+                env_bytes: {type: integer, minimum: 0}
+                stdin_bytes: {type: integer, minimum: 0}
+                reconnect_ms: {type: integer, minimum: 0}
+                receipts: {type: integer, minimum: 0}
+              required: [list_entries, list_bytes, directory_scan_entries, file_bytes, transfer_bytes, chunk_bytes, concurrent_transfers, concurrent_commands, concurrent_terminals, process_output_bytes, terminal_replay_bytes, timeout_ms, idle_ms, absolute_ms, env_entries, env_bytes, stdin_bytes, reconnect_ms, receipts]
     EphemeralKind:
       enum: [linux_sandbox, desktop, mobile_device, browser_session]
     EphemeralState:
@@ -3130,6 +3392,21 @@ components:
     ErrorCode:
       type: string
       enum:
+        - lease_key_already_issued
+        - capability_unsupported
+        - capability_unavailable
+        - capability_remote
+        - capability_busy
+        - capability_lease_ended
+        - capability_channel_lost
+        - invalid_path
+        - permission_denied
+        - conflict
+        - limit_exceeded
+        - integrity_mismatch
+        - cancelled
+        - deadline_exceeded
+        - io
         - invalid_request
         - unauthenticated
         - invalid_credentials

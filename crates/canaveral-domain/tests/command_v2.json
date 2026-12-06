@@ -1,5 +1,6 @@
 {
   "commands": [
+    {"version":"2","command":{"actor":{"kind":"project_key","verifier":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]},"at":100,"operation":{"id":"00000000-0000-0000-0000-000000000001","fingerprint":[235,249,245,252,82,24,99,57,68,143,218,44,234,23,55,251,217,57,143,136,1,22,209,132,192,92,239,72,142,99,142,203]},"ifMatch":1,"mutation":{"kind":"issue_lease_key","scope":{"project":{"organisationId":"00000000-0000-0000-0000-000000000001","projectId":"00000000-0000-0000-0000-000000000001"},"requestId":"00000000-0000-0000-0000-000000000001","leaseId":"00000000-0000-0000-0000-000000000001"},"verifier":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}}},
     {"version":"2","command":{"actor":{"kind":"internal"},"at":100,"operation":{"id":"00000000-0000-0000-0000-000000000001","fingerprint":[235,249,245,252,82,24,99,57,68,143,218,44,234,23,55,251,217,57,143,136,1,22,209,132,192,92,239,72,142,99,142,203]},"ifMatch":1,"mutation":{"kind":"advance_clock","expectedAt":100,"elapsedSeconds":1}}},
     {"version":"2","command":{"actor":{"kind":"internal"},"at":100,"operation":{"id":"00000000-0000-0000-0000-000000000001","fingerprint":[235,249,245,252,82,24,99,57,68,143,218,44,234,23,55,251,217,57,143,136,1,22,209,132,192,92,239,72,142,99,142,203]},"ifMatch":1,"mutation":{"kind":"initialise","installationId":"00000000-0000-0000-0000-000000000001","nodeId":"00000000-0000-0000-0000-000000000001","installationName":"fixture","nodeName":"fixture","inventory":{"platform":"linux","architecture":"aarch64","logicalCpus":2,"memoryBytes":4096,"reportedAt":100},"operatorSetup":{"id":"00000000-0000-0000-0000-000000000001","verifier":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],"expiresAt":1000}}}},
     {"version":"2","command":{"actor":{"kind":"internal"},"at":100,"operation":{"id":"00000000-0000-0000-0000-000000000001","fingerprint":[235,249,245,252,82,24,99,57,68,143,218,44,234,23,55,251,217,57,143,136,1,22,209,132,192,92,239,72,142,99,142,203]},"ifMatch":1,"mutation":{"kind":"refresh_operator_setup","setup":{"id":"00000000-0000-0000-0000-000000000001","verifier":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],"expiresAt":1000}}}},
@@ -143,6 +144,21 @@
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_policy_denied"}},
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_unsatisfiable"}},
     {"version":"1","outcome":{"kind":"rejected","value":"ephemeral_admission_changed"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"lease_key_already_issued"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_unsupported"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_unavailable"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_remote"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_busy"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_lease_ended"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"capability_channel_lost"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"invalid_path"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"permission_denied"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"conflict"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"limit_exceeded"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"integrity_mismatch"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"cancelled"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"deadline_exceeded"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"io"}},
     {"version":"1","outcome":{"kind":"rejected","value":"internal"}},
     {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}}
   ]
