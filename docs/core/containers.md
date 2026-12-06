@@ -13,9 +13,9 @@ authorization belongs to the caller.
 | Stop | Signal the owned tasks, allow a bounded grace period, then kill as needed. Confirm stop after every task is gone and its cgroup is empty or removed. |
 | Destroy | Remove owned records and active snapshots after confirmed stop. Keep the durable execution tombstone. |
 | Observe | Report member states, or a degraded replica when members disagree. A replica exit requires evidence from every member. Readiness is an independent sample. |
-| Record attested exclusion | Finish a pending destroy using a trusted supervisor or operator proof bound to the exact execution. Keep the evidence identity with the tombstone. |
+| Record attested exclusion | Finish a pending destroy after the engine confirms absence. If the socket is unreachable, verify the supervisor's signed stop proof for the exact pending destroy. Keep the evidence identity with the tombstone. |
 | Prune cached image | Journal an explicit prune of an owned digest after all journal and engine references are gone. |
-| Seal | Retire an acknowledged prefix of operation IDs. A prefix with unresolved dispatch refuses to seal. |
+| Seal | Retire an acknowledged prefix of operation IDs after the reconciler commits it independently. A prefix with unresolved dispatch refuses to seal. |
 
 The reconciler allocates IDs monotonically and replays the same ID with the
 same execution and payload after a lost response. Use a fresh observe ID for
@@ -25,12 +25,23 @@ withdraws traffic (D37). Restart policy consumes whole-replica process-exit
 evidence. Placement still needs confirmed exclusion before starting a
 replacement under a fresh permit.
 
-Persist the highest acknowledged sealed ID per execution and every destroyed
-execution in committed state. Supply that current snapshot as AuthorityFloors
-when opening the runtime and on every call. Read it independently of the
+Commit a root-wide operation prefix of at least N, then call
+`seal_operations_through(N)` with that committed prefix. Allocate operation
+IDs above the committed prefix even after restoring the runtime. Supply
+current `AuthorityFloors` at open and on every call, independently of the
 runtime filesystem. A caller that has lost committed authority keeps the
-workload fenced. A destroyed floor that conflicts with a local active record
-fails closed. The runtime keeps the highest floor it has received in memory.
+workload fenced. The runtime keeps the maximum root prefix and at most one
+operation watermark per current execution.
+
+Keep exact destroyed permits in committed state until a committed minimum
+generation or node incarnation for the slot excludes them. Permits at the
+current generation and incarnation require exact records. Compact them by
+advancing either floor after exclusion, then retain the slot's minimum for
+as long as an older request or runtime checkpoint can be restored. Each floor
+collection supplied to one runtime call is capped at 1,024 entries. Pass the
+records relevant to the executions the runtime can access, including the
+requested execution. A committed retirement that conflicts with a local
+active entry returns `DestroyFloorConflict` for that execution.
 At receipt capacity it reserves 64 durable refusal receipts. Exhausting that
 reserve produces admission backpressure before a request receives an outcome.
 
@@ -41,7 +52,7 @@ Ports are declarations with no host listener or publication.
 
 ## Ownership and recovery
 
-One exclusive owner holds the root's journal lock. Each CNVREPL3 journal
+One exclusive owner holds the root's journal lock. Each CNVREPL4 journal
 checkpoint carries a payload checksum. Its independent directory attribute pins
 the successor digest and the journal lock identity. Publication flushes the
 staged file and its directory entry, durably pins the successor, renames it and
@@ -58,16 +69,22 @@ and its founding execution. Container and active snapshot labels identify the
 full execution. Tasks inherit their owned container association and OCI
 ownership annotation. The network placeholder is an owned container label.
 
-The controller publishes the operation stamp on each container before task
+The controller publishes the start stamp on each container before task
 effects. If a replay finds every previously owned object still on the
-preceding stamp, it can re-dispatch the same operation. Observations issue no
-engine mutations. They can complete a pending stop when the right stamp and
+preceding stamp, it can re-dispatch the same operation. A terminal start
+preparation failure can resolve as `Failed` after removal of all staged
+tasks and restoration of the preceding stamp. Stop and destroy can supersede
+a held operation using its existing stamp and its durable predecessor.
+Observation issues no engine mutations. It can complete a pending stop when the right stamp and
 ownership are present, every task is gone and the matching cgroups are empty
 or removed. A pending destroy can finish automatically if the owned namespace
 still accounts for the execution and container, snapshot, task and cgroup
-absence is confirmed. Unaccounted-for effects stay held. An attestation requires
-verified exclusion and quiescence of any outstanding engine call. The root and
-socket are controlled by trusted local host processes.
+absence is confirmed. Unaccounted-for effects stay held. The attestation path
+refuses any visible container, snapshot, task or populated cgroup of the
+execution. For an unreachable socket, the supervisor signs the bytes from
+`exclusion_challenge` with its Ed25519 key only after confirming exclusion
+and quiescence of outstanding calls. Its verifying key is pinned at open.
+The root and socket are controlled by trusted local host processes.
 
 ## Native boundary
 
@@ -77,16 +94,23 @@ and engine must see the same host cgroup hierarchy. A separate supervisor
 verifies the installed containerd. The adapter verifies its API version and
 the pinned ctr, shim and runc binaries against the trusted receipt.
 
-The pinned client fetches metadata by digest. The adapter validates the
-selected manifest and checks declared layer sizes before unpack. An
+The pinned client fetches metadata and content by digest. The adapter checks
+declared sizes and streams the selected gzip or plain tar layers through an
+expanded-byte budget before unpack. The budget charges for filesystem entries
+and possible overlay hardlink copy-up. It rejects sparse, PAX, and extended
+headers that can override raw tar sizes. An
 installation puts containerd's entire root on a bounded local filesystem
-and the journal on a distinct filesystem. The cache's device capacity bounds
-unpacked data. The adapter checks free bytes and inode availability before and
+and the journal on a distinct filesystem. The adapter checks free bytes and inode availability before and
 during bounded fetch and unpack. Low space refuses admission or holds the
 in-progress effect. Cache pruning removes only owned image references with
 no active journal or engine references and requests synchronous engine cleanup.
 The runtime checks for journal headroom before effects. The installer must
-keep unrelated writers off the journal volume.
+keep unrelated writers off the journal volume. Use a containerd umask that
+lets the workload UID traverse generated snapshot directories, such as 022.
+Keep the enclosing host cache and socket directories private. Active replica
+snapshots carry a containerd GC root label from preparation until explicit
+owned removal. Restarting a create during an in-flight image prune returns a
+retryable refusal and leaves the operation ID available.
 
 The OCI root is mounted read-only. The process runs as UID and GID 65534,
 regardless of the image's configured user. There is no user namespace, so
@@ -98,8 +122,9 @@ The policy drops all capabilities, sets no-new-privileges and installs a
 fixed default-deny seccomp allowlist. Socket operations allow UNIX, IPv4 and
 IPv6. Socketpair permits UNIX. NETLINK, VSOCK, namespace changes, mounts,
 device creation and kernel administration are denied. The workload uses
-private PID, network, IPC, UTS, mount and cgroup namespaces. File descriptors,
-core dumps and per-UID process limits are explicit. The OOM score adjustment
+private PID, network, IPC, UTS, mount and cgroup namespaces. File descriptor
+and core dump limits are explicit. Process limits are enforced by cgroups.
+The OOM score adjustment
 favours killing workloads over standard-score host processes.
 
 The runtime applies aggregate CPU, memory, swap and PID limits under a

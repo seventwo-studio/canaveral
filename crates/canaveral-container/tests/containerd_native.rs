@@ -150,6 +150,7 @@ mod linux {
                 "proc/sched_debug",
                 "proc/timer_stats",
                 "proc/interrupts",
+                "proc/uptime",
                 "sys/firmware",
             ] {
                 if let Ok(masked) = std::fs::metadata(guest_root.join(path)) {
@@ -188,7 +189,11 @@ mod linux {
             println!("{CASE}: test");
             return;
         }
-        let root = PathBuf::from(env::var(FIXTURE).expect("CNV_CONTAINER_FIXTURE is required"));
+        let Some(root) = env::var_os(FIXTURE).filter(|path| !path.is_empty()) else {
+            eprintln!("native containerd fixture requires {FIXTURE}");
+            std::process::exit(2);
+        };
+        let root = PathBuf::from(root);
         if arguments != ["--privileged"] {
             let status = Command::new("sudo")
                 .args(["-n", "env"])
@@ -207,13 +212,15 @@ mod linux {
         };
         let id = |value| Id::try_from(Uuid::from_u128(value)).unwrap();
         let n = |value| NonZeroU64::new(value).unwrap();
-        let floors = AuthorityFloors::default();
+        let floors =
+            AuthorityFloors::new(None, BTreeMap::new(), Default::default(), BTreeMap::new());
         let cgroup = PathBuf::from(std::fs::read_to_string(root.join("cgroup")).unwrap().trim());
         let open = || {
             Containerd::open(
                 &root.join("journal"),
                 ContainerdConfig {
                     organisation: id(1),
+                    supervisor_key: None,
                     cgroups: CgroupBudget {
                         parent: cgroup.clone(),
                         limits: Limits {
@@ -276,14 +283,34 @@ mod linux {
                 .unwrap(),
             Outcome::Applied(Effect::Create)
         );
+        let ids = ctr(&root, &["containers", "list", "--quiet"]);
+        assert_eq!(ids.lines().count(), 2);
+        for id in ids.lines() {
+            let info = ctr(&root, &["snapshots", "info", id]);
+            let snapshot: serde_json::Value = serde_json::from_str(&info).unwrap();
+            assert_eq!(snapshot["Labels"]["containerd.io/gc.root"], "canaveral");
+        }
+        std::fs::write(root.join("fail-runc-create"), b"1\n").unwrap();
         assert_eq!(
             runtime.start(request(2, 1), &floors).unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        assert!(ctr(&root, &["tasks", "list", "--quiet"]).trim().is_empty());
+        drop(runtime);
+        let mut runtime = open();
+        assert_eq!(
+            runtime.start(request(2, 1), &floors).unwrap(),
+            Outcome::Failed(Effect::Start)
+        );
+        println!("native recovery: staged sibling removed after runc rejected create");
+        assert_eq!(
+            runtime.start(request(3, 1), &floors).unwrap(),
             Outcome::Applied(Effect::Start)
         );
         drop(runtime);
         let mut runtime = open();
         let Outcome::Observed(running) = runtime
-            .observe(request(3, 1), Readiness::Ready, &floors)
+            .observe(request(4, 1), Readiness::Ready, &floors)
             .unwrap()
         else {
             panic!("running observation refused")
@@ -298,16 +325,16 @@ mod linux {
         let cache = member("web").image;
         assert_eq!(
             runtime
-                .prune_cached_image(request(4, 1), cache.clone(), &floors)
+                .prune_cached_image(request(5, 1), cache.clone(), &floors)
                 .unwrap(),
             Outcome::Refused(Refusal::WrongPhase)
         );
         assert_eq!(
-            runtime.stop(request(5, 1), &floors).unwrap(),
+            runtime.stop(request(6, 1), &floors).unwrap(),
             Outcome::Applied(Effect::Stop)
         );
         let Outcome::Observed(stopped) = runtime
-            .observe(request(6, 1), Readiness::Unknown, &floors)
+            .observe(request(7, 1), Readiness::Unknown, &floors)
             .unwrap()
         else {
             panic!("stop evidence refused")
@@ -317,11 +344,11 @@ mod linux {
             "{stopped:?}"
         );
         assert_eq!(
-            runtime.destroy(request(7, 1), &floors).unwrap(),
+            runtime.destroy(request(8, 1), &floors).unwrap(),
             Outcome::Applied(Effect::Destroy)
         );
         let Outcome::Observed(destroyed) = runtime
-            .observe(request(8, 1), Readiness::Unknown, &floors)
+            .observe(request(9, 1), Readiness::Unknown, &floors)
             .unwrap()
         else {
             panic!("destroy evidence refused")
@@ -338,7 +365,7 @@ mod linux {
         assert_eq!(
             runtime
                 .create(
-                    request(9, 2),
+                    request(10, 2),
                     ReplicaSpec {
                         containers: vec![probe]
                     },
@@ -349,11 +376,11 @@ mod linux {
         );
         inject_probes(&root, 1);
         assert_eq!(
-            runtime.start(request(10, 2), &floors).unwrap(),
+            runtime.start(request(11, 2), &floors).unwrap(),
             Outcome::Applied(Effect::Start)
         );
         let deadline = Instant::now() + Duration::from_secs(30);
-        for operation in 11..1000 {
+        for operation in 12..1000 {
             let Outcome::Observed(probe) = runtime
                 .observe(request(operation, 2), Readiness::Unknown, &floors)
                 .unwrap()
@@ -371,6 +398,8 @@ mod linux {
                     "mknod",
                     "PID limit",
                     "tmpfs limit",
+                    "unprivileged socket(AF_NETLINK, NETLINK_ROUTE)",
+                    "/proc/uptime mask",
                 ] {
                     println!("native in-task denial confirmed: {name}");
                 }

@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
 #include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -65,7 +67,20 @@ static int tmpfs_limited(void) {
     return limited;
 }
 
-int main(void) {
+static int baseline(void) {
+    if (geteuid() == 0) return 20;
+    int netlink = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (netlink < 0) return 18;
+    close(netlink);
+    int uptime = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    char sample;
+    if (uptime < 0 || read(uptime, &sample, 1) != 1) return 19;
+    close(uptime);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--baseline") == 0) return baseline();
     if (!denied(unshare(CLONE_NEWNS))) return 10;
     if (!denied(mount("tmpfs", "/tmp", "tmpfs", 0, "size=4096"))) return 11;
     if (!denied(socket(AF_VSOCK, SOCK_STREAM, 0))) return 12;
@@ -82,5 +97,11 @@ int main(void) {
     if (!denied(mknod("/tmp/unwanted-device", S_IFCHR | 0600, 0))) return 15;
     if (!pids_limited()) return 16;
     if (!tmpfs_limited()) return 17;
+    if (!denied(socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_ROUTE))) return 18;
+    int uptime = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    if (uptime < 0) return 19;
+    char sample;
+    if (read(uptime, &sample, 1) != 0) return 19;
+    close(uptime);
     return 0;
 }

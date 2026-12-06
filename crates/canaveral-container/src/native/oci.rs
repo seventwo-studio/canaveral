@@ -6,6 +6,11 @@ pub(crate) const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-s
 pub(super) const OWNER: &str = "canaveral.execution";
 
 pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<Vec<u8>, Error> {
+    let architecture = match std::env::consts::ARCH {
+        "x86_64" => "SCMP_ARCH_X86_64",
+        "aarch64" => "SCMP_ARCH_AARCH64",
+        _ => return Err(Error::EngineUnavailable),
+    };
     let environment: Vec<_> = member
         .environment
         .iter()
@@ -151,8 +156,7 @@ pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<
             "noNewPrivileges": true, "oomScoreAdj": 1000,
             "rlimits": [
                 {"type":"RLIMIT_CORE","hard":0,"soft":0},
-                {"type":"RLIMIT_NOFILE","hard":1024,"soft":1024},
-                {"type":"RLIMIT_NPROC","hard":4096,"soft":4096}
+                {"type":"RLIMIT_NOFILE","hard":1024,"soft":1024}
             ],
             "capabilities": {"bounding":[],"effective":[],"inheritable":[],"permitted":[],"ambient":[]}
         },
@@ -172,10 +176,11 @@ pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<
                 "memory":{"limit":member.limits.memory_bytes,"swap":member.limits.memory_bytes},
                 "pids":{"limit":member.limits.processes}
             },
-            "maskedPaths":["/proc/acpi","/proc/kcore","/proc/keys","/proc/latency_stats","/proc/timer_list","/proc/scsi","/proc/sched_debug","/proc/timer_stats","/proc/interrupts","/sys/firmware"],
+            "maskedPaths":["/proc/acpi","/proc/kcore","/proc/keys","/proc/latency_stats","/proc/timer_list","/proc/scsi","/proc/sched_debug","/proc/timer_stats","/proc/interrupts","/proc/uptime","/sys/firmware"],
             "readonlyPaths":["/proc/asound","/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
             "seccomp": {
                 "defaultAction":"SCMP_ACT_ERRNO",
+                "architectures":[architecture],
                 "syscalls":[
                     {"names":syscalls,"action":"SCMP_ACT_ALLOW"},
                     {"names":["clone"],"action":"SCMP_ACT_ALLOW",
@@ -241,8 +246,11 @@ mod tests {
     #[test]
     fn oci_golden() {
         let actual = actual(&member());
-        let expected: Value =
+        let mut expected: Value =
             serde_json::from_str(include_str!("../../tests/fixtures/oci.json")).unwrap();
+        if cfg!(target_arch = "aarch64") {
+            expected["linux"]["seccomp"]["architectures"] = json!(["SCMP_ARCH_AARCH64"]);
+        }
         assert_eq!(actual, expected);
     }
 
@@ -261,11 +269,7 @@ mod tests {
                 .unwrap()
                 .values()
                 .all(|list| list.as_array().unwrap().is_empty()));
-            for (name, cap) in [
-                ("RLIMIT_CORE", 0),
-                ("RLIMIT_NOFILE", 1024),
-                ("RLIMIT_NPROC", 4096),
-            ] {
+            for (name, cap) in [("RLIMIT_CORE", 0), ("RLIMIT_NOFILE", 1024)] {
                 assert!(process["rlimits"]
                     .as_array()
                     .unwrap()
@@ -274,6 +278,7 @@ mod tests {
                         && entry["soft"] == cap
                         && entry["hard"] == cap));
             }
+            assert_eq!(process["rlimits"].as_array().unwrap().len(), 2);
             assert_eq!(value["root"]["readonly"], true);
             assert_eq!(value["linux"]["resources"]["pids"]["limit"], processes);
             assert_eq!(
@@ -285,6 +290,7 @@ mod tests {
                 "/proc/sched_debug",
                 "/proc/timer_stats",
                 "/proc/interrupts",
+                "/proc/uptime",
                 "/sys/firmware",
             ] {
                 assert!(value["linux"]["maskedPaths"]

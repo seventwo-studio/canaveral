@@ -61,6 +61,10 @@ impl Disk {
     pub(super) fn check_cache(&self, minimum: u64) -> Result<(), Error> {
         require_space(&self.cache, minimum)
     }
+
+    pub(super) fn cache_block_size(&self) -> Result<u64, Error> {
+        Ok(fs::fstatvfs(&self.cache)?.f_frsize)
+    }
 }
 
 fn require_space(file: &File, minimum: u64) -> Result<(), Error> {

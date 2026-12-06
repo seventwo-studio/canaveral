@@ -4,19 +4,19 @@ use disk::Disk;
 pub use disk::ImageDiskBudget;
 mod cgroup;
 use crate::oci;
+use crate::unpack::LayerBudget;
 pub use cgroup::CgroupBudget;
 use cgroup::Cgroups;
 mod rpc;
 mod wire;
 
-use crate::runtime::{Engine, EngineMember, Probe, Target};
+use crate::runtime::{Engine, EngineMember, ExclusionInventory, Probe, Target};
 use crate::{spec, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
 use prost::Message;
-use rustix::fs::{self, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,6 +29,7 @@ const OWNER: &str = oci::OWNER;
 const STAMP: &str = "canaveral.operation";
 const PHASE: &str = "canaveral.phase";
 const NETWORK: &str = "canaveral.network";
+const SNAPSHOT_GC_ROOT: &str = "containerd.io/gc.root";
 const SNAPSHOTTER: &str = "overlayfs";
 const RUNTIME: &str = "io.containerd.runc.v2";
 
@@ -80,6 +81,7 @@ impl VerifiedTool {
 
 pub struct ContainerdConfig {
     pub organisation: Id,
+    pub supervisor_key: Option<[u8; 32]>,
     pub cgroups: CgroupBudget,
     pub image_disk: ImageDiskBudget,
     pub socket: PathBuf,
@@ -116,6 +118,7 @@ impl Runtime {
             .build()?;
         let disk = Disk::open(&config.image_disk, path)?;
         let cgroups = Cgroups::open(&config.cgroups)?;
+        let config_key = config.supervisor_key;
         let native = Native {
             config,
             executor,
@@ -124,7 +127,14 @@ impl Runtime {
             uid,
         };
         native.executor.block_on(native.check_version())?;
-        Self::build(path, native.config.organisation, floors, Box::new(native))
+        native.cgroups.configure()?;
+        Self::build(
+            path,
+            native.config.organisation,
+            floors,
+            Box::new(native),
+            config_key,
+        )
     }
 }
 
@@ -148,6 +158,44 @@ fn verify_socket(path: &Path, uid: u32) -> Result<(), Error> {
 impl Engine for Native {
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error> {
         self.executor.block_on(self.inspect(target))
+    }
+
+    fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error> {
+        self.executor.block_on(async {
+            use std::io::ErrorKind;
+            use tokio::net::UnixStream;
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                UnixStream::connect(&self.config.socket),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err))
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                    ) =>
+                {
+                    return Ok(ExclusionInventory::Unreachable)
+                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => return Err(Error::EngineUnavailable),
+            }
+            let probe = self.inspect(target).await?;
+            if probe.states.len() == target.spec.containers.len()
+                && !probe.owned_artifacts
+                && probe
+                    .states
+                    .iter()
+                    .all(|state| matches!(state, EngineMember::Missing | EngineMember::Removed))
+                && self.cgroups.replica_empty(target.root, target.execution)?
+            {
+                Ok(ExclusionInventory::Absent)
+            } else {
+                Ok(ExclusionInventory::Present)
+            }
+        })
     }
 
     fn prune(
@@ -236,6 +284,24 @@ impl Engine for Native {
             }
         })
     }
+
+    fn converge(
+        &mut self,
+        target: &Target<'_>,
+        preceding: uuid::Uuid,
+        effect: Effect,
+    ) -> Result<(), Error> {
+        self.executor.block_on(async {
+            self.check_version().await?;
+            self.disk.check_journal()?;
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                self.contain(target, preceding, effect),
+            )
+            .await
+            .map_err(|_| Error::EngineUnavailable)?
+        })
+    }
 }
 
 fn required<T>(value: Option<T>) -> Result<T, Error> {
@@ -265,11 +331,10 @@ fn snapshot_key(id: &str) -> w::SnapshotKey {
 impl Native {
     fn socket(&self) -> Result<rpc::Socket<'_>, Error> {
         verify_socket(&self.config.socket, self.uid)?;
-        let hierarchy = self.cgroups.hierarchy.metadata()?;
         Ok(rpc::Socket {
             path: &self.config.socket,
             uid: self.uid,
-            hierarchy: (hierarchy.dev(), hierarchy.ino()),
+            cgroups: &self.cgroups,
         })
     }
 
@@ -350,24 +415,17 @@ impl Native {
             return Ok(false);
         }
         let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        let path = self.cgroups.oci_path(target.root, target.execution, id);
         Ok(membership
             .lines()
-            .any(|line| line.strip_prefix("0::/") == Some(id)))
+            .any(|line| line.strip_prefix("0::") == Some(&path)))
     }
 
     fn cgroup_empty(&self, target: &Target<'_>, id: &str) -> Result<bool, Error> {
         let Some(group) = self.cgroups.member(target.root, target.execution, id)? else {
             return Ok(true);
         };
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let events = File::from(fs::openat(group, "cgroup.events", flags, Mode::empty())?);
-        let mut data = String::new();
-        events.take(4096).read_to_string(&mut data)?;
-        match data.lines().find(|line| line.starts_with("populated ")) {
-            Some("populated 0") => Ok(true),
-            Some("populated 1") => Ok(false),
-            _ => Err(Error::EngineUnavailable),
-        }
+        cgroup::empty(&group)
     }
 
     fn owns_container(
@@ -430,6 +488,7 @@ impl Native {
             return Ok(Probe {
                 states: vec![Foreign; target.spec.containers.len()],
                 other: vec![org],
+                owned_artifacts: false,
             });
         }
         if namespace.is_none() {
@@ -446,6 +505,7 @@ impl Native {
             return Ok(Probe {
                 states,
                 other: Vec::new(),
+                owned_artifacts: false,
             });
         }
         let mut states = Vec::new();
@@ -483,7 +543,7 @@ impl Native {
                             None if self.cgroup_empty(target, &id)? => {
                                 match container.labels.get(PHASE).map(String::as_str) {
                                     Some("prepared") => Prepared,
-                                    Some("stopped" | "stopping") => Stopped,
+                                    Some("stopped") => Stopped,
                                     _ => Unknown,
                                 }
                             }
@@ -497,14 +557,32 @@ impl Native {
                     Foreign
                 }
                 (_, Some(snapshot)) if !Self::owns_snapshot(target, &id, &snapshot) => Foreign,
+                (None, Some(_))
+                    if self.task(&org, &id).await?.is_none()
+                        && self.cgroup_empty(target, &id)? =>
+                {
+                    Stopped
+                }
                 _ => Unknown,
             };
             states.push(state);
+        }
+        if states
+            .iter()
+            .all(|state| matches!(state, Removed | Stopped))
+            && !self.cgroups.replica_empty(target.root, target.execution)?
+        {
+            states.fill(Unknown);
         }
         let list = required(
             self.rpc::<w::Containers>(&org, w::CONTAINERS, "List", w::Empty {})
                 .await?,
         )?;
+        let wanted = labels(target);
+        let mut owned_artifacts = list
+            .containers
+            .iter()
+            .any(|container| has(&container.labels, &wanted));
         let mut other: Vec<_> = list
             .containers
             .into_iter()
@@ -528,14 +606,17 @@ impl Native {
         )?;
         // Committed layers belong to the immutable image cache. All active
         // snapshots and views are independently visible to the ownership gate.
-        other.extend(
-            snapshots
-                .into_iter()
-                .flat_map(|batch| batch.infos)
-                .filter(|snapshot| snapshot.kind != 3)
-                .map(|snapshot| snapshot.name),
-        );
-        Ok(Probe { states, other })
+        for snapshot in snapshots.into_iter().flat_map(|batch| batch.infos) {
+            owned_artifacts |= has(&snapshot.labels, &wanted);
+            if snapshot.kind != 3 {
+                other.push(snapshot.name);
+            }
+        }
+        Ok(Probe {
+            states,
+            other,
+            owned_artifacts,
+        })
     }
 
     async fn create(&self, target: &Target<'_>) -> Result<(), Error> {
@@ -549,10 +630,9 @@ impl Native {
             return Err(Error::EngineUnavailable);
         }
         if self.namespace(&org).await?.is_none() {
-            if Some(target.execution) != target.namespace_owner {
-                return Err(Error::EngineUnavailable);
-            }
+            let owner = target.namespace_owner.ok_or(Error::NoEffect)?;
             let mut ownership = labels(target);
+            ownership.insert(OWNER.into(), owner.owner());
             ownership.insert(
                 "canaveral.organisation".into(),
                 uuid::Uuid::from(target.execution.organisation).to_string(),
@@ -580,7 +660,17 @@ impl Native {
         let mut images = BTreeMap::new();
         for member in &target.spec.containers {
             if !images.contains_key(member.image.as_str()) {
-                let chain = self.pull(target.root, &org, &member.image).await?;
+                let chain = self
+                    .pull(target.root, &org, &member.image)
+                    .await
+                    .map_err(|error| {
+                        #[cfg(feature = "native-fixture")]
+                        if std::env::var_os("CNV_CONTAINER_FIXTURE").is_some() {
+                            eprintln!("image preparation failed: {error}");
+                        }
+                        let _ = error;
+                        Error::NoEffect
+                    })?;
                 images.insert(member.image.as_str(), chain);
             }
         }
@@ -589,11 +679,15 @@ impl Native {
             let chain = images
                 .get(member.image.as_str())
                 .ok_or(Error::EngineUnavailable)?;
+            // Garbage collection can run between snapshot Prepare and
+            // container Create. Destroy removes this owned GC root explicitly.
+            let mut active_labels = labels(target);
+            active_labels.insert(SNAPSHOT_GC_ROOT.into(), "canaveral".into());
             let create = w::Prepare {
                 snapshotter: SNAPSHOTTER.into(),
                 key: id.clone(),
                 parent: chain.clone(),
-                labels: labels(target),
+                labels: active_labels,
             };
             required(
                 self.rpc::<w::Mounts>(&org, w::SNAPSHOTS, "Prepare", create)
@@ -665,6 +759,11 @@ impl Native {
         image: &crate::ImageDigest,
     ) -> Result<String, Error> {
         self.config.ctr.verify()?;
+        let platform = match std::env::consts::ARCH {
+            "x86_64" => "linux/amd64",
+            "aarch64" => "linux/arm64",
+            _ => return Err(Error::NoEffect),
+        };
         let label = format!("{ROOT}={root}");
         if self.registered_image(org, image).await?.is_none() {
             self.ctr(
@@ -673,6 +772,8 @@ impl Native {
                     "content",
                     "fetch",
                     "--metadata-only",
+                    "--platform",
+                    platform,
                     "--label",
                     &label,
                     "--",
@@ -696,11 +797,49 @@ impl Native {
             let selected = self.ctr(org, &["content", "get", "--", &digest]).await?;
             metadata = image_document(&selected, &digest, self.disk.max_image_bytes)?;
         }
-        let ImageDocument::Size(declared) = metadata else {
+        let ImageDocument::Layers {
+            compressed_bytes,
+            layers,
+        } = metadata
+        else {
             return Err(Error::EngineUnavailable);
         };
         self.disk
-            .check_cache(declared.saturating_add(16 * 1024 * 1024))?;
+            .check_cache(compressed_bytes.saturating_add(16 * 1024 * 1024))?;
+        // Fetch by digest without unpack. Validate the same immutable bytes
+        // and reject oversized archives before overlayfs sees any layer.
+        self.ctr(
+            org,
+            &[
+                "content",
+                "fetch",
+                "--platform",
+                platform,
+                "--label",
+                &label,
+                "--",
+                image.as_str(),
+            ],
+        )
+        .await?;
+        let block_size = self.disk.cache_block_size()?;
+        let mut remaining = self.disk.max_image_bytes;
+        for layer in &layers {
+            let mut budget = LayerBudget::new(
+                layer,
+                remaining,
+                block_size,
+                self.disk.max_image_bytes - remaining,
+            );
+            self.ctr_transfer(org, &["content", "get", "--", &layer.digest], |data| {
+                budget.push(data)
+            })
+            .await?;
+            remaining = budget.finish()?;
+        }
+        let expanded = self.disk.max_image_bytes - remaining;
+        self.disk
+            .check_cache(expanded.saturating_add(16 * 1024 * 1024))?;
         let output = self
             .ctr(
                 org,
@@ -708,6 +847,8 @@ impl Native {
                     "images",
                     "pull",
                     "--local",
+                    "--platform",
+                    platform,
                     "--snapshotter",
                     SNAPSHOTTER,
                     "--sync-fs",
@@ -741,6 +882,24 @@ impl Native {
     }
 
     async fn ctr(&self, org: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
+        let mut output = Vec::new();
+        self.ctr_transfer(org, arguments, |data| {
+            if output.len() + data.len() > 2 * 1024 * 1024 {
+                return Err(Error::EngineUnavailable);
+            }
+            output.extend(data);
+            Ok(())
+        })
+        .await?;
+        Ok(output)
+    }
+
+    async fn ctr_transfer(
+        &self,
+        org: &str,
+        arguments: &[&str],
+        mut receive: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         verify_socket(&self.config.socket, self.uid)?;
         self.disk.check_cache(8 * 1024 * 1024)?;
         let mut command = tokio::process::Command::new(&self.config.ctr.path);
@@ -755,18 +914,20 @@ impl Native {
             .args(["--namespace", org, "--timeout", "90s"])
             .args(arguments);
         let mut child = command.spawn()?;
-        let mut reader = child
-            .stdout
-            .take()
-            .ok_or(Error::EngineUnavailable)?
-            .take(2 * 1024 * 1024);
+        let mut reader = child.stdout.take().ok_or(Error::EngineUnavailable)?;
         let transfer = async {
-            let mut output = Vec::new();
-            reader.read_to_end(&mut output).await?;
-            if reader.limit() == 0 || !child.wait().await?.success() {
+            let mut chunk = [0; 16 * 1024];
+            loop {
+                let count = reader.read(&mut chunk).await?;
+                if count == 0 {
+                    break;
+                }
+                receive(&chunk[..count])?;
+            }
+            if !child.wait().await?.success() {
                 return Err(Error::EngineUnavailable);
             }
-            Ok(output)
+            Ok(())
         };
         let monitor = async {
             let mut poll = tokio::time::interval(Duration::from_millis(100));
@@ -790,6 +951,79 @@ impl Native {
         prior: uuid::Uuid,
         effect: Effect,
     ) -> Result<(), Error> {
+        let containers = self
+            .preceding_containers(target, prior)
+            .await
+            .map_err(|_| Error::NoEffect)?;
+        if effect != Effect::Start {
+            return self.contain(target, prior, effect).await;
+        }
+        let org = target.execution.namespace();
+        self.config.runc.verify().map_err(|_| Error::NoEffect)?;
+        self.config.shim.verify().map_err(|_| Error::NoEffect)?;
+        self.cgroups.prepare(target.root, target.execution)?;
+        let mut containers = containers;
+        // Stamp every engine object that can dispatch a task before releasing
+        // any member. A crash or mixed stamp holds the entire replica.
+        for container in &mut containers {
+            self.mark(&org, target, container, "starting").await?;
+        }
+        for container in &containers {
+            match self.prepare_task(target, &org, &container.id).await {
+                Ok(()) => {}
+                Err(Error::EngineRejected) => {
+                    // The pinned shim returned a terminal create error. No
+                    // task has been released. Clean the staged tasks, verify
+                    // the execution is empty and restore the preceding stamp.
+                    self.abort_start(target, prior, &org, &mut containers)
+                        .await?;
+                    return Err(Error::NoEffect);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for container in &containers {
+            self.start_task(target, &org, &container.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn abort_start(
+        &self,
+        target: &Target<'_>,
+        prior: uuid::Uuid,
+        org: &str,
+        containers: &mut [w::Container],
+    ) -> Result<(), Error> {
+        for container in containers.iter() {
+            if self
+                .task(org, &container.id)
+                .await?
+                .is_some_and(|task| task.state == 2)
+            {
+                return Err(Error::EngineUnavailable);
+            }
+            self.stop_task(target, org, &container.id).await?;
+        }
+        if !self.cgroups.replica_empty(target.root, target.execution)? {
+            return Err(Error::EngineUnavailable);
+        }
+        self.cgroups.remove(target.root, target.execution)?;
+        let prepared = Target {
+            stamp: prior,
+            ..*target
+        };
+        for container in containers {
+            self.mark(org, &prepared, container, "prepared").await?;
+        }
+        Ok(())
+    }
+
+    async fn preceding_containers(
+        &self,
+        target: &Target<'_>,
+        prior: uuid::Uuid,
+    ) -> Result<Vec<w::Container>, Error> {
         let org = target.execution.namespace();
         let namespace = required(self.namespace(&org).await?)?;
         if !Self::owns_namespace(target, &namespace) {
@@ -808,59 +1042,85 @@ impl Native {
             }
             containers.push(container);
         }
-        let phase = match effect {
-            Effect::Start => "starting",
-            Effect::Stop => "stopping",
-            Effect::Destroy => "destroying",
-            Effect::Create => return Err(Error::EngineUnavailable),
-        };
-        // Stamp every engine object that can dispatch a task before releasing
-        // any member. A crash or mixed stamp holds the entire replica.
-        for container in &mut containers {
-            self.mark(&org, target, container, phase).await?;
+        Ok(containers)
+    }
+
+    async fn contain(
+        &self,
+        target: &Target<'_>,
+        preceding: uuid::Uuid,
+        effect: Effect,
+    ) -> Result<(), Error> {
+        let org = target.execution.namespace();
+        let namespace = self.namespace(&org).await?;
+        if namespace
+            .as_ref()
+            .is_some_and(|namespace| !Self::owns_namespace(target, namespace))
+        {
+            return Err(Error::EngineUnavailable);
         }
-        match effect {
-            Effect::Start => {
-                self.cgroups.prepare(target.root, target.execution)?;
-                self.config.runc.verify()?;
-                self.config.shim.verify()?;
-                for container in &containers {
-                    self.prepare_task(target, &org, &container.id).await?;
+        let stamps = [preceding.to_string(), target.stamp.to_string()];
+        let mut objects = Vec::new();
+        for member in &target.spec.containers {
+            let id = target.execution.object(&member.name);
+            let container = self.container(&org, &id).await?;
+            let snapshot = self.snapshot(&org, &id).await?;
+            if let Some(container) = &container {
+                if namespace.is_none()
+                    || !self.owns_container(target, member, &id, container)?
+                    || !container
+                        .labels
+                        .get(STAMP)
+                        .is_some_and(|stamp| stamps.contains(stamp))
+                {
+                    return Err(Error::EngineUnavailable);
                 }
-                for container in &containers {
-                    self.start_task(target, &org, &container.id).await?;
-                }
+            } else if self.task(&org, &id).await?.is_some() || !self.cgroup_empty(target, &id)? {
+                return Err(Error::EngineUnavailable);
             }
-            Effect::Stop => {
-                for container in &mut containers {
-                    self.stop_task(target, &org, &container.id).await?;
-                    self.mark(&org, target, container, "stopped").await?;
-                }
+            if snapshot.as_ref().is_some_and(|snapshot| {
+                namespace.is_none() || !Self::owns_snapshot(target, &id, snapshot)
+            }) {
+                return Err(Error::EngineUnavailable);
             }
-            Effect::Destroy => {
-                for container in &containers {
-                    let id = container.id.as_str();
-                    if self.task(&org, id).await?.is_some() || !self.cgroup_empty(target, id)? {
-                        return Err(Error::EngineUnavailable);
-                    }
-                    required(
-                        self.rpc::<w::Empty>(&org, w::CONTAINERS, "Delete", w::Name::from(id))
-                            .await?,
-                    )?;
-                    required(
-                        self.rpc::<w::Empty>(&org, w::SNAPSHOTS, "Remove", snapshot_key(id))
-                            .await?,
-                    )?;
-                    if self.container(&org, id).await?.is_some()
-                        || self.snapshot(&org, id).await?.is_some()
-                    {
-                        return Err(Error::EngineUnavailable);
-                    }
-                }
-                self.cgroups.remove(target.root, target.execution)?;
-            }
-            Effect::Create => unreachable!(),
+            objects.push((id, container, snapshot.is_some()));
         }
+
+        for (id, container, _) in &mut objects {
+            if let Some(container) = container {
+                self.mark(&org, target, container, "stopping").await?;
+                self.stop_task(target, &org, id).await?;
+                self.mark(&org, target, container, "stopped").await?;
+            }
+        }
+        if !self.cgroups.replica_empty(target.root, target.execution)? {
+            return Err(Error::EngineUnavailable);
+        }
+        if effect == Effect::Destroy {
+            for (id, container, snapshot) in &objects {
+                if container.is_some() {
+                    self.rpc::<w::Empty>(&org, w::CONTAINERS, "Delete", w::Name::from(id.as_str()))
+                        .await?;
+                }
+                if *snapshot {
+                    self.rpc::<w::Empty>(&org, w::SNAPSHOTS, "Remove", snapshot_key(id))
+                        .await?;
+                }
+            }
+        }
+        // Re-read every member after the last mutation, including members
+        // that had no container record at the start of recovery.
+        for (id, _, _) in &objects {
+            if self.task(&org, id).await?.is_some()
+                || !self.cgroup_empty(target, id)?
+                || (effect == Effect::Destroy
+                    && (self.container(&org, id).await?.is_some()
+                        || self.snapshot(&org, id).await?.is_some()))
+            {
+                return Err(Error::EngineUnavailable);
+            }
+        }
+        self.cgroups.remove(target.root, target.execution)?;
         Ok(())
     }
 
@@ -942,16 +1202,23 @@ impl Native {
     async fn stop_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
         if let Some(task) = self.task(org, id).await? {
             if task.state != 3 {
-                if task.state != 2 || !self.task_in_cgroup(target, id, task.pid)? {
+                if !matches!(task.state, 1 | 2) || !self.task_in_cgroup(target, id, task.pid)? {
                     return Err(Error::EngineUnavailable);
                 }
-                self.signal(org, id, 15, false).await?;
-                if !self.wait_stopped(org, id, Duration::from_secs(2)).await? {
+                let graceful = if task.state == 2 {
+                    self.signal(org, id, 15, false).await?;
+                    self.wait_stopped(org, id, Duration::from_secs(2)).await?
+                } else {
+                    false
+                };
+                if !graceful {
                     self.signal(org, id, 9, true).await?;
                     if !self.wait_stopped(org, id, Duration::from_secs(5)).await? {
                         return Err(Error::EngineUnavailable);
                     }
                 }
+            } else if task.exited_at.is_none() {
+                return Err(Error::EngineUnavailable);
             }
             required(
                 self.rpc::<w::Empty>(org, w::TASKS, "Delete", w::Name::from(id))

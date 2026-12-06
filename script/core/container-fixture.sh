@@ -22,6 +22,10 @@ cleanup_container_fixture() {
   if [[ -n "$engine" ]]; then
     # In failure cases only, clean tasks from this throwaway engine.
     if (( result != 0 )); then
+      # Collect the shim and runc logs before removing failed tasks.
+      sudo find "$fixture/state" -type f \( -name log.json -o -name log \) \
+        -print -exec tail -c 8192 -- {} \; >&2 || true
+      sudo tail -c 8192 -- "$fixture/runc.stderr" >&2 || true
       local task
       while IFS= read -r task; do
         [[ -n "$task" ]] || continue
@@ -64,9 +68,30 @@ printf '%s\n' '+cpu +memory +pids' | sudo tee /sys/fs/cgroup/cgroup.subtree_cont
 sudo mkdir -- "$cgroup"
 printf '%s\n' "$cgroup" | sudo tee "$fixture/cgroup" >/dev/null
 cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/isolation" crates/canaveral-container/tests/fixtures/isolation.c
+"$downloads/isolation" --baseline
 sudo install -m 0755 -- "$downloads/isolation" "$fixture/isolation"
 sudo tar -xzf "$downloads/containerd" --no-same-owner -C "$fixture"
-sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc"
+sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc.real"
+cat >"$downloads/diagnostic-runc" <<'RUNC'
+#!/usr/bin/env bash
+set -euo pipefail
+bin=${BASH_SOURCE[0]%/*}
+fault=$bin/../fail-runc-create
+for arg in "$@"; do
+  if [[ $arg == create && -f $fault ]]; then
+    read -r remaining < "$fault"
+    if (( remaining == 0 )); then
+      rm -- "$fault"
+      printf '%s\n' 'fixture rejected runc create before execution' | tee -a "$bin/../runc.stderr" >&2
+      exit 1
+    fi
+    printf '%d\n' "$((remaining - 1))" > "$fault"
+    break
+  fi
+done
+exec "$bin/runc.real" "$@" 2> >(tee -a "$bin/../runc.stderr" >&2)
+RUNC
+sudo install -m 0755 "$downloads/diagnostic-runc" "$fixture/bin/runc"
 for tool in ctr containerd-shim-runc-v2 runc; do
   sudo sha256sum "$fixture/bin/$tool" | cut -d ' ' -f1 | sudo tee "$fixture/$tool.sha256" >/dev/null
 done
@@ -80,10 +105,15 @@ disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime
 
 [grpc]
   address = "$socket"
+
+[debug]
+  level = "debug"
 CONFIG
+# Snapshot root directories need to be traversable by the OCI workload UID.
+# The fixture root and socket directory enforce the outer host boundary.
 # The unprivileged runner owns the diagnostic log, so it opens the redirect.
 # shellcheck disable=SC2024
-sudo -n bash -c 'umask 077; exec "$1/bin/containerd" --config "$1/config.toml"' bash "$fixture"   >"$downloads/engine.log" 2>&1 &
+sudo -n bash -c 'umask 022; export PATH="$1/bin:$PATH"; exec "$1/bin/containerd" --config "$1/config.toml"' bash "$fixture"   >"$downloads/engine.log" 2>&1 &
 engine=$!
 deadline=$((SECONDS + 30))
 until fixture_ctr version >/dev/null 2>&1; do

@@ -9,6 +9,8 @@ struct Descriptor {
     #[serde(default)]
     urls: Vec<String>,
     platform: Option<Platform>,
+    #[serde(rename = "mediaType")]
+    media_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -26,7 +28,16 @@ struct Document {
 
 pub(crate) enum ImageDocument {
     Manifest(String),
-    Size(u64),
+    Layers {
+        compressed_bytes: u64,
+        layers: Vec<Layer>,
+    },
+}
+
+pub(crate) struct Layer {
+    pub(crate) digest: String,
+    pub(crate) size: u64,
+    pub(crate) gzip: bool,
 }
 
 pub(super) fn image_document(
@@ -73,15 +84,32 @@ pub(super) fn image_document(
         }
         (None, Some(config), Some(layers)) if (1..=64).contains(&layers.len()) => {
             let mut size = checked(&config)?;
-            for layer in &layers {
+            let mut selected = Vec::new();
+            for layer in layers {
                 size = size
-                    .checked_add(checked(layer)?)
+                    .checked_add(checked(&layer)?)
                     .ok_or(Error::EngineUnavailable)?;
+                let gzip = match layer.media_type.as_deref() {
+                    Some("application/vnd.oci.image.layer.v1.tar") => false,
+                    Some(
+                        "application/vnd.oci.image.layer.v1.tar+gzip"
+                        | "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    ) => true,
+                    _ => return Err(Error::EngineUnavailable),
+                };
+                selected.push(Layer {
+                    digest: layer.digest,
+                    size: layer.size,
+                    gzip,
+                });
             }
             if size > max_bytes {
                 return Err(Error::EngineUnavailable);
             }
-            Ok(ImageDocument::Size(size))
+            Ok(ImageDocument::Layers {
+                compressed_bytes: size,
+                layers: selected,
+            })
         }
         _ => Err(Error::EngineUnavailable),
     }
@@ -95,14 +123,23 @@ mod tests {
     #[test]
     fn manifest_budget_checks_digest_size_and_external_layers() {
         let config = json!({"size": 20, "digest": format!("sha256:{}", "a".repeat(64))});
-        let layer = json!({"size": 80, "digest": format!("sha256:{}", "b".repeat(64))});
+        let layer = json!({"size": 80, "digest": format!("sha256:{}", "b".repeat(64)),
+            "mediaType":"application/vnd.oci.image.layer.v1.tar+gzip"});
         let payload = json!({"config":config, "layers":[layer]});
         let bytes = serde_json::to_vec(&payload).unwrap();
         let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
-        assert!(matches!(
-            image_document(&bytes, &digest, 100),
-            Ok(ImageDocument::Size(100))
-        ));
+        let Ok(ImageDocument::Layers {
+            compressed_bytes,
+            layers,
+        }) = image_document(&bytes, &digest, 100)
+        else {
+            panic!("expected checked layers")
+        };
+        assert_eq!(compressed_bytes, 100);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].digest, layer["digest"]);
+        assert_eq!(layers[0].size, 80);
+        assert!(layers[0].gzip);
         assert!(image_document(&bytes, &digest, 99).is_err());
         assert!(image_document(&bytes, "sha256:bad", 200).is_err());
         let mut external = payload;

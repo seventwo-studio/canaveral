@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use uuid::Uuid;
 
-const MAGIC: &[u8] = b"CNVREPL3";
+const MAGIC: &[u8] = b"CNVREPL4";
 pub(crate) const NAME: &str = ".replicas";
 const STAGING: &str = ".replicas-next";
 const ANCHOR: &str = "user.canaveral.replica-v2";

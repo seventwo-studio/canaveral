@@ -27,6 +27,13 @@ pub(crate) enum EngineMember {
 pub(crate) struct Probe {
     pub(crate) states: Vec<EngineMember>,
     pub(crate) other: Vec<String>,
+    pub(crate) owned_artifacts: bool,
+}
+
+pub(crate) enum ExclusionInventory {
+    Absent,
+    Present,
+    Unreachable,
 }
 
 pub(crate) struct Target<'a> {
@@ -39,6 +46,7 @@ pub(crate) struct Target<'a> {
 
 pub(crate) trait Engine: Send {
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
+    fn exclusion_inventory(&mut self, target: &Target<'_>) -> Result<ExclusionInventory, Error>;
     fn prune(
         &mut self,
         root: Uuid,
@@ -49,6 +57,12 @@ pub(crate) trait Engine: Send {
         &mut self,
         target: &Target<'_>,
         prior: Option<Uuid>,
+        effect: Effect,
+    ) -> Result<(), Error>;
+    fn converge(
+        &mut self,
+        target: &Target<'_>,
+        preceding: Uuid,
         effect: Effect,
     ) -> Result<(), Error>;
 }
@@ -67,6 +81,8 @@ struct Pending {
     operation: OperationId,
     effect: Effect,
     stamp: Uuid,
+    #[serde(default)]
+    converging: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,6 +95,12 @@ struct Entry {
     evidence: Vec<Lifecycle>,
     replica_evidence: Lifecycle,
     exclusion: Option<ExclusionProof>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+enum ExclusionProof {
+    Inventory,
+    Supervisor(Id),
 }
 
 impl Entry {
@@ -109,7 +131,7 @@ enum Operation {
     Create([u8; 32]),
     Mutate(Effect),
     Observe(Readiness),
-    Attest(ExclusionProof),
+    Attest(Option<[u8; 32]>),
     Prune(ImageDigest),
 }
 
@@ -123,6 +145,7 @@ struct Receipt {
 #[derive(Deserialize, Serialize)]
 struct State {
     organisation: Id,
+    namespace_owner: Option<Execution>,
     replicas: Vec<Entry>,
     receipts: BTreeMap<OperationId, Receipt>,
     floor: Option<OperationId>,
@@ -136,7 +159,9 @@ pub struct Runtime {
     journal: Journal,
     state: State,
     root: Uuid,
-    authority: AuthorityFloors,
+    committed_prefix: Option<OperationId>,
+    execution_floors: BTreeMap<Execution, OperationId>,
+    supervisor_key: Option<[u8; 32]>,
 }
 
 impl Runtime {
@@ -145,10 +170,12 @@ impl Runtime {
         organisation: Id,
         floors: &AuthorityFloors,
         engine: Box<dyn Engine>,
+        supervisor_key: Option<[u8; 32]>,
     ) -> Result<Self, Error> {
         let mut journal = Journal::open(path)?;
         let state = journal.load(State {
             organisation,
+            namespace_owner: None,
             replicas: Vec::new(),
             receipts: BTreeMap::new(),
             floor: None,
@@ -164,7 +191,9 @@ impl Runtime {
             journal,
             state,
             root,
-            authority: AuthorityFloors::default(),
+            committed_prefix: None,
+            execution_floors: BTreeMap::new(),
+            supervisor_key,
         };
         runtime.refresh_floors(floors)?;
         Ok(runtime)
@@ -172,10 +201,8 @@ impl Runtime {
 
     fn namespace_owner(&self, execution: Execution) -> Option<Execution> {
         self.state
-            .replicas
-            .iter()
-            .find(|entry| entry.execution.organisation == execution.organisation)
-            .map(|entry| entry.execution)
+            .namespace_owner
+            .filter(|owner| owner.organisation == execution.organisation)
     }
 
     fn find(&self, execution: Execution) -> Option<usize> {
@@ -185,30 +212,66 @@ impl Runtime {
             .position(|entry| entry.execution == execution)
     }
 
-    fn refresh_floors(&mut self, floors: &AuthorityFloors) -> Result<(), Error> {
-        for (&execution, &incoming) in &floors.sealed {
-            self.authority
-                .sealed
-                .entry(execution)
-                .and_modify(|previous| {
-                    *previous = (*previous).max(incoming);
-                })
-                .or_insert(incoming);
+    fn destroy_pending(&self, execution: Execution) -> Option<(usize, Pending, StopChallenge)> {
+        let index = self.find(execution)?;
+        let pending = self.state.replicas[index].pending?;
+        (pending.effect == Effect::Destroy).then_some((
+            index,
+            pending,
+            StopChallenge {
+                root: self.root,
+                execution,
+                stamp: pending.stamp,
+            },
+        ))
+    }
+
+    fn reject_destroyed(
+        &self,
+        execution: Execution,
+        floors: &AuthorityFloors,
+    ) -> Result<bool, Error> {
+        if !floors.retired(execution) {
+            return Ok(false);
         }
-        self.authority.destroyed.extend(&floors.destroyed);
-        if self.state.replicas.iter().any(|entry| {
-            entry.phase != Phase::Destroyed && self.authority.destroyed.contains(&entry.execution)
-        }) {
+        if self
+            .find(execution)
+            .is_some_and(|index| self.state.replicas[index].phase != Phase::Destroyed)
+        {
+            return Err(Error::DestroyFloorConflict(execution));
+        }
+        Ok(true)
+    }
+
+    fn refresh_floors(&mut self, floors: &AuthorityFloors) -> Result<(), Error> {
+        if floors.sealed.len() > MAX_REPLICAS
+            || floors.destroyed.len() > MAX_REPLICAS
+            || floors.slot_floors.len() > MAX_REPLICAS
+        {
             return Err(Error::AuthorityFloor);
+        }
+        self.committed_prefix = self.committed_prefix.max(floors.sealed_through);
+        for entry in &self.state.replicas {
+            if entry.phase == Phase::Destroyed {
+                self.execution_floors.remove(&entry.execution);
+            } else if let Some(&incoming) = floors.sealed.get(&entry.execution) {
+                let floor = self
+                    .execution_floors
+                    .entry(entry.execution)
+                    .or_insert(incoming);
+                *floor = (*floor).max(incoming);
+            }
         }
         Ok(())
     }
 
     fn sealed(&self, execution: Execution, operation: OperationId) -> bool {
-        self.state.floor.is_some_and(|floor| operation <= floor)
+        self.state
+            .floor
+            .max(self.committed_prefix)
+            .is_some_and(|floor| operation <= floor)
             || self
-                .authority
-                .sealed
+                .execution_floors
                 .get(&execution)
                 .is_some_and(|floor| operation <= *floor)
     }
@@ -221,11 +284,16 @@ impl Runtime {
     ) -> Result<Option<Outcome>, Error> {
         self.journal.healthy()?;
         self.refresh_floors(floors)?;
-        if self.sealed(request.execution, request.operation) {
-            return Ok(Some(Outcome::Refused(Refusal::OperationSealed)));
-        }
-        if self.authority.destroyed.contains(&request.execution) {
+        if self.reject_destroyed(request.execution, floors)? {
             return Ok(Some(Outcome::Refused(Refusal::StaleExecution)));
+        }
+        if self.sealed(request.execution, request.operation)
+            || floors
+                .sealed
+                .get(&request.execution)
+                .is_some_and(|floor| request.operation <= *floor)
+        {
+            return Ok(Some(Outcome::Refused(Refusal::OperationSealed)));
         }
         if let Some(receipt) = self.state.receipts.get(&request.operation) {
             return Ok(Some(
@@ -275,11 +343,13 @@ impl Runtime {
         request: Request,
         operation: Operation,
         effect: Effect,
+        converging: bool,
     ) -> Result<Outcome, Error> {
         let pending = Pending {
             operation: request.operation,
             effect,
             stamp: Uuid::new_v4(),
+            converging,
         };
         self.state.replicas[index].pending = Some(pending);
         self.record(request, operation, Outcome::Held)?;
@@ -292,12 +362,37 @@ impl Runtime {
         let entry = &self.state.replicas[index];
         let namespace_owner = self.namespace_owner(entry.execution);
         let prior = (effect != Effect::Create).then_some(entry.stamp);
-        if self
-            .engine
-            .dispatch(&entry.target(self.root, namespace_owner), prior, effect)
-            .is_err()
-        {
-            return Ok(Outcome::Held);
+        let target = entry.target(self.root, namespace_owner);
+        match if pending.converging {
+            self.engine.converge(&target, entry.stamp, effect)
+        } else {
+            self.engine.dispatch(&target, prior, effect)
+        } {
+            Ok(()) => {}
+            Err(Error::NoEffect) if !pending.converging => {
+                let execution = entry.execution;
+                let operation = self
+                    .state
+                    .receipts
+                    .get(&pending.operation)
+                    .ok_or(Error::Journal)?
+                    .operation
+                    .clone();
+                if effect == Effect::Create {
+                    self.state.replicas.remove(index);
+                } else {
+                    self.state.replicas[index].pending = None;
+                }
+                return self.record(
+                    Request {
+                        execution,
+                        operation: pending.operation,
+                    },
+                    operation,
+                    Outcome::Failed(effect),
+                );
+            }
+            Err(_) => return Ok(Outcome::Held),
         }
         self.complete(index, pending)?;
         self.journal.store(&self.state)?;
@@ -347,8 +442,21 @@ impl Runtime {
             );
         };
         let entry = &self.state.replicas[index];
-        if entry.pending.is_some() {
-            return self.record(request, operation, Outcome::Held);
+        if let Some(mut pending) = entry.pending {
+            if !matches!(effect, Effect::Stop | Effect::Destroy) {
+                return Ok(Outcome::Held);
+            }
+            // Reuse the uncertain stamp. Recovery accepts only this stamp
+            // and its durable predecessor, even after repeated interruptions.
+            if let Some(receipt) = self.state.receipts.get_mut(&pending.operation) {
+                receipt.outcome = Outcome::Superseded;
+            }
+            pending.operation = request.operation;
+            pending.effect = effect;
+            pending.converging = true;
+            self.state.replicas[index].pending = Some(pending);
+            self.record(request, operation, Outcome::Held)?;
+            return self.send(index, pending);
         }
         let allowed = matches!(
             (entry.phase, effect),
@@ -362,7 +470,7 @@ impl Runtime {
         let target = entry.target(self.root, self.namespace_owner(entry.execution));
         let probe = self.engine.probe(&target);
         let Ok(probe) = probe else {
-            return self.record(request, operation, Outcome::Held);
+            return Ok(Outcome::Held);
         };
         if probe.states.contains(&EngineMember::Foreign) {
             return self.record(request, operation, Outcome::Refused(Refusal::Ownership));
@@ -374,22 +482,28 @@ impl Runtime {
                     member,
                     EngineMember::Running | EngineMember::Exited(_) | EngineMember::Stopped
                 ),
-                Phase::Stopped => *member == EngineMember::Stopped,
+                Phase::Stopped => matches!(
+                    member,
+                    EngineMember::Stopped | EngineMember::Removed | EngineMember::Missing
+                ),
                 _ => false,
             });
         if !accounted {
-            return self.record(request, operation, Outcome::Held);
+            return Ok(Outcome::Held);
         }
-        self.dispatch(index, request, operation, effect)
+        let converging = effect == Effect::Destroy
+            && probe
+                .states
+                .iter()
+                .any(|member| *member != EngineMember::Stopped);
+        self.dispatch(index, request, operation, effect, converging)
     }
 
     fn retry(&mut self, index: usize) -> Result<Outcome, Error> {
         let entry = &self.state.replicas[index];
         let pending = entry.pending.ok_or(Error::Journal)?;
         let mut target = entry.target(self.root, self.namespace_owner(entry.execution));
-        if self.sealed(entry.execution, pending.operation)
-            || self.authority.destroyed.contains(&entry.execution)
-        {
+        if self.sealed(entry.execution, pending.operation) {
             return Ok(Outcome::Held);
         }
         if self
@@ -403,6 +517,9 @@ impl Runtime {
         }
         if pending.effect == Effect::Create {
             return Ok(Outcome::Held);
+        }
+        if pending.converging {
+            return self.send(index, pending);
         }
         target.stamp = entry.stamp;
         if self.engine.probe(&target).is_ok_and(|probe| {
@@ -421,6 +538,15 @@ impl Runtime {
                         _ => false,
                     })
         }) {
+            return self.send(index, pending);
+        }
+        if matches!(pending.effect, Effect::Stop | Effect::Destroy) {
+            let pending = Pending {
+                converging: true,
+                ..pending
+            };
+            self.state.replicas[index].pending = Some(pending);
+            self.journal.store(&self.state)?;
             return self.send(index, pending);
         }
         Ok(Outcome::Held)
@@ -460,6 +586,7 @@ impl Runtime {
         let probe = self.engine.probe(&target).unwrap_or_else(|_| Probe {
             states: vec![EngineMember::Unknown; entry.spec.containers.len()],
             other: Vec::new(),
+            owned_artifacts: false,
         });
         let mut foreign: BTreeSet<_> = self.untracked(execution, probe.other).into_iter().collect();
         let correct_count = probe.states.len() == entry.spec.containers.len();
@@ -491,7 +618,9 @@ impl Runtime {
                     Lifecycle::Absent { sequence: 0 }
                 }
                 EngineMember::Stopped => Lifecycle::Absent { sequence: 0 },
-                EngineMember::Removed if entry.phase == Phase::Destroyed => {
+                EngineMember::Missing | EngineMember::Removed
+                    if matches!(entry.phase, Phase::Stopped | Phase::Destroyed) =>
+                {
                     Lifecycle::Absent { sequence: 0 }
                 }
                 _ => Lifecycle::Unknown,
@@ -662,7 +791,7 @@ impl ContainerRuntime for Runtime {
             .values()
             .any(|digest| spec.containers.iter().any(|member| &member.image == digest))
         {
-            return self.record(request, operation, Outcome::Held);
+            return Ok(Outcome::Refused(Refusal::PruneInFlight));
         }
         let candidate = Entry {
             execution: request.execution,
@@ -695,11 +824,12 @@ impl ContainerRuntime for Runtime {
             {
                 return self.record(request, operation, Outcome::Refused(Refusal::Ownership));
             }
-            _ => return self.record(request, operation, Outcome::Held),
+            _ => return Ok(Outcome::Held),
         }
         let index = self.state.replicas.len();
+        self.state.namespace_owner.get_or_insert(request.execution);
         self.state.replicas.push(candidate);
-        self.dispatch(index, request, operation, Effect::Create)
+        self.dispatch(index, request, operation, Effect::Create, false)
     }
 
     fn start(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error> {
@@ -731,27 +861,52 @@ impl ContainerRuntime for Runtime {
     fn record_attested_exclusion(
         &mut self,
         request: Request,
-        proof: ExclusionProof,
+        proof: Option<SupervisorStopProof>,
         floors: &AuthorityFloors,
     ) -> Result<Outcome, Error> {
-        let operation = Operation::Attest(proof);
+        let operation = Operation::Attest(proof.map(SupervisorStopProof::digest));
         if let Some(outcome) = self.reply(request, &operation, floors)? {
             return Ok(outcome);
         }
-        if proof.execution != request.execution {
-            return self.record(request, operation, Outcome::Refused(Refusal::InvalidProof));
+        let Some((index, pending, challenge)) = self.destroy_pending(request.execution) else {
+            return self.record(request, operation, Outcome::Refused(Refusal::WrongPhase));
+        };
+        let entry = &self.state.replicas[index];
+        let target = entry.target(self.root, self.namespace_owner(request.execution));
+        let exclusion = match self.engine.exclusion_inventory(&target) {
+            Ok(ExclusionInventory::Absent) => ExclusionProof::Inventory,
+            Ok(ExclusionInventory::Present) => {
+                return Ok(Outcome::Refused(Refusal::ExclusionVisible))
+            }
+            Ok(ExclusionInventory::Unreachable) => {
+                let Some(evidence) = proof
+                    .zip(self.supervisor_key)
+                    .and_then(|(proof, key)| proof.verify(&key, challenge))
+                else {
+                    return Ok(Outcome::Refused(Refusal::InvalidProof));
+                };
+                ExclusionProof::Supervisor(evidence)
+            }
+            Err(_) => return Ok(Outcome::Held),
+        };
+        self.complete(index, pending)?;
+        self.state.replicas[index].exclusion = Some(exclusion);
+        self.record(request, operation, Outcome::ExclusionRecorded)
+    }
+
+    fn exclusion_challenge(
+        &mut self,
+        execution: Execution,
+        floors: &AuthorityFloors,
+    ) -> Result<Option<StopChallenge>, Error> {
+        self.journal.healthy()?;
+        self.refresh_floors(floors)?;
+        if self.reject_destroyed(execution, floors)? {
+            return Ok(None);
         }
-        if let Some((index, pending)) = self.find(request.execution).and_then(|index| {
-            self.state.replicas[index]
-                .pending
-                .filter(|pending| pending.effect == Effect::Destroy)
-                .map(|pending| (index, pending))
-        }) {
-            self.complete(index, pending)?;
-            self.state.replicas[index].exclusion = Some(proof);
-            return self.record(request, operation, Outcome::ExclusionRecorded);
-        }
-        self.record(request, operation, Outcome::Refused(Refusal::WrongPhase))
+        Ok(self
+            .destroy_pending(execution)
+            .map(|(_, _, challenge)| challenge))
     }
 
     fn prune_cached_image(
@@ -807,6 +962,12 @@ impl ContainerRuntime for Runtime {
     ) -> Result<(), Error> {
         self.journal.healthy()?;
         self.refresh_floors(floors)?;
+        if floors
+            .sealed_through
+            .is_none_or(|committed| committed < through)
+        {
+            return Err(Error::UncommittedSeal);
+        }
         if self.state.floor.is_some_and(|floor| through <= floor) {
             return Ok(());
         }
@@ -824,6 +985,17 @@ impl ContainerRuntime for Runtime {
         }
         self.state.receipts.retain(|operation, _| {
             *operation > through || self.state.cache_prunes.contains_key(operation)
+        });
+        // Retire local tombstones only once external authority also excludes
+        // the execution after a restore. Keep a tombstone with live receipts.
+        self.state.replicas.retain(|entry| {
+            entry.phase != Phase::Destroyed
+                || !floors.retired(entry.execution)
+                || self
+                    .state
+                    .receipts
+                    .values()
+                    .any(|receipt| receipt.execution == entry.execution)
         });
         self.state.floor = Some(through);
         self.journal.store(&self.state)

@@ -1469,6 +1469,62 @@ coverage:
         tests:
           - canaveral_container::image::tests::manifest_budget_checks_digest_size_and_external_layers
           - canaveral_container::image::tests::image_index_selects_the_local_linux_architecture
+  - capabilities:
+      - container-outcome:Failed
+      - container-error:NoEffect
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::definite_no_effect_is_durable_and_a_fresh_operation_can_proceed]
+  - capabilities:
+      - container-outcome:Superseded
+      - feature:container-stop-and-destroy-converge-from-hold
+      - feature:container-start-replay-requires-every-preceding-stamp
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::partial_start_cannot_redispatch_when_only_one_member_has_the_predecessor
+          - canaveral_container::runtime::tests::interrupted_stop_can_be_superseded_by_destroy
+          - canaveral_container::runtime::tests::partial_replica_and_lost_engine_are_held
+  - capabilities:
+      - container-error:UncommittedSeal
+      - container-error:DestroyFloorConflict
+      - feature:container-compacts-committed-retirements
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::conflicting_destroy_floor_and_unacknowledged_seal_fail_closed
+          - canaveral_container::runtime::tests::committed_slot_floor_compacts_tombstones_and_rejects_retired_permits
+          - canaveral_container::runtime::tests::seal_refuses_to_retire_an_id_beyond_committed_authority
+  - capabilities:
+      - container-operation:exclusion_challenge
+      - container-refusal:ExclusionVisible
+      - feature:container-verifies-supervisor-stop-proof
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::exclusion_is_scoped_durable_and_survives_sealing]
+  - capabilities:
+      - container-refusal:PruneInFlight
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::in_flight_prune_does_not_bind_create_operation]
+  - capabilities:
+      - container-error:ImageUnpackBudget
+      - feature:container-enforces-unpacked-image-budget
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::unpack::tests::verifies_each_layer_and_caps_the_combined_expanded_archive
+          - canaveral_container::unpack::tests::rejects_metadata_that_can_expand_beyond_the_tar_header
+          - canaveral_container::unpack::tests::hardlink_accounts_for_a_possible_overlay_copy_up
+  - capabilities:
+      - container-error:EngineRejected
+      - feature:containerd-rollback-rejected-task-creation
+      - feature:containerd-keeps-owned-active-snapshots
+      - feature:containerd-netlink-and-readable-path-probes
+      - feature:containerd-services-outside-workload-cgroups
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
 
 unhosted:
   - capability: vm-native-kvm-boot

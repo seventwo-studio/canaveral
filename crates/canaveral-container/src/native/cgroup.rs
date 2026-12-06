@@ -65,13 +65,17 @@ impl Cgroups {
             parent_name: name.into(),
             budget: config.limits,
         };
-        // Apply the aggregate limits before admitting any workload.
-        for (file, value) in groups.limits() {
-            write(&groups.parent, file, &value)?;
-        }
-        enable(&groups.parent)?;
-        groups.verify()?;
+        groups.require_outside("self")?;
         Ok(groups)
+    }
+
+    pub(super) fn configure(&self) -> Result<(), Error> {
+        // The socket peer has been checked before applying aggregate limits.
+        for (file, value) in self.limits() {
+            write(&self.parent, file, &value)?;
+        }
+        enable(&self.parent)?;
+        self.verify()
     }
 
     fn limits(&self) -> [(&'static str, String); 4] {
@@ -104,6 +108,15 @@ impl Cgroups {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn require_outside(&self, pid: &str) -> Result<(), Error> {
+        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        if outside_parent(&membership, &self.parent_name) {
+            Ok(())
+        } else {
+            Err(Error::EngineUnavailable)
+        }
     }
 
     fn replica(root: Uuid, execution: Execution) -> String {
@@ -159,6 +172,51 @@ impl Cgroups {
         };
         open(&replica, object)
     }
+
+    pub(super) fn replica_empty(&self, root: Uuid, execution: Execution) -> Result<bool, Error> {
+        self.verify()?;
+        open(&self.parent, &Self::replica(root, execution))?.map_or(Ok(true), |group| empty(&group))
+    }
+}
+
+fn outside_parent(membership: &str, parent: &str) -> bool {
+    membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .is_some_and(|path| path.split('/').next() != Some(parent))
+}
+
+pub(super) fn empty(group: &File) -> Result<bool, Error> {
+    match read(group, "cgroup.events")?
+        .lines()
+        .find(|line| line.starts_with("populated "))
+    {
+        Some("populated 0") => Ok(true),
+        Some("populated 1") => Ok(false),
+        _ => Err(Error::EngineUnavailable),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn service_must_be_outside_workload_subtree() {
+    assert!(outside_parent(
+        "0::/system.slice/containerd.service",
+        "canaveral-fixture"
+    ));
+    assert!(outside_parent(
+        "0::/canaveral-fixture-extra",
+        "canaveral-fixture"
+    ));
+    assert!(!outside_parent(
+        "0::/canaveral-fixture",
+        "canaveral-fixture"
+    ));
+    assert!(!outside_parent(
+        "0::/canaveral-fixture/replica/sibling",
+        "canaveral-fixture"
+    ));
+    assert!(!outside_parent("2:pids:/", "canaveral-fixture"));
 }
 
 fn open(parent: &File, name: &str) -> Result<Option<File>, Error> {
