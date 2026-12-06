@@ -241,11 +241,12 @@ lose write and linearizable read availability when either is unavailable.
 There is no survivor bootstrap or automatic removal. Reads and forwarded
 writes continue to use the store's ReadIndex and receipt rules.
 
-The owner decided on 2026-12-06 that members advance trust automatically
-through a valid chain signed by a majority of the last verified voter set.
-A sole voter is a majority of one. A joint set requires a majority of each
-constituent. Someone holding the first node's CA key can mislead a member
-that has been offline since before the installation grew.
+A member advances automatically when a majority of its last verified
+control set signs the next checkpoint. A sole voter is a majority of one,
+and operators can see which members have confirmed the current set.
+Someone holding the first node's CA key could mislead a member that was
+offline since before the installation grew (D35).
+A joint set requires a majority of each constituent.
 
 An enrolled host persists the verified checkpoint and then confirms its
 position over the enrolment connection. The control process resolves the
