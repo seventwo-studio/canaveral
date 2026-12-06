@@ -485,6 +485,14 @@ output is pinned by recordings from the hosted runner (macOS 15); the fixtures
 print every pfctl run as `PFCTL_RECORD` lines with the macOS version, so a
 changed format fails the job. No raw `/dev/pf` ioctls are used.
 
+macOS 15 reports an anchor that does not exist with a zero exit, no output
+and `pfctl: DIOCGETRULES: Invalid argument` after the ALTQ notice. Only that
+exact shape, for the one anchor asked for, reads as absent; any other
+diagnostic line is still unrecognised. Absence is accepted only where nothing
+is expected: the pass anchor before anything is loaded or after it is
+flushed. A block anchor that is absent or empty is `NotProvisioned`, and a
+pass anchor that is absent while rules are loaded is `PassDrift`.
+
 **Enable references.** `pfctl -E` returns a token that keeps pf enabled until
 it is released. XNU drops no token when a process exits, and `pfctl -d`
 invalidates every token at once, after which a value can be handed out
@@ -649,7 +657,12 @@ transport packet is decrypted independently with the capture's published keys
 (see `src/macos/fixtures/README.md`).
 
 The required `macOS mesh wire` job runs three privileged fixtures on a
-disposable Apple silicon runner. Each provisions pf as the installer would
+disposable Apple silicon runner. Each first surveys pfctl: it runs every
+output shape the adapter and the fixtures parse (pf as found and enabled,
+the main ruleset, the anchor list, absent anchors, IPv4 and IPv6 block and
+pass rules loaded, read back and flushed, the reference taken and released),
+parses each, prints `PFCTL_SURVEY` per step and goes on after a mismatch,
+then restores pf and fails listing every mismatch. Each then provisions pf as the installer would
 (an enable reference and the block anchor), checks the exact read-back, and
 on exit, pass or fail, flushes what it loaded, releases its reference,
 disables pf only if pf was disabled before it started, and fails unless pf is

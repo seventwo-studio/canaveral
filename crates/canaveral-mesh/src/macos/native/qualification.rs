@@ -1,6 +1,6 @@
 use super::tests::private_runtime;
 use super::*;
-use crate::macos::filter::{self, block_rules, BLOCK_ANCHOR};
+use crate::macos::filter::{self, block_rules, Anchor, BLOCK_ANCHOR};
 use crate::{AppliedRevision, EnforcedPeer, PrivateKey};
 use gotatun::x25519;
 use std::io::{BufRead, BufReader};
@@ -509,6 +509,136 @@ fn pass_anchor(node: u8) -> String {
     format!("com.apple/000.canaveral.{}", node_id(node).simple())
 }
 
+/// The survey's mismatches: each step is printed, and a mismatch is noted
+/// without stopping the survey.
+struct Survey(Vec<String>);
+
+impl Survey {
+    fn note(&mut self, step: &str, ok: bool, detail: &dyn std::fmt::Debug) {
+        if ok {
+            println!("PFCTL_SURVEY ok {step}: {detail:?}");
+        } else {
+            println!("PFCTL_SURVEY MISMATCH {step}: {detail:?}");
+            self.0.push(format!("{step}: {detail:?}"));
+        }
+    }
+}
+
+/// The token from `pfctl -E` output the strict parser refused, only so the
+/// survey can release what it took.
+fn loose_token(run: &filter::Run) -> Option<u64> {
+    run.stdout
+        .lines()
+        .chain(run.stderr.lines())
+        .find_map(|line| line.strip_prefix("Token : ")?.trim().parse().ok())
+}
+
+/// Run every pfctl output shape the adapter and these fixtures parse once
+/// against the runner's pf, with IPv4 and IPv6 rules, and apply the parser
+/// to each. A mismatch is noted and the survey goes on, so one hosted run
+/// prints every format; it then puts back what it changed and fails
+/// listing every mismatch.
+fn survey() {
+    let mut survey = Survey(Vec::new());
+    let prefixes = [
+        prefix(),
+        OverlayPrefix::new("fd42:7a3e:221::".parse().unwrap(), 64).unwrap(),
+    ];
+    let local: BTreeSet<IpAddr> = [
+        IpAddr::from([198, 18, 221, 9]),
+        "fd42:7a3e:221::9".parse().unwrap(),
+    ]
+    .into();
+    let pass = pass_anchor(9);
+
+    let info = pfctl(&["-s", "info"], None);
+    let parsed = filter::parse_enabled(&info);
+    survey.note("-s info as found", parsed.is_ok(), &parsed);
+    let enabled_before = parsed
+        .clone()
+        .unwrap_or_else(|_| info.stdout.starts_with("Status: Enabled"));
+    let main = filter::check_main(&pfctl(&["-s", "rules"], None));
+    survey.note("-s rules reaches the anchor point", main.is_ok(), &main);
+    pfctl(&["-s", "nat"], None);
+    let siblings = filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None));
+    survey.note("-s Anchors as found", siblings.is_ok(), &siblings);
+    for anchor in [BLOCK_ANCHOR, pass.as_str()] {
+        let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
+        survey.note(
+            &format!("{anchor} absent before provisioning"),
+            found == Ok(Anchor::Absent),
+            &found,
+        );
+    }
+
+    let enable = pfctl(&["-E"], None);
+    let token = filter::parse_token(&enable);
+    survey.note("-E reference token", token.is_ok(), &token);
+    let token = token.ok().or_else(|| loose_token(&enable));
+    let enabled = filter::parse_enabled(&pfctl(&["-s", "info"], None));
+    survey.note("-s info while enabled", enabled == Ok(true), &enabled);
+
+    let block = block_rules(&prefixes);
+    let passes = filter::pass_rules(&prefixes, &local, Some("lo0"));
+    for (anchor, rules) in [(BLOCK_ANCHOR, &block), (pass.as_str(), &passes)] {
+        let loaded = filter::quiet(
+            "-f",
+            &pfctl(&["-a", anchor, "-f", "-"], Some(&rules_text(rules))),
+            &[],
+        );
+        survey.note(&format!("{anchor} -f"), loaded.is_ok(), &loaded);
+        let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
+        survey.note(
+            &format!("{anchor} reads back exactly"),
+            found == Ok(Anchor::Rules(rules.clone())),
+            &found,
+        );
+    }
+    let siblings = filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None));
+    survey.note("-s Anchors with both anchors", siblings.is_ok(), &siblings);
+
+    for anchor in [pass.as_str(), BLOCK_ANCHOR] {
+        let flushed = filter::quiet(
+            "-F rules",
+            &pfctl(&["-a", anchor, "-F", "rules"], None),
+            &[filter::CLEARED],
+        );
+        survey.note(&format!("{anchor} -F rules"), flushed.is_ok(), &flushed);
+        let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
+        survey.note(
+            &format!("{anchor} holds nothing after the flush"),
+            found.clone().is_ok_and(|found| found.rules().is_empty()),
+            &found,
+        );
+    }
+    match token {
+        Some(token) => {
+            let released = filter::parse_release(&pfctl(&["-X", &token.to_string()], None));
+            survey.note("-X releases the reference", released.is_ok(), &released);
+        }
+        None => survey.note("-X releases the reference", false, &"no token to release"),
+    }
+    let mut after = filter::parse_enabled(&pfctl(&["-s", "info"], None));
+    if after == Ok(true) && !enabled_before {
+        // Only the survey's reference could hold pf enabled: put it back.
+        pfctl(&["-d"], None);
+        after = filter::parse_enabled(&pfctl(&["-s", "info"], None));
+    }
+    survey.note(
+        "pf as found after the survey",
+        after == Ok(enabled_before),
+        &after,
+    );
+    if !survey.0.is_empty() {
+        panic!(
+            "pfctl survey: {} mismatches: {}",
+            survey.0.len(),
+            survey.0.join("; ")
+        );
+    }
+    println!("PFCTL_SURVEY passed");
+}
+
 /// What installation provisioning lays down before the daemon starts: a pf
 /// enable reference and the block anchor for `prefixes`. On drop it leaves
 /// the runner's packet filter as it was found and says so.
@@ -525,6 +655,7 @@ impl Provisioned {
         for line in String::from_utf8_lossy(&version.stdout).lines() {
             println!("PFCTL_RECORD sw_vers {line}");
         }
+        survey();
         let enabled_before = filter::parse_enabled(&pfctl(&["-s", "info"], None))
             .expect("parse pfctl -s info on the runner");
         let main = pfctl(&["-s", "rules"], None);
@@ -535,7 +666,7 @@ impl Provisioned {
             .expect("no anchor under com.apple sorts before the block anchor");
         assert_eq!(
             filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
-            Ok(Vec::new()),
+            Ok(Anchor::Absent),
             "the block anchor is absent before provisioning"
         );
         let token = filter::parse_token(&pfctl(&["-E"], None))
@@ -549,7 +680,7 @@ impl Provisioned {
         provisioned.load_block(&block_rules(prefixes));
         assert_eq!(
             filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
-            Ok(block_rules(prefixes)),
+            Ok(Anchor::Rules(block_rules(prefixes))),
             "pf prints the block rules exactly as the adapter expects them"
         );
         println!("PROVISIONED packet filter enabled_before={enabled_before}");
@@ -582,8 +713,10 @@ impl Drop for Provisioned {
         let mut anchors = vec![BLOCK_ANCHOR.to_owned()];
         anchors.extend((1..=3).map(pass_anchor));
         for anchor in &anchors {
-            if filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None))
-                .is_ok_and(|rules| !rules.is_empty())
+            // Flush unless the anchor is known to hold nothing, so output
+            // the parser does not recognise never leaves rules behind.
+            if !filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None))
+                .is_ok_and(|found| found.rules().is_empty())
             {
                 pfctl(&["-a", anchor, "-F", "rules"], None);
             }
@@ -1478,7 +1611,7 @@ fn macos_wire_fixture() {
     );
     assert_eq!(
         filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
-        Ok(block_rules(&[prefix()]))
+        Ok(Anchor::Rules(block_rules(&[prefix()])))
     );
     {
         let interface = foreign.name().to_str().unwrap().to_owned();
@@ -1667,8 +1800,11 @@ fn macos_packet_filter_fixture() {
     apply(&mut a, 1, 1, 11, free_loopback());
     grant(&mut a, 1, 60_000);
     let pass = pass_anchor(2);
-    let current =
-        |anchor: &str| filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None)).unwrap();
+    let current = |anchor: &str| {
+        filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None))
+            .unwrap()
+            .rules()
+    };
     assert_eq!(current(&pass).len(), 4, "lo0 and utun passes while granted");
 
     drift_closes(&a, "extra-pass-rule", || {

@@ -54,9 +54,9 @@ const ALTQ: [&str; 2] = [
 /// and flushes.
 const ENABLED: &str = "pf enabled";
 const RELEASED: [&str; 2] = ["pf disabled", "disable request successful"];
-const CLEARED: &str = "rules cleared";
-/// What pfctl prints for an anchor that does not exist.
-const NO_ANCHOR: &str = "pfctl: DIOCGETRULES: Invalid argument";
+pub(super) const CLEARED: &str = "rules cleared";
+/// What pfctl prints, with a zero exit, for an anchor that does not exist.
+pub(super) const NO_ANCHOR: &str = "pfctl: DIOCGETRULES: Invalid argument";
 
 /// Why the packet filter does not hold. Each one closes the gate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -258,7 +258,7 @@ fn failed(what: &str, run: &Run) -> FilterRefusal {
 
 /// The run succeeded and printed nothing on its diagnostic stream beyond
 /// the ALTQ notice and `allowed`.
-fn quiet(what: &str, run: &Run, allowed: &[&str]) -> Result<(), FilterRefusal> {
+pub(super) fn quiet(what: &str, run: &Run, allowed: &[&str]) -> Result<(), FilterRefusal> {
     if !run.success {
         return Err(failed(what, run));
     }
@@ -402,13 +402,40 @@ pub(super) fn check_siblings(run: &Run) -> Result<(), FilterRefusal> {
     Ok(())
 }
 
-/// `pfctl -a <anchor> -s rules`: the rules, none for a missing anchor.
-pub(super) fn anchor_rules(run: &Run) -> Result<Vec<String>, FilterRefusal> {
-    if !run.success && notices(run).eq([NO_ANCHOR]) {
-        return Ok(Vec::new());
+/// What `pfctl -a <anchor> -s rules` showed for that one anchor.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Anchor {
+    /// pf has no such anchor. Legitimate only where nothing is expected in
+    /// it: before provisioning, and in a pass anchor with nothing loaded or
+    /// after it was flushed. Wherever rules are expected it is a refusal.
+    Absent,
+    /// The anchor exists and holds these rules, possibly none.
+    Rules(Vec<String>),
+}
+
+impl Anchor {
+    /// The rules, none for an absent anchor.
+    pub fn rules(self) -> Vec<String> {
+        match self {
+            Self::Absent => Vec::new(),
+            Self::Rules(rules) => rules,
+        }
+    }
+}
+
+/// `pfctl -a <anchor> -s rules`, asked of exactly one anchor (never a
+/// wildcard). macOS 15 reports an anchor that does not exist with a zero
+/// exit, nothing on standard output and `DIOCGETRULES: Invalid argument`
+/// after the ALTQ notice: only that exact shape reads as absent. Any other
+/// diagnostic line, alone or beside it, is unrecognised.
+pub(super) fn anchor_rules(run: &Run) -> Result<Anchor, FilterRefusal> {
+    if run.success && run.stdout.is_empty() && notices(run).eq([NO_ANCHOR]) {
+        return Ok(Anchor::Absent);
     }
     quiet("-a -s rules", run, &[])?;
-    Ok(run.stdout.lines().map(str::to_owned).collect())
+    Ok(Anchor::Rules(
+        run.stdout.lines().map(str::to_owned).collect(),
+    ))
 }
 
 fn family(prefix: OverlayPrefix) -> &'static str {
@@ -545,6 +572,11 @@ impl PacketFilter {
         })
     }
 
+    /// `pfctl -a <anchor> -s rules` for exactly the one anchor named.
+    fn anchor(&self, anchor: &str) -> Result<Anchor, FilterRefusal> {
+        anchor_rules(&self.run(&["-a", anchor, "-s", "rules"], None)?)
+    }
+
     /// Make the pass anchor hold exactly `rules`, then expect them.
     fn load(&self, state: &mut State, rules: Vec<String>, utun: bool) -> Result<(), FilterRefusal> {
         // Whatever happens next, a grant verified before it is out of date.
@@ -554,9 +586,10 @@ impl PacketFilter {
         state.pass = rules;
         let anchor = self.pass_anchor.as_str();
         let loaded = if state.pass.is_empty() {
-            // Flush only what is there: an absent anchor is already empty.
-            anchor_rules(&self.run(&["-a", anchor, "-s", "rules"], None)?).and_then(|rules| {
-                if rules.is_empty() {
+            // Flush only what is there: an absent or empty anchor already
+            // holds nothing.
+            self.anchor(anchor).and_then(|found| {
+                if found.rules().is_empty() {
                     return Ok(());
                 }
                 let run = self.run(&["-a", anchor, "-F", "rules"], None)?;
@@ -578,14 +611,17 @@ impl PacketFilter {
         }
         check_main(&self.run(&["-s", "rules"], None)?)?;
         check_siblings(&self.run(&["-a", APPLE, "-s", "Anchors"], None)?)?;
-        let block = anchor_rules(&self.run(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)?)?;
-        if block.is_empty() {
-            return Err(FilterRefusal::NotProvisioned);
-        }
+        // The block anchor must be present and exact: absent or empty is
+        // unprovisioned.
+        let block = match self.anchor(BLOCK_ANCHOR)? {
+            Anchor::Rules(rules) if !rules.is_empty() => rules,
+            Anchor::Absent | Anchor::Rules(_) => return Err(FilterRefusal::NotProvisioned),
+        };
         if block != block_rules(&self.prefixes) {
             return Err(FilterRefusal::BlockDrift(block));
         }
-        let pass = anchor_rules(&self.run(&["-a", &self.pass_anchor, "-s", "rules"], None)?)?;
+        // The pass anchor may be absent only while nothing is loaded in it.
+        let pass = self.anchor(&self.pass_anchor)?.rules();
         if pass != state.pass {
             return Err(FilterRefusal::PassDrift(pass));
         }
@@ -729,16 +765,22 @@ pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// pfctl output as the parser expects it. The `-E` sample is the shape
-    /// published macOS tools record; the rest follow pfctl's printing.
-    /// The hosted `core / macOS mesh wire` job prints every raw pfctl
-    /// output it sees under `PFCTL_RECORD` with the macOS version, and its
-    /// fixtures parse them with these same functions.
+    /// pfctl output as the parser expects it. Captured on the hosted
+    /// `core / macOS mesh wire` runner (macOS 15.8.2, build 24H232) from its
+    /// `PFCTL_RECORD` lines: `ALTQ`, `INFO_DISABLED`, `MAIN`, `SIBLINGS`
+    /// and `ANCHOR_ABSENT`. Not yet captured, because the first
+    /// hosted run stopped before them: `ENABLE` is the shape published macOS
+    /// tools record, and `INFO_ENABLED` is `INFO_DISABLED` with the status
+    /// line pfctl prints for a running pf. The fixtures' survey prints and
+    /// parses each of them on every hosted run.
     pub(in crate::macos) mod recorded {
         pub const ALTQ: &str = "No ALTQ support in kernel\nALTQ related functions disabled\n";
         pub const ENABLE: &str = "No ALTQ support in kernel\nALTQ related functions disabled\npf enabled\nToken : 14957632257996401531\n";
-        pub const INFO_ENABLED: &str = "Status: Enabled for 0 days 00:00:12           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                              24            2.0/s\n  inserts                                0            0.0/s\n  removals                               0            0.0/s\nCounters\n  match                                 24            2.0/s\n  bad-offset                             0            0.0/s\n  fragment                               0            0.0/s\n  short                                  0            0.0/s\n  normalize                              0            0.0/s\n  memory                                 0            0.0/s\n  bad-timestamp                          0            0.0/s\n  congestion                             0            0.0/s\n  ip-option                              0            0.0/s\n  proto-cksum                            0            0.0/s\n  state-mismatch                         0            0.0/s\n  state-insert                           0            0.0/s\n  state-limit                            0            0.0/s\n  src-limit                              0            0.0/s\n  synproxy                               0            0.0/s\n  dummynet                               0            0.0/s\n";
-        pub const INFO_DISABLED: &str = "Status: Disabled for 0 days 00:00:00           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n";
+        pub const INFO_ENABLED: &str = "Status: Enabled for 0 days 00:00:12           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                              24            2.0/s\n  inserts                                0            0.0/s\n  removals                               0            0.0/s\nCounters\n  match                                 24            2.0/s\n  bad-offset                             0            0.0/s\n  fragment                               0            0.0/s\n  short                                  0            0.0/s\n  normalize                              0            0.0/s\n  memory                                 0            0.0/s\n  bad-timestamp                          0            0.0/s\n  congestion                             0            0.0/s\n  ip-option                              0            0.0/s\n  proto-cksum                            0            0.0/s\n  state-mismatch                         0            0.0/s\n  state-insert                           0            0.0/s\n  state-limit                            0            0.0/s\n  src-limit                              0            0.0/s\n  synproxy                               0            0.0/s\n  dummynet                               0            0.0/s\n  invalid-port                           0            0.0/s\n";
+        pub const INFO_DISABLED: &str = "Status: Disabled                              Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                               0            0.0/s\n  inserts                                0            0.0/s\n  removals                               0            0.0/s\nCounters\n  match                                  0            0.0/s\n  bad-offset                             0            0.0/s\n  fragment                               0            0.0/s\n  short                                  0            0.0/s\n  normalize                              0            0.0/s\n  memory                                 0            0.0/s\n  bad-timestamp                          0            0.0/s\n  congestion                             0            0.0/s\n  ip-option                              0            0.0/s\n  proto-cksum                            0            0.0/s\n  state-mismatch                         0            0.0/s\n  state-insert                           0            0.0/s\n  state-limit                            0            0.0/s\n  src-limit                              0            0.0/s\n  synproxy                               0            0.0/s\n  dummynet                               0            0.0/s\n  invalid-port                           0            0.0/s\n";
+        /// `pfctl -a com.apple/001.canaveral -s rules` before provisioning:
+        /// a zero exit, no standard output, and this diagnostic stream.
+        pub const ANCHOR_ABSENT: &str = "No ALTQ support in kernel\nALTQ related functions disabled\npfctl: DIOCGETRULES: Invalid argument\n";
         pub const MAIN: &str =
             "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
         pub const SIBLINGS: &str = "  com.apple/200.AirDrop\n  com.apple/250.ApplicationFirewall\n";
@@ -831,9 +873,9 @@ pub(super) mod tests {
                 ["-a", anchor, "-s", "rules"] => match pf.anchors.get(*anchor) {
                     Some(rules) => ok(lines(rules), ""),
                     None => Ok(Run {
-                        success: false,
+                        success: true,
                         stdout: String::new(),
-                        stderr: format!("{}{NO_ANCHOR}\n", recorded::ALTQ),
+                        stderr: recorded::ANCHOR_ABSENT.into(),
                     }),
                 },
                 ["-a", anchor, "-f", "-"] => {
@@ -1042,22 +1084,82 @@ pub(super) mod tests {
 
         assert_eq!(
             anchor_rules(&run("pass all\n", "")),
-            Ok(vec!["pass all".into()])
+            Ok(Anchor::Rules(vec!["pass all".into()]))
         );
-        let missing = Run {
+        // An existing anchor with no filter rules prints nothing at all.
+        assert_eq!(
+            anchor_rules(&run("", recorded::ALTQ)),
+            Ok(Anchor::Rules(Vec::new()))
+        );
+    }
+
+    /// The hosted capture of an absent anchor reads as absent, and only
+    /// that exact shape does.
+    #[test]
+    fn an_absent_anchor_is_recognised_only_in_the_hosted_shape() {
+        let absent = run("", recorded::ANCHOR_ABSENT);
+        assert_eq!(anchor_rules(&absent), Ok(Anchor::Absent));
+        assert_eq!(anchor_rules(&absent).unwrap().rules(), Vec::<String>::new());
+        let refused = |run: &Run| {
+            assert!(
+                matches!(anchor_rules(run), Err(FilterRefusal::Unavailable(_))),
+                "{run:?}"
+            )
+        };
+        // The same diagnostic with a failing exit, beside output, beside
+        // another notice or twice is not the shape pfctl prints.
+        refused(&Run {
             success: false,
-            stdout: String::new(),
-            stderr: format!("{}{NO_ANCHOR}\n", recorded::ALTQ),
-        };
-        assert_eq!(anchor_rules(&missing), Ok(Vec::new()));
-        let failed = Run {
-            stderr: "pfctl: /dev/pf: Permission denied\n".into(),
-            ..missing
-        };
-        assert!(matches!(
-            anchor_rules(&failed),
-            Err(FilterRefusal::Unavailable(_))
+            ..absent.clone()
+        });
+        refused(&run("pass all\n", recorded::ANCHOR_ABSENT));
+        refused(&run(
+            "",
+            &format!("{}pfctl: something else\n", recorded::ANCHOR_ABSENT),
         ));
+        refused(&run(
+            "",
+            &format!("{}{NO_ANCHOR}\n", recorded::ANCHOR_ABSENT),
+        ));
+        // Any other diagnostic line stays unrecognised.
+        for other in [
+            "pfctl: DIOCGETRULES: Device busy\n",
+            "pfctl: /dev/pf: Permission denied\n",
+            "pfctl: DIOCGETRULES: Invalid argument (anchor)\n",
+        ] {
+            refused(&run("", &format!("{}{other}", recorded::ALTQ)));
+        }
+    }
+
+    /// Absence is legitimate only where nothing is expected: the block
+    /// anchor must be present and exact, and the pass anchor may be absent
+    /// only while nothing is loaded in it.
+    #[test]
+    fn an_absent_anchor_refuses_wherever_rules_are_expected() {
+        // The block anchor absent, as the hosted runner prints it.
+        let model = Model::provisioned(&[prefix()]);
+        model.pf().anchors.remove(BLOCK_ANCHOR);
+        assert_eq!(filter(&model).start(), Err(FilterRefusal::NotProvisioned));
+        // Present but empty is no better.
+        let model = Model::provisioned(&[prefix()]);
+        model.pf().anchors.insert(BLOCK_ANCHOR.into(), Vec::new());
+        assert_eq!(filter(&model).start(), Err(FilterRefusal::NotProvisioned));
+
+        // The pass anchor absent with nothing loaded: fine, at start and
+        // after a clear.
+        let model = Model::provisioned(&[prefix()]);
+        let pf = filter(&model);
+        assert_eq!(pf.start(), Ok(()));
+        assert!(!model.pf().anchors.contains_key(PASS));
+        pf.prepare(&local()).unwrap();
+        pf.clear().unwrap();
+        assert!(!model.pf().anchors.contains_key(PASS));
+        assert_eq!(pf.verify(), Ok(()));
+
+        // Absent while rules are loaded in it: drift.
+        pf.prepare(&local()).unwrap();
+        model.pf().anchors.remove(PASS);
+        assert_eq!(pf.verify(), Err(FilterRefusal::PassDrift(Vec::new())));
     }
 
     fn filter(model: &Arc<Model>) -> PacketFilter {
