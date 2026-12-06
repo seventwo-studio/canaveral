@@ -47,7 +47,14 @@ renewal. Existing lease deadlines remain valid.
 Refusal reasons are `ephemeral_quota`, `ephemeral_policy_denied` and
 `ephemeral_unsatisfiable`. Submission checks current waiting usage and
 whether the request could fit an empty held quota. Admission checks current
-held usage. A request charges waiting quota until admission, cancellation
+held usage. A lower valid policy or ceiling takes effect at commit even if
+usage exceeds it. Running leases retain their deadlines. Renewal is refused
+while held usage exceeds the new limit. An over-limit waiting scope cannot
+admit work. As the bounded clock sweep visits requests in that scope, it
+refuses them with `ephemeral_policy_denied` until usage fits. New submissions use the new
+limits immediately. Policy writes return the counts of requests in each
+over-limit bucket at commit, without identifying requests. A request charges
+waiting quota until admission, cancellation
 or expiry commits. An admitted request charges held quota until confirmed
 destruction or fencing. Fencing clears reservations, assignment indexes and
 held quota in the same commit, recording the terminal reason or `expired`
@@ -67,13 +74,27 @@ change. A leadership check made before submission can race a term change.
 
 Each handoff discards less than one second of uncommitted fractional time,
 plus downtime and time spent without successful ticks. A tick delayed by more
-than five seconds discards the excess. These delays extend the observed wall
-time to expiry, with no finite bound during an unbounded outage. A bad wall
+than five seconds discards the excess. The driver's next baseline accounts
+for elapsed seconds even if the tick fails to commit. The logical clock
+therefore cannot advance faster than the sole proposer's monotonic timer.
+Apply accepts one 1–5 second step from the internal actor per expected
+committed position. The local driver controls tick frequency and the position
+check makes delayed or duplicate proposals harmless. These delays extend
+wall time to expiry, with no finite bound during an unbounded outage. A bad wall
 clock after bootstrap cannot change elapsed lifetime. Absolute timestamps
 are anchored to bootstrap time and can drift from UTC. Lease deadline and
 renewal checks use logical time, with zero grace and no timeout reads inside
 apply. A later host supervisor must enforce its own deadline while control is
 unavailable.
+
+With multiple voters the clock stands still until the store can prove an
+internal proposal came from the leader of the committing term. Leases,
+sessions, setup credentials, join tokens, preemption holds and notices do not
+expire during that interval. Refusal windows do not reopen. The daemon
+returns `ephemeral_clock_unavailable` (503) for submissions, renewals and
+placement explanations while the store cannot advance time. Reading existing
+requests, cancelling and releasing work remain available when the store can
+provide its usual consistency guarantees.
 
 A host may report a failed, already-gone environment as destroyed with
 `lease.endedAs = failed`. The same command releases the ledger and quota.
@@ -88,7 +109,10 @@ A clock sweep visits at most 32 waiting entries per tick and ends stranded
 requests after a policy or node change. It also clears expired terminal
 records, up to 32 per tick. The newest 1,024 terminal records per project are
 retained for up to 24 logical hours plus bounded-batch sweep lag. This count
-also caps stored refusals. Each project can create up to 128 refused requests
+also caps stored refusals. An organisation can retain up to 1,024 terminal
+records per existing project. There is no organisation project-count limit,
+so the per-project bound gives no fixed organisation-wide history limit.
+Each project can create up to 128 refused requests
 per logical minute. Additional refusals return `rate_limited` with
 `Retry-After: 60` and leave the operation ID available for retry. A retained
 operation receipt still replays its recorded outcome. Once the resource record
@@ -105,12 +129,14 @@ the candidate again and invokes the scheduler's assignment checks in the
 same transaction as the quota changes. A different candidate or revision
 returns `ephemeral_admission_changed`.
 
-Sorted indexes hold the active organisations, the active projects within
-each organisation, and a FIFO for each of the project's eight base priorities.
-The scheduler walks the ranked scope indexes and compares only the current
-heads of each priority. It gives requests one level of priority per eight
-project admissions, up to 7, with the original sequence as a tie-breaker.
-Cancelling and resubmitting resets the request age and preserves service debt.
+Sorted indexes hold the active organisations and the active projects within
+each organisation. Within a project, the fit index groups requests with the
+same placement requirements, policy inputs and base priority. The scheduler
+checks fit once per group. It looks at the oldest eligible request only in a
+group that fits. A request with its own preemption hold is checked separately.
+Requests gain one priority level per eight project admissions, up to 7, with
+original sequence breaking ties. Cancelling and resubmitting resets request
+age and preserves service debt.
 
 Both scopes pay the sum of CPU rounded up to 100 millicores, memory and GPU
 memory rounded up to 64 MiB each, and disk rounded up to 1 GiB. Work counters
@@ -123,12 +149,23 @@ equal service get a turn within N and N × P admissions respectively. With
 unequal sizes, the comparison is work: a maximum one-request charge separates
 continuously eligible peers starting at equal service. The equal-charge
 turn bound does not apply to unequal charges or temporarily blocked requests.
+The generated regression prints its seed, which can be replayed with
+`CANAVERAL_EPHEMERAL_FAIRNESS_SEED`.
 
-The fitting head path costs logarithmic index operations in the length of the
-queue, plus a bounded number of priority lookups and placement against the
-node set. It may read additional entries when earlier requests do not fit.
-There is no full-queue sort. The scale test measures one admission and the
-first 10,000 admissions from 100,000 waiting requests across 1,000 projects.
+For a project with W waiting requests in S distinct fit groups, one admission
+checks at most S groups against eligible nodes and reads at most W FIFO rows.
+FIFO reads normally stop after one live head per fitting group and can skip
+expired heads awaiting collection. A non-fitting group reads no FIFO rows,
+regardless of its depth. For each organisation visited, its waiting count caps
+the sum of W across its projects, and each project's waiting count caps its
+own contribution. Across organisations, add those bounds for each visited
+scope, plus the node scan and reserved-trigger checks. Both count limits are
+at most 100,000 per scope. The fit index is persistent and updated in the
+same transaction as the queue. The bounded waiting sweep backfills older
+format-8 queues. Projects being backfilled use their original priority index
+until their fit index is complete. Tests count group and request reads with
+1,000, 10,000 and 100,000 blocked requests and measure the first 10,000
+admissions from 100,000 fitting requests across 1,000 projects.
 
 A full-node request can still wait behind small requests when no node
 drains. Automatically holding shared nodes for old requests would change the
@@ -169,7 +206,10 @@ an uncertain workload elsewhere.
 ## API and credentials
 
 Under a project, `ephemeral-requests` supports list, submit, read, placement
-explanation, cancel, renew and release. A new submission returns the resource
+explanation, cancel, renew and release. Submission optionally specifies
+`queueTtlSeconds`, which defaults to the effective queue lifetime limit.
+Renewal specifies `ttlSeconds` of remaining time at apply and must extend
+the current deadline within the existing lease and policy limits. A new submission returns the resource
 with HTTP 201 even when its state is refused. Project owners and members may
 submit and act on leases. Viewers may list, read and see placement readiness.
 A project key can independently carry `ephemeral:use` for these operations.

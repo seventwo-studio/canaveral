@@ -187,6 +187,8 @@ impl From<Object> for WireSubject {
             | Collection::EphemeralHoldDeadline
             | Collection::EphemeralTerminal
             | Collection::EphemeralRank { .. }
+            | Collection::EphemeralShapes { .. }
+            | Collection::EphemeralShapeQueue { .. }
             | Collection::EphemeralPriority { .. } => {
                 unreachable!("internal queue row has no watch subject")
             }

@@ -12,7 +12,12 @@ info:
     collection. watchCursor is the page's change checkpoint where applicable.
     Deadlines and expiry use the installation clock, anchored at bootstrap
     and advanced by committed elapsed time. It can lag wall time when control
-    is unavailable.
+    is unavailable. Clients supply relative lifetimes. Expiring resources and
+    credentials include Canaveral-Logical-Time, Canaveral-Expires-At and
+    Canaveral-Remaining-Seconds response headers. A list reports the clock
+    in Canaveral-Logical-Time for interpreting the items' logical deadlines.
+    Ephemeral submission, renewal and placement explanation return
+    ephemeral_clock_unavailable (503) when the installation cannot advance its clock.
 servers:
   - url: /api/v1
 paths:
@@ -40,6 +45,8 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralPage'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -77,6 +84,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralRequest'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -117,7 +127,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: '#/components/schemas/EphemeralSpec'}
+            schema: {$ref: '#/components/schemas/EphemeralSubmit'}
       responses:
         "201":
           description: Success
@@ -125,6 +135,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralRequest'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -168,6 +181,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralRequest'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -216,6 +232,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralRequest'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -259,6 +278,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/EphemeralRequest'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -366,8 +388,11 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/EphemeralPolicy'}
       responses:
-        "204":
-          description: Policy stored
+        "200":
+          description: Policy stored. Counts report current requests subject to over-limit waiting or held usage.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -436,8 +461,11 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/EphemeralPolicy'}
       responses:
-        "204":
-          description: Policy stored
+        "200":
+          description: Policy stored. Counts report current requests subject to over-limit waiting or held usage.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -504,8 +532,11 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/EphemeralPolicy'}
       responses:
-        "204":
-          description: Policy stored
+        "200":
+          description: Policy stored. Counts report current requests subject to over-limit waiting or held usage.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicyImpact'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -941,6 +972,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Organisation'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime', description: Current committed installation time. Present when setup was issued.}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry', description: Absolute logical expiry or deadline. Present when setup was issued.}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds', description: Seconds until expiry, floored at zero. Present when setup was issued.}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -1099,6 +1133,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/OrganisationMember'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -1216,6 +1253,8 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SetupAuditPage'}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -1248,6 +1287,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SetupAudit'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag:
               description: Strong, quoted resource version.
               schema:
@@ -1284,6 +1326,10 @@ paths:
       responses:
         "204":
           description: Operation completed
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -1322,6 +1368,10 @@ paths:
       responses:
         "204":
           description: Operation completed
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
         "400": {$ref: '#/components/responses/Problem400'}
         "401": {$ref: '#/components/responses/Problem401'}
         "403": {$ref: '#/components/responses/Problem403'}
@@ -2067,6 +2117,9 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SessionCreated'}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             Set-Cookie:
               description: Cookie delivery only. Sets cnv_session with HttpOnly, SameSite=Strict, Path=/api/v1 and Secure under TLS.
               schema:
@@ -2313,6 +2366,8 @@ paths:
           description: "Success"
           content:
             application/json: {"schema":{"$ref":"#/components/schemas/JoinTokenPage"}}
+          headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
         "400": {"$ref":"#/components/responses/Problem400"}
         "404": {"$ref":"#/components/responses/Problem404"}
         "405": {"$ref":"#/components/responses/Problem405"}
@@ -2340,6 +2395,9 @@ paths:
           content:
             application/json: {"schema":{"$ref":"#/components/schemas/JoinToken"}}
           headers:
+            Canaveral-Logical-Time: {$ref: '#/components/headers/LogicalTime'}
+            Canaveral-Expires-At: {$ref: '#/components/headers/LogicalExpiry'}
+            Canaveral-Remaining-Seconds: {$ref: '#/components/headers/RemainingSeconds'}
             ETag: {"schema":{"type":"string","pattern":"^\"[1-9][0-9]*\"$"}}
         "400": {"$ref":"#/components/responses/Problem400"}
         "403": {"$ref":"#/components/responses/Problem403"}
@@ -2376,6 +2434,16 @@ paths:
         "500": {"$ref":"#/components/responses/Problem500"}
         "503": {"$ref":"#/components/responses/Problem503"}
 components:
+  headers:
+    LogicalTime:
+      description: Current committed installation time.
+      schema: {type: integer, minimum: 0}
+    LogicalExpiry:
+      description: Absolute logical expiry or deadline.
+      schema: {type: integer, minimum: 0}
+    RemainingSeconds:
+      description: Seconds until expiry, floored at zero.
+      schema: {type: integer, minimum: 0}
   securitySchemes:
     sessionCookie:
       type: apiKey
@@ -2658,7 +2726,7 @@ components:
                   code:
                     enum: [internal]
     Problem503:
-      description: Store unavailable
+      description: The store or ephemeral clock is unavailable.
       content:
         application/problem+json:
           schema:
@@ -2668,7 +2736,7 @@ components:
                   status:
                     const: 503
                   code:
-                    enum: [unavailable]
+                    enum: [unavailable, ephemeral_clock_unavailable]
   schemas:
     EphemeralKind:
       enum: [linux_sandbox, desktop, mobile_device, browser_session]
@@ -2690,6 +2758,22 @@ components:
         priority: {type: integer, minimum: 0, maximum: 7}
         preemptible: {type: boolean}
         queueDeadline: {$ref: '#/components/schemas/Timestamp'}
+    EphemeralSubmit:
+      type: object
+      additionalProperties: false
+      required: [kind, image, imageSource, architecture, workloadKind, resources, durationSeconds, access, priority, preemptible]
+      properties:
+        kind: {$ref: '#/components/schemas/EphemeralKind'}
+        image: {type: string, minLength: 1, maxLength: 512}
+        imageSource: {$ref: '#/components/schemas/EphemeralImageSource'}
+        architecture: {type: string, minLength: 1, maxLength: 64}
+        workloadKind: {enum: [general, macos_guest, ios_simulator]}
+        resources: {$ref: '#/components/schemas/ResourceAmounts'}
+        durationSeconds: {type: integer, minimum: 1, maximum: 4294967295}
+        access: {$ref: '#/components/schemas/EphemeralNetworkAccess'}
+        priority: {type: integer, minimum: 0, maximum: 7}
+        preemptible: {type: boolean}
+        queueTtlSeconds: {type: integer, minimum: 1, maximum: 86400, description: Defaults to the effective queue lifetime limit.}
     EphemeralImageSource:
       enum: [installation, registry]
     EphemeralNetworkAccess:
@@ -2718,6 +2802,13 @@ components:
           uniqueItems: true
           items: {$ref: '#/components/schemas/EphemeralImageSource'}
         networkAccess: {$ref: '#/components/schemas/EphemeralNetworkAccess'}
+    EphemeralPolicyImpact:
+      type: object
+      additionalProperties: false
+      required: [waitingOverLimit, heldOverLimit]
+      properties:
+        waitingOverLimit: {type: integer, minimum: 0}
+        heldOverLimit: {type: integer, minimum: 0}
     EphemeralRequest:
       description: Durable request. A refused submission returns this resource with a refusal reason.
       type: object
@@ -2750,9 +2841,9 @@ components:
     EphemeralRenew:
       type: object
       additionalProperties: false
-      required: [deadline]
+      required: [ttlSeconds]
       properties:
-        deadline: {$ref: '#/components/schemas/Timestamp'}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: New remaining lease duration at apply time. Must extend the deadline within its lifetime limit.}
     EphemeralPage:
       type: object
       additionalProperties: false
@@ -3021,7 +3112,7 @@ components:
       type: integer
       minimum: 0
       maximum: 9007199254740991
-      description: UTC Unix seconds.
+      description: Unix seconds. Expiry and lease timestamps use the installation clock anchored to UTC at bootstrap.
     Version:
       type: integer
       minimum: 1
@@ -3096,6 +3187,7 @@ components:
         - ephemeral_intent_conflict
         - ephemeral_transition
         - ephemeral_quota
+        - ephemeral_clock_unavailable
         - ephemeral_policy_denied
         - ephemeral_unsatisfiable
         - ephemeral_admission_changed
@@ -3552,11 +3644,10 @@ components:
       required:
         - id
         - token
-        - expiresAt
       properties:
         id: {$ref: '#/components/schemas/Id'}
         token: {$ref: '#/components/schemas/SetupToken'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, default: 86400}
     NamePatch:
       type: object
       additionalProperties: false
@@ -3647,11 +3738,10 @@ components:
       required:
         - memberId
         - token
-        - expiresAt
       properties:
         memberId: {$ref: '#/components/schemas/Id'}
         token: {$ref: '#/components/schemas/SetupToken'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, default: 86400}
         note:
           description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
           anyOf:
@@ -3660,11 +3750,11 @@ components:
     FirstOwnerSetupPut:
       type: object
       additionalProperties: false
-      required: [id, token, expiresAt]
+      required: [id, token]
       properties:
         id: {$ref: '#/components/schemas/Id', description: Client-chosen ID for the new setup audit record.}
         token: {$ref: '#/components/schemas/SetupToken'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Must be in the future and at most 24 hours after issuance.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, default: 86400}
         note:
           description: Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved.
           anyOf:

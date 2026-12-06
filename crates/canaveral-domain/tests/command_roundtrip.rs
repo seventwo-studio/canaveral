@@ -537,10 +537,24 @@ fn samples() -> Golden {
             },
         ),
     ];
+    let relative = (
+        Actor::Internal,
+        Mutation::RelativeTime {
+            seconds: None,
+            mutation: Box::new(Mutation::SignIn {
+                account_id: id,
+                checked_version: version,
+                session_id: id,
+                verifier,
+                expires_at: 0,
+            }),
+        },
+    );
     let commands = mutations
         .into_iter()
         .chain(cluster_mutations)
         .chain(ephemeral_mutations)
+        .chain([relative])
         .map(|(actor, mutation)| {
             Command::V2(CommandV2 {
                 actor,
@@ -678,6 +692,8 @@ fn samples() -> Golden {
                 expires_at,
             }),
             Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: at + 15 }]),
+            Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
+            Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
             Applied::Empty,
         ])
         .chain(ErrorCode::ALL.iter().copied().map(Applied::Rejected))

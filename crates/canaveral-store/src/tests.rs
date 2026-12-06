@@ -3012,6 +3012,7 @@ async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() 
     let directory = tempdir().unwrap();
     let standalone = create(&directory.path().join("clock.db")).await;
     bootstrap(&standalone).await;
+    assert!(standalone.ephemeral_clock_available().await.unwrap());
     assert!(
         !matches_identity(&tick, standalone.identity()),
         "forwarded clock must be refused"
@@ -3052,6 +3053,7 @@ async fn clock_proposals_are_local_to_standalone_until_term_provenance_exists() 
     .await
     .unwrap();
     bootstrap(&replica).await;
+    assert!(!replica.ephemeral_clock_available().await.unwrap());
     let before = replica.health().await.unwrap().last_applied;
     assert_eq!(
         replica.propose(tick).await.unwrap(),

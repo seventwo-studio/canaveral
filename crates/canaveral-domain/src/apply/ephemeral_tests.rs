@@ -324,7 +324,10 @@ fn ephemeral_lifecycle_quota_policy_and_deduplication() {
                 policy: restricted
             }
         ),
-        Applied::Empty
+        Applied::EphemeralPolicyChanged {
+            waiting: 0,
+            held: 0
+        }
     );
     assert_eq!(
         state(
@@ -828,7 +831,10 @@ fn run_generated(seed: u64, turns: u64) {
                     policy: policy.clone()
                 }
             ),
-            Applied::Empty
+            Applied::EphemeralPolicyChanged {
+                waiting: 0,
+                held: 0
+            }
         );
     }
     let mut seen: Vec<(ProjectScope, Uuid)> = Vec::new();
@@ -837,6 +843,10 @@ fn run_generated(seed: u64, turns: u64) {
         let op = 100 + turn;
         let scope = projects[rng.next(projects.len() as u64) as usize];
         let request_id = id(u128::from(op));
+        let previous = limits
+            .keys()
+            .map(|&scope| (scope, ephemeral::usage(&tx, scope).unwrap()))
+            .collect::<BTreeMap<_, _>>();
         let (actor, mutation) = match rng.next(18) {
             0..=4 => {
                 seen.push((scope, request_id));
@@ -982,6 +992,24 @@ fn run_generated(seed: u64, turns: u64) {
                         let scope = EphemeralScope::Project { project };
                         let mut policy = limits[&scope].clone();
                         policy.max_size = cpu(300 + rng.next(201));
+                        policy.waiting.resources = cpu(100
+                            + rng.next(
+                                policy
+                                    .waiting
+                                    .resources
+                                    .cpu_millicores
+                                    .saturating_sub(99)
+                                    .max(1),
+                            ));
+                        policy.held.resources = cpu(100
+                            + rng.next(
+                                policy
+                                    .held
+                                    .resources
+                                    .cpu_millicores
+                                    .saturating_sub(99)
+                                    .max(1),
+                            ));
                         (owner, Mutation::SetEphemeralPolicy { scope, policy })
                     }
                     _ => (
@@ -1040,15 +1068,33 @@ fn run_generated(seed: u64, turns: u64) {
                 }
             }
         }
-        for (&scope, policy) in &limits {
+        for &scope in limits.keys() {
+            let policy = ephemeral::policy(&tx, scope)
+                .map_err(projection_failure)
+                .unwrap();
             let actual = ephemeral::usage(&tx, scope).unwrap();
             assert_eq!(
                 actual,
                 observed.remove(&scope).unwrap_or_default(),
                 "seed {seed}, turn {turn}"
             );
-            assert!(actual.held.fits(policy.held));
-            assert!(actual.waiting.fits(policy.waiting));
+            for (now, before, limit) in [
+                (actual.held, previous[&scope].held, policy.held),
+                (actual.waiting, previous[&scope].waiting, policy.waiting),
+            ] {
+                assert!(
+                    now.count <= limit.count.max(before.count),
+                    "seed {seed}, turn {turn}"
+                );
+                assert!(
+                    now.resources.cpu_millicores
+                        <= limit
+                            .resources
+                            .cpu_millicores
+                            .max(before.resources.cpu_millicores),
+                    "seed {seed}, turn {turn}"
+                );
+            }
         }
         for node in [HOST, SECOND] {
             let ledger = mutation::node_ledger(&tx, node.node_id).unwrap();
@@ -1193,9 +1239,13 @@ fn ephemeral_admission_skips_blocked_head_and_scales() {
         );
         tx.put(
             ephemeral::priority_key(scope, 1, index),
-            Record::Resource(resource),
+            Record::Resource(resource.clone()),
         )
         .unwrap();
+        let Resource::Ephemeral(value) = resource else {
+            unreachable!()
+        };
+        seed_fit_index(&mut tx, &value);
     }
     let started = std::time::Instant::now();
     assert_eq!(admit_and_confirm_failure(&mut tx, 1).request_id, id(1));
@@ -1273,7 +1323,10 @@ fn ephemeral_quotas_enforce_each_dimension_independently() {
                     10,
                     Mutation::SetEphemeralPolicy { scope, policy }
                 ),
-                Applied::Empty
+                Applied::EphemeralPolicyChanged {
+                    waiting: 0,
+                    held: 0
+                }
             );
         }
         let spec = EphemeralSpec {
@@ -1626,7 +1679,13 @@ fn ephemeral_ceiling_stranded_wait_and_host_failure() {
         send(&mut tx, owner, 2, 10, ceiling.clone()),
         Applied::Rejected(ErrorCode::Forbidden | ErrorCode::NotFound)
     ));
-    assert_eq!(send(&mut tx, operator, 3, 10, ceiling), Applied::Empty);
+    assert_eq!(
+        send(&mut tx, operator, 3, 10, ceiling),
+        Applied::EphemeralPolicyChanged {
+            waiting: 0,
+            held: 0
+        }
+    );
     assert_eq!(
         send(
             &mut tx,
@@ -1816,13 +1875,28 @@ fn ephemeral_terminal_history_has_a_count_and_time_limit() {
 
 #[test]
 fn ephemeral_equal_charge_bounds_hold_for_generated_arrivals() {
-    for seed in 201..=208 {
+    let mut random = [0; 8];
+    getrandom::fill(&mut random).unwrap();
+    let fresh = std::env::var("CANAVERAL_EPHEMERAL_FAIRNESS_SEED").map_or_else(
+        |_| u64::from_ne_bytes(random).max(1),
+        |value| {
+            value
+                .parse::<u64>()
+                .expect("fairness seed is a nonzero u64")
+                .max(1)
+        },
+    );
+    for (seed, max_cpu) in (201..=208)
+        .map(|seed| (seed, 100u64))
+        .chain([(fresh, 1000)])
+    {
         eprintln!("ephemeral round bounds seed {seed}");
         let mut rng = Rng(seed);
         let (mut tx, _, owner, account) = world();
         let org_count = 2 + rng.next(4);
         let project_count = 1 + rng.next(4);
         let mut jobs = Vec::new();
+        let mut remaining = BTreeMap::new();
         for org in 0..org_count {
             for child in 0..project_count {
                 let scope = project(u128::from(100 + org), u128::from(child + 1));
@@ -1831,8 +1905,14 @@ fn ephemeral_equal_charge_bounds_hold_for_generated_arrivals() {
                     scope,
                     &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
                 );
+                remaining.insert(scope, 6);
                 for _ in 0..6 {
-                    jobs.push((scope, 1 + rng.next(100), rng.next(8) as u8));
+                    let cpu = if max_cpu == 100 {
+                        1 + rng.next(100)
+                    } else {
+                        101 + rng.next(900)
+                    };
+                    jobs.push((scope, cpu, rng.next(8) as u8));
                 }
             }
         }
@@ -1861,8 +1941,47 @@ fn ephemeral_equal_charge_bounds_hold_for_generated_arrivals() {
         }
         let mut org_last = BTreeMap::new();
         let mut project_last = BTreeMap::new();
+        let mut org_work = BTreeMap::<_, u64>::new();
+        let mut project_work = BTreeMap::<_, u64>::new();
         for turn in 1..=4 * org_count * project_count {
-            let scope = admit_and_confirm_failure(&mut tx, 201 + turn * 2).project;
+            let next = admit_and_confirm_failure(&mut tx, 201 + turn * 2);
+            let View::Resource(Resource::Ephemeral(value)) =
+                read_ephemeral(&tx, owner, next.project, next.request_id).unwrap()
+            else {
+                unreachable!()
+            };
+            let scope = next.project;
+            let charge = value.spec.resources.cpu_millicores.div_ceil(100);
+            *org_work.entry(scope.organisation_id).or_default() += charge;
+            *project_work.entry(scope).or_default() += charge;
+            if max_cpu > 100 {
+                let unserved = remaining.get_mut(&scope).unwrap();
+                *unserved -= 1;
+                // Scopes leave the comparison when they run out of work.
+                let cap = max_cpu.div_ceil(100);
+                let mut org_bounds = (u64::MAX, 0);
+                for org in 100..100 + org_count {
+                    let mut work = (1..=project_count)
+                        .map(|child| project(u128::from(org), u128::from(child)))
+                        .filter(|child| remaining[child] > 0)
+                        .map(|child| project_work.get(&child).copied().unwrap_or_default());
+                    let Some(first) = work.next() else { continue };
+                    let (min, max) = work.fold((first, first), |(min, max), value| {
+                        (min.min(value), max.max(value))
+                    });
+                    assert!(max - min <= cap, "seed {seed}, turn {turn}");
+                    let work = org_work
+                        .get(&id(u128::from(org)))
+                        .copied()
+                        .unwrap_or_default();
+                    org_bounds = (org_bounds.0.min(work), org_bounds.1.max(work));
+                }
+                assert!(
+                    org_bounds.1.saturating_sub(org_bounds.0) <= cap,
+                    "seed {seed}, turn {turn}"
+                );
+                continue;
+            }
             let old_org = org_last
                 .insert(scope.organisation_id, turn)
                 .unwrap_or_default();
@@ -1870,8 +1989,10 @@ fn ephemeral_equal_charge_bounds_hold_for_generated_arrivals() {
             assert!(turn - old_org <= org_count);
             assert!(turn - old_project <= org_count * project_count);
         }
-        assert_eq!(org_last.len() as u64, org_count);
-        assert_eq!(project_last.len() as u64, org_count * project_count);
+        if max_cpu == 100 {
+            assert_eq!(org_last.len() as u64, org_count);
+            assert_eq!(project_last.len() as u64, org_count * project_count);
+        }
     }
 }
 
@@ -1914,4 +2035,264 @@ fn ephemeral_refusal_limit_resets_by_logical_minute() {
         ),
         EphemeralState::Refused,
     );
+}
+
+#[test]
+fn ephemeral_policy_reduction_drains_existing_usage() {
+    for ceiling in [true, false] {
+        let (mut tx, operator, owner, _) = world();
+        state(
+            send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(100))),
+            EphemeralState::Waiting,
+        );
+        let expected = choose(&tx, 10).unwrap();
+        state(
+            send(
+                &mut tx,
+                CONTROL_ACTOR,
+                2,
+                10,
+                Mutation::AdmitEphemeral {
+                    expected,
+                    lease_id: id(90),
+                },
+            ),
+            EphemeralState::Admitted,
+        );
+        state(
+            send(&mut tx, owner, 3, 10, submit(PROJECT, id(2), spec(100))),
+            EphemeralState::Waiting,
+        );
+
+        let [org, child] = EphemeralScope::for_project(PROJECT);
+        let mut policy = EphemeralPolicy::default();
+        policy.waiting.resources = cpu(50);
+        policy.held.resources = cpu(50);
+        let (actor, reduction) = if ceiling {
+            (
+                operator,
+                Mutation::SetEphemeralCeiling {
+                    organisation_id: PROJECT.organisation_id,
+                    policy,
+                },
+            )
+        } else {
+            (owner, Mutation::SetEphemeralPolicy { scope: org, policy })
+        };
+        assert_eq!(
+            send(&mut tx, actor, 4, 10, reduction),
+            Applied::EphemeralPolicyChanged {
+                waiting: 1,
+                held: 1
+            }
+        );
+        assert!(choose(&tx, 10).is_none());
+        let before = [org, child].map(|scope| ephemeral::usage(&tx, scope).unwrap());
+        assert_eq!(
+            state(
+                send(&mut tx, owner, 5, 10, submit(PROJECT, id(3), spec(20))),
+                EphemeralState::Refused
+            )
+            .refusal,
+            Some(ErrorCode::EphemeralQuota)
+        );
+        assert_eq!(
+            send(
+                &mut tx,
+                owner,
+                6,
+                10,
+                Mutation::RenewEphemeral {
+                    project: PROJECT,
+                    request_id: id(1),
+                    deadline: 150,
+                },
+            ),
+            Applied::Rejected(ErrorCode::EphemeralPolicyDenied)
+        );
+        assert_eq!(
+            [org, child].map(|scope| ephemeral::usage(&tx, scope).unwrap()),
+            before
+        );
+        tick(&mut tx, 10, 1, 10);
+        assert!(matches!(
+            read_ephemeral(&tx, owner, PROJECT, id(2)),
+            Ok(View::Resource(Resource::Ephemeral(value)))
+                if value.state == EphemeralState::Refused
+                    && value.refusal == Some(ErrorCode::EphemeralPolicyDenied)
+        ));
+        assert!(matches!(
+            read_ephemeral(&tx, owner, PROJECT, id(1)),
+            Ok(View::Resource(Resource::Ephemeral(value)))
+                if value.state == EphemeralState::Admitted && value.lease.unwrap().deadline == 110
+        ));
+        for scope in [org, child] {
+            let usage = ephemeral::usage(&tx, scope).unwrap();
+            assert_eq!(usage.waiting.count, 0);
+            assert_eq!(usage.held.count, 1);
+        }
+    }
+}
+
+struct AdmissionReads<'a> {
+    inner: &'a MemoryTransaction,
+    requests: std::cell::Cell<usize>,
+    shapes: std::cell::Cell<usize>,
+}
+
+impl Reader for AdmissionReads<'_> {
+    fn get(&self, key: &RecordKey) -> StorageResult<Option<Record>> {
+        self.inner.get(key)
+    }
+
+    fn objects(
+        &self,
+        collection: Collection,
+        after: Option<Uuid>,
+        limit: usize,
+    ) -> StorageResult<Vec<(Object, Record)>> {
+        let rows = self.inner.objects(collection, after, limit)?;
+        let counter = match collection {
+            Collection::EphemeralShapes { .. } => &self.shapes,
+            Collection::EphemeralShapeQueue { .. } | Collection::EphemeralPriority { .. } => {
+                &self.requests
+            }
+            _ => return Ok(rows),
+        };
+        counter.set(counter.get() + rows.len());
+        Ok(rows)
+    }
+
+    fn change_bounds(&self) -> StorageResult<(Cursor, Cursor)> {
+        self.inner.change_bounds()
+    }
+
+    fn change_rows(&self, after: Cursor, limit: usize) -> StorageResult<Vec<ChangeRecord>> {
+        self.inner.change_rows(after, limit)
+    }
+}
+
+fn seed_fit_index(tx: &mut MemoryTransaction, value: &EphemeralRequest) {
+    let mut plan = Plan::new(Applied::Empty);
+    ephemeral::index_shape(&mut plan, tx, value, true)
+        .map_err(projection_failure)
+        .unwrap();
+    for (key, row) in plan.writes {
+        tx.put(key, row).unwrap();
+    }
+}
+
+#[test]
+fn clock_backfills_pre_index_waiting_rows_without_changing_admission() {
+    let (mut tx, _, owner, _) = world();
+    let waiting = state(
+        send(&mut tx, owner, 1, 10, submit(PROJECT, id(1), spec(950))),
+        EphemeralState::Waiting,
+    );
+    let indexed = choose(&tx, 10);
+    let mut plan = Plan::new(Applied::Empty);
+    ephemeral::index_shape(&mut plan, &tx, &waiting, false)
+        .map_err(projection_failure)
+        .unwrap();
+    for (key, row) in plan.writes {
+        tx.put(key, row).unwrap();
+    }
+    let count = RecordKey::EphemeralShapeCount(PROJECT);
+    assert_eq!(tx.get(&count).unwrap(), None);
+    assert_eq!(choose(&tx, 10), indexed);
+    tick(&mut tx, 10, 1, 9_000);
+    assert_eq!(
+        tx.get(&count).unwrap(),
+        Some(Record::EphemeralShapeCount(1))
+    );
+    assert_eq!(choose(&tx, 11), indexed);
+}
+
+#[test]
+fn ephemeral_admission_skips_whole_nonfitting_shapes() {
+    for waiting in [1_000u32, 10_000, 100_000] {
+        let (mut tx, _, owner, account) = world();
+        let other = project(99, 1);
+        let running = project(100, 1);
+        for scope in [other, running] {
+            put_tenant(
+                &mut tx,
+                scope,
+                &[(account, OrganisationRole::Owner, ProjectRole::Owner)],
+            );
+        }
+        state(
+            send(&mut tx, owner, 1, 10, submit(running, id(1), spec(950))),
+            EphemeralState::Waiting,
+        );
+        let expected = choose(&tx, 10).unwrap();
+        send(
+            &mut tx,
+            CONTROL_ACTOR,
+            2,
+            10,
+            Mutation::AdmitEphemeral {
+                expected,
+                lease_id: id(100),
+            },
+        );
+        let mut parked = state(
+            send(&mut tx, owner, 3, 10, submit(PROJECT, id(2), spec(950))),
+            EphemeralState::Waiting,
+        );
+        state(
+            send(&mut tx, owner, 4, 10, submit(other, id(3), spec(50))),
+            EphemeralState::Waiting,
+        );
+        for sequence in 3..=u64::from(waiting) + 1 {
+            parked.sequence = sequence;
+            parked.id = id(u128::from(sequence) + 100);
+            seed_fit_index(&mut tx, &parked);
+            tx.put(
+                ephemeral::priority_key(PROJECT, 1, sequence),
+                Record::Resource(Resource::Ephemeral(Box::new(parked.clone()))),
+            )
+            .unwrap();
+        }
+        let mut queue = ephemeral::queue(&tx).unwrap();
+        queue.waiting = u64::from(waiting) + 1;
+        queue.sequence = u64::from(waiting) + 2;
+        tx.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue))
+            .unwrap();
+        for scope in EphemeralScope::for_project(PROJECT) {
+            let mut usage = ephemeral::usage(&tx, scope).unwrap();
+            usage.waiting.count = waiting;
+            usage.waiting.resources = cpu(u64::from(waiting) * 950);
+            tx.put(
+                RecordKey::EphemeralUsage(scope),
+                Record::EphemeralUsage(usage),
+            )
+            .unwrap();
+        }
+        let reader = AdmissionReads {
+            inner: &tx,
+            requests: std::cell::Cell::new(0),
+            shapes: std::cell::Cell::new(0),
+        };
+        let start = std::time::Instant::now();
+        let next = choose(&reader, 10).unwrap();
+        let planning = start.elapsed();
+        assert_eq!(next.project, other);
+        assert_eq!(reader.shapes.get(), 2);
+        assert_eq!(reader.requests.get(), 1);
+        let start = std::time::Instant::now();
+        let applied = send(
+            &mut tx,
+            CONTROL_ACTOR,
+            5,
+            10,
+            Mutation::AdmitEphemeral {
+                expected: next,
+                lease_id: id(101),
+            },
+        );
+        let applying = start.elapsed();
+        state(applied, EphemeralState::Admitted);
+        eprintln!("{waiting} blocked: {planning:?} plan, {applying:?} apply with replay");
+    }
 }

@@ -232,6 +232,11 @@ pub type ReadResult<T> = StorageResult<Result<T, ErrorCode>>;
 /// All reads (including changes) acquire a linearizable barrier before opening
 /// their read snapshot. Committed rejections are ordinary proposal outcomes.
 pub trait Store: Send + Sync {
+    /// Whether this store can commit ticks through its local clock driver.
+    fn ephemeral_clock_available(&self) -> impl Future<Output = StorageResult<bool>> + Send {
+        std::future::ready(Ok(false))
+    }
+
     fn propose(&self, command: Command) -> impl Future<Output = StorageResult<Outcome>> + Send;
     fn read(&self, query: Query) -> impl Future<Output = ReadResult<Versioned<View>>> + Send;
     fn changes(
@@ -337,6 +342,10 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        Ok(true)
+    }
+
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
         let mut tx = self.state.lock().map_err(|_| StoreError::Unavailable)?;
         let mut candidate = tx.clone();

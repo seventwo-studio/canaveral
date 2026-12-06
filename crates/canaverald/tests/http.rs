@@ -160,6 +160,7 @@ impl Reply {
         }
         if let Some(headers) = response.get("headers").and_then(Value::as_object) {
             for (name, spec) in headers {
+                let spec = deref(spec);
                 if let Some(value) = self.headers.get(name) {
                     let value = value.to_str().unwrap();
                     let value = if spec["schema"]["type"] == "integer" {
@@ -174,6 +175,9 @@ impl Reply {
                     );
                 } else {
                     let optional = name == "Set-Cookie"
+                        || (method == Method::PUT
+                            && template == "/organisations/{organisationId}"
+                            && name.starts_with("Canaveral-"))
                         || (name == "Retry-After"
                             && self.json()["code"] == "receipt_quota_exceeded");
                     assert!(optional, "required response header {name} absent");
@@ -1043,7 +1047,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     ]);
     let setup = || {
         json!({
-            "id": id(901), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800,
+            "id": id(901), "token": credential(CredentialKind::Setup), "ttlSeconds": 1800,
         })
     };
     let name = || json!({"name": "Changed"});
@@ -1084,7 +1088,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         "issueSetupCredential" => {
             ids.insert("setupId", id(904));
             Some(
-                json!({"memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800}),
+                json!({"memberId": id(8), "token": credential(CredentialKind::Setup), "ttlSeconds": 1800}),
             )
         }
         "issueFirstOwnerSetup" => {
@@ -1094,7 +1098,7 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             Some(json!({
                 "id": if actor == "operator_member" { id(905) } else { id(906) },
                 "token": credential(CredentialKind::Setup),
-                "expiresAt": time() + 1800
+                "ttlSeconds": 1800
             }))
         }
         "createProject" => {
@@ -1116,8 +1120,13 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
                 json!({"name": "New key", "actions": ["project:read"], "token": credential(CredentialKind::ProjectKey)}),
             )
         }
-        "submitEphemeral" => Some(json!(ephemeral_spec())),
-        "renewEphemeral" => Some(json!({"deadline": time() + 4000})),
+        "submitEphemeral" => {
+            let mut spec = json!(ephemeral_spec());
+            spec.as_object_mut().unwrap().remove("queueDeadline");
+            spec["queueTtlSeconds"] = json!(1800);
+            Some(spec)
+        }
+        "renewEphemeral" => Some(json!({"ttlSeconds": 4000})),
         "setOrganisationEphemeralPolicy"
         | "setProjectEphemeralPolicy"
         | "setOrganisationEphemeralCeiling" => Some(json!(EphemeralPolicy::default())),
@@ -1433,7 +1442,7 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
     let operator = f.auth("operator");
     let token = credential(CredentialKind::Setup);
     let body = json!({
-        "id": id(905), "token": token, "expiresAt": time() + 1800, "note": "Replacement",
+        "id": id(905), "token": token, "ttlSeconds": 1800, "note": "Replacement",
     });
     let operation = Uuid::new_v4();
 
@@ -1931,7 +1940,7 @@ async fn member_rename_and_invitation_note_follow_watch_visibility() {
     let audit = format!("/organisations/{}/setup-credentials", f.org);
     let invitation = format!("{audit}/{}", id(904));
     let mut input = json!({
-        "memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800,
+        "memberId": id(8), "token": credential(CredentialKind::Setup), "ttlSeconds": 1800,
     });
     for bad_note in [" ", CredentialKind::Session.prefix()] {
         input["note"] = json!(bad_note);
@@ -3025,7 +3034,7 @@ async fn existing_account_accepts_invitation() {
             owner,
             Some(json!({
                 "role": "member",
-                "setup": {"id": id(101), "token": token, "expiresAt": time() + 1800}
+                "setup": {"id": id(101), "token": token, "ttlSeconds": 1800}
             })),
             None,
         )
@@ -3960,5 +3969,259 @@ async fn ephemeral_http_hides_foreign_requests_and_reservations() {
         .await;
     queue.assert_status(200);
     assert_eq!(queue.json(), json!({"waiting": 0}));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn relative_lifetimes_after_downtime() {
+    let store = Arc::new(MemoryStore::default());
+    let at = time() - 7_200;
+    let node_id = canaverald::NodeIdentity::TRANSIENT_NODE_ID;
+    let node = NodeActor {
+        node_id,
+        incarnation: 1,
+    };
+    let bootstrap = credential(CredentialKind::Setup);
+    proposal(
+        &store,
+        Actor::Internal,
+        Mutation::Initialise {
+            installation_id: id(1001),
+            node_id,
+            installation_name: "Clock fixture".into(),
+            node_name: "Clock fixture".into(),
+            inventory: NodeInventory {
+                platform: HostPlatform::Linux,
+                architecture: std::env::consts::ARCH.into(),
+                logical_cpus: 1,
+                memory_bytes: 4096,
+                gpu_memory_bytes: None,
+                reported_at: at,
+                disk: None,
+                os_name: None,
+                os_version: None,
+                virtualisation: None,
+                health: None,
+            },
+            operator_setup: grant(1002, &bootstrap, at + MAX_SETUP_LIFETIME),
+        },
+        None,
+        at,
+    )
+    .await;
+    let server = Server::start(Arc::clone(&store), None).await;
+    macro_rules! put {
+        ($path:expr, $auth:expr, $json:expr $(,)?) => {
+            server.send(Method::PUT, $path, $auth, Some($json), None)
+        };
+    }
+    let assert_timing = |reply: &Reply, issued: u64, lifetime: u64| {
+        assert_eq!(reply.headers["canaveral-logical-time"], issued.to_string());
+        assert_eq!(
+            reply.headers["canaveral-expires-at"],
+            (issued + lifetime).to_string()
+        );
+        assert_eq!(
+            reply.headers["canaveral-remaining-seconds"],
+            lifetime.to_string()
+        );
+    };
+    let operator = person(&store, &bootstrap).await;
+    let session = put!(
+        &format!("/auth/sessions/{}", id(1000)),
+        &Auth::default(),
+        login_body(operator.account, PASSWORD),
+    )
+    .await;
+    assert_timing(&session, at, MAX_SESSION_LIFETIME);
+
+    let work = tempfile::tempdir().unwrap();
+    let session_path = work.path().join("operator");
+    let operator_token = operator
+        .auth
+        .0
+        .as_deref()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    private_test_file(
+        &session_path,
+        &json!({"token": operator_token, "origin": server.base}).to_string(),
+    );
+    let created = cli(&server, &session_path, &["org", "create", "Clock fixture"]).await;
+    let org = created["organisation"]["id"].as_str().unwrap();
+    let organisation_path = format!("/organisations/{org}");
+    let setup_path = format!("{organisation_path}/first-owner-setup");
+    let replacement = credential(CredentialKind::Setup);
+    let replaced = put!(
+        &setup_path,
+        &operator.auth,
+        json!({"id": id(1003), "token": replacement, "ttlSeconds": 110}),
+    )
+    .await;
+    assert_eq!(replaced.status, 204);
+    assert_timing(&replaced, at, 110);
+    let owner = person(&store, &replacement).await;
+    let org_id = Uuid::parse_str(org).unwrap();
+    let member_path = format!("{organisation_path}/members/{}", id(1004));
+    let invitation = credential(CredentialKind::Setup);
+    let setup = json!({"id": id(1005), "token": invitation, "ttlSeconds": 120});
+    let member = put!(
+        &member_path,
+        &owner.auth,
+        json!({"role": "member", "setup": setup}),
+    )
+    .await;
+    assert_eq!(member.status, 201);
+    assert_timing(&member, at, 120);
+    let issue_path = format!("{organisation_path}/setup-credentials/{}", id(1006));
+    let new_token = credential(CredentialKind::Setup);
+    let old = put!(
+        &issue_path,
+        &owner.auth,
+        json!({"memberId": id(1004), "token": new_token, "expiresAt": time() + 120}),
+    )
+    .await;
+    old.code(ErrorCode::InvalidRequest);
+    let issued = put!(
+        &issue_path,
+        &owner.auth,
+        json!({"memberId": id(1004), "token": new_token}),
+    )
+    .await;
+    assert_eq!(issued.status, 204);
+    assert_timing(&issued, at, MAX_SETUP_LIFETIME);
+    let join_path = format!("/join-tokens/{}", id(1007));
+    let join = put!(
+        &join_path,
+        &operator.auth,
+        json!({"token": credential(CredentialKind::Join), "ttlSeconds": 90}),
+    )
+    .await;
+    assert_eq!(join.status, 201);
+    assert_timing(&join, at, 90);
+
+    proposal(
+        &store,
+        operator.actor,
+        Mutation::ConfigureNode {
+            node,
+            name: None,
+            tenancy: None,
+            roles: Some(NodeRoles {
+                control: true,
+                host: BTreeSet::from([HostRole::Vm]),
+            }),
+            budgets: Some(NodeBudgets {
+                ephemeral: Resources {
+                    cpu_millicores: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        },
+        Some(1),
+        time(),
+    )
+    .await;
+    let scope = project(&store, owner.actor, org_id, 1008).await;
+    let project_token = credential(CredentialKind::ProjectKey);
+    let key_path = format!(
+        "{organisation_path}/projects/{}/keys/{}",
+        scope.project_id,
+        id(1009)
+    );
+    let created_key = put!(
+        &key_path,
+        &owner.auth,
+        json!({"name": "Clock fixture", "token": project_token, "actions": ["ephemeral:use"]})
+    )
+    .await;
+    assert_eq!(created_key.status, 201);
+    assert!(!created_key.headers.contains_key("canaveral-expires-at"));
+    let key_auth = Auth::key(&project_token);
+    let path = format!(
+        "{organisation_path}/projects/{}/ephemeral-requests/{}",
+        scope.project_id,
+        id(1010)
+    );
+    let mut request = json!(ephemeral_spec());
+    request.as_object_mut().unwrap().remove("queueDeadline");
+    request["queueTtlSeconds"] = json!(720);
+    let mut absolute_request = request.clone();
+    absolute_request["queueDeadline"] = json!(time() + 720);
+    put!(&path, &key_auth, absolute_request)
+        .await
+        .code(ErrorCode::InvalidRequest);
+    let waiting = put!(&path, &key_auth, request).await;
+    assert_eq!(waiting.json()["state"], "waiting");
+    assert_eq!(waiting.json()["spec"]["queueDeadline"], at + 720);
+    assert_timing(&waiting, at, 720);
+
+    let View::EphemeralAdmission(Some(expected)) = store
+        .read(Query {
+            actor: Actor::Node(node),
+            at: time(),
+            kind: QueryKind::PlanEphemeralAdmission,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+    else {
+        panic!("request could not be admitted");
+    };
+    proposal(
+        &store,
+        Actor::Node(node),
+        Mutation::AdmitEphemeral {
+            expected,
+            lease_id: id(1011),
+        },
+        None,
+        time(),
+    )
+    .await;
+    testing::tick_to(&*store, at + 5).await;
+    let renew_path = format!("{path}/renew");
+    put!(&renew_path, &key_auth, json!({"deadline": time() + 300}))
+        .await
+        .code(ErrorCode::InvalidRequest);
+    let renewed = put!(&renew_path, &key_auth, json!({"ttlSeconds": 900})).await;
+    assert_eq!(renewed.status, 200);
+    assert_timing(&renewed, at + 5, 900);
+    assert_eq!(renewed.json()["lease"]["deadline"], at + 905);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ephemeral_api_refuses_new_work_without_a_clock_driver() {
+    let fixture = Fixture::build().await;
+    let server = Server::start_with(
+        Arc::new(ObservedStore::new(&fixture)),
+        ListenConfig::default(),
+    )
+    .await;
+    let path = format!("{}/ephemeral-requests/{}", fixture.project_path(), id(1012));
+    server
+        .send(
+            Method::PUT,
+            &path,
+            fixture.auth("project_owner"),
+            Some(json!({})),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
+    server
+        .send(
+            Method::PUT,
+            &format!("{path}/renew"),
+            fixture.auth("project_owner"),
+            Some(json!({"ttlSeconds": 120})),
+            None,
+        )
+        .await
+        .code(ErrorCode::EphemeralClockUnavailable);
     server.stop().await;
 }

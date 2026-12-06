@@ -109,6 +109,23 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
             Target::Object(obj(Collection::Nodes, node_id)),
             &[node_id],
         ),
+        RelativeTime {
+            mutation: ref inner,
+            ..
+        } if matches!(
+            **inner,
+            CreateOrganisation { setup: Some(_), .. }
+                | CreateOrganisationMember { .. }
+                | IssueSetup { .. }
+                | IssueFirstOwnerSetup { .. }
+                | SignIn { .. }
+                | SubmitEphemeral { .. }
+                | RenewEphemeral { .. }
+        ) =>
+        {
+            return mutation_access(inner)
+        }
+        RelativeTime { .. } => return Err(ErrorCode::InvalidRequest.into()),
         AdvanceClock { .. } => return Err(StoreError::Corrupt.into()),
         SetEphemeralCeiling {
             organisation_id, ..
@@ -308,7 +325,9 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
-        Mutation::AdvanceClock { .. } => Err(StoreError::Corrupt.into()),
+        Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
+            Err(StoreError::Corrupt.into())
+        }
         Mutation::Initialise {
             installation_id,
             node_id,

@@ -24,6 +24,8 @@ pub enum RecordKey {
     EphemeralService(EphemeralScope),
     EphemeralQueue,
     EphemeralHistory(ProjectScope),
+    EphemeralShapeCount(ProjectScope),
+    EphemeralShapeId { project: ProjectScope, fit: String },
     EphemeralRefusals(ProjectScope),
     EphemeralHold(Uuid),
     EphemeralTrigger(Object),
@@ -97,6 +99,8 @@ pub enum Record {
     EphemeralHold(ephemeral::Hold),
     EphemeralHoldNode(Uuid),
     EphemeralRank(EphemeralScope),
+    EphemeralShapeCount(u32),
+    EphemeralShapeId(Uuid),
     EphemeralHistory(std::collections::VecDeque<(Uuid, Object)>),
     EphemeralRefusals {
         minute: u64,
@@ -250,6 +254,8 @@ impl Collection {
             | Self::EphemeralHoldDeadline
             | Self::EphemeralTerminal
             | Self::EphemeralRank { .. }
+            | Self::EphemeralShapes { .. }
+            | Self::EphemeralShapeQueue { .. }
             | Self::EphemeralPriority { .. } => None,
             Self::OrganisationMembers { organisation_id }
             | Self::Projects { organisation_id }
@@ -286,6 +292,8 @@ impl Collection {
             | Self::EphemeralHoldDeadline
             | Self::EphemeralTerminal
             | Self::EphemeralRank { .. }
+            | Self::EphemeralShapes { .. }
+            | Self::EphemeralShapeQueue { .. }
             | Self::EphemeralPriority { .. } => return Action::Internal,
             Self::Nodes => GET_NODE,
             Self::JoinTokens => LIST_JOIN_TOKENS,
@@ -306,6 +314,8 @@ impl Collection {
             | Self::EphemeralHoldDeadline
             | Self::EphemeralTerminal
             | Self::EphemeralRank { .. }
+            | Self::EphemeralShapes { .. }
+            | Self::EphemeralShapeQueue { .. }
             | Self::EphemeralPriority { .. } => return Action::Internal,
             Self::Nodes => LIST_NODES,
             Self::JoinTokens => LIST_JOIN_TOKENS,
@@ -625,6 +635,8 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::EphemeralHoldDeadline
                                 | Collection::EphemeralTerminal
                                 | Collection::EphemeralRank { .. }
+                                | Collection::EphemeralShapes { .. }
+                                | Collection::EphemeralShapeQueue { .. }
                                 | Collection::EphemeralPriority { .. } => false,
                             },
                             _ => false,
@@ -832,6 +844,8 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
+    let (normalised, expiry) = relative_time(tx, command)?;
+    let command = normalised.as_ref().unwrap_or(command);
     let plan = match binding_replay {
         Some(Outcome::V1(applied)) => Plan::new(applied),
         None => match prepare(tx, identity, command) {
@@ -883,6 +897,14 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     if let Applied::Resource(value) = &mut applied {
         project_member_name(tx, value).map_err(projection_failure)?;
     }
+    if let Some(expires_at) = expiry {
+        if !matches!(applied, Applied::Rejected(_)) {
+            applied = Applied::Timed {
+                outcome: Box::new(applied),
+                expires_at,
+            };
+        }
+    }
     let outcome = applied.into();
     for (subject, mut change) in plan.events {
         ephemeral::record_terminal(tx, subject, &change, command.at)?;
@@ -908,6 +930,55 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     }
     maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)
+}
+
+fn relative_time(
+    reader: &impl Reader,
+    command: &CommandV2,
+) -> Decision<(Option<CommandV2>, Option<Timestamp>)> {
+    let Mutation::RelativeTime { seconds, mutation } = &command.mutation else {
+        return Ok((None, None));
+    };
+    let mut normalised = command.clone();
+    normalised.mutation = *mutation.clone();
+    let at = command.at;
+    let at_plus = |at: Timestamp, seconds: Option<u32>, default: u64| -> Decision<Timestamp> {
+        let duration = seconds.map_or(default, u64::from);
+        if duration == 0 {
+            return Err(ErrorCode::InvalidRequest.into());
+        }
+        Ok(at.checked_add(duration).ok_or(ErrorCode::InvalidRequest)?)
+    };
+    let expiry = match &mut normalised.mutation {
+        Mutation::CreateOrganisation {
+            setup: Some(grant), ..
+        }
+        | Mutation::CreateOrganisationMember { setup: grant, .. }
+        | Mutation::IssueSetup { setup: grant, .. }
+        | Mutation::IssueFirstOwnerSetup { setup: grant, .. } => {
+            grant.expires_at = at_plus(at, *seconds, MAX_SETUP_LIFETIME)?;
+            grant.expires_at
+        }
+        Mutation::SignIn { expires_at, .. } if command.actor == Actor::Internal => {
+            *expires_at = at_plus(at, *seconds, MAX_SESSION_LIFETIME)?;
+            *expires_at
+        }
+        Mutation::SubmitEphemeral {
+            project,
+            request_id,
+            spec,
+        } => {
+            spec.queue_deadline =
+                ephemeral::relative_queue_deadline(reader, *project, *request_id, at, *seconds)?;
+            spec.queue_deadline
+        }
+        Mutation::RenewEphemeral { deadline, .. } => {
+            *deadline = at_plus(at, *seconds, 0)?;
+            *deadline
+        }
+        _ => return Err(ErrorCode::InvalidRequest.into()),
+    };
+    Ok((Some(normalised), Some(expiry)))
 }
 
 fn projection_failure(error: Failure) -> StoreError {
@@ -1241,6 +1312,8 @@ fn list(
         | Collection::EphemeralTerminal
         | Collection::Ephemeral { .. }
         | Collection::EphemeralRank { .. }
+        | Collection::EphemeralShapes { .. }
+        | Collection::EphemeralShapeQueue { .. }
         | Collection::EphemeralPriority { .. } => None,
         Collection::Organisations
             if matches!(identity, Identity::Person { operator: true, .. }) =>

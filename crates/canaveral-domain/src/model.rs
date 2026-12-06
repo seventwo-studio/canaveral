@@ -31,6 +31,8 @@ pub enum Collection {
     EphemeralTerminal,
     EphemeralHoldDeadline,
     EphemeralRank { organisation_id: Option<Uuid> },
+    EphemeralShapes { project: ProjectScope },
+    EphemeralShapeQueue { project: ProjectScope, shape: Uuid },
     EphemeralPriority { project: ProjectScope, priority: u8 },
     Organisations,
     OrganisationMembers { organisation_id: Uuid },
@@ -418,6 +420,10 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    RelativeTime {
+        seconds: Option<u32>,
+        mutation: Box<Mutation>,
+    },
     AdvanceClock {
         expected_at: Timestamp,
         elapsed_seconds: u8,
@@ -692,6 +698,14 @@ pub enum Applied {
     Resource(Resource),
     Session(Session),
     EphemeralNotices(Vec<crate::EphemeralNotice>),
+    Timed {
+        outcome: Box<Applied>,
+        expires_at: Timestamp,
+    },
+    EphemeralPolicyChanged {
+        waiting: u32,
+        held: u32,
+    },
     Empty,
     Rejected(ErrorCode),
 }
@@ -774,6 +788,7 @@ errors! {
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
     EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),
+    EphemeralClockUnavailable => ("ephemeral_clock_unavailable", 503, "Ephemeral clock unavailable"),
     EphemeralPolicyDenied => ("ephemeral_policy_denied", 409, "Request is outside ephemeral policy"),
     EphemeralUnsatisfiable => ("ephemeral_unsatisfiable", 409, "No configured node can fit an empty placement"),
     EphemeralAdmissionChanged => ("ephemeral_admission_changed", 409, "Fair admission candidate or revision changed"),

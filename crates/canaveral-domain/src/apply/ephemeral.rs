@@ -175,7 +175,7 @@ pub(super) fn usage(reader: &impl Reader, scope: EphemeralScope) -> StorageResul
     usage_row(reader.get(&RecordKey::EphemeralUsage(scope))?)
 }
 
-fn policy(reader: &impl Reader, scope: EphemeralScope) -> Decision<EphemeralPolicy> {
+pub(super) fn policy(reader: &impl Reader, scope: EphemeralScope) -> Decision<EphemeralPolicy> {
     let own = configured_policy(reader, scope)?;
     Ok(match scope {
         EphemeralScope::Organisation { organisation_id } => {
@@ -438,8 +438,19 @@ fn load_scopes(
     Ok([organisation, project])
 }
 
-fn held_fits(state: &ScopeState, spec: &EphemeralSpec) -> bool {
-    state.policy.permits(spec) && state.usage.held.add(spec.resources).fits(state.policy.held)
+fn queue_lifetime(value: &EphemeralRequest) -> Timestamp {
+    value.spec.queue_deadline.saturating_sub(value.created_at)
+}
+
+fn admission_fits(state: &ScopeState, value: &EphemeralRequest) -> bool {
+    state.policy.permits(&value.spec)
+        && queue_lifetime(value) <= state.policy.max_queue_seconds.into()
+        && state.usage.waiting.fits(state.policy.waiting)
+        && state
+            .usage
+            .held
+            .add(value.spec.resources)
+            .fits(state.policy.held)
 }
 
 fn effective_priority(project_turn: u64, submitted: u64, priority: u8) -> u64 {
@@ -451,6 +462,91 @@ fn charge(amount: Resources) -> u64 {
         + amount.memory_bytes.div_ceil(64 << 20)
         + amount.disk_bytes.div_ceil(1 << 30)
         + amount.gpu_memory_bytes.div_ceil(64 << 20)
+}
+
+fn fit_key(value: &EphemeralRequest) -> StorageResult<RecordKey> {
+    // All admission predicates other than queue expiry and aging are identical
+    // within this group. Keep base priority so each group's FIFO can age.
+    let spec = &value.spec;
+    let project = value.project;
+    let fit = serde_json::to_string(&(
+        spec.placement(project),
+        spec.priority,
+        spec.duration_seconds,
+        spec.image_source,
+        &spec.access,
+        queue_lifetime(value),
+    ))
+    .map_err(|_| StoreError::Corrupt)?;
+    Ok(RecordKey::EphemeralShapeId { project, fit })
+}
+
+fn shape_id(reader: &impl Reader, key: &RecordKey) -> StorageResult<Option<Uuid>> {
+    match reader.get(key)? {
+        None => Ok(None),
+        Some(Record::EphemeralShapeId(id)) => Ok(Some(id)),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn shape_count(reader: &impl Reader, project: ProjectScope) -> StorageResult<u32> {
+    match reader.get(&RecordKey::EphemeralShapeCount(project))? {
+        None => Ok(0),
+        Some(Record::EphemeralShapeCount(count)) => Ok(count),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn shape_key(collection: Collection, id: Uuid) -> RecordKey {
+    RecordKey::Subject(Subject::Object(obj(collection, id)))
+}
+
+pub(super) fn index_shape(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &EphemeralRequest,
+    insert: bool,
+) -> Decision<()> {
+    let project = value.project;
+    let key = fit_key(value)?;
+    let sequence = Uuid::from_u128(value.sequence.into());
+    let shape = match shape_id(reader, &key)? {
+        Some(id) => id,
+        None if insert => {
+            plan.put(key.clone(), Record::EphemeralShapeId(sequence));
+            sequence
+        }
+        None => return Ok(()), // A waiting row carried by an older format-8 snapshot.
+    };
+    let group = Collection::EphemeralShapeQueue { project, shape };
+    let member = shape_key(group, sequence);
+    let representative = shape_key(Collection::EphemeralShapes { project }, shape);
+    let count = shape_count(reader, project)?;
+    let next = if insert {
+        let row = Record::Resource(Resource::Ephemeral(Box::new(value.clone())));
+        plan.put(representative, row.clone());
+        plan.put(member, row);
+        count.checked_add(1).ok_or(StoreError::Corrupt)?
+    } else {
+        if reader.get(&member)?.is_none() {
+            return Ok(()); // A waiting row carried by an older format-8 snapshot.
+        }
+        plan.put(member, Record::Pruned);
+        if reader.objects(group, None, 2)?.len() == 1 {
+            plan.put(representative, Record::Pruned);
+            plan.put(key, Record::Pruned);
+        }
+        count.checked_sub(1).ok_or(StoreError::Corrupt)?
+    };
+    plan.put(
+        RecordKey::EphemeralShapeCount(project),
+        if next == 0 {
+            Record::Pruned
+        } else {
+            Record::EphemeralShapeCount(next)
+        },
+    );
+    Ok(())
 }
 
 pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<EphemeralAdmission>> {
@@ -479,7 +575,9 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
             return Ok(false);
         }
         let org = load_scope(reader, scope, queue.floor)?;
-        if org.usage.held.count >= org.policy.held.count {
+        if !org.usage.waiting.fits(org.policy.waiting)
+            || org.usage.held.count >= org.policy.held.count
+        {
             return Ok(false);
         }
         rank_rows(reader, Some(organisation_id), |scope| {
@@ -487,8 +585,14 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
                 return Err(StoreError::Corrupt.into());
             };
             let child = load_scope(reader, scope, org.service.floor)?;
-            if child.usage.held.count >= child.policy.held.count {
+            if !child.usage.waiting.fits(child.policy.waiting)
+                || child.usage.held.count >= child.policy.held.count
+            {
                 return Ok(false);
+            }
+            if shape_count(reader, project)? == child.usage.waiting.count {
+                chosen = fit_indexed_project(reader, at, project, &org, &child, &nodes, &holds)?;
+                return Ok(chosen.is_some());
             }
             let mut heads = (0..=7)
                 .map(|priority| priority_head(reader, project, priority, None))
@@ -509,8 +613,8 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
                 })
             {
                 if at < value.spec.queue_deadline
-                    && held_fits(&org, &value.spec)
-                    && held_fits(&child, &value.spec)
+                    && admission_fits(&org, value)
+                    && admission_fits(&child, value)
                 {
                     let reserved = holds.iter().find_map(|(&node, trigger)| {
                         matches!(trigger, EphemeralPreemption::HigherPriority { project, request_id } if *project == value.project && *request_id == value.id).then_some(node)
@@ -554,6 +658,122 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
         })
     })?;
     Ok(chosen)
+}
+
+fn fit_indexed_project(
+    reader: &impl Reader,
+    at: Timestamp,
+    project: ProjectScope,
+    org: &ScopeState,
+    child: &ScopeState,
+    nodes: &Nodes,
+    holds: &BTreeMap<Uuid, EphemeralPreemption>,
+) -> Decision<Option<EphemeralAdmission>> {
+    let generic = nodes
+        .iter()
+        .filter(|(node, _)| !holds.contains_key(&node.id))
+        .map(|(node, ledger)| PlacementNode { node, ledger })
+        .collect::<Vec<_>>();
+    let mut best = None;
+    let order = |value: &EphemeralRequest| {
+        (
+            Reverse(effective_priority(
+                child.service.turns,
+                value.submitted_turn,
+                value.spec.priority,
+            )),
+            value.sequence,
+        )
+    };
+    let placement =
+        |value: &EphemeralRequest, hosts: &[PlacementNode<'_>]| match place(PlacementSnapshot {
+            request: &value.spec.placement(project),
+            nodes: hosts,
+            assignment_reserved: false,
+        }) {
+            PlacementDecision::Place {
+                node,
+                expected_revision,
+                ..
+            } => Some(EphemeralAdmission {
+                project,
+                request_id: value.id,
+                node,
+                expected_revision,
+            }),
+            _ => None,
+        };
+    let reserved = |id| {
+        holds.values().any(|trigger| {
+            matches!(trigger,
+        EphemeralPreemption::HigherPriority { project: scope, request_id }
+            if *scope == project && *request_id == id)
+        })
+    };
+    for (node_id, trigger) in holds {
+        if let EphemeralPreemption::HigherPriority {
+            project: scope,
+            request_id,
+        } = trigger
+        {
+            if *scope != project {
+                continue;
+            }
+            let value = request(reader, project, *request_id)?;
+            if value.state != EphemeralState::Waiting
+                || at >= value.spec.queue_deadline
+                || !admission_fits(org, &value)
+                || !admission_fits(child, &value)
+            {
+                continue;
+            }
+            if let Some((node, ledger)) = nodes.iter().find(|(node, _)| node.id == *node_id) {
+                if let Some(candidate) = placement(&value, &[PlacementNode { node, ledger }]) {
+                    let rank = order(&value);
+                    if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                        best = Some((rank, candidate));
+                    }
+                }
+            }
+        }
+    }
+    objects(
+        reader,
+        Collection::EphemeralShapes { project },
+        |shape, row| {
+            let Record::Resource(Resource::Ephemeral(value)) = row else {
+                return Err(StoreError::Corrupt.into());
+            };
+            if !admission_fits(org, &value) || !admission_fits(child, &value) {
+                return Ok(false);
+            }
+            let Some(mut candidate) = placement(&value, &generic) else {
+                return Ok(false);
+            };
+            let group = Collection::EphemeralShapeQueue {
+                project,
+                shape: shape.id,
+            };
+            let mut after = None;
+            while let Some((head, row)) = reader.objects(group, after, 1)?.pop() {
+                let Record::Resource(Resource::Ephemeral(value)) = row else {
+                    return Err(StoreError::Corrupt.into());
+                };
+                if at >= value.spec.queue_deadline || reserved(value.id) {
+                    after = Some(head.id);
+                    continue;
+                }
+                let rank = order(&value);
+                if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                    candidate.request_id = value.id;
+                    best = Some((rank, candidate));
+                }
+                break;
+            }
+            Ok(false)
+        },
+    )?;
+    Ok(best.map(|(_, candidate)| candidate))
 }
 
 fn rank_rows(
@@ -623,7 +843,7 @@ pub(super) fn explain(
         Some(ErrorCode::EphemeralTransition)
     } else if load_scopes(reader, project, queue(reader)?)?
         .iter()
-        .any(|scope| !held_fits(scope, &value.spec))
+        .any(|scope| !admission_fits(scope, &value))
     {
         Some(ErrorCode::EphemeralQuota)
     } else {
@@ -700,6 +920,7 @@ fn remove_waiting(
         );
     }
     plan.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue));
+    index_shape(plan, reader, value, false)?;
     plan.put(waiting_key(value.sequence), Record::Pruned);
     plan.put(
         priority_key(value.project, value.spec.priority, value.sequence),
@@ -764,16 +985,51 @@ pub(super) fn fence_lease(
     Ok(())
 }
 
-fn ensure_usage(
+fn policy_impact(
     reader: &impl Reader,
     scope: EphemeralScope,
     policy: &EphemeralPolicy,
-) -> Decision<()> {
-    let usage = usage(reader, scope)?;
-    if !usage.waiting.fits(policy.waiting) || !usage.held.fits(policy.held) {
-        return Err(ErrorCode::EphemeralQuota.into());
+) -> StorageResult<Applied> {
+    let current = usage(reader, scope)?;
+    Ok(Applied::EphemeralPolicyChanged {
+        waiting: if current.waiting.fits(policy.waiting) {
+            0
+        } else {
+            current.waiting.count
+        },
+        held: if current.held.fits(policy.held) {
+            0
+        } else {
+            current.held.count
+        },
+    })
+}
+
+pub(super) fn relative_queue_deadline(
+    reader: &impl Reader,
+    project: ProjectScope,
+    request_id: Uuid,
+    at: Timestamp,
+    seconds: Option<u32>,
+) -> Decision<Timestamp> {
+    let existing = match object_resource(reader, request_object(project, request_id))? {
+        Some(Resource::Ephemeral(value)) => Some(value),
+        _ => None,
+    };
+    let anchor = existing.as_ref().map_or(at, |value| value.created_at);
+    let duration = match (seconds, existing) {
+        (Some(seconds), _) => u64::from(seconds),
+        (None, Some(value)) => value.spec.queue_deadline.saturating_sub(anchor),
+        (None, None) => self::policy(reader, EphemeralScope::Project { project })?
+            .max_queue_seconds
+            .into(),
+    };
+    if duration == 0 {
+        return Err(ErrorCode::InvalidRequest.into());
     }
-    Ok(())
+    Ok(anchor
+        .checked_add(duration)
+        .ok_or(ErrorCode::InvalidRequest)?)
 }
 
 pub(super) fn prepare(
@@ -795,7 +1051,7 @@ pub(super) fn prepare(
             let scope = EphemeralScope::Organisation {
                 organisation_id: *organisation_id,
             };
-            ensure_usage(reader, scope, policy)?;
+            plan.outcome = policy_impact(reader, scope, policy)?;
             plan.put(
                 RecordKey::EphemeralCeiling(*organisation_id),
                 Record::EphemeralPolicy(policy.clone()),
@@ -824,7 +1080,7 @@ pub(super) fn prepare(
             if policy.narrowed(&parent) != *policy {
                 return Err(ErrorCode::EphemeralPolicyDenied.into());
             }
-            ensure_usage(reader, *scope, policy)?;
+            plan.outcome = policy_impact(reader, *scope, policy)?;
             plan.put(
                 RecordKey::EphemeralPolicy(*scope),
                 Record::EphemeralPolicy(policy.clone()),
@@ -890,6 +1146,7 @@ pub(super) fn prepare(
             };
             queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
             if state == EphemeralState::Waiting {
+                index_shape(&mut plan, reader, &value, true)?;
                 queue.waiting = queue.waiting.checked_add(1).ok_or(StoreError::Corrupt)?;
                 for (key, scope) in EphemeralScope::for_project(*project)
                     .into_iter()
@@ -1019,7 +1276,13 @@ pub(super) fn prepare(
             if at >= lease.deadline || *deadline <= lease.deadline {
                 return Err(ErrorCode::EphemeralTransition.into());
             }
-            let max_lifetime = load_scopes(reader, *project, queue(reader)?)?
+            let scopes = load_scopes(reader, *project, queue(reader)?)?;
+            if scopes.iter().any(|scope| {
+                !scope.usage.held.fits(scope.policy.held) || !scope.policy.permits(&value.spec)
+            }) {
+                return Err(ErrorCode::EphemeralPolicyDenied.into());
+            }
+            let max_lifetime = scopes
                 .into_iter()
                 .map(|scope| scope.policy.max_lifetime_seconds)
                 .min()
@@ -1224,7 +1487,7 @@ fn victims(
                     .is_some_and(|org| org.state == OrganisationState::Active)
                 || load_scopes(reader, *project, queue(reader)?)?
                     .iter()
-                    .any(|scope| !held_fits(scope, &value.spec))
+                    .any(|scope| !admission_fits(scope, &value))
             {
                 return Err(ErrorCode::EphemeralTransition.into());
             }
@@ -1546,7 +1809,8 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
         } else {
             let scopes = load_scopes(tx, value.project, state).map_err(projection_failure)?;
             if scopes.iter().any(|scope| {
-                !scope.policy.permits(&value.spec)
+                !scope.usage.waiting.fits(scope.policy.waiting)
+                    || !scope.policy.permits(&value.spec)
                     || value.spec.queue_deadline.saturating_sub(value.created_at)
                         > u64::from(scope.policy.max_queue_seconds)
                     || !EphemeralCapacity::default()
@@ -1577,6 +1841,24 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
             value.refusal = refusal;
             put_request(&mut plan, *value).map_err(projection_failure)?;
             commit_maintenance(tx, plan, at)?;
+        } else {
+            // Backfill waiting rows from before the fit index existed, using
+            // the same bounded sweep and primary FIFO order as expiry.
+            let indexed = if let Some(shape) = shape_id(tx, &fit_key(&value)?)? {
+                let group = Collection::EphemeralShapeQueue {
+                    project: value.project,
+                    shape,
+                };
+                tx.get(&shape_key(group, Uuid::from_u128(value.sequence.into())))?
+                    .is_some()
+            } else {
+                false
+            };
+            if !indexed {
+                let mut plan = Plan::new(Applied::Empty);
+                index_shape(&mut plan, tx, &value, true).map_err(projection_failure)?;
+                commit_maintenance(tx, plan, at)?;
+            }
         }
     }
     state = queue(tx)?;

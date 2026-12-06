@@ -1150,6 +1150,12 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                 let item = match (key, value) {
                     (RecordKey::EphemeralQueue, _) => Some("queue"),
                     (RecordKey::EphemeralUsage(_), _) => Some("usage"),
+                    (RecordKey::EphemeralShapeCount(_), Record::EphemeralShapeCount(1)) => {
+                        Some("shape-count")
+                    }
+                    (RecordKey::EphemeralShapeId { .. }, Record::EphemeralShapeId(_)) => {
+                        Some("shape-id")
+                    }
                     (RecordKey::EphemeralService(_), _) => Some("service"),
                     (RecordKey::EphemeralPolicy(_), _) => Some("policy"),
                     (RecordKey::EphemeralCeiling(_), _) => Some("ceiling"),
@@ -1168,6 +1174,8 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
                         Collection::EphemeralWaiting => Some("waiting-index"),
                         Collection::EphemeralRank { .. } => Some("rank-index"),
                         Collection::EphemeralPriority { .. } => Some("priority-index"),
+                        Collection::EphemeralShapes { .. } => Some("fit-shape-index"),
+                        Collection::EphemeralShapeQueue { .. } => Some("fit-shape-fifo"),
                         Collection::EphemeralTerminal => Some("terminal-index"),
                         Collection::EphemeralHoldDeadline => Some("hold-index"),
                         Collection::Ephemeral { .. } => match value {
@@ -1207,6 +1215,8 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
         [
             "queue",
             "usage",
+            "shape-count",
+            "shape-id",
             "service",
             "policy",
             "ceiling",
@@ -1219,6 +1229,8 @@ async fn populated_ephemeral_snapshot_round_trips_and_refuses_older_format() {
             "waiting-index",
             "rank-index",
             "priority-index",
+            "fit-shape-index",
+            "fit-shape-fifo",
             "terminal-index",
             "hold-index",
             "lease",

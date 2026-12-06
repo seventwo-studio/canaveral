@@ -369,9 +369,12 @@ async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSigna
     let mut previous = tokio::time::Instant::now();
     loop {
         tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
-        let observed = tokio::time::Instant::now();
-        let elapsed = observed.duration_since(previous).as_secs();
-        previous += std::time::Duration::from_secs(elapsed);
+        let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
+            continue;
+        };
+        if !matches!(store.ephemeral_clock_available().await, Ok(true)) {
+            continue;
+        }
         if let Ok(Ok(reply)) = store
             .read(Query {
                 actor: Actor::Internal,
@@ -389,7 +392,7 @@ async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSigna
                         operation: None,
                         mutation: Mutation::AdvanceClock {
                             expected_at,
-                            elapsed_seconds: elapsed.clamp(1, 5) as u8,
+                            elapsed_seconds,
                         },
                     }))
                     .await;
@@ -412,6 +415,16 @@ async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSigna
             }
         }
     }
+}
+
+fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instant) -> Option<u8> {
+    let elapsed = observed.duration_since(*previous).as_secs();
+    if elapsed == 0 {
+        return None;
+    }
+    // Consume this interval even if the caller cannot commit the tick.
+    *previous += std::time::Duration::from_secs(elapsed);
+    Some(elapsed.min(5) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
@@ -541,6 +554,23 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let observed = |ms| start + Duration::from_millis(ms);
+        let mut baseline = start;
+        assert_eq!(clock_step(&mut baseline, observed(999)), None);
+        // The first proposal fails; no later proposal can reuse its second.
+        assert_eq!(clock_step(&mut baseline, observed(1_000)), Some(1));
+        assert_eq!(clock_step(&mut baseline, observed(1_999)), None);
+        // A stall consumes all seven intervening seconds but contributes five.
+        assert_eq!(clock_step(&mut baseline, observed(8_125)), Some(5));
+        assert_eq!(clock_step(&mut baseline, observed(8_999)), None);
+        assert_eq!(clock_step(&mut baseline, observed(9_000)), Some(1));
+        assert_eq!(baseline, observed(9_000));
+    }
 
     #[tokio::test]
     async fn daemon_reapplies_snapshot_limits_on_startup() {

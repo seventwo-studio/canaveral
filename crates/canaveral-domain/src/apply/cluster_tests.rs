@@ -1150,6 +1150,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
         | Mutation::SignOut
+        | Mutation::RelativeTime { .. }
         | Mutation::AdvanceClock { .. }
         | Mutation::SetEphemeralCeiling { .. }
         | Mutation::SetEphemeralPolicy { .. }
