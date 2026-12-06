@@ -87,3 +87,8 @@ are still in place. The tonal surfaces and product illustration come later.
 Operators can replace a pending first-owner invitation from the installation
 list or organisation details. Both views use live installation updates to
 remove the action when the owner accepts.
+
+Installation links to node inventory and configuration, defaults, join-token
+metadata and revocation, and placement preview. Node state follows the
+installation watch. The join-token list has a refresh action because its API
+does not provide a watch cursor.

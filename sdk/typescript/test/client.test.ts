@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { CanaveralClient, collectPages, generateCredential, paginate, setupAccountId } from "../src/index.js";
+import { CanaveralClient, collectPages, composeJoinString, generateCredential, paginate, setupAccountId } from "../src/index.js";
 import type { Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, audit, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, amounts, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinToken, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -25,6 +25,17 @@ const cases = {
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],
   editNode: [c => c.editNode({ nodeId: node.id, ...version, ...name }), ok(node)],
+  removeNode: [c => c.removeNode({ nodeId: node.id, ...version, force: false }), empty],
+  rotateNodeIdentity: [c => c.rotateNodeIdentity({ nodeId: node.id, ...version,
+    body: { meshPublicKey: "test-key", endpoints: ["127.0.0.1:3800"] } }), ok(node)],
+  getNodeDefaults: [c => c.getNodeDefaults(), { ...ok(defaults), headers: { ETag: '"1"' } }],
+  setNodeDefaults: [c => c.setNodeDefaults({ ...version,
+    body: { roles: defaults.roles, budgets: defaults.budgets } }), ok(defaults)],
+  listJoinTokens: [c => c.listJoinTokens(), ok(page([joinToken], null))],
+  createJoinToken: [c => c.createJoinToken({ body: { token: generateCredential("join"), ttlSeconds: 900 } }), created(joinToken)],
+  revokeJoinToken: [c => c.revokeJoinToken({ joinTokenId: joinToken.id, ...version }), empty],
+  explainPlacement: [c => c.explainPlacement({ ...amounts, role: "vm", bucket: "permanent", architecture: "aarch64",
+    excludedNodes: [node.id, id(12)] }), ok({ decision: { kind: "blocked", reason: "node_excluded" }, nodes: [] })],
   listOrganisations: [c => c.listOrganisations(), ok(page([listedOrganisation]))],
   getOrganisation: [c => c.getOrganisation(org), { ...ok(organisation), headers: { ETag: '"17"' } }],
   createOrganisation: [c => c.createOrganisation({ ...name }), created(organisation)],
@@ -86,6 +97,46 @@ describe("contract methods", () => {
       if (operation === "getOrganisation") expect(result.version).toBe(17);
     });
   }
+});
+
+it("encodes the CLI cnv1 enrolment offer byte for byte", () => {
+  // Match Offer::encode's field order, socket spelling, UTF-8 and unpadded base64url.
+  const token = "cnv_join_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+  const material = {
+    installationId: id(1), endpoints: ["127.0.0.1:3800", "[::1]:3800"],
+    authorities: [{ certificate: "AQID", fingerprint: "a".repeat(64) }],
+  };
+  expect(composeJoinString(material, token)).toBe(
+    "cnv1.eyJpbnN0YWxsYXRpb25JZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImVuZHBvaW50cyI6WyIxMjcuMC4wLjE6MzgwMCIsIls6OjFdOjM4MDAiXSwiYXV0aG9yaXRpZXMiOlt7ImZpbmdlcnByaW50IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImNlcnRpZmljYXRlIjoiQVFJRCJ9XSwidG9rZW4iOiJjbnZfam9pbl9BQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4In0",
+  );
+  expect(() => composeJoinString({ ...material, endpoints: [] }, token)).toThrow(TypeError);
+  expect(() => composeJoinString({ ...material, authorities: [] }, token)).toThrow(TypeError);
+});
+
+it("omits an empty placement exclusion list", async () => {
+  const fixture = validatedFetch(call => {
+    expect(call.url.searchParams.has("excludedNodes")).toBe(false);
+    return ok({ decision: { kind: "blocked", reason: "no_eligible_node" }, nodes: [] });
+  });
+  await new CanaveralClient({ baseUrl, fetch: fixture.fetch }).explainPlacement({
+    ...amounts, cpuMillicores: 1, role: "vm", bucket: "permanent", architecture: "aarch64", excludedNodes: [],
+  });
+  fixture.assertValid();
+});
+
+it("replays the same join-token creation after a lost response and keeps structured cluster refusals", async () => {
+  let attempts = 0;
+  const fixture = validatedFetch(call => {
+    if (call.operation === "createJoinToken") return { ...created(joinToken), drop: ++attempts === 1 };
+    return issue(409, "last_control_node");
+  });
+  const client = new CanaveralClient({ baseUrl, fetch: fixture.fetch });
+  const result = await client.createJoinToken({ body: { token: generateCredential("join") } });
+  expect(result.data.id).toBe(joinToken.id);
+  expect(fixture.calls[1]).toEqual(fixture.calls[0]);
+  await expect(client.removeNode({ nodeId: node.id, version: node.version }))
+    .rejects.toMatchObject({ status: 409, code: "last_control_node" });
+  fixture.assertValid();
 });
 
 it("resends the same generated IDs, operation ID and body after a lost response", async () => {

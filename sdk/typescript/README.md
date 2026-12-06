@@ -57,6 +57,19 @@ while it is pending. Pass the organisation ID, a fresh setup token and an expiry
 The SDK generates the audit record ID unless you supply one. If the owner
 already accepted, the call returns `first_owner_setup_complete`.
 
+## Cluster administration
+
+Operators can list, read, configure and remove nodes, rotate their public
+identity material, read and change node defaults, manage join tokens and
+preview placement. Use the resource version for node, default and token
+mutations. Node changes use the installation watch. Join-token pages have
+no watch cursor.
+
+Generate a join token with `generateCredential("join")` and retain it only
+while producing the onboarding offer. `composeJoinString(material, token)`
+accepts trusted enrolment addresses and public certificates and returns the
+same `cnv1` format as the CLI. The create response and list contain metadata.
+
 ## Grant candidates
 
 Call `listGrantCandidates({ organisationId, projectId, cursor })` to list

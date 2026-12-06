@@ -1,0 +1,308 @@
+import { ApiError, collectPages } from "@canaveral/sdk";
+import type { CanaveralClient, Schemas } from "@canaveral/sdk";
+import { useEffect, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { useLiveView } from "../lib/live";
+import { DateTime, enumLabel } from "./presentation";
+import { Connection, Details, Empty, Field, InputError, intent, Loading, Mutation, NotAvailable, resourceUnavailable, Section, value, ViewError } from "./shared";
+import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
+
+const sections = { nodes: "Nodes", "node-defaults": "Node defaults", "join-tokens": "Join tokens", placement: "Placement explanation" } as const;
+export type ClusterSection = keyof typeof sections;
+
+export function isClusterSection(value: string): value is ClusterSection {
+  return Object.hasOwn(sections, value);
+}
+
+export function ClusterNavigation({ section }: { section?: ClusterSection }) {
+  return <nav aria-label="Cluster" className="flex flex-wrap gap-x-4 gap-y-2">
+    {Object.entries(sections).map(([id, label]) => <a key={id} href={`/installation/${id}`}
+      aria-current={section === id ? "page" : undefined} className="underline underline-offset-4 aria-[current=page]:font-semibold">{label}</a>)}
+  </nav>;
+}
+
+type ReadProps = { client: CanaveralClient; checkAccount(): void; signedOut(): void };
+type Budgets = Schemas["NodeBudgets"];
+type Amounts = Schemas["ResourceAmounts"];
+type Roles = Schemas["NodeRoles"];
+const dimensionLabels = {
+  cpuMillicores: "CPU (millicores)", memoryBytes: "Memory (bytes)", diskBytes: "Disk (bytes)", gpuMemoryBytes: "GPU memory (bytes)",
+} as const satisfies Record<keyof Amounts, string>;
+const dimensions = Object.keys(dimensionLabels) as (keyof Amounts)[];
+const roles: readonly Schemas["HostRoleV1"][] = ["vm", "container", "mobile-device", "browser", "model",
+  "volume", "bucket", "database", "share", "ingress", "relay"];
+const hostLabel = (role: string) => role.replaceAll("-", " ");
+const stateLabel = (state: string) => enumLabel(state.replaceAll("_", " "));
+const capability = (enabled?: boolean) => enabled == null ? "Unreported" : enabled ? "Available" : "Unavailable";
+
+const bucketLabels = { permanent: "Permanent", ephemeral: "Ephemeral", headroom: "Headroom", failoverReserve: "Failover reserve" } as const;
+const buckets = ["permanent", "ephemeral", "headroom"] as const;
+
+function AmountFields({ group, amounts, label }: { group: string; amounts?: Amounts; label: string }) {
+  return <fieldset className="grid gap-2 sm:grid-cols-2">
+    <legend className="mb-2 font-medium">{label}</legend>
+    {dimensions.map(key => <Field key={key} label={`${label} ${dimensionLabels[key]}`}
+      name={`${group}.${key}`} type="number" min={0} max={Number.MAX_SAFE_INTEGER} step={1} required defaultValue={amounts?.[key] ?? 0} />)}
+  </fieldset>;
+}
+
+function readAmounts(form: FormData, group: string): Amounts {
+  const values = dimensions.map(key => {
+    const raw = value(form, `${group}.${key}`);
+    const amount = Number(raw);
+    if (!raw || !Number.isSafeInteger(amount) || amount < 0) throw new InputError("Enter a whole resource amount of zero or more.");
+    return [key, amount];
+  });
+  return Object.fromEntries(values) as Amounts;
+}
+
+function ConfigurationFields({ roles: current, budgets }: { roles: Roles; budgets: Budgets }) {
+  return <>
+    <fieldset className="grid gap-2">
+      <legend className="mb-2 font-medium">Roles</legend>
+      <label className="flex items-center gap-2"><input name="control" type="checkbox" defaultChecked={current.control} /> Control</label>
+      <div className="grid grid-cols-2 gap-2">
+        {roles.map(role => <label key={role} className="flex items-center gap-2">
+          <input name="host" type="checkbox" value={role} defaultChecked={current.host.includes(role)} /> {stateLabel(hostLabel(role))}
+        </label>)}
+      </div>
+    </fieldset>
+    {buckets.map(bucket => <AmountFields key={bucket} group={bucket} label={bucketLabels[bucket]} amounts={budgets[bucket]} />)}
+  </>;
+}
+
+function readConfiguration(form: FormData, current: Budgets) {
+  return {
+    roles: { control: form.has("control"), host: roles.filter(role => form.getAll("host").includes(role)) },
+    budgets: { ...current, permanent: readAmounts(form, "permanent"), ephemeral: readAmounts(form, "ephemeral"), headroom: readAmounts(form, "headroom") },
+  };
+}
+
+function RoleSummary({ value }: { value: Roles }) {
+  const labels = [...(value.control ? ["Control"] : []), ...value.host.map(hostLabel)];
+  return labels.length ? labels.join(", ") : "None";
+}
+
+function BudgetSummary({ budgets, compact = false }: { budgets: Budgets; compact?: boolean }) {
+  const shown = compact ? buckets.slice(0, 2) : [...buckets, "failoverReserve" as const];
+  return <div className="grid gap-3 sm:grid-cols-2">
+    {shown.map(bucket => {
+      const amounts = budgets[bucket];
+      return <div key={bucket} className="rounded-sm border p-3">
+        <h3 className="mb-2 font-medium">{bucketLabels[bucket]}</h3>
+        {amounts ? <Details entries={dimensions.map(key => [dimensionLabels[key], amounts[key].toLocaleString()])} /> : "None configured"}
+      </div>;
+    })}
+  </div>;
+}
+
+function NodeSummary({ node }: { node: Schemas["Node"] }) {
+  return <Details entries={[
+    ["State", <Badge>{stateLabel(node.cluster.state)}</Badge>],
+    ["Roles", <RoleSummary value={node.cluster.roles} />],
+    ["Architecture", node.inventory.architecture],
+    ["Incarnation", node.cluster.incarnation],
+    ["Last inventory", <DateTime seconds={node.inventory.reportedAt} />],
+    ["Ledger revision", node.cluster.ledgerRevision],
+    ["Fenced", node.cluster.placement.fenced ? "Yes" : "No"],
+    ["Draining", node.cluster.placement.draining ? "Yes" : "No"],
+    ["Over committed", node.cluster.overCommitted ? "Yes" : "No"],
+  ]} />;
+}
+
+function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId?: string }) {
+  const view = useLiveView(client, { scope: "installation" }, async signal => {
+    if (!nodeId) {
+      const { items, watchCursor } = await collectPages(cursor => client.listNodes({ cursor, signal }));
+      return { data: items, cursor: watchCursor };
+    }
+    const listed = await client.listNodes({ limit: 1, signal });
+    const node = await client.getNode({ nodeId, signal });
+    return { data: [node.data], cursor: listed.data.watchCursor };
+  }, checkAccount, signedOut);
+  const title = nodeId ? view.data?.[0]?.name ?? "Node details" : "Nodes";
+  if (nodeId && resourceUnavailable(view.error)) return <NotAvailable kind="Node" href="/installation/nodes" backLabel="Back to nodes" />;
+  return <>
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h2 className="text-xl font-semibold">{title}</h2><Connection state={view.connection} />
+    </div>
+    {view.error ? <ViewError error={view.error} reload={view.reload} /> : !view.data && <Loading />}
+    {view.data?.length === 0 && <Empty>No nodes have reported inventory yet.</Empty>}
+    {view.data?.map(node => <section key={node.id} className="grid gap-3 rounded-sm border p-4">
+      {!nodeId && <h3 className="font-semibold"><a className="underline underline-offset-4" href={`/installation/nodes/${node.id}`}>{node.name}</a></h3>}
+      <NodeSummary node={node} />
+      {nodeId && <>
+        <Section title="Inventory">
+          <Details entries={[["Node ID", <code>{node.id}</code>], ["Platform", node.inventory.osName ?? node.inventory.platform],
+            ["OS version", node.inventory.osVersion ?? "Unreported"], ["Logical CPUs", node.inventory.logicalCpus],
+            ["Memory (bytes)", node.inventory.memoryBytes], ["Disk (bytes)", node.inventory.disk?.totalBytes ?? "Unreported"],
+            ["Free disk (bytes)", node.inventory.disk?.availableBytes ?? "Unreported"],
+            ["GPU memory (bytes)", node.inventory.gpuMemoryBytes ?? "Unreported"],
+            ["KVM", capability(node.inventory.virtualisation?.kvm)],
+            ["Apple Virtualization", capability(node.inventory.virtualisation?.appleVirtualization)],
+            ["Nested virtualisation", capability(node.inventory.virtualisation?.nested)],
+            ["Healthy", node.inventory.health ? (node.inventory.health.healthy ? "Yes" : "No") : "Unreported"],
+            ["Last health report", node.inventory.health ? <DateTime seconds={node.inventory.health.reportedAt} /> : "Unreported"]]} />
+        </Section>
+        {node.cluster.state !== "removed" && !view.error && <div className="flex flex-wrap gap-2">
+          <Mutation title="Edit node configuration" submitLabel="Save configuration" rowAction pinOnOpen changed={view.reload}
+            description="Set which roles the node offers and how much capacity each budget can use."
+            prepare={form => {
+              const request = { ...intent(), nodeId: node.id, version: node.version, body: readConfiguration(form, node.cluster.budgets) };
+              return { submit: () => client.editNode(request) };
+            }}>
+            <ConfigurationFields roles={node.cluster.roles} budgets={node.cluster.budgets} />
+          </Mutation>
+          <Mutation title="Remove node" danger changed={view.reload}
+            description={`Remove ${node.name} from the installation. It will stop being eligible for placement. Removal requires an empty reservation ledger.`}
+            prepare={() => {
+              const request = { ...intent(), nodeId: node.id, version: node.version };
+              return { submit: () => client.removeNode(request) };
+            }} />
+        </div>}
+      </>}
+      <Section title="Configured budgets"><BudgetSummary budgets={node.cluster.budgets} compact={!nodeId} /></Section>
+    </section>)}
+  </>;
+}
+
+function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAccount, signedOut }: ReadProps) {
+  const latest = useRef(read);
+  latest.current = read;
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{ data: T } | { error: unknown }>();
+  const [refreshing, setRefreshing] = useState(true);
+  useEffect(() => {
+    const abort = new AbortController();
+    setRefreshing(true);
+    void latest.current(abort.signal).then(data => {
+      if (!abort.signal.aborted) setResult({ data });
+    }, error => {
+      if (abort.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 401) signedOut();
+      if (error instanceof ApiError && error.status === 403) checkAccount();
+      setResult({ error });
+    }).finally(() => {
+      if (!abort.signal.aborted) setRefreshing(false);
+    });
+    return () => abort.abort();
+  }, [revision, checkAccount, signedOut]);
+  return { result, refreshing, reload: () => setRevision(previous => previous + 1) };
+}
+
+function NodeDefaults(props: ReadProps) {
+  const { client } = props;
+  const { result, reload, refreshing } = useClusterRead(async signal => (await client.getNodeDefaults({ signal })).data, props);
+  if (!result) return <Loading />;
+  if ("error" in result) return <ViewError error={result.error} reload={reload} />;
+  const defaults = result.data;
+  return <Section title="Node defaults" action={<Mutation title="Edit node defaults" submitLabel="Save defaults" rowAction pinOnOpen changed={reload}
+    description="Apply these roles and budgets to future enrolments. Existing nodes keep their configuration."
+    prepare={form => {
+      const request = { ...intent(), version: defaults.version, body: readConfiguration(form, defaults.budgets) };
+      return { submit: () => client.setNodeDefaults(request) };
+    }}>
+    <ConfigurationFields roles={defaults.roles} budgets={defaults.budgets} />
+  </Mutation>}>
+    {refreshing && <Loading />}
+    <Details entries={[["Roles", <RoleSummary value={defaults.roles} />], ["Version", defaults.version]]} />
+    <BudgetSummary budgets={defaults.budgets} />
+  </Section>;
+}
+
+function JoinTokens(props: ReadProps) {
+  const { client } = props;
+  const { result, reload, refreshing } = useClusterRead(async signal =>
+    (await collectPages(cursor => client.listJoinTokens({ cursor, signal }))).items, props);
+  if (!result) return <Loading />;
+  if ("error" in result) return <ViewError error={result.error} reload={reload} />;
+  return <Section title="Join tokens" action={<Button variant="outline" onClick={reload}>Refresh join tokens</Button>}>
+    {refreshing && <Loading />}
+    {result.data.length === 0 ? <Empty>No join tokens have been issued.</Empty> :
+      <ul className="divide-y border-y">{result.data.map(token => <li key={token.id} className="grid gap-3 py-3">
+        <h3 className="font-medium">{token.name ?? "Unnamed join token"}</h3>
+        <Details entries={[["Token ID", <code>{token.id}</code>], ["State", <Badge>{stateLabel(token.state)}</Badge>],
+          ["Roles", token.roles ? <RoleSummary value={token.roles} /> : "Node defaults"],
+          ["Created", <DateTime seconds={token.createdAt} />], ["Expires", <DateTime seconds={token.expiresAt} />],
+          ["Used by", token.usedBy ? <code>{token.usedBy}</code> : "Not used"]]} />
+        {(token.state === "available" || token.state === "used") && <Mutation title="Revoke join token" rowAction danger changed={reload}
+          description="Prevent this token from enrolling another node or replaying an enrolment. Existing nodes remain enrolled."
+          prepare={() => {
+            const request = { ...intent(), joinTokenId: token.id, version: token.version };
+            return { submit: () => client.revokeJoinToken(request) };
+          }} />}
+      </li>)}</ul>}
+  </Section>;
+}
+
+function Placement({ client, checkAccount, signedOut }: ReadProps) {
+  const [result, setResult] = useState<{ data: Schemas["PlacementExplanation"] } | { error: unknown }>();
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => inFlight.current?.abort(), []);
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (inFlight.current) return;
+    const form = new FormData(event.currentTarget);
+    const abort = new AbortController();
+    inFlight.current = abort;
+    setBusy(true);
+    setResult(undefined);
+    try {
+      const amounts = readAmounts(form, "request");
+      if (!dimensions.some(key => amounts[key] > 0)) throw new InputError("Request a positive amount of at least one resource.");
+      const { data } = await client.explainPlacement({
+        ...amounts, architecture: value(form, "architecture"),
+        bucket: value(form, "bucket") as "permanent" | "ephemeral",
+        role: value(form, "role") as Schemas["HostRoleV1"], signal: abort.signal,
+      });
+      if (!abort.signal.aborted) setResult({ data });
+    } catch (error) {
+      if (abort.signal.aborted) return;
+      if (error instanceof ApiError && error.status === 401) signedOut();
+      if (error instanceof ApiError && error.status === 403) checkAccount();
+      setResult({ error });
+    } finally {
+      inFlight.current = undefined;
+      if (!abort.signal.aborted) setBusy(false);
+    }
+  }
+  return <Section title="Placement explanation">
+    <form className="grid gap-3 rounded-sm border p-4" onSubmit={submit}>
+      <p className="text-muted-foreground">Preview a request without reserving any capacity.</p>
+      <Field label="Architecture" name="architecture" pattern={/[A-Za-z0-9_\-]+/.source} maxLength={64} required />
+      <label className="grid gap-1.5 font-medium">Host role
+        <select name="role" className="h-8 rounded-md border border-input bg-card px-2.5 text-ui">
+          {roles.map(role => <option value={role} key={role}>{stateLabel(hostLabel(role))}</option>)}
+        </select>
+      </label>
+      <label className="grid gap-1.5 font-medium">Budget
+        <select name="bucket" className="h-8 rounded-md border border-input bg-card px-2.5 text-ui">
+          <option value="permanent">Permanent</option><option value="ephemeral">Ephemeral</option>
+        </select>
+      </label>
+      <AmountFields group="request" label="Requested" amounts={{ cpuMillicores: 1, memoryBytes: 0, diskBytes: 0, gpuMemoryBytes: 0 }} />
+      <Button className="w-fit" disabled={busy} type="submit">Explain placement</Button>
+    </form>
+    {busy && <Loading />}
+    {result && "error" in result && <ViewError error={result.error} />}
+    {result && "data" in result && <>
+      <p role="status">{result.data.decision.kind === "place" ? "A node can accept this request." : stateLabel(result.data.decision.reason)}</p>
+      {result.data.nodes.length ? <ul className="divide-y border-y">{result.data.nodes.map(({ node, decision }) => <li key={node.nodeId} className="py-2">
+        <Details entries={[["Node ID", <code>{node.nodeId}</code>], ["Incarnation", node.incarnation],
+          ["Decision", decision.kind === "place" ? "Eligible" : stateLabel(decision.reason)]]} />
+      </li>)}</ul> : <Empty>No candidate nodes.</Empty>}
+    </>}
+  </Section>;
+}
+
+export function ClusterView({ section, nodeId, ...props }: ReadProps & { section: ClusterSection; nodeId?: string }) {
+  return <>
+    <ClusterNavigation section={section} />
+    {section === "nodes" && <Nodes nodeId={nodeId} {...props} />}
+    {section === "node-defaults" && <NodeDefaults {...props} />}
+    {section === "join-tokens" && <JoinTokens {...props} />}
+    {section === "placement" && <Placement {...props} />}
+  </>;
+}

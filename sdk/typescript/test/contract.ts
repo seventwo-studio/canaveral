@@ -104,7 +104,12 @@ function request(input: string | URL | Request, init?: RequestInit): ValidatedRe
     const value = parameter.in === "path" ? params[name]
       : parameter.in === "query" ? url.searchParams.get(name) : headers.get(name);
     if (value != null) {
-      validate(schema, schema.type === "integer" ? Number(value) : value, `${operation} ${name}`);
+      const { type } = dereference(schema, contract.components.schemas);
+      const decoded = parameter.in !== "query" ? value
+        : type === "array" ? value.split(",")
+        : type === "boolean" && (value === "true" || value === "false") ? value === "true"
+        : type === "integer" ? Number(value) : value;
+      validate(schema, decoded, `${operation} ${name}`);
     } else if (parameter.required) {
       throw new ContractError(`${operation} missing ${name}`);
     }

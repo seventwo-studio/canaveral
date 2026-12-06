@@ -24,7 +24,7 @@ const operations = Object.fromEntries(
 const outputs = {
   "schema.ts": [
     "// Generated from api/openapi.yaml by openapi-typescript. Do not edit.",
-    astToString(await openapiTS(source)),
+    astToString(await openapiTS(source, { defaultNonNullable: false })),
   ].join("\n"),
   "routes.ts": [
     "// Generated from api/openapi.yaml. Do not edit.",

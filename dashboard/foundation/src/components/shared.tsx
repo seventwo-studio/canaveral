@@ -1,7 +1,7 @@
 import { ApiError, UncertainMutationError } from "@canaveral/sdk";
 import type { WatchState } from "@canaveral/sdk";
 import { Inbox } from "lucide-react";
-import { useContext, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode, ComponentProps } from "react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -34,6 +34,16 @@ export function problem(error: unknown): string {
       }
       case "already_exists": return "This resource or membership already exists.";
       case "membership_fanout_exceeded": return "This account belongs to too many organisations and projects to change its display name.";
+      case "last_control_node": return "Keep at least one active control node.";
+      case "node_has_reservations": return "This node still has reservations and cannot be removed.";
+      case "role_has_reservations": return "This role cannot be removed while it has reservations.";
+      case "node_not_active": return "This node is no longer active. Reload its current state.";
+      case "stale_incarnation": return "This node has rejoined. Reload its configuration before trying again.";
+      case "budget_cpu_exceeded": return "The combined budgets exceed the node’s reported CPU capacity.";
+      case "budget_memory_exceeded": return "The combined budgets exceed the node’s reported memory capacity.";
+      case "budget_disk_exceeded": return "The combined budgets exceed the node’s reported disk capacity.";
+      case "budget_gpu_memory_exceeded": return "The combined budgets exceed the node’s reported GPU memory capacity.";
+      case "invalid_failover_reserve": return "The configured reserve exceeds the ephemeral budget.";
       case "operation_conflict": return "This operation ID was already used for a different request.";
       case "invalid_request": return "Some details were rejected. Check the form and try again.";
       default: return "Canaveral could not complete the request.";
@@ -48,7 +58,7 @@ export class InputError extends Error {}
 export const unavailableMessage = "This page is unavailable or you no longer have access.";
 export const resourceUnavailable = (error: unknown) => error instanceof ApiError && [403, 404].includes(error.status);
 
-export function NotAvailable({ kind, href, backLabel }: { kind: "Organisation" | "Project"; href: string; backLabel: string }) {
+export function NotAvailable({ kind, href, backLabel }: { kind: "Organisation" | "Project" | "Node"; href: string; backLabel: string }) {
   return <section className="grid gap-3">
     <h2 className="text-xl font-semibold">{kind} not available</h2>
     <p role="alert">{unavailableMessage}</p>
@@ -126,9 +136,10 @@ interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeC
 type Attempt = PreparedAction | (() => Promise<void>);
 
 
-export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction }: {
+export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction, pinOnOpen }: {
   title: string; subject?: string; trigger?: string; submitLabel?: string; description: string; children?: ReactNode;
   prepare(form: FormData): Attempt;
+  pinOnOpen?: boolean;
   handleError?(error: unknown): boolean;
   changed: () => void; reload?: () => void; danger?: boolean; primary?: boolean; rowAction?: boolean;
 }) {
@@ -137,9 +148,11 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
   const [error, setError] = useState<unknown>();
   const showCredential = useContext(ShowCredential);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const reloadRef = useRef<HTMLButtonElement>(null);
   const handedOff = useRef(false);
   const [retry, setRetry] = useState<PreparedAction>();
   const pending = useRef(false);
+  const openedPrepare = useRef<typeof prepare | undefined>(undefined);
 
   function close() {
     setOpen(false);
@@ -177,7 +190,7 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     try {
-      const attempt = prepare(new FormData(event.currentTarget));
+      const attempt = (openedPrepare.current ?? prepare)(new FormData(event.currentTarget));
       void run(typeof attempt === "function" ? { submit: attempt } : attempt);
     } catch (failure) {
       setError(failure);
@@ -185,9 +198,13 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
   }
 
   const stale = error instanceof ApiError && error.status === 412;
+  useEffect(() => {
+    if (stale) reloadRef.current?.focus();
+  }, [stale]);
   return <Dialog open={open} onOpenChange={next => {
     if (next) {
       handedOff.current = false;
+      openedPrepare.current = pinOnOpen ? prepare : undefined;
       setOpen(true);
     }
     else if (!pending.current) {
@@ -204,14 +221,14 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
       onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
       <DialogHeader className={!children ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={submit} className="grid gap-4">
-        {children && <fieldset disabled={busy || !!retry || stale} className="grid min-w-0 gap-4">{children}</fieldset>}
+        {children && !stale && <fieldset disabled={busy || !!retry} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">
           {retry ? "The response was lost. Retry sends the same request and operation ID." : problem(error)}
         </div>}
         <DialogFooter>
           <DialogClose asChild><Button disabled={busy} type="button" variant="outline">Cancel</Button></DialogClose>
           {retry ? <Button type="button" disabled={busy} onClick={() => void run(retry)}>{busy ? "Retrying…" : "Retry safely"}</Button> :
-            stale ? <Button type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
+            stale ? <Button key="reload" ref={reloadRef} type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
             <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
         </DialogFooter>
       </form>

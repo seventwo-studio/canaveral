@@ -15,6 +15,25 @@ export const routes = {
     "path": "/installation/diagnostics",
     "query": []
   },
+  "explainPlacement": {
+    "method": "GET",
+    "path": "/placement",
+    "query": [
+      "architecture",
+      "role",
+      "bucket",
+      "cpuMillicores",
+      "memoryBytes",
+      "diskBytes",
+      "gpuMemoryBytes",
+      "organisationId",
+      "workloadKind",
+      "preemptible",
+      "failover",
+      "requiredNode",
+      "excludedNodes"
+    ]
+  },
   "listNodes": {
     "method": "GET",
     "path": "/nodes",
@@ -32,6 +51,13 @@ export const routes = {
     "method": "PATCH",
     "path": "/nodes/{nodeId}",
     "query": []
+  },
+  "removeNode": {
+    "method": "DELETE",
+    "path": "/nodes/{nodeId}",
+    "query": [
+      "force"
+    ]
   },
   "listOrganisations": {
     "method": "GET",
@@ -229,5 +255,38 @@ export const routes = {
       "projectId",
       "cursor"
     ]
+  },
+  "getNodeDefaults": {
+    "method": "GET",
+    "path": "/installation/node-defaults",
+    "query": []
+  },
+  "setNodeDefaults": {
+    "method": "PATCH",
+    "path": "/installation/node-defaults",
+    "query": []
+  },
+  "rotateNodeIdentity": {
+    "method": "PATCH",
+    "path": "/nodes/{nodeId}/identity",
+    "query": []
+  },
+  "listJoinTokens": {
+    "method": "GET",
+    "path": "/join-tokens",
+    "query": [
+      "cursor",
+      "limit"
+    ]
+  },
+  "createJoinToken": {
+    "method": "PUT",
+    "path": "/join-tokens/{joinTokenId}",
+    "query": []
+  },
+  "revokeJoinToken": {
+    "method": "DELETE",
+    "path": "/join-tokens/{joinTokenId}",
+    "query": []
   }
 } as const;

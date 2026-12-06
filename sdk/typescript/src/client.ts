@@ -126,6 +126,14 @@ export class CanaveralClient {
   listNodes = this.bind("listNodes");
   getNode = this.bind("getNode");
   editNode = this.bind("editNode");
+  removeNode = this.bind("removeNode");
+  rotateNodeIdentity = this.bind("rotateNodeIdentity");
+  getNodeDefaults = this.bind("getNodeDefaults");
+  setNodeDefaults = this.bind("setNodeDefaults");
+  listJoinTokens = this.bind("listJoinTokens");
+  createJoinToken = this.bind("createJoinToken", "joinTokenId");
+  revokeJoinToken = this.bind("revokeJoinToken");
+  explainPlacement = this.bind("explainPlacement");
   listOrganisations = this.bind("listOrganisations");
   getOrganisation = this.bind("getOrganisation");
   createOrganisation = this.bind("createOrganisation", "organisationId", "firstOwnerId");
@@ -192,7 +200,8 @@ export class CanaveralClient {
         return value;
       }));
       for (const field of query) {
-        if (input[field] != null) url.searchParams.set(field, String(input[field]));
+        const value = input[field];
+        if (value != null && (!Array.isArray(value) || value.length)) url.searchParams.set(field, String(value));
       }
       const body = input.body as Record<string, unknown> | undefined;
       const payload = owner && body && body[String(owner)] == null

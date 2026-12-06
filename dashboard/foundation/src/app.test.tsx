@@ -6,7 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { validatedFetch } from "../../../sdk/typescript/test/contract";
 import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
-import { account, audit, candidate, diagnostics, grant, id, installation, issue, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { account, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinToken, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
 import { sockets } from "../../../sdk/typescript/test/socket";
 import { App } from "./app";
 
@@ -731,3 +731,174 @@ it("shows visible invitation actors by name, keeps unknown IDs and lets an owner
   expect(await redeemed.findByText(redeemer.accountId)).toBeTruthy();
   validated.assertValid();
 });
+
+it("shows cluster inventory, configured budgets and read-only scheduling flags", async () => {
+  history.replaceState(null, "", "/installation/nodes");
+  const { validated } = workspace(call => {
+    if (call.operation === "getMe") return ok({ ...me, memberships: [] });
+    if (call.operation === "listNodes") return ok(page([{ ...node, cluster: {
+      ...node.cluster, tenancy: { kind: "dedicated", organisationId: organisation.id },
+      placement: { fenced: true, draining: true },
+    } }]));
+    return baseline(call);
+  });
+  expect(await screen.findByRole("link", { name: node.name })).toBeTruthy();
+  expect(screen.getByText("Incarnation")).toBeTruthy();
+  expect(screen.getByText("Ledger revision")).toBeTruthy();
+  expect(screen.getAllByText("Yes")).toHaveLength(2);
+  expect(screen.getByRole("heading", { name: "Configured budgets" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /fence|drain/i })).toBeNull();
+  expect(screen.queryByText(organisation.id)).toBeNull();
+  expect(validated.calls.some(call => call.operation === "getOrganisation" || call.operation === "listOrganisations")).toBe(false);
+  validated.assertValid();
+});
+
+it("reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  let current: Schemas["Node"] = node;
+  let conflict = true;
+  let canRemove = false;
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getNode") return ok(current);
+    if (call.operation === "editNode") {
+      if (conflict) {
+        expect(call.headers.get("If-Match")).toBe('"1"');
+        conflict = false;
+        current = { ...current, version: 2 };
+        return issue(412, "version_conflict");
+      }
+      expect(call.headers.get("If-Match")).toBe('"2"');
+      const body = call.body as Schemas["NodePatch"];
+      expect(body.roles?.host.includes("vm")).toBe(true);
+      expect(body.budgets?.permanent.cpuMillicores).toBe(100);
+      current = { ...current, version: 3, cluster: { ...current.cluster, roles: body.roles!, budgets: body.budgets! } };
+      return ok(current);
+    }
+    if (call.operation === "removeNode") {
+      if (!canRemove) return issue(409, "last_control_node");
+      current = { ...current, version: 4, cluster: { ...current.cluster, state: "removed" } };
+      return noContent;
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Edit node configuration" }));
+  await user.click(dialogButton("Save configuration"));
+  await user.click(await within(await screen.findByRole("dialog")).findByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(validated.calls.filter(call => call.operation === "getNode")).toHaveLength(2));
+  await user.click(button("Edit node configuration"));
+  await user.click(screen.getByLabelText("Vm", { exact: true }));
+  const cpu = screen.getByLabelText("Permanent CPU (millicores)");
+  await user.clear(cpu);
+  await user.type(cpu, "100");
+  await user.click(dialogButton("Save configuration"));
+  expect(await screen.findByText("Control, vm")).toBeTruthy();
+  await user.click(button("Remove node"));
+  expect(screen.getByText(/stop being eligible for placement/)).toBeTruthy();
+  await user.click(dialogButton("Remove node"));
+  expect(await screen.findByText("Keep at least one active control node.")).toBeTruthy();
+  canRemove = true;
+  await user.click(dialogButton("Remove node"));
+  expect(await screen.findByText("Removed")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Remove node" })).toBeNull();
+  validated.assertValid();
+});
+
+it("reads and edits node defaults with their own version", async () => {
+  history.replaceState(null, "", "/installation/node-defaults");
+  let current: Schemas["NodeDefaults"] = defaults;
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getNodeDefaults") return ok(current);
+    if (call.operation === "setNodeDefaults") {
+      expect(call.headers.get("If-Match")).toBe('"1"');
+      current = { ...call.body as Omit<Schemas["NodeDefaults"], "version">, version: 2 };
+      return ok(current);
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Edit node defaults" }));
+  await user.click(screen.getByLabelText("Browser", { exact: true }));
+  await user.click(dialogButton("Save defaults"));
+  expect(await screen.findByText("Control, browser")).toBeTruthy();
+  validated.assertValid();
+});
+
+it("lists join token metadata and revokes a token without displaying its secret", async () => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  let current: Schemas["JoinToken"] = joinToken;
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listJoinTokens") return ok(page([current], null));
+    if (call.operation === "revokeJoinToken") {
+      expect(call.headers.get("If-Match")).toBe('"1"');
+      current = { ...current, version: 2, state: "revoked" };
+      return noContent;
+    }
+    return baseline(call);
+  });
+  expect(await screen.findByText(joinToken.name)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /create join token/i })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Revoke join token" }));
+  await user.click(dialogButton("Revoke join token"));
+  expect(await screen.findByText("Revoked")).toBeTruthy();
+  expect(screen.queryByText(/^cnv1\.|^cnv_join_/)).toBeNull();
+  validated.assertValid();
+});
+
+it("previews placement failures per node and shows an empty search result", async () => {
+  history.replaceState(null, "", "/installation/placement");
+  let empty = false;
+  const { user, button, validated } = workspace(call => {
+    if (call.operation === "explainPlacement") {
+      expect(call.url.searchParams.get("architecture")).toBe("x86_64");
+      expect(call.url.searchParams.get("cpuMillicores")).toBe("500");
+      const decision = { kind: "blocked", reason: "node_fenced" };
+      return empty ? ok({ decision: { kind: "blocked", reason: "no_eligible_node" }, nodes: [] })
+        : ok({ decision, nodes: [{ node: { nodeId: node.id, incarnation: 1 }, decision }] });
+    }
+    return baseline(call);
+  });
+  await user.type(await screen.findByLabelText("Architecture"), "x86_64");
+  const cpu = screen.getByLabelText("Requested CPU (millicores)");
+  await user.clear(cpu);
+  await user.type(cpu, "500");
+  await user.click(button("Explain placement"));
+  expect(await screen.findByText(node.id)).toBeTruthy();
+  expect(screen.getAllByText("Node fenced")).toHaveLength(2);
+  empty = true;
+  await user.click(button("Explain placement"));
+  expect(await screen.findByText("No candidate nodes.")).toBeTruthy();
+  validated.assertValid();
+});
+
+it.each([
+  ["nodes", "listNodes", "No nodes have reported inventory yet."],
+  ["join-tokens", "listJoinTokens", "No join tokens have been issued."],
+])("handles empty %s results and access failures on refresh", async (path, operation, emptyLabel) => {
+  history.replaceState(null, "", "/installation/" + path);
+  const { validated } = workspace(call => call.operation === operation ? ok(page([], null)) : baseline(call));
+  expect(await screen.findByText(emptyLabel)).toBeTruthy();
+  validated.assertValid();
+});
+
+it.each([
+  ["nodes", "listNodes", 403, "forbidden"],
+  ["nodes/" + node.id, "getNode", 404, "not_found"],
+  ["node-defaults", "getNodeDefaults", 404, "not_found"],
+  ["join-tokens", "listJoinTokens", 503, "unavailable"],
+] as const)("shows denied or failed cluster reads at %s", async (path, operation, status, code) => {
+  history.replaceState(null, "", "/installation/" + path);
+  const { validated } = workspace(call => call.operation === operation ? issue(status, code) : baseline(call));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect(screen.queryByText(node.id)).toBeNull();
+  validated.assertValid();
+});
+
+it.each(["nodes", "nodes/" + node.id, "node-defaults", "join-tokens", "placement"])
+  ("keeps cluster data and requests out of tenant view %s", async path => {
+    history.replaceState(null, "", "/installation/" + path);
+    const { validated } = workspace(call => call.operation === "getMe" ? ok({ ...me, account: { ...account, operator: false } }) : baseline(call));
+    expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Cluster" })).toBeNull();
+    expect(screen.queryByText(node.id)).toBeNull();
+    expect(validated.calls.some(call => /Node|JoinToken|Placement/.test(call.operation))).toBe(false);
+    validated.assertValid();
+  });
