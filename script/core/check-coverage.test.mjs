@@ -57,11 +57,16 @@ test('replication traits, limits, membership and gate changes are derived from R
   const names = replicationCapabilities();
   assert.ok(names.trait.includes('ConsensusGate.authorize'));
   assert.ok(names.trait.includes('MembershipPolicy.allow'));
+  assert.ok(names.trait.includes('MembershipDomainEffect.remove_control_authority'));
+  assert.ok(names.trait.includes('Transport.apply_trust'));
   assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
   assert.ok(names['membership-op'].includes('transition'));
   assert.ok(names['membership-op'].includes('committed_trust_evidence'));
   assert.ok(names['membership-op'].includes('apply_membership'));
+  assert.ok(names['membership-op'].includes('withdraw_membership'));
+  assert.ok(names['membership-op'].includes('leader_barrier'));
   assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['membership-error'].includes('StaleLearner'));
   assert.ok(names['gate-change'].includes('Purge'));
   assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });

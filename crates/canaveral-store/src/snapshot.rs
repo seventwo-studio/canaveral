@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP04";
+const MAGIC: &[u8; 8] = b"CNVSNP05";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -689,6 +689,9 @@ pub(crate) async fn install(
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
             }
             tx.commit().map_err(sql)?;
+            gated_db
+                .reconcile_trust(&handle.connection)
+                .map_err(io_error)?;
             crate::raft::notify_storage(&gated_db, &change);
             #[cfg(test)]
             if let Some(fault) = &handle.fault {
@@ -818,7 +821,7 @@ fn format_version_is_checked_independently_of_checksum() {
     );
 
     let mut legacy = tempfile::tempfile().unwrap();
-    legacy.write_all(b"CNVSNP01").unwrap();
+    legacy.write_all(b"CNVSNP03").unwrap();
     finish(&mut legacy, || Ok(())).unwrap();
     assert_eq!(
         validate(&mut legacy, identity, crate::SnapshotLimits::default())
@@ -901,6 +904,30 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
             .unwrap_err()
             .to_string(),
         "incompatible snapshot store format"
+    );
+    assert_eq!(store.health().await.unwrap().last_applied, before);
+
+    let mut invalid_control = serde_json::to_value(&header).unwrap();
+    invalid_control["control"]["endpoint_overrides"] = serde_json::json!({
+        "ffffffff-ffff-ffff-ffff-ffffffffffff": {
+            "replication": ["127.0.0.1:8080"],
+            "enrolment": [],
+            "api": null
+        }
+    });
+    let mut tampered = tempfile::tempfile().unwrap();
+    tampered.write_all(MAGIC).unwrap();
+    write_frame(&mut tampered, &[&encode(&invalid_control).unwrap()]).unwrap();
+    for row in records.iter().chain(&changes) {
+        write_frame(&mut tampered, &[row]).unwrap();
+    }
+    finish(&mut tampered, || Ok(())).unwrap();
+    assert_eq!(
+        install(&store.database, image.meta.clone(), tampered)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid snapshot control state"
     );
     assert_eq!(store.health().await.unwrap().last_applied, before);
 

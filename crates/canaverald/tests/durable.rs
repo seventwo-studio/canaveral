@@ -306,7 +306,7 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 12);
+    assert_eq!(local["schemaVersion"], 13);
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -812,7 +812,7 @@ fn state_format_version_is_a_standalone_probe() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 12);
+    assert_eq!(expected, 13);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
@@ -977,6 +977,9 @@ async fn prepare_fixture_learner(
             ca: canaveral_domain::PublicControlCa::from_base64(&STANDARD.encode(cert.der()))
                 .unwrap(),
             endpoints: Vec::new(),
+            leaf_spki: Some(rcgen::PublicKeyData::subject_public_key_info(
+                &rcgen::KeyPair::generate().unwrap(),
+            )),
         },
     };
     store.prepare_membership(intent.clone()).await.unwrap();

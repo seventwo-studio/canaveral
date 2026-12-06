@@ -103,7 +103,10 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
             MembershipChange::RemoveLearner { identity } => {
                 ("remove_learner", vec![identity.node_id])
             }
-            MembershipChange::Transition { voters } => {
+            MembershipChange::UpdateEndpoints { identity, .. } => {
+                ("update_endpoints", vec![identity.node_id])
+            }
+            MembershipChange::Transition { voters, .. } => {
                 ("transition_voters", voters.into_iter().collect())
             }
         };

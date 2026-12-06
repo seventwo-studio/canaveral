@@ -336,6 +336,7 @@ impl BootstrapReplica {
             }
             options.snapshot_limits = snapshot_limits;
             options.bootstrap_ca = Some(self.authority.certificate.clone());
+            options.bootstrap_leaf_spki = Some(rcgen::PublicKeyData::subject_public_key_info(&key));
             options
                 .bootstrap_control_endpoints
                 .clone_from(&enrolment_endpoints);

@@ -58,6 +58,10 @@ pub struct Checkpoint {
     pub authorities: BTreeMap<Uuid, PublicControlCa>,
     pub endpoints: BTreeMap<Uuid, Vec<SocketAddr>>,
     pub peers: BTreeMap<Uuid, Peer>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub leaf_pins: BTreeMap<Uuid, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_disposition: Option<BTreeMap<Uuid, canaveral_store::replication::DepartingVoter>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -92,20 +96,26 @@ impl CheckpointEvidence for SqliteStore {
         let Some(evidence) = exact_evidence(self, position).await? else {
             return Ok(None);
         };
-        let predecessor = if let Some(previous) = &evidence.predecessor {
-            let revision = previous.revision.ok_or(Refusal::Invalid)?;
-            let pinned = exact_evidence(self, revision.into())
-                .await?
-                .ok_or(Refusal::EvidenceUnavailable)?;
-            if pinned.configuration != *previous
-                || pinned.installation_id != evidence.installation_id
-                || pinned.epoch != evidence.epoch
-            {
-                return Err(Refusal::Fork);
+        let predecessor = match (&evidence.predecessor, &evidence.predecessor_trust_bundle) {
+            (Some(previous), Some(authorities)) => {
+                let position = previous.revision.ok_or(Refusal::Invalid)?.into();
+                let anchor = Checkpoint {
+                    installation_id: evidence.installation_id,
+                    epoch: evidence.epoch,
+                    position,
+                    predecessor: None,
+                    voter_sets: previous.voter_sets.clone(),
+                    authorities: authorities.clone(),
+                    endpoints: previous.endpoints.clone(),
+                    peers: previous.peers.clone(),
+                    leaf_pins: previous.leaf_pins.clone(),
+                    final_disposition: evidence.predecessor_disposition.clone(),
+                };
+                anchor.validate()?;
+                Some(anchor.id()?)
             }
-            Some(project(pinned, None)?.id()?)
-        } else {
-            None
+            (None, None) => None,
+            _ => return Err(Refusal::Invalid),
         };
         project(evidence, predecessor).map(Some)
     }
@@ -143,6 +153,8 @@ fn project(
         authorities: evidence.trust_bundle,
         endpoints: evidence.configuration.endpoints,
         peers: evidence.configuration.peers,
+        leaf_pins: evidence.configuration.leaf_pins,
+        final_disposition: evidence.final_disposition,
     };
     checkpoint.validate()?;
     Ok(checkpoint)
@@ -300,6 +312,21 @@ impl Checkpoint {
         {
             return Err(Refusal::Invalid);
         }
+        match (voters, &self.final_disposition) {
+            ([_], None) => {}
+            ([old, target], Some(plan))
+                if old.difference(target).copied().eq(plan.keys().copied()) => {}
+            _ => return Err(Refusal::Invalid),
+        }
+        let mut distinct_pins = BTreeSet::new();
+        if self.leaf_pins.iter().any(|(node, pin)| {
+            !self.peers.contains_key(node)
+                || pin.is_empty()
+                || pin.len() > 512
+                || !distinct_pins.insert(pin)
+        }) {
+            return Err(Refusal::Invalid);
+        }
         let mut distinct = BTreeSet::new();
         for ca in self.authorities.values() {
             if !distinct.insert(ca_public_key(ca)?) {
@@ -361,19 +388,52 @@ impl Proof {
         {
             return Err(Refusal::Fork);
         }
-        match (trusted.voter_sets.as_slice(), next.voter_sets.as_slice()) {
-            (old, new) if old == new => {}
-            ([old], [first, _]) if old == first => {}
-            ([_, pending], [final_set]) if pending == final_set => {}
+        let signers = match (trusted.voter_sets.as_slice(), next.voter_sets.as_slice()) {
+            (old, new) if old == new => old,
+            ([old], [first, _]) if old == first => trusted.voter_sets.as_slice(),
+            ([old, pending], [final_set]) if pending == final_set => {
+                use canaveral_store::replication::DepartingVoter;
+                let plan = trusted.final_disposition.as_ref().ok_or(Refusal::Invalid)?;
+                if !old.difference(pending).copied().eq(plan.keys().copied()) {
+                    return Err(Refusal::Fork);
+                }
+                let removed: BTreeSet<_> = plan
+                    .iter()
+                    .filter_map(|(id, disposition)| {
+                        (*disposition == DepartingVoter::Remove).then_some(*id)
+                    })
+                    .collect();
+                let untrusted: BTreeSet<_> = plan
+                    .iter()
+                    .filter_map(|(id, disposition)| {
+                        matches!(
+                            disposition,
+                            DepartingVoter::Remove
+                                | DepartingVoter::RetainLearner { keep_ca: false }
+                        )
+                        .then_some(*id)
+                    })
+                    .collect();
+                if next.final_disposition.is_some()
+                    || !final_projection(&trusted.peers, &next.peers, &removed)
+                    || !final_projection(&trusted.authorities, &next.authorities, &untrusted)
+                    || !final_projection(&trusted.endpoints, &next.endpoints, &untrusted)
+                    || !final_projection(&trusted.leaf_pins, &next.leaf_pins, &removed)
+                {
+                    return Err(Refusal::Fork);
+                }
+                next.voter_sets.as_slice()
+            }
             _ => return Err(Refusal::Fork),
-        }
+        };
         if self.signatures.len() > 2 * MAX_VOTERS {
             return Err(Refusal::Invalid);
         }
         let message = next.message()?;
-        // The already-pinned voters authorize new keys. A joint anchor has
-        // two constituent majorities. A sole voter is a majority of one.
-        for voters in &trusted.voter_sets {
+        // The verified joint checkpoint has already authorized the target.
+        // Its final projection introduces no keys or addresses. A target
+        // quorum can attest it even if departed voters did not apply it.
+        for voters in signers {
             let mut verified = 0;
             for voter in voters {
                 let Some(sig) = self.signatures.get(voter) else {
@@ -394,6 +454,16 @@ impl Proof {
         }
         Ok(())
     }
+}
+
+fn final_projection<V: PartialEq>(
+    old: &BTreeMap<Uuid, V>,
+    next: &BTreeMap<Uuid, V>,
+    departing: &BTreeSet<Uuid>,
+) -> bool {
+    old.iter()
+        .filter(|(id, _)| !departing.contains(id))
+        .eq(next.iter())
 }
 
 /// Validate the entire chain before exposing any replacement for the pinned
@@ -457,6 +527,8 @@ mod tests {
             authorities,
             endpoints: BTreeMap::new(),
             peers: BTreeMap::new(),
+            leaf_pins: Default::default(),
+            final_disposition: None,
         };
         (keys, initial)
     }
@@ -505,12 +577,20 @@ mod tests {
     }
 
     #[test]
-    fn verifies_both_majorities_at_a_joint_anchor_and_refuses_a_skipped_step() {
+    fn final_projection_needs_target_majority_and_refuses_a_skipped_step() {
         let (keys, initial) = setup();
         let mut joint = update(&initial);
         joint
             .voter_sets
             .push([2, 3, 4].into_iter().map(Uuid::from_u128).collect());
+        joint.final_disposition = Some(
+            [(
+                Uuid::from_u128(1),
+                canaveral_store::replication::DepartingVoter::RetainLearner { keep_ca: false },
+            )]
+            .into_iter()
+            .collect(),
+        );
         assert_eq!(
             signed(joint.clone(), &keys, &[1, 2]).verify(&initial),
             Ok(())
@@ -521,14 +601,23 @@ mod tests {
         );
         let mut final_config = update(&joint);
         final_config.voter_sets.remove(0);
-        assert_eq!(
-            signed(final_config.clone(), &keys, &[1, 2]).verify(&joint),
-            Err(Refusal::InsufficientQuorum)
-        );
+        final_config.final_disposition = None;
         final_config.authorities.remove(&Uuid::from_u128(1));
         assert_eq!(
-            signed(final_config.clone(), &keys, &[2, 3]).verify(&joint),
+            signed(final_config.clone(), &keys, &[2]).verify(&joint),
+            Err(Refusal::InsufficientQuorum)
+        );
+        assert_eq!(
+            signed(final_config.clone(), &keys, &[3, 4]).verify(&joint),
             Ok(())
+        );
+        let mut forged = final_config.clone();
+        forged
+            .endpoints
+            .insert(Uuid::from_u128(3), vec!["127.0.0.1:8123".parse().unwrap()]);
+        assert_eq!(
+            signed(forged, &keys, &[3, 4]).verify(&joint),
+            Err(Refusal::Fork)
         );
         final_config.predecessor = Some(initial.id().unwrap());
         assert_eq!(
@@ -544,6 +633,7 @@ mod tests {
         sole.voter_sets[0].retain(|voter| *voter == Uuid::from_u128(1));
         let mut joint = update(&sole);
         joint.voter_sets.push(initial.voter_sets[0].clone());
+        joint.final_disposition = Some(BTreeMap::new());
         assert_eq!(
             signed(joint.clone(), &keys, &[2, 3]).verify(&sole),
             Err(Refusal::InsufficientQuorum)
