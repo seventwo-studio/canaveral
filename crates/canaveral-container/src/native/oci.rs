@@ -4,9 +4,57 @@ use serde_json::json;
 #[cfg(target_os = "linux")]
 pub(crate) const SPEC_TYPE: &str = "types.containerd.io/opencontainers/runtime-spec/1/Spec";
 pub(super) const OWNER: &str = "canaveral.execution";
+const CLONE_NAMESPACE_MASK: u64 = 0x7e02_0080;
+
+// Moby default allows these x86-64 ABI entries. Each row names the
+// unfiltered equivalent already in our common allowlist.
+// Compare Linux's syscall_64.tbl with the ARM64 asm-generic ABI when updating.
+const X86_ALIASES: &[(&str, &str)] = &[
+    ("access", "faccessat"),
+    ("creat", "openat"),
+    ("dup2", "dup3"),
+    ("epoll_create", "epoll_create1"),
+    ("epoll_wait", "epoll_pwait"),
+    ("eventfd", "eventfd2"),
+    ("getdents", "getdents64"),
+    ("getpgrp", "getpgid"),
+    ("lstat", "newfstatat"),
+    ("mkdir", "mkdirat"),
+    ("open", "openat"),
+    ("pause", "rt_sigsuspend"),
+    ("pipe", "pipe2"),
+    ("poll", "ppoll"),
+    ("readlink", "readlinkat"),
+    ("rename", "renameat"),
+    ("rmdir", "unlinkat"),
+    ("select", "pselect6"),
+    ("stat", "newfstatat"),
+    ("time", "clock_gettime"),
+    ("unlink", "unlinkat"),
+];
+
+// These argumentless ABI entries use fixed flags in the kernel. Apply the
+// same namespace mask as clone before admitting either entry.
+const X86_FIXED_CLONES: &[(&str, u64)] = &[
+    ("fork", 0x11),    // SIGCHLD
+    ("vfork", 0x4111), // CLONE_VFORK | CLONE_VM | SIGCHLD
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Previous,
+    BeforeFork,
+    Current,
+}
 
 pub(super) fn spec(member: &ContainerSpec, cgroup: &str, owner: &str) -> Result<Vec<u8>, Error> {
-    render(member, cgroup, owner, std::env::consts::ARCH, true)
+    render(
+        member,
+        cgroup,
+        owner,
+        std::env::consts::ARCH,
+        Profile::Current,
+    )
 }
 
 pub(super) fn matches_spec(
@@ -17,10 +65,14 @@ pub(super) fn matches_spec(
     architecture: &str,
     require_current: bool,
 ) -> Result<bool, Error> {
-    Ok(actual == render(member, cgroup, owner, architecture, true)?
-        || (!require_current
-            && architecture == "x86_64"
-            && actual == render(member, cgroup, owner, architecture, false)?))
+    Ok(
+        actual == render(member, cgroup, owner, architecture, Profile::Current)?
+            || (!require_current
+                && architecture == "x86_64"
+                && (actual == render(member, cgroup, owner, architecture, Profile::Previous)?
+                    || actual
+                        == render(member, cgroup, owner, architecture, Profile::BeforeFork)?)),
+    )
 }
 
 fn render(
@@ -28,7 +80,7 @@ fn render(
     cgroup: &str,
     owner: &str,
     arch: &str,
-    allow_fork: bool,
+    profile: Profile,
 ) -> Result<Vec<u8>, Error> {
     let architecture = match arch {
         "x86_64" => "SCMP_ARCH_X86_64",
@@ -168,10 +220,22 @@ fn render(
         "unlink",
         "unlinkat",
     ];
-    // x86-64 libc can issue fork directly. AArch64 uses the filtered clone
-    // rule below. The legacy fork syscall has no namespace selector.
-    if arch == "x86_64" && allow_fork {
-        syscalls.push("fork");
+    // Keep the historical ordering for exact OCI ownership checks. Names
+    // without an ARM64 syscall number have no effect on that architecture.
+    if arch == "x86_64" {
+        if profile == Profile::Previous {
+            syscalls.push("fork");
+        } else if profile == Profile::Current {
+            let aliases: Vec<_> = X86_ALIASES
+                .iter()
+                .filter(|(legacy, modern)| syscalls.contains(modern) && !syscalls.contains(legacy))
+                .map(|&(legacy, _)| legacy)
+                .collect();
+            syscalls.extend(aliases);
+            syscalls.extend(X86_FIXED_CLONES.iter().filter_map(|&(legacy, flags)| {
+                (flags & CLONE_NAMESPACE_MASK == 0).then_some(legacy)
+            }));
+        }
     }
     let namespaces: Vec<_> = ["pid", "network", "ipc", "uts", "mount", "cgroup"]
         .into_iter()
@@ -213,7 +277,7 @@ fn render(
                 "syscalls":[
                     {"names":syscalls,"action":"SCMP_ACT_ALLOW"},
                     {"names":["clone"],"action":"SCMP_ACT_ALLOW",
-                     "args":[{"index":0,"value":0x7e02_0080_u64,"valueTwo":0,"op":"SCMP_CMP_MASKED_EQ"}]},
+                     "args":[{"index":0,"value":CLONE_NAMESPACE_MASK,"valueTwo":0,"op":"SCMP_CMP_MASKED_EQ"}]},
                     {"names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38},
                     {"names":["socket","socketpair"],"action":"SCMP_ACT_ALLOW",
                      "args":[{"index":0,"value":1,"op":"SCMP_CMP_EQ"}]},
@@ -282,7 +346,11 @@ mod tests {
         let arm_syscalls = arm_expected["linux"]["seccomp"]["syscalls"][0]["names"]
             .as_array_mut()
             .unwrap();
-        assert_eq!(arm_syscalls.pop(), Some(json!("fork")));
+        let last_common = arm_syscalls
+            .iter()
+            .position(|name| name == "unlinkat")
+            .unwrap();
+        arm_syscalls.truncate(last_common + 1);
         assert_eq!(actual_for("aarch64"), arm_expected);
         assert_eq!(actual(&member()), actual_for(std::env::consts::ARCH));
     }
@@ -294,7 +362,7 @@ mod tests {
                 "/canaveral-fixture/r-fixture/member",
                 "execution-fixture",
                 arch,
-                true,
+                Profile::Current,
             )
             .unwrap(),
         )
@@ -306,13 +374,15 @@ mod tests {
         let member = member();
         let cgroup = "/canaveral-fixture/r-fixture/member";
         let owner = "execution-fixture";
-        let old = render(&member, cgroup, owner, "x86_64", false).unwrap();
-        let current = render(&member, cgroup, owner, "x86_64", true).unwrap();
-        assert_ne!(old, current);
+        let current = render(&member, cgroup, owner, "x86_64", Profile::Current).unwrap();
         assert!(matches_spec(&member, cgroup, owner, &current, "x86_64", true).unwrap());
-        assert!(matches_spec(&member, cgroup, owner, &old, "x86_64", false).unwrap());
-        assert!(!matches_spec(&member, cgroup, owner, &old, "x86_64", true).unwrap());
-        assert!(!matches_spec(&member, cgroup, "foreign", &old, "x86_64", false).unwrap());
+        for profile in [Profile::BeforeFork, Profile::Previous] {
+            let old = render(&member, cgroup, owner, "x86_64", profile).unwrap();
+            assert_ne!(old, current);
+            assert!(matches_spec(&member, cgroup, owner, &old, "x86_64", false).unwrap());
+            assert!(!matches_spec(&member, cgroup, owner, &old, "x86_64", true).unwrap());
+            assert!(!matches_spec(&member, cgroup, "foreign", &old, "x86_64", false).unwrap());
+        }
         let x86 = actual_for("x86_64");
         let arm = actual_for("aarch64");
         for (profile, allow_fork) in [(x86, true), (arm, false)] {
@@ -329,6 +399,61 @@ mod tests {
             assert!(rules.contains(&json!({
                 "names":["clone3"],"action":"SCMP_ACT_ERRNO","errnoRet":38
             })));
+        }
+    }
+
+    #[test]
+    fn x86_aliases_follow_the_unfiltered_generic_allowlist() {
+        fn unfiltered(profile: &Value, name: &str) -> bool {
+            profile["linux"]["seccomp"]["syscalls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rule| {
+                    rule["action"] == "SCMP_ACT_ALLOW"
+                        && rule["args"].is_null()
+                        && rule["names"].as_array().unwrap().contains(&json!(name))
+                })
+        }
+
+        let arm = actual_for("aarch64");
+        let x86 = actual_for("x86_64");
+        for &(legacy, modern) in X86_ALIASES {
+            assert_eq!(
+                unfiltered(&x86, legacy),
+                unfiltered(&arm, modern),
+                "{legacy} vs {modern}"
+            );
+        }
+        for &(name, flags) in X86_FIXED_CLONES {
+            assert_eq!(
+                unfiltered(&x86, name),
+                flags & CLONE_NAMESPACE_MASK == 0,
+                "{name}"
+            );
+            assert!(!unfiltered(&arm, name), "{name}");
+        }
+        for name in [
+            "alarm",
+            "chmod",
+            "chown",
+            "futimesat",
+            "inotify_init",
+            "ioperm",
+            "iopl",
+            "lchown",
+            "link",
+            "mknod",
+            "modify_ldt",
+            "signalfd",
+            "symlink",
+            "utime",
+            "utimes",
+        ] {
+            assert!(
+                !unfiltered(&x86, name),
+                "unexpected x86-64 admission of {name}"
+            );
         }
     }
 

@@ -91,6 +91,19 @@ int main(int argc, char **argv) {
     }
     int status;
     if (waitpid(child, &status, 0) != child || status != 0) return 21;
+    const char *path = "/tmp/legacy-io";
+    int legacy_file = (int)syscall(SYS_creat, path, 0600);
+    if (legacy_file < 0) {
+        perror("native raw creat");
+        return 22;
+    }
+    if (close(legacy_file) != 0) return 22;
+    legacy_file = (int)syscall(SYS_open, path, O_RDONLY, 0);
+    if (legacy_file < 0) {
+        perror("native raw open");
+        return 22;
+    }
+    if (close(legacy_file) != 0 || unlink(path) != 0) return 22;
 #endif
     if (!denied(unshare(CLONE_NEWNS))) return 10;
     if (!denied(mount("tmpfs", "/tmp", "tmpfs", 0, "size=4096"))) return 11;
