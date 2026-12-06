@@ -41,9 +41,13 @@ with the intended guest release.
    Once both QEMU and
    swtpm are stopped, call `QemuDriver::complete_windows_install` with that
    generation and its supervisor token. The driver requires execution
-   evidence and a confirmed halt before committing the operator's outcome.
-   A crash between completion writes holds admission until the caller
-   repeats completion with the same stopped generation.
+   evidence and a halt that QMP confirmed for that generation before
+   committing the operator's outcome. An acknowledged abrupt exit
+   (`acknowledge_exit`) is recorded as a different kind of halt: completion
+   refuses it with `windows_install_halt_unverified`, the phase stays
+   `Install` and the media stay attached. A crash between completion writes
+   holds admission until the caller repeats completion with the same
+   stopped generation.
 4. Start again in `Run` without optical media. Firmware variables and TPM
    files remain private to the instance across stops and restarts. Destroy
    removes that state after containment is established.
@@ -52,9 +56,38 @@ The driver verifies a private copy of each medium and passes the checked
 descriptors to QEMU. An independent launch fence preserves both process
 identities if the runtime journal is lost or rolled back. The watchdog
 applies a single deadline to the pair. A live or unverified writer holds
-the instance. The stage and deletion receipts retain private state ownership
-across interruption. Retry preparation or destruction through the same
-owner scope. Preserve private ownership records when recovering state.
+the instance. Tool probes, media and TPM checks, a re-hash of a changed
+base image and the wait for the install execution record all fall within
+the five-second startup deadline. A start that runs out of time before
+launch fails without launching; a completed base hash is kept for the
+next attempt. After a `cont` whose reply was lost, only an observed
+`Running` confirms the start; any other state is reported as an unknown
+outcome and `cont` is not repeated.
+
+### TPM state
+
+The first start in `Install` creates the TPM's permanent state
+(`tpm2-00.permall`) before QEMU may run, and records that it exists.
+After both processes of a generation stop, the driver records the state's
+SHA-256 in the owner record. A later start refuses with
+`windows_tpm_state_unverified` when that state is missing or differs; the
+driver never replaces lost state with a new TPM. When a generation ends
+without a recorded stop (for example after launcher loss), the state it
+left is sealed at `acknowledge_exit` or the next start, on presence alone:
+present, private state is kept and missing state is refused. A new TPM is
+created again only if initialisation never completed, so no guest has
+used it.
+
+### Directory identity
+
+Preparation creates the staging directory itself, places an ownership
+marker in it and records the directory's device, inode and marker in the
+stage receipt and later in the owner record. Retried preparation and
+destruction open the recorded directory without following links, check
+that identity and remove contents relative to that descriptor. A
+directory that does not match is refused with `instance_not_owned` and
+left untouched. Retry preparation or destruction through the same owner
+scope. Preserve private ownership records when recovering state.
 
 ## Native rehearsal
 
@@ -64,7 +97,9 @@ Linux KVM host using the pinned QEMU machine, matching firmware and licensed
 media. Capture unattended setup and guest-boot evidence, or inspect the disk after
 halt. Verify Secure Boot, TPM 2.0, variable
 and TPM persistence after install and reboot, optical media removal, and
-stop proof for both processes after launcher loss. Record tool versions,
+stop proof for both processes after launcher loss. Confirm that QEMU
+starts its TPM after the driver initialised a fresh state (control INIT
+and STOP), which hosted tests do not run. Record tool versions,
 firmware/media digests and evidence timestamps. The ARM64 Mac lab can
 exercise Linux fixtures and the real swtpm sidecar with synthetic media.
 

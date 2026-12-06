@@ -489,6 +489,8 @@ pub enum ErrorCode {
     WindowsMediaUnverified,
     SwtpmUnavailable,
     WindowsInstallUnconfirmed,
+    WindowsInstallHaltUnverified,
+    WindowsTpmStateUnverified,
     LaunchWasCancelled,
     NoLiveInstanceToArm,
     PowerdownUnconfirmed,

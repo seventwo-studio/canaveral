@@ -31,6 +31,10 @@ pub(crate) struct WindowsOwner {
     pub(crate) immutable: Vec<(String, BaseStamp)>,
     pub(crate) variables: OwnedPath,
     pub(crate) tpm: OwnedPath,
+    /// Identity of the instance directory this driver created. Recovery
+    /// removes a directory only while it still matches.
+    pub(crate) directory: OwnedDirectory,
+    pub(crate) tpm_state: TpmState,
     pub(crate) completed_install: Option<uuid::Uuid>,
 }
 
@@ -38,6 +42,31 @@ pub(crate) struct WindowsOwner {
 pub(crate) struct OwnedPath {
     pub(crate) device: u64,
     pub(crate) inode: u64,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(crate) struct OwnedDirectory {
+    pub(crate) path: OwnedPath,
+    pub(crate) marker: uuid::Uuid,
+}
+
+/// Persistent vTPM state. Only `Fresh` permits creating a TPM, and only
+/// before any guest has executed with it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TpmState {
+    Fresh,
+    /// A generation's swtpm may be writing the state. `initialised` records
+    /// that permanent state exists and a guest may have used it.
+    InUse {
+        generation: uuid::Uuid,
+        initialised: bool,
+    },
+    /// Permanent state after its writer stopped, identified by its digest.
+    Sealed {
+        generation: uuid::Uuid,
+        sha256: [u8; 32],
+    },
 }
 
 #[cfg(test)]

@@ -1170,6 +1170,220 @@ mod linux {
         }
     }
 
+    fn windows_exit_ack_is_not_install_halt() {
+        let fixture = FixtureState::new();
+        let driver = windows_driver(&fixture, std::env::current_exe().unwrap());
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        let scope = driver.for_supervisor(&fixture.supervisor);
+        let run = scope.start_paused(&handle).unwrap();
+        arm_windows(scope.as_ref(), &run);
+        let qemu = fixture_pidfd(&dir, "fixture-pid");
+        pidfd_send_signal(&qemu, Signal::KILL).unwrap();
+        eventual(|| {
+            scope
+                .observe(&handle)
+                .is_ok_and(|state| state.state == VmState::ExitedUnverified)
+        });
+        scope.acknowledge_exit(&run).unwrap();
+        assert_eq!(state(scope.as_ref(), &handle), Ok(VmState::Stopped));
+        assert_eq!(
+            driver.complete_windows_install(&run, Some(&fixture.supervisor)),
+            Err(DriverError::Refused(
+                ErrorCode::WindowsInstallHaltUnverified
+            ))
+        );
+        assert_eq!(driver.windows_phase(&handle), Ok(WindowsPhase::Install));
+        // The install media stay attached for the next generation.
+        let next = scope.start_paused(&handle).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("fixture-windows-media")).unwrap(),
+            "2,3,4,5,6"
+        );
+        assert_eq!(scope.force_stop(&next), Ok(StopOutcome::Stopped));
+        scope.destroy(&handle).unwrap();
+    }
+
+    fn start_unknown_when_paused_after_uncertain_cont() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("pause-after-cont");
+        let driver = fixture.driver();
+        // cont takes effect, its reply is lost and the machine is paused
+        // before the startup recheck. The fixture fails a repeated cont.
+        let result = driver.start(&handle);
+        assert!(dir.join("fixture-qmp-stall").exists());
+        assert_eq!(
+            result,
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::QmpStateChangeUnconfirmed
+            ))
+        );
+        let observed = driver.observe(&handle).unwrap();
+        assert_eq!(observed.state, VmState::Paused);
+        let run = RunRef {
+            instance: handle.clone(),
+            generation: observed.generation.unwrap(),
+        };
+        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn set_tpm_state(dir: &Path, state: serde_json::Value) {
+        let path = dir.join("owner.json");
+        let mut owner: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let slot = &mut owner["protected_owner_v1"]["windows"]["tpm_state"];
+        assert!(!slot.is_null(), "owner record has no TPM state");
+        *slot = state;
+        fs::write(path, serde_json::to_vec(&owner).unwrap()).unwrap();
+    }
+
+    fn windows_tpm_state_identity() {
+        let fixture = FixtureState::new();
+        let driver = windows_driver(&fixture, std::env::current_exe().unwrap());
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        let scope = driver.for_supervisor(&fixture.supervisor);
+        let permanent = dir.join("tpm/tpm2-00.permall");
+        let saved = dir.join("saved-permall");
+        let refused = Err(DriverError::Refused(ErrorCode::WindowsTpmStateUnverified));
+        let cycle = |expect: &[u8]| {
+            let run = scope.start_paused(&handle).unwrap_or_else(|error| {
+                panic!(
+                    "start before {:?}: {error:?}",
+                    String::from_utf8_lossy(expect)
+                )
+            });
+            assert_eq!(fs::read(&permanent).unwrap(), expect);
+            assert_eq!(scope.force_stop(&run), Ok(StopOutcome::Stopped));
+        };
+
+        // The first install start creates the TPM; later starts reuse it.
+        cycle(b"fixture permanent TPM state");
+        fs::write(&permanent, b"guest TPM data").unwrap();
+        // A change made while no writer ran is refused.
+        assert_eq!(scope.start_paused(&handle), refused);
+        fs::write(&permanent, b"fixture permanent TPM state").unwrap();
+        cycle(b"fixture permanent TPM state");
+
+        // Lost state is refused, never recreated, while the record says
+        // it was initialised. Restoring the same state permits a start.
+        fs::rename(&permanent, &saved).unwrap();
+        assert_eq!(scope.start_paused(&handle), refused);
+        assert!(!permanent.exists());
+        fs::rename(&saved, &permanent).unwrap();
+        cycle(b"fixture permanent TPM state");
+
+        // An unconfirmed exit seals what its writer left at acknowledgement.
+        let run = scope.start_paused(&handle).unwrap();
+        arm_windows(scope.as_ref(), &run);
+        fs::write(&permanent, b"written by the guest").unwrap();
+        pidfd_send_signal(fixture_pidfd(&dir, "fixture-pid"), Signal::KILL).unwrap();
+        eventual(|| {
+            state(scope.as_ref(), &handle).is_ok_and(|state| state == VmState::ExitedUnverified)
+        });
+        scope.acknowledge_exit(&run).unwrap();
+        fs::write(&permanent, b"restored from elsewhere").unwrap();
+        assert_eq!(scope.start_paused(&handle), refused);
+        fs::write(&permanent, b"written by the guest").unwrap();
+        cycle(b"written by the guest");
+
+        // A writer that ended unsealed (launcher loss) leaves an in-use
+        // record: present state is kept, missing state is refused.
+        let in_use = |initialised| serde_json::json!({"in_use": {"generation": Uuid::new_v4(), "initialised": initialised}});
+        set_tpm_state(&dir, in_use(true));
+        cycle(b"written by the guest");
+        set_tpm_state(&dir, in_use(true));
+        fs::rename(&permanent, &saved).unwrap();
+        assert_eq!(scope.start_paused(&handle), refused);
+        // Only an initialisation that never reached a guest may start over.
+        set_tpm_state(&dir, in_use(false));
+        cycle(b"fixture permanent TPM state");
+        set_tpm_state(&dir, serde_json::json!("fresh"));
+        assert_eq!(scope.start_paused(&handle), refused);
+        scope.destroy(&handle).unwrap();
+    }
+
+    fn windows_media_swap_after_verification() {
+        let fixture = FixtureState::new();
+        let driver = windows_driver(&fixture, std::env::current_exe().unwrap());
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        let scope = driver.for_supervisor(&fixture.supervisor);
+        let marker = dir.join("fixture-block-verified-windows-media");
+        fs::write(&marker, b"").unwrap();
+        let run = thread::scope(|threads| {
+            let launch = threads.spawn(|| scope.start_paused(&handle));
+            eventual(|| dir.join("fixture-verified-windows-media").exists());
+            let replacement = dir.join("replacement.iso");
+            fs::write(&replacement, b"substituted after verification").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::rename(replacement, dir.join("windows-install.iso")).unwrap();
+            fs::remove_file(marker).unwrap();
+            launch.join().unwrap().unwrap()
+        });
+        // The fixture QEMU validates the installer bytes from the inherited fd.
+        assert_eq!(
+            fs::read_to_string(dir.join("fixture-windows-media")).unwrap(),
+            "2,3,4,5,6"
+        );
+        assert_eq!(scope.force_stop(&run), Ok(StopOutcome::Stopped));
+        scope.destroy(&handle).unwrap();
+    }
+
+    fn exercise_windows_directory_substitution(reaping: bool) {
+        let fixture = FixtureState::new();
+        let executable = std::env::current_exe().unwrap();
+        let driver = windows_driver(&fixture, executable.clone());
+        let id = Uuid::new_v4();
+        let spec = windows_spec(&fixture, id);
+        fs::write(
+            fixture.root().join("fixture-windows-spec"),
+            serde_json::to_vec(&spec).unwrap(),
+        )
+        .unwrap();
+        let (action, cut, prefix, handle) = if reaping {
+            (
+                "destroy",
+                "fixture-windows-destroy-cut",
+                "reap",
+                Some(driver.prepare(id, &spec).unwrap().instance),
+            )
+        } else {
+            ("prepare", "fixture-windows-stage-cut", "stage", None)
+        };
+        let trigger = fixture.root().join(cut);
+        fs::write(&trigger, b"").unwrap();
+        let status = Command::new(executable)
+            .arg("fixture-windows-directory")
+            .arg(fixture.root())
+            .arg(fixture.install.to_string())
+            .arg(id.to_string())
+            .arg(action)
+            .status()
+            .unwrap();
+        fs::remove_file(trigger).unwrap();
+        assert_eq!(status.code(), Some(86));
+        let path = fixture.root().join(format!(".windows-{prefix}-{id}"));
+        let original = fixture.root().join("saved-owned-directory");
+        fs::rename(&path, &original).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // Copy the marker too, so checking only its contents cannot pass.
+        for marker in ["owner.json", ".directory-owner.json"] {
+            if original.join(marker).exists() {
+                fs::copy(original.join(marker), path.join(marker)).unwrap();
+            }
+        }
+        let sentinel = path.join("substituted-data");
+        fs::write(&sentinel, b"must survive").unwrap();
+        let result = match handle {
+            Some(handle) => driver.destroy(&handle),
+            None => driver.prepare(id, &spec).map(|_| ()),
+        };
+        assert!(
+            result == Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) && sentinel.exists(),
+            "{prefix} did not refuse the substitute: {result:?}"
+        );
+    }
+
     fn windows_directory_recovery() {
         let fixture = FixtureState::new();
         let executable = std::env::current_exe().unwrap();
@@ -1262,6 +1476,20 @@ mod linux {
         panic!("directory case did not hit crash cut");
     }
 
+    /// Sends swtpm's control-channel INIT, as QEMU does when it starts.
+    fn send_tpm_init(dir: &Path) {
+        use std::{io::Read, os::unix::net::UnixStream};
+        let mut socket = UnixStream::connect(dir.join("tpm.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        // CMD_INIT (2) with init_flags 0, both big-endian u32.
+        socket.write_all(&[0, 0, 0, 2, 0, 0, 0, 0]).unwrap();
+        let mut reply = [0; 4];
+        socket.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [0; 4]);
+    }
+
     fn windows_real_tpm_when_available() {
         let path = PathBuf::from("/usr/bin/swtpm");
         if !path.is_file() {
@@ -1274,7 +1502,12 @@ mod linux {
         let driver = windows_driver(&fixture, path);
         let (handle, dir) = windows_prepare(&fixture, &driver);
         let scope = driver.for_supervisor(&fixture.supervisor);
+        let permanent = dir.join("tpm/tpm2-00.permall");
         let run = scope.start_paused(&handle).unwrap();
+        assert!(
+            permanent.is_file(),
+            "the first install start did not initialise permanent TPM state"
+        );
         let saved: Value =
             serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
         let pid = i32::try_from(saved["tpm"]["pid"].as_i64().unwrap()).unwrap();
@@ -1282,6 +1515,33 @@ mod linux {
         assert!(!exited(&tpm));
         assert_eq!(scope.force_stop(&run), Ok(StopOutcome::Stopped));
         assert!(exited(&tpm));
+        let initialised = fs::read(&permanent).unwrap();
+
+        // Restart with the state intact: no new TPM, and the TPM loads it.
+        let intact = scope.start_paused(&handle).unwrap();
+        assert_eq!(fs::read(&permanent).unwrap(), initialised);
+        send_tpm_init(&dir);
+        assert_eq!(scope.force_stop(&intact), Ok(StopOutcome::Stopped));
+        let again = scope.start_paused(&handle).unwrap();
+        send_tpm_init(&dir);
+        assert_eq!(scope.force_stop(&again), Ok(StopOutcome::Stopped));
+
+        // Replaced or removed state is refused, never recreated.
+        let kept = fs::read(&permanent).unwrap();
+        let replacement = permanent.with_extension("replacement");
+        fs::write(&replacement, b"different permanent state").unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(replacement, &permanent).unwrap();
+        let refused = Err(DriverError::Refused(ErrorCode::WindowsTpmStateUnverified));
+        assert_eq!(scope.start_paused(&handle), refused);
+        fs::remove_file(&permanent).unwrap();
+        assert_eq!(scope.start_paused(&handle), refused);
+        assert!(!permanent.exists(), "a refused start recreated TPM state");
+        fs::write(&permanent, kept).unwrap();
+        fs::set_permissions(&permanent, fs::Permissions::from_mode(0o600)).unwrap();
+        let restored = scope.start_paused(&handle).unwrap();
+        send_tpm_init(&dir);
+        assert_eq!(scope.force_stop(&restored), Ok(StopOutcome::Stopped));
         scope.destroy(&handle).unwrap();
     }
 
@@ -1310,10 +1570,28 @@ mod linux {
         assert_eq!(arguments[4], "--ctrl");
         assert_eq!(arguments[5], "type=unixio,path=tpm.sock,mode=0600");
         fs::write("fixture-tpm-pid", std::process::id().to_string())?;
-        let _listener = UnixListener::bind("tpm.sock")?;
-        loop {
-            thread::park();
+        use std::io::Read;
+        let listener = UnixListener::bind("tpm.sock")?;
+        for socket in listener.incoming() {
+            let mut socket = socket?;
+            let mut code = [0; 4];
+            while socket.read_exact(&mut code).is_ok() {
+                match u32::from_be_bytes(code) {
+                    2 => {
+                        let mut flags = [0; 4];
+                        socket.read_exact(&mut flags)?;
+                        let permanent = Path::new(state).join("tpm2-00.permall");
+                        if !permanent.exists() {
+                            fs::write(permanent, b"fixture permanent TPM state")?;
+                        }
+                    }
+                    14 => (),
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                }
+                socket.write_all(&[0; 4])?;
+            }
         }
+        Ok(())
     }
 
     fn daemon(arguments: &[OsString]) {
@@ -1509,10 +1787,10 @@ mod linux {
             let stall = dir.join("fixture-qmp-stall");
             if (mode == "slow-prelaunch"
                 && command == "query-status"
-                && status_queries == 2
+                && status_queries == 1
                 && *state == "prelaunch"
                 && !stall.exists())
-                || (mode == "lost-cont-reply" && command == "cont")
+                || (matches!(mode, "lost-cont-reply" | "pause-after-cont") && command == "cont")
             {
                 assert!(!stall.exists(), "launch repeated an already applied cont");
                 if command == "cont" {
@@ -1522,6 +1800,9 @@ mod linux {
                 // Omit this reply until the client's RPC budget expires and
                 // the stream closes. The next connection can query status.
                 io::copy(&mut io, &mut io::sink())?;
+                if mode == "pause-after-cont" {
+                    *state = "paused";
+                }
                 return Ok(false);
             }
             let reply = match command {
@@ -1619,6 +1900,25 @@ mod linux {
             "invalid cgroup configuration",
             cgroup_config_requires_cgroupfs,
         ),
+        (
+            "Windows no install completion after exit acknowledgement",
+            windows_exit_ack_is_not_install_halt,
+        ),
+        (
+            "start unknown when paused after an uncertain cont",
+            start_unknown_when_paused_after_uncertain_cont,
+        ),
+        ("Windows TPM state identity", windows_tpm_state_identity),
+        (
+            "Windows verified media survives pathname replacement",
+            windows_media_swap_after_verification,
+        ),
+        ("Windows stage substitution is refused", || {
+            exercise_windows_directory_substitution(false)
+        }),
+        ("Windows reap substitution is refused", || {
+            exercise_windows_directory_substitution(true)
+        }),
         ("Windows install phases and persistence", windows_lifecycle),
         (
             "Windows host refusal and verified media handoff",

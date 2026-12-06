@@ -129,7 +129,7 @@ fn authorize_exec() -> io::Result<()> {
 }
 
 fn tpm_bootstrap(arguments: &[OsString]) -> io::Result<()> {
-    let [cgroup, binary, expected] = arguments else {
+    let [cgroup, binary, expected, generation] = arguments else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     if !cgroup.is_empty() {
@@ -139,8 +139,21 @@ fn tpm_bootstrap(arguments: &[OsString]) -> io::Result<()> {
     os_process::umask(Mode::from_raw_mode(0o077));
     let token = std::env::var_os(PROCESS_TOKEN_ENV).ok_or(io::ErrorKind::PermissionDenied)?;
     let mut command = quiet_command(Path::new(binary));
-    let expected = serde_json::from_slice(expected.as_encoded_bytes())?;
-    let state = super::windows::tpm_directory(&expected, Path::new("."))?;
+    let (owner, phase) = serde_json::from_slice(expected.as_encoded_bytes())?;
+    let generation = generation
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let (state, _) =
+        super::windows::verify_tpm(&owner, Path::new("."), phase).map_err(|error| {
+            record_failure(
+                Path::new("."),
+                generation,
+                ErrorCode::WindowsTpmStateUnverified,
+                "cannot verify permanent TPM state",
+                error,
+            )
+        })?;
     rustix::io::fcntl_setfd(&state, rustix::io::FdFlags::empty())?;
     command
         .args(super::windows::tpm_args(Path::new(&format!(
@@ -204,6 +217,17 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
             )
         })?
     };
+    #[cfg(feature = "testing")]
+    if Path::new("fixture-block-verified-windows-media").exists() {
+        fs::write("fixture-verified-windows-media", b"")?;
+        let deadline = BootInstant::after(super::START_TIMEOUT);
+        while Path::new("fixture-block-verified-windows-media").exists() {
+            if deadline.expired() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            deadline.sleep_slice();
+        }
+    }
     let executable = process::NativeExec::new(&command).map_err(|error| {
         record_failure(
             Path::new("."),
@@ -254,7 +278,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     disk::private_directory(root)?;
     let lock = disk::lock(root, id, BootInstant::after(super::START_TIMEOUT))?;
     disk::private_directory(dir)?;
-    let owner = super::read_owner(&dir.join(RECORD))?;
+    let mut owner = super::read_owner(&dir.join(RECORD))?;
     let mut run = super::read_run(dir)
         .map_err(io::Error::other)?
         .ok_or(io::ErrorKind::NotFound)?;
@@ -451,7 +475,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         &mut child,
         token,
         cgroup.as_deref(),
-        owner.windows.as_ref().map(|windows| &windows.tpm),
+        &mut owner,
     ) {
         Ok(children) => children,
         Err(error) => {
@@ -485,19 +509,23 @@ fn permit_exec(
     child: &mut Child,
     token: Uuid,
     cgroup: Option<&Path>,
-    state_owner: Option<&crate::qemu_owner::OwnedPath>,
+    owner: &mut crate::qemu_owner::Record,
 ) -> io::Result<(Process, Option<TpmChild>)> {
     let identity = Identity::record(child.id(), token, cgroup)?;
     let process = identity.open()?.ok_or(io::ErrorKind::NotFound)?;
     let tpm = if let Some(binary) = &run.swtpm {
+        let state_owner = owner
+            .windows
+            .as_ref()
+            .zip(run.windows)
+            .ok_or(io::ErrorKind::InvalidData)?;
         let mut command = quiet_command(&run.helper);
         command
             .arg(TPM_BOOTSTRAP)
             .arg(cgroup.map_or_else(|| std::ffi::OsStr::new(""), Path::as_os_str))
             .arg(binary)
-            .arg(serde_json::to_string(
-                state_owner.ok_or(io::ErrorKind::InvalidData)?,
-            )?)
+            .arg(serde_json::to_string(&state_owner)?)
+            .arg(run.generation.to_string())
             .env(PROCESS_TOKEN_ENV, token.to_string())
             .current_dir(dir)
             .stdin(Stdio::piped());
@@ -520,10 +548,18 @@ fn permit_exec(
     }
     let mut tpm = tpm;
     if let Some(sidecar) = &mut tpm {
+        let fresh = owner
+            .windows
+            .as_ref()
+            .is_some_and(|windows| windows.tpm_state == crate::qemu_owner::TpmState::Fresh);
+        super::windows::reserve_tpm(dir, owner, run.generation, !fresh)?;
         send_permit(&mut sidecar.0)?;
         let deadline = BootInstant::from_nanos(run.startup_deadline_ns);
         loop {
             if sidecar.0.try_wait()?.is_some() || deadline.expired() {
+                if super::read_launch_error(dir, run).ok().flatten().is_some() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 return Err(record_failure(
                     dir,
                     run.generation,
@@ -536,6 +572,20 @@ fn permit_exec(
                 break;
             }
             deadline.sleep_slice();
+        }
+        if fresh {
+            super::windows::initialize_tpm(dir, deadline).map_err(|error| {
+                record_failure(
+                    dir,
+                    run.generation,
+                    ErrorCode::WindowsTpmStateUnverified,
+                    "cannot initialize permanent TPM state",
+                    error,
+                )
+            })?;
+            // QEMU is permitted only after this record, so a guest never
+            // uses a TPM whose initialisation is not durable.
+            super::windows::reserve_tpm(dir, owner, run.generation, true)?;
         }
         #[cfg(feature = "testing")]
         if dir.join("fixture-tpm-before-qemu").exists() {
@@ -615,6 +665,7 @@ fn supervise(
                             .flatten()
                             .is_some_and(|current| current.generation == run.generation)
                         {
+                            let _ = super::windows::seal_tpm(dir, run);
                             let _ = super::record_end(dir, run);
                         }
                     }
@@ -992,6 +1043,7 @@ fn stop_inner(
     }
     let (halted, lock) = confirmation.unwrap_or((false, None));
     if exclusive || lock.is_some() {
+        let _ = super::windows::seal_tpm(dir, run);
         let _ = super::record_end(dir, run);
         if halted {
             #[cfg(feature = "testing")]
@@ -1002,7 +1054,7 @@ fn stop_inner(
             if dir.join("fixture-drop-halt").exists() {
                 return Ok(StopOutcome::ExitedUnverified);
             }
-            if super::persist_halt(dir, run).is_ok() {
+            if super::persist_halt(dir, run, super::HaltEvidence::Confirmed).is_ok() {
                 return Ok(StopOutcome::Stopped);
             }
         }

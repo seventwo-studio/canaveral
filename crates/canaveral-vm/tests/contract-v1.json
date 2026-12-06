@@ -140,6 +140,8 @@
     "windows_media_unverified",
     "swtpm_unavailable",
     "windows_install_unconfirmed",
+    "windows_install_halt_unverified",
+    "windows_tpm_state_unverified",
     "wrong_guest_os",
     "launch_was_cancelled",
     "no_live_instance_to_arm",

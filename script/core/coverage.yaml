@@ -1444,15 +1444,20 @@ coverage:
       - error:VmErrorCode.SwtpmUnavailable
     checks:
       - job: core/vm-linux
-        tests: [linux_driver::Windows host refusal and verified media handoff]
+        tests:
+          - linux_driver::Windows host refusal and verified media handoff
+          - linux_driver::Windows verified media survives pathname replacement
       - job: core/vm-driver
         tests: [contract::complete_wire_vocabulary_roundtrips]
   - capabilities:
       - feature:vm-windows-install-completion
       - error:VmErrorCode.WindowsInstallUnconfirmed
+      - error:VmErrorCode.WindowsInstallHaltUnverified
     checks:
       - job: core/vm-linux
-        tests: [linux_driver::Windows install phases and persistence]
+        tests:
+          - linux_driver::Windows install phases and persistence
+          - linux_driver::Windows no install completion after exit acknowledgement
       - job: core/vm-driver
         tests: [contract::complete_wire_vocabulary_roundtrips]
   - capabilities:
@@ -1468,6 +1473,31 @@ coverage:
           - linux_driver::Windows deadline after launcher loss
           - linux_driver::Windows real swtpm when available
           - canaveral_vm::qemu::windows::tests::tpm_socket_requires_a_listener
+  - capabilities:
+      - feature:vm-windows-tpm-state-identity
+      - error:VmErrorCode.WindowsTpmStateUnverified
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows TPM state identity
+          - linux_driver::Windows real swtpm when available
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+  - capabilities:
+      - feature:vm-windows-directory-identity
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::Windows stage substitution is refused
+          - linux_driver::Windows reap substitution is refused
+          - linux_driver::Windows directory transaction recovery
+  - capabilities:
+      - feature:vm-qmp-uncertain-startup-confirms-running
+    checks:
+      - job: core/vm-linux
+        tests:
+          - linux_driver::start unknown when paused after an uncertain cont
+          - linux_driver::start retries unconfirmed QMP transition
 
 unhosted:
   - capability: vm-windows-native-install-and-reboot
