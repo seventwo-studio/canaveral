@@ -458,6 +458,7 @@ async fn foreign_or_newer_store_refused() {
         (22, 19),
         (23, 20),
         (24, 21),
+        (25, 22),
         (database::SCHEMA_VERSION, 7),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
@@ -488,7 +489,7 @@ async fn foreign_or_newer_store_refused() {
             }),
             "schema {schema}, Raft format {found}"
         );
-        if [(22, 19), (23, 20), (24, 21)].contains(&(schema, found)) {
+        if [(21, 18), (22, 19), (23, 20), (24, 21), (25, 22)].contains(&(schema, found)) {
             use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
             let marker = StoreMarker {
                 installation_id: identity.installation_id,
@@ -2194,13 +2195,13 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 25 is newer than supported schema 2"
+        "store schema 26 is newer than supported schema 2"
     );
-    for supported in [22, 23, 24] {
+    for supported in [21, 22, 23, 24, 25] {
         assert_eq!(
             database::require_supported_schema(version, supported).unwrap_err(),
             OpenError::NewerSchema {
-                found: 25,
+                found: 26,
                 supported
             }
         );
@@ -3248,17 +3249,41 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
 async fn formats_refuse_both_format_seven_layouts_before_replay() {
     use rusqlite::params;
 
-    for replicated in [false, true] {
+    for (schema, format, replicated) in [
+        (10, 7, false),
+        (10, 7, true),
+        (11, 8, true),
+        (12, 9, true),
+        (13, 9, true),
+        (13, 10, true),
+        (14, 10, true),
+        (14, 11, true),
+        (15, 12, true),
+        (16, 12, true),
+        (16, 13, true),
+        (17, 13, true),
+        (17, 14, true),
+        (18, 14, true),
+        (18, 15, true),
+        (19, 15, true),
+        (19, 16, true),
+        (20, 16, true),
+        (20, 17, true),
+        (21, 17, true),
+        (21, 18, true),
+        (25, 22, true),
+        (15, 11, true),
+    ] {
         let directory = tempdir().unwrap();
         let path = directory.path().join("store.db");
         let id = Uuid::new_v4();
         let db = Connection::open(&path).unwrap();
         db.execute_batch(include_str!("schema_v1.sql")).unwrap();
-        db.execute_batch("ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 7;")
+        db.execute_batch("ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 0;")
             .unwrap();
         db.execute(
-            "INSERT INTO identity VALUES (1, ?1, ?1, 7)",
-            params![id.as_bytes().as_slice()],
+            "INSERT INTO identity VALUES (1, ?1, ?1, ?2)",
+            params![id.as_bytes().as_slice(), format],
         )
         .unwrap();
         if replicated {
@@ -3278,7 +3303,7 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         assert_eq!(epoch_column, replicated);
         db.pragma_update(None, "application_id", 0x434e5653)
             .unwrap();
-        db.pragma_update(None, "user_version", 10).unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
         db.execute("INSERT INTO raft_log VALUES (0, x'00')", [])
             .unwrap();
         drop(db);
@@ -3286,7 +3311,7 @@ async fn formats_refuse_both_format_seven_layouts_before_replay() {
         assert_eq!(
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
-                found: 7,
+                found: format,
                 supported: database::RAFT_FORMAT
             })
         );

@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D35 and cited where it is used.
+  as D1 to D37 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -997,7 +997,7 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
 decisions that blocked the cluster phase, and D33 from the third. The owner
-settled D34 on 6 December 2026. Quoted text is the owner's own wording where
+settled D34, D35, D36 and D37 on 6 December 2026. Quoted text is the owner's own wording where
 it differed from the offered options.
 
 | # | Topic | Decision |
@@ -1037,3 +1037,5 @@ it differed from the offered options.
 | D33 | Features built in 0.9 | Asked which of four built features stay (warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the qualification-record system): "Forget about it just focus on getting working vms and containers, simulators and browsers." |
 | D34 | Certificate authority custody (6 December 2026) | One CA per control node. Its private key stays local. Replicate public CA certificates in a trust bundle and drop a CA in the same commit as removal or loss of its control role. Record the issuer at activation and issue short-lived node certificates. This leaves former control nodes without a trusted signing key once peers apply the update. Peers need the updated bundle before accepting certificates from a new CA. |
 | D35 | Control trust growth (6 December 2026) | Asked whether a member with a single pinned control authority should advance automatically when the control set grows or require operator confirmation. Answered "Automatic". |
+| D36 | Service replica (6 December 2026) | Asked what one replica means for a service with several containers: "The whole service". Each replica places a complete copy of the containers together on one node. |
+| D37 | Failing health checks (6 December 2026) | Asked what happens when checks fail but the container has not exited: "Stop sending traffic only". Mark the replica unready. Restart only after a container exits, according to its restart policy with bounded backoff. |

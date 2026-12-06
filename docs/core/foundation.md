@@ -154,7 +154,7 @@ installation name and confirms whether the first-run credential remains usable.
 | Project owner | Read and use the project and manage its project members and keys. |
 | Project member | Read and use the project. |
 | Project viewer | Read the project. |
-| Project key | Read and watch its own project with `project:read`. Grants and keys are administrative objects visible only to project owners. An empty allowlist grants no access. |
+| Project key | Read and watch its own project with `project:read`. Create, edit and delete permanent resources with `permanent:write`. Grants and keys are administrative objects visible only to project owners. An empty allowlist grants no access. |
 | Node identity | Internal inventory reporting. No HTTP API access. |
 
 An account is an installation-wide sign-in and can hold memberships in several

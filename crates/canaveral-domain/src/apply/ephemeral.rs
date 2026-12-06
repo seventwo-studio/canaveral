@@ -413,6 +413,7 @@ fn ever_fits(reader: &impl Reader, spec: &PlacementRequest) -> Decision<bool> {
 struct ScopeState {
     policy: EphemeralPolicy,
     usage: EphemeralUsage,
+    held_total: EphemeralCapacity,
     service: Service,
 }
 
@@ -422,6 +423,7 @@ fn load_scope(reader: &impl Reader, scope: EphemeralScope, floor: u64) -> Decisi
     service.work = service.work.max(floor);
     Ok(ScopeState {
         policy: policy(reader, scope)?,
+        held_total: permanent::total_held(reader, scope, usage.held)?,
         usage,
         service,
     })
@@ -447,8 +449,7 @@ fn admission_fits(state: &ScopeState, value: &EphemeralRequest) -> bool {
         && !exceeds_queue_limit(value.spec.queue_deadline, value.created_at, &state.policy)
         && state.usage.waiting.fits(state.policy.waiting)
         && state
-            .usage
-            .held
+            .held_total
             .add(value.spec.resources)
             .fits(state.policy.held)
 }
@@ -576,7 +577,7 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
         }
         let org = load_scope(reader, scope, queue.floor)?;
         if !org.usage.waiting.fits(org.policy.waiting)
-            || org.usage.held.count >= org.policy.held.count
+            || org.held_total.count >= org.policy.held.count
         {
             return Ok(false);
         }
@@ -586,7 +587,7 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
             };
             let child = load_scope(reader, scope, org.service.floor)?;
             if !child.usage.waiting.fits(child.policy.waiting)
-                || child.usage.held.count >= child.policy.held.count
+                || child.held_total.count >= child.policy.held.count
             {
                 return Ok(false);
             }
@@ -991,16 +992,17 @@ fn policy_impact(
     policy: &EphemeralPolicy,
 ) -> StorageResult<Applied> {
     let current = usage(reader, scope)?;
+    let held = permanent::total_held(reader, scope, current.held)?;
     Ok(Applied::EphemeralPolicyChanged {
         waiting: if current.waiting.fits(policy.waiting) {
             0
         } else {
             current.waiting.count
         },
-        held: if current.held.fits(policy.held) {
+        held: if held.fits(policy.held) {
             0
         } else {
-            current.held.count
+            held.count
         },
     })
 }
@@ -1273,7 +1275,7 @@ pub(super) fn prepare(
             }
             let scopes = load_scopes(reader, *project, queue(reader)?)?;
             if scopes.iter().any(|scope| {
-                !scope.usage.held.fits(scope.policy.held) || !scope.policy.permits(&value.spec)
+                !scope.held_total.fits(scope.policy.held) || !scope.policy.permits(&value.spec)
             }) {
                 return Err(ErrorCode::EphemeralPolicyDenied.into());
             }

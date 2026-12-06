@@ -20,6 +20,8 @@ pub enum WorkloadKind {
     General,
     MacosGuest,
     IosSimulator,
+    WindowsGuest,
+    IsolatedService,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,6 +79,13 @@ impl PlacementRequest {
             || (self.failover && self.bucket != Bucket::Permanent)
             || (self.preemptible && self.bucket != Bucket::Ephemeral)
             || (self.workload_kind == WorkloadKind::MacosGuest && self.role != HostRole::Vm)
+            || (matches!(
+                self.workload_kind,
+                WorkloadKind::WindowsGuest | WorkloadKind::IsolatedService
+            ) && self.bucket != Bucket::Permanent)
+            || (self.workload_kind == WorkloadKind::WindowsGuest && self.role != HostRole::Vm)
+            || (self.workload_kind == WorkloadKind::IsolatedService
+                && self.role != HostRole::Container)
             || (self.workload_kind == WorkloadKind::IosSimulator
                 && self.role != HostRole::MobileDevice)
         {
@@ -213,9 +222,36 @@ pub(crate) fn allocation(
     if node.inventory.architecture != request.architecture {
         return Err(ErrorCode::ArchitectureMismatch.into());
     }
-    if request.workload_kind != WorkloadKind::General
-        && node.inventory.platform != HostPlatform::Macos
-    {
+    let kvm = node
+        .inventory
+        .virtualisation
+        .as_ref()
+        .is_some_and(|capability| capability.kvm == Some(true));
+    let platform_matches = match request.workload_kind {
+        WorkloadKind::General => true,
+        WorkloadKind::MacosGuest | WorkloadKind::IosSimulator => {
+            node.inventory.platform == HostPlatform::Macos
+        }
+        WorkloadKind::WindowsGuest => {
+            node.inventory.platform == HostPlatform::Linux
+                && kvm
+                && node.inventory.virtualisation.as_ref().is_some_and(|caps| {
+                    caps.windows_uefi == Some(true) && caps.windows_vtpm == Some(true)
+                })
+        }
+        WorkloadKind::IsolatedService => {
+            node.cluster.roles.host.contains(&HostRole::Vm)
+                && match node.inventory.platform {
+                    HostPlatform::Macos => node
+                        .inventory
+                        .virtualisation
+                        .as_ref()
+                        .is_some_and(|caps| caps.apple_virtualization == Some(true)),
+                    HostPlatform::Linux => kvm,
+                }
+        }
+    };
+    if !platform_matches {
         return Err(ErrorCode::PlatformMismatch.into());
     }
     if !node
@@ -256,6 +292,7 @@ pub(crate) fn allocation(
     {
         return Err(ErrorCode::MacosGuestLimit.into());
     }
+    let capacity = ledger.compute_capacity(capacity);
     let needed = request.resources;
     let free_permanent = budgets.permanent.subtract(permanent)?;
     let free_ephemeral = budgets.ephemeral.subtract(ephemeral)?;

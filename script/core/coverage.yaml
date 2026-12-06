@@ -3134,6 +3134,517 @@ coverage:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::ordinary_clock_proposals_are_standalone_only
 
+  - capabilities:
+      - api:listVms
+      - api:getVm
+      - api:createVm
+      - api:editVm
+      - api:deleteVm
+      - api:manageVm
+      - api:listServices
+      - api:getService
+      - api:createService
+      - api:editService
+      - api:deleteService
+      - api:manageService
+      - api:listRoutes
+      - api:getRoute
+      - api:createRoute
+      - api:editRoute
+      - api:deleteRoute
+      - api:manageRoute
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+
+  - capabilities:
+      - cli:permanent
+      - cli:permanent create
+      - cli:permanent list
+      - cli:permanent show
+      - cli:permanent edit
+      - cli:permanent delete
+      - cli:permanent adopt
+      - cli:permanent release
+      - cli:permanent watch
+      - feature:permanent-cli-watch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+
+  - capabilities:
+      - command:CreatePermanent
+      - command:EditPermanent
+      - command:DeletePermanent
+      - command:ManagePermanent
+      - command:PermitPermanentReport
+      - command:ReportPermanent
+      - command:ConfirmPermanentRemoval
+      - error:permanent_busy
+      - error:permanent_management_conflict
+      - error:permanent_report_authority
+      - error:permanent_report_stale
+      - state:PermanentState.desired
+      - state:PermanentState.deleting
+      - state:PermanentReplicaState.starting
+      - state:PermanentReplicaState.ready
+      - state:PermanentReplicaState.not_ready
+      - state:PermanentReplicaState.stopped
+      - feature:permanent-typed-unresolved-references
+      - feature:permanent-tombstones
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+          - canaveral_domain::apply::cluster_tests::permanent_tests::generated_host_report_sequences_reject_stale_versions_without_changes
+          - command_roundtrip::command_roundtrip
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+
+  - capabilities:
+      - error:permanent_quota
+      - feature:permanent-shared-quota
+      - feature:permanent-command-order
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::generated_permanent_intent_preserves_quota_versions_and_project_parents
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_and_ephemeral_compete_for_the_same_held_quota
+          - canaveral_domain::apply::cluster_tests::permanent_tests::independent_permanent_writes_have_the_same_state_when_permuted
+
+  - capabilities:
+      - feature:permanent-service-placement
+      - feature:permanent-windows-capabilities
+      - feature:permanent-macos-guest-cap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::whole_service_replica_charges_one_reservation_and_isolation_overhead
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_macos_guest_uses_the_same_mac_only_two_guest_limit
+
+  - capabilities:
+      - feature:permanent-snapshot
+      - feature:permanent-format-gate
+      - state:PermanentReplicaState.uncertain
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::permanent_snapshot_round_trips_observations_permits_and_tombstones
+          - canaveral_store::tests::formats_refuse_both_format_seven_layouts_before_replay
+
+  - capabilities:
+      - feature:permanent-list-watch-scale
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_project_list_and_watch_are_bounded_at_scale
+
+  - capabilities:
+      - feature:permanent-execution-identity
+      - feature:permanent-retiring-permit
+      - feature:permanent-durable-fence
+      - command:FencePermanentExecution
+      - feature:permanent-terminal-receipt-capacity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::execution_evidence_does_not_transfer_between_permits
+          - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse
+
+  - capabilities:
+      - feature:permanent-safe-scaling
+      - feature:permanent-size-drain
+      - feature:permanent-report-wire-limit
+      - feature:permanent-management-drift-exclusion
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::scale_checks_only_retired_slots_and_placement_changes_check_live_slots
+          - canaveral_domain::apply::cluster_tests::permanent_tests::fenced_scale_down_clears_the_retired_replica_and_its_uncertainty
+          - canaveral_domain::apply::cluster_tests::permanent_tests::overlimit_components_can_drain_and_new_resources_check_max_size
+          - canaveral_domain::apply::cluster_tests::permanent_tests::report_sequence_stays_within_the_wire_limit
+          - canaveral_domain::apply::cluster_tests::permanent_tests::drift_allows_only_the_recorded_drifter_and_blocks_delete
+          - canaveral_domain::apply::cluster_tests::permanent_tests::service_limits_and_duplicate_ports_are_pinned
+          - canaveral_domain::apply::cluster_tests::permanent_tests::mac_hypervisor_capability_is_required_for_isolated_service
+
+  - capabilities:
+      - feature:permanent-merge-patch
+      - feature:permanent-key-receipts
+      - feature:permanent-additive-responses
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
+          - contract_lint::permanent_additive_responses_and_architecture_principle
+          - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
+
+  - capabilities:
+      - feature:permanent-budget-independent-operation-identity
+      - feature:permanent-terminal-progress-at-capacity
+      - feature:permanent-internal-target-privacy
+      - feature:permanent-same-incarnation-permit-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_receipt_conflicts_ignore_every_pair_of_accounting_classes
+          - canaveral_domain::apply::cluster_tests::permanent_tests::ready_and_stopped_share_operation_identity_in_both_directions
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::internal_permanent_commands_refuse_authority_before_existence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence
+
+  - capabilities:
+      - feature:permanent-cli-future-response-fields
+      - feature:permanent-cli-future-intent-preservation
+      - feature:permanent-cli-conflict-etag
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+
+  - capabilities:
+      - command:AssignPermanent
+      - query:PermanentReconcile
+      - query:PermanentExecution
+      - state:ReconcileStep.Idle
+      - state:ReconcileStep.Progress
+      - state:ReconcileStep.PlacementBlocked
+      - feature:local-reconcile-authoritative-grant
+      - feature:local-reconcile-bounded-placement
+      - feature:local-reconcile-quota-and-capacity
+      - feature:local-reconcile-scale-and-role-loss
+      - feature:local-reconcile-protected-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::stale_assignment_cannot_reserve_and_live_assignment_cannot_release
+          - http::reconcile_cases::assignment_commit_with_lost_reply_is_replayed_with_original_operation
+          - http::reconcile_cases::local_placement_propagates_architecture_role_and_capacity_denials
+          - http::reconcile_cases::reconciled_workload_occupies_capacity_and_quota_until_cleanup
+          - http::reconcile_cases::scale_keeps_slot_identity_and_retires_old_generations
+          - http::reconcile_cases::protected_and_superseded_grants_cannot_dispatch
+          - http::reconcile_cases::committed_protection_is_refused_before_any_host_call
+          - http::reconcile_cases::supersession_between_observation_and_effect_blocks_the_driver
+
+  - capabilities:
+      - trait:WorkloadDriver.observe
+      - trait:WorkloadDriver.create
+      - trait:WorkloadDriver.start
+      - trait:WorkloadDriver.stop
+      - trait:WorkloadDriver.destroy
+      - state:DriverState.Absent
+      - state:DriverState.Stopped
+      - state:DriverState.Running
+      - state:DriverState.Exited
+      - state:DriverState.Indeterminate
+      - state:DriverStep.Create
+      - state:DriverStep.Start
+      - state:DriverStep.Stop
+      - state:DriverStep.Destroy
+      - state:OperationStatus.Applied
+      - state:OperationStatus.NotApplied
+      - state:OperationStatus.Indeterminate
+      - state:ReconcileStep.Held
+      - feature:local-reconcile-observe-before-retry
+      - feature:local-reconcile-durable-hold
+      - feature:local-reconcile-health-and-restart
+      - feature:local-reconcile-crash-recovery
+      - feature:local-reconcile-injected-daemon
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::local_reconciliation_replays_and_cleans_up_with_a_restarted_controller
+          - http::reconcile_cases::local_reconciliation_holds_each_uncertain_effect_until_cleared
+          - http::reconcile_cases::observe_before_retry_and_seeded_restarts_keep_effects_and_capacity_consistent
+          - http::reconcile_cases::observed_container_exit_applies_restart_policy_and_backoff
+          - http::reconcile_cases::durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report
+          - http::reconcile_cases::control_api_and_local_host_share_committed_notifications
+
+  - capabilities:
+      - command:SetPermanentProtection
+      - state:PermanentProtection.Local
+      - state:PermanentProtection.FailoverProtected
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::committed_protection_is_refused_before_any_host_call
+          - canaveral_domain::apply::cluster_tests::permanent_tests::report_permit_captures_the_committed_protection_class
+
+  - capabilities:
+      - command:UpdatePermanentRun
+      - query:PermanentRunScan
+      - state:PermanentRunUpdate.Track
+      - state:PermanentRunUpdate.MarkDispatched
+      - state:PermanentRunUpdate.Hold
+      - state:PermanentRunUpdate.Resolve
+      - state:PermanentRunUpdate.Cleaned
+      - state:PermanentRunUpdate.Observe
+      - state:PermanentObservationState.Running
+      - state:PermanentObservationState.Stopped
+      - state:PermanentObservationState.Absent
+      - state:PermanentObservationState.Exited
+      - state:PermanentObservationState.Indeterminate
+      - state:PermanentHold.Create
+      - state:PermanentHold.Start
+      - state:PermanentHold.Stop
+      - state:PermanentHold.Destroy
+      - state:PermanentHold.Observe
+      - state:PermanentResolution.Running
+      - state:PermanentResolution.Stopped
+      - state:PermanentResolution.Absent
+      - state:PermanentResolution.Operator
+      - state:DriverState.Unknown
+      - feature:local-reconcile-terminal-retirement
+      - feature:local-reconcile-superseded-cleanup
+      - feature:local-reconcile-positive-stop-proof
+      - feature:local-reconcile-fair-scan
+      - feature:local-reconcile-operator-issue
+      - feature:local-reconcile-atomic-hold-resolution
+      - feature:local-reconcile-observation-freshness
+      - feature:local-reconcile-replacement-after-exit
+      - feature:local-reconcile-driver-evidence
+      - feature:local-reconcile-error-isolation
+      - feature:local-reconcile-bounded-error-scan
+      - feature:local-reconcile-first-dispatch
+      - feature:local-reconcile-held-exit
+      - feature:local-reconcile-operator-clear-after-crash
+      - limit:MAX_RECONCILE_STEPS_PER_WAKE
+      - feature:local-reconcile-committed-stop
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::stopped_permit_cannot_dispatch_after_drain_is_cleared
+          - http::reconcile_cases::clearing_drain_before_first_observation_never_reopens_a_permit
+          - http::reconcile_cases::clearing_drain_mid_teardown_cannot_reuse_completed_start
+          - http::reconcile_cases::superseded_permit_remains_in_cleanup_scan
+          - http::reconcile_cases::transient_observation_failure_recovers_without_operator
+          - http::reconcile_cases::timeouts_indeterminate_and_forgotten_execution_never_prove_stop
+          - http::reconcile_cases::absent_after_exit_does_not_create_again_and_backoff_caps_at_64_seconds
+          - http::reconcile_cases::role_loss_requires_draining_a_live_replica_and_retires_its_permit
+          - http::reconcile_cases::rejected_engine_counters_are_operator_readable
+          - http::reconcile_cases::rejected_absence_cannot_clear_a_retiring_hold
+          - http::reconcile_cases::confirmed_exit_then_absence_restarts_with_a_new_permit
+          - http::reconcile_cases::confirmed_service_absence_honours_the_exited_containers_policy
+          - http::reconcile_cases::absent_restart_survives_kills_before_and_after_each_effect
+          - http::reconcile_cases::driver_fixtures_refuse_unseen_permits_and_sealed_ids
+          - http::reconcile_cases::bad_replica_does_not_hide_healthy_siblings
+          - http::reconcile_cases::committed_stop_without_drain_refuses_dispatch
+          - http::reconcile_cases::delayed_same_counter_sample_cannot_reverse_readiness
+          - http::reconcile_cases::all_error_scan_waits_for_ticks_and_recovers
+          - http::reconcile_cases::fresh_permit_can_create_without_an_engine_record
+          - http::reconcile_cases::kill_after_dispatch_marker_holds_the_original_create
+          - http::reconcile_cases::committed_observation_hold_can_be_cleared_without_local_flag
+          - http::reconcile_cases::held_vm_exit_records_evidence_while_start_is_indeterminate
+          - http::reconcile_cases::durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report
+          - http::reconcile_cases::healthy_replicas_do_not_delay_a_full_reconcile_scan
+          - http::reconcile_cases::seeded_workloads_check_every_effect_and_quota_against_an_independent_oracle
+          - http::reconcile_cases::automatic_hold_resolution_requires_a_definite_replica_state
+          - http::reconcile_cases::stale_observation_and_exit_proof_cannot_discharge_owned_cleanup
+          - canaveral_domain::apply::cluster_tests::permanent_tests::runnable_grant_requires_the_exact_declarative_reservation_revision
+          - canaveral_domain::apply::cluster_tests::permanent_tests::granting_refuses_wrong_reservation_generation_or_incarnation
+
+  - capabilities:
+      - api:listVolumes
+      - api:getVolume
+      - api:createVolume
+      - api:growVolume
+      - api:deleteVolume
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+          - http::volume_http_replay_watch_and_missing_foreign_match
+  - capabilities:
+      - cli:volume
+      - cli:volume list
+      - cli:volume show
+      - cli:volume create
+      - cli:volume grow
+      - cli:volume delete
+      - cli:volume watch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::volume_cli_uses_project_versions_and_watch
+  - capabilities:
+      - command:CreateVolume
+      - command:GrowVolume
+      - command:DeleteVolume
+      - state:VolumeState.desired
+      - state:VolumeState.deleting
+      - error:volume_size_invalid
+      - error:volume_shrink
+      - error:volume_topology_unsupported
+      - error:volume_quota
+      - state:VolumeCondition.AllocationPending
+      - state:VolumeCondition.ProvisionPending
+      - state:VolumeCondition.GrowthPending
+      - state:VolumeCondition.DeletionPending
+      - state:VolumeOperation.Provision
+      - state:VolumeOperation.Grow
+      - state:VolumeOperation.Delete
+      - state:VolumeEvent.Provisioned
+      - state:VolumeEvent.Grown
+      - state:VolumeEvent.Deleted
+      - feature:volume-tenant-accounting
+      - feature:volume-snapshot-and-restart
+    checks:
+      - job: core/foundation
+        tests:
+          - http::volume_http_replay_watch_and_missing_foreign_match
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_logical_quota_is_exact_and_delete_retains_tombstone
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:AllocateVolume
+      - query:PlanVolume
+      - error:volume_contribution
+      - feature:volume-copy-occupancy
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_plans_reserve_against_revisions_and_keep_fenced_copy_bytes
+  - capabilities:
+      - command:GrantVolumeAttachments
+      - command:BeginVolumeOperation
+      - command:ReportVolume
+      - command:ClearVolumeHold
+      - query:VolumeCopy
+      - error:volume_referenced
+      - error:volume_writer_busy
+      - error:volume_detach_held
+      - error:volume_report_stale
+      - error:volume_report_authority
+      - state:VolumeCondition.AttachmentPending
+      - state:VolumeCondition.DetachUnconfirmed
+      - state:VolumeCondition.Unavailable
+      - state:VolumeOperation.Attach
+      - state:VolumeOperation.Detach
+      - state:VolumeOperation.ResolveDetach
+      - state:VolumeOperation.Observe
+      - state:VolumeEvent.Attached
+      - state:VolumeEvent.Detached
+      - state:VolumeEvent.DetachUnknown
+      - state:VolumeEvent.Observed
+      - state:VolumeEngineState.Ready
+      - state:VolumeEngineState.AttachedLive
+      - state:VolumeEngineState.AttachedUncertain
+      - state:VolumeEngineState.Missing
+      - state:VolumeEngineState.OwnershipMismatch
+      - state:VolumeEngineState.Unowned
+      - state:VolumeEngineState.Deleted
+      - feature:volume-exclusive-writer
+      - feature:volume-detach-proof
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+  - capabilities:
+      - command:RefreshPermanentVolumes
+      - error:volume_not_ready
+      - feature:volume-project-parent-and-reference-isolation
+      - feature:volume-replica-start-gate
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_parent_and_references_are_project_scoped
+          - http::reconcile_cases::volume_first_create_waits_for_the_whole_replica_attachment
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
+  - capabilities:
+      - feature:local-reconcile-first-create-replay
+      - trait:WorkloadDriver.seal_create
+      - feature:local-reconcile-missing-exit-evidence
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::kill_after_dispatch_marker_holds_the_original_create
+          - http::reconcile_cases::retired_marked_create_is_sealed_without_calling_create
+          - http::reconcile_cases::driver_fixtures_refuse_unseen_permits_and_sealed_ids
+          - http::reconcile_cases::absence_without_exit_evidence_names_the_hold_and_allows_deletion
+  - capabilities:
+      - query:PermanentScanAfter
+      - trait:Reader.next_object_id
+      - feature:local-reconcile-page-backoff
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::bad_scan_page_backs_off_and_later_intent_still_runs
+          - canaveral_store::records::tests::scan_cursor_reads_keys_without_decoding_a_failed_record
+
+  - capabilities:
+      - state:VolumeExposure.Descriptor
+      - state:VolumeExposure.Path
+      - feature:volume-attach-exposure-replay
+      - feature:volume-path-detach-proof
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::path_attachment_replay_and_detach_use_the_exact_committed_identity
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_observations_retain_ownership_and_the_confirmed_detach_releases_it
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:VolumeEngineFloor
+      - query:VolumeEngineFloors
+      - feature:volume-engine-floors
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::engine_floors_are_scoped_paginated_and_keep_deleted_ids
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+
+  - capabilities:
+      - api:getVolumeRecovery
+      - api:clearVolumeHold
+      - api:discardVolumeCopy
+      - query:VolumeRecovery
+      - command:DiscardVolumeCopy
+      - cli:volume recovery
+      - cli:volume clear-hold
+      - cli:volume discard-copy
+      - state:VolumeCondition.StaleCopy
+      - state:VolumeRecoveryAction.ClearHold
+      - state:VolumeRecoveryAction.Discard
+      - feature:volume-operator-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - http::volume_operator_cli_recovers_and_discards_an_exact_copy
+          - canaveral_domain::apply::cluster_tests::storage_tests::removed_copies_hold_their_bytes_until_audited_discard
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+  - capabilities:
+      - state:VolumeCondition.EngineRefused
+      - state:VolumeEvent.Refused
+      - state:VolumeRefusal.Missing
+      - state:VolumeRefusal.Unowned
+      - state:VolumeRefusal.OwnershipMismatch
+      - state:VolumeRefusal.Rejected
+      - state:VolumeRefusal.NeverAttached
+      - feature:volume-final-engine-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::final_engine_refusals_end_dispatch_without_releasing_ownership
+          - canaveral_domain::apply::cluster_tests::storage_tests::final_attachment_refusals_require_proof_before_releasing_the_writer
+          - canaveral_domain::apply::cluster_tests::storage_tests::undelivered_attach_recovers_with_stop_and_owned_detached_evidence
+  - capabilities:
+      - feature:volume-grow-and-copy-limits
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_reservations_enforce_copy_count_growth_and_compute_limits
+          - canaveral_domain::apply::cluster_tests::storage_tests::growing_a_volume_checks_project_quota_before_reserving
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - canaveral_store::tests::domain_conformance
+
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs

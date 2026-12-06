@@ -66,6 +66,7 @@ fn inventory(physical: [u64; 4], at: u64) -> NodeInventory {
 
 fn budgets() -> NodeBudgets {
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts([250, 320, 420, 510]),
         ephemeral: amounts([450, 480, 560, 610]),
         headroom: amounts([50, 60, 70, 80]),
@@ -140,6 +141,7 @@ fn operator_node_usage_aggregates_charges_without_exposing_assignments() {
         Record::CapacityLedger(CapacityLedger {
             revision: 7,
             reservations: [(id(803), reservation)].into_iter().collect(),
+            volume_copies: Default::default(),
         }),
     )
     .unwrap();
@@ -706,6 +708,7 @@ fn generated_budgets(rng: &mut Rng) -> NodeBudgets {
     let permanent = rng.dimensions([900, 850, 820, 810]);
     let ephemeral = rng.dimensions([900, 850, 820, 810]);
     NodeBudgets {
+        volume_bytes: 0,
         permanent: amounts(permanent),
         ephemeral: amounts(ephemeral),
         headroom: amounts(rng.dimensions([100, 80, 90, 110])),
@@ -1563,7 +1566,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
-        Mutation::Assign { .. } => Assign,
+        Mutation::Assign { .. } | Mutation::AssignPermanent { .. } => Assign,
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
@@ -1590,6 +1593,26 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
         | Mutation::SignOut
+        | Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
         | Mutation::RelativeTime { .. }
         | Mutation::AdvanceClock { .. }
         | Mutation::SetEphemeralCeiling { .. }
@@ -2794,6 +2817,7 @@ fn placement_at_cluster_scale() {
             })
             .collect();
         ledgers.push(CapacityLedger {
+            volume_copies: Default::default(),
             revision: 101,
             reservations,
         });
@@ -3356,7 +3380,7 @@ fn scheduler_quota_is_separate_from_node_actions() {
     let (mut tx, _) = fixture();
     let actor = Actor::Node(CONTROL);
     tx.put(
-        RecordKey::ReceiptCount(ReceiptPrincipal::Scheduler(CONTROL)),
+        RecordKey::ReceiptCount(ReceiptBudget::Scheduler(CONTROL)),
         Record::ReceiptCount(super::maintenance::SCHEDULER_RECEIPT_QUOTA),
     )
     .unwrap();
@@ -3514,3 +3538,9 @@ fn reservation_limit_bounds_fencing_cleanup() {
 
 #[path = "ephemeral_tests.rs"]
 mod ephemeral_tests;
+
+#[path = "permanent_tests.rs"]
+mod permanent_tests;
+
+#[path = "storage_tests.rs"]
+mod storage_tests;

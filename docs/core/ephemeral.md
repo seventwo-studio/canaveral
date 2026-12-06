@@ -238,8 +238,8 @@ must settle one-time secret delivery and recovery before issuing it.
 A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
-This package uses SQLite schema and state format 25 and Raft format 22.
-Replication uses snapshot magic `CNVSNP17`, frame magic `CNVF` and TLS ALPN
-`canaveral-store/15`.
+This package uses SQLite schema and state format 26 and Raft format 23.
+Replication uses snapshot magic `CNVSNP18`, frame magic `CNVG` and TLS ALPN
+`canaveral-store/16`.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

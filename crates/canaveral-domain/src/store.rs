@@ -98,6 +98,22 @@ pub struct Query {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum QueryKind {
+    PlanVolume {
+        object: Object,
+    },
+    VolumeRecovery {
+        object: Object,
+    },
+    VolumeCopy {
+        object: Object,
+    },
+    VolumeEngineFloor {
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        after: Option<Uuid>,
+        limit: u16,
+    },
     Get(Subject),
     List {
         collection: Collection,
@@ -121,6 +137,21 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     JoinMaterial,
+    PermanentReconcile {
+        after: Option<Uuid>,
+        limit: u16,
+    },
+    PermanentRunScan {
+        after: Option<Uuid>,
+    },
+    PermanentScanAfter {
+        after: Option<Uuid>,
+        runs: bool,
+    },
+    PermanentExecution {
+        object: Object,
+        replica: u16,
+    },
     Clock,
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
@@ -180,9 +211,27 @@ pub struct GrantCandidatePage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    VolumeAllocation(Option<crate::VolumeAllocation>),
+    VolumeRecovery(crate::VolumeRecovery),
+    VolumeEngineFloor(Option<crate::VolumeEngineFloor>),
+    VolumeEngineFloors(crate::VolumeEngineFloorPage),
+    VolumeCopy {
+        volume: Box<crate::Volume>,
+        copy: Option<Box<crate::VolumeCopy>>,
+    },
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    PermanentReconcile {
+        items: Vec<crate::PermanentReconcileItem>,
+        next_after: Option<Uuid>,
+    },
+    PermanentExecution(Box<crate::PermanentExecution>),
+    PermanentScanAfter(Option<Uuid>),
+    PermanentRunScan {
+        work: Option<crate::PermanentWork>,
+        next_after: Option<Uuid>,
+    },
     Clock(Timestamp),
     LocalCluster {
         installation_id: Uuid,

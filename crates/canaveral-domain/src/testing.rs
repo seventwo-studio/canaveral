@@ -848,6 +848,7 @@ pub async fn store_conformance_at_with_clock<S: Store>(
 
     verify_cluster(store, at, operator, owner_a, owner_b).await;
     let at = at + 60;
+    verify_volume_limits(store, at, operator).await;
     verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
@@ -1762,6 +1763,7 @@ async fn verify_cluster(
         host: [HostRole::Vm].into_iter().collect(),
     };
     let budgets = NodeBudgets {
+        volume_bytes: 0,
         permanent: Resources {
             cpu_millicores: 500,
             ..Resources::default()
@@ -2348,6 +2350,195 @@ async fn verify_cluster_tenant_roles(store: &impl Store, at: Timestamp, operator
     assert_eq!(
         read(store, at, member, QueryKind::NodeDefaults).await,
         Err(ErrorCode::NotFound)
+    );
+}
+
+async fn verify_volume_limits(store: &impl Store, at: Timestamp, operator: Actor) {
+    let (organisation_id, owner) = create_org(store, at, operator, 89_000).await;
+    let project = ProjectScope {
+        organisation_id,
+        project_id: id(90_000),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            90_000,
+            None,
+            Mutation::CreateProject {
+                project,
+                name: "Volume limits".into(),
+                first_owner_id: id(1),
+            }
+        )
+        .await,
+        Applied::Resource(Resource::Project(_))
+    ));
+    let volume = |number| volume_object(project, id(number));
+    let create = |number, size_bytes| Mutation::CreateVolume {
+        object: volume(number),
+        spec: VolumeSpec {
+            size_bytes,
+            placement: VolumePlacement::Scheduled,
+        },
+    };
+    let grow = |number, size_bytes| Mutation::GrowVolume {
+        object: volume(number),
+        size_bytes,
+    };
+    let delete = |number| Mutation::DeleteVolume {
+        object: volume(number),
+    };
+    assert_eq!(
+        send(store, at, owner, 90_000, None, create(90_000, 4095)).await,
+        Applied::Rejected(ErrorCode::VolumeSizeInvalid)
+    );
+    for index in 90_001..=90_005 {
+        let bytes = match index {
+            90_004 => MAX_VOLUME_BYTES - 4096,
+            90_005 => 4096,
+            _ => MAX_VOLUME_BYTES,
+        };
+        assert!(matches!(
+            send(store, at, owner, index, None, create(index, bytes)).await,
+            Applied::Resource(Resource::Volume(_))
+        ));
+    }
+    assert_eq!(
+        send(store, at, owner, 90_006, None, create(90_006, 4096)).await,
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_007, Some(1), grow(90_005, 8192)).await,
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_008, Some(1), delete(90_001)).await,
+        Applied::Empty
+    );
+    assert!(matches!(
+        send(store, at, owner, 90_009, Some(1), grow(90_005, 8192)).await,
+        Applied::Resource(Resource::Volume(_))
+    ));
+
+    let View::Resource(Resource::Node(local)) = read(
+        store,
+        at,
+        Actor::Internal,
+        QueryKind::LocalNode { node_id: id(1) },
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("missing local node");
+    };
+    let node = NodeActor {
+        node_id: local.id,
+        incarnation: local.cluster.incarnation,
+    };
+    let host = Actor::Node(node);
+    let mut roles = local.cluster.roles.clone();
+    roles.host.insert(HostRole::Volume);
+    let Applied::Resource(Resource::Node(local)) = send(
+        store,
+        at,
+        host,
+        90_010,
+        None,
+        Mutation::ReportInventory {
+            node_id: node.node_id,
+            incarnation: node.incarnation,
+            inventory: NodeInventory {
+                reported_at: local.inventory.reported_at + 1,
+                disk: Some(DiskInventory {
+                    total_bytes: 1 << 30,
+                    available_bytes: 1 << 30,
+                }),
+                ..local.inventory
+            },
+        },
+    )
+    .await
+    else {
+        panic!("failed to advertise volume capacity");
+    };
+    let Applied::Resource(Resource::Node(local)) = send(
+        store,
+        at,
+        operator,
+        90_011,
+        Some(local.version),
+        Mutation::ConfigureNode {
+            node,
+            name: None,
+            roles: Some(roles),
+            budgets: Some(NodeBudgets {
+                volume_bytes: 4096,
+                ..local.cluster.budgets
+            }),
+            tenancy: Some(NodeTenancy::Dedicated {
+                organisation_id: project.organisation_id,
+            }),
+        },
+    )
+    .await
+    else {
+        panic!("failed to configure volume capacity");
+    };
+    for number in [90_012, 90_013] {
+        assert!(matches!(
+            send(store, at, owner, number, None, create(number, 4096)).await,
+            Applied::Resource(Resource::Volume(_))
+        ));
+    }
+    let allocate = |number, expected_ledger| Mutation::AllocateVolume {
+        object: volume(number),
+        copy_id: id(number + 100),
+        node,
+        expected_ledger,
+    };
+    let revision = local.cluster.ledger_revision;
+    assert!(matches!(
+        send(store, at, host, 90_014, Some(1), allocate(90_012, revision)).await,
+        Applied::Resource(Resource::Volume(_))
+    ));
+    assert_eq!(
+        send(
+            store,
+            at,
+            host,
+            90_015,
+            Some(1),
+            allocate(90_013, revision + 1)
+        )
+        .await,
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_016, Some(2), grow(90_012, 8192)).await,
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+    assert_eq!(
+        send(store, at, owner, 90_017, Some(2), delete(90_012)).await,
+        Applied::Empty
+    );
+    assert!(matches!(
+        send(
+            store,
+            at,
+            host,
+            90_018,
+            Some(1),
+            allocate(90_013, revision + 2)
+        )
+        .await,
+        Applied::Resource(Resource::Volume(_))
+    ));
+    assert_eq!(
+        send(store, at, owner, 90_019, Some(2), delete(90_013)).await,
+        Applied::Empty
     );
 }
 

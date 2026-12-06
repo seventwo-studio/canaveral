@@ -1,8 +1,9 @@
 use crate::{
     ControlCaIssuer, EphemeralAdmission, EphemeralPolicy, EphemeralPreemption, EphemeralRequest,
     EphemeralScope, EphemeralSpec, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster,
-    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PlacementHold, PlacementRequest,
-    PublicControlCa, PublicNodeIdentity, Verifier,
+    NodeDefaults, NodeRoles, NodeTenancy, PasswordHash, PermanentKind, PermanentManager,
+    PermanentResource, PermanentSpec, PlacementHold, PlacementRequest, PublicControlCa,
+    PublicNodeIdentity, ReplicaReport, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -38,20 +39,67 @@ pub struct ProjectScope {
 pub enum Collection {
     Nodes,
     JoinTokens,
-    Ephemeral { project: ProjectScope },
+    Permanent {
+        project: ProjectScope,
+        resource_kind: PermanentKind,
+    },
+    Volumes {
+        project: ProjectScope,
+    },
+    LiveVolumes {
+        project: ProjectScope,
+    },
+    VolumeReferences {
+        project: ProjectScope,
+        volume_id: Uuid,
+    },
+    VolumeEngineFloors {
+        node_id: Uuid,
+    },
+    PermanentReconcile,
+    PermanentRuns {
+        node: NodeActor,
+    },
+    PermanentLive {
+        project: ProjectScope,
+        resource_kind: PermanentKind,
+    },
+    Ephemeral {
+        project: ProjectScope,
+    },
     EphemeralWaiting,
     EphemeralTerminal,
     EphemeralHoldDeadline,
-    EphemeralRank { organisation_id: Option<Uuid> },
-    EphemeralShapes { project: ProjectScope },
-    EphemeralShapeQueue { project: ProjectScope, shape: Uuid },
-    EphemeralPriority { project: ProjectScope, priority: u8 },
+    EphemeralRank {
+        organisation_id: Option<Uuid>,
+    },
+    EphemeralShapes {
+        project: ProjectScope,
+    },
+    EphemeralShapeQueue {
+        project: ProjectScope,
+        shape: Uuid,
+    },
+    EphemeralPriority {
+        project: ProjectScope,
+        priority: u8,
+    },
     Organisations,
-    OrganisationMembers { organisation_id: Uuid },
-    Projects { organisation_id: Uuid },
-    ProjectMembers { project: ProjectScope },
-    ProjectKeys { project: ProjectScope },
-    SetupCredentials { organisation_id: Uuid },
+    OrganisationMembers {
+        organisation_id: Uuid,
+    },
+    Projects {
+        organisation_id: Uuid,
+    },
+    ProjectMembers {
+        project: ProjectScope,
+    },
+    ProjectKeys {
+        project: ProjectScope,
+    },
+    SetupCredentials {
+        organisation_id: Uuid,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -82,6 +130,8 @@ pub enum KeyAction {
     ProjectRead,
     #[serde(rename = "ephemeral:use")]
     EphemeralUse,
+    #[serde(rename = "permanent:write")]
+    PermanentWrite,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -143,6 +193,10 @@ pub struct VirtualisationInventory {
     pub apple_virtualization: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_uefi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_vtpm: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -304,6 +358,8 @@ pub enum Resource {
     NodeDefaults(NodeDefaults),
     JoinToken(JoinToken),
     Ephemeral(Box<EphemeralRequest>),
+    Permanent(Box<PermanentResource>),
+    Volume(Box<crate::Volume>),
     Organisation(Organisation),
     OrganisationMember(OrganisationMember),
     Project(Project),
@@ -320,6 +376,8 @@ impl Resource {
             Self::Node(value) => value.version,
             Self::NodeDefaults(value) => value.version,
             Self::JoinToken(value) => value.version,
+            Self::Permanent(value) => value.version,
+            Self::Volume(value) => value.version,
             Self::Ephemeral(value) => value.version,
             Self::Organisation(value) => value.version,
             Self::OrganisationMember(value) => value.version,
@@ -337,6 +395,8 @@ impl Resource {
             Self::Node(value) => value.version = version,
             Self::NodeDefaults(value) => value.version = version,
             Self::JoinToken(value) => value.version = version,
+            Self::Permanent(value) => value.version = version,
+            Self::Volume(value) => value.version = version,
             Self::Ephemeral(value) => value.version = version,
             Self::Organisation(value) => value.version = version,
             Self::OrganisationMember(value) => value.version = version,
@@ -432,6 +492,95 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    CreateVolume {
+        object: Object,
+        spec: crate::VolumeSpec,
+    },
+    GrowVolume {
+        object: Object,
+        size_bytes: u64,
+    },
+    DeleteVolume {
+        object: Object,
+    },
+    AllocateVolume {
+        object: Object,
+        copy_id: Uuid,
+        node: NodeActor,
+        expected_ledger: Version,
+    },
+    GrantVolumeAttachments {
+        work: crate::PermanentWork,
+    },
+    RefreshPermanentVolumes {
+        object: Object,
+        replica: u16,
+    },
+    BeginVolumeOperation {
+        object: Object,
+        copy_id: Uuid,
+        generation: Version,
+        epoch: Version,
+        operation: crate::VolumeOperation,
+    },
+    ReportVolume {
+        object: Object,
+        report: crate::VolumeReport,
+    },
+    DiscardVolumeCopy {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
+    ClearVolumeHold {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
+
+    CreatePermanent {
+        object: Object,
+        spec: Box<PermanentSpec>,
+        manager: PermanentManager,
+    },
+    EditPermanent {
+        object: Object,
+        patch: serde_json::Value,
+        manager: PermanentManager,
+    },
+    DeletePermanent {
+        object: Object,
+    },
+    ManagePermanent {
+        object: Object,
+        manager: PermanentManager,
+    },
+    PermitPermanentReport {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+    },
+    ReportPermanent {
+        object: Object,
+        report: ReplicaReport,
+    },
+    SetPermanentProtection {
+        object: Object,
+        protection: crate::PermanentProtection,
+    },
+    UpdatePermanentRun {
+        work: crate::PermanentWork,
+        update: crate::PermanentRunUpdate,
+    },
+    FencePermanentExecution {
+        object: Object,
+        replica: u16,
+        permit_id: Version,
+    },
+    ConfirmPermanentRemoval {
+        object: Object,
+    },
     RelativeTime {
         seconds: Option<u32>,
         mutation: Box<Mutation>,
@@ -515,6 +664,13 @@ pub enum Mutation {
     RotateNodeIdentity {
         node: NodeActor,
         identity: PublicNodeIdentity,
+    },
+    AssignPermanent {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+        expected_revision: Version,
     },
     Assign {
         node: NodeActor,
@@ -726,6 +882,14 @@ pub enum Applied {
     Resource(Resource),
     Session(Session),
     EphemeralNotices(Vec<crate::EphemeralNotice>),
+    PermanentPermit(crate::ReportPermit),
+    VolumeDispatch(crate::VolumeDispatch),
+    PermanentReceipt {
+        version: Version,
+    },
+    PermanentVersionConflict {
+        version: Version,
+    },
     Timed {
         outcome: Box<Applied>,
         expires_at: Timestamp,
@@ -759,6 +923,17 @@ macro_rules! errors {
 }
 
 errors! {
+    VolumeSizeInvalid => ("volume_size_invalid", 400, "Invalid logical volume size"),
+    VolumeShrink => ("volume_shrink", 409, "A volume cannot shrink"),
+    VolumeTopologyUnsupported => ("volume_topology_unsupported", 409, "Volume placement class is unsupported"),
+    VolumeQuota => ("volume_quota", 409, "Volume logical quota exceeded"),
+    VolumeContribution => ("volume_contribution", 409, "Node volume contribution exceeded"),
+    VolumeReferenced => ("volume_referenced", 409, "Volume is referenced by a workload"),
+    VolumeNotReady => ("volume_not_ready", 409, "A required volume is unready"),
+    VolumeWriterBusy => ("volume_writer_busy", 409, "The volume already has a writer"),
+    VolumeDetachHeld => ("volume_detach_held", 409, "Volume detach is unconfirmed"),
+    VolumeReportStale => ("volume_report_stale", 409, "Stale volume report"),
+    VolumeReportAuthority => ("volume_report_authority", 403, "Volume report authority refused"),
     InvalidRequest => ("invalid_request", 400, "Invalid request"),
     Unauthenticated => ("unauthenticated", 401, "Authentication required"),
     InvalidCredentials => ("invalid_credentials", 401, "Invalid credentials"),
@@ -816,6 +991,11 @@ errors! {
     BudgetDiskExceeded => ("budget_disk_exceeded", 422, "Budget and headroom exceed node disk"),
     BudgetGpuMemoryExceeded => ("budget_gpu_memory_exceeded", 422, "Budget and headroom exceed node GPU memory"),
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
+    PermanentQuota => ("permanent_quota", 409, "Permanent capacity exceeds policy"),
+    PermanentBusy => ("permanent_busy", 409, "Outstanding execution must be cleared first"),
+    PermanentManagementConflict => ("permanent_management_conflict", 409, "Resource management must be resolved first"),
+    PermanentReportAuthority => ("permanent_report_authority", 409, "Node has no current observation authority"),
+    PermanentReportStale => ("permanent_report_stale", 409, "Observation is outside the current generation or order"),
     EphemeralIntentConflict => ("ephemeral_intent_conflict", 409, "Request ID already has a different intent"),
     EphemeralTransition => ("ephemeral_transition", 409, "Request or lease transition is invalid"),
     EphemeralQuota => ("ephemeral_quota", 409, "Ephemeral quota exceeded"),

@@ -3,6 +3,7 @@ use super::*;
 mod cluster;
 pub(super) use cluster::{
     cluster_guard, current_node, ephemeral_assign, ephemeral_unassign, node_defaults, node_ledger,
+    write_ledger,
 };
 
 pub(super) struct Access {
@@ -45,7 +46,7 @@ impl Plan {
         plan
     }
 
-    fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
+    pub(super) fn delete(&mut self, object: Object, version: Version) -> Decision<()> {
         let subject = Subject::Object(object);
         self.put(RecordKey::Subject(subject), Record::Tombstone);
         let version = version.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -58,6 +59,46 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
+        CreateVolume { object, .. } => return storage::access(object, CREATE_VOLUME, true),
+        GrowVolume { object, .. } => return storage::access(object, GROW_VOLUME, false),
+        DeleteVolume { object } => return storage::access(object, DELETE_VOLUME, false),
+        AllocateVolume { object, .. } => return storage::internal_access(object, "allocate"),
+        ReportVolume { object, .. } => return storage::internal_access(object, "report"),
+        BeginVolumeOperation { object, .. } => return storage::internal_access(object, "dispatch"),
+        ClearVolumeHold { object, .. } => return storage::access(object, CLEAR_VOLUME_HOLD, false),
+        DiscardVolumeCopy { object, .. } => {
+            return storage::access(object, DISCARD_VOLUME_COPY, false)
+        }
+        GrantVolumeAttachments { work } => {
+            return permanent::internal_path(work.object, "grant-volumes")
+        }
+        RefreshPermanentVolumes { object, .. } => {
+            return permanent::internal_path(object, "volume-status")
+        }
+        CreatePermanent { object, .. } => {
+            return permanent::path(object, "PUT", Action::WritePermanent)
+        }
+        EditPermanent { object, .. } => {
+            return permanent::path(object, "PATCH", Action::WritePermanent)
+        }
+        DeletePermanent { object } => {
+            return permanent::path(object, "DELETE", Action::WritePermanent)
+        }
+        ManagePermanent { object, .. } => {
+            return permanent::path(object, "PUT", Action::ManagePermanent)
+        }
+        PermitPermanentReport { object, .. } => return permanent::internal_path(object, "permit"),
+        ReportPermanent { object, .. } => return permanent::internal_path(object, "report"),
+        SetPermanentProtection { object, .. } => {
+            return permanent::internal_path(object, "protection")
+        }
+        UpdatePermanentRun { work, .. } => {
+            return permanent::internal_path(work.object, "execution")
+        }
+        FencePermanentExecution { object, .. } => return permanent::internal_path(object, "fence"),
+        ConfirmPermanentRemoval { object } => {
+            return permanent::internal_path(object, "confirm-removal")
+        }
         Initialise { .. }
         | RefreshOperatorSetup { .. }
         | AdmitProtectedExecution { .. }
@@ -83,6 +124,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         PublishControlCa { node, .. } => {
             return Ok(cluster::internal_access("publish-control-ca", node.node_id))
         }
+        AssignPermanent { object, .. } => return permanent::internal_path(object, "assign"),
         Assign { .. } | Unassign { .. } => {
             return Ok(cluster::internal_access("scheduler", Uuid::nil()))
         }
@@ -379,6 +421,26 @@ pub(super) fn prepare(
             }
             Ok(plan)
         }
+        Mutation::CreateVolume { .. }
+        | Mutation::GrowVolume { .. }
+        | Mutation::DeleteVolume { .. }
+        | Mutation::AllocateVolume { .. }
+        | Mutation::BeginVolumeOperation { .. }
+        | Mutation::ReportVolume { .. }
+        | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
+        Mutation::CreatePermanent { .. }
+        | Mutation::EditPermanent { .. }
+        | Mutation::DeletePermanent { .. }
+        | Mutation::ManagePermanent { .. }
+        | Mutation::PermitPermanentReport { .. }
+        | Mutation::ReportPermanent { .. }
+        | Mutation::SetPermanentProtection { .. }
+        | Mutation::UpdatePermanentRun { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())
         }
@@ -796,7 +858,12 @@ pub(super) fn prepare(
             verifier,
         } => {
             name(new_name)?;
-            if actions.len() > 2 || matches!(actions.as_slice(), [left, right] if left == right) {
+            if actions.len() > 3
+                || actions
+                    .iter()
+                    .enumerate()
+                    .any(|(i, action)| actions[..i].contains(action))
+            {
                 return Err(ErrorCode::InvalidRequest.into());
             }
             required(reader, project_object(*project))?;
@@ -1430,7 +1497,11 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
         Resource::Project(project) => {
             let scope = project.project;
             let usage = ephemeral::usage(reader, EphemeralScope::Project { project: scope })?;
-            if usage.waiting.count != 0 || usage.held.count != 0 {
+            if usage.waiting.count != 0
+                || usage.held.count != 0
+                || storage::usage(reader, EphemeralScope::Project { project: scope })? != 0
+                || permanent::usage(reader, EphemeralScope::Project { project: scope })?.count != 0
+            {
                 return Err(ErrorCode::ParentNotEmpty.into());
             }
             if any_object(

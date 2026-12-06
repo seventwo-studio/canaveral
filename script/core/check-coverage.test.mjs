@@ -4,7 +4,20 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, replicationCapabilities, rustMembers, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, parseLeaseInventory, replicationCapabilities, rustMembers, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
+
+test('workload driver methods, reconciliation states and limits are derived from Rust', () => {
+  const { trait, state, limit } = workloadCapabilities();
+  assert.deepEqual(trait, ['observe', 'create', 'seal_create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+  assert.ok(state.includes('OperationStatus.Indeterminate'));
+  assert.ok(state.includes('ReconcileStep.Held'));
+  assert.ok(state.includes('VolumeOperation.ResolveDetach'));
+  assert.ok(state.includes('VolumeExposure.Path'));
+  assert.ok(state.includes('VolumeEvent.DetachUnknown'));
+  assert.ok(state.includes('VolumeEngineState.OwnershipMismatch'));
+  assert.ok(state.includes('PermanentRunUpdate.MarkDispatched'));
+  assert.deepEqual(limit, ['MAX_RECONCILE_STEPS_PER_WAKE']);
+});
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -22,6 +35,18 @@ function fixture() {
 
 test('complete registry passes', () => {
   assert.doesNotThrow(() => checkRegistry(fixture()));
+});
+
+test('pinned hosted evidence rejects omitted capabilities and unrelated tests', () => {
+  const setup = fixture();
+  const job = 'core/foundation';
+  setup.requiredEvidence = { 'feature:stop-proof': { job, test: 'http::positive_stop' } };
+  setup.inventories[job].tests.add('http::positive_stop');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].capabilities.push('feature:stop-proof');
+  assert.throws(() => checkRegistry(setup), /feature:stop-proof requires http::positive_stop/);
+  setup.map.coverage[0].checks[0].tests.push('http::positive_stop');
+  checkRegistry(setup);
 });
 
 test('missing derived capability fails', () => {

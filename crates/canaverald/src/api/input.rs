@@ -87,6 +87,15 @@ input!(EphemeralSubmit {
     preemptible: bool,
     queue_ttl_seconds: Option<u32>,
 });
+input!(VolumeGrow { size_bytes: u64 });
+input!(VolumeRecoveryInput {
+    copy_id: Uuid,
+    epoch: u64
+});
+input!(PermanentWrite { spec: serde_json::Value, manager: Option<PermanentManager> });
+input!(PermanentManagementPut {
+    manager: PermanentManager
+});
 input!(KeyPut { name: String, actions: Vec<KeyAction>, token: String });
 input!(NodePatch {
     name: Option<String>,
@@ -226,6 +235,57 @@ pub(super) async fn mutation(
             .ok_or(ErrorCode::Internal)
     };
     Ok(match (endpoint, method) {
+        (ClearVolumeHold, &Method::PUT) | (DiscardVolumeCopy, &Method::PUT) => {
+            let input: VolumeRecoveryInput = body(request).await?;
+            let object = endpoint.object(&ids)?;
+            if matches!(endpoint, ClearVolumeHold) {
+                Mutation::ClearVolumeHold {
+                    object,
+                    copy_id: input.copy_id,
+                    epoch: input.epoch,
+                }
+            } else {
+                Mutation::DiscardVolumeCopy {
+                    object,
+                    copy_id: input.copy_id,
+                    epoch: input.epoch,
+                }
+            }
+        }
+        (Volume, &Method::PUT) => Mutation::CreateVolume {
+            object: endpoint.object(&ids)?,
+            spec: body::<VolumeSpec>(request).await?,
+        },
+        (Volume, &Method::PATCH) => Mutation::GrowVolume {
+            object: endpoint.object(&ids)?,
+            size_bytes: body::<VolumeGrow>(request).await?.size_bytes,
+        },
+        (Volume, &Method::DELETE) => Mutation::DeleteVolume {
+            object: endpoint.object(&ids)?,
+        },
+        (PermanentItem(_), &Method::PUT) => {
+            let input: PermanentWrite = body(request).await?;
+            Mutation::CreatePermanent {
+                object: endpoint.object(&ids)?,
+                spec: Box::new(PermanentSpec::decode_write(input.spec)?),
+                manager: input.manager.unwrap_or_default(),
+            }
+        }
+        (PermanentItem(_), &Method::PATCH) => {
+            let input: PermanentWrite = body(request).await?;
+            Mutation::EditPermanent {
+                object: endpoint.object(&ids)?,
+                patch: input.spec,
+                manager: input.manager.unwrap_or_default(),
+            }
+        }
+        (PermanentItem(_), &Method::DELETE) => Mutation::DeletePermanent {
+            object: endpoint.object(&ids)?,
+        },
+        (PermanentManagement(_), &Method::PUT) => Mutation::ManagePermanent {
+            object: endpoint.object(&ids)?,
+            manager: body::<PermanentManagementPut>(request).await?.manager,
+        },
         (Logout, &Method::DELETE) => Mutation::SignOut,
         (EphemeralRequest, &Method::PUT) => {
             let input: EphemeralSubmit = body(request).await?;
@@ -484,9 +544,6 @@ pub(super) async fn mutation(
                 actions,
                 token,
             } = body(request).await?;
-            if actions.len() > 1 {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
             Mutation::CreateProjectKey {
                 project: ids.project()?,
                 key_id: required(ids.key_id)?,

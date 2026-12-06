@@ -5,6 +5,8 @@ use uuid::Uuid;
 mod ephemeral;
 mod maintenance;
 mod mutation;
+mod permanent;
+mod storage;
 pub use maintenance::{
     Maintenance, PruneTarget, PRUNE_LIMIT, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
@@ -20,12 +22,40 @@ pub enum RecordKey {
     EphemeralAssignment(Uuid),
     EphemeralPolicy(EphemeralScope),
     EphemeralCeiling(Uuid),
+    PermanentUsage(EphemeralScope),
+    PermanentPermit(Object, u16),
+    PermanentPermitSequence,
+    PermanentFence(NodeActor),
+    PermanentDrain(NodeActor),
+    PermanentRuns(Object),
+    VolumeCopy(Object),
+    VolumeCopyIdentity(Uuid),
+    VolumeRecoveryAudit {
+        actor: Uuid,
+        operation_id: Uuid,
+        object: Object,
+        action: VolumeRecoveryAction,
+        at: Timestamp,
+    },
+    VolumeFloorRevision(Uuid),
+    ExecutionVolumes(Version),
+    VolumeConsumerStopped(Version),
+    VolumeUsage(EphemeralScope),
+    VolumeOperationSequence(Uuid),
+    PermanentRestart(Object, u16),
+    PermanentProtection(Object),
+    PermanentExecutionFence(Version),
+    AssignmentRevision(Uuid),
+    PermanentReservation(Uuid),
     EphemeralUsage(EphemeralScope),
     EphemeralService(EphemeralScope),
     EphemeralQueue,
     EphemeralHistory(ProjectScope),
     EphemeralShapeCount(ProjectScope),
-    EphemeralShapeId { project: ProjectScope, fit: String },
+    EphemeralShapeId {
+        project: ProjectScope,
+        fit: String,
+    },
     EphemeralRefusals(ProjectScope),
     EphemeralHold(Uuid),
     EphemeralTrigger(Object),
@@ -48,7 +78,7 @@ pub enum RecordKey {
     Setup(Verifier),
     PendingSetup(Object),
     Receipt(ReceiptKey),
-    ReceiptCount(ReceiptPrincipal),
+    ReceiptCount(ReceiptBudget),
     Maintenance,
     PruneQueue(u64),
     SchedulerMaintenance,
@@ -62,12 +92,61 @@ pub enum RecordKey {
 pub enum ReceiptPrincipal {
     Internal,
     Node(NodeActor),
-    Scheduler(NodeActor),
     Join(Verifier),
     Account(Uuid),
     Session(Verifier),
     Setup(Verifier),
     ProjectKey(Verifier),
+}
+
+/// Accounting only. Receipt keys never include the budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ReceiptBudget {
+    Ordinary(ReceiptPrincipal),
+    Scheduler(NodeActor),
+    Observation(NodeActor),
+    Terminal,
+}
+
+fn receipt_budget(principal: ReceiptPrincipal, mutation: &Mutation) -> ReceiptBudget {
+    let ReceiptPrincipal::Node(node) = principal else {
+        return ReceiptBudget::Ordinary(principal);
+    };
+    match mutation {
+        Mutation::BeginVolumeOperation {
+            operation: VolumeOperation::Observe,
+            ..
+        }
+        | Mutation::ReportVolume {
+            report:
+                VolumeReport {
+                    event: VolumeEvent::Observed { .. },
+                    ..
+                },
+            ..
+        } => ReceiptBudget::Observation(node),
+        Mutation::BeginVolumeOperation { .. } | Mutation::ReportVolume { .. } => {
+            ReceiptBudget::Terminal
+        }
+        Mutation::AllocateVolume { .. }
+        | Mutation::GrantVolumeAttachments { .. }
+        | Mutation::RefreshPermanentVolumes { .. } => ReceiptBudget::Scheduler(node),
+        Mutation::ReportPermanent { report, .. } if report.state != ReplicaState::Stopped => {
+            ReceiptBudget::Observation(node)
+        }
+        Mutation::ReportPermanent { .. }
+        | Mutation::Unassign { .. }
+        | Mutation::ConfirmPermanentRemoval { .. }
+        | Mutation::FencePermanentExecution { .. }
+        | Mutation::UpdatePermanentRun { .. } => ReceiptBudget::Terminal,
+        Mutation::SetPlacementHold { hold, .. } if hold.fenced => ReceiptBudget::Terminal,
+        Mutation::Assign { .. }
+        | Mutation::AssignPermanent { .. }
+        | Mutation::PermitPermanentReport { .. } => ReceiptBudget::Scheduler(node),
+        _ if ephemeral::internal_command(mutation) => ReceiptBudget::Scheduler(node),
+        _ => ReceiptBudget::Ordinary(principal),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -95,6 +174,21 @@ pub enum Record {
     AssignmentNode(Uuid),
     EphemeralObject(Object),
     EphemeralPolicy(EphemeralPolicy),
+    PermanentUsage(EphemeralCapacity),
+    PermanentObject(Object),
+    PermanentReservation(PermanentReservation),
+    PermanentPermit(ReportPermit),
+    PermanentRuns(Vec<PermanentRun>),
+    VolumeCopy(Box<VolumeCopy>),
+    VolumeCopyOwner(Object),
+    VolumeRecoveryAudit(VolumeRecoveryAudit),
+    VolumeEngineFloor(VolumeEngineFloor),
+    VolumeBytes(u64),
+    VolumeObjects(Vec<Object>),
+    PermanentRestart(PermanentRestart),
+    PermanentWork(PermanentWork),
+    PermanentProtection(PermanentProtection),
+    ExecutionRevision(Version),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
@@ -150,6 +244,18 @@ pub trait Reader {
         after: Option<Uuid>,
         limit: usize,
     ) -> StorageResult<Vec<(Object, Record)>>;
+
+    /// First index key after the cursor, without decoding its payload.
+    fn next_object_id(
+        &self,
+        collection: Collection,
+        after: Option<Uuid>,
+    ) -> StorageResult<Option<Uuid>> {
+        Ok(self
+            .objects(collection, after, 1)?
+            .first()
+            .map(|(object, _)| object.id))
+    }
 
     /// Exclusive retention floor and latest committed position. Empty is (0,0).
     fn change_bounds(&self) -> StorageResult<(Cursor, Cursor)>;
@@ -232,6 +338,7 @@ enum Identity {
         object: Object,
         read: bool,
         ephemeral_use: bool,
+        permanent_write: bool,
     },
 }
 
@@ -252,6 +359,9 @@ impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
             Self::Nodes
+            | Self::VolumeEngineFloors { .. }
+            | Self::PermanentReconcile
+            | Self::PermanentRuns { .. }
             | Self::Organisations
             | Self::JoinTokens
             | Self::EphemeralWaiting
@@ -266,6 +376,11 @@ impl Collection {
             | Self::SetupCredentials { organisation_id } => Some(organisation_id),
             Self::ProjectMembers { project }
             | Self::ProjectKeys { project }
+            | Self::Permanent { project, .. }
+            | Self::PermanentLive { project, .. }
+            | Self::Volumes { project }
+            | Self::LiveVolumes { project }
+            | Self::VolumeReferences { project, .. }
             | Self::Ephemeral { project } => Some(project.organisation_id),
         }
     }
@@ -274,6 +389,11 @@ impl Collection {
         match self {
             Self::ProjectMembers { project }
             | Self::ProjectKeys { project }
+            | Self::Permanent { project, .. }
+            | Self::PermanentLive { project, .. }
+            | Self::Volumes { project }
+            | Self::LiveVolumes { project }
+            | Self::VolumeReferences { project, .. }
             | Self::Ephemeral { project } => Some(project),
             _ => None,
         }
@@ -291,6 +411,14 @@ impl Collection {
 
     fn read_action(self) -> Action {
         match self {
+            Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::Volumes { .. } => return Action::ReadVolume,
+            Self::LiveVolumes { .. }
+            | Self::VolumeReferences { .. }
+            | Self::VolumeEngineFloors { .. } => return Action::Internal,
+            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
+                return Action::Internal
+            }
             Self::Ephemeral { .. } => GET_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -313,6 +441,14 @@ impl Collection {
 
     fn list_action(self) -> Action {
         match self {
+            Self::Permanent { .. } => return Action::ReadPermanent,
+            Self::Volumes { .. } => return Action::ReadVolume,
+            Self::LiveVolumes { .. }
+            | Self::VolumeReferences { .. }
+            | Self::VolumeEngineFloors { .. } => return Action::Internal,
+            Self::PermanentLive { .. } | Self::PermanentRuns { .. } | Self::PermanentReconcile => {
+                return Action::Internal
+            }
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
             Self::EphemeralWaiting
             | Self::EphemeralHoldDeadline
@@ -462,6 +598,7 @@ fn identify(reader: &impl Reader, actor: Actor, at: Timestamp) -> StorageResult<
                             object,
                             read: key.actions.contains(&KeyAction::ProjectRead),
                             ephemeral_use: key.actions.contains(&KeyAction::EphemeralUse),
+                            permanent_write: key.actions.contains(&KeyAction::PermanentWrite),
                         }
                     }
                 }
@@ -560,6 +697,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
             object,
             read,
             ephemeral_use,
+            permanent_write,
         } => {
             let in_project = project.is_some() && project == object.collection.project();
             visible |= in_project
@@ -576,6 +714,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                 in_project,
                 project_read: read,
                 ephemeral_use,
+                permanent_write,
             }
         }
         Identity::Person { account, operator } => {
@@ -632,7 +771,15 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 | Collection::ProjectKeys { .. } => {
                                     project_role == Some(ProjectRole::Owner)
                                 }
-                                Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::Permanent { .. }
+                                | Collection::Volumes { .. }
+                                | Collection::Ephemeral { .. } => project_role.is_some(),
+                                Collection::LiveVolumes { .. }
+                                | Collection::VolumeReferences { .. }
+                                | Collection::VolumeEngineFloors { .. }
+                                | Collection::PermanentLive { .. }
+                                | Collection::PermanentReconcile
+                                | Collection::PermanentRuns { .. } => false,
                                 Collection::Nodes
                                 | Collection::JoinTokens
                                 | Collection::EphemeralWaiting
@@ -748,6 +895,8 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         _ => {}
     }
     ephemeral::guard(tx, identity, &command.mutation)?;
+    permanent::guard(tx, identity, &command.mutation)?;
+    storage::guard(tx, identity, &command.mutation)?;
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
         && !matches!(
@@ -762,7 +911,15 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         check(tx, identity, access.action, access.target)?;
     }
     let operation = command.operation.as_ref();
-    if access.method.is_some() && operation.is_none() {
+    // Observations can use their execution sequence as their replay watermark.
+    let observation = matches!(
+        command.mutation,
+        Mutation::UpdatePermanentRun {
+            update: PermanentRunUpdate::Observe(_),
+            ..
+        }
+    );
+    if access.method.is_some() && operation.is_none() && !observation {
         return Err(ErrorCode::InvalidRequest.into());
     }
     let receipt_key = match (access.method, identity, operation) {
@@ -787,14 +944,6 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         (Some(method), identity @ (Identity::Node(_) | Identity::Join(_)), Some(operation)) => {
             Some(ReceiptKey {
                 principal: match identity {
-                    Identity::Node(node)
-                        if matches!(
-                            command.mutation,
-                            Mutation::Assign { .. } | Mutation::Unassign { .. }
-                        ) || ephemeral::internal_command(&command.mutation) =>
-                    {
-                        ReceiptPrincipal::Scheduler(node)
-                    }
                     Identity::Node(node) => ReceiptPrincipal::Node(node),
                     Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
                     _ => return Err(ErrorCode::Unauthenticated.into()),
@@ -823,7 +972,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }),
         _ => None,
     };
-    let mut receipt_count = 0;
+    let budget = receipt_key
+        .as_ref()
+        .map(|key| receipt_budget(key.principal, &command.mutation));
+    let mut receipt_count = None;
     if let Some(key) = &receipt_key {
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
@@ -846,9 +998,14 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         {
             return Ok(binding_replay.expect("active enrolment replay"));
         }
-        receipt_count = maintenance::count(tx, key.principal)?;
-        if receipt_count >= maintenance::quota(key.principal) {
-            return Err(ErrorCode::ReceiptQuotaExceeded.into());
+        if let Some((budget, quota)) =
+            budget.and_then(|budget| maintenance::quota(budget).map(|quota| (budget, quota)))
+        {
+            let count = maintenance::count(tx, budget)?;
+            if count >= quota {
+                return Err(ErrorCode::ReceiptQuotaExceeded.into());
+            }
+            receipt_count = Some(count + 1);
         }
     }
     let (normalised, expiry) = relative_time(tx, command)?;
@@ -920,7 +1077,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         }
         tx.append_change(subject, change)?;
     }
-    if let (Some(key), Some(operation)) = (receipt_key, operation) {
+    if let (Some(key), Some(operation), Some(budget)) = (receipt_key, operation, budget) {
         tx.put(
             RecordKey::Receipt(key.clone()),
             Record::Receipt {
@@ -929,11 +1086,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 outcome: Outcome::clone(&outcome),
             },
         )?;
-        tx.put(
-            RecordKey::ReceiptCount(key.principal),
-            Record::ReceiptCount(receipt_count + 1),
-        )?;
-        prune_targets.push(PruneTarget::Receipt { key });
+        if let Some(count) = receipt_count {
+            tx.put(RecordKey::ReceiptCount(budget), Record::ReceiptCount(count))?;
+        }
+        prune_targets.push(PruneTarget::Receipt { key, budget });
     }
     maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)
@@ -1110,6 +1266,60 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             };
             View::AssignmentNode(target)
         }
+        QueryKind::PermanentReconcile { after, limit } => {
+            scheduler_control(reader, identity)?;
+            let limit = page_size(limit)?;
+            let rows = reader.objects(Collection::PermanentReconcile, after, limit)?;
+            let mut items = Vec::with_capacity(rows.len());
+            let mut next_after = None;
+            for (index, record) in rows {
+                let Record::PermanentObject(object) = record else {
+                    return Err(StoreError::Corrupt.into());
+                };
+                items.push(PermanentReconcileItem {
+                    object,
+                    replicas: permanent::row(reader, object)?.spec.replica_count(),
+                });
+                next_after = Some(index.id);
+            }
+            View::PermanentReconcile { items, next_after }
+        }
+        QueryKind::PermanentRunScan { after } => {
+            let Identity::Node(node) = identity else {
+                return Err(ErrorCode::Unauthenticated.into());
+            };
+            mutation::current_node(reader, node)?;
+            let entry = reader
+                .objects(Collection::PermanentRuns { node }, after, 1)?
+                .pop();
+            match entry {
+                Some((index, Record::PermanentWork(work))) => View::PermanentRunScan {
+                    work: Some(work),
+                    next_after: Some(index.id),
+                },
+                None => View::PermanentRunScan {
+                    work: None,
+                    next_after: None,
+                },
+                _ => return Err(StoreError::Corrupt.into()),
+            }
+        }
+        QueryKind::PermanentScanAfter { after, runs } => {
+            let collection = if runs {
+                let Identity::Node(node) = identity else {
+                    return Err(ErrorCode::Unauthenticated.into());
+                };
+                mutation::current_node(reader, node)?;
+                Collection::PermanentRuns { node }
+            } else {
+                scheduler_control(reader, identity)?;
+                Collection::PermanentReconcile
+            };
+            View::PermanentScanAfter(reader.next_object_id(collection, after)?)
+        }
+        QueryKind::PermanentExecution { object, replica } => View::PermanentExecution(Box::new(
+            permanent::execution(reader, identity, object, replica)?,
+        )),
         QueryKind::LocalCluster => {
             check(reader, identity, Action::Internal, Target::Public)?;
             let (installation_id, nodes) = cluster_nodes(reader)?;
@@ -1213,6 +1423,15 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 name: installation.name,
                 setup_active,
             }
+        }
+        QueryKind::PlanVolume { object } => storage::plan_volume(reader, identity, object)?,
+        QueryKind::VolumeRecovery { object } => storage::recovery(reader, identity, object)?,
+        QueryKind::VolumeCopy { object } => storage::copy_view(reader, identity, object)?,
+        QueryKind::VolumeEngineFloor { volume_id } => {
+            storage::engine_floor(reader, identity, volume_id)?
+        }
+        QueryKind::VolumeEngineFloors { after, limit } => {
+            storage::engine_floors(reader, identity, after, limit)?
         }
         QueryKind::Me => {
             check(reader, identity, GET_ME.action(), Target::Public)?;
@@ -1368,17 +1587,35 @@ fn list(
         | Collection::SetupCredentials { organisation_id } => {
             Some(WatchScope::Organisation { organisation_id })
         }
-        Collection::ProjectMembers { project } | Collection::ProjectKeys { project } => {
-            Some(WatchScope::Project { project })
-        }
+        Collection::LiveVolumes { .. }
+        | Collection::VolumeReferences { .. }
+        | Collection::PermanentLive { .. }
+        | Collection::VolumeEngineFloors { .. }
+        | Collection::PermanentReconcile
+        | Collection::PermanentRuns { .. } => None,
+        Collection::Volumes { project }
+        | Collection::Permanent { project, .. }
+        | Collection::ProjectMembers { project }
+        | Collection::ProjectKeys { project } => Some(WatchScope::Project { project }),
     }
     .map(|scope| check_watch(reader, identity, scope).map(|grant| (scope, grant)))
     .transpose()?;
     let mut items = Vec::new();
     let mut last = None;
+    let scan_collection = match collection {
+        Collection::Volumes { project } => Collection::LiveVolumes { project },
+        Collection::Permanent {
+            project,
+            resource_kind: kind,
+        } => Collection::PermanentLive {
+            project,
+            resource_kind: kind,
+        },
+        _ => collection,
+    };
     let mut scan_after = after;
     loop {
-        let rows = reader.objects(collection, scan_after, MAX_PAGE_SIZE.into())?;
+        let rows = reader.objects(scan_collection, scan_after, MAX_PAGE_SIZE.into())?;
         let done = rows.len() < MAX_PAGE_SIZE.into();
         for (object, row) in rows {
             scan_after = Some(object.id);

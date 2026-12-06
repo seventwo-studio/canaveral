@@ -15,7 +15,9 @@ use std::{
 use uuid::Uuid;
 
 mod cluster;
+mod permanent;
 mod resources;
+mod volume;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Output {
@@ -156,6 +158,24 @@ enum Operation {
         #[command(subcommand)]
         command: resources::Project,
     },
+    Volume {
+        #[arg(long)]
+        organisation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+        #[command(subcommand)]
+        command: volume::Command,
+    },
+    Permanent {
+        #[arg(long)]
+        organisation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+        #[arg(value_enum)]
+        kind: permanent::Kind,
+        #[command(subcommand)]
+        command: permanent::Command,
+    },
     Key {
         #[arg(long)]
         organisation: Uuid,
@@ -170,6 +190,7 @@ enum Operation {
 pub enum Failure {
     Api(ErrorCode),
     ControlLeader(std::net::SocketAddr),
+    CurrentVersion { code: ErrorCode, version: u64 },
     Local(&'static str),
     Startup(String),
     Network,
@@ -180,7 +201,7 @@ impl Failure {
         match self {
             Self::Local(_) | Self::Startup(_) => 2,
             Self::Network | Self::ControlLeader(_) => 7,
-            Self::Api(code) => match code.status() {
+            Self::Api(code) | Self::CurrentVersion { code, .. } => match code.status() {
                 401 | 403 => 3,
                 404 | 410 => 4,
                 409 | 412 | 428 => 5,
@@ -197,6 +218,11 @@ impl Failure {
             Self::ControlLeader(address) => {
                 json!({"code": "control_leader_required", "leader": address})
             }
+            Self::CurrentVersion { code, version } => {
+                let mut problem = json!(canaveral_domain::Problem::from(*code));
+                problem["etag"] = json!(format!("\"{version}\""));
+                problem
+            }
             Self::Network => json!({"code": "network_error", "title": self.to_string()}),
             _ => json!({"code": "local_error", "title": self.to_string()}),
         }
@@ -210,6 +236,12 @@ impl fmt::Display for Failure {
             Self::ControlLeader(address) => write!(
                 out,
                 "Retry on control leader {address} (control_leader_required)"
+            ),
+            Self::CurrentVersion { code, version } => write!(
+                out,
+                "{} ({}). Current ETag: \"{version}\"",
+                code.title(),
+                code.code()
             ),
             Self::Local(message) => out.write_str(message),
             Self::Startup(message) => out.write_str(message),
@@ -334,12 +366,18 @@ impl Api {
             req = req.json(&body);
         }
         let res = req.send().await.map_err(|_| Failure::Network)?;
+        let version = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
         if !res.status().is_success() {
             let leader = res
                 .headers()
                 .get("canaveral-leader")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|address| address.parse().ok());
+            let conflict = res.status() == reqwest::StatusCode::PRECONDITION_FAILED;
             #[derive(Deserialize)]
             struct Code {
                 code: ErrorCode,
@@ -350,16 +388,17 @@ impl Api {
             {
                 return Err(Failure::ControlLeader(address));
             }
+            if let (true, Some(version)) = (conflict, version) {
+                return Err(Failure::CurrentVersion {
+                    code: problem.code,
+                    version,
+                });
+            }
             return Err(Failure::Api(problem.code));
         }
         if res.status() == reqwest::StatusCode::NO_CONTENT {
             return Ok(json!({}));
         }
-        let version = res
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix('"')?.strip_suffix('"')?.parse::<u64>().ok());
         let mut value = res.json::<Value>().await.map_err(|_| Failure::Network)?;
         // Organisation versions are transport metadata. Make them available to
         // CLI callers, which supply the version when they edit an organisation.
@@ -548,6 +587,17 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
             organisation,
             command,
         } => command.run(&api, organisation).await?,
+        Operation::Volume {
+            organisation,
+            project,
+            command,
+        } => command.run(&api, organisation, project).await?,
+        Operation::Permanent {
+            organisation,
+            project,
+            kind,
+            command,
+        } => command.run(&api, organisation, project, kind).await?,
         Operation::Key {
             organisation,
             project,

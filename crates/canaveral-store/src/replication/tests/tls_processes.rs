@@ -813,7 +813,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/15".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/16".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -979,6 +979,7 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/12",
         b"canaveral-store/13",
         b"canaveral-store/14",
+        b"canaveral-store/15",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
@@ -1018,9 +1019,11 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
 
     // Each predecessor advertises its own ALPN on its listening socket.
     for alpn in [
+        b"canaveral-store/1".as_slice(),
         b"canaveral-store/12",
         b"canaveral-store/13",
         b"canaveral-store/14",
+        b"canaveral-store/15",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, own);
         let mut old =
