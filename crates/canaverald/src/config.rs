@@ -29,6 +29,9 @@ pub struct Settings {
     pub bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
     pub enrolment_bind: Option<SocketAddr>,
+    /// Public address nodes use to reach the enrolment listener.
+    #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_ADVERTISE")]
+    pub enrolment_advertise: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_REPLICATION_BIND")]
     pub replication_bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
@@ -254,8 +257,16 @@ impl Serve {
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
         let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
+        let enrolment_advertise = flags.enrolment_advertise.or(file.enrolment_advertise);
         if enrolment_address.is_some() && !control {
             return Err(local("the enrolment listener requires the control role"));
+        }
+        if enrolment_advertise.is_some_and(|address| {
+            enrolment_address.is_none() || address.ip().is_unspecified() || address.port() == 0
+        }) {
+            return Err(local(
+                "advertised enrolment requires a listener and a concrete address and port",
+            ));
         }
         let certificate_seconds = flags
             .node_certificate_seconds
@@ -276,15 +287,35 @@ impl Serve {
         let database = local_status::store_path(&state)?;
         let mut replica =
             node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?;
-        let (store, replication) = match &replica {
+        let enrolment_bind = match &replica {
+            Some(replica) => replica.enrolment_bind(enrolment_address, enrolment_advertise)?,
+            None => enrolment_address,
+        };
+        let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
+        enrolment.bind().await;
+        let (store, replication) = match &mut replica {
             Some(replica) => {
+                let enrolment_endpoints = replica.record_enrolment(
+                    &state,
+                    enrolment.bound_address(),
+                    enrolment_advertise,
+                )?;
                 let (store, transport) = replica
-                    .open(&state, &database, snapshot_limits, certificate_seconds)
+                    .open(
+                        &state,
+                        &database,
+                        snapshot_limits,
+                        certificate_seconds,
+                        enrolment_endpoints,
+                    )
                     .await?;
                 (store, Some(transport))
             }
             None => (open_store(&state, snapshot_limits).await?, None),
         };
+        if replication.is_some() {
+            enrolment.set_replicated();
+        }
         let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
@@ -319,8 +350,6 @@ impl Serve {
             if let Some(replica) = &mut replica {
                 replica.publish(&state, &store, change_signal.as_ref()).await?;
             }
-            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
-            enrolment.bind().await;
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
@@ -346,7 +375,10 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    if replication.is_some() {
+                        diagnostics = diagnostics.with_replication();
+                    }
                     serve_with_diagnostics(
                         listener,
                         Arc::clone(&store),

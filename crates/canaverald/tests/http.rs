@@ -1,8 +1,8 @@
 use canaveral_domain::*;
 use canaveral_store::StoreHealth;
 use canaverald::{
-    initialise, serve, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
-    API_ROUTES,
+    initialise, serve, serve_with_diagnostics, BoundListener, ControlSetReport, Diagnostics,
+    Limits, ListenConfig, API_ROUTES,
 };
 use futures_util::StreamExt;
 use reqwest::{header::HeaderMap, Client, Method};
@@ -276,6 +276,22 @@ impl Server {
             node_id: node.id,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
+            join_material: None,
+            control_set: Some(|_| {
+                Box::pin(async {
+                    Ok(ControlSetReport {
+                        current: ControlSetConfirmation {
+                            epoch: 1,
+                            term: 1,
+                            index: 0,
+                            leader: id(1),
+                            voter_sets: vec![[id(1)].into_iter().collect()],
+                        },
+                        awaiting_confirmation: Vec::new(),
+                        pending: None,
+                    })
+                })
+            }),
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
@@ -716,9 +732,51 @@ impl Fixture {
             .unwrap()
             .unwrap()
             .value;
-        let View::Resource(Resource::Node(node)) = node else {
+        let View::Resource(Resource::Node(mut node)) = node else {
             panic!("initial node missing")
         };
+        let node_actor = NodeActor {
+            node_id: node.id,
+            incarnation: node.cluster.incarnation,
+        };
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let ca = ca_params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, ca.der());
+        let Applied::Resource(Resource::Node(published)) = proposal(
+            &s,
+            Actor::Node(node_actor),
+            Mutation::PublishControlCa {
+                node: node_actor,
+                ca: PublicControlCa::from_base64(&encoded).unwrap(),
+                enrolment_public_key: None,
+            },
+            None,
+            time(),
+        )
+        .await
+        else {
+            panic!("could not publish fixture CA")
+        };
+        let mut identity = published.cluster.identity;
+        identity.mesh_public_key = "control-fixture-mesh".into();
+        identity.endpoints = vec!["127.0.0.1:8000".into()];
+        let outcome = proposal(
+            &s,
+            Actor::Node(node_actor),
+            Mutation::RotateNodeIdentity {
+                node: node_actor,
+                identity,
+            },
+            Some(published.version),
+            time(),
+        )
+        .await;
+        if let Applied::Resource(Resource::Node(updated)) = outcome {
+            node = updated;
+        }
         let org = id(10);
         let foreign_org = id(20);
         let owner = organisation(&s, operator.actor, org, id(1)).await;
@@ -1534,6 +1592,7 @@ async fn tenant_matrix() {
                     name,
                     "getInstallationDiagnostics"
                         | "getNodeUsage"
+                        | "getControlSet"
                         | "getJoinMaterial"
                         | "listGrantCandidates"
                         | "removeNode"
@@ -1550,7 +1609,7 @@ async fn tenant_matrix() {
                 if !is_allowed(actor)
                     && matches!(
                         name,
-                        "getNodeDefaults" | "listJoinTokens" | "getJoinMaterial"
+                        "getNodeDefaults" | "listJoinTokens" | "getJoinMaterial" | "getControlSet"
                     )
                 {
                     // These routes have no addressable resource ID. Compare

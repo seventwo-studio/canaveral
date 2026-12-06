@@ -4,23 +4,27 @@ use axum::{
     Json,
 };
 use canaveral_domain::{
-    authorise, Action, Actor, ErrorCode, Principal, QueryKind, StorageResult, Store, View,
-    Visibility,
+    authorise, Action, Actor, ControlSetConfirmation, ErrorCode, JoinMaterial, NodeState,
+    Principal, QueryKind, StorageResult, Store, View, Visibility,
 };
-use canaveral_store::{SqliteStore, StoreHealth};
+use canaveral_store::{
+    replication::{LogPosition, MembershipChange, Revision},
+    SqliteStore, StoreHealth,
+};
 use serde::Serialize;
 use std::{future::Future, pin::Pin, time::Instant};
 use uuid::Uuid;
 
-type Probe<S> =
-    for<'a> fn(&'a S) -> Pin<Box<dyn Future<Output = StorageResult<StoreHealth>> + Send + 'a>>;
+type Probe<S, T> = for<'a> fn(&'a S) -> Pin<Box<dyn Future<Output = StorageResult<T>> + Send + 'a>>;
 
 /// Local context supplied by the control process, separate from replicated state.
 pub struct Diagnostics<S> {
     pub node_id: Uuid,
     pub started: Instant,
     pub host_enabled: bool,
-    pub health: Probe<S>,
+    pub health: Probe<S, StoreHealth>,
+    pub join_material: Option<Probe<S, JoinMaterial>>,
+    pub control_set: Option<Probe<S, ControlSetReport>>,
 }
 
 impl Diagnostics<SqliteStore> {
@@ -30,10 +34,128 @@ impl Diagnostics<SqliteStore> {
             started,
             host_enabled,
             health: |store| Box::pin(store.health()),
+            join_material: None,
+            control_set: None,
         }
+    }
+
+    pub fn with_replication(mut self) -> Self {
+        self.join_material = Some(|store| Box::pin(replicated_join_material(store)));
+        self.control_set = Some(|store| Box::pin(replicated_control_set(store)));
+        self
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlSetReport {
+    pub current: ControlSetConfirmation,
+    pub awaiting_confirmation: Vec<UnconfirmedMember>,
+    pub pending: Option<PendingChange>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChange {
+    operation_id: Uuid,
+    intent_position: LogPosition,
+    expected_revision: Revision,
+    joint_revision: Option<Revision>,
+    kind: &'static str,
+    nodes: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnconfirmedMember {
+    pub node_id: Uuid,
+    pub last_confirmed: Option<ControlSetConfirmation>,
+}
+
+async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSetReport> {
+    use crate::control_proof::Position;
+    use canaveral_domain::StoreError;
+    let snapshot = store
+        .read_control_snapshot()
+        .await?
+        .ok_or(StoreError::Unavailable)?;
+    let view = store.view().await.map_err(|_| StoreError::Unavailable)?;
+    let confirmation_read = store
+        .applied_control_snapshot()
+        .await?
+        .ok_or(StoreError::Unavailable)?;
+    if view.epoch != snapshot.epoch
+        || view.committed.revision != Some(snapshot.membership)
+        || confirmation_read.applied != snapshot.applied
+    {
+        return Err(StoreError::Unavailable);
+    }
+    let pending = view.pending.and_then(|pending| {
+        if pending.position.index > snapshot.applied.index
+            || pending.joint.unwrap_or(pending.intent.expected_revision) != snapshot.membership
+        {
+            return None;
+        }
+        let (kind, nodes) = match pending.intent.change {
+            MembershipChange::AddLearner { peer, .. } => {
+                ("add_learner", vec![peer.identity.node_id])
+            }
+            MembershipChange::RemoveLearner { identity } => {
+                ("remove_learner", vec![identity.node_id])
+            }
+            MembershipChange::Transition { voters } => {
+                ("transition_voters", voters.into_iter().collect())
+            }
+        };
+        Some(PendingChange {
+            operation_id: pending.intent.operation_id,
+            intent_position: pending.position,
+            expected_revision: pending.intent.expected_revision,
+            joint_revision: pending.joint,
+            kind,
+            nodes,
+        })
+    });
+    let position = Position::from(snapshot.membership);
+    let current = ControlSetConfirmation {
+        epoch: snapshot.epoch,
+        term: position.term,
+        index: position.index,
+        leader: position.leader,
+        voter_sets: snapshot.voters,
+    };
+    let awaiting_confirmation = snapshot
+        .nodes
+        .into_iter()
+        .filter(|node| node.cluster.state == NodeState::Active)
+        // Control replicas attest their applied position via Raft progress.
+        // This read tracks the members that receive trust over enrolment TLS.
+        .filter(|node| !snapshot.peers.contains_key(&node.id))
+        .filter(|node| node.cluster.control_set_confirmation.as_ref() != Some(&current))
+        .map(|node| UnconfirmedMember {
+            node_id: node.id,
+            last_confirmed: node.cluster.control_set_confirmation,
+        })
+        .collect();
+    Ok(ControlSetReport {
+        current,
+        awaiting_confirmation,
+        pending,
+    })
+}
+
+async fn replicated_join_material(store: &SqliteStore) -> StorageResult<JoinMaterial> {
+    use canaveral_domain::StoreError;
+    let checkpoint = crate::control_proof::current(store)
+        .await
+        .map_err(|_| StoreError::Unavailable)?;
+    let (endpoints, authorities) = checkpoint.enrolment_material();
+    Ok(JoinMaterial {
+        installation_id: checkpoint.installation_id,
+        endpoints,
+        authorities,
+    })
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Report {
@@ -52,7 +174,7 @@ struct Persistence {
     last_applied: Option<u64>,
 }
 
-pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<Response> {
+async fn require_operator<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<()> {
     let identity = match state.read(actor, QueryKind::Me).await {
         Ok(snapshot) => match snapshot.value {
             View::Me(me) => Principal::Session {
@@ -67,11 +189,25 @@ pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<R
         }
         Err(error) => return Err(error),
     };
-    authorise(
+    Ok(authorise(
         identity,
         Action::ReadInstallationDiagnostics,
         Visibility::Hidden,
-    )?;
+    )?)
+}
+
+pub(crate) async fn control_set<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<Response> {
+    require_operator(state, actor).await?;
+    let probe = state
+        .diagnostics
+        .as_ref()
+        .and_then(|config| config.control_set)
+        .ok_or(ErrorCode::Unavailable)?;
+    Ok(Json(probe(&state.store).await?).into_response())
+}
+
+pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<Response> {
+    require_operator(state, actor).await?;
     let config = state.diagnostics.as_ref().ok_or(ErrorCode::Unavailable)?;
     let health = (config.health)(&state.store).await?;
     let mut roles = vec!["control"];

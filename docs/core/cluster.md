@@ -241,6 +241,20 @@ lose write and linearizable read availability when either is unavailable.
 There is no survivor bootstrap or automatic removal. Reads and forwarded
 writes continue to use the store's ReadIndex and receipt rules.
 
+The owner decided on 2026-12-06 that members advance trust automatically
+through a valid chain signed by a majority of the last verified voter set.
+A sole voter is a majority of one. A joint set requires a majority of each
+constituent. Someone holding the first node's CA key can mislead a member
+that has been offline since before the installation grew.
+
+An enrolled host persists the verified checkpoint and then confirms its
+position over the enrolment connection. The control process resolves the
+position against exact committed evidence before it records the host's
+confirmation. The installation operator can read
+`GET /installation/control-set` to see the current voter set, pending
+membership intent, and the last confirmed set for each host still awaiting
+confirmation. The query requires a ReadIndex barrier.
+
 Membership transitions must use one policy hook so a later package can
 refuse a transition while a lease grant is unexpired. Loss-decision commits
 remain disabled. The store boundary still requires effective configuration

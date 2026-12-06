@@ -203,9 +203,15 @@ To measure sequential read and write round trips on a warm connection, run
 
 Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
 enable the dedicated TLS listener. The tenant API still uses its own
-listener and authentication. Choose an address the member can reach.
-For a control node with a usable join listener, the operator runs
-`canaverald join-token create --endpoint ADDRESS:PORT`. The output contains
+listener and authentication. Choose an address the member can reach. The
+daemon advertises a concrete bound address at first boot. Set
+`--enrolment-advertise ADDRESS:PORT` (or `CANAVERAL_CORE_ENROLMENT_ADVERTISE`,
+or `enrolment_advertise` in the config file) when members reach a different
+address. A wildcard listener needs an explicit advertised address. A
+provisioned daemon reuses its recorded enrolment address on restart.
+The operator can inspect `canaverald join-token material` before running
+`canaverald join-token create`. The API returns `enrolment_unavailable` if
+it has no advertised address to give to joining nodes. The output contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -303,28 +309,28 @@ an ephemeral loopback port for a standalone installation. An advertised
 replication peer needs a stable address.
 
 Replication can read the current installation ID, node records and
-trusted public CA entries with `QueryKind::LocalCluster`. A
+enrolled keys with `QueryKind::LocalCluster`. A
 `ChangeSignal::subscribe()` receiver marks the trust view stale after a
-committed change. Use the persisted local identity and replace TLS roots
-from a fresh snapshot before a new connection. A contact returns the
-trust bundle and advertised endpoints from the same committed snapshot.
-The member persists the committed change-stream cursor as its trust revision.
-It rejects older revisions, conflicting bundles at the same revision, and
-updates without any overlap with its existing pins. It uses committed
-control endpoints when advertised and keeps its existing endpoints otherwise.
-A former control that retains its key can still claim a higher revision
-and retain itself as the overlapping CA. The replication wiring package
-must attach a verifiable proof to each trust update. The proof must bind
-the installation, committed log position, control membership, and exact
-trust bundle and endpoints. The member must verify the commit and any
-membership transition from the authorities and membership it already
-trusts, using a quorum of control signatures or equivalent verifiable
-evidence from replicated state. On a fork, the member must retain its
-current bundle and endpoints, report the conflicting update, and stay
-fenced from the forged side. The regression test
-`former_control_can_forge_a_higher_revision_until_quorum_proofs_exist`
-records today's behaviour and must be turned around in that package.
-Store replication, workload recovery, setting
-up WireGuard, and the proof-authorized TLS key replacement exchange are
-separate. The domain supports deliberate replacement of the enrolled TLS
-key independently from ordinary renewal.
+committed change. Replication TLS uses the applied node records for peer
+key pins and exact committed membership evidence for CA roots.
+
+Members enrolled against a replicated daemon persist their control checkpoint
+alongside the TLS key. Each successor binds the installation, epoch, log
+position, peers, voter sets, public CA bundle and addresses. A member advances
+after a majority of its pinned voter set signs the successor. Each set in a
+joint configuration needs its own majority. A single pinned voter is a
+majority of one, so someone with the first node's CA can mislead a member that
+has been offline since before growth. Conflicting or unavailable evidence
+leaves the persisted pins in place. If no pinned signer can be reached or the
+anchor is older than retained evidence, the member remains on its current
+pins. On its next report the member confirms the position it persisted.
+`canaverald node control-set` lists hosts still awaiting confirmation and
+the last set each confirmed. The response also reports any pending
+membership intent visible at the read position.
+
+Earlier enrolment state without a checkpoint continues to use its original
+overlapping-authority rule until it first receives a checkpoint matching
+its existing pins.
+Workload recovery, WireGuard and the proof-authorized TLS key replacement
+exchange are separate. The domain supports deliberate replacement of the
+enrolled TLS key independently from ordinary renewal.

@@ -43,13 +43,14 @@ test('unserved API route can be declared uncovered with an owner and reason', ()
   assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
 });
 
-test('snapshot receiver and compaction limits are derived from Rust', () => {
+test('snapshot, compaction and enrolment settings are derived from Rust', () => {
   const limits = configLimits();
   assert.ok(limits.includes('snapshot_total_bytes'));
   assert.ok(limits.includes('snapshot_frame_bytes'));
   assert.ok(limits.includes('compaction.entries'));
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
+  assert.ok(limits.includes('enrolment_advertise'));
 });
 
 test('replication traits, limits, membership and gate changes are derived from Rust', () => {

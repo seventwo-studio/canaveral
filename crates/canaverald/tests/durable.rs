@@ -306,6 +306,7 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
+    assert_eq!(local["schemaVersion"], 12);
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -883,6 +884,107 @@ async fn provisioned_replica_refuses_to_bootstrap_after_database_loss() {
 }
 
 #[tokio::test]
+async fn join_material_requires_an_advertised_endpoint() {
+    let work = WorkingDirectory::new();
+    let mut daemon = Daemon::start(&work, 0).await;
+    daemon.login(&work).await;
+    let session: Value = serde_json::from_slice(&std::fs::read(&work.session).unwrap()).unwrap();
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/api/v1/installation/join-material",
+            daemon.origin()
+        ))
+        .bearer_auth(session["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "enrolment_unavailable");
+    daemon.stop("-TERM").await;
+}
+
+// Runs only while the control daemon is stopped.
+async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::SqliteStore {
+    use canaveral_store::{
+        replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock},
+        SqliteStore, StoreMarker,
+    };
+    let path = control.path().join("state");
+    let marker: Value =
+        serde_json::from_slice(&std::fs::read(path.join("identity.json")).unwrap()).unwrap();
+    let id = |key| marker[key].as_str().unwrap().parse().unwrap();
+    let local = StoreMarker {
+        installation_id: id("installationId"),
+        node_id: id("nodeId"),
+        epoch: marker["epoch"].as_u64().unwrap(),
+    };
+    let transport = MemoryNetwork::new(0, std::sync::Arc::new(TokioClock))
+        .attach(PeerIdentity::from_marker(local, 1))
+        .unwrap();
+    let store = SqliteStore::open_replicated(
+        path.join("store/state.sqlite3"),
+        local,
+        ReplicationOptions::new(transport),
+    )
+    .await
+    .unwrap();
+    timeout(TIMEOUT, async {
+        loop {
+            if store
+                .read_control_snapshot()
+                .await
+                .is_ok_and(|state| state.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fixture voter failed to recover quorum");
+    store
+}
+
+// Stage a real intent without changing the voter set.
+async fn prepare_fixture_learner(
+    control: &WorkingDirectory,
+) -> canaveral_store::replication::MembershipIntent {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use canaveral_store::replication::{MembershipChange, MembershipIntent, Peer, PeerIdentity};
+    let store = open_fixture_replica(control).await;
+    let revision = store
+        .read_control_snapshot()
+        .await
+        .unwrap()
+        .unwrap()
+        .membership;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    let cert = params.self_signed(&key).unwrap();
+    let intent = MembershipIntent {
+        operation_id: Uuid::new_v4(),
+        expected_revision: revision,
+        change: MembershipChange::AddLearner {
+            peer: Peer {
+                identity: PeerIdentity {
+                    node_id: Uuid::new_v4(),
+                    ..PeerIdentity::from_marker(store.marker(), 1)
+                },
+                addresses: Vec::new(),
+            },
+            ca: canaveral_domain::PublicControlCa::from_base64(&STANDARD.encode(cert.der()))
+                .unwrap(),
+            endpoints: Vec::new(),
+        },
+    };
+    store.prepare_membership(intent.clone()).await.unwrap();
+    store.shutdown().await.unwrap();
+    intent
+}
+
+#[tokio::test]
 async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let control = WorkingDirectory::new();
     let member = WorkingDirectory::new();
@@ -900,8 +1002,11 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     let mut daemon = Daemon::from_child(start_control(0, 0)).await;
     daemon.login(&control).await;
     let endpoint = daemon.enrolment.unwrap().to_string();
+    let advertised = daemon.cli(&control, &["join-token", "material"]).await;
+    assert_eq!(advertised["endpoints"], json!([endpoint]));
     let nodes = daemon.cli(&control, &["node", "list"]).await;
     let local = &nodes["items"][0];
+    assert!(local["cluster"]["identity"]["enrolmentPublicKey"].is_string());
     let local_id = local["id"].as_str().unwrap();
     let version = local["version"].as_u64().unwrap().to_string();
     let renamed = daemon
@@ -1077,6 +1182,11 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
     assert_eq!(record["cluster"]["incarnation"], 1);
     assert_eq!(record["cluster"]["roles"]["control"], false);
     assert!(record["cluster"]["identity"]["enrolmentPublicKey"].is_string());
+    let control_set = daemon.cli(&control, &["node", "control-set"]).await;
+    assert_eq!(
+        control_set["awaitingConfirmation"],
+        json!([{"nodeId": node_id, "lastConfirmed": null}]),
+    );
 
     // Reconstruct the joining machine's durable state just before it receives
     // the certificate. The control process has committed activation already.
@@ -1098,11 +1208,29 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         record["cluster"]["identity"]
     );
 
-    for round in 0..2 {
+    let mut staged_position = None;
+    for round in 0..3 {
         if round == 1 {
             let api_port = daemon.address.port();
             let enrolment_port = daemon.enrolment.unwrap().port();
             daemon.stop("-TERM").await;
+            let intent = prepare_fixture_learner(&control).await;
+            daemon = Daemon::from_child(start_control(api_port, enrolment_port)).await;
+            let status = daemon.cli(&control, &["node", "control-set"]).await;
+            assert_eq!(
+                status["pending"]["operationId"],
+                intent.operation_id.to_string()
+            );
+            assert_eq!(status["pending"]["kind"], "add_learner");
+            assert!(status["pending"]["jointRevision"].is_null());
+            daemon.kill().await;
+            let store = open_fixture_replica(&control).await;
+            let receipt = store
+                .apply_membership(intent.operation_id, intent.expected_revision)
+                .await
+                .unwrap();
+            staged_position = Some(receipt.position.index);
+            store.shutdown().await.unwrap();
             daemon = Daemon::from_child(start_control(api_port, enrolment_port)).await;
         }
         let mut child = Daemon::command(&member, 0).spawn().unwrap();
@@ -1119,6 +1247,30 @@ async fn joined_daemon_reports_over_mtls_and_survives_restart() {
         })
         .await
         .expect("joined daemon did not establish authenticated contact");
+        let control_set = daemon.cli(&control, &["node", "control-set"]).await;
+        if round == 1 {
+            let awaiting = control_set["awaitingConfirmation"].as_array().unwrap();
+            assert_eq!(awaiting.len(), 1);
+            assert_eq!(awaiting[0]["nodeId"], node_id);
+            assert!(
+                awaiting[0]["lastConfirmed"]["index"].as_u64().unwrap() < staged_position.unwrap()
+            );
+            let member: Value =
+                serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
+            assert_eq!(
+                member["checkpoint"]["position"]["index"],
+                staged_position.unwrap()
+            );
+        } else {
+            assert_eq!(control_set["awaitingConfirmation"], json!([]));
+        }
+        let confirmed = daemon.cli(&control, &["node", "show", node_id]).await;
+        if round != 1 {
+            assert_eq!(
+                confirmed["cluster"]["controlSetConfirmation"],
+                control_set["current"]
+            );
+        }
         let pid = child.id().unwrap().to_string();
         assert!(Command::new("/bin/kill")
             .args(["-TERM", &pid])
@@ -1212,6 +1364,25 @@ async fn enrolment_configuration_rejects_bad_intervals() {
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
         }
+    }
+}
+
+#[tokio::test]
+async fn enrolment_advertisement_requires_a_concrete_address() {
+    let work = WorkingDirectory::new();
+    for (advertise, bind) in [
+        ("127.0.0.1:1000", None),
+        ("127.0.0.1:0", Some("127.0.0.1:0")),
+    ] {
+        let mut command = Daemon::command(&work, 0);
+        command.args(["--enrolment-advertise", advertise]);
+        if let Some(bind) = bind {
+            command.args(["--enrolment-bind", bind]);
+        }
+        let output = timeout(TIMEOUT, command.output()).await.unwrap().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("advertised enrolment requires a listener and a concrete address and port"));
     }
 }
 
