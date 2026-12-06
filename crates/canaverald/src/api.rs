@@ -1,6 +1,7 @@
 use crate::{
     auth::{self, RateLimit},
     cursor::{Owner, Position, Sealer},
+    dashboard::{api_not_found, Dashboard},
     diagnostics::{self, Diagnostics},
     now, watch, ApiResult, ChangeSignal, Limits,
 };
@@ -19,9 +20,9 @@ use serde_json::json;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
 mod input;
@@ -45,7 +46,7 @@ pub(crate) struct State<S> {
     pub setup_slots: Arc<Semaphore>,
     pub watch_limits: watch::Admission,
     proposals: Arc<Semaphore>,
-    pub rate: Mutex<RateLimit>,
+    pub rate: Arc<Mutex<RateLimit>>,
     pub shutdown: Option<tokio::sync::watch::Receiver<()>>,
     // Order watch snapshots with API mutations. Socket I/O never takes this permit.
     pub changes: RwLock<()>,
@@ -197,7 +198,7 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
     diagnostics: Option<Diagnostics<S>>,
 ) -> Result<Router, ErrorCode> {
     let limits = config.limits;
-    let dashboard = config.dashboard.clone();
+    let dashboard = Dashboard::new(config.dashboard.clone(), &config.origin, config.secure);
     let state = build_state(store, config, shutdown, diagnostics).await?;
     let missing = || async { crate::ApiError(ErrorCode::NotFound) };
     let api = register()
@@ -207,15 +208,12 @@ pub(crate) async fn router_with_shutdown<S: Store + 'static>(
             request_log(request, next, limits)
         }))
         .with_state(state);
-    let mut app = Router::new()
+    let missing_api = || async { api_not_found() };
+    Ok(Router::new()
         .nest("/api/v1", api)
-        .route("/api", axum::routing::any(missing))
-        .route("/api/{*rest}", axum::routing::any(missing));
-    if let Some(directory) = dashboard {
-        app =
-            app.fallback(move |request| crate::transport::static_file(directory.clone(), request));
-    }
-    Ok(app)
+        .route("/api", axum::routing::any(missing_api))
+        .route("/api/{*rest}", axum::routing::any(missing_api))
+        .fallback(move |request| async move { dashboard.serve(request).await }))
 }
 
 pub(crate) async fn build_state<S: Store>(
@@ -240,7 +238,7 @@ pub(crate) async fn build_state<S: Store>(
         config,
         dummy,
         sealer: Sealer::new().map_err(|e| e.0)?,
-        rate: Mutex::default(),
+        rate: Arc::default(),
         shutdown,
         sign_in_slots: Arc::new(Semaphore::new(auth::SIGN_IN_SLOTS)),
         setup_slots: Arc::new(Semaphore::new(auth::SETUP_SLOTS)),
@@ -265,7 +263,8 @@ async fn request_log(mut request: Request, next: Next, limits: Limits) -> Respon
     tracing::info!(%request_id, status = response.status().as_u16(), "api request");
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     // A response identifier would make hidden-object responses distinguishable
     // byte for byte. Log identifiers are generated and kept server-side.
     response

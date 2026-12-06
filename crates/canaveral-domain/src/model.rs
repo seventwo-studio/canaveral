@@ -184,6 +184,9 @@ pub struct OrganisationMember {
     pub id: Uuid,
     pub organisation_id: Uuid,
     pub account_id: Option<Uuid>,
+    /// Filled on views, outcomes and watch upserts. Absent in member records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub role: OrganisationRole,
     pub created_at: Timestamp,
     pub version: Version,
@@ -205,6 +208,9 @@ pub struct ProjectMember {
     pub id: Uuid,
     pub project: ProjectScope,
     pub organisation_member_id: Uuid,
+    /// Filled on views, outcomes and watch upserts. Absent in grant records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub role: ProjectRole,
     pub created_at: Timestamp,
     pub version: Version,
@@ -232,6 +238,8 @@ pub struct SetupAudit {
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
     pub redeemed_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub version: Version,
 }
 
@@ -429,6 +437,8 @@ pub enum Mutation {
         organisation_id: Uuid,
         member_id: Uuid,
         setup: SetupGrant,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     CreateProject {
         project: ProjectScope,
@@ -546,6 +556,7 @@ errors! {
     OperationConflict => ("operation_conflict", 409, "Operation ID already used for different intent"),
     AlreadyExists => ("already_exists", 409, "Resource already exists"),
     ParentNotEmpty => ("parent_not_empty", 409, "Parent has remaining children"),
+    MembershipFanoutExceeded => ("membership_fanout_exceeded", 409, "Too many member rows to rename in one operation"),
     LastOwner => ("last_owner", 409, "At least one owner is required"),
     CursorExpired => ("cursor_expired", 410, "Cursor expired"),
     VersionConflict => ("version_conflict", 412, "Resource version changed"),

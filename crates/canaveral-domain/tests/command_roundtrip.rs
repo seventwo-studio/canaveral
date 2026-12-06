@@ -153,6 +153,7 @@ fn samples() -> Golden {
                 organisation_id: id,
                 member_id: id,
                 setup,
+                note: Some("For a new member".into()),
             },
         ),
         (
@@ -384,6 +385,7 @@ fn samples() -> Golden {
             id,
             organisation_id: id,
             account_id: Some(id),
+            display_name: None,
             role: OrganisationRole::Owner,
             created_at: at,
             version,
@@ -399,6 +401,7 @@ fn samples() -> Golden {
             id,
             project,
             organisation_member_id: id,
+            display_name: None,
             role: ProjectRole::Owner,
             created_at: at,
             version,
@@ -420,6 +423,7 @@ fn samples() -> Golden {
             created_at: at,
             expires_at,
             redeemed_at: Some(at + 1),
+            note: None,
             version,
         }),
         Resource::Account(Account {

@@ -775,7 +775,7 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
     );
 
     verify_cluster(store, at, operator, owner_a, owner_b).await;
-
+    verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
         send(store, at, owner_b, 112, None, Mutation::SignOut).await,
         Applied::Empty
@@ -802,6 +802,130 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
     );
     verify_retention(store, at, operator).await;
     verify_scoped_memberships(store, at, operator, a, owner_a, peer).await;
+}
+
+async fn verify_member_names(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    foreign_owner: Actor,
+    owner: Actor,
+    project: ProjectScope,
+) {
+    let organisation_id = project.organisation_id;
+    let org_members = Collection::OrganisationMembers { organisation_id };
+    let project_members = Collection::ProjectMembers { project };
+    for collection in [org_members, project_members] {
+        let query = read_object(collection, id(1));
+        let View::Resource(member) = read(store, at, owner, query.clone()).await.unwrap().value
+        else {
+            panic!("expected member");
+        };
+        assert_eq!(member.api_body().unwrap()["displayName"], "Test account");
+        for actor in [operator, foreign_owner] {
+            assert_eq!(
+                read(store, at, actor, query.clone()).await,
+                Err(ErrorCode::NotFound)
+            );
+            assert!(matches!(
+                read(
+                    store,
+                    at,
+                    actor,
+                    QueryKind::List {
+                        collection,
+                        after: None,
+                        limit: 1,
+                    }
+                )
+                .await,
+                Err(ErrorCode::NotFound | ErrorCode::Forbidden)
+            ));
+        }
+    }
+
+    let (org_watch, org_cursor) = watch(
+        store,
+        at,
+        owner,
+        WatchScope::Organisation { organisation_id },
+        3,
+    )
+    .await;
+    let (project_watch, project_cursor) =
+        watch(store, at, owner, WatchScope::Project { project }, 3).await;
+    let (installation_watch, installation_cursor) =
+        watch(store, at, operator, WatchScope::Installation, 3).await;
+    let rename = command(
+        at,
+        owner,
+        113,
+        Some(1),
+        Mutation::EditMe {
+            display_name: "Renamed account".into(),
+        },
+    );
+    let outcome = propose(store, rename.clone()).await;
+    assert!(matches!(outcome, Applied::Resource(Resource::Account(_))));
+    assert_eq!(propose(store, rename).await, outcome);
+    let org = get_changes(store, org_watch, org_cursor).await.unwrap();
+    let project = get_changes(store, project_watch, project_cursor)
+        .await
+        .unwrap();
+    let hidden = get_changes(store, installation_watch, installation_cursor)
+        .await
+        .unwrap();
+    assert_eq!(hidden.cursor, org.cursor);
+    assert!(hidden.records.is_empty());
+    assert_eq!(org.records.len(), 2);
+    assert_eq!(project.records, org.records[1..]);
+    for (record, collection) in org.records.iter().zip([org_members, project_members]) {
+        let Change::Upsert { resource } = &record.change else {
+            panic!("expected member upsert");
+        };
+        assert_eq!(
+            record.subject,
+            Subject::Object(Object {
+                collection,
+                id: id(1)
+            })
+        );
+        assert_eq!(
+            resource.api_body().unwrap()["displayName"],
+            "Renamed account"
+        );
+        let View::Page(page) = read(
+            store,
+            at,
+            owner,
+            QueryKind::List {
+                collection,
+                after: None,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        else {
+            panic!("expected member page");
+        };
+        assert_eq!(&page.items, std::slice::from_ref(resource));
+    }
+    let edit = Mutation::EditOrganisationMember {
+        organisation_id,
+        member_id: id(1),
+        role: OrganisationRole::Owner,
+    };
+    assert_eq!(
+        send(store, at, owner, 114, Some(2), edit.clone()).await,
+        Applied::Rejected(ErrorCode::VersionConflict)
+    );
+    assert!(matches!(
+        send(store, at, owner, 115, Some(3), edit).await,
+        Applied::Resource(Resource::OrganisationMember(member))
+            if member.version == 4 && member.display_name.as_deref() == Some("Renamed account")
+    ));
 }
 
 async fn verify_scoped_memberships(
