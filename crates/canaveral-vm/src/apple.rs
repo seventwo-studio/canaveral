@@ -390,32 +390,41 @@ impl<B: Backend> AppleDriver<B> {
             self.backend.release(&run.reference);
             return Ok(VmState::Stopped);
         }
-        if run.state == VmState::ExitedUnverified {
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
-        }
-        let Some(session) = self.session(sessions, directory, run)? else {
-            self.backend.release(&run.reference);
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
-        };
-        if session.channel.reaped().map_err(|_| unknown())? {
+        let observed = (|| {
+            if run.state == VmState::ExitedUnverified {
+                return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            }
+            let Some(session) = self.session(sessions, directory, run)? else {
+                self.backend.release(&run.reference);
+                return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            };
+            if session.channel.reaped().map_err(|_| unknown())? {
+                sessions.remove(&run.reference.generation);
+                self.backend.release(&run.reference);
+                return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            }
+            match session.call(Request::Observe {
+                run: run.reference.clone(),
+            })? {
+                Reply::Observed(state)
+                    if state.generation == Some(run.reference.generation)
+                        && state.state != VmState::Unknown =>
+                {
+                    if state.state == VmState::ExitedUnverified {
+                        self.helper_exit()?;
+                    }
+                    Ok(state.state)
+                }
+                _ => Err(unknown()),
+            }
+        })();
+        // A terminal helper can publish its proof while a pipe or attach closes.
+        if observed.is_err() && self.has_stop_proof(directory, run)? {
             sessions.remove(&run.reference.generation);
             self.backend.release(&run.reference);
-            return self.helper_exit().map(|_| VmState::ExitedUnverified);
+            return Ok(VmState::Stopped);
         }
-        match session.call(Request::Observe {
-            run: run.reference.clone(),
-        })? {
-            Reply::Observed(state)
-                if state.generation == Some(run.reference.generation)
-                    && state.state != VmState::Unknown =>
-            {
-                if state.state == VmState::ExitedUnverified {
-                    self.helper_exit()?;
-                }
-                Ok(state.state)
-            }
-            _ => Err(unknown()),
-        }
+        observed
     }
 
     fn start_inner(&self, instance: &InstanceHandle, supervised: bool) -> Result<RunRef> {
@@ -515,40 +524,52 @@ impl<B: Backend> AppleDriver<B> {
         if run.state == VmState::ExitedUnverified {
             return self.helper_exit();
         }
-        let result = if let Some(session) = self.session(&mut sessions, &directory, &run)? {
-            if session.channel.reaped().map_err(|_| unknown())? {
-                self.helper_exit()
-            } else {
-                match session.call_with_bound(
-                    Request::Stop {
-                        run: reference.clone(),
-                    },
-                    RPC_BOUND,
-                    self.supervisor,
-                ) {
-                    Ok(Reply::Stopped {
-                        generation,
-                        outcome: StopOutcome::Stopped,
-                    }) if generation == reference.generation => Ok(StopOutcome::Stopped),
-                    _ if session
-                        .channel
-                        .terminate(STOP_BOUND - RPC_BOUND)
-                        .map_err(|_| unknown())? =>
-                    {
-                        self.helper_exit()
-                    }
-                    _ => {
-                        return Err(DriverError::OutcomeUnknown(
+        let mut reaped = false;
+        let result = (|| {
+            if let Some(session) = self.session(&mut sessions, &directory, &run)? {
+                if session.channel.reaped().map_err(|_| unknown())? {
+                    reaped = true;
+                    self.helper_exit()
+                } else {
+                    match session.call_with_bound(
+                        Request::Stop {
+                            run: reference.clone(),
+                        },
+                        RPC_BOUND,
+                        self.supervisor,
+                    ) {
+                        Ok(Reply::Stopped {
+                            generation,
+                            outcome: StopOutcome::Stopped,
+                        }) if generation == reference.generation => Ok(StopOutcome::Stopped),
+                        _ if self.has_stop_proof(&directory, &run)? => Ok(StopOutcome::Stopped),
+                        _ if session
+                            .channel
+                            .terminate(STOP_BOUND - RPC_BOUND)
+                            .map_err(|_| unknown())? =>
+                        {
+                            reaped = true;
+                            self.helper_exit()
+                        }
+                        _ => Err(DriverError::OutcomeUnknown(
                             ErrorCode::CannotVerifyWorkloadStop,
-                        ))
+                        )),
                     }
                 }
+            } else {
+                reaped = true;
+                self.helper_exit()
             }
+        })();
+        let result = if result.is_err() && self.has_stop_proof(&directory, &run)? {
+            Ok(StopOutcome::Stopped)
         } else {
-            self.helper_exit()
+            result
         };
-        sessions.remove(&reference.generation);
-        self.backend.release(reference);
+        if reaped || result.is_ok() {
+            sessions.remove(&reference.generation);
+            self.backend.release(reference);
+        }
         let result = result?;
         run.framework_stop_confirmed = result == StopOutcome::Stopped;
         run.state = if result == StopOutcome::Stopped {

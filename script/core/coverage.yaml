@@ -862,6 +862,17 @@ coverage:
           - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
           - CanaveralVMHelperTests::WatchdogProcessTests.testRealParentExitReachesBlockedActorWatchdog
   - capabilities:
+      - feature:vm-apple-stop-proof-during-relay-teardown
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithOpenRelay
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithHalfClosedRelay
+          - CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithRelayClosedBeforeDeadline
+          - CanaveralVMHelperTests::SupervisorTests.testConcurrentStopWaitsForFrameworkProof
+      - job: core/vm-driver
+        tests: [apple_driver::stop_and_observe_recheck_generation_proof_when_helper_disconnects]
+  - capabilities:
       - feature:vm-apple-sleep-wake
     checks:
       - job: core/apple-helper
@@ -886,7 +897,7 @@ coverage:
       - feature:vm-apple-agent-relay
     checks:
       - job: core/apple-helper
-        tests: [CanaveralVMHelperTests::SupervisorTests.testRelaySwitchesAnInheritedNonblockingSocket]
+        tests: [CanaveralVMHelperTests::WatchdogProcessTests.testParentDeathWithOpenRelay]
 
   - capabilities:
       - supervisor-event:Authority

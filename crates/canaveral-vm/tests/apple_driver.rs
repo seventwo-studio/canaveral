@@ -23,6 +23,7 @@ enum Fault {
     IgnoreStop,
     StaleGeneration,
     Garble,
+    ProofThenDisconnect(bool),
 }
 
 struct Guest {
@@ -35,6 +36,7 @@ struct Guest {
     exited: bool,
     launch_cut: Option<LaunchCut>,
     stop_cut: Option<StopCut>,
+    proof: Option<Uuid>,
     fault: Option<Fault>,
     supervised: bool,
     started: bool,
@@ -72,6 +74,22 @@ impl Channel for FakeChannel {
             | Request::Stop { .. } => verify_supervisor(guest.supervisor_verifier, frame.owner),
             _ => Ok(()),
         };
+        if auth.is_ok()
+            && matches!(
+                frame.message,
+                Request::Stop { .. } | Request::Observe { .. }
+            )
+        {
+            if let Some(Fault::ProofThenDisconnect(matches)) = guest.fault {
+                guest.proof = Some(if matches {
+                    guest.run.generation
+                } else {
+                    Uuid::nil()
+                });
+                guest.exited = true;
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
         let reply = if let Err(error) = auth {
             Reply::Error(error)
         } else {
@@ -200,6 +218,14 @@ impl Backend for FakeBackend {
     fn helper_exit_proves_containment(&self) -> bool {
         !self.helper_exit_unknown
     }
+    fn stopped_proof(&self, run: &RunRef, _: &Path) -> Result<bool> {
+        Ok(self
+            .live
+            .lock()
+            .unwrap()
+            .get(&run.generation)
+            .is_some_and(|channel| channel.0.lock().unwrap().proof == Some(run.generation)))
+    }
     fn probe(&self) -> Result<Probe> {
         Ok(Probe {
             architectures: vec![Architecture::Aarch64],
@@ -229,6 +255,7 @@ impl Backend for FakeBackend {
             exited: cut == Some(LaunchCut::AfterIdentityBeforeExec),
             launch_cut: cut,
             stop_cut: None,
+            proof: None,
             fault: None,
             supervised: false,
             started: false,
@@ -403,6 +430,37 @@ fn configuring_one_instance_does_not_block_observe_or_stop_of_another() {
     start.join().unwrap().unwrap();
     assert_eq!(observation.unwrap().state, VmState::Running);
     assert_eq!(stop, Ok(StopOutcome::Stopped));
+}
+
+#[test]
+fn stop_and_observe_recheck_generation_proof_when_helper_disconnects() {
+    for stopping in [false, true] {
+        for matching in [false, true] {
+            let mut fixture = TestFixture::new();
+            fixture.backend.helper_exit_unknown = true;
+            let driver = fixture.reopen();
+            let id = Uuid::new_v4();
+            let prepared = driver.prepare(id, &fixture.spec(id)).unwrap();
+            let run = driver.start(&prepared.instance).unwrap();
+            fixture.channel(&run).0.lock().unwrap().fault =
+                Some(Fault::ProofThenDisconnect(matching));
+            let fresh = fixture.reopen();
+            let stopped = if stopping {
+                fresh
+                    .force_stop(&run)
+                    .map(|outcome| outcome == StopOutcome::Stopped)
+            } else {
+                fresh
+                    .observe(&run.instance)
+                    .map(|observation| observation.state == VmState::Stopped)
+            };
+            if matching {
+                assert_eq!(stopped, Ok(true));
+            } else {
+                assert!(matches!(stopped, Err(DriverError::OutcomeUnknown(_))));
+            }
+        }
+    }
 }
 
 #[test]

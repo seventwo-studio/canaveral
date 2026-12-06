@@ -7,6 +7,8 @@ public final class FenceWatch: @unchecked Sendable {
     private let lock = NSLock()
     private let now: @Sendable () -> UInt64
     private let notice: @Sendable () -> Void
+    public enum Fallback: String, Sendable { case deadline, parent, sleep, stop }
+    private let fallbackNotice: @Sendable (Fallback) -> Void
     private let hardExit: @Sendable () -> Void
     private let timer: DispatchSourceTimer
     private var deadline: UInt64?
@@ -22,10 +24,13 @@ public final class FenceWatch: @unchecked Sendable {
     private var exited = false
 
     public init(now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
-                notice: @escaping @Sendable () -> Void, hardExit: @escaping @Sendable () -> Void = { _exit(1) }) {
+                notice: @escaping @Sendable () -> Void,
+                fallbackNotice: @escaping @Sendable (Fallback) -> Void = { _ in },
+                hardExit: @escaping @Sendable () -> Void = { _exit(1) }) {
         self.now = now
         self.notice = notice
         self.hardExit = hardExit
+        self.fallbackNotice = fallbackNotice
         timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "canaveral.vm.fence", qos: .userInitiated))
         timer.schedule(deadline: .now(), repeating: .milliseconds(5), leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in self?.check() }
@@ -130,14 +135,20 @@ public final class FenceWatch: @unchecked Sendable {
             let expired = deadline.map { time >= $0 } ?? false
             let notify = expired && !fired
             fired = fired || expired
-            let hard = deadline.map { time >= $0 && time - $0 >= 1_000_000_000 } == true
-                || parentLimit.map { time >= $0 } == true || sleepLimit.map { time >= $0 } == true
-                || stopLimit.map { time >= $0 } == true
-            let exit = hard && !exited
-            exited = exited || hard
-            return (notify, exit)
+            let fallback: Fallback?
+            if exited { fallback = nil }
+            else if deadline.map({ time >= $0 && time - $0 >= 1_000_000_000 }) == true { fallback = .deadline }
+            else if parentLimit.map({ time >= $0 }) == true { fallback = .parent }
+            else if sleepLimit.map({ time >= $0 }) == true { fallback = .sleep }
+            else if stopLimit.map({ time >= $0 }) == true { fallback = .stop }
+            else { fallback = nil }
+            exited = exited || fallback != nil
+            return (notify, fallback)
         }
-        if actions.1 { hardExit() }
+        if let fallback = actions.1 {
+            fallbackNotice(fallback)
+            hardExit()
+        }
         if actions.0 { notice() }
     }
 }
