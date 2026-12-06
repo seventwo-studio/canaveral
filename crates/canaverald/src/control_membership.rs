@@ -11,8 +11,9 @@ use canaveral_store::{
     },
     SqliteStore,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use uuid::Uuid;
 
@@ -42,11 +43,34 @@ pub enum ControlMembershipRequest {
 pub struct MembershipRefusal {
     pub code: ErrorCode,
     pub leader: Option<SocketAddr>,
+    pub archive: Option<ArchiveFailure>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveFailure {
+    pub position: LogPosition,
+    pub reason: &'static str,
+    pub missing_signers: BTreeMap<Uuid, &'static str>,
+}
+
+impl From<ArchiveFailure> for MembershipRefusal {
+    fn from(archive: ArchiveFailure) -> Self {
+        Self {
+            code: ErrorCode::Unavailable,
+            leader: None,
+            archive: Some(archive),
+        }
+    }
 }
 
 impl From<ErrorCode> for MembershipRefusal {
     fn from(code: ErrorCode) -> Self {
-        Self { code, leader: None }
+        Self {
+            code,
+            leader: None,
+            archive: None,
+        }
     }
 }
 
@@ -90,6 +114,7 @@ fn local_membership_authority(
             Some(address) => Err(MembershipRefusal {
                 code: ErrorCode::ControlLeaderRequired,
                 leader: Some(address),
+                archive: None,
             }),
             None => Err(ErrorCode::ControlLeaderAddressUnavailable.into()),
         },

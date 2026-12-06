@@ -1,3 +1,4 @@
+use crate::control_membership::ArchiveFailure;
 use crate::{api::State, ApiError, ApiResult, ControlMembershipRequest, MembershipRefusal};
 use axum::http::HeaderValue;
 use axum::{
@@ -69,19 +70,7 @@ impl Diagnostics<SqliteStore> {
                     .read_control_snapshot()
                     .await?
                     .ok_or(canaveral_domain::StoreError::Unavailable)?;
-                let trust = store.applied_trust();
-                let trust = trust.borrow();
-                if trust.revision != Some(snapshot.membership) {
-                    return Err(canaveral_domain::StoreError::Unavailable);
-                }
-                Ok(snapshot
-                    .voters
-                    .iter()
-                    .any(|set| set.contains(&node.node_id))
-                    || trust
-                        .issuers
-                        .get(&node.node_id)
-                        .is_some_and(|(identity, _)| identity.incarnation == node.incarnation))
+                Ok(snapshot.peers.contains_key(&node.node_id))
             })
         });
         self
@@ -116,6 +105,8 @@ pub struct PendingChange {
     joint_revision: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_required: Option<LogPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_failure: Option<ArchiveFailure>,
     kind: &'static str,
     nodes: Vec<Uuid>,
 }
@@ -174,6 +165,7 @@ async fn replicated_control_set(store: &SqliteStore) -> StorageResult<ControlSet
             expected_revision: pending.intent.expected_revision,
             joint_revision: pending.joint,
             checkpoint_required: view.checkpoint_blocker,
+            archive_failure: None,
             kind,
             nodes,
         })
@@ -286,10 +278,33 @@ pub(crate) async fn membership<S: Store>(
         .as_ref()
         .and_then(|config| config.membership.as_ref())
         .ok_or(ErrorCode::Unavailable)?;
+    let archive_position = match &request {
+        ControlMembershipRequest::Archive { position } => Some(*position),
+        _ => None,
+    };
     match submit(&state.store, id, request).await {
-        Ok(receipt) => Ok(Json(receipt).into_response()),
+        Ok(receipt) => {
+            let mut last = state.archive_failure.lock().expect("archive failure lock");
+            if last
+                .as_ref()
+                .is_some_and(|failure| Some(failure.position) == archive_position)
+            {
+                *last = None;
+            }
+            Ok(Json(receipt).into_response())
+        }
         Err(refusal) => {
-            let mut response = ApiError(refusal.code).into_response();
+            let mut response = if let Some(failure) = refusal.archive {
+                let mut detail = failure.reason.to_owned();
+                for (id, reason) in &failure.missing_signers {
+                    use std::fmt::Write as _;
+                    let _ = write!(detail, "; {id}: {reason}");
+                }
+                *state.archive_failure.lock().expect("archive failure lock") = Some(failure);
+                ApiError(refusal.code).with_detail(detail)
+            } else {
+                ApiError(refusal.code).into_response()
+            };
             if let Some(address) = refusal.leader {
                 let address =
                     HeaderValue::from_str(&address.to_string()).map_err(|_| ErrorCode::Internal)?;
@@ -307,7 +322,17 @@ pub(crate) async fn control_set<S: Store>(state: &State<S>, actor: Actor) -> Api
         .as_ref()
         .and_then(|config| config.control_set)
         .ok_or(ErrorCode::Unavailable)?;
-    Ok(Json(probe(&state.store).await?).into_response())
+    let mut report = probe(&state.store).await?;
+    if let Some(pending) = &mut report.pending {
+        pending.archive_failure = state
+            .archive_failure
+            .lock()
+            .expect("archive failure lock")
+            .as_ref()
+            .filter(|failure| Some(failure.position) == pending.checkpoint_required)
+            .cloned();
+    }
+    Ok(Json(report).into_response())
 }
 
 pub(crate) async fn get<S: Store>(state: &State<S>, actor: Actor) -> ApiResult<Response> {

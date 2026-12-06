@@ -39,6 +39,7 @@ pub struct ApiConfig {
 pub(crate) struct State<S> {
     pub store: Arc<S>,
     pub diagnostics: Option<Diagnostics<S>>,
+    pub archive_failure: std::sync::Mutex<Option<crate::control_membership::ArchiveFailure>>,
     pub config: ApiConfig,
     pub sealer: Sealer,
     pub dummy: PasswordHash,
@@ -266,6 +267,7 @@ pub(crate) async fn build_state<S: Store>(
     .map_err(|_| ErrorCode::Internal)?
     .map_err(|_| ErrorCode::Internal)?;
     Ok(Arc::new(State {
+        archive_failure: std::sync::Mutex::new(None),
         store,
         diagnostics,
         config,
@@ -480,6 +482,9 @@ async fn dispatch<S: Store + 'static>(
         None
     };
     let request = Request::from_parts(parts, body);
+    let node_has_control = node
+        .as_ref()
+        .is_some_and(|node| node.cluster.roles.control || node.cluster.control_ca.is_some());
     if matches!(endpoint, Endpoint::Login) {
         // Browser cookies may be left over from an expired session. They
         // carry no authority on this password endpoint and still need Origin.
@@ -505,7 +510,7 @@ async fn dispatch<S: Store + 'static>(
             node,
             roles: Some(roles),
             ..
-        } if !roles.control => Some(*node),
+        } if node_has_control && !roles.control => Some(*node),
         _ => None,
     };
     if let Some((node, probe)) = removing_authority.zip(

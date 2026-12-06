@@ -1406,6 +1406,8 @@ coverage:
       - feature:daemon-learner-admission
       - feature:daemon-control-membership
       - feature:daemon-archived-control-proofs
+      - feature:daemon-archive-failure-diagnostics
+      - feature:daemon-retired-learner-removal-order
       - feature:daemon-transactional-control-membership
       - feature:daemon-authenticated-enrolment-relay
       - feature:daemon-forwarded-receipt-recovery
@@ -1421,6 +1423,7 @@ coverage:
           - canaverald::control_membership::tests::membership_execution_requires_an_address_only_for_a_remote_leader
           - canaverald::control_membership::tests::node_relay_is_bound_to_the_reporting_identity_and_command
           - canaverald-bin::node_enrolment::control::replica::tests::learner_reinstalls_seed_pins_on_restart_before_catch_up
+          - canaverald-bin::node_enrolment::control::replica::tests::ca_cleanup_waits_for_applied_trust_to_release_the_local_issuer
           - canaverald::control_proof::tests::archived_successor_is_verifiable_without_contacting_its_signers
           - http::forwarded_write_replays_after_lost_raft_reply
           - http::tenant_matrix
@@ -1434,6 +1437,7 @@ coverage:
         tests:
           - canaverald::control_features::tests::ephemeral_clock_requires_a_stable_single_voter
           - http::ephemeral_permit_requires_the_same_membership_at_submission
+          - http::production_relay_gate_refuses_ephemeral_submission
           - canaveral_domain::apply::cluster_tests::operator_role_loss_refuses_established_installation_scope
           - http::revoke_during_watch
           - durable::enrolment_advertisement_requires_a_concrete_address
