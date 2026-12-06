@@ -9,10 +9,41 @@ usage() {
     '       script/lab/apple macos-fetch EVIDENCE_DIRECTORY' \
     '       script/lab/apple macos-plan FREE_KIB IPSW_BYTES' \
     '       script/lab/apple macos-split-plan INTERNAL_FREE_KIB EXTERNAL_FREE_KIB IPSW_BYTES' \
+    '       script/lab/apple macos-slot-roots ROOTS_JSON RUN_ROOT' \
     'Runs an unprivileged Apple VM rehearsal. Set CNV_APPLE_SIGN_IDENTITY in the calling session.' \
     'Optionally set CNV_APPLE_SIGN_KEYCHAIN to the operator-selected keychain.'
 }
 fail() { printf 'apple lab: %s\n' "$*" >&2; exit 1; }
+
+slot_roots() {
+  jq -ecs --arg run "$2" '
+    def absolute: type == "string" and startswith("/") and (contains("\u0000") | not);
+    if length == 1 and (.[0].roots | type == "array") and
+       (.[0].roots | all(absolute)) and ($run | absolute)
+    then {roots: (.[0].roots + [$run] | unique)}
+    else error("expected one object containing a roots array of absolute paths")
+    end' "$1"
+}
+archive_legacy_slots() {
+  local directory="$HOME/.canaveral-macos-slots" ownership="$HOME/.canaveral-macos-slots.ownership"
+  local journal="$directory/slots.json" backup mode
+  [[ -d $directory && ! -L $directory && -O $directory && -f $journal && ! -L $journal && -O $journal &&
+    ! -e $ownership && ! -L $ownership ]] || fail 'legacy migration requires the original private journal and no ownership inventory'
+  mode=$(stat -f %Lp "$directory")
+  (( (8#$mode & 0077) == 0 )) || fail 'legacy journal directory must be owner-only'
+  mode=$(stat -f %Lp "$journal")
+  (( (8#$mode & 0077) == 0 )) || fail 'legacy journal must be owner-only'
+  jq -e 'type == "object" and (keys | sort) == ["host", "reservations"] and
+    (.host | type == "string" and length > 0) and .reservations == []' "$journal" >/dev/null ||
+    fail 'legacy migration requires an empty, readable pre-inventory journal'
+  backup=$(mktemp -d "$directory/legacy.XXXXXXXX")
+  mv -- "$journal" "$backup/slots.json"
+  printf 'Archived the empty legacy journal at %s.\n' "$backup/slots.json" >> "$evidence/slots.log"
+}
+if [[ $# == 3 && $1 == macos-slot-roots ]]; then
+  slot_roots "$2" "$3"
+  exit
+fi
 
 macos_disk_gib=40
 macos_work_gib=1
@@ -98,8 +129,22 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 restore=''
 external=''
 external_build=''
+local_stage_ready=false
 runtime_dir=/private/tmp
+provision_slots=false
 if [[ ${modes[0]} == macos ]] && ! $fetch_restore; then
+  if [[ ${CNV_APPLE_INIT_MACOS_SLOTS:-} == 1 ]]; then
+    provision_slots=true
+    roots_file=${CNV_APPLE_MACOS_ROOTS_FILE:-}
+    [[ -f $roots_file && ! -L $roots_file ]] ||
+      fail 'set CNV_APPLE_MACOS_ROOTS_FILE to the complete account driver-root inventory'
+    roots_mode=$(stat -f %Lp "$roots_file")
+    if [[ ! -O $roots_file || $(stat -f %d "$roots_file") != "$(stat -f %d "$runtime_dir")" ]] ||
+      (( (8#$roots_mode & 0077) != 0 )); then
+      fail 'account driver-root inventory must be owner-only on the internal volume'
+    fi
+    slot_roots "$roots_file" / >/dev/null || fail 'invalid account driver-root inventory'
+  fi
   [[ -f $5 && ! -L $5 ]] || fail 'supply a regular local IPSW'
   restore="$(cd "$(dirname "$5")" && pwd -P)/$(basename "$5")"
   restore_bytes=$(stat -f %z "$restore")
@@ -131,7 +176,12 @@ preflight() {
     printf 'macOS launch budget: %s KiB free required with the restore image already on disk.\n' "$minimum_kib"
     if [[ -n $external ]]; then
       LC_ALL=C df -Pk "$external"
-      printf 'External launch budget: %s KiB free required. Internal budget includes one helper IPSW copy.\n' "$(macos_external_required_kib)"
+      printf 'External launch budget: %s KiB free required.\n' "$(macos_external_required_kib)"
+      if $local_stage_ready; then
+        printf '%s\n' 'The verified internal IPSW copy is already on disk.'
+      else
+        printf '%s\n' 'Internal budget includes one full IPSW copy.'
+      fi
     fi
   else
     printf '%s\n' 'Budget: 6 GiB build, about 640 MiB downloads, up to 7 GiB for raw image and clone.'
@@ -290,24 +340,43 @@ fi
 mkdir "$work/source"
 git -C "$source_tree" archive "$ref" | tar -xf - -C "$work/source"
 
-if [[ -n $restore ]]; then
+prepare_macos_media() {
+  local expected=$1 media=$restore
   runtime_device=$(stat -f %d /private/tmp)
   [[ $(stat -f %d "$work") == "$runtime_device" && $(stat -f %d "$evidence") == "$runtime_device" ]] ||
     fail 'macOS build, runtime, and evidence must use the same filesystem'
   flags=$(stat -f %Lp "$restore")
   (( (8#$flags & 0222) == 0 )) || fail 'restore IPSW must be read-only'
-  recorded=$(shasum -a 256 "$restore")
-  [[ ${recorded%% *} == "$(printf '%s' "$6" | tr '[:upper:]' '[:lower:]')" ]] || fail 'restore SHA-256 mismatch'
   if [[ -n $external ]]; then
     printf '%s\n' "$external" > "$work/external-path"
-    printf '%s\n' "$restore" > "$work/restore-path"
-    printf '%s\n' 'Public restore and build output external; working media, control state and journal internal.' > "$evidence/storage.log"
-    printf '%s\n' 'Cross-volume driver restore copy budgeted internally.' >> "$evidence/storage.log"
+    printf '%s\n' 'Public restore and build output external; working media, control state and journal internal.' >> "$evidence/storage.log"
+    if [[ ${CNV_APPLE_STAGE_RESTORE_INTERNAL:-} == 1 ]]; then
+      media="$work/staged.ipsw"
+      "$script_dir/apple-disk" watch-pair "$external" "$work" "$evidence/restore-copy-disk.log" \
+        /bin/cp -p "$restore" "$media" || fail 'guarded internal restore copy failed'
+      [[ $(stat -f %z "$media") == "$restore_bytes" ]] || fail 'staged IPSW size differs from the verified source'
+      local_stage_ready=true
+      minimum_kib=$(macos_required_kib 0)
+      staging_policy=clone-only
+      build_restore_tool
+      "$work/apple-restore" clone "$media" "$work/staged-probe.ipsw" | tee "$evidence/restore-clone.log"
+      rm -- "$work/staged-probe.ipsw"
+      printf '%s\n' 'Restore staging policy: clone-only from the budgeted internal IPSW copy.' >> "$evidence/storage.log"
+    else
+      staging_policy=copy-fallback
+      printf '%s\n' 'Restore staging policy: copy-fallback. The source and helper staging are on separate volumes and the internal budget includes one full copy.' >> "$evidence/storage.log"
+    fi
   else
+    staging_policy=clone-only
     build_restore_tool
     "$work/apple-restore" clone "$restore" "$work/staged.ipsw" | tee "$evidence/restore-clone.log"
-    printf '%s\n' "$work/staged.ipsw" > "$work/restore-path"
+    media="$work/staged.ipsw"
+    printf '%s\n' 'Restore staging policy: clone-only. The same-volume rehearsal clone succeeded.' >> "$evidence/storage.log"
   fi
+  recorded=$(shasum -a 256 "$media")
+  [[ ${recorded%% *} == "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]] || fail 'restore SHA-256 mismatch'
+  printf '%s\n' "$media" > "$work/restore-path"
+  printf '%s\n' "$staging_policy" > "$work/restore-policy"
   printf '%s\n' "${recorded%% *}" > "$work/restore.sha256"
   truncate -s "${macos_disk_gib}G" "$work/base.raw"
   chmod 0444 "$work/base.raw"
@@ -316,7 +385,9 @@ if [[ -n $restore ]]; then
   chmod 0444 "$work/slot.raw"
   shasum -a 256 "$work/slot.raw" > "$work/slot.sha256"
   printf 'Verified read-only IPSW of %s bytes, SHA-256 %s.\n' "$restore_bytes" "${recorded%% *}" > "$evidence/image.log"
-else
+}
+
+if [[ -z $restore ]]; then
 base=https://cloud-images.ubuntu.com/releases/noble/release-20261017
 fetch() { curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$1" "$base/$2"; }
 (
@@ -376,21 +447,13 @@ if [[ -n $external ]]; then
   helper="$work/CanaveralVMHelper"
 fi
 sign_development "$helper" "$work/source/VirtualMachines/Virtualization.entitlements"
-if [[ -n $restore && -z $external ]]; then
-  # The helper stages again during preflight and setup. Require its guarantee
-  # before starting it on either path with an IPSW.
-  policy=$(/usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
-    "$helper" --restore-staging-policy 2>/dev/null) || fail 'driver must report clone-only restore staging'
-  [[ $policy == clone-only ]] || fail 'driver must report clone-only restore staging'
-  printf '%s\n' 'Driver reported clone-only restore staging.' >> "$evidence/restore-clone.log"
+if [[ -n $restore ]]; then
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
+    "$helper" --restore-staging-policy clone-only >/dev/null 2>&1 ||
+    fail 'signed helper does not support the clone-only restore policy'
+  printf '%s\n' 'Signed helper passed the clone-only capability probe.' >> "$evidence/storage.log"
 fi
 printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
-
-if [[ -n $restore && ${CNV_APPLE_INIT_MACOS_SLOTS:-} == 1 ]]; then
-  provision_slots=true
-else
-  provision_slots=false
-fi
 
 if [[ ${modes[0]} != control && -z $restore ]]; then
 # Add a tiny throwaway guest-side echo server after the root mount. Keep the
@@ -469,12 +532,21 @@ for mode in "${modes[@]}"; do
   preflight > "$case_evidence/launch-preflight.log"
   if [[ $mode == macos ]]; then check_macos_host "$case_evidence/launch-preflight.log"; fi
   check_capacity
-  if $provision_slots; then
-    "$helper" --macos-init-empty-slots || fail 'slot journal provisioning refused'
-    printf '%s\n' 'Provisioned the empty account slot journal with the signed helper.' > "$evidence/slots.log"
-  fi
   state=$(mktemp -d /tmp/cnv-apple.XXXXXXXX)
   state=$(cd "$state" && pwd -P)
+  if $provision_slots; then
+    slot_roots "$roots_file" "$state" > "$work/slot-roots.json" || fail 'invalid account driver-root inventory'
+    if [[ ${CNV_APPLE_MIGRATE_LEGACY_SLOTS:-} == 1 ]]; then archive_legacy_slots; fi
+    "$helper" --macos-init-empty-slots < "$work/slot-roots.json" >> "$evidence/slots.log" 2>&1 ||
+      fail 'slot journal provisioning refused. See slots.log in the private evidence directory'
+    printf '%s\n' 'Provisioned the empty account slot journal with the signed helper and the supplied root inventory.' >> "$evidence/slots.log"
+  fi
+  if [[ $mode == macos ]]; then
+    prepare_macos_media "$6"
+    preflight > "$case_evidence/media-preflight.log"
+    check_macos_host "$case_evidence/media-preflight.log"
+    check_capacity
+  fi
   case_result=0
   start=$(date -u '+%Y-%m-%d %H:%M:%S+0000')
   touch "$case_evidence/window-start"

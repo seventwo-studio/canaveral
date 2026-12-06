@@ -153,9 +153,9 @@ The download plan reserves a 40 GiB sparse guest disk at its full size,
 1 GiB for working files, the IPSW and a 25 GiB free-space floor. The
 launch plan accounts for the IPSW already on disk. Keep the IPSW, builds,
 runtime and retained disk on the same APFS volume. The harness requires
-a successful same-volume `clonefile` for the staging copy. Use a driver
-whose signed helper reports `clone-only` from `--restore-staging-policy`
-and requires a successful clone in its own restore staging paths.
+a successful same-volume `clonefile` for the staging copy. The harness
+probes the signed helper with `--restore-staging-policy clone-only` and
+sets `staging_policy: "clone-only"` in the restore spec.
 Clone refusal stops the rehearsal. Run one rehearsal at a time with no
 other macOS guest running. Preflight records the name, CPU count and
 memory allocation of active Lima Linux guests without changing them.
@@ -174,13 +174,25 @@ externally plus working files and room for one retained disk. The driver
 keeps its active disk, restore staging and private control files in the
 same instance directory, so those stay on the internal volume with the
 journal and evidence. The internal budget reserves 25 GiB free, the disk,
-working files and one full restore copy. The external volume holds the
+working files and one full restore copy. The split path uses
+`copy-fallback` because both helper staging destinations are internal.
+Set `CNV_APPLE_STAGE_RESTORE_INTERNAL=1` to make the budgeted full copy
+once before running the driver. The harness guards the copy on both
+volumes, verifies its digest and probes an APFS clone on the internal
+volume. The driver receives that internal image with `clone-only`.
+The external volume holds the
 public inputs and unsigned build output. Copy the helper and runner back
 to private scratch before signing and running them.
 
-For a fresh account, set `CNV_APPLE_INIT_MACOS_SLOTS=1` after accounting for
-all local guests and disk writers. The signed helper provisions the
-account's empty journal. It refuses to overwrite an existing journal.
+To provision slots, set `CNV_APPLE_INIT_MACOS_SLOTS=1` after accounting for
+all local guests and disk writers. Set `CNV_APPLE_MACOS_ROOTS_FILE` to a
+private JSON file with `{"roots": [...]}` containing the absolute paths of
+all existing Apple driver pools for the account. The harness adds its new
+root. An existing journal requires separate operator reconciliation before
+provisioning. After that reconciliation, the operator may set
+`CNV_APPLE_MIGRATE_LEGACY_SLOTS=1` to archive a verified empty legacy
+journal. This mode requires that the sibling ownership inventory is absent.
+Keep an existing ownership inventory through any repair.
 
 The download and installer record free disk space about every 20 seconds.
 Below 15 GiB, the fetch stops the transfer and removes the partial file.
@@ -193,8 +205,10 @@ minimum if available and leave the disk size unchanged.
 
 The install milestone is the driver's generation-matched `Installed`
 outcome from `observe_macos_install`. The harness records `InstallFailed`
-with its typed reason and `InstallCancelled` as terminal outcomes. An
-unproved stop leaves the writer uncertain and the slot charged. After
+with its typed reason and `InstallCancelled` as terminal outcomes. The
+driver checks live helper evidence before reporting an in-progress receipt.
+The harness records `mac_os_install_outcome_unavailable` and retains
+unresolved state when there is no proved stop. After
 `Installed`, the harness starts the guest, observes `Running` for
 60 seconds, pauses it and resumes it. It kills the launcher before expiry,
 checks the generation-matched stop proof, and restarts the same instance

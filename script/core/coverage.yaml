@@ -16,6 +16,7 @@ coverage:
       - feature:lab_macos_split_budget
       - feature:lab_macos_split_disk_guard
       - feature:lab_macos_host_capacity
+      - feature:lab_macos_slot_root_inventory
     checks:
       - job: core/lab
         tests:
@@ -34,6 +35,7 @@ coverage:
           - "lab::macOS split budget reserves the internal IPSW copy and the external floor"
           - "lab::macOS split disk guard checks both volumes even when the internal check fails"
           - "lab::macOS host budget reserves each guest and enforces the load bound"
+          - "lab::macOS slot provisioning keeps the full supplied root inventory"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

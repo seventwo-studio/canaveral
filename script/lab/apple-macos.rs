@@ -1,8 +1,9 @@
 // Built against the caller's private export of the macOS-capable Apple driver.
 use canaveral_vm::{
-    apple::{AppleDriver, NativeBackend},
+    apple::{AppleDriver, MacOsInstallation, NativeBackend},
     Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle,
-    MacOsRestoreImage, Network, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
+    MacOsRestoreImage, MacOsRestoreStaging, Network, RunRef, StopOutcome, SupervisorToken, VmSpec,
+    VmState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,6 +77,23 @@ fn observed(driver: &dyn Driver, instance: &InstanceHandle, expected: VmState) -
     Ok(())
 }
 
+fn install_outcome(
+    apple: &AppleDriver<NativeBackend>,
+    run: &RunRef,
+    owner: &SupervisorToken,
+) -> Result<Option<MacOsInstallation>> {
+    let outcome = apple.observe_macos_install(run, owner);
+    if matches!(
+        outcome,
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::MacOsInstallOutcomeUnavailable
+        ))
+    ) {
+        eprintln!("Driver install outcome: mac_os_install_outcome_unavailable");
+    }
+    Ok(outcome?)
+}
+
 fn stop(driver: &dyn Driver, run: &RunRef) -> Result<()> {
     let proof = driver.force_stop(run)?;
     println!("Driver stop outcome: {proof:?}");
@@ -137,6 +155,11 @@ impl Trial {
     }
 
     fn spec(&self) -> Result<VmSpec> {
+        let staging_policy = match fs::read_to_string(self.work.join("restore-policy"))?.trim() {
+            "clone-only" => MacOsRestoreStaging::CloneOnly,
+            "copy-fallback" => MacOsRestoreStaging::CopyFallback,
+            _ => return Err("unrecognized restore staging policy".into()),
+        };
         Ok(VmSpec {
             architecture: Architecture::Aarch64,
             vcpus: 4,
@@ -147,6 +170,7 @@ impl Trial {
             },
             boot: Boot::MacOsRestore {
                 restore: MacOsRestoreImage {
+                    staging_policy,
                     path: fs::read_to_string(self.work.join("restore-path"))?
                         .trim()
                         .into(),
@@ -184,6 +208,8 @@ impl Trial {
         println!("Preparing and verifying the pinned restore.");
         let guest = driver.prepare(owner.workload, &self.spec()?)?;
         println!("Restore prepared. Configuring the first guest.");
+        self.capacity("1")?;
+        self.sample_disk()?;
         let run = driver.start_paused(&guest.instance)?;
         let directory = self.root.join(owner.workload.to_string());
         self.record_pid(&directory)?;
@@ -211,35 +237,37 @@ impl Trial {
                     self.sample_disk()?;
                     last_sample = Instant::now();
                 }
-                let outcome = apple.observe_macos_install(&run, &owner.token)?;
+                let outcome = install_outcome(&apple, &run, &owner.token)?;
                 if wall_start.elapsed() >= INSTALL_LIMIT {
                     return Err("macOS install exceeded 90 minutes".into());
                 }
                 match outcome {
                     None => Ok(None),
-                    Some(outcome) => match outcome.state {
-                        VmState::Installing => {
-                            if !installing {
-                                println!("Driver install outcome: Installing");
-                                installing = true;
+                    Some(outcome) => {
+                        match outcome.state {
+                            VmState::Installing => {
+                                if !installing {
+                                    println!("Driver install outcome: Installing (live helper confirmed)");
+                                    installing = true;
+                                }
+                                Ok(None)
                             }
-                            Ok(None)
+                            VmState::Installed => {
+                                println!("Driver install outcome: Installed");
+                                self.sample_disk()?;
+                                Ok(Some(start))
+                            }
+                            VmState::InstallCancelled => {
+                                Err("driver install outcome: InstallCancelled".into())
+                            }
+                            VmState::InstallFailed => Err(format!(
+                                "driver install outcome: InstallFailed ({:?})",
+                                outcome.reason
+                            )
+                            .into()),
+                            state => Err(format!("unexpected install outcome {state:?}").into()),
                         }
-                        VmState::Installed => {
-                            println!("Driver install outcome: Installed");
-                            self.sample_disk()?;
-                            Ok(Some(start))
-                        }
-                        VmState::InstallCancelled => {
-                            Err("driver install outcome: InstallCancelled".into())
-                        }
-                        VmState::InstallFailed => Err(format!(
-                            "driver install outcome: InstallFailed ({:?})",
-                            outcome.reason
-                        )
-                        .into()),
-                        state => Err(format!("unexpected install outcome {state:?}").into()),
-                    },
+                    }
                 }
             })
         })();
@@ -253,7 +281,7 @@ impl Trial {
                 }
                 println!(
                     "Install outcome after stop: {:?}",
-                    apple.observe_macos_install(&run, &owner.token)?
+                    install_outcome(&apple, &run, &owner.token)?
                 );
                 driver.destroy(&run.instance)?;
                 println!("Inventory after aborted install: {}", driver.list()?.len());
@@ -353,11 +381,13 @@ impl Trial {
             .and_then(|line| line.split_whitespace().nth(3))
             .ok_or("cannot read free disk space")?
             .parse()?;
-        let restore_copy = if self.external_root()?.is_some() {
-            let restore = fs::read_to_string(self.work.join("restore-path"))?;
-            fs::metadata(restore.trim())?.len().div_ceil(1024)
-        } else {
-            0
+        let restore_copy = match &spec.boot {
+            Boot::MacOsRestore { restore }
+                if restore.staging_policy == MacOsRestoreStaging::CopyFallback =>
+            {
+                fs::metadata(&restore.path)?.len().div_ceil(1024)
+            }
+            _ => 0,
         };
         if !disk.status.success() || available < (25_u64 << 20) + 2 * (64 << 10) + restore_copy {
             return Err("slot check does not fit the free-space floor".into());

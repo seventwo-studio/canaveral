@@ -240,6 +240,25 @@ test('macOS split budget reserves the internal IPSW copy and the external floor'
   assert.match(plan('94202066', '147849215').stderr, /split disk budget/);
 });
 
+test('macOS slot provisioning keeps the full supplied root inventory', (t) => {
+  const root = mkdtempSync('/tmp/cnv-slot-roots-test.');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'roots.json');
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  const run = join(root, 'run');
+  const inventory = text => {
+    writeFileSync(file, text, { mode: 0o600 });
+    return spawnSync(apple, ['macos-slot-roots', file, run], { encoding: 'utf8' });
+  };
+  const merged = inventory(JSON.stringify({ roots: ['/other pool', '/older', run] }));
+  assert.equal(merged.status, 0, merged.stderr);
+  assert.deepEqual(JSON.parse(merged.stdout).roots, ['/older', '/other pool', run].sort());
+  assert.deepEqual(JSON.parse(inventory('{"roots":[]}').stdout), { roots: [run] });
+  assert.equal(inventory('{"roots":["relative"]}').status, 5);
+  assert.equal(inventory('{"roots":["/valid",null]}').status, 5);
+  assert.equal(inventory('{"roots":[]} {"roots":[]}').status, 5);
+});
+
 test('macOS host budget reserves each guest and enforces the load bound', () => {
   const host = fileURLToPath(new URL('./apple-host', import.meta.url));
   const budget = (free, load, guests) => spawnSync(host, [
