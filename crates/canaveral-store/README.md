@@ -332,8 +332,9 @@ checkpoint’s required signer set and calls
 The store verifies the signer identities and bytes against exact evidence,
 then replicates the archive before finalization. Reads of
 `committed_trust_evidence` return the archived signatures with the evidence.
-The daemon should serve these signatures from current replicas when an
-anchor’s signing voters have left. In a first sole-voter expansion, the
+The daemon’s membership Archive action collects signatures and submits
+the archive. Current replicas serve archived signatures from committed
+evidence after an anchor’s signing voters have left. In a first sole-voter expansion, the
 sole voter signs all missing stable edges and the joint checkpoint. Resume
 the final step at the joint revision after archiving each blocker.
 
@@ -350,7 +351,9 @@ operation names the activating revision and checks that the target
 transport serves the new key. Inactive keys report `LeafKeyInactive`. If a
 replica will not return to apply the overlap, withdraw the staged update,
 resolve that member through the membership policy, and prepare the key
-change again. The daemon submits `RetireLeafPin` after the overlap
+change again. Provision each first leaf pin at bootstrap or learner admission.
+An existing unpinned member cannot gain its first pin through an endpoint
+update. The daemon submits `RetireLeafPin` after the overlap
 requirements hold. The store applies the update as control metadata without changing
 Openraft's immutable member data. `leader_barrier()` returns the quorum
 boundary, producing leader and optional committed HTTP address. A local
@@ -389,8 +392,10 @@ Beyond the retained chain, an operator needs to enrol from a separately
 authenticated pin. The store does not sign
 or distribute attestations. It retains the latest 16 membership evidence
 records and the oldest record’s immediate predecessor material across
-compaction and snapshot install. This preserves a bounded snapshot header
-alongside the latest 128 receipts. Missing or conflicting
+compaction and snapshot install. The window advances even if the oldest
+checkpoint has no archived signatures. The bounded snapshot header also
+retains the latest 128 receipts. A member whose anchor falls outside the
+retained chain needs a separately authenticated pin. Missing or conflicting
 positions return `EvidenceUnavailable`.
 
 `view().progress` and `health().peer_progress` expose diagnostic matched and
@@ -537,7 +542,9 @@ and macOS. The memory schedule counts only noise-driven faults and also
 restarts seeded nodes. Two seeds in the required TLS suite kill a voter
 at a parked append boundary and verify the receipt after recovery.
 Windows is outside the Foundation
-platform set and lacks the Unix process fixtures. Hosted tests cover SIGKILL
+platform set and lacks the Unix process fixtures. The enrolled TLS tests
+cover key overlap and retirement on live channels. Restart during rotation
+with real enrolled TLS remains an acceptance gap. Hosted tests cover SIGKILL
 and simulated loss of an apply checkpoint. Physical power cuts, hardware
 fsync verification and stable disk-throughput measurements require a
 controlled machine.

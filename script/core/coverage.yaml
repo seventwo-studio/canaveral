@@ -765,6 +765,31 @@ coverage:
         tests:
           - canaveral_store::replication::tests::single_voter_command_requires_the_exact_effective_stable_revision
   - capabilities:
+      - feature:first-leaf-pin-refused
+      - feature:tls-alternate-pin-overlap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::first_leaf_pin_cannot_disable_a_running_tls_voter
+          - canaveral_store::replication::tests::tls_processes::enrolled_tls_accepts_only_the_primary_and_unretired_alternate_keys
+  - capabilities:
+      - feature:remote-leaf-active-key-and-online-overlap-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::online_learner_must_apply_overlap_before_rotation
+          - canaveral_store::replication::tests::retiring_a_remote_pin_requires_the_new_key_to_be_served
+  - capabilities:
+      - feature:snapshot-leader-intent-and-archive-authenticity
+      - feature:raw-classified-leader-command-refusal
+      - feature:obsolete-replication-frame-magic-refused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::invalid_pending_intent_and_archived_signature_refuse_snapshot_preflight
+          - canaveral_store::replication::tests::bare_classified_command_is_refused_by_apply_on_every_replica
+          - canaveral_store::replication::wire::frame_parser_refuses_predecessor_magic_with_valid_header
+  - capabilities:
       - feature:deposed-leader-command-receipt-refused
     checks:
       - job: core/foundation

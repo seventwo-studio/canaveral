@@ -1083,3 +1083,24 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
     assert!(store.health().await.unwrap().raft_running);
     store.shutdown().await.unwrap();
 }
+
+#[cfg(test)]
+pub(crate) fn rewrite_test_header(
+    image: &mut SnapshotFile,
+    marker: crate::StoreMarker,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> File {
+    let limits = crate::SnapshotLimits::default();
+    let (header, bytes) = envelope(image, marker, limits).unwrap();
+    let mut modified = serde_json::to_value(&header).unwrap();
+    edit(&mut modified);
+    let mut out = tempfile::tempfile().unwrap();
+    out.write_all(MAGIC).unwrap();
+    write_frame(&mut out, &[&encode(&modified).unwrap()]).unwrap();
+    visit(&header, image, bytes, limits.frame_bytes, |row| {
+        write_frame(&mut out, &[&encode(&row).unwrap()])
+    })
+    .unwrap();
+    finish(&mut out, || Ok(())).unwrap();
+    out
+}

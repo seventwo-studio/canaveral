@@ -325,6 +325,8 @@ pub(crate) struct Replication {
     #[cfg(test)]
     pause_leader_confirmation: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
+    test_progress: StateLock<Option<crate::raft::LogId>>,
+    #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
 }
 
@@ -386,6 +388,8 @@ impl Replication {
             pause_membership_submission: StateLock::default(),
             #[cfg(test)]
             pause_leader_confirmation: StateLock::default(),
+            #[cfg(test)]
+            test_progress: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
         }))
@@ -1079,6 +1083,10 @@ impl Replication {
             }
             Request::Progress => {
                 self.authorize(from).await?;
+                #[cfg(test)]
+                if let Some(position) = *self.test_progress.lock().unwrap() {
+                    return Ok(Response::Progress(Some(position)));
+                }
                 self.database
                     .run(|handle| crate::raft::last_applied(&handle.connection))
                     .await

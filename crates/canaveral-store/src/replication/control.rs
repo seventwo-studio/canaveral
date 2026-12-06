@@ -556,7 +556,10 @@ pub(super) fn check_pin_change(
     let pins = leaf_pins(membership, state);
     let valid = match pin {
         Some(pin) => {
-            valid_pin(pin)
+            // Installing a first pin on a live member has no enrolled
+            // key to overlap. Bootstrap and learner admission set it.
+            (adding || pins.contains_key(&subject.node_id))
+                && valid_pin(pin)
                 && !state.retiring_leaf_pins.contains_key(&subject.node_id)
                 && !state
                     .retiring_leaf_pins
