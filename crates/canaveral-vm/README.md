@@ -117,6 +117,7 @@ for wire examples.
 | `configure` | `run`, `spec`, `supervised` | `ack` |
 | `arm` | `run`, `instant`, `epoch` | `ack` |
 | `start`, `pause`, `resume` | `run` | `ack` |
+| `install` (v2, macOS guest) | `run` | `ack` once scheduled |
 | `observe` | `run` | `observed` carrying `Observation` |
 | `stop` | `run` | `stopped` with generation and `StopOutcome` |
 
@@ -168,6 +169,35 @@ and base digest. Guest writes change the overlay contents. The same UID
 or root could swap a pathname to a different file for the framework's URL
 open and swap it back before the next check. That race is inside the
 trusted UID boundary.
+
+## macOS guests
+
+Use `Boot::MacOsRestore` with a read-only local IPSW and its SHA-256, plus a
+read-only, digest-pinned blank raw disk as `BootDisk`. The helper checks the
+restore image against the Apple silicon host and requested CPU and memory.
+Give the writable instance storage room for the disk and IPSW if cloning is
+unavailable. The macOS shape uses `Network::None` and can expose a raw vsock
+channel. Use a guest-side listener for channel tests.
+
+Prepare with the supervisor token, call `start_paused`, arm the generation,
+then call `AppleDriver::install_macos` for its `RunRef`. While `Installing`,
+renew the deadline as needed. After it returns to `Paused`, `resume` boots
+the installed guest. Replays use the same install operation, and a later
+generation can retry an interrupted install after stop has been proven. The
+disk, auxiliary storage, hardware model copy and machine identifier belong
+to the instance. Restart after a proved stop uses the installed disk and
+the same machine identifier.
+
+Use one dedicated host service account across all Canaveral workload pools.
+The helper reserves two macOS slots across its instance roots and retains a
+slot until framework stop is proved. Apple's framework can also refuse
+admission when other software occupies the host limit. Keep the service
+account's slot journal and instance state intact while resolving uncertainty.
+Use licensed Apple-branded hardware, permitted restore media, an entitled
+helper, and a use permitted by the licence for that release. Check the
+virtualization and service-use terms before offering guest access to others.
+[Apple Virtualization installation guide](https://developer.apple.com/documentation/virtualization/installing-macos-on-a-virtual-machine)
+and [macOS Tahoe licence §§2B(iii), 3](https://www.apple.com/legal/sla/docs/macOSTahoe.pdf#page=2).
 
 ## Supervised instance ownership
 

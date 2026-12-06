@@ -31,8 +31,9 @@ final class ProtocolTests: XCTestCase {
             requestKinds.append(frame.message.kind)
             XCTAssertEqual(try json(JSONSerialization.jsonObject(with: JSONEncoder().encode(frame))), try json(request))
         }
-        XCTAssertEqual(Set(requestKinds), Set(Request.Kind.allCases))
-        XCTAssertEqual(requestKinds.count, Request.Kind.allCases.count)
+        let expected = Request.Kind.allCases.filter { version >= 2 || $0 != .install }
+        XCTAssertEqual(Set(requestKinds), Set(expected))
+        XCTAssertEqual(requestKinds.count, expected.count)
 
         let replies = try XCTUnwrap(cases["replies"])
         var replyKinds = [Reply.Message.Kind]()
@@ -256,3 +257,122 @@ extension ProtocolTests {
         XCTAssertNotEqual(rotated.ticket, ticket)
     }
 }
+
+extension ProtocolTests {
+    private func macSpec() throws -> [String: Any] {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let url = root.appendingPathComponent("crates/canaveral-vm/tests/macos-restore-spec.json")
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    }
+
+    @MainActor func testMacOSRestoreWireAndGenerationBoundInstall() async throws {
+        let spec = try macSpec()
+        let decoded = try JSONDecoder().decode(Spec.self, from: json(spec))
+        XCTAssertEqual(decoded.macOSRestore?.sha256, Array(repeating: 42, count: 32))
+        XCTAssertEqual(try json(JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded))), try json(spec))
+        let requests = try XCTUnwrap(fixture(version: 2)["requests"])
+        var config = requests[2]
+        var configMessage = try XCTUnwrap(config["message"] as? [String: Any])
+        var configBody = try XCTUnwrap(configMessage["body"] as? [String: Any])
+        configBody["spec"] = spec
+        configMessage["body"] = configBody
+        config["message"] = configMessage
+        let request = try JSONDecoder().decode(Request.self, from: json(config))
+        let run = try XCTUnwrap(request.message.body?.run)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = Service(
+            rendezvous: Rendezvous(generation: run.generation, ticket: UUID(), boot: UUID(), grace_nanos: 0, fifos: []),
+            macSlots: MacGuestSlots(directory: root.appendingPathComponent("slots")),
+            directory: root, makeMacGuest: { _, _, _ in ProtocolGuest() }
+        )
+        func exchange(_ frame: [String: Any], _ expected: Reply.Message.Body) async throws {
+            let bytes = try await service.handle(json(frame))
+            let actual = try JSONDecoder().decode(Reply.self, from: bytes)
+            XCTAssertEqual(try json(JSONSerialization.jsonObject(with: bytes)),
+                           try json(JSONSerialization.jsonObject(with: Reply.frame(id: actual.id, expected))))
+        }
+        try await exchange(requests[0], .hello(.init(version: 2)))
+        try await exchange(config, .ack)
+        let install = try XCTUnwrap(requests.last)
+        try await exchange(install, .error(["Refused": "deadline_required"]))
+        var unowned = install
+        unowned.removeValue(forKey: "owner")
+        try await exchange(unowned, .error(["Refused": "supervisor_token_required"]))
+        var stale = install
+        var message = try XCTUnwrap(stale["message"] as? [String: Any])
+        var body = try XCTUnwrap(message["body"] as? [String: Any])
+        var reference = try XCTUnwrap(body["run"] as? [String: Any])
+        reference["generation"] = UUID().uuidString
+        body["run"] = reference
+        message["body"] = body
+        stale["message"] = message
+        try await exchange(stale, .error(["Refused": "stale_run"]))
+        try await exchange(requests[7], .stopped(.init(generation: run.generation.uuidString.lowercased(), outcome: "stopped")))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("framework-stopped.json").path))
+    }
+
+    @MainActor func testMacOSSlotsCountAcrossInstallationsAndRejectStaleRelease() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let slots = MacGuestSlots(directory: root)
+        func reference() -> Reference {
+            Reference(instance: .init(id: UUID(), installation: UUID(), ownership: UUID()), generation: UUID())
+        }
+        let warmup = reference()
+        try slots.reserve(warmup)
+        try slots.releaseStopped(warmup)
+        let refs = [reference(), reference(), reference()]
+        let admitted = await withTaskGroup(of: (Reference, String?).self) { group in
+            for run in refs {
+                group.addTask {
+                    do { try slots.reserve(run); return (run, nil) }
+                    catch { return (run, (error as? ConfigurationError)?.rawValue ?? "unexpected") }
+                }
+            }
+            var admitted: [(Reference, String?)] = []
+            while let result = await group.next() { admitted.append(result) }
+            return admitted
+        }
+        XCTAssertEqual(admitted.compactMap { $0.1 }, ["mac_os_guest_limit_reached"])
+        let live = try XCTUnwrap(admitted.first { $0.1 == nil }?.0)
+        let refused = try XCTUnwrap(admitted.first { $0.1 != nil }?.0)
+        let reopened = MacGuestSlots(directory: root)
+        try reopened.releaseStopped(Reference(instance: live.instance, generation: UUID()))
+        XCTAssertThrowsError(try reopened.reserve(refused)) { XCTAssertEqual($0 as? ConfigurationError, .guestLimit) }
+        try reopened.releaseStopped(live)
+        try reopened.reserve(refused)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("slots.json"))
+        XCTAssertThrowsError(try reopened.reserve(reference())) { XCTAssertEqual($0 as? PolicyError, .unproven) }
+    }
+}
+
+#if arch(arm64)
+extension ProtocolTests {
+    func testInstalledMacReceiptBindsInstanceAndAuxiliaryFile() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let auxiliary = root.appendingPathComponent("auxiliary")
+        try Data([1]).write(to: auxiliary)
+        XCTAssertEqual(chmod(auxiliary.path, 0o600), 0)
+        var info = stat()
+        XCTAssertEqual(lstat(auxiliary.path, &info), 0)
+        let instance = Reference.Instance(id: UUID(), installation: UUID(), ownership: UUID())
+        let other = Reference.Instance(id: UUID(), installation: instance.installation, ownership: UUID())
+        let run = Reference(instance: instance, generation: UUID())
+        let receipt = MacInstallReceipt(run: run, auxiliaryDevice: info.st_dev, auxiliaryInode: info.st_ino)
+        let reopened = try JSONDecoder().decode(MacInstallReceipt.self, from: JSONEncoder().encode(receipt))
+        XCTAssertEqual(reopened.run, run)
+        XCTAssertTrue(reopened.matches(auxiliary, owner: instance))
+        XCTAssertFalse(reopened.matches(auxiliary, owner: other))
+        let replacement = root.appendingPathComponent("replacement")
+        try Data([1]).write(to: replacement)
+        XCTAssertEqual(chmod(replacement.path, 0o600), 0)
+        XCTAssertEqual(rename(replacement.path, auxiliary.path), 0)
+        XCTAssertFalse(reopened.matches(auxiliary, owner: instance))
+    }
+}
+#endif

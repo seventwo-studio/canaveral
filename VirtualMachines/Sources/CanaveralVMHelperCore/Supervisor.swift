@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 public enum GuestState: String, Sendable {
-    case configured, running, paused, stopping, stopped, unknown
+    case configured, installing, running, paused, stopping, stopped, unknown
 }
 
 public enum PolicyError: String, Error {
@@ -11,6 +11,9 @@ public enum PolicyError: String, Error {
     case unarmed = "deadline_required"
     case transition = "instance_stop_is_in_progress"
     case unproven = "cannot_verify_workload_stop"
+    case installRequired = "mac_os_install_required"
+    case installFailed = "mac_os_install_failed"
+    case guestLimit = "mac_os_guest_limit_reached"
 }
 
 @MainActor public protocol Guest: AnyObject {
@@ -20,10 +23,16 @@ public enum PolicyError: String, Error {
     func resume() async throws
     func stop() async throws
     func disconnectRelay()
+    var requiresInstallation: Bool { get }
+    func install() async throws
+    func cancelInstallation()
 }
 
 public extension Guest {
     func disconnectRelay() {}
+    var requiresInstallation: Bool { false }
+    func install() async throws { throw PolicyError.installRequired }
+    func cancelInstallation() {}
 }
 
 public func continuousNanoseconds() -> UInt64 {
@@ -44,6 +53,8 @@ public func continuousNanoseconds() -> UInt64 {
     private var fenced = false
     private var transition = false
     private var stopTask: Task<Bool, Never>?
+    private var installing = false
+    private var installFailure: PolicyError?
 
     public init(guest: any Guest, supervised: Bool, now: @escaping @Sendable () -> UInt64 = continuousNanoseconds) {
         self.guest = guest
@@ -51,7 +62,7 @@ public func continuousNanoseconds() -> UInt64 {
         self.now = now
     }
 
-    public var state: GuestState { guest.state }
+    public var state: GuestState { installing ? .installing : guest.state }
     private var expired: Bool { deadline.map { now() >= $0 } ?? false }
 
     public func arm(instant: UInt64, epoch proposed: UInt64) throws {
@@ -71,6 +82,8 @@ public func continuousNanoseconds() -> UInt64 {
         if fenced || sleeping || disconnected || expired { throw PolicyError.expired }
         if supervised && deadline == nil { throw PolicyError.unarmed }
         if transition { throw PolicyError.transition }
+        if let installFailure { throw installFailure }
+        if guest.requiresInstallation { throw PolicyError.installRequired }
         transition = true
         do {
             switch guest.state {
@@ -87,6 +100,23 @@ public func continuousNanoseconds() -> UInt64 {
         if fenced || expired {
             _ = await forceStop()
             throw PolicyError.expired
+        }
+    }
+
+    public func install() throws {
+        if fenced || sleeping || disconnected || expired { throw PolicyError.expired }
+        if !supervised || deadline == nil { throw PolicyError.unarmed }
+        if installing { return }
+        if let installFailure { throw installFailure }
+        guard guest.requiresInstallation else { return }
+        guard !transition, guest.state == .configured else { throw PolicyError.transition }
+        transition = true
+        installing = true
+        Task {
+            defer { installing = false; transition = false }
+            guard !fenced, !expired else { return }
+            do { try await guest.install() }
+            catch { installFailure = (error as? PolicyError) ?? .installFailed }
         }
     }
 
@@ -156,6 +186,10 @@ public func continuousNanoseconds() -> UInt64 {
     /// The caller can treat true as positive proof of halted vCPUs.
     public func forceStop() async -> Bool {
         fenced = true
+        if installing {
+            guest.cancelInstallation()
+            return false
+        }
         if stopConfirmed { return true }
         if let stopTask { return await stopTask.value }
         if transition { return false }

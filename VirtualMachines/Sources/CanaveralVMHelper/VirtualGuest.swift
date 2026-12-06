@@ -8,6 +8,11 @@ enum ConfigurationError: String, Error {
     case unsupportedBoot = "unsupported_boot"
     case invalidSpec = "unsupported_or_invalid_vm_spec"
     case invalidBase = "base_image_verification_failed"
+    case restoreRequired = "mac_os_restore_required"
+    case restoreUnverified = "mac_os_restore_unverified"
+    case restoreUnsupported = "mac_os_restore_unsupported"
+    case wrongOS = "wrong_guest_os"
+    case guestLimit = "mac_os_guest_limit_reached"
 }
 
 struct Spec: Codable, Sendable {
@@ -25,9 +30,13 @@ struct Spec: Codable, Sendable {
             try fields.encode(command_line, forKey: .command_line)
         }
     }
+    struct RestoreBoot: Codable, Sendable {
+        struct Image: Codable, Sendable { let path: String; let sha256: [UInt8] }
+        let restore: Image
+    }
     enum Boot: Codable, Sendable {
-        case kernel(Kernel), efi, macOS, unknown
-        private enum Tag: String, CodingKey { case Kernel }
+        case kernel(Kernel), efi, macOS, macOSRestore(RestoreBoot), unknown
+        private enum Tag: String, CodingKey { case Kernel, MacOsRestore }
         init(from decoder: Decoder) throws {
             if let value = try? decoder.singleValueContainer().decode(String.self) {
                 switch value {
@@ -37,7 +46,11 @@ struct Spec: Codable, Sendable {
                 }
             } else {
                 let fields = try decoder.container(keyedBy: Tag.self)
-                self = try fields.decodeIfPresent(Kernel.self, forKey: .Kernel).map(Self.kernel) ?? .unknown
+                if let restore = try fields.decodeIfPresent(RestoreBoot.self, forKey: .MacOsRestore) {
+                    self = .macOSRestore(restore)
+                } else {
+                    self = try fields.decodeIfPresent(Kernel.self, forKey: .Kernel).map(Self.kernel) ?? .unknown
+                }
             }
         }
         func encode(to encoder: Encoder) throws {
@@ -45,6 +58,9 @@ struct Spec: Codable, Sendable {
             case .kernel(let boot):
                 var fields = encoder.container(keyedBy: Tag.self)
                 try fields.encode(boot, forKey: .Kernel)
+            case .macOSRestore(let boot):
+                var fields = encoder.container(keyedBy: Tag.self)
+                try fields.encode(boot, forKey: .MacOsRestore)
             case .efi, .macOS, .unknown:
                 var value = encoder.singleValueContainer()
                 switch self {
@@ -91,6 +107,12 @@ struct Spec: Codable, Sendable {
     let network: Network
     let serial_log: Bool
     let agent_channel: Bool
+    let additional_devices: [String]?
+
+    var macOSRestore: RestoreBoot.Image? {
+        if case .macOSRestore(let boot) = boot { return boot.restore }
+        return nil
+    }
 }
 
 private func checkedFile(_ handle: FileHandle, readOnly: Bool) throws -> stat {
@@ -176,8 +198,13 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     private let diskPath: URL
     private var started = false
     private var agent: AgentRelay?
+    #if arch(arm64)
+    private let macMedia: MacGuestMaterial?
+    private var installer: VZMacOSInstaller?
+    private var installed: Bool
+    #endif
 
-    init(spec: Spec, directory: URL, preparedDisk: FileHandle) throws {
+    init(spec: Spec, directory: URL, preparedDisk: FileHandle, macMedia: MacGuestMaterial? = nil) throws {
         #if arch(arm64)
         let nativeArchitecture = "aarch64"
         #else
@@ -190,6 +217,10 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         config.cpuCount = spec.vcpus
         config.memorySize = spec.memory_mib * 1_048_576
         config.platform = VZGenericPlatformConfiguration()
+        #if arch(arm64)
+        self.macMedia = macMedia
+        installed = macMedia?.image == nil
+        #endif
         switch spec.boot {
         case .kernel(let boot):
             guard boot.kernel.hasPrefix("/"), boot.initrd?.hasPrefix("/") ?? true else {
@@ -211,6 +242,17 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
             let display = VZVirtioGraphicsDeviceConfiguration()
             display.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
             config.graphicsDevices = [display]
+        case .macOSRestore:
+            #if arch(arm64)
+            guard let macMedia else { throw ConfigurationError.restoreRequired }
+            config.platform = macMedia.platform
+            config.bootLoader = VZMacOSBootLoader()
+            let graphics = VZMacGraphicsDeviceConfiguration()
+            graphics.displays = [VZMacGraphicsDisplayConfiguration(widthInPixels: 1024, heightInPixels: 768, pixelsPerInch: 110)]
+            config.graphicsDevices = [graphics]
+            #else
+            throw ConfigurationError.wrongOS
+            #endif
         case .macOS, .unknown:
             throw ConfigurationError.unsupportedBoot
         }
@@ -265,7 +307,10 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     func start() async throws {
         try Self.verifyDisk(path: diskPath, against: disk)
         started = true
-        try await vm.start()
+        do { try await vm.start() }
+        catch let error as VZError where error.code == .virtualMachineLimitExceeded {
+            throw PolicyError.guestLimit
+        }
         agent?.resume()
     }
     func pause() async throws { try await vm.pause() }
@@ -277,5 +322,45 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     func stop() async throws {
         agent?.suspend()
         if vm.state != .stopped { try await vm.stop() }
+    }
+
+    var requiresInstallation: Bool {
+        #if arch(arm64)
+        !installed
+        #else
+        false
+        #endif
+    }
+
+    func install() async throws {
+        #if arch(arm64)
+        guard let macMedia, let image = macMedia.image, !installed else { return }
+        try Self.verifyDisk(path: diskPath, against: disk)
+        let installer = VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: image)
+        self.installer = installer
+        defer { self.installer = nil }
+        do {
+            // Start the installer synchronously on the VM's queue before
+            // permitting cancellation to interleave on the main actor.
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                installer.install { completion.resume(with: $0) }
+            }
+        }
+        catch let error as VZError where error.code == .virtualMachineLimitExceeded {
+            throw PolicyError.guestLimit
+        }
+        guard vm.state == .stopped else { throw PolicyError.unproven }
+        try disk.synchronize()
+        try macMedia.finishInstallation()
+        installed = true
+        #else
+        throw ConfigurationError.wrongOS
+        #endif
+    }
+
+    func cancelInstallation() {
+        #if arch(arm64)
+        if let progress = installer?.progress, !progress.isCancelled { progress.cancel() }
+        #endif
     }
 }

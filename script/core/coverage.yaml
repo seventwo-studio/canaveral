@@ -806,6 +806,55 @@ coverage:
           - CanaveralVMHelperTests::SupervisorTests.testGracePausesBeforeAttachAndNeverResumesAutomatically
           - CanaveralVMHelperTests::SupervisorTests.testUnknownGuestStateDoesNotProveStop
   - capabilities:
+      - apple-message:Request.Install
+      - error:VmErrorCode.MacOsRestoreRequired
+      - error:VmErrorCode.MacOsRestoreUnverified
+      - error:VmErrorCode.MacOsRestoreUnsupported
+      - error:VmErrorCode.WrongGuestOs
+      - feature:vm-apple-macos-pinned-restore
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::apple_protocol_v2_frames
+          - contract::macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing
+          - apple_driver::prepare_refuses_unsupported_boot_specs_and_conflicting_owners
+          - apple_driver::macos_prepare_checks_shape_digest_and_host_before_writing
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testMacOSRestoreWireAndGenerationBoundInstall
+  - capabilities:
+      - state:VmState.Installing
+      - apple-state:installing
+      - apple-refusal:installRequired
+      - apple-refusal:installFailed
+      - error:VmErrorCode.MacOsInstallRequired
+      - error:VmErrorCode.MacOsInstallFailed
+      - feature:vm-apple-macos-install-fencing
+    checks:
+      - job: core/vm-driver
+        tests:
+          - contract::complete_wire_vocabulary_roundtrips
+          - apple_driver::macos_install_is_armed_and_missing_state_never_releases_the_instance
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::SupervisorTests.testInterruptedInstallRetainsWriterUntilCallback
+          - CanaveralVMHelperTests::SupervisorTests.testSuccessfulInstallReplaysBeforeExplicitBoot
+          - canaveral_vm::apple::native::tests::macos_needs_generation_proof_even_after_a_boot_change
+  - capabilities:
+      - error:VmErrorCode.MacOsGuestLimitReached
+      - apple-refusal:guestLimit
+      - feature:vm-apple-macos-host-slot-limit
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testMacOSSlotsCountAcrossInstallationsAndRejectStaleRelease
+  - capabilities:
+      - feature:vm-apple-macos-owned-install-storage
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testInstalledMacReceiptBindsInstanceAndAuxiliaryFile
+  - capabilities:
       - apple-refusal:staleEpoch
       - apple-refusal:expired
       - apple-refusal:unarmed
@@ -1335,6 +1384,8 @@ unhosted:
     reason: Requires native firmware, networking and delegated cgroup trials on approved hosts
   - capability: vm-apple-native-boot-and-guest-relay
     reason: Requires an authorized physical Mac, an entitled helper, and pinned Linux boot inputs
+  - capability: vm-apple-native-macos-restore-and-fencing
+    reason: Requires an authorized physical Apple silicon Mac, an entitled helper, and operator-supplied licensed macOS restore media
   - capability: vm-apple-native-fencing-sleep-and-failover
     reason: Requires physical host sleep, Virtualization XPC lifetime measurements, and guest and disk progress evidence from the Apple trial
   - capability: supervisor-native-suspend-and-physical-stop

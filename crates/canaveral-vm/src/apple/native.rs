@@ -100,6 +100,41 @@ impl NativeBackend {
 }
 
 impl Backend for NativeBackend {
+    fn validate_macos_restore(&self, spec: &VmSpec) -> Result<()> {
+        let refuse = |code| DriverError::Refused(code);
+        let mut child = Command::new(&self.helper)
+            .arg("--macos-preflight")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| refuse(ErrorCode::MacOsRestoreUnsupported))?;
+        let validation = (|| {
+            serde_json::to_writer(child.stdin.take().ok_or_else(unknown)?, spec)
+                .map_err(|_| refuse(ErrorCode::MacOsRestoreUnsupported))?;
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                if let Some(status) = child.try_wait().map_err(|_| unknown())? {
+                    return match status.code() {
+                        Some(0) => Ok(()),
+                        Some(3) => Err(refuse(ErrorCode::WrongGuestOs)),
+                        Some(4) => Err(refuse(ErrorCode::MacOsRestoreUnverified)),
+                        _ => Err(refuse(ErrorCode::MacOsRestoreUnsupported)),
+                    };
+                }
+                if Instant::now() >= deadline {
+                    return Err(refuse(ErrorCode::MacOsRestoreUnsupported));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        })();
+        if validation.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        validation
+    }
     fn probe(&self) -> Result<Probe> {
         let mut supported: libc::c_int = 0;
         let mut size = std::mem::size_of_val(&supported);
@@ -312,6 +347,9 @@ impl Backend for NativeBackend {
     fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
         if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
             return Ok(true);
+        }
+        if load_owner(directory)?.is_some_and(|owner| owner.spec.boot.is_macos()) {
+            return Ok(false);
         }
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
             return Ok(false);
@@ -669,6 +707,41 @@ impl NativeBackend {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn macos_needs_generation_proof_even_after_a_boot_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let backend = NativeBackend::new(std::env::current_exe().unwrap()).unwrap();
+        let run = RunRef {
+            instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
+            generation: Uuid::new_v4(),
+        };
+        let owner = Record {
+            supervisor_verifier: Some([1; 32]),
+            instance: run.instance.clone(),
+            spec: serde_json::from_str(include_str!("../../tests/macos-restore-spec.json"))
+                .unwrap(),
+            macos_generation: Some(run.generation),
+        };
+        save(&path.join("owner.json"), &OwnerFile::new(&owner, true)).unwrap();
+        save(
+            &path.join("attach.json"),
+            &Rendezvous {
+                generation: run.generation,
+                boot: Uuid::new_v4(),
+                ticket: Uuid::new_v4(),
+                grace_nanos: 0,
+                fifos: vec![],
+            },
+        )
+        .unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        save(&path.join("framework-stopped.json"), &Uuid::new_v4()).unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        save(&path.join("framework-stopped.json"), &run.generation).unwrap();
+        assert!(backend.stopped_proof(&run, path).unwrap());
+    }
 
     #[test]
     fn recovered_termination_does_not_signal_a_reused_pid() {

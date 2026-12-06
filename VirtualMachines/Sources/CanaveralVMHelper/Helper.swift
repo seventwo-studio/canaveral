@@ -59,6 +59,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     private var watch: DispatchSourceProcess?
     private var rendezvous: Rendezvous
     private let rendezvousURL: URL
+    private let directory: URL
     lazy var fence = FenceWatch(now: now, notice: { [weak self] in
         Task { @MainActor in self?.tick() }
     }, fallbackNotice: { reason in
@@ -68,22 +69,41 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     private var fifoStarted = false
     private var terminationRequested = false
     private var backgroundStop = false
+    private var configuring = false
+    private var macClaim: Reference?
+    private let macSlots: MacGuestSlots
     private(set) var terminal = false
     private let makeGuest: @MainActor (Spec, URL) async throws -> any Guest
+    private let makeMacGuest: @MainActor (Spec, URL, Reference) async throws -> any Guest
     private let now: @Sendable () -> UInt64
 
     init(rendezvous: Rendezvous, rendezvousURL: URL = URL(fileURLWithPath: "attach.json"),
          now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
-         makeGuest: @escaping @MainActor (Spec, URL) async throws -> any Guest = Service.virtualGuest) {
+         macSlots: MacGuestSlots = .host(),
+         directory: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
+         makeGuest: @escaping @MainActor (Spec, URL) async throws -> any Guest = Service.virtualGuest,
+         makeMacGuest: @escaping @MainActor (Spec, URL, Reference) async throws -> any Guest = Service.virtualMacGuest) {
         self.rendezvous = rendezvous
         self.rendezvousURL = rendezvousURL
         self.now = now
         self.makeGuest = makeGuest
+        self.macSlots = macSlots
+        self.directory = directory
+        self.makeMacGuest = makeMacGuest
     }
 
     static func virtualGuest(_ spec: Spec, _ directory: URL) async throws -> any Guest {
         let disk = try await Task.detached { try diskHandle(spec.disk, directory: directory) }.value
         return try VirtualGuest(spec: spec, directory: directory, preparedDisk: disk)
+    }
+
+    static func virtualMacGuest(_ spec: Spec, _ directory: URL, _ run: Reference) async throws -> any Guest {
+        #if arch(arm64)
+        let media = try await MacGuestMaterial.prepare(spec, in: directory, run: run)
+        return try VirtualGuest(spec: spec, directory: directory, preparedDisk: media.disk, macMedia: media)
+        #else
+        throw ConfigurationError.wrongOS
+        #endif
     }
 
     func watchParent(_ pid: Int32) -> Bool {
@@ -111,7 +131,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             if let error = ownerRefusal(supervisorVerifier, token: request.owner) {
                 return try failureReply(error)
             }
-            guard parentLost, !terminationRequested, let end = detachUntil, now() < end,
+            guard parentLost, !terminal, !terminationRequested, let end = detachUntil, now() < end,
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid, watchParent(pid),
                   rendezvous.rotateTicket(body?.ticket)
@@ -138,12 +158,12 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             return try Reply.frame(id: request.id, .hello(.init(version: version)))
         }
         guard let negotiated, body != nil else { return try Reply.frame(id: request.id, .unknown) }
-        guard !parentLost, !terminationRequested else { return try failureReply("instance_stop_is_in_progress") }
+        guard !terminal, !parentLost, !terminationRequested else { return try failureReply("instance_stop_is_in_progress") }
         guard let run = body?.run else { return try Reply.frame(id: request.id, .unknown) }
         if let reference, reference != run { return try failureReply("stale_run") }
         if request.message.kind == .configure {
             guard run.generation == rendezvous.generation else { return try failureReply("stale_run") }
-            guard supervisor == nil, let spec = body?.spec, let supervised = body?.supervised else {
+            guard supervisor == nil, !configuring, let spec = body?.spec, let supervised = body?.supervised else {
                 return try failureReply("instance_ownership_or_spec_differs")
             }
             let verifier = body?.supervisor_verifier
@@ -154,17 +174,34 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                 return try failureReply(error)
             }
             guard spec.isKnown else { return try Reply.frame(id: request.id, .unknown) }
+            let restore = spec.macOSRestore != nil
+            if restore && (verifier == nil || !supervised) {
+                return try failureReply("supervisor_token_required")
+            }
+            configuring = true
             do {
-                let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                let guest = try await makeGuest(spec, directory)
-                guard !parentLost, !terminationRequested else { return try failureReply("instance_stop_is_in_progress") }
+                let guest: any Guest
+                if restore {
+                    try macSlots.reserve(run)
+                    macClaim = run
+                    guest = try await makeMacGuest(spec, directory, run)
+                } else {
+                    guest = try await makeGuest(spec, directory)
+                }
                 self.reference = run
                 self.supervisorVerifier = verifier
                 self.supervisor = Supervisor(guest: guest, supervised: supervised)
+                configuring = false
+                if parentLost || terminationRequested {
+                    requestTermination()
+                    return try failureReply("instance_stop_is_in_progress")
+                }
             } catch let failure as ConfigurationError {
+                configuring = false
                 if !recordStopped() { requestTermination() }
-                return try failureReply(failure.rawValue, kind: "Failed")
+                return try failureReply(failure.rawValue, kind: failure == .guestLimit ? "Refused" : "Failed")
             } catch {
+                configuring = false
                 if !recordStopped() { requestTermination() }
                 return try failureReply("cannot_stage_instance_disk_or_boot_files", kind: "Failed")
             }
@@ -198,6 +235,10 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             case .start:
                 guard fence.permitsResume else { throw PolicyError.expired }
                 if supervisor.state == .configured { try await supervisor.resume() }
+            case .install:
+                guard macClaim == run else { return try failureReply("wrong_guest_os") }
+                guard fence.permitsResume else { throw PolicyError.expired }
+                try supervisor.install()
             case .resume:
                 guard fence.permitsResume else { throw PolicyError.expired }
                 try await supervisor.resume()
@@ -230,8 +271,13 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
 
     private func recordStopped() -> Bool {
         if terminal { return true }
+        guard !configuring else { return false }
         do {
-            try persistFrameworkStopProof(rendezvous.generation, in: URL(fileURLWithPath: ".", isDirectory: true))
+            if let macClaim {
+                try macSlots.releaseStopped(macClaim)
+                self.macClaim = nil
+            }
+            try persistFrameworkStopProof(rendezvous.generation, in: directory)
             terminal = true
             fenceLog.notice("framework stop proof persisted")
             return true
@@ -248,6 +294,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
 
     func terminate() async {
         requestTermination()
+        guard !configuring else { return }
         fenceLog.notice("framework stop requested")
         if await supervisor?.parentDied() ?? true {
             if recordStopped() { exit(0) }
@@ -305,6 +352,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         if let end = detachUntil, now() >= end { requestTermination() }
         guard terminationRequested || supervisor?.needsFence == true else { return }
         requestTermination()
+        guard !configuring else { return }
         if supervisor?.stopConfirmed ?? true {
             if recordStopped() { exit(0) }
             return
@@ -320,6 +368,20 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
 
 @main struct Helper {
     @MainActor static func main() async {
+        if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--macos-preflight" {
+            do {
+                let data = FileHandle.standardInput.readDataToEndOfFile()
+                let spec = try JSONDecoder().decode(Spec.self, from: data)
+                try await preflightMacGuest(spec)
+                exit(0)
+            } catch let error as ConfigurationError {
+                switch error {
+                case .wrongOS: exit(3)
+                case .restoreUnverified: exit(4)
+                default: exit(5)
+                }
+            } catch { exit(5) }
+        }
         guard CommandLine.arguments.count == 2, let parent = Int32(CommandLine.arguments[1]), parent > 1,
               let bytes = try? Data(contentsOf: URL(fileURLWithPath: "attach.json")),
               let rendezvous = try? JSONDecoder().decode(Rendezvous.self, from: bytes)

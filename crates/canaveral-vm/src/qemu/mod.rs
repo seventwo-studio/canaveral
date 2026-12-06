@@ -1036,6 +1036,9 @@ impl Driver for QemuDriver {
     }
 
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
+        if spec.boot.is_macos() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
         crate::firecracker::reject_legacy_isolated_attachment(spec)?;
         if self.firecracker.is_some() && self.supervisor.is_none() {
             return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));

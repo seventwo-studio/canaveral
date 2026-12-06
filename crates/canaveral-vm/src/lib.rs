@@ -30,6 +30,12 @@ pub struct BootDisk {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MacOsRestoreImage {
+    pub path: PathBuf,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Boot {
     Kernel {
         kernel: PathBuf,
@@ -38,6 +44,15 @@ pub enum Boot {
     },
     Efi,
     MacOs,
+    MacOsRestore {
+        restore: MacOsRestoreImage,
+    },
+}
+
+impl Boot {
+    pub fn is_macos(&self) -> bool {
+        matches!(self, Self::MacOs | Self::MacOsRestore { .. })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -149,6 +164,7 @@ pub enum VmState {
     Stopped,
     Running,
     Paused,
+    Installing,
     Suspended,
     LaunchUnknown,
     ExitedUnverified,
@@ -378,6 +394,13 @@ pub enum ErrorCode {
     KvmRequiresANativeGuestArchitecture,
     LaunchNotConfirmedWithinStartupWindow,
     LaunchPending,
+    MacOsGuestLimitReached,
+    MacOsInstallRequired,
+    MacOsInstallFailed,
+    MacOsRestoreRequired,
+    MacOsRestoreUnverified,
+    MacOsRestoreUnsupported,
+    WrongGuestOs,
     LaunchWasCancelled,
     NoLiveInstanceToArm,
     PowerdownUnconfirmed,

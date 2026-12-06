@@ -2,8 +2,8 @@ import CanaveralVMHelperCore
 import Darwin
 import Foundation
 
-struct Reference: Codable, Equatable {
-    struct Instance: Codable, Equatable {
+struct Reference: Codable, Equatable, Sendable {
+    struct Instance: Codable, Equatable, Sendable {
         let id: UUID
         let installation: UUID
         let ownership: UUID
@@ -26,7 +26,7 @@ struct Request: Codable {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             kind = Kind(rawValue: try fields.decode(String.self, forKey: .kind)) ?? .unknown
             switch kind {
-            case .hello, .attach, .configure, .arm, .start, .pause, .resume, .stop, .observe:
+            case .hello, .attach, .configure, .arm, .start, .install, .pause, .resume, .stop, .observe:
                 body = try fields.decode(Body.self, forKey: .body)
             case .unknown:
                 body = nil
@@ -34,7 +34,7 @@ struct Request: Codable {
         }
     }
     enum Kind: String, Codable, CaseIterable {
-        case hello, attach, configure, arm, start, pause, resume, stop, observe, unknown
+        case hello, attach, configure, arm, start, install, pause, resume, stop, observe, unknown
     }
     struct Body: Codable {
         let versions: [UInt16]?

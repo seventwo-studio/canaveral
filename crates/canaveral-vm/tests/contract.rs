@@ -47,15 +47,15 @@ fn future_wire_values_stay_unknown() {
 
 #[test]
 fn apple_protocol_v1_frames() {
-    verify_apple_protocol(include_str!("apple-protocol-v1.json"));
+    verify_apple_protocol(include_str!("apple-protocol-v1.json"), false);
 }
 
 #[test]
 fn apple_protocol_v2_frames() {
-    verify_apple_protocol(include_str!("apple-protocol-v2.json"));
+    verify_apple_protocol(include_str!("apple-protocol-v2.json"), true);
 }
 
-fn verify_apple_protocol(fixture: &str) {
+fn verify_apple_protocol(fixture: &str, install: bool) {
     use canaveral_vm::apple_protocol::{self, Frame, Message, Reply, Request, MAX_FRAME};
     let cases: Value = serde_json::from_str(fixture).unwrap();
     fn verify<T: Message + Serialize>(
@@ -85,7 +85,8 @@ fn verify_apple_protocol(fixture: &str) {
     }
     macro_rules! verify_variants {
         ($kind:ty, $group:literal, { $($pattern:pat => $tag:literal),+ $(,)? }) => {
-            verify::<$kind>(&cases[$group], &[$($tag),+], |value| match value {
+            let kinds: Vec<_> = [$($tag),+].into_iter().filter(|tag| install || *tag != "install").collect();
+            verify::<$kind>(&cases[$group], &kinds, |value| match value {
                 $($pattern => $tag),+
             })
         }
@@ -94,6 +95,7 @@ fn verify_apple_protocol(fixture: &str) {
             Request::Hello { .. } => "hello",
             Request::Attach { .. } => "attach",
             Request::Configure { .. } => "configure",
+            Request::Install { .. } => "install",
             Request::Arm { .. } => "arm",
             Request::Start { .. } => "start",
             Request::Pause { .. } => "pause",
@@ -144,4 +146,29 @@ fn complete_wire_vocabulary_roundtrips() {
     check::<VmState>(&golden, "vm_states");
     check::<StopOutcome>(&golden, "stop_outcomes");
     check::<ErrorCode>(&golden, "error_codes");
+}
+
+#[test]
+fn macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing() {
+    use canaveral_vm::{firecracker, Boot, DriverError, ErrorCode, VmSpec};
+    let fixture: Value = serde_json::from_str(include_str!("macos-restore-spec.json")).unwrap();
+    let spec: VmSpec = serde_json::from_value(fixture.clone()).unwrap();
+    let Boot::MacOsRestore { restore } = &spec.boot else {
+        panic!("restore boot variant missing")
+    };
+    assert_eq!(restore.path, std::path::Path::new("/fixture/operator.ipsw"));
+    assert_eq!(restore.sha256, [42; 32]);
+    assert_eq!(serde_json::to_value(&spec).unwrap(), fixture);
+    assert_eq!(
+        firecracker::select_engine(&spec, firecracker::SandboxBoundary::HostCredentials),
+        Err(DriverError::Refused(ErrorCode::WrongGuestOs))
+    );
+    let mut legacy = fixture;
+    legacy["boot"] = json!("MacOs");
+    let restored: VmSpec = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(restored.boot, Boot::MacOs);
+    assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
+    legacy["boot"] =
+        json!({"MacOsRestore":{"restore":{"path":"/fixture/operator.ipsw","sha256":[42]}}});
+    assert!(serde_json::from_value::<VmSpec>(legacy).is_err());
 }
