@@ -691,12 +691,22 @@ Commands and Terminal require a POSIX login shell and pass literal arguments.
 The adapter quotes the arguments and supplies only `TERM`, `LANG`, `LC_ALL`,
 and `LC_CTYPE` from the caller's environment. There are two command and two
 PTY slots. Stdout, stderr and PTY replay are bounded to 128 KiB each.
-A PTY reconnect uses a saved byte cursor on the same live capability
-channel within 30 seconds of its previous read. Command requests use
-the same scoped mutation receipts as the agent. A lost exec reply retires the
-channel and holds new command execution on that SSH provider generation.
-An uncertain command must be resolved at the execution boundary before a
-replacement command is submitted.
+A full command buffer pauses SSH reads until inspect advances its cursor.
+Finished jobs retain their slot until both output cursors acknowledge their
+bytes. Cancellation preserves buffered output and can discard further
+remote output to read a pending exit report. Its reply requires an SSH exit
+status or signal. An already received report survives a missing close
+packet. A close or deadline without an exit report yields an unknown outcome.
+
+Both terminal read operations require the same live capability channel and
+expire after 30 seconds without cursor progress. Repeating an acknowledged
+cursor, including on another socket, does not extend the deadline.
+Commands use scoped mutation receipts. Before exec the node records a
+durable execution-scoped pending attempt. An explicit exec rejection or an
+exit report clears that attempt. Lost evidence, daemon restart or a
+cancelled operation leaves the pending record and holds new commands on that
+execution. A supervisor must preserve the state directory for the lifetime
+of the execution and confirm exclusion before assigning a new execution ID.
 
 The node validates relative SFTP paths, checks every component with `lstat`,
 and rejects visible symlinks and special files for reads and mutations. SFTP
@@ -706,7 +716,14 @@ whose account and filesystem prevent those alias and race escapes.
 Listing scans at most 1,024 entries. Two transfers can hold up to 4 MiB each.
 Uploads are staged and verified in the node, written to an exclusive sibling in
 the target, checked over the remote handle, and renamed into place. Replacement
-requires `posix-rename@openssh.com`. Downloads advertise a manifest for the
+requires `posix-rename@openssh.com`. Atomic publication and confirmed
+completion are separate. Before rename the node records the destination,
+staging name, manifest and mutation in private execution state. An
+unconfirmed reply holds new file mutations on that execution, including
+after provider reattachment. The supervisor must reconcile that record at
+the execution boundary. Abandoning a provider call retires its transport so
+a cancelled SFTP request cannot leave active handles on a reused connection.
+Downloads advertise a manifest for the
 bounded copy held by the node. Applications that edit the remote file in place
 must coordinate with the reader if they require a point-in-time copy. Staged
 remote names left by a severed connection belong to supervisor cleanup of that

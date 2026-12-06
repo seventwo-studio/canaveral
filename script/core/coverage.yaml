@@ -1444,6 +1444,7 @@ coverage:
       - error:display_size_exceeded
       - feature:host-display-fault-recovery
       - feature:host-display-incremental-idle
+      - feature:host-rfb-full-frame-deadline
       - feature:host-rfb-input-release
     checks:
       - job: core/foundation
@@ -1453,6 +1454,7 @@ coverage:
           - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
           - http::capability_routes::rfb::display_restart_ends_the_old_view_and_uses_the_new_endpoint
           - canaverald::capability_host::rfb::protocol::tests::incremental_idle_can_stay_silent_and_interleaved_notices_are_discarded
+          - canaverald::capability_host::rfb::protocol::tests::silent_full_frame_times_out_even_after_bell
   - capabilities:
       - feature:host-rfb-input-channel-and-live-admission
     checks:
@@ -1522,6 +1524,35 @@ coverage:
       - job: core/foundation
         tests:
           - http::capability_routes::ssh::ssh_sftp_pages_files_transfers_and_symlink_refusals_over_unix
+  - capabilities:
+      - feature:ssh-exit-evidence-and-persistent-intent
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_close_without_exit_reports_unknown
+          - http::capability_routes::ssh::ssh_exit_evidence_survives_deadline_without_channel_close
+          - http::capability_routes::ssh::ssh_cancel_without_exit_report_cannot_succeed
+          - http::capability_routes::ssh::ssh_process_timeout_without_an_exit_report_is_unknown
+          - http::capability_routes::ssh::ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held
+  - capabilities:
+      - feature:ssh-command-slots-retain-unread-output
+      - feature:ssh-terminal-reattachment-and-refusal-cleanup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_finished_commands_keep_their_slot_until_output_is_acknowledged
+          - http::capability_routes::ssh::ssh_output_flood_is_bounded_and_lease_end_closes_the_transport
+          - http::capability_routes::ssh::ssh_both_terminal_routes_refuse_a_stale_reattachment
+          - http::capability_routes::ssh::ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel
+          - canaverald::capability_host::ssh::process::tests::repeated_pty_cursor_does_not_extend_the_exact_attach_deadline
+  - capabilities:
+      - feature:ssh-unconfirmed-publication-and-transport-retirement
+    checks:
+      - job: core/foundation
+        tests:
+          - http::capability_routes::ssh::ssh_sftp_lost_rename_reply_is_held_without_a_second_commit
+          - http::capability_routes::ssh::ssh_sftp_checks_eof_slots_scan_and_atomic_replace
+          - canaverald::capability_host::heartbeat_tests::abandoned_host_call_requires_channel_retirement
   - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle

@@ -1,5 +1,6 @@
 use super::{
-    process::acknowledge,
+    pending::Pending,
+    process::{acknowledge, close_channel},
     transport::{deadline, Connection},
     CapabilityResult,
 };
@@ -13,7 +14,7 @@ use russh_sftp::{
     client::{error::Error as SftpError, Config, RawSftpSession},
     protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 const SFTP_PACKET: u32 = 64 * 1024;
@@ -77,6 +78,7 @@ impl Files {
         connection: &Connection,
         request: Request,
         limits: &Limits,
+        pending: &Arc<Pending<1>>,
     ) -> CapabilityResult<Reply> {
         let reply = match request.operation {
             Operation::FilesList => {
@@ -118,15 +120,23 @@ impl Files {
             }
             Operation::FilesWrite => {
                 let args: Write = request.args().map_err(super::contract_error)?;
+                pending.check()?;
                 self.remote(connection)
                     .await?
-                    .write(&args.path, args.mode, args.replace, args.data.as_slice())
+                    .write(
+                        &args.path,
+                        args.mode,
+                        args.replace,
+                        args.data.as_slice(),
+                        (pending, mutation(&request)?),
+                    )
                     .await?;
                 Reply::from_result(Ok(Written {
                     bytes: args.data.as_slice().len() as u32,
                 }))
             }
             Operation::FilesDelete => {
+                pending.check()?;
                 let args: canaveral_capability::Path =
                     request.args().map_err(super::contract_error)?;
                 let sftp = self.remote(connection).await?;
@@ -140,7 +150,7 @@ impl Files {
                 }
                 Reply::from_result(Ok(Empty {}))
             }
-            Operation::FilesUpload => self.upload(connection, request, limits).await?,
+            Operation::FilesUpload => self.upload(connection, request, limits, pending).await?,
             Operation::FilesDownload => self.download(connection, request, limits).await?,
             _ => return Err(ErrorCode::CapabilityUnsupported),
         };
@@ -152,12 +162,14 @@ impl Files {
         connection: &Connection,
         request: Request,
         limits: &Limits,
+        pending: &Arc<Pending<1>>,
     ) -> CapabilityResult<Reply> {
         let args: Upload = request.args().map_err(super::contract_error)?;
         let position =
             |transfer, offset| Reply::from_result(Ok(TransferPosition { transfer, offset }));
         match args {
             Upload::Begin(intent) => {
+                pending.check()?;
                 self.admit(limits)?;
                 check_mode(intent.mode)?;
                 let verifier = Verifier::new(intent.manifest.clone(), limits.transfer_bytes)
@@ -197,6 +209,7 @@ impl Files {
                 Ok(position(args.transfer, upload.verifier.offset()))
             }
             Upload::Finish(args) => {
+                pending.check()?;
                 let upload = self
                     .uploads
                     .remove(&args.transfer)
@@ -205,7 +218,13 @@ impl Files {
                 let intent = &upload.intent;
                 self.remote(connection)
                     .await?
-                    .write(&intent.path, intent.mode, intent.replace, &upload.data)
+                    .write(
+                        &intent.path,
+                        intent.mode,
+                        intent.replace,
+                        &upload.data,
+                        (pending, mutation(&request)?),
+                    )
                     .await?;
                 Ok(position(args.transfer, upload.verifier.offset()))
             }
@@ -285,14 +304,19 @@ struct Sftp {
 impl Sftp {
     async fn open(connection: &Connection) -> CapabilityResult<Self> {
         let mut channel = connection.channel().await?;
-        deadline(channel.request_subsystem(true, "sftp"))
-            .await?
-            .map_err(|_| ErrorCode::CapabilityIo)?;
-        if !acknowledge(&mut channel).await? {
-            deadline(channel.close())
+        let accepted = async {
+            deadline(channel.request_subsystem(true, "sftp"))
                 .await?
                 .map_err(|_| ErrorCode::CapabilityChannelLost)?;
-            return Err(ErrorCode::CapabilityUnsupported);
+            acknowledge(&mut channel).await
+        }
+        .await;
+        match accepted {
+            Ok(true) => {}
+            result => {
+                close_channel(&channel).await?;
+                return Err(result.err().unwrap_or(ErrorCode::CapabilityUnsupported));
+            }
         }
         let raw = RawSftpSession::new_with_config(
             channel.into_stream(),
@@ -505,7 +529,7 @@ impl Sftp {
         max: u64,
     ) -> CapabilityResult<ByteRange> {
         let size = self.size(handle, max).await?;
-        let remaining = size.saturating_sub(offset);
+        let remaining = size.checked_sub(offset).ok_or(ErrorCode::InvalidRequest)?;
         let data = if remaining == 0 {
             Vec::new()
         } else {
@@ -562,6 +586,7 @@ impl Sftp {
         mode: u16,
         replace: bool,
         data: &[u8],
+        publication: (&Arc<Pending<1>>, u64),
     ) -> CapabilityResult<()> {
         check_mode(mode)?;
         self.destination(path, replace).await?;
@@ -604,14 +629,43 @@ impl Sftp {
         }
         .await;
         let close = checked(self.raw.close(handle)).await;
-        let result = match result.and(close.map(|_| ())) {
-            Ok(()) if replace => checked(self.raw.posix_rename(&temporary, path))
-                .await
-                .map(|_| ()),
-            Ok(()) => checked(self.raw.rename(&temporary, path)).await.map(|_| ()),
-            Err(error) => Err(error),
-        };
-        if result.is_err() {
+        let result = async {
+            result.and(close.map(|_| ()))?;
+            let manifest = Manifest::of(data);
+            let record = serde_json::to_vec(&serde_json::json!({
+                "attempt": publication.1,
+                "destination": path,
+                "staging": temporary,
+                "manifest": manifest,
+                "replace": replace,
+            }))
+            .map_err(|_| ErrorCode::Internal)?;
+            let attempt = publication.0.begin(&record)?;
+            let rename = if replace {
+                deadline(self.raw.posix_rename(&temporary, path)).await
+            } else {
+                deadline(self.raw.rename(&temporary, path)).await
+            };
+            match rename {
+                Ok(Ok(_)) => attempt.settle(),
+                Ok(Err(SftpError::Status(status)))
+                    if matches!(
+                        status.status_code,
+                        StatusCode::NoSuchFile
+                            | StatusCode::PermissionDenied
+                            | StatusCode::Failure
+                            | StatusCode::BadMessage
+                            | StatusCode::OpUnsupported
+                    ) =>
+                {
+                    attempt.settle()?;
+                    Err(code(SftpError::Status(status)))
+                }
+                _ => Err(ErrorCode::CapabilityChannelLost),
+            }
+        }
+        .await;
+        if result.is_err() && result != Err(ErrorCode::CapabilityChannelLost) {
             let _ = checked(self.raw.remove(temporary)).await;
         }
         result

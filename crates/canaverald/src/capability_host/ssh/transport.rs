@@ -145,7 +145,7 @@ impl SshHostKey {
 }
 
 pub(super) struct Pin {
-    directory: File,
+    directory: Arc<File>,
     path: std::path::PathBuf,
     attested: Option<SshHostKey>,
     cached: Mutex<Option<SshHostKey>>,
@@ -167,11 +167,15 @@ impl Pin {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         Ok(Self {
-            directory: handle,
+            directory: Arc::new(handle),
             path: directory.join(format!("ssh-{execution}.host-key")),
             attested,
             cached: Mutex::new(None),
         })
+    }
+
+    pub fn directory(&self) -> Arc<File> {
+        self.directory.clone()
     }
 
     fn read(&self) -> CapabilityResult<Option<SshHostKey>> {
@@ -182,7 +186,7 @@ impl Pin {
             .file_name()
             .ok_or(ErrorCode::CapabilityUnavailable)?;
         let mut file = match rustix::fs::openat(
-            &self.directory,
+            &*self.directory,
             filename,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -384,7 +388,8 @@ impl Connection {
 
     pub async fn channel(&self) -> CapabilityResult<russh::Channel<client::Msg>> {
         deadline(self.handle.channel_open_session())
-            .await?
+            .await
+            .map_err(|_| ErrorCode::CapabilityChannelLost)?
             .map_err(|_| ErrorCode::CapabilityIo)
     }
 }

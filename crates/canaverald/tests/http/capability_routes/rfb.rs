@@ -974,14 +974,31 @@ async fn display_child_endpoint_refuses_excess_credit_and_allows_resume() {
         .success());
 }
 
-async fn serial_output(path: &Path, expected: &[u8]) {
-    timeout(WAIT, async {
-        while !std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(expected)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+async fn serial_output(
+    child: &mut tokio::process::Child,
+    path: &Path,
+    phase: &str,
+    expected: &[u8],
+    budget: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        if bytes.starts_with(expected) {
+            eprintln!("QEMU {phase}: {:?}", String::from_utf8_lossy(&bytes));
+            return;
         }
-    })
-    .await
-    .expect("guest BIOS serial output deadline");
+        let exited = child.try_wait().unwrap();
+        assert!(
+            exited.is_none()
+                && expected.starts_with(&bytes)
+                && tokio::time::Instant::now() < deadline,
+            "QEMU {phase}: expected {:?}, got {:?}, child status {exited:?}",
+            String::from_utf8_lossy(expected),
+            String::from_utf8_lossy(&bytes),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn keyboard_boot_disk(root: &Path) -> PathBuf {
@@ -1061,7 +1078,8 @@ async fn display_qemu_software_smoke() {
             "pc,accel=tcg",
             "-nodefaults",
             "-boot",
-            "a",
+            "order=a,strict=on",
+            "-no-reboot",
             "-drive",
             &drive,
             "-serial",
@@ -1082,7 +1100,14 @@ async fn display_qemu_software_smoke() {
         .spawn()
         .unwrap();
     wait_for_rfb_socket(&mut qemu, &path).await;
-    serial_output(&serial, b"READY\n").await;
+    serial_output(
+        &mut qemu,
+        &serial,
+        "boot READY",
+        b"READY\n",
+        Duration::from_secs(30),
+    )
+    .await;
     let d = Desktop::new(vec![path], false, false).await;
     let mut h = d.display().await;
     let view = open_view(&h, 1).await;
@@ -1098,7 +1123,7 @@ async fn display_qemu_software_smoke() {
     )
     .await
     .unwrap();
-    serial_output(&serial, b"READY\nA!\n").await;
+    serial_output(&mut qemu, &serial, "keyboard A!", b"READY\nA!\n", WAIT).await;
     eprintln!(
         "RFB QEMU smoke: ran against TCG over a private Unix socket, {}x{}, guest BIOS returned A!",
         image.width, image.height

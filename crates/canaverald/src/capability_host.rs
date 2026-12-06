@@ -1202,7 +1202,8 @@ async fn invoke_host(
         provider.invoke(target, channel, request),
     )
     .await
-    .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)??;
+    // The provider future was dropped and may have an in-flight effect or handle.
+    .map_err(|_| ErrorCode::CapabilityChannelLost)??;
     if serde_json::to_vec(&reply).map_or(true, |encoded| encoded.len() > wire::MAX_FRAME_BYTES) {
         return Err(ErrorCode::CapabilityChannelLost);
     }

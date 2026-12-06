@@ -814,7 +814,7 @@ pub async fn process_backpressure(h: &mut impl Harness, fixture: Process) {
     }
 }
 
-pub async fn process_timeout(h: &mut impl Harness, fixture: Process) {
+pub async fn process_timeout(h: &mut impl Harness, fixture: Process, expected: ProcessState) {
     let id: CommandId = call(h, Operation::CommandsRun, Some(1), fixture)
         .await
         .unwrap();
@@ -832,7 +832,7 @@ pub async fn process_timeout(h: &mut impl Harness, fixture: Process) {
         .await
         .unwrap();
         match status.state {
-            ProcessState::TimedOut => return,
+            observed if observed == expected => return,
             ProcessState::Running => h.progress().await,
             other => panic!("unexpected process state {other:?}"),
         }

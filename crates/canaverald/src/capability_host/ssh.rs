@@ -7,17 +7,12 @@ use canaveral_capability::{
     TerminalRead, Written,
 };
 use canaveral_domain::{ErrorCode, LeaseTarget};
-use std::{
-    collections::BTreeMap,
-    io,
-    path::Path,
-    sync::{atomic::AtomicUsize, Arc},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 mod files;
+mod pending;
 mod process;
 mod transport;
 
@@ -28,7 +23,7 @@ pub use transport::{
 
 const MAX_SSH_TRANSFER_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SSH_TRANSFERS: u32 = 2;
-const MAX_SSH_JOBS: u32 = 2;
+const MAX_SSH_JOBS: usize = 2;
 
 const PROCESS_OPERATIONS: &[Operation] = &[
     Operation::CommandsRun,
@@ -75,7 +70,8 @@ pub struct SshProvider {
     endpoint: Arc<dyn SshEndpoint>,
     credential: SshCredential,
     pin: Pin,
-    uncertainty: Arc<AtomicUsize>,
+    pending_exec: Arc<pending::Pending<MAX_SSH_JOBS>>,
+    pending_publish: Arc<pending::Pending<1>>,
     limits: Limits,
     session: Mutex<Option<Session>>,
 }
@@ -98,19 +94,22 @@ impl SshProvider {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         let pin = Pin::new(private_directory, binding.execution, binding.host_key)?;
+        let pending_exec = pending::Pending::new(pin.directory(), binding.execution, "exec");
+        let pending_publish = pending::Pending::new(pin.directory(), binding.execution, "publish");
         Ok(Arc::new(Self {
             binding,
             endpoint,
             credential,
             pin,
-            uncertainty: Arc::default(),
+            pending_exec,
+            pending_publish,
             limits: Limits {
                 file_bytes: MAX_SSH_TRANSFER_BYTES,
                 transfer_bytes: MAX_SSH_TRANSFER_BYTES,
                 directory_scan_entries: 1024,
                 concurrent_transfers: MAX_SSH_TRANSFERS,
-                concurrent_commands: MAX_SSH_JOBS,
-                concurrent_terminals: MAX_SSH_JOBS,
+                concurrent_commands: MAX_SSH_JOBS as u32,
+                concurrent_terminals: MAX_SSH_JOBS as u32,
                 env_entries: 4,
                 ..Limits::default()
             },
@@ -137,11 +136,12 @@ impl SshProvider {
         use Operation::*;
         let reply = match request.operation {
             CommandsRun => {
+                self.pending_exec.check()?;
                 if session.commands.len() >= self.limits.concurrent_commands as usize {
                     let finished = session
                         .commands
                         .iter()
-                        .find(|(_, job)| job.finished())
+                        .find(|(_, job)| job.drained())
                         .map(|(&id, _)| id);
                     session
                         .commands
@@ -154,7 +154,7 @@ impl SshProvider {
                     spec,
                     None,
                     &self.limits,
-                    Some(self.uncertainty.clone()),
+                    Some((&self.pending_exec, id)),
                 )
                 .await?;
                 session.commands.insert(id, job);
@@ -205,8 +205,7 @@ impl SshProvider {
                     .terminals
                     .get_mut(&args.session)
                     .ok_or(ErrorCode::CapabilityNotFound)?;
-                let reconnect = (request.operation == TerminalReconnect)
-                    .then(|| Duration::from_millis(self.limits.reconnect_ms.into()));
+                let reconnect = Duration::from_millis(self.limits.reconnect_ms.into());
                 Reply::from_result(Ok(job.attach(
                     args.cursor,
                     self.limits.chunk_bytes,
@@ -247,7 +246,12 @@ impl SshProvider {
             _ => {
                 session
                     .files
-                    .invoke(&session.connection, request, &self.limits)
+                    .invoke(
+                        &session.connection,
+                        request,
+                        &self.limits,
+                        &self.pending_publish,
+                    )
                     .await?
             }
         };

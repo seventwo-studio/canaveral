@@ -575,6 +575,330 @@ fn run_request(mutation: u64) -> cap::Request {
 }
 
 #[tokio::test]
+async fn ssh_close_without_exit_reports_unknown() {
+    let (key, credential) = key(61);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::CloseWithoutExit);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let command = h
+        .invoke::<cap::CommandId>(
+            cap::Operation::CommandsRun,
+            Some(1),
+            process("/bin/sleep", &["100"]),
+        )
+        .await
+        .unwrap()
+        .command;
+    let status = inspect_until_complete(&mut h, command).await;
+    assert_eq!(status.state, cap::ProcessState::Unknown);
+    assert_eq!(status.code, None);
+    assert_eq!(status.failure, None);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_process_timeout_without_an_exit_report_is_unknown() {
+    let (key, credential) = key(69);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::IgnoreKill);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut spec = process("/bin/sleep", &["100"]);
+    spec.timeout_ms = 250;
+    timeout(
+        WAIT,
+        conformance::process_timeout(&mut h, spec, cap::ProcessState::Unknown),
+    )
+    .await
+    .unwrap();
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_exit_evidence_survives_deadline_without_channel_close() {
+    let (key, credential) = key(62);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::ExitWithoutClose);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut spec = process("/bin/sleep", &["100"]);
+    spec.timeout_ms = 250;
+    let command = h
+        .invoke::<cap::CommandId>(cap::Operation::CommandsRun, Some(1), spec)
+        .await
+        .unwrap()
+        .command;
+    let status = inspect_until_complete(&mut h, command).await;
+    assert_eq!(status.state, cap::ProcessState::Exited);
+    assert_eq!(status.code, Some(19));
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_cancel_without_exit_report_cannot_succeed() {
+    let (key, credential) = key(63);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    rig.mode.send_replace(Mode::IgnoreKill);
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let ad = target(&routes.server, &routes.base, &routes.key).await;
+    let mut spec = process("/bin/sleep", &["100"]);
+    spec.timeout_ms = 500;
+    let request = cap::Request::new(cap::Operation::CommandsRun, Some(1), spec).unwrap();
+    let command: cap::CommandId =
+        serde_json::from_value(routes.http_call(ad.channel, request).await.json()).unwrap();
+    let cancel = cap::Request::new(cap::Operation::CommandsCancel, Some(2), command).unwrap();
+    routes
+        .http_call(ad.channel, cancel)
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    assert!(rig.counts.signal.load(Ordering::SeqCst) >= 1);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_finished_commands_keep_their_slot_until_output_is_acknowledged() {
+    use cap::Operation::*;
+    let (key, credential) = key(64);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let spec = process("/bin/echo", &["literal ; $(still literal)"]);
+    let mut commands = Vec::new();
+    for mutation in 1..=2 {
+        let id: cap::CommandId = h.invoke(CommandsRun, Some(mutation), &spec).await.unwrap();
+        commands.push(id.command);
+    }
+    for &command in &commands {
+        assert_eq!(
+            inspect_until_complete(&mut h, command).await.state,
+            cap::ProcessState::Exited
+        );
+    }
+    assert_eq!(
+        h.invoke::<cap::CommandId>(CommandsRun, Some(3), &spec)
+            .await,
+        Err(cap::Error::LimitExceeded)
+    );
+    let status = inspect_until_complete(&mut h, commands[0]).await;
+    let _: cap::CommandStatus = h
+        .invoke(
+            CommandsInspect,
+            None,
+            cap::Inspect {
+                command: commands[0],
+                stdout: status.stdout.data.as_slice().len() as u64,
+                stderr: status.stderr.data.as_slice().len() as u64,
+            },
+        )
+        .await
+        .unwrap();
+    let _: cap::CommandId = h.invoke(CommandsRun, Some(4), &spec).await.unwrap();
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_pty_bad_dimensions_and_rejection_leave_no_open_channel() {
+    use cap::Operation::*;
+    let (key, credential) = key(65);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut args = cap::TerminalOpen {
+        process: process("/bin/sh", &[]),
+        rows: 0,
+        cols: 80,
+    };
+    assert_eq!(
+        h.invoke::<cap::TerminalId>(TerminalOpen, Some(1), &args)
+            .await,
+        Err(cap::Error::InvalidRequest)
+    );
+    assert_eq!(rig.counts.channel_opens.load(Ordering::SeqCst), 0);
+    rig.mode.send_replace(Mode::RejectPty);
+    args.rows = 24;
+    assert_eq!(
+        h.invoke::<cap::TerminalId>(TerminalOpen, Some(2), &args)
+            .await,
+        Err(cap::Error::CapabilityUnsupported)
+    );
+    timeout(WAIT, async {
+        while rig.counts.channel_closes.load(Ordering::SeqCst) != 1 {
+            rig.counts.entered.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.counts.channel_opens.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 0);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_both_terminal_routes_refuse_a_stale_reattachment() {
+    use cap::Operation::*;
+    let (key, credential) = key(66);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    let routes = Routes::new(false, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    let mut other = routes.client().await;
+    let mut spec = process("/bin/sh", &[]);
+    spec.timeout_ms = 80_000;
+    let terminal: cap::TerminalId = h
+        .invoke(
+            TerminalOpen,
+            Some(1),
+            cap::TerminalOpen {
+                process: spec,
+                rows: 24,
+                cols: 80,
+            },
+        )
+        .await
+        .unwrap();
+    let request = cap::TerminalRead {
+        session: terminal.session,
+        cursor: 0,
+    };
+    let _: cap::TerminalOutput = h.invoke(TerminalAttach, None, &request).await.unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::time::resume();
+    let _: cap::TerminalOutput = other.invoke(TerminalAttach, None, &request).await.unwrap();
+    h.change_socket().await;
+    other.change_socket().await;
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    assert_eq!(
+        h.invoke::<cap::TerminalOutput>(TerminalAttach, None, &request)
+            .await,
+        Err(cap::Error::CursorExpired)
+    );
+    assert_eq!(
+        other
+            .invoke::<cap::TerminalOutput>(TerminalReconnect, Some(2), &request)
+            .await,
+        Err(cap::Error::CursorExpired)
+    );
+    routes.server.stop().await;
+}
+
+fn write_request(mutation: u64) -> cap::Request {
+    cap::Request::new(
+        cap::Operation::FilesWrite,
+        Some(mutation),
+        cap::Write {
+            path: "existing".into(),
+            mode: 0o600,
+            replace: true,
+            data: bytes(b"new"),
+        },
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ssh_sftp_lost_rename_reply_is_held_without_a_second_commit() {
+    let (key, credential) = key(67);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("existing"), b"old").unwrap();
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let ad = target(&routes.server, &routes.base, &routes.key).await;
+    rig.mode.send_replace(Mode::SftpRenameLost);
+    routes
+        .http_call(ad.channel, write_request(1))
+        .await
+        .code(ErrorCode::CapabilityChannelLost);
+    assert_eq!(std::fs::read(rig.root.join("existing")).unwrap(), b"new");
+    rig.mode.send_replace(Mode::Ready);
+    let replacement = target(&routes.server, &routes.base, &routes.key).await;
+    assert_ne!(replacement.channel, ad.channel);
+    routes
+        .http_call(replacement.channel, write_request(1))
+        .await
+        .code(ErrorCode::CapabilityUnavailable);
+    assert_eq!(rig.counts.commits.load(Ordering::SeqCst), 1);
+    routes.server.stop().await;
+}
+
+#[tokio::test]
+async fn ssh_sftp_checks_eof_slots_scan_and_atomic_replace() {
+    use cap::Operation::*;
+    let (key, credential) = key(68);
+    let rig = FixtureSsh::new(key.public_key().clone(), true).await;
+    std::fs::write(rig.root.join("existing"), b"old").unwrap();
+    std::fs::create_dir(rig.root.join("large")).unwrap();
+    for index in 0..1025 {
+        std::fs::File::create(rig.root.join("large").join(index.to_string())).unwrap();
+    }
+    rig.mode.send_replace(Mode::SftpNoReplace);
+    let routes = Routes::new(true, &rig, credential, None).await;
+    let mut h = routes.client().await;
+    assert_eq!(
+        h.invoke::<cap::ByteRange>(
+            FilesRead,
+            None,
+            cap::Read {
+                path: "existing".into(),
+                offset: 4,
+                limit: 1,
+            }
+        )
+        .await,
+        Err(cap::Error::InvalidRequest)
+    );
+    let eof: cap::ByteRange = h
+        .invoke(
+            FilesRead,
+            None,
+            cap::Read {
+                path: "existing".into(),
+                offset: 3,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(eof.eof && eof.data.as_slice().is_empty());
+    routes
+        .http_call(h.ad.channel, write_request(1))
+        .await
+        .code(ErrorCode::CapabilityUnsupported);
+    let open = cap::Download::Open(cap::DownloadOpen {
+        path: "existing".into(),
+    });
+    for mutation in [2, 3] {
+        let _: cap::DownloadReady = h
+            .invoke(FilesDownload, Some(mutation), &open)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        h.invoke::<cap::DownloadReady>(FilesDownload, Some(4), &open)
+            .await,
+        Err(cap::Error::LimitExceeded)
+    );
+    assert_eq!(
+        h.invoke::<cap::Page<cap::FileInfo>>(
+            FilesList,
+            None,
+            cap::List {
+                path: "large".into(),
+                cursor: None,
+                limit: 1,
+            }
+        )
+        .await,
+        Err(cap::Error::LimitExceeded)
+    );
+    assert_eq!(std::fs::read(rig.root.join("existing")).unwrap(), b"old");
+    routes.server.stop().await;
+}
+
+#[tokio::test]
 async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_is_held() {
     let (key, credential) = key(36);
     let rig = FixtureSsh::new(key.public_key().clone(), true).await;
@@ -588,8 +912,18 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
     assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
     assert_eq!(rig.counts.auth.load(Ordering::SeqCst), 1);
     let pins: Vec<_> = std::fs::read_dir(routes._private.path()).unwrap().collect();
-    assert_eq!(pins.len(), 1);
-    assert_eq!(pins[0].as_ref().unwrap().metadata().unwrap().len(), 32);
+    assert_eq!(pins.len(), 2);
+    assert_eq!(
+        std::fs::metadata(
+            routes
+                ._private
+                .path()
+                .join(format!("ssh-{}.host-key", id(2702)))
+        )
+        .unwrap()
+        .len(),
+        32
+    );
 
     // Reopen under the same execution with the same server key first.
     // The restarted channel cannot blindly execute another command.
@@ -617,52 +951,61 @@ async fn ssh_changed_host_key_is_refused_before_authentication_and_unknown_exec_
         node: routes.lease.node,
     };
     routes.server.stop().await;
-    let auth_before = rig.counts.auth.load(Ordering::SeqCst);
-    *rig.host.lock().unwrap() = private(39, "");
-    let credential = SshCredential::Injected(Arc::new(
-        SshKey::from_openssh(&key.to_openssh(LineEnding::LF).unwrap()).unwrap(),
-    ));
-    let provider = SshProvider::new(
-        &pin,
-        SshBinding {
-            target: target_scope,
-            execution: id(2702),
-            account: "fixture".into(),
-            host_key: None,
-            confined_files: true,
-        },
-        rig.endpoint.clone(),
-        credential,
-    )
-    .unwrap();
-    let server = start(
-        fixture.s.clone(),
-        fixture.node,
-        Arc::new(Host {
-            target: target_scope,
-            ssh: provider,
-        }),
-        ChangeSignal::default(),
-    )
-    .await;
-    let new = target(&server, &base, &token).await;
-    let call = CapabilityCall {
-        channel: new.channel,
-        request: run_request(1),
-    };
-    server
-        .send(
-            Method::PUT,
-            &format!("{base}/capabilities/commands.run"),
-            &token,
-            Some(json!(call)),
-            None,
+    for changed in [false, true] {
+        let auth_before = rig.counts.auth.load(Ordering::SeqCst);
+        if changed {
+            *rig.host.lock().unwrap() = private(39, "");
+        }
+        let provider = SshProvider::new(
+            &pin,
+            SshBinding {
+                target: target_scope,
+                execution: id(2702),
+                account: "fixture".into(),
+                host_key: None,
+                confined_files: true,
+            },
+            rig.endpoint.clone(),
+            SshCredential::Injected(Arc::new(
+                SshKey::from_openssh(&key.to_openssh(LineEnding::LF).unwrap()).unwrap(),
+            )),
         )
-        .await
-        .code(ErrorCode::CapabilitySshHostKeyChanged);
-    assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth_before);
-    assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
-    server.stop().await;
+        .unwrap();
+        let server = start(
+            fixture.s.clone(),
+            fixture.node,
+            Arc::new(Host {
+                target: target_scope,
+                ssh: provider,
+            }),
+            ChangeSignal::default(),
+        )
+        .await;
+        let new = target(&server, &base, &token).await;
+        let call = CapabilityCall {
+            channel: new.channel,
+            request: run_request(1),
+        };
+        server
+            .send(
+                Method::PUT,
+                &format!("{base}/capabilities/commands.run"),
+                &token,
+                Some(json!(call)),
+                None,
+            )
+            .await
+            .code(if changed {
+                ErrorCode::CapabilitySshHostKeyChanged
+            } else {
+                ErrorCode::CapabilityUnavailable
+            });
+        if changed {
+            assert_eq!(rig.counts.auth.load(Ordering::SeqCst), auth_before);
+        }
+        assert_eq!(rig.counts.exec.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -706,41 +1049,16 @@ async fn ssh_output_flood_is_bounded_and_lease_end_closes_the_transport() {
     let rig = FixtureSsh::new(key.public_key().clone(), false).await;
     let mut routes = Routes::new(false, &rig, credential, None).await;
     let mut h = routes.client().await;
-    let id: cap::CommandId = h
-        .invoke(
-            cap::Operation::CommandsRun,
-            Some(1),
-            process("/bin/yes", &[]),
-        )
-        .await
-        .unwrap();
-    let status = inspect_until_complete(&mut h, id.command).await;
-    assert_eq!(status.state, cap::ProcessState::Failed);
-    assert_eq!(status.failure, Some(cap::Error::LimitExceeded));
-    let mut offset = 0;
-    for _ in 0..=4 {
-        let output: cap::CommandStatus = h
-            .invoke(
-                cap::Operation::CommandsInspect,
-                None,
-                cap::Inspect {
-                    command: id.command,
-                    stdout: offset,
-                    stderr: 0,
-                },
-            )
-            .await
-            .unwrap();
-        offset += output.stdout.data.as_slice().len() as u64;
-        if output.stdout.eof {
-            break;
-        }
-    }
-    assert_eq!(offset, 128 * 1024);
+    timeout(
+        WAIT,
+        conformance::process_backpressure(&mut h, process("/bin/yes", &[])),
+    )
+    .await
+    .expect("SSH command backpressure and cancel");
     let terminal: cap::TerminalId = h
         .invoke(
             cap::Operation::TerminalOpen,
-            Some(2),
+            Some(6),
             cap::TerminalOpen {
                 process: process("/bin/sh", &[]),
                 rows: 24,
@@ -963,7 +1281,10 @@ async fn ssh_auth_channel_open_and_subsystem_phases_have_deadlines() {
         };
         let start = tokio::time::Instant::now();
         let reply = routes.http_call(ad.channel, request).await;
-        let sftp_failed = matches!(mode, Mode::SftpVersionStall | Mode::SftpOversized);
+        let sftp_failed = matches!(
+            mode,
+            Mode::ChannelStall | Mode::SftpVersionStall | Mode::SftpOversized
+        );
         reply.code(if sftp_failed {
             ErrorCode::CapabilityChannelLost
         } else {

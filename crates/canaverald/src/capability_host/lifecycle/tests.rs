@@ -406,9 +406,44 @@ async fn lifecycle_reopen_holds_missing_and_rolled_back_ledgers() {
         } else {
             std::fs::remove_file(&path).unwrap();
         }
+        use tracing::instrument::WithSubscriber;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let capture = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .json()
+            .with_writer(move || Capture(capture.clone()))
+            .finish();
         let held = LifecycleProvider::open(directory.path(), target(), driver.clone())
+            .with_subscriber(subscriber)
             .await
             .unwrap();
+        {
+            let output = output.lock().unwrap();
+            let mut lines = output
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty());
+            let warning: serde_json::Value =
+                serde_json::from_slice(lines.next().expect("ledger hold warning")).unwrap();
+            assert_eq!(warning["level"], "WARN");
+            assert_eq!(warning["fields"]["condition"], "lifecycle_ledger_held");
+            assert_eq!(
+                warning["fields"]["lease_id"],
+                target().scope.lease_id.to_string()
+            );
+            assert!(lines.next().is_none());
+        }
         assert!(held.ledger_held());
         assert_eq!(held.agent(target()).await, None);
         for (operation, id) in [

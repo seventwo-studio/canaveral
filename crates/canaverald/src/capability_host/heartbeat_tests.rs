@@ -493,3 +493,38 @@ async fn host_call_queued_before_revocation_never_reaches_the_provider() {
     drop(send);
     assert_eq!(worker.await.unwrap(), ErrorCode::CapabilityChannelLost);
 }
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_host_call_requires_channel_retirement() {
+    let store = Fixture::new();
+    let host = Arc::<QueuedHost>::default();
+    let target = store.caller.target;
+    let mut bindings = ProviderBindings::default();
+    bindings.bind(
+        contract::Operation::FilesStat,
+        Some(CapabilityProvider::Host(host.clone())),
+    );
+    let active = bindings.negotiate(target, None, false).unwrap();
+    let request = Request::new(
+        contract::Operation::FilesStat,
+        None,
+        contract::Path {
+            path: "file".into(),
+        },
+    )
+    .unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        invoke_host_with_receipt(
+            &active,
+            &mut Receipts::default(),
+            target,
+            Uuid::from_u128(6),
+            request
+        )
+        .await,
+        Err(ErrorCode::CapabilityChannelLost)
+    );
+    assert_eq!(start.elapsed(), Deadlines::default().request);
+    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
+}

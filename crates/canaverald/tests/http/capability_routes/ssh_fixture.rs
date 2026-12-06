@@ -18,10 +18,16 @@ pub(super) enum Mode {
     AuthStall,
     ChannelStall,
     ExecUnknown,
+    CloseWithoutExit,
+    ExitWithoutClose,
+    IgnoreKill,
     SubsystemStall,
     PtyStall,
     SftpVersionStall,
     SftpOversized,
+    SftpNoReplace,
+    SftpRenameLost,
+    RejectPty,
     Rekey,
 }
 
@@ -44,6 +50,8 @@ pub(super) struct Counts {
     pub connected: AtomicUsize,
     pub closed: AtomicUsize,
     pub exec: AtomicUsize,
+    pub channel_opens: AtomicUsize,
+    pub channel_closes: AtomicUsize,
     pub resize: AtomicUsize,
     pub signal: AtomicUsize,
     pub commits: AtomicUsize,
@@ -217,8 +225,20 @@ impl server::Handler for Handler {
         if self.armed(Mode::ChannelStall) {
             std::future::pending::<()>().await;
         }
+        self.counts.channel_opens.fetch_add(1, Ordering::SeqCst);
         self.channels.insert(channel.id(), channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _: &mut server::Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(&channel);
+        self.counts.channel_closes.fetch_add(1, Ordering::SeqCst);
+        self.counts.entered.notify_one();
         Ok(())
     }
 
@@ -236,6 +256,9 @@ impl server::Handler for Handler {
         if self.armed(Mode::PtyStall) {
             return Ok(());
         }
+        if self.armed(Mode::RejectPty) {
+            return session.channel_failure(channel);
+        }
         self.terminals.insert(channel);
         session.channel_success(channel)
     }
@@ -251,6 +274,12 @@ impl server::Handler for Handler {
             return Ok(());
         }
         session.channel_success(channel)?;
+        if self.armed(Mode::CloseWithoutExit) {
+            return session.close(channel);
+        }
+        if self.armed(Mode::ExitWithoutClose) {
+            return session.exit_status_request(channel, 19);
+        }
         let line = std::str::from_utf8(line).unwrap();
         if self.terminals.contains(&channel) {
             session.data(channel, b"pty ready\n".as_slice())?;
@@ -304,6 +333,9 @@ impl server::Handler for Handler {
     ) -> Result<(), Self::Error> {
         assert!(matches!(signal, Sig::KILL));
         self.counts.signal.fetch_add(1, Ordering::SeqCst);
+        if self.armed(Mode::IgnoreKill) {
+            return Ok(());
+        }
         self.waiting.remove(&channel);
         session.exit_signal_request(channel, signal, false, "synthetic termination", "")?;
         session.close(channel)
@@ -332,6 +364,7 @@ impl server::Handler for Handler {
             handles: BTreeMap::new(),
             count: 0,
             counts: self.counts.clone(),
+            mode: self.mode.clone(),
         };
         self.files.spawn(sftp_server::run(connection, fs));
         Ok(())
@@ -362,6 +395,7 @@ struct Files {
     handles: BTreeMap<sftp::SftpHandle, Open>,
     count: u32,
     counts: Arc<Counts>,
+    mode: watch::Receiver<Mode>,
 }
 
 impl Files {
@@ -427,9 +461,11 @@ impl sftp_server::Handler for Files {
         _: std::collections::HashMap<String, String>,
     ) -> Result<sftp::Version, Self::Error> {
         let mut reply = sftp::Version::new();
-        reply
-            .extensions
-            .insert("posix-rename@openssh.com".into(), "1".into());
+        if *self.mode.borrow() != Mode::SftpNoReplace {
+            reply
+                .extensions
+                .insert("posix-rename@openssh.com".into(), "1".into());
+        }
         Ok(reply)
     }
 
@@ -603,6 +639,9 @@ impl sftp_server::Handler for Files {
                 .map_err(|_| sftp::StatusCode::BadMessage)?;
         std::fs::rename(self.path(&old)?, self.path(&new)?).map_err(file_error)?;
         self.counts.commits.fetch_add(1, Ordering::SeqCst);
+        if *self.mode.borrow() == Mode::SftpRenameLost {
+            std::future::pending::<()>().await;
+        }
         Ok(status(id).into())
     }
 }

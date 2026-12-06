@@ -1186,9 +1186,16 @@ async fn shared_backpressure_and_timeout_contracts() {
     let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
     let mut blocking = process("/bin/cat", &["/dev/zero"]);
     blocking.timeout_ms = 25;
-    tokio::time::timeout(OBSERVE, conformance::process_timeout(&mut client, blocking))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        OBSERVE,
+        conformance::process_timeout(
+            &mut client,
+            blocking,
+            canaveral_capability::ProcessState::TimedOut,
+        ),
+    )
+    .await
+    .unwrap();
     drop(client);
     task.await.unwrap();
 }

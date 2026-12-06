@@ -1,6 +1,7 @@
 use super::{
+    pending::{Attempt, Pending},
     transport::{deadline, Connection},
-    CapabilityResult,
+    CapabilityResult, MAX_SSH_JOBS,
 };
 use canaveral_capability::{
     path_parts, ByteRange, Bytes, CommandStatus, Error, Limits, Process, ProcessState,
@@ -10,17 +11,10 @@ use canaveral_domain::ErrorCode;
 use russh::{client, ChannelMsg, ChannelWriteHalf, Sig};
 use std::{
     collections::VecDeque,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    sync::Notify,
-    task::JoinHandle,
-    time::{sleep_until, Instant},
-};
+use tokio::{sync::Notify, task::JoinHandle, time::Instant};
 
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -124,6 +118,7 @@ struct Status {
     code: Option<i32>,
     failure: Option<Error>,
     cancelled: bool,
+    exit: Option<Exit>,
 }
 
 impl Default for Status {
@@ -135,6 +130,7 @@ impl Default for Status {
             code: None,
             failure: None,
             cancelled: false,
+            exit: None,
         }
     }
 }
@@ -144,37 +140,33 @@ pub(super) struct Job {
     status: Arc<Mutex<Status>>,
     completion: Arc<Notify>,
     task: JoinHandle<()>,
-    uncertainty: Option<Arc<AtomicUsize>>,
-    last_view: Instant,
+    progress: Arc<Notify>,
+    view: View,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
         self.task.abort();
-        if let (Some(uncertainty), Ok(status)) = (&self.uncertainty, self.status.lock()) {
-            if status.state == ProcessState::Running {
-                uncertainty.fetch_add(1, Ordering::SeqCst);
-            }
-        }
     }
 }
 
-pub(super) struct Intent(Option<Arc<AtomicUsize>>);
+struct View {
+    last_progress: Instant,
+    acknowledged: Option<u64>,
+}
 
-impl Intent {
-    fn begin(uncertainty: Option<Arc<AtomicUsize>>) -> CapabilityResult<Self> {
-        if let Some(counter) = &uncertainty {
-            if counter.fetch_add(1, Ordering::SeqCst) != 0 {
-                counter.fetch_sub(1, Ordering::SeqCst);
-                return Err(ErrorCode::CapabilityUnavailable);
-            }
+impl View {
+    fn check(&self, window: Duration) -> CapabilityResult<()> {
+        if self.last_progress.elapsed() >= window {
+            return Err(ErrorCode::CursorExpired);
         }
-        Ok(Self(uncertainty))
+        Ok(())
     }
 
-    fn settle(self) {
-        if let Some(counter) = self.0 {
-            counter.fetch_sub(1, Ordering::SeqCst);
+    fn observe(&mut self, cursor: u64) {
+        if self.acknowledged.is_none_or(|prior| cursor > prior) {
+            self.last_progress = Instant::now();
+            self.acknowledged = Some(cursor);
         }
     }
 }
@@ -185,41 +177,62 @@ impl Job {
         spec: Process,
         dimensions: Option<(u16, u16)>,
         limits: &Limits,
-        uncertainty: Option<Arc<AtomicUsize>>,
+        pending: Option<(&Arc<Pending<MAX_SSH_JOBS>>, u64)>,
     ) -> CapabilityResult<Self> {
         let line = command(&spec, limits)?;
         let terminal = dimensions.is_some();
         if terminal && !spec.stdin.as_slice().is_empty() {
             return Err(ErrorCode::InvalidRequest);
         }
-        let mut channel = connection.channel().await?;
         if let Some((rows, cols)) = dimensions {
             window(rows, cols)?;
-            deadline(channel.request_pty(true, "xterm", cols.into(), rows.into(), 0, 0, &[]))
-                .await?
-                .map_err(|_| ErrorCode::CapabilityIo)?;
-            acknowledge(&mut channel)
-                .await?
-                .then_some(())
-                .ok_or(ErrorCode::CapabilityUnsupported)?;
         }
-        let intent = Intent::begin(uncertainty.clone())?;
-        // A missing SSH request reply can mean exec already ran. Retain the
-        // uncertainty on this execution and let the host retire the channel.
+        let mut channel = connection.channel().await?;
+        if let Some((rows, cols)) = dimensions {
+            let accepted = async {
+                deadline(channel.request_pty(true, "xterm", cols.into(), rows.into(), 0, 0, &[]))
+                    .await?
+                    .map_err(|_| ErrorCode::CapabilityChannelLost)?;
+                acknowledge(&mut channel).await
+            }
+            .await;
+            match accepted {
+                Ok(true) => {}
+                result => {
+                    close_channel(&channel).await?;
+                    return Err(result.err().unwrap_or(ErrorCode::CapabilityUnsupported));
+                }
+            }
+        }
+        let attempt = match pending
+            .map(|(ledger, id)| ledger.begin(&id.to_be_bytes()))
+            .transpose()
+        {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                close_channel(&channel).await?;
+                return Err(error);
+            }
+        };
+        // Transport loss during exec can leave a running remote command.
         if !matches!(deadline(channel.exec(true, line)).await, Ok(Ok(()))) {
             return Err(ErrorCode::CapabilityChannelLost);
         }
-        let accepted = acknowledge(&mut channel)
+        if !acknowledge(&mut channel)
             .await
-            .map_err(|_| ErrorCode::CapabilityChannelLost)?;
-        intent.settle();
-        if !accepted {
+            .map_err(|_| ErrorCode::CapabilityChannelLost)?
+        {
+            if let Some(attempt) = attempt {
+                attempt.settle()?;
+            }
+            close_channel(&channel).await?;
             return Err(ErrorCode::CapabilityPermissionDenied);
         }
         let (reader, writer) = channel.split();
         let writer = Arc::new(writer);
         let status = Arc::new(Mutex::new(Status::default()));
         let completion = Arc::new(Notify::new());
+        let progress = Arc::new(Notify::new());
         let cap = if terminal {
             limits.terminal_replay_bytes
         } else {
@@ -231,7 +244,8 @@ impl Job {
             writer.clone(),
             status.clone(),
             completion.clone(),
-            uncertainty.clone(),
+            progress.clone(),
+            attempt,
             cap,
             terminal,
             end,
@@ -241,8 +255,11 @@ impl Job {
             status,
             completion,
             task,
-            uncertainty,
-            last_view: Instant::now(),
+            progress,
+            view: View {
+                last_progress: Instant::now(),
+                acknowledged: None,
+            },
         };
         if !terminal {
             let input = spec.stdin.into_vec();
@@ -259,10 +276,13 @@ impl Job {
         Ok(job)
     }
 
-    pub fn finished(&self) -> bool {
-        self.status
-            .lock()
-            .is_ok_and(|status| status.state != ProcessState::Running)
+    pub fn drained(&self) -> bool {
+        self.status.lock().is_ok_and(|status| {
+            status.exit.is_some()
+                && status.state != ProcessState::Running
+                && status.stdout.data.is_empty()
+                && status.stderr.data.is_empty()
+        })
     }
 
     pub fn inspect(&self, stdout: u64, stderr: u64, limit: u32) -> CapabilityResult<CommandStatus> {
@@ -272,6 +292,7 @@ impl Job {
         let stderr_range = state.stderr.read(stderr, limit, done)?;
         state.stdout.discard(stdout);
         state.stderr.discard(stderr);
+        self.progress.notify_one();
         Ok(CommandStatus {
             state: state.state,
             code: state.code,
@@ -285,37 +306,44 @@ impl Job {
         &mut self,
         cursor: u64,
         limit: u32,
-        reconnect: Option<Duration>,
+        reconnect: Duration,
     ) -> CapabilityResult<TerminalOutput> {
-        if reconnect.is_some_and(|window| self.last_view.elapsed() > window) {
-            return Err(ErrorCode::CursorExpired);
-        }
+        self.view.check(reconnect)?;
         let state = self.status.lock().map_err(|_| ErrorCode::Internal)?;
         let done = state.state != ProcessState::Running;
         let earliest = state.stdout.start;
         let output = state.stdout.read(cursor, limit, done)?;
-        self.last_view = Instant::now();
+        self.view.observe(cursor);
         Ok(TerminalOutput { earliest, output })
     }
 
     pub async fn cancel(&self) -> CapabilityResult<()> {
         {
             let mut state = self.status.lock().map_err(|_| ErrorCode::Internal)?;
-            if state.state != ProcessState::Running {
+            if state.exit.is_some() {
                 return Ok(());
+            }
+            if state.state != ProcessState::Running {
+                return Err(ErrorCode::CapabilityChannelLost);
             }
             state.cancelled = true;
         }
+        self.progress.notify_one();
         deadline(self.writer.signal(Sig::KILL))
-            .await?
+            .await
+            .map_err(|_| ErrorCode::CapabilityChannelLost)?
             .map_err(|_| ErrorCode::CapabilityChannelLost)?;
         deadline(async {
             loop {
                 let changed = self.completion.notified();
-                if self.status.lock().map_err(|_| ErrorCode::Internal)?.state
-                    != ProcessState::Running
                 {
-                    return Ok(());
+                    let state = self.status.lock().map_err(|_| ErrorCode::Internal)?;
+                    if state.exit.is_some() {
+                        return Ok(());
+                    }
+                    if state.state != ProcessState::Running {
+                        return Err(ErrorCode::CapabilityChannelLost);
+                    }
                 }
                 changed.await;
             }
@@ -367,12 +395,50 @@ pub(super) async fn acknowledge(
     .await?
 }
 
-enum End {
-    Exited(u32),
+pub(super) async fn close_channel(channel: &russh::Channel<client::Msg>) -> CapabilityResult<()> {
+    deadline(channel.close())
+        .await
+        .map_err(|_| ErrorCode::CapabilityChannelLost)?
+        .map_err(|_| ErrorCode::CapabilityChannelLost)
+}
+
+#[derive(Clone, Copy)]
+enum Exit {
+    Code(u32),
     Signal,
-    Overflow,
-    Timeout,
-    Lost,
+}
+
+async fn buffer(
+    mut data: &[u8],
+    stderr: bool,
+    cap: usize,
+    terminal: bool,
+    status: &Mutex<Status>,
+    progress: &Notify,
+) {
+    loop {
+        let changed = progress.notified();
+        {
+            let Ok(mut state) = status.lock() else { return };
+            let cancelled = state.cancelled;
+            let output = if stderr {
+                &mut state.stderr
+            } else {
+                &mut state.stdout
+            };
+            if terminal {
+                output.push(data, cap, true);
+                return;
+            }
+            let count = data.len().min(cap.saturating_sub(output.data.len()));
+            output.data.extend(&data[..count]);
+            data = &data[count..];
+            if data.is_empty() || cancelled {
+                return;
+            }
+        }
+        changed.await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -381,66 +447,82 @@ async fn pump(
     writer: Arc<ChannelWriteHalf<client::Msg>>,
     status: Arc<Mutex<Status>>,
     completion: Arc<Notify>,
-    uncertainty: Option<Arc<AtomicUsize>>,
+    progress: Arc<Notify>,
+    mut attempt: Option<Attempt<MAX_SSH_JOBS>>,
     cap: usize,
     terminal: bool,
     end: Instant,
 ) {
-    let alarm = sleep_until(end);
-    tokio::pin!(alarm);
-    let mut exit = None;
-    let cause = loop {
-        let message = tokio::select! {
-            biased;
-            () = &mut alarm => break End::Timeout,
-            message = reader.wait() => message,
-        };
-        let (data, error) = match message {
-            Some(ChannelMsg::Data { data }) => (data, false),
-            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => (data, !terminal),
-            Some(ChannelMsg::ExitStatus { exit_status }) => {
-                exit = Some(End::Exited(exit_status));
-                continue;
+    let run = async {
+        while let Some(message) = reader.wait().await {
+            let exit = match message {
+                ChannelMsg::Data { data } => {
+                    buffer(&data, false, cap, terminal, &status, &progress).await;
+                    continue;
+                }
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    buffer(&data, !terminal, cap, terminal, &status, &progress).await;
+                    continue;
+                }
+                ChannelMsg::ExitStatus { exit_status } => Exit::Code(exit_status),
+                ChannelMsg::ExitSignal { .. } => Exit::Signal,
+                ChannelMsg::Close => break,
+                _ => continue,
+            };
+            let Ok(mut state) = status.lock() else { return };
+            if state.exit.is_none() {
+                if let Some(attempt) = attempt.take() {
+                    let _ = attempt.settle();
+                }
+                state.exit = Some(exit);
+                completion.notify_one();
             }
-            Some(ChannelMsg::ExitSignal { .. }) => {
-                exit = Some(End::Signal);
-                continue;
-            }
-            Some(ChannelMsg::Close) | None => break exit.unwrap_or(End::Lost),
-            _ => continue,
-        };
-        let Ok(mut state) = status.lock() else { return };
-        let output = if error {
-            &mut state.stderr
-        } else {
-            &mut state.stdout
-        };
-        if !output.push(&data, cap, terminal) {
-            break End::Overflow;
         }
     };
-    if matches!(cause, End::Overflow | End::Timeout | End::Lost) {
-        if let Some(counter) = uncertainty {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-        let _ = deadline(writer.signal(Sig::KILL)).await;
-        let _ = deadline(writer.close()).await;
-    }
+    let expired = tokio::time::timeout_at(end, run).await.is_err();
+    let mut needs_cleanup = expired;
     if let Ok(mut state) = status.lock() {
-        (state.state, state.code, state.failure) = match cause {
-            End::Exited(code) => (ProcessState::Exited, i32::try_from(code).ok(), None),
-            End::Signal if state.cancelled => (ProcessState::Cancelled, None, None),
-            End::Signal | End::Lost => (ProcessState::Failed, None, Some(Error::Io)),
-            End::Overflow => (ProcessState::Failed, None, Some(Error::LimitExceeded)),
-            End::Timeout => (ProcessState::TimedOut, None, Some(Error::DeadlineExceeded)),
+        (state.state, state.code, state.failure) = match state.exit {
+            Some(Exit::Code(code)) => (ProcessState::Exited, i32::try_from(code).ok(), None),
+            Some(Exit::Signal) if state.cancelled => (ProcessState::Cancelled, None, None),
+            Some(Exit::Signal) => (ProcessState::Failed, None, Some(Error::Io)),
+            None => {
+                needs_cleanup = true;
+                (ProcessState::Unknown, None, None)
+            }
         };
     }
+    drop(attempt);
     completion.notify_one();
+    if needs_cleanup {
+        let unknown = status.lock().is_ok_and(|state| state.exit.is_none());
+        if unknown {
+            let _ = deadline(writer.signal(Sig::KILL)).await;
+        }
+        let _ = deadline(writer.close()).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_pty_cursor_does_not_extend_the_exact_attach_deadline() {
+        let start = Instant::now();
+        let mut view = View {
+            last_progress: start,
+            acknowledged: None,
+        };
+        view.observe(0);
+        let window = Duration::from_secs(30);
+        tokio::time::advance(window - Duration::from_millis(1)).await;
+        assert_eq!(view.check(window), Ok(()));
+        view.observe(0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(start.elapsed(), window);
+        assert_eq!(view.check(window), Err(ErrorCode::CursorExpired));
+    }
 
     #[test]
     fn command_output_exhaustion_caps_memory_and_terminal_replay_keeps_the_tail() {
