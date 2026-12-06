@@ -5431,3 +5431,176 @@ async fn retiring_a_remote_pin_requires_the_new_key_to_be_served() {
         .unwrap();
     group.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn revoked_raft_learner_fences_domain_removal_and_reenrolment_until_departure() {
+    use canaveral_domain::{
+        Actor, Applied, ErrorCode, Mutation, NodeActor, NodeState, Record, Resource, Transaction,
+    };
+    let seed = review_seed(290);
+    println!("seed {seed}: revoked learner still receives Raft entries");
+    let group = Group::start_group(seed, 2, GateMode::Test, true).await;
+    let local = group.id(0);
+    let learner = group.identities[1];
+    let id = learner.node_id;
+    for index in 0..2 {
+        let database = &group.node(index).database;
+        database.set_membership_domain_effect(Arc::new(EligibleControlFixture));
+        database
+            .run(move |handle| {
+                let mut rows = crate::records::Rows::new(&handle.connection, None);
+                let mut node = rows.node(local)?.unwrap();
+                node.id = id;
+                node.cluster.control_ca = Some(control_ca(1));
+                rows.put(test_node_key(id), Record::Resource(Resource::Node(node)))
+            })
+            .await
+            .unwrap();
+    }
+
+    let store = group.node(0);
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let demotion = MembershipIntent {
+        operation_id: Uuid::from_u128(9_330),
+        expected_revision: revision,
+        change: MembershipChange::Transition {
+            voters: BTreeSet::from([local]),
+            departing: BTreeMap::from([(id, DepartingVoter::RetainLearner { keep_ca: false })]),
+        },
+    };
+    store.prepare_membership(demotion.clone()).await.unwrap();
+    let receipt = apply_test_membership(store, demotion.operation_id, revision)
+        .await
+        .unwrap();
+    group.applied(1, receipt.position.index).await;
+    let evidence = store
+        .committed_trust_evidence(receipt.position)
+        .await
+        .unwrap();
+    assert!(evidence.configuration.learners.contains_key(&id));
+    assert!(!evidence.trust_bundle.contains_key(&id));
+    let before = store
+        .database
+        .snapshot(move |rows| rows.node(id))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!before.cluster.roles.control && before.cluster.control_ca.is_none());
+
+    let remove = |seq, node: &canaveral_domain::Node| {
+        let Command::V2(mut command) = edit(seq);
+        command.if_match = Some(node.version);
+        command.mutation = Mutation::RemoveNode {
+            node: NodeActor {
+                node_id: id,
+                incarnation: node.cluster.incarnation,
+            },
+            force: true,
+        };
+        Command::V2(command)
+    };
+    assert_eq!(
+        store.propose(remove(9_331, &before)).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into()
+    );
+    let through = store.health().await.unwrap().last_applied.unwrap();
+    group.applied(1, through).await;
+    for index in 0..2 {
+        assert_eq!(
+            group
+                .node(index)
+                .database
+                .snapshot(move |rows| rows.node(id))
+                .await
+                .unwrap(),
+            Some(before.clone())
+        );
+        // Model the rows of an affected installation that removed the node
+        // before this guard existed. The Raft learner still has incarnation 1.
+        let mut removed = before.clone();
+        removed.cluster.state = NodeState::Removed;
+        group
+            .node(index)
+            .database
+            .run(move |handle| {
+                crate::records::Rows::new(&handle.connection, None)
+                    .put(test_node_key(id), Record::Resource(Resource::Node(removed)))
+            })
+            .await
+            .unwrap();
+    }
+
+    let verifier = serde_json::from_value(serde_json::to_value([28_u8; 32]).unwrap()).unwrap();
+    let Command::V2(mut create_token) = edit(9_332);
+    create_token.mutation = Mutation::CreateJoinToken {
+        id: Uuid::from_u128(9_332),
+        verifier,
+        ttl_seconds: Some(60),
+        name: None,
+        roles: None,
+    };
+    assert!(matches!(
+        store.propose(Command::V2(create_token)).await.unwrap(),
+        Outcome::V1(Applied::Resource(Resource::JoinToken(_)))
+    ));
+    let Command::V2(mut enrol) = edit(9_333);
+    enrol.if_match = None;
+    enrol.actor = Actor::Join(verifier);
+    enrol.mutation = Mutation::EnrolNode {
+        node_id: id,
+        previous_incarnation: Some(learner.incarnation),
+        name: "Returning member".into(),
+        inventory: before.inventory.clone(),
+        mesh_public_key: "replacement-key".into(),
+        enrolment_public_key: None,
+        endpoints: vec![],
+    };
+    let enrol = Command::V2(enrol);
+    assert_eq!(
+        store.propose(enrol.clone()).await.unwrap(),
+        Applied::Rejected(ErrorCode::Forbidden).into()
+    );
+    let through = store.health().await.unwrap().last_applied.unwrap();
+    group.applied(1, through).await;
+    for index in 0..2 {
+        let row = group
+            .node(index)
+            .database
+            .snapshot(move |rows| rows.node(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.cluster.incarnation, learner.incarnation);
+        assert_eq!(row.cluster.state, NodeState::Removed);
+    }
+
+    let revision = store.view().await.unwrap().committed.revision.unwrap();
+    let departure = MembershipIntent {
+        operation_id: Uuid::from_u128(9_334),
+        expected_revision: revision,
+        change: MembershipChange::RemoveLearner { identity: learner },
+    };
+    store.prepare_membership(departure.clone()).await.unwrap();
+    store
+        .apply_membership(departure.operation_id, revision)
+        .await
+        .unwrap();
+    assert!(!store
+        .view()
+        .await
+        .unwrap()
+        .committed
+        .peers
+        .contains_key(&id));
+    let Outcome::V1(Applied::Resource(Resource::Node(replaced))) =
+        store.propose(enrol).await.unwrap()
+    else {
+        panic!("re-enrolment remained fenced after departure");
+    };
+    assert_eq!(replaced.cluster.incarnation, learner.incarnation + 1);
+    assert_eq!(
+        store.propose(remove(9_335, &replaced)).await.unwrap(),
+        Applied::Empty.into()
+    );
+    group.close().await;
+}

@@ -784,9 +784,9 @@ pub(crate) fn permits_node_writes(
     tx: &Connection,
     marker: StoreMarker,
     rows: &crate::records::Rows<'_>,
-    effect: &dyn MembershipDomainEffect,
+    effect: Option<&dyn MembershipDomainEffect>,
 ) -> StorageResult<bool> {
-    let Some(writes) = rows.node_writes() else {
+    let Some(writes) = rows.node_writes().filter(|writes| !writes.is_empty()) else {
         return Ok(true);
     };
     let Some(membership): Option<Membership> = raft_state(tx, MEMBERSHIP)? else {
@@ -795,24 +795,34 @@ pub(crate) fn permits_node_writes(
     let state = control_state(tx)?;
     let voters: BTreeSet<_> = membership.voter_ids().collect();
     for (id, before) in writes {
-        let protected = voters.contains(id)
-            || membership
-                .get_node(id)
-                .is_some_and(|member| member.ca.is_some())
-                && !state.revoked_learner_cas.contains(id);
-        if let Some(before) = before.as_ref().filter(|_| protected) {
-            let Some(after) = rows.node(*id)? else {
-                return Ok(false);
-            };
-            if before.cluster.incarnation != after.cluster.incarnation
-                || (before.cluster.state == NodeState::Active
+        let Some(member) = membership.get_node(id) else {
+            continue;
+        };
+        let Some(after) = rows.node(*id)? else {
+            return Ok(false);
+        };
+        if after.cluster.incarnation != member.incarnation()
+            || before.as_ref().is_some_and(|before| {
+                before.cluster.incarnation != after.cluster.incarnation
+                    || (before.cluster.state != NodeState::Removed
+                        && after.cluster.state == NodeState::Removed)
+            })
+        {
+            return Ok(false);
+        }
+        let protects_authority = effect.is_some()
+            && (voters.contains(id)
+                || (member.ca.is_some() && !state.revoked_learner_cas.contains(id)));
+        if protects_authority
+            && before.as_ref().is_some_and(|before| {
+                (before.cluster.state == NodeState::Active
                     && after.cluster.state != NodeState::Active)
-                || (before.cluster.roles.control && !after.cluster.roles.control)
-                || (before.cluster.control_ca.is_some()
-                    && before.cluster.control_ca != after.cluster.control_ca)
-            {
-                return Ok(false);
-            }
+                    || (before.cluster.roles.control && !after.cluster.roles.control)
+                    || (before.cluster.control_ca.is_some()
+                        && before.cluster.control_ca != after.cluster.control_ca)
+            })
+        {
+            return Ok(false);
         }
     }
     if let Some(pending) = state
@@ -830,7 +840,7 @@ pub(crate) fn permits_node_writes(
             _ => false,
         };
         if touches_admission {
-            return eligible_admission(tx, marker, &pending.intent, Some(effect));
+            return eligible_admission(tx, marker, &pending.intent, effect);
         }
     }
     Ok(true)

@@ -25,10 +25,10 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 17, state format 17 and Raft format 14. Open checks the database and
+schema 18, state format 18 and Raft format 15. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-schemas 12 through 16, and replication-only stores require a fresh
+schemas 12 through 17, and replication-only stores require a fresh
 state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
@@ -60,7 +60,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP09`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP10`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
 floor, latest cursor, record count and committed control state. Records
@@ -147,8 +147,12 @@ A voter change commits the joint voter sets before appending the final set.
 After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
+The daemon can pass an already-bound Tokio TCP listener to
+`TlsTransport::from_enrolled_listener`. The transport takes ownership
+and uses the socket's existing address with the enrolled TLS checks.
+
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/7`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/8`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -164,7 +168,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each `CNV7` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV8` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -312,7 +316,10 @@ The store checks it while applying the intent and before submitting the
 membership entry to Raft. Promotions check the newly added voters.
 Ordinary commands execute in a savepoint. They cannot invalidate the
 eligibility of a pending admission or remove the role or CA of a voter
-or trusted learner. They roll back domain writes, receipts and
+or trusted learner. Every Raft member keeps its domain incarnation and
+cannot be marked removed while it remains in the configuration. This
+includes learners whose control role and CA have already been revoked.
+Rejected commands roll back domain writes, receipts and
 change records together on refusal. Membership removal can project the loss
 of authority directly in the same transaction. The daemon supplies active
 node, incarnation, role, CA and key checks, plus this projection.

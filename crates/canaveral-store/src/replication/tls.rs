@@ -20,7 +20,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const ALPN: &[u8] = b"canaveral-store/7";
+const ALPN: &[u8] = b"canaveral-store/8";
 const IDENTITY_PREFIX: &str = "urn:canaveral:store:";
 
 /// Mutual TLS 1.3. In addition to trust chains and key possession, the lane
@@ -72,7 +72,10 @@ impl TlsTransport {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
-        Self::bind_with_peers(address, authorities, certificates, key, None).await
+        let [leaf]: [CertificateDer<'static>; 1] =
+            certificates.try_into().map_err(|_| refused())?;
+        let listener = TcpListener::bind(address).await?;
+        Self::from_listener(listener, authorities, leaf, key, None)
     }
 
     pub async fn bind_enrolled(
@@ -82,30 +85,33 @@ impl TlsTransport {
         key: PrivateKeyDer<'static>,
         enrolled: EnrolledPeers,
     ) -> io::Result<Self> {
-        Self::bind_with_peers(
-            address,
-            authorities,
-            vec![leaf],
-            key,
-            Some(Arc::new(enrolled)),
-        )
-        .await
+        let listener = TcpListener::bind(address).await?;
+        Self::from_enrolled_listener(listener, authorities, leaf, key, enrolled)
     }
 
-    async fn bind_with_peers(
-        address: SocketAddr,
+    /// Take ownership of a listener whose address is already reserved.
+    pub fn from_enrolled_listener(
+        listener: TcpListener,
         authorities: RootCertStore,
-        certificates: Vec<CertificateDer<'static>>,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        enrolled: EnrolledPeers,
+    ) -> io::Result<Self> {
+        Self::from_listener(listener, authorities, leaf, key, Some(Arc::new(enrolled)))
+    }
+
+    fn from_listener(
+        listener: TcpListener,
+        authorities: RootCertStore,
+        leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         enrolled: Option<Arc<EnrolledPeers>>,
     ) -> io::Result<Self> {
-        let [leaf]: [CertificateDer<'static>; 1] =
-            certificates.try_into().map_err(|_| refused())?;
         let identity = certificate_identity(&leaf)?;
         let credentials = Credentials::new(authorities, leaf, key, enrolled, None)?;
         let (trust_revision, _) = tokio::sync::watch::channel(0);
         Ok(Self {
-            listener: TcpListener::bind(address).await?,
+            listener,
             credentials: Mutex::new(credentials),
             trust_revision,
             handshakes: Mutex::default(),

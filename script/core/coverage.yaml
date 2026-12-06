@@ -765,6 +765,18 @@ coverage:
         tests:
           - canaveral_store::replication::tests::single_voter_command_requires_the_exact_effective_stable_revision
   - capabilities:
+      - feature:raft-learner-domain-incarnation-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::revoked_raft_learner_fences_domain_removal_and_reenrolment_until_departure
+  - capabilities:
+      - feature:enrolled-tls-prebound-listener
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins
+  - capabilities:
       - feature:first-leaf-pin-refused
       - feature:tls-alternate-pin-overlap
     checks:

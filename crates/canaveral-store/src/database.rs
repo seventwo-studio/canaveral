@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 17;
-pub(crate) const RAFT_FORMAT: u32 = 14;
+pub(crate) const SCHEMA_VERSION: u32 = 18;
+pub(crate) const RAFT_FORMAT: u32 = 15;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -442,6 +442,10 @@ impl Database {
         let database = self.clone();
         self.run(move |handle| database.reconcile_trust(&handle.connection))
             .await
+    }
+
+    pub(crate) fn is_replicated(&self) -> bool {
+        self.connections.trust_transport.get().is_some()
     }
 
     pub(crate) fn applied_trust(
@@ -891,7 +895,7 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=16 => {}
+            5..=17 => {}
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

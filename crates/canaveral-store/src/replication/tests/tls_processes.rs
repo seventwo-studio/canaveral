@@ -813,7 +813,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/7".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/8".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -971,6 +971,7 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
         b"canaveral-store/4",
         b"canaveral-store/5",
         b"canaveral-store/6",
+        b"canaveral-store/7",
     ] {
         let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
         let mut old =
@@ -1082,15 +1083,19 @@ async fn enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins()
     let enrolled = [(identity(2), parsed.public_key().raw.to_vec())]
         .into_iter()
         .collect();
-    let first = TlsTransport::bind_enrolled(
-        "127.0.0.1:0".parse().unwrap(),
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    reserved.set_nonblocking(true).unwrap();
+    let reserved = tokio::net::TcpListener::from_std(reserved).unwrap();
+    let first = TlsTransport::from_enrolled_listener(
+        reserved,
         roots(ca.der().clone()),
         a_leaf.clone(),
         a_key.clone_key(),
         enrolled,
     )
-    .await
     .unwrap();
+    assert_eq!(first.local_addr().unwrap(), address);
     let forged = TlsTransport::bind(
         "127.0.0.1:0".parse().unwrap(),
         roots(ca.der().clone()),

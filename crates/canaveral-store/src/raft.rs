@@ -631,9 +631,10 @@ fn apply_domain_command(
     mut rows: Rows<'_>,
     command: Command,
 ) -> StorageResult<Outcome> {
-    let Some(effect) = database.membership_domain_effect() else {
+    if !database.is_replicated() {
         return apply(&mut rows, command);
-    };
+    }
+    let effect = database.membership_domain_effect();
     tx.execute_batch("SAVEPOINT control_command")
         .map_err(sql_error)?;
     rows.track_node_writes();
