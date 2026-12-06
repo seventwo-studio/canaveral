@@ -3828,6 +3828,7 @@ components:
         intervalSeconds: { type: integer, minimum: 1, maximum: 3600 }
         timeoutSeconds: { type: integer, minimum: 1, maximum: 3600 }
         failureThreshold: { type: integer, minimum: 1, maximum: 20 }
+        successThreshold: { type: integer, minimum: 1, maximum: 20, default: 2 }
     PermanentServicePort:
       type: object
       required: [ name, port ]
@@ -3873,7 +3874,11 @@ components:
           items: { $ref: "#/components/schemas/PermanentContainer" }
           minItems: 1
           maxItems: 8
-        replicas: { type: integer, minimum: 1, maximum: 32 }
+        replicas:
+          type: integer
+          minimum: 1
+          maximum: 32
+          description: Desired count. Scale-down retires highest ordinals first and retains reservations pending proof. A service with writable volumes is limited to one replica.
     PermanentRouteConfig:
       type: object
       required: [ listener, backend, audience ]
@@ -4011,7 +4016,8 @@ components:
           not_ready,
           host_uncertain,
           management_drift,
-          deletion_pending
+          deletion_pending,
+          scaling_down
         ]
     PermanentCondition:
       type: object

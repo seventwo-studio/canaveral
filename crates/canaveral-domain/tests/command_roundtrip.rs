@@ -609,6 +609,7 @@ fn samples() -> Golden {
                     interval_seconds: 10,
                     timeout_seconds: 2,
                     failure_threshold: 3,
+                    success_threshold: 2,
                 }),
                 restart_policy: RestartPolicy::OnFailure,
                 volumes: vec![],
@@ -792,6 +793,23 @@ fn samples() -> Golden {
             },
         ),
     ];
+    let service_mutations = [
+        Mutation::FinishServiceScaleDown {
+            object: permanent_object,
+            replica: 2,
+        },
+        Mutation::ReportServiceProbe {
+            work,
+            report: ServiceProbeReport {
+                version: 1,
+                container: 0,
+                sequence: 5,
+                passed: true,
+            },
+        },
+        Mutation::RefreshServiceReadiness { work },
+    ]
+    .map(|mutation| (Actor::Node(node), mutation));
     let volume = volume_object(project, id);
     let volume_spec = VolumeSpec {
         size_bytes: 4096,
@@ -895,6 +913,7 @@ fn samples() -> Golden {
         .chain(ephemeral_mutations)
         .chain([relative])
         .chain(permanent_mutations)
+        .chain(service_mutations)
         .chain(storage_mutations)
         .map(|(actor, mutation)| {
             Command::V2(CommandV2 {

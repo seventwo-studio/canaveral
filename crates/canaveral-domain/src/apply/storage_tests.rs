@@ -160,7 +160,7 @@ impl Volumes {
                 project: self.project,
                 resource_kind: PermanentKind::Service,
             },
-            id(900),
+            id(u128::from(self.sequence)),
         );
         let spec = serde_json::from_value(serde_json::json!({
             "schemaVersion": 1, "name": "with-data",
@@ -394,9 +394,10 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
     let mut host = fixture_node(&f.tx, HOST);
     host.cluster.budgets.permanent.disk_bytes = 8192;
     put_node(&mut f.tx, host);
-    let object = f.workload(volume, 2);
+    let object = f.workload(volume, 1);
+    let second_object = f.workload(volume, 1);
     let first = f.grant(object, 0);
-    let second = f.grant(object, 1);
+    let second = f.grant(second_object, 0);
     let mut host = fixture_node(&f.tx, HOST);
     host.cluster.roles.control = false;
     put_node(&mut f.tx, host);

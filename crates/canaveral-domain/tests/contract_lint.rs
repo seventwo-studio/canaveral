@@ -513,7 +513,7 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                 .as_u64()
                 .zip(constraint.as_u64())
                 .is_some_and(|(value, divisor)| divisor != 0 && value.is_multiple_of(divisor)),
-            "description" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
+            "description" | "default" | "readOnly" | "contentEncoding" | "contentMediaType" => true,
             other => panic!("unsupported schema keyword {other}"),
         };
         if !passed {

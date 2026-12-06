@@ -25,7 +25,7 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 20, state format 20 and Raft format 17. Open checks the database and
+schema 21, state format 21 and Raft format 18. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schema 9 and replication-only stores require a fresh
 state directory. Creating that directory initializes the epoch and snapshot

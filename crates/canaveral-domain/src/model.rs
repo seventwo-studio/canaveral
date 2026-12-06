@@ -561,6 +561,17 @@ pub enum Mutation {
         replica: u16,
         permit_id: Version,
     },
+    ReportServiceProbe {
+        work: crate::PermanentWork,
+        report: crate::ServiceProbeReport,
+    },
+    RefreshServiceReadiness {
+        work: crate::PermanentWork,
+    },
+    FinishServiceScaleDown {
+        object: Object,
+        replica: u16,
+    },
     ConfirmPermanentRemoval {
         object: Object,
     },

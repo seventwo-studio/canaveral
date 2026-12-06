@@ -1,6 +1,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod service;
+
 const MAX_TRACKED_RUNS: usize = 64;
 
 pub(super) fn usage(
@@ -146,6 +148,31 @@ fn report_permit(
     }
 }
 
+fn replica_span(
+    reader: &impl Reader,
+    object: Object,
+    value: &PermanentResource,
+) -> StorageResult<u16> {
+    match reader.get(&RecordKey::ServiceReplicaSpan(object))? {
+        None => Ok(value.spec.replica_count()),
+        Some(Record::ServiceReplicaSpan(span))
+            if span > value.spec.replica_count() && span <= MAX_SERVICE_REPLICAS =>
+        {
+            Ok(span)
+        }
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+pub(super) fn retiring_replica(
+    reader: &impl Reader,
+    object: Object,
+    value: &PermanentResource,
+) -> StorageResult<Option<u16>> {
+    let span = replica_span(reader, object, value)?;
+    Ok((span > value.spec.replica_count()).then_some(span - 1))
+}
+
 fn confirmed(
     reader: &impl Reader,
     object: Object,
@@ -240,6 +267,10 @@ fn ensure_unbound(
         }
         plan.put(RecordKey::PermanentPermit(object, replica), Record::Pruned);
         plan.put(RecordKey::PermanentRestart(object, replica), Record::Pruned);
+        plan.put(
+            RecordKey::ServiceRestartStreak(object, replica),
+            Record::Pruned,
+        );
     }
     Ok(())
 }
@@ -419,7 +450,8 @@ fn validate_report(
 ) -> Decision<()> {
     let stopped = report.state == ReplicaState::Stopped;
     if report.generation != permit.generation
-        || report.replica >= value.spec.replica_count()
+        || report.replica >= replica_span(reader, object, value)?
+        || (!stopped && report.replica >= value.spec.replica_count())
         || !(1..=MAX_API_INTEGER).contains(&report.sequence)
         || (!stopped
             && (value.state == PermanentState::Deleting || report.generation != value.generation))
@@ -491,6 +523,17 @@ pub(super) fn restart_blocked(
             }),
         _ => Err(StoreError::Corrupt),
     }
+}
+
+fn restart_reserved(
+    reader: &impl Reader,
+    object: Object,
+    replica: u16,
+    value: &PermanentResource,
+) -> StorageResult<bool> {
+    Ok(value.spec.kind() == PermanentKind::Service
+        && matches!(reader.get(&RecordKey::PermanentRestart(object, replica))?,
+            Some(Record::PermanentRestart(restart)) if restart.generation == value.generation && restart.retry_at.is_some()))
 }
 
 fn accept_observation(
@@ -575,25 +618,60 @@ fn accept_observation(
             run.exit = None;
         }
     }
-    let absent_after_exit =
-        live && sample.state == Absent && run.exit.is_some_and(|exit| exit.count == sample.exits);
-    if absent_after_exit {
+    let service = value.spec.kind() == PermanentKind::Service;
+    let retire_after_exit = live
+        && run.exit.is_some_and(|exit| {
+            exit.count == sample.exits
+                && (sample.state == Absent
+                    || (service
+                        && exit.restart
+                        && run.hold.is_none()
+                        && matches!(
+                            sample.state,
+                            Exited {
+                                pending_hold: None,
+                                ..
+                            }
+                        )))
+        });
+    if retire_after_exit {
         let exit = run.exit.ok_or(StoreError::Corrupt)?;
+        let mut count = exit.count;
+        if service {
+            let key = RecordKey::ServiceRestartStreak(work.object, work.replica);
+            count = match reader.get(&key)? {
+                Some(Record::ServiceRestartStreak { generation, count })
+                    if generation == work.generation() =>
+                {
+                    count.saturating_add(1)
+                }
+                Some(Record::ServiceRestartStreak { .. }) | None => 1,
+                _ => return Err(StoreError::Corrupt.into()),
+            };
+            plan.put(
+                key,
+                Record::ServiceRestartStreak {
+                    generation: work.generation(),
+                    count,
+                },
+            );
+        }
         plan.put(
             RecordKey::PermanentRestart(work.object, work.replica),
             Record::PermanentRestart(PermanentRestart {
                 generation: work.generation(),
                 retry_at: exit
                     .restart
-                    .then(|| exit.observed_at.saturating_add(1 << exit.count.min(6))),
+                    .then(|| exit.observed_at.saturating_add(1 << count.min(6))),
             }),
         );
         run.retiring = true;
     }
 
+    let ready = service::observe(plan, reader, value, work, sample)?;
     let state = match sample.state {
         Absent if current && run.retiring => Some(ReplicaState::Stopped),
-        Running { ready } if live => Some(if ready {
+        Running { .. } if live => Some(if ready {
             ReplicaState::Ready
         } else {
             ReplicaState::NotReady
@@ -791,6 +869,7 @@ fn update_run(
                 report_changed = true;
             }
             storage::mark_stopped(plan, reader, work)?;
+            plan.put(RecordKey::ServiceHealth(work.permit.id), Record::Pruned);
             plan.put(run_key(work), Record::Pruned);
             None
         }
@@ -925,6 +1004,9 @@ pub(super) fn execution(
     Ok(PermanentExecution {
         volumes: storage::requirements(reader, &resource, replica, permit)?,
         restart_blocked: restart_blocked(reader, object, replica, resource.generation)?,
+        restart_reserved: restart_reserved(reader, object, replica, &resource)?,
+        refresh_service_readiness: service::needs_refresh(reader, &resource, permit, &runs)?,
+        retiring_replica: retiring_replica(reader, object, &resource)?,
         resource,
         permit,
         runnable,
@@ -1009,12 +1091,11 @@ fn is_run_condition(condition: &PermanentCondition) -> bool {
 fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
     value.version = value.version.checked_add(1).ok_or(StoreError::Corrupt)?;
     let mut projected = conditions(&value);
-    projected.extend(
-        value
-            .conditions
-            .into_iter()
-            .filter(|condition| is_run_condition(condition) || is_volume_condition(condition)),
-    );
+    projected.extend(value.conditions.into_iter().filter(|condition| {
+        is_run_condition(condition)
+            || is_volume_condition(condition)
+            || condition.kind == PermanentConditionType::ScalingDown
+    }));
     value.conditions = projected;
     let list_key = RecordKey::Subject(Subject::Object(obj(
         Collection::PermanentLive {
@@ -1036,8 +1117,11 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
         PermitPermanentReport { .. }
         | SetPermanentProtection { .. }
         | FencePermanentExecution { .. }
+        | FinishServiceScaleDown { .. }
         | ConfirmPermanentRemoval { .. } => scheduler_control(reader, identity),
-        UpdatePermanentRun { work, .. } => {
+        UpdatePermanentRun { work, .. }
+        | ReportServiceProbe { work, .. }
+        | RefreshServiceReadiness { work } => {
             if !matches!(identity, Identity::Node(node) if node == work.node()) {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             }
@@ -1074,8 +1158,11 @@ pub(super) fn prepare(
         | ReportPermanent { object, .. }
         | FencePermanentExecution { object, .. }
         | SetPermanentProtection { object, .. }
+        | FinishServiceScaleDown { object, .. }
         | ConfirmPermanentRemoval { object } => object,
-        UpdatePermanentRun { work, .. } => work.object,
+        UpdatePermanentRun { work, .. }
+        | ReportServiceProbe { work, .. }
+        | RefreshServiceReadiness { work } => work.object,
         _ => return Err(StoreError::Corrupt.into()),
     };
     let Collection::Permanent {
@@ -1163,6 +1250,14 @@ pub(super) fn prepare(
         }
     }
     match &command.mutation {
+        ReportServiceProbe { work, report } => {
+            service::report(&mut plan, reader, &mut value, *work, *report)?;
+            return Ok(plan);
+        }
+        RefreshServiceReadiness { work } => {
+            service::refresh(&mut plan, reader, &mut value, *work)?;
+            return Ok(plan);
+        }
         UpdatePermanentRun { work, update } => {
             if update_run(&mut plan, reader, &mut value, *work, *update)? {
                 publish(&mut plan, object, value)?;
@@ -1199,28 +1294,57 @@ pub(super) fn prepare(
                 return Err(ErrorCode::PermanentManagementConflict.into());
             }
             if value.spec != spec {
-                let first = if value.spec.placement_shape() == spec.placement_shape() {
-                    spec.replica_count()
+                let previous_count = value.spec.replica_count();
+                let next_count = spec.replica_count();
+                let count_only = previous_count != next_count
+                    && value.spec.with_replica_count(next_count) == spec;
+                let span = replica_span(reader, object, &value)?;
+                if span > previous_count && (!count_only || next_count > previous_count) {
+                    return Err(ErrorCode::PermanentBusy.into());
+                }
+                if count_only {
+                    if next_count < previous_count {
+                        plan.put(
+                            RecordKey::ServiceReplicaSpan(object),
+                            Record::ServiceReplicaSpan(span),
+                        );
+                        if !value
+                            .conditions
+                            .iter()
+                            .any(|entry| entry.kind == PermanentConditionType::ScalingDown)
+                        {
+                            value
+                                .conditions
+                                .push(PermanentConditionType::ScalingDown.condition());
+                        }
+                    } else {
+                        update_quota(&mut plan, reader, project, Some(&value.spec), Some(&spec))?;
+                    }
                 } else {
-                    0
-                };
-                ensure_unbound(&mut plan, reader, object, &value, first)?;
-                value
-                    .observed
-                    .retain(|report| report.replica < spec.replica_count());
-                update_quota(&mut plan, reader, project, Some(&value.spec), Some(&spec))?;
-                storage::update_references(
-                    &mut plan,
-                    object,
-                    project,
-                    Some(&value.spec),
-                    Some(&spec),
-                );
-                value
-                    .conditions
-                    .retain(|condition| !is_volume_condition(condition));
+                    let first = if value.spec.placement_shape() == spec.placement_shape() {
+                        spec.replica_count()
+                    } else {
+                        0
+                    };
+                    ensure_unbound(&mut plan, reader, object, &value, first)?;
+                    value
+                        .observed
+                        .retain(|report| report.replica < spec.replica_count());
+                    update_quota(&mut plan, reader, project, Some(&value.spec), Some(&spec))?;
+                    storage::update_references(
+                        &mut plan,
+                        object,
+                        project,
+                        Some(&value.spec),
+                        Some(&spec),
+                    );
+                    value
+                        .conditions
+                        .retain(|condition| !is_volume_condition(condition));
+                    value.generation =
+                        value.generation.checked_add(1).ok_or(StoreError::Corrupt)?;
+                }
                 value.spec = spec;
-                value.generation = value.generation.checked_add(1).ok_or(StoreError::Corrupt)?;
                 if *manager != value.managed_by {
                     value.drift = Some(*manager);
                 }
@@ -1269,6 +1393,10 @@ pub(super) fn prepare(
                             object, *replica,
                         )))?
                         .is_some()
+                    && (!restart_reserved(reader, object, *replica, &value)?
+                        || runs(reader, object)?
+                            .values()
+                            .any(|run| run.work.replica == *replica))
                 {
                     return Err(ErrorCode::PermanentBusy.into());
                 }
@@ -1341,7 +1469,54 @@ pub(super) fn prepare(
             );
             return Ok(plan);
         }
+        FinishServiceScaleDown { replica, .. } => {
+            if retiring_replica(reader, object, &value)? != Some(*replica)
+                || !confirmed(reader, object, &value, *replica)?
+                || runs(reader, object)?
+                    .values()
+                    .any(|run| run.work.replica == *replica)
+            {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
+            if let Some(permit) = report_permit(reader, object, *replica)? {
+                storage::ensure_detached(reader, permit)?;
+                plan.put(
+                    RecordKey::PermanentExecutionFence(permit.id),
+                    Record::Pruned,
+                );
+            }
+            plan.put(RecordKey::PermanentPermit(object, *replica), Record::Pruned);
+            plan.put(
+                RecordKey::PermanentRestart(object, *replica),
+                Record::Pruned,
+            );
+            plan.put(
+                RecordKey::ServiceRestartStreak(object, *replica),
+                Record::Pruned,
+            );
+            let remaining = *replica;
+            let record = if remaining > value.spec.replica_count() {
+                Record::ServiceReplicaSpan(remaining)
+            } else {
+                value
+                    .conditions
+                    .retain(|entry| entry.kind != PermanentConditionType::ScalingDown);
+                Record::Pruned
+            };
+            plan.put(RecordKey::ServiceReplicaSpan(object), record);
+            update_quota(
+                &mut plan,
+                reader,
+                project,
+                Some(&value.spec.with_replica_count(remaining + 1)),
+                Some(&value.spec.with_replica_count(remaining)),
+            )?;
+            value.observed.retain(|report| report.replica != *replica);
+        }
         ConfirmPermanentRemoval { .. } => {
+            if retiring_replica(reader, object, &value)?.is_some() {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
             if value.state != PermanentState::Deleting || !runs(reader, object)?.is_empty() {
                 return Err(ErrorCode::PermanentBusy.into());
             }

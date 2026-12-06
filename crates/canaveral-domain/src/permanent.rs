@@ -119,6 +119,50 @@ pub struct HealthCheck {
     pub interval_seconds: u16,
     pub timeout_seconds: u16,
     pub failure_threshold: u8,
+    #[serde(default = "probe_success_threshold")]
+    pub success_threshold: u8,
+}
+
+const fn probe_success_threshold() -> u8 {
+    2
+}
+
+pub const SERVICE_OBSERVATION_STALE_SECONDS: Timestamp = 15;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceProbeReport {
+    pub version: u8,
+    pub container: u16,
+    pub sequence: Version,
+    pub passed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceEndpoint {
+    pub service_id: Uuid,
+    pub service_name: String,
+    pub replica_name: String,
+    pub port_name: String,
+    pub port: u16,
+    pub assignment_id: Uuid,
+    pub execution: PermanentWork,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceEndpointCursor {
+    pub replica: u16,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceEndpointPage {
+    pub revision: crate::Cursor,
+    pub clock: Timestamp,
+    pub items: Vec<ServiceEndpoint>,
+    pub next_after: Option<ServiceEndpointCursor>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -212,6 +256,7 @@ pub enum PermanentConditionType {
     HostUncertain,
     ManagementDrift,
     DeletionPending,
+    ScalingDown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -239,6 +284,7 @@ impl PermanentConditionType {
             Self::HostUncertain => "execution_unconfirmed",
             Self::ManagementDrift => "manager_changed",
             Self::DeletionPending => "removal_unconfirmed",
+            Self::ScalingDown => "replica_retirement_pending",
         };
         PermanentCondition {
             kind: self,
@@ -433,6 +479,7 @@ pub struct PermanentRestart {
 pub struct PermanentReconcileItem {
     pub object: Object,
     pub replicas: u16,
+    pub retiring: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -466,6 +513,9 @@ pub struct PermanentExecution {
     pub protection: PermanentProtection,
     pub runs: Vec<PermanentRun>,
     pub restart_blocked: bool,
+    pub restart_reserved: bool,
+    pub refresh_service_readiness: bool,
+    pub retiring_replica: Option<u16>,
     pub volumes: crate::VolumeRequirements,
 }
 
@@ -496,6 +546,14 @@ impl PermanentSpec {
             PermanentConfig::Service(service) => service.replicas,
             _ => 1,
         }
+    }
+
+    pub(crate) fn with_replica_count(&self, replicas: u16) -> Self {
+        let mut spec = self.clone();
+        if let PermanentConfig::Service(service) = &mut spec.workload {
+            service.replicas = replicas;
+        }
+        spec
     }
 
     pub(crate) fn replica_resources(&self) -> Resources {
@@ -647,6 +705,14 @@ impl PermanentSpec {
                 {
                     return Err(ErrorCode::InvalidRequest);
                 }
+                if service.replicas > 1
+                    && service
+                        .containers
+                        .iter()
+                        .any(|container| !container.volumes.is_empty())
+                {
+                    return Err(ErrorCode::VolumeWriterBusy);
+                }
                 let mut names = BTreeSet::new();
                 let mut ports = BTreeSet::new();
                 let mut numbers = BTreeSet::new();
@@ -667,6 +733,7 @@ impl PermanentSpec {
                             (1..=3600).contains(&check.interval_seconds)
                                 && (1..=check.interval_seconds).contains(&check.timeout_seconds)
                                 && (1..=20).contains(&check.failure_threshold)
+                                && (1..=20).contains(&check.success_threshold)
                                 && container.ports.iter().any(|port| port.name == check.port)
                         })
                 })

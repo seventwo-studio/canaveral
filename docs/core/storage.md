@@ -104,7 +104,7 @@ receipt supplies the operation identity. A current floor supplies the
 generation, epoch and deletion constraints. Deleted IDs remain retired
 across inventory changes, node incarnation changes and snapshots.
 
-Volume attachment exposure, dispatch proofs and engine floor records use
+Volume attachment exposure, dispatch proofs and engine floor records first used
 SQLite schema and state format 20 and Raft format 17.
 
 This package defines the domain and host exchange. The local adapter owns

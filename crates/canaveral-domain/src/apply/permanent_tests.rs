@@ -2025,10 +2025,19 @@ fn fenced_scale_down_clears_the_retired_replica_and_its_uncertainty() {
         service,
         serde_json::json!({"workload":{"config":{"replicas":1}}}),
     );
+    let pending = resource_reply(run(
+        &mut tx,
+        command(owner, 5, Some(uncertain.version), downscale),
+    ));
+    assert_eq!(pending.observed.len(), 1);
+    let finish = Mutation::FinishServiceScaleDown {
+        object: service,
+        replica: 1,
+    };
     assert_eq!(
         run(
             &mut tx,
-            command(owner, 5, Some(uncertain.version), downscale.clone())
+            command(Actor::Node(CONTROL), 9, None, finish.clone())
         ),
         Applied::Rejected(ErrorCode::PermanentBusy)
     );
@@ -2061,10 +2070,7 @@ fn fenced_scale_down_clears_the_retired_replica_and_its_uncertainty() {
             },
         ),
     );
-    let downscaled = resource_reply(run(
-        &mut tx,
-        command(owner, 8, Some(uncertain.version), downscale),
-    ));
+    let downscaled = resource_reply(run(&mut tx, command(Actor::Node(CONTROL), 8, None, finish)));
     assert!(downscaled.observed.is_empty());
     assert!(!downscaled
         .conditions

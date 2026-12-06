@@ -832,6 +832,7 @@ pub async fn store_conformance_at_with_clock<S: Store>(
     );
 
     verify_cluster(store, at, operator, owner_a, owner_b).await;
+    verify_service_receipts(store, at, operator, owner_a, a_project).await;
     let at = at + 60;
     verify_member_names(store, at, operator, owner_a, owner_b, b_project).await;
     assert_eq!(
@@ -2376,4 +2377,253 @@ mod tests {
             },
         ));
     }
+}
+
+async fn verify_service_receipts(
+    store: &impl Store,
+    at: Timestamp,
+    operator: Actor,
+    owner: Actor,
+    project: ProjectScope,
+) {
+    let get = |kind, actor| read(store, at, actor, kind);
+    let local = QueryKind::LocalNode { node_id: id(1) };
+    let View::Resource(Resource::Node(host)) =
+        get(local.clone(), Actor::Internal).await.unwrap().value
+    else {
+        panic!("no local fixture node")
+    };
+    let node = NodeActor {
+        node_id: host.id,
+        incarnation: host.cluster.incarnation,
+    };
+    let actor = Actor::Node(node);
+    let object = Object {
+        collection: Collection::Permanent {
+            project,
+            resource_kind: PermanentKind::Service,
+        },
+        id: id(90_000),
+    };
+    let mut roles = host.cluster.roles.clone();
+    roles.host.insert(HostRole::Container);
+    assert!(matches!(
+        send(
+            store,
+            at,
+            operator,
+            90_001,
+            Some(host.version),
+            Mutation::ConfigureNode {
+                node,
+                name: None,
+                roles: Some(roles),
+                tenancy: Some(NodeTenancy::Dedicated {
+                    organisation_id: project.organisation_id
+                }),
+                budgets: Some(NodeBudgets {
+                    permanent: Resources {
+                        cpu_millicores: 100,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            }
+        )
+        .await,
+        Applied::Resource(_)
+    ));
+    let spec = PermanentSpec {
+        schema_version: 1,
+        name: "test-service".into(),
+        workload: PermanentConfig::Service(ServiceSpec {
+            architecture: "aarch64".into(),
+            replicas: 2,
+            containers: vec![ServiceContainer {
+                name: "web".into(),
+                image: ImageRef { id: id(1) },
+                resources: Resources {
+                    cpu_millicores: 10,
+                    ..Default::default()
+                },
+                ports: vec![ServicePort {
+                    name: "http".into(),
+                    port: 8080,
+                }],
+                health_check: Some(HealthCheck {
+                    port: "http".into(),
+                    interval_seconds: 10,
+                    timeout_seconds: 2,
+                    failure_threshold: 2,
+                    success_threshold: 1,
+                }),
+                restart_policy: RestartPolicy::Never,
+                volumes: Vec::new(),
+                secrets: Vec::new(),
+            }],
+        }),
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            owner,
+            90_002,
+            None,
+            Mutation::CreatePermanent {
+                object,
+                spec: Box::new(spec),
+                manager: PermanentManager::Direct,
+            }
+        )
+        .await,
+        Applied::Resource(_)
+    ));
+    let shrink = command(
+        at,
+        owner,
+        90_003,
+        Some(1),
+        Mutation::EditPermanent {
+            object,
+            patch: serde_json::json!({"workload":{"config":{"replicas":1}}}),
+            manager: PermanentManager::Direct,
+        },
+    );
+    let outcome = propose(store, shrink.clone()).await;
+    assert!(matches!(outcome, Applied::Resource(_)));
+    assert_eq!(propose(store, shrink).await, outcome);
+    let finish = command(
+        at,
+        actor,
+        90_004,
+        None,
+        Mutation::FinishServiceScaleDown { object, replica: 1 },
+    );
+    let outcome = propose(store, finish.clone()).await;
+    assert!(matches!(outcome, Applied::Resource(_)));
+    assert_eq!(propose(store, finish).await, outcome);
+
+    let View::CapacityLedger(ledger) = get(QueryKind::CapacityLedger { node }, Actor::Internal)
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("no ledger")
+    };
+    assert!(matches!(
+        send(
+            store,
+            at,
+            actor,
+            90_005,
+            None,
+            Mutation::AssignPermanent {
+                node,
+                object,
+                replica: 0,
+                generation: 1,
+                expected_revision: ledger.revision,
+            }
+        )
+        .await,
+        Applied::Resource(_)
+    ));
+    let Applied::PermanentPermit(permit) = send(
+        store,
+        at,
+        actor,
+        90_006,
+        None,
+        Mutation::PermitPermanentReport {
+            node,
+            object,
+            replica: 0,
+            generation: 1,
+        },
+    )
+    .await
+    else {
+        panic!("no permit")
+    };
+    let work = PermanentWork {
+        object,
+        replica: 0,
+        permit,
+    };
+    for (serial, update) in [
+        (90_007, PermanentRunUpdate::Track { retiring: false }),
+        (
+            90_008,
+            PermanentRunUpdate::MarkDispatched {
+                operation_id: id(90_008),
+                unstarted: true,
+            },
+        ),
+        (
+            90_009,
+            PermanentRunUpdate::Observe(PermanentObservation {
+                sequence: 1,
+                exits: 0,
+                restarts: 0,
+                uncertain_if_live: false,
+                state: PermanentObservationState::Running { ready: true },
+            }),
+        ),
+    ] {
+        let result = send(
+            store,
+            at,
+            actor,
+            serial,
+            None,
+            Mutation::UpdatePermanentRun { work, update },
+        )
+        .await;
+        assert!(!matches!(result, Applied::Rejected(_)), "{result:?}");
+    }
+    let probe = command(
+        at,
+        actor,
+        90_010,
+        None,
+        Mutation::ReportServiceProbe {
+            work,
+            report: ServiceProbeReport {
+                version: 1,
+                container: 0,
+                sequence: 1,
+                passed: true,
+            },
+        },
+    );
+    let outcome = propose(store, probe.clone()).await;
+    assert!(matches!(outcome, Applied::Resource(_)));
+    assert_eq!(propose(store, probe).await, outcome);
+    let refresh = command(
+        at,
+        actor,
+        90_011,
+        None,
+        Mutation::RefreshServiceReadiness { work },
+    );
+    assert_eq!(propose(store, refresh.clone()).await, Applied::Empty);
+    assert_eq!(propose(store, refresh).await, Applied::Empty);
+    let View::ServiceEndpoints(page) = get(
+        QueryKind::ServiceEndpoints {
+            object,
+            consumer: None,
+            after: None,
+            limit: 1,
+        },
+        actor,
+    )
+    .await
+    .unwrap()
+    .value
+    else {
+        panic!("no endpoint view")
+    };
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].execution, work);
 }
