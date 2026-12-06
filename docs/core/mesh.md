@@ -279,6 +279,17 @@ machines must establish all of the following before claiming native enforcement.
 - Full trials 3, 5 and 9 with the lease, authority lane and VM supervisor
   wired together, and journal durability on the supported filesystems.
 
+## macOS WireGuard dependency
+
+The supported macOS mesh target is Apple silicon. The locked
+`curve25519-dalek` 4.1.3 builds the affected AVX-512 backend only for x86-64
+SIMD builds on nightly, and selects it at runtime only on CPUs with
+AVX-512 IFMA and VL. Apple silicon cannot compile that backend. Backend
+selection depends on the target and compiler configuration, so a Cargo
+feature graph alone cannot enforce this restriction. Re-examine the
+adapter's supported targets and the advisory before adding x86-64 macOS.
+[RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
 ## Linux adapter
 
 Linux requires kernel 6.6 or later with WireGuard, TCX, BPF syscall support,
