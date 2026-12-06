@@ -1421,7 +1421,7 @@ const SWEEP_BATCH: usize = 32;
 fn history(
     tx: &impl Reader,
     project: ProjectScope,
-) -> StorageResult<std::collections::VecDeque<(u128, Object)>> {
+) -> StorageResult<std::collections::VecDeque<(Uuid, Object)>> {
     match tx.get(&RecordKey::EphemeralHistory(project))? {
         None => Ok(Default::default()),
         Some(Record::EphemeralHistory(history)) => Ok(history),
@@ -1429,14 +1429,14 @@ fn history(
     }
 }
 
-fn terminal_key(position: u128) -> RecordKey {
+fn terminal_key(position: Uuid) -> RecordKey {
     RecordKey::Subject(Subject::Object(obj(
         Collection::EphemeralTerminal,
-        Uuid::from_u128(position),
+        position,
     )))
 }
 
-fn forget(tx: &mut impl Transaction, position: u128, object: Object) -> StorageResult<()> {
+fn forget(tx: &mut impl Transaction, position: Uuid, object: Object) -> StorageResult<()> {
     tx.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned)?;
     tx.put(terminal_key(position), Record::Pruned)
 }
@@ -1465,7 +1465,9 @@ pub(super) fn record_terminal(
     ) {
         return Ok(());
     }
-    let position = (u128::from(at) << 64) | u128::from(value.sequence);
+    // Use the same UUID as the ordered index. Its string encoding survives
+    // snapshot decoding through Serde's internally tagged row envelope.
+    let position = Uuid::from_u128((u128::from(at) << 64) | u128::from(value.sequence));
     let mut history = history(tx, value.project)?;
     let index = history.partition_point(|(old, _)| *old < position);
     history.insert(index, (position, object));
@@ -1502,8 +1504,8 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
         commit_maintenance(tx, plan, at)?;
     }
     for (entry, row) in tx.objects(Collection::EphemeralTerminal, None, SWEEP_BATCH)? {
-        let position = entry.id.as_u128();
-        if at.saturating_sub((position >> 64) as u64) < HISTORY_SECONDS {
+        let position = entry.id;
+        if at.saturating_sub((position.as_u128() >> 64) as u64) < HISTORY_SECONDS {
             break;
         }
         let Record::EphemeralObject(object) = row else {

@@ -97,7 +97,7 @@ pub enum Record {
     EphemeralHold(ephemeral::Hold),
     EphemeralHoldNode(Uuid),
     EphemeralRank(EphemeralScope),
-    EphemeralHistory(std::collections::VecDeque<(u128, Object)>),
+    EphemeralHistory(std::collections::VecDeque<(Uuid, Object)>),
     EphemeralRefusals {
         minute: u64,
         count: u16,

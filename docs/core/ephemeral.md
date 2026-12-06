@@ -59,8 +59,11 @@ timer and proposes `AdvanceClock` on behalf of control. A tick compares the
 expected clock and adds between one and five seconds exactly once. Other
 commands and reads use committed time and ignore caller timestamps. Leases,
 sessions, setup and join credentials, and receipt retention share that time.
-Tick activation after replication must follow each term's actual leader
-and reset its monotonic baseline when leadership changes.
+A replicated store refuses ticks at local and forwarded proposal admission.
+The replication interface needs to carry the authenticated proposer and the
+accepting leadership term for validation against the committed log entry.
+The control driver must also reset its monotonic baseline at each leadership
+change. A leadership check made before submission can race a term change.
 
 Each handoff discards less than one second of uncommitted fractional time,
 plus downtime and time spent without successful ticks. A tick delayed by more
@@ -189,7 +192,6 @@ must settle one-time secret delivery and recovery before issuing it.
 A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
-This package uses SQLite schema and state format 10 and Raft format 7.
-The formats will move above the integration formats in the replication merge.
+This package uses SQLite schema and state format 11 and Raft format 8.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

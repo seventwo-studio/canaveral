@@ -22,9 +22,12 @@ async fn enrolment_boundary_child() {
     {
         "control" => {
             let store = Arc::new(
-                SqliteStore::open(directory.join("store.sqlite3"), Default::default())
-                    .await
-                    .unwrap(),
+                SqliteStore::open(
+                    directory.join("store.sqlite3"),
+                    canaveral_store::OpenOptions::default(),
+                )
+                .await
+                .unwrap(),
             );
             let bind = std::env::var("CANAVERAL_TEST_ENROLMENT_ENDPOINT").unwrap();
             let socket = TcpListener::bind(bind).await.unwrap();
@@ -217,7 +220,9 @@ async fn enrolment_survives_sigkill_at_every_durable_boundary() {
         .await;
     server.kill().await;
 
-    let store = SqliteStore::open(&db, Default::default()).await.unwrap();
+    let store = SqliteStore::open(&db, canaveral_store::OpenOptions::default())
+        .await
+        .unwrap();
     let recorded = cluster(&store).await.unwrap();
     assert_eq!(recorded.nodes.len(), 2);
     let joined = recorded

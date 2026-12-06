@@ -9,6 +9,16 @@ extended:
     reason: Nightly proposal throughput measurement
   - test: canaveral_store::tests::measure_quick_check
     reason: Nightly integrity-check measurement
+  - test: canaveral_store::tests::measure_snapshot_storage
+    reason: Local snapshot and compaction performance measurement
+  - test: canaveral_store::snapshot::builds_above_the_old_snapshot_and_frame_caps
+    reason: Local large-image regression uses several GiB of scratch disk
+  - test: canaveral_store::replication::tests::seeded_replication_soak
+    reason: Nightly 64-seed replication schedule
+  - test: canaveral_store::replication::tests::measure_three_memory_nodes
+    reason: Local replication throughput measurement
+  - test: canaveral_store::replication::tests::tls_processes::measure_three_tls_processes
+    reason: Local TLS throughput and 64 MiB snapshot measurement
   - test: durable::durable_request_latency
     reason: Local release-mode measurement against SQLite
   - test: http::request_latency

@@ -45,6 +45,7 @@ sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
 canaveral-domain = { path = "../canaveral-domain", features = ["testing"] }
+canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-crash"] }
 futures-util = "0.3"
 jsonschema = { version = "0.46", default-features = false }
 serde_yaml_ng = "0.10"
