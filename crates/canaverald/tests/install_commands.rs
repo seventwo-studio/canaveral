@@ -20,6 +20,17 @@ fn installer_commands_are_advertised_only_when_enabled() {
     }
 }
 
+#[cfg(all(unix, not(feature = "installer")))]
+#[test]
+fn installer_free_cli_rejects_both_service_commands() {
+    for command in ["install", "uninstall"] {
+        let output = Command::new(BIN).env_clear().arg(command).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+    }
+}
+
 #[cfg(all(not(unix), feature = "installer"))]
 #[test]
 fn installer_commands_report_unsupported_without_touching_state() {

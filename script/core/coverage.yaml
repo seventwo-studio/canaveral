@@ -1,0 +1,876 @@
+# Stable capability IDs and exact test names. See docs/core/testing.md.
+coverage:
+  - capabilities:
+      - api:getInstallation
+      - api:editInstallation
+      - api:getInstallationDiagnostics
+      - api:listNodes
+      - api:getNode
+      - api:editNode
+      - api:listOrganisations
+      - api:getOrganisation
+      - api:createOrganisation
+      - api:editOrganisation
+      - api:listOrganisationMembers
+      - api:getOrganisationMember
+      - api:createOrganisationMember
+      - api:editOrganisationMember
+      - api:deleteOrganisationMember
+      - api:listSetupAudit
+      - api:getSetupAudit
+      - api:issueSetupCredential
+      - api:issueFirstOwnerSetup
+      - api:listProjects
+      - api:getProject
+      - api:createProject
+      - api:editProject
+      - api:deleteProject
+      - api:listProjectMembers
+      - api:getProjectMember
+      - api:createProjectMember
+      - api:editProjectMember
+      - api:deleteProjectMember
+      - api:listProjectKeys
+      - api:getProjectKey
+      - api:createProjectKey
+      - api:deleteProjectKey
+      - api:listGrantCandidates
+      - api:getMe
+      - api:editMe
+      - api:redeemSetup
+      - api:signIn
+      - api:signOut
+      - api:watchResources
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+  - capabilities:
+      - error:invalid_request
+      - error:method_not_allowed
+      - error:payload_too_large
+      - error:unsupported_media_type
+      - error:upgrade_required
+    checks:
+      - job: core/foundation
+        tests:
+          - http::adapter_rejections_match_openapi
+  - capabilities:
+      - error:unauthenticated
+      - error:not_found
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - http::hidden_nested_objects_are_indistinguishable_from_missing
+  - capabilities:
+      - error:invalid_credentials
+    checks:
+      - job: core/foundation
+        tests:
+          - http::setup_credential_once
+          - http::signin_rate_limit
+  - capabilities:
+      - error:forbidden
+    checks:
+      - job: core/foundation
+        tests:
+          - http::existing_account_accepts_invitation
+  - capabilities:
+      - error:origin_rejected
+    checks:
+      - job: core/foundation
+        tests:
+          - http::origin_checks
+  - capabilities:
+      - error:request_timeout
+    checks:
+      - job: core/foundation
+        tests:
+          - http::request_deadlines_and_header_limits
+  - capabilities:
+      - error:operation_conflict
+      - error:version_conflict
+      - error:precondition_required
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+  - capabilities:
+      - error:already_exists
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+  - capabilities:
+      - error:first_owner_setup_complete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+  - capabilities:
+      - error:parent_not_empty
+      - error:last_owner
+    checks:
+      - job: core/foundation
+        tests:
+          - http::nonempty_parent_and_last_owner_conflicts_match_openapi
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - error:membership_fanout_exceeded
+    checks:
+      - job: core/foundation
+        tests:
+          - http::membership_fanout_boundary_rejects_without_partial_rename
+  - capabilities:
+      - error:cursor_expired
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+  - capabilities:
+      - error:receipt_quota_exceeded
+    checks:
+      - job: core/foundation
+        tests:
+          - http::receipt_quota_still_replays
+  - capabilities:
+      - error:rate_limited
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+          - http::setup_source_budget_is_independent_of_sign_in
+          - http::four_hundred_watches_are_bounded_and_idle_watches_do_not_poll
+  - capabilities:
+      - error:internal
+      - error:unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::store_failures_match_openapi
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:all-error-and-event-schemas
+    checks:
+      - job: core/foundation
+        tests:
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - command:Initialise
+      - command:ReportInventory
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - command:RefreshOperatorSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - command:IssueFirstOwnerSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - command:EditInstallation
+      - command:EditNode
+      - command:CreateOrganisation
+      - command:EditOrganisation
+      - command:CreateOrganisationMember
+      - command:EditOrganisationMember
+      - command:IssueSetup
+      - command:CreateProject
+      - command:EditProject
+      - command:CreateProjectMember
+      - command:EditProjectMember
+      - command:CreateProjectKey
+      - command:Delete
+      - command:EditMe
+      - command:RedeemSetup
+      - command:AcceptSetup
+      - command:SignIn
+      - command:SignOut
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - query:LocalNode
+      - query:LocalInstallationStatus
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - durable::system_install_contract
+  - capabilities:
+      - query:CheckSetup
+    checks:
+      - job: core/foundation
+        tests:
+          - http::setup_credential_once
+          - canaveral_store::tests::operator_setup_rotation_is_durable_and_single_use
+  - capabilities:
+      - query:Login
+    checks:
+      - job: core/foundation
+        tests:
+          - http::signin_rate_limit
+  - capabilities:
+      - query:Session
+    checks:
+      - job: core/foundation
+        tests:
+          - http::revoke_during_watch
+          - http::tenant_matrix
+  - capabilities:
+      - query:WatchCheckpoint
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - query:Get
+      - query:List
+      - query:GrantCandidates
+      - query:Me
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - state:OrganisationState.active
+      - state:OrganisationState.disabled
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - state:OwnerSetup.pending
+      - state:OwnerSetup.complete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - watch-refusal:Unauthenticated
+      - watch-refusal:NoAccess
+      - watch-refusal:StoreUnavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - watch-refusal:CursorExpired
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+  - capabilities:
+      - cli:serve
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - cli:setup-credential
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::pending_foreground_setup_survives_loss_of_runtime_files
+  - capabilities:
+      - cli:setup
+      - cli:login
+      - cli:status
+      - cli:org
+      - cli:org create
+      - cli:org list
+      - cli:org show
+      - cli:org replace-setup
+      - cli:project
+      - cli:project create
+      - cli:project list
+      - cli:key
+      - cli:key create
+      - cli:key list
+    checks:
+      - job: core/foundation
+        tests:
+          - http::cli_end_to_end
+  - capabilities:
+      - cli:logout
+      - cli:whoami
+      - cli:org update
+      - cli:member
+      - cli:member create
+      - cli:member list
+      - cli:member show
+      - cli:member update
+      - cli:member delete
+      - cli:member audit
+      - cli:project show
+      - cli:project update
+      - cli:project delete
+      - cli:key show
+      - cli:key delete
+    checks:
+      - job: core/foundation
+        tests:
+          - http::cli_edits_and_reads_resources
+  - capabilities:
+      - config-limit:max_connections
+      - config-limit:max_connections_per_prefix
+      - config-limit:max_watch_streams
+      - config-limit:max_watches_per_principal
+      - config-limit:watch_ping_seconds
+      - config-limit:watch_missed_pongs
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::daemon_configuration_applies_transport_limits
+  - capabilities:
+      - limit:connections
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+          - http::connection_limit_refuses_excess_socket
+  - capabilities:
+      - limit:connections_per_prefix
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::transport::tests::connection_limit_counts_prefixes_and_releases_slots
+  - capabilities:
+      - limit:watch_streams
+      - limit:watches_per_principal
+    checks:
+      - job: core/foundation
+        tests:
+          - http::four_hundred_watches_are_bounded_and_idle_watches_do_not_poll
+          - http::unanswered_watch_pings_release_the_stream_without_store_reads
+  - capabilities:
+      - limit:watch_ping_interval
+      - limit:watch_missed_pongs
+    checks:
+      - job: core/foundation
+        tests:
+          - http::unanswered_watch_pings_release_the_stream_without_store_reads
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+  - capabilities:
+      - limit:header_timeout
+      - limit:body_timeout
+      - limit:request_timeout
+    checks:
+      - job: core/foundation
+        tests:
+          - http::request_deadlines_and_header_limits
+          - canaverald::limits::tests::limits_reject_zero_and_inconsistent_budgets
+  - capabilities:
+      - trait:Store.propose
+      - trait:Store.read
+      - trait:Store.changes
+      - trait:Reader.get
+      - trait:Reader.objects
+      - trait:Reader.change_bounds
+      - trait:Reader.change_rows
+      - trait:Transaction.put
+      - trait:Transaction.append_change
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::domain_conformance
+          - canaveral_domain::testing::tests::memory_store_conforms
+  - capabilities:
+      - feature:command-wire
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:password-hashing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::credentials::tests::passwords_use_salted_argon2id
+  - capabilities:
+      - feature:credential-formats
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::credentials::tests::credentials_have_canonical_encoding_and_separate_namespaces
+  - capabilities:
+      - feature:credential-redaction
+    checks:
+      - job: core/foundation
+        tests:
+          - http::no_secret_in_output
+          - canaveral_store::tests::no_plaintext_credentials
+  - capabilities:
+      - feature:static-hosting
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::dashboard::tests::dashboard_directory_obeys_hosting_rules_and_overrides_default
+          - canaverald::dashboard::tests::dashboard_without_assets_serves_the_builtin_page
+  - capabilities:
+      - feature:embedded-dashboard
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-embedded::dashboard::tests::embedded_dashboard_obeys_hosting_rules_and_negotiates_gzip
+  - capabilities:
+      - feature:watch-delivery
+      - feature:watch-revocation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::revoke_during_watch
+          - http::watch_survives_project_creation_and_unrelated_membership_removal
+          - canaverald::watch::tests::stalled_frame_delivery_does_not_hold_the_mutation_gate
+  - capabilities:
+      - feature:watch-cursor-isolation
+      - feature:list-cursor-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - http::static_hosting_and_cursor_isolation
+          - http::hidden_nested_objects_are_indistinguishable_from_missing
+  - capabilities:
+      - feature:watch-pending-auth-limit
+    checks:
+      - job: core/foundation
+        tests:
+          - http::watch_refusals_are_bounded_and_identical
+  - capabilities:
+      - feature:member-rename-watch-visibility
+      - feature:invitation-audit-note
+    checks:
+      - job: core/foundation
+        tests:
+          - http::member_rename_and_invitation_note_follow_watch_visibility
+  - capabilities:
+      - feature:first-owner-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - http::first_owner_setup_receipt_replays_after_redemption
+          - http::cli_end_to_end
+  - capabilities:
+      - feature:receipt-authority
+    checks:
+      - job: core/foundation
+        tests:
+          - http::receipt_isolation
+  - capabilities:
+      - feature:domain-conformance
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - canaveral_store::tests::domain_conformance
+  - capabilities:
+      - feature:durable-commit
+      - feature:durable-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::effective_durability_settings
+          - canaveral_store::tests::kill_after_ack
+          - durable::acknowledged_cli_writes_survive_sigkill
+  - capabilities:
+      - feature:durable-apply-atomicity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::apply_is_atomic_on_error
+          - canaveral_domain::store::tests::memory_proposal_rolls_back_after_writes
+  - capabilities:
+      - feature:restart-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::store_identity_is_recovered_and_missing_database_fails_closed
+          - durable::nested_runtime_first_boot_and_restart
+          - canaveral_store::tests::restart_after_commit
+  - capabilities:
+      - feature:durable-format
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::foreign_or_newer_store_refused
+          - canaveral_store::tests::existing_store_refuses_missing_and_empty_files
+          - canaveral_store::tests::corrupt_store_refused
+          - durable::flat_store_is_refused_without_provisioning
+          - durable::state_format_version_is_a_standalone_probe
+  - capabilities:
+      - feature:store-lock-release
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::tests::shutdown_releases_duplicated_lock
+  - capabilities:
+      - feature:setup-credential-delivery
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::system_install_contract
+          - durable::pending_foreground_setup_survives_loss_of_runtime_files
+  - capabilities:
+      - feature:transport-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::transport::tests::transient_accept_errors_retry_the_listener
+  - capabilities:
+      - feature:tls
+    checks:
+      - job: core/foundation
+        tests:
+          - http::non_loopback_requires_tls
+          - http::tls_sets_secure_cookie
+  - capabilities:
+      - feature:signin-verification-pacing
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::auth::tests::sign_in_failure_budget_is_prefix_scoped_and_distributed_failures_are_paced
+  - capabilities:
+      - feature:setup-pool-isolation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::tests::saturated_setup_pool_cannot_starve_sign_in_or_spend_account_budget
+  - capabilities:
+      - feature:coverage-registry
+    checks:
+      - job: validate
+        tests:
+          - coverage-checker::missing derived capability fails
+          - coverage-checker::missing or ignored test fails
+          - coverage-checker::nonexistent hosted job fails
+          - coverage-checker::job missing from ci-required fails
+          - coverage-checker::job skipped on pull requests fails
+          - coverage-checker::test command removed from the workflow fails
+          - coverage-checker::installer public surface is derived from Rust and CLI inventory
+          - coverage-checker::platform-only installer evidence requires a test on the named runner
+          - coverage-checker::installer job cannot exclude a required matrix platform
+          - coverage-checker::not-hosted evidence cannot replace a required or covered capability
+          - coverage-checker::undeclared skipped test fails
+          - coverage-checker::expired quarantine fails
+  - capabilities:
+      - cli:install
+      - cli:uninstall
+    checks:
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - install_commands::installer_commands_are_advertised_only_when_enabled
+      - job: core/installer-windows
+        platform: win32
+        tests:
+          - install_commands::installer_commands_report_unsupported_without_touching_state
+          - install_commands::installer_commands_are_advertised_only_when_enabled
+  - capabilities:
+      - installer-cli:install --allow-state-format-change
+    checks:
+      - job: core/installer
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - canaverald-bin::install_cli::tests::install_state_format_opt_in_is_explicit
+      - job: core/installer-windows
+        platform: win32
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+  - capabilities:
+      - installer-cli:uninstall --purge
+      - installer-cli:uninstall --purge-all-state-without-confirmation
+    checks:
+      - job: core/installer
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+          - canaverald-bin::install_cli::tests::uninstall_modes_are_mutually_exclusive_and_default_to_keep_state
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+      - job: core/installer-windows
+        platform: win32
+        tests:
+          - canaverald-bin::install_cli::tests::dispatch_preserves_the_explicit_install_and_removal_choices
+  - capabilities:
+      - installer-cli:--state-format-version
+      - feature:installer-status-contract
+      - trait:FixtureDaemon.start
+      - trait:FixtureDaemon.stop
+      - trait:FixtureDaemon.status
+      - trait:FixtureDaemon.state_format
+      - trait:FixtureDaemon.api_ready
+      - trait:FixtureDaemon.confirm
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::state_format_version_is_a_standalone_probe
+          - durable::system_install_contract
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-feature-disabled-cli
+    checks:
+      - job: core/installer
+        tests:
+          - install_commands-no-installer::installer_commands_are_advertised_only_when_enabled
+          - install_commands-no-installer::installer_free_cli_rejects_both_service_commands
+      - job: core/installer-windows
+        platform: win32
+        tests:
+          - install_commands-no-installer::installer_free_binary_reports_unsupported_daemon_platform
+  - capabilities:
+      - installer-error:Unsupported
+      - trait:Host.preflight
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::unsupported_preflight_precedes_every_mutation
+          - canaveral_install::host::native::probe_tests::native_linux_preflight_without_systemd_is_read_only
+      - job: core/installer-windows
+        platform: win32
+        tests:
+          - install_commands::installer_commands_report_unsupported_without_touching_state
+          - canaveral_install::tests::native_entry_points_report_unsupported
+  - capabilities:
+      - installer-error:RootRequired
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::native_constructor_refuses_non_root
+  - capabilities:
+      - installer-error:Busy
+      - trait:Host.lock
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::private_file_lock_survives_parent_contention_and_rejects_symlink
+  - capabilities:
+      - installer-error:Invalid
+      - installer-error:Downgrade
+      - installer-error:VersionConflict
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::rejects_invalid_release_downgrade_and_version_conflict_without_mutation
+  - capabilities:
+      - installer-error:Foreign
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::foreign_service_refusal
+          - canaveral_install::tests::foreign_file_refusal
+          - canaveral_install::tests::foreign_account_and_systemd_drop_in_refusal
+          - canaveral_install::tests::incomplete_atomic_write_is_recovered_only_in_owned_namespace
+  - capabilities:
+      - installer-error:Command
+      - trait:Host.run_with_timeout
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_spawn_enforces_command_timeout
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+  - capabilities:
+      - installer-error:StateFormatChange
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
+  - capabilities:
+      - installer-error:ConfirmationRequired
+      - trait:Host.confirm
+      - installer-removal:ConfirmName
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::purge_requires_confirmation
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - installer-error:Unhealthy
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::failed_first_activation_can_be_replaced
+  - capabilities:
+      - installer-error:Io
+      - installer-phase:Prepare
+      - installer-phase:Start
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::interrupted_install_retry
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - installer-error:RolledBack
+      - installer-phase:Restore
+      - installer-phase:RestoreStart
+      - feature:installer-rollback
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+          - canaveral_install::tests::interrupted_rollback_retries_to_the_previous_release
+  - capabilities:
+      - installer-operation:Install
+      - installer-change:Installed
+      - trait:Host.source_image
+      - feature:installer-bootstrap-file
+      - feature:installer-cli-result-format
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::setup_credential_not_logged
+          - canaveral_install::host::native::tests::native_setup_file_rejects_hardlinks_and_symlinks
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+          - canaverald-bin::install_cli::tests::reports_each_install_result_without_serializing_credential_contents
+  - capabilities:
+      - installer-change:Verified
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::install_twice_is_noop
+  - capabilities:
+      - installer-change:Repaired
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::repairs_missing_files_and_stopped_service
+  - capabilities:
+      - installer-change:Upgraded
+      - feature:installer-state-format-compatibility
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::state_format_gate_refuses_before_stopping_and_allows_explicit_override
+          - canaveral_install::host::native::probe_tests::fake_binary_reports_only_a_positive_state_format_number
+          - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
+  - capabilities:
+      - installer-operation:Remove
+      - installer-removal:KeepState
+      - installer-removal:DeleteAllState
+      - feature:installer-dedicated-group
+      - trait:Host.remove_file
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::uninstall_keeps_state
+          - canaveral_install::tests::purge_requires_confirmation
+          - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - installer-platform:Linux
+      - installer-platform:MacOs
+      - feature:installer-systemd-unit
+      - feature:installer-launchd-plist
+      - trait:Host.run
+      - trait:Host.create_link
+      - trait:Host.link_target
+      - trait:Host.create_directory
+      - trait:Host.set_directory
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::service_definitions_lint_when_available
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - feature:installer-macos-record-recovery
+      - trait:Host.new_marker
+      - trait:Host.plist_json
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::directory_plist::tests::captured_directory_services_xml_preserves_arrays_and_opaque_values
+          - canaveral_install::directory_plist::tests::rejects_ambiguous_directory_services_records
+          - canaveral_install::tests::incomplete_macos_identity_can_be_repaired_or_purged
+          - canaveral_install::tests::dedicated_group_is_retained_with_state_and_purged_after_account
+      - job: core/installer
+        platform: darwin
+        tests:
+          - canaveral_install::host::native::tests::binary_directory_services_plist_matches_captured_xml
+  - capabilities:
+      - feature:installer-macos-log-lifecycle
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::tests::macos_logs_are_private_and_removed_with_service
+  - capabilities:
+      - trait:Host.entry
+      - trait:Host.read
+      - trait:Host.children
+      - trait:Host.atomic_write
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_atomic_writes_check_ancestors_and_do_not_reuse_scratch
+          - canaveral_install::tests::fresh_install
+          - canaveral_install::tests::foreign_file_refusal
+  - capabilities:
+      - trait:Host.remove_directory
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::tests::native_purge_checks_devices_and_preserves_symlink_targets
+          - canaveral_install::tests::interrupted_upgrade_and_purge_retry
+  - capabilities:
+      - trait:Host.run_as
+      - trait:Host.state_format
+      - trait:Host.setup_file
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::state_format_command_caps_both_output_streams_and_times_out
+          - canaveral_install::host::native::tests::native_setup_file_rejects_hardlinks_and_symlinks
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+  - capabilities:
+      - trait:Host.api_ready
+      - trait:Host.pause
+      - feature:installer-http-readiness-deadline
+    checks:
+      - job: core/installer
+        tests:
+          - canaveral_install::host::native::probe_tests::api_probe_rejects_trickling_response_after_deadline
+          - canaveral_install::host::native::probe_tests::api_probe_honors_deadline_when_peer_never_replies
+          - canaveral_install::host::native::probe_tests::api_probe_requires_a_complete_status_line_within_the_byte_limit
+          - canaveral_install::tests::upgrade_rolls_back_on_failed_health_check
+      - job: core/installer
+        tests:
+          - installer::installer_commands_use_the_real_daemon_in_a_fake_root
+
+notHosted:
+  - capability: feature:installer-native-service-lifecycle
+    reason: Real account, launchd and systemd changes, boot persistence and power-loss recovery require an authorized disposable host.
+  - capability: feature:installer-native-read-only-usr
+    reason: The live read-only mount trial requires a disposable Linux host with mount privileges.

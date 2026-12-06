@@ -1033,18 +1033,29 @@ fn service_definitions_lint_when_available() {
         include_bytes!("../fixtures/com.canaveral.core.plist"),
     )
     .unwrap();
-    match Command::new("plutil").arg("-lint").arg(&plist).output() {
-        Ok(result) => assert!(
+    if cfg!(target_os = "macos") {
+        let result = Command::new("plutil")
+            .arg("-lint")
+            .arg(&plist)
+            .output()
+            .unwrap();
+        assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stdout)
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => panic!("plutil: {error}"),
+        );
+        return;
+    }
+    if !cfg!(target_os = "linux") {
+        return;
     }
     let result = match Command::new("systemd-analyze").arg("--version").output() {
         Ok(result) => result,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && std::env::var_os("CI").is_none() =>
+        {
+            return
+        }
         Err(error) => panic!("systemd-analyze: {error}"),
     };
     assert!(result.status.success());
@@ -1263,6 +1274,68 @@ fn state_format_gate_refuses_before_stopping_and_allows_explicit_override() {
                     .unwrap()
                     .change,
                 InstallChange::Upgraded
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_release_downgrade_and_version_conflict_without_mutation() {
+    for platform in PLATFORMS {
+        let host = Fake::new(platform);
+        let installer = host.installer();
+        assert!(matches!(
+            installer.install("invalid"),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(host.state.borrow().mutations, 0);
+        installer.install("1.0.0").unwrap();
+        let snapshot = host.snapshot();
+        let mutations = host.state.borrow().mutations;
+        host.state.borrow_mut().image = NEW.into();
+        assert!(matches!(installer.install("0.9.0"), Err(Error::Downgrade)));
+        assert!(matches!(
+            installer.install("1.0.0"),
+            Err(Error::VersionConflict)
+        ));
+        assert!(host.snapshot() == snapshot);
+        assert_eq!(host.state.borrow().mutations, mutations);
+        assert!(host.state.borrow().running);
+    }
+}
+
+#[test]
+fn interrupted_rollback_retries_to_the_previous_release() {
+    for platform in PLATFORMS {
+        let setup = || {
+            let host = Fake::new(platform);
+            host.installer().install("1.0.0").unwrap();
+            host.state.borrow_mut().image = NEW.into();
+            host.state.borrow_mut().fail_health = NEW.into();
+            host
+        };
+        let baseline = setup();
+        let old = baseline.snapshot();
+        let start = baseline.state.borrow().mutations;
+        assert!(matches!(
+            baseline.installer().install("1.1.0"),
+            Err(Error::RolledBack)
+        ));
+        let steps = baseline.state.borrow().mutations - start;
+        for step in 1..=steps {
+            let host = setup();
+            host.state.borrow_mut().fail_after = Some(start + step);
+            assert!(
+                matches!(host.installer().install("1.1.0"), Err(Error::Io(_))),
+                "{platform:?}, effect {step}"
+            );
+            assert!(
+                matches!(host.installer().install("1.1.0"), Err(Error::RolledBack)),
+                "{platform:?}, effect {step}"
+            );
+            assert!(
+                host.snapshot() == old && host.state.borrow().running,
+                "{platform:?}, effect {step}"
             );
         }
     }

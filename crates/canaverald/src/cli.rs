@@ -496,3 +496,50 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     };
     Ok(Some(result))
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn subcommand_inventory() {
+        fn collect(command: &clap::Command, prefix: &str, paths: &mut Vec<String>) {
+            for subcommand in command.get_subcommands() {
+                let name = subcommand.get_name();
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix} {name}")
+                };
+                collect(subcommand, &path, paths);
+                paths.push(path);
+            }
+        }
+
+        let command = super::Args::command();
+        let mut paths = Vec::new();
+        collect(&command, "", &mut paths);
+        println!("CORE_CLI_SUBCOMMANDS={}", serde_json::json!(paths));
+        let flags: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| {
+                arg.get_long()
+                    .filter(|name| *name == "state-format-version")
+            })
+            .map(|name| format!("--{name}"))
+            .chain(
+                ["install", "uninstall"]
+                    .into_iter()
+                    .filter_map(|name| command.find_subcommand(name))
+                    .flat_map(|subcommand| {
+                        subcommand
+                            .get_arguments()
+                            .filter(|arg| !arg.is_global_set())
+                            .filter_map(|arg| arg.get_long())
+                            .map(|flag| format!("{} --{flag}", subcommand.get_name()))
+                    }),
+            )
+            .collect();
+        println!("CORE_INSTALLER_CLI_FLAGS={}", serde_json::json!(flags));
+    }
+}

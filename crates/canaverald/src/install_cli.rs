@@ -163,4 +163,40 @@ mod tests {
             assert!(result.unwrap().is_none());
         }
     }
+
+    #[cfg(feature = "installer")]
+    #[test]
+    fn reports_each_install_result_without_serializing_credential_contents() {
+        use canaveral_install::{InstallChange, InstallReport};
+
+        for (change, name, path) in [
+            (
+                InstallChange::Installed,
+                "installed",
+                Some("operator-setup.token"),
+            ),
+            (InstallChange::Repaired, "repaired", None),
+            (InstallChange::Upgraded, "upgraded", None),
+            (InstallChange::Verified, "verified", None),
+        ] {
+            let args = Grammar::try_parse_from(["canaverald", "install"]).unwrap();
+            let report = args
+                .command
+                .run_with(
+                    |_, _| {
+                        Ok(InstallReport {
+                            change,
+                            setup_credential_file: path.map(Into::into),
+                        })
+                    },
+                    |_| unreachable!("install dispatched to uninstall"),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                report,
+                serde_json::json!({"change": name, "setupCredentialFile": path})
+            );
+        }
+    }
 }

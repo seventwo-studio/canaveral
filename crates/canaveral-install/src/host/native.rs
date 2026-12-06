@@ -29,7 +29,11 @@ pub struct NativeHost {
 impl NativeHost {
     /// Authorizes an operation against the actual machine.
     pub fn new() -> Result<Self> {
-        if !geteuid().is_root() {
+        Self::authorize(geteuid().as_raw())
+    }
+
+    fn authorize(uid: u32) -> Result<Self> {
+        if uid != ROOT.0 {
             return Err(Error::RootRequired);
         }
         Ok(Self {
@@ -764,6 +768,14 @@ mod probe_tests {
     use super::*;
     use std::{net::TcpListener, sync::mpsc, thread};
 
+    #[test]
+    fn native_constructor_refuses_non_root() {
+        assert!(matches!(
+            NativeHost::authorize(1000),
+            Err(Error::RootRequired)
+        ));
+    }
+
     fn loopback(
         response: impl FnOnce(TcpStream) + Send + 'static,
     ) -> (SocketAddr, thread::JoinHandle<()>) {
@@ -787,18 +799,21 @@ mod probe_tests {
 
     #[test]
     fn api_probe_rejects_trickling_response_after_deadline() {
-        let (address, server) = loopback(|mut stream| {
+        let (release, wait) = mpsc::channel();
+        let (address, server) = loopback(move |mut stream| {
             stream.set_nodelay(true).unwrap();
             for byte in b"HTTP/1.1 401 Unauthorized\r\n" {
-                if stream.write_all(&[*byte]).is_err() {
+                if stream.write_all(&[*byte]).is_err()
+                    || wait.recv_timeout(Duration::from_millis(20)).is_ok()
+                {
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
             }
         });
         let start = Instant::now();
         let ready = probe_api(address, start + Duration::from_millis(120));
         let elapsed = start.elapsed();
+        let _ = release.send(());
         server.join().unwrap();
         assert!(!ready);
         assert!(
