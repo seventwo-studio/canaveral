@@ -732,19 +732,31 @@ impl QemuDriver {
                         let qmp_deadline = BootInstant::after(QMP_TIMEOUT).min(deadline);
                         if let Ok(mut qmp) = process.qmp(&dir, qmp_deadline) {
                             match qmp.status(qmp_deadline) {
-                                Ok(Status::Prelaunch) if !paused => {
-                                    status_change(&mut qmp, "cont", true, qmp_deadline)?;
-                                    record_install_execution(&dir, &run)?;
-                                    #[cfg(feature = "testing")]
-                                    if run.cut
-                                        == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
-                                        && launched
-                                    {
-                                        return Err(DriverError::OutcomeUnknown(
-                                            ErrorCode::InterruptedLaunch,
-                                        ));
+                                Ok(status @ (Status::Prelaunch | Status::Running)) if !paused => {
+                                    let transition = if status == Status::Prelaunch {
+                                        status_change(&mut qmp, "cont", true, qmp_deadline)
+                                    } else {
+                                        Ok(())
+                                    };
+                                    match transition {
+                                        Ok(()) => {
+                                            record_install_execution(&dir, &run)?;
+                                            #[cfg(feature = "testing")]
+                                            if run.cut == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
+                                                && launched
+                                            {
+                                                return Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch));
+                                            }
+                                            return Ok(run.reference(handle));
+                                        }
+                                        Err(DriverError::OutcomeUnknown(
+                                            ErrorCode::QmpStateChangeUnconfirmed,
+                                        )) if launched => {
+                                            // A reply may be lost before or after cont. Recheck
+                                            // the live state within the existing startup bound.
+                                        }
+                                        Err(error) => return Err(error),
                                     }
-                                    return Ok(run.reference(handle));
                                 }
                                 Ok(Status::Running) if paused => {
                                     return Err(DriverError::Refused(
@@ -753,10 +765,6 @@ impl QemuDriver {
                                 }
                                 Ok(_) if paused && !run.supervised => {
                                     return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
-                                }
-                                Ok(Status::Running) => {
-                                    record_install_execution(&dir, &run)?;
-                                    return Ok(run.reference(handle));
                                 }
                                 Ok(_) => return Ok(run.reference(handle)),
                                 Err(_) => {}

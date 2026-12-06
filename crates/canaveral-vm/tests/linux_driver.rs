@@ -270,6 +270,36 @@ mod linux {
         }
     }
 
+    fn start_retries_unconfirmed_qmp_transition() {
+        for mode in ["slow-prelaunch", "lost-cont-reply"] {
+            let fixture = FixtureState::new();
+            let (handle, dir) = fixture.prepare(mode);
+            let driver = fixture.driver();
+            driver.interrupt_next_launch(LaunchCut::AfterExecutionBeforeAck);
+            let started = driver.start(&handle);
+            assert!(
+                dir.join("fixture-qmp-stall").exists(),
+                "{mode}: fault was never reached"
+            );
+            assert!(
+                matches!(
+                    started,
+                    Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch))
+                ),
+                "{mode}: expected the execution cut, got {started:?}; state {:?}",
+                state(&driver, &handle)
+            );
+            let observed = fixture.driver().observe(&handle).unwrap();
+            assert_eq!(observed.state, VmState::Running, "{mode}");
+            let run = RunRef {
+                instance: handle.clone(),
+                generation: observed.generation.unwrap(),
+            };
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+            driver.destroy(&handle).unwrap();
+        }
+    }
+
     fn force_cases() {
         for mode in ["ignore-quit", "ignore-term", "hang"] {
             let fixture = FixtureState::new();
@@ -1466,12 +1496,34 @@ mod linux {
             json!({"QMP":{"version":{},"capabilities":[]}})
         )?;
         let mut line = String::new();
+        let mut status_queries = 0;
         let mut negotiated = false;
         while io.read_line(&mut line)? != 0 {
             let message: Value = serde_json::from_str(&line)?;
             line.clear();
             let command = message["execute"].as_str().unwrap();
             assert!(negotiated || command == "qmp_capabilities");
+            if command == "query-status" {
+                status_queries += 1;
+            }
+            let stall = dir.join("fixture-qmp-stall");
+            if (mode == "slow-prelaunch"
+                && command == "query-status"
+                && status_queries == 2
+                && *state == "prelaunch"
+                && !stall.exists())
+                || (mode == "lost-cont-reply" && command == "cont")
+            {
+                assert!(!stall.exists(), "launch repeated an already applied cont");
+                if command == "cont" {
+                    *state = "running";
+                }
+                fs::write(stall, b"")?;
+                // Omit this reply until the client's RPC budget expires and
+                // the stream closes. The next connection can query status.
+                io::copy(&mut io, &mut io::sink())?;
+                return Ok(false);
+            }
             let reply = match command {
                 "qmp_capabilities" => {
                     negotiated = true;
@@ -1536,6 +1588,10 @@ mod linux {
         ("driver conformance", || {
             driver_conformance(&FixtureState::new())
         }),
+        (
+            "start retries unconfirmed QMP transition",
+            start_retries_unconfirmed_qmp_transition,
+        ),
         ("stop escalation", force_cases),
         ("script refusal", rejects_script_executable),
         ("owned process identity", wrong_process_token),

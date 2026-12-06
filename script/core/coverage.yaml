@@ -739,6 +739,7 @@ coverage:
       - job: core/vm-linux
         tests:
           - linux_driver::driver conformance
+          - linux_driver::start retries unconfirmed QMP transition
           - linux_driver::durable startup failures
           - linux_driver::interrupted stop proof persistence
           - linux_driver::launcher death
