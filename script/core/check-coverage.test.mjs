@@ -82,6 +82,8 @@ test('replication traits, limits, membership and gate changes are derived from R
   assert.ok(names.trait.includes('ConsensusGate.renewal_execution_key'));
   assert.ok(names.trait.includes('ConsensusGate.retired_renewal_execution_key'));
   assert.ok(names['leader-command-op'].includes('propose_leader_command'));
+  assert.ok(names['leader-command-op'].includes('propose_leader_command_with_guard'));
+  assert.deepEqual(names['leader-command-error'], ['QueueFull', 'Unavailable']);
   assert.ok(names.trait.includes('MembershipPolicy.allow'));
   assert.ok(names.trait.includes('MembershipDomainEffect.remove_control_authority'));
   assert.ok(names.trait.includes('MembershipDomainEffect.eligible_learner'));

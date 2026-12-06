@@ -793,6 +793,7 @@ impl HeartbeatContact<'_> {
         if let Reply::RenewalRefused {
             reason: renewal::Refused::NotLeader,
             leader: Some(leader),
+            ..
         } = reply
         {
             let authority = self.hint(&leader)?;
@@ -840,9 +841,13 @@ impl HeartbeatContact<'_> {
             Reply::RenewalRefused {
                 reason: renewal::Refused::Busy,
                 ..
+            } | Reply::RenewalRefused {
+                reason: renewal::Refused::Unavailable,
+                not_submitted: true,
+                ..
             }
         ) {
-            // The leader explicitly refused admission before queuing the request.
+            // This reply proves the attempt never entered the store's queue.
             pending.submitted_term = previous;
         }
         self.verify(reply, term)
@@ -1110,7 +1115,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let worker = tokio::spawn(async move { drive_heartbeats(host, latest, &key).await });
         let server = async {
-            for round in 0..3 {
+            for round in 0..4 {
                 for submitted in [false, true] {
                     let (stream, _) = listener.accept().await.unwrap();
                     let mut stream = acceptor.accept(stream).await.unwrap();
@@ -1132,13 +1137,27 @@ mod tests {
                     }
                     let attempt = attempt.unwrap();
                     assert_eq!(attempt.term, term);
-                    assert_eq!(attempt.retry, round > 0);
+                    assert_eq!(attempt.retry, round > 1);
                     assert!(!attempt.budget().is_zero());
                     assert!(attempt.budget() < Duration::from_millis(1584));
                     if round == 0 {
-                        continue; // Lose the first reply.
+                        write_frame(
+                            &mut stream,
+                            &Reply::RenewalRefused {
+                                reason: renewal::Refused::Unavailable,
+                                not_submitted: true,
+                                leader: None,
+                            },
+                            REPLY_LIMIT,
+                        )
+                        .await
+                        .unwrap();
+                        continue;
                     }
-                    let signed_term = if round == 1 { term - 1 } else { term };
+                    if round == 1 {
+                        continue; // Lose the first reply after admission.
+                    }
+                    let signed_term = if round == 2 { term - 1 } else { term };
                     let grant = Message::Grant(RenewalGrant {
                         heartbeat,
                         issuer,
@@ -1165,7 +1184,7 @@ mod tests {
             }
         };
         let driver = async {
-            for round in 0..3 {
+            for round in 0..4 {
                 let SupervisorHeartbeat::Record { retry, reply } = supervisor.recv().await.unwrap()
                 else {
                     panic!("delivered a stale-term grant");
@@ -1185,7 +1204,7 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let stalls = tokio::spawn(stalled);
-        tokio::time::timeout(HEARTBEAT_INTERVAL * 3, async {
+        tokio::time::timeout(HEARTBEAT_INTERVAL * 4, async {
             tokio::join!(server, driver);
         })
         .await

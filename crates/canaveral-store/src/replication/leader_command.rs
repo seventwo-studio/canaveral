@@ -30,6 +30,15 @@ pub enum LeaderCommandPhase {
     Confirmation { intent: LogPosition },
 }
 
+/// Whether the caller can rule out admission of a failed submission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderCommandError {
+    /// This call did not enter the store's queue.
+    QueueFull,
+    /// The caller must allow for an uncertain outcome.
+    Unavailable,
+}
+
 #[derive(Debug)]
 pub struct LeaderCommandReceipt {
     pub authority: LeaderCommandAuthority,
@@ -162,10 +171,28 @@ impl SqliteStore {
         authority: LeaderCommandAuthority,
         command: Command,
     ) -> StorageResult<LeaderCommandReceipt> {
-        let lane = self.replication.as_ref().ok_or(StoreError::Unavailable)?;
-        lane.write_leader_command(authority, command)
+        self.propose_leader_command_with_guard(authority, command, ())
             .await
+            .map(|(_, receipt)| receipt)
             .map_err(|_| StoreError::Unavailable)
+    }
+
+    /// Keep a caller's guard until this command leaves the queue or finishes.
+    /// Cancellation while queued withdraws the command. Cancellation after
+    /// dispatch leaves the guard with the store's writer until it completes.
+    /// Success returns the guard with the receipt. Only `QueueFull` proves
+    /// that this call could not enter the queue.
+    pub async fn propose_leader_command_with_guard<G: Send + 'static>(
+        &self,
+        authority: LeaderCommandAuthority,
+        command: Command,
+        guard: G,
+    ) -> Result<(G, LeaderCommandReceipt), LeaderCommandError> {
+        let lane = self
+            .replication
+            .as_ref()
+            .ok_or(LeaderCommandError::Unavailable)?;
+        lane.write_leader_command(authority, command, guard).await
     }
 }
 
@@ -194,11 +221,12 @@ impl Replication {
             .ok_or_else(unavailable)
     }
 
-    pub(super) async fn write_leader_command(
+    pub(super) async fn write_leader_command<G: Send + 'static>(
         self: &Arc<Self>,
         authority: LeaderCommandAuthority,
         command: Command,
-    ) -> io::Result<LeaderCommandReceipt> {
+        guard: G,
+    ) -> Result<(G, LeaderCommandReceipt), LeaderCommandError> {
         let Command::V2(body) = &command;
         if self.database.gate().is_none()
             || body.actor != Actor::Internal
@@ -212,24 +240,26 @@ impl Replication {
             )
             || !self.requires_leader_proof(&command)
         {
-            return Err(refused());
+            return Err(LeaderCommandError::Unavailable);
         }
         let slot = self
             .leader_command_slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| unavailable())?;
+            .map_err(|_| LeaderCommandError::QueueFull)?;
         // Waiting is cancelable. After admission the writer owns the guards so
         // dropping the caller cannot split the two append phases.
         let operation = self.leader_command_operation.clone().lock_owned().await;
         let writer = self.clone();
         tokio::spawn(async move {
-            let _slot = slot;
-            let _operation = operation;
-            writer.execute_leader_command(authority, command).await
+            let reply = writer.execute_leader_command(authority, command).await;
+            drop((operation, slot));
+            reply
+                .map(|receipt| (guard, receipt))
+                .map_err(|_| LeaderCommandError::Unavailable)
         })
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| LeaderCommandError::Unavailable)?
     }
 
     async fn execute_leader_command(

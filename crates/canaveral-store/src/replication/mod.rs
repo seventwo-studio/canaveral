@@ -11,7 +11,9 @@ pub(crate) use leader_command::{
     confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
     LeaderCommand, PendingLeaderCommand,
 };
-pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
+pub use leader_command::{
+    LeaderCommandAuthority, LeaderCommandError, LeaderCommandPhase, LeaderCommandReceipt,
+};
 pub use loss_history::{
     AssignedConfiguration, EntryIdentity, HistoricalLossPin, LossAdmission, LossCommitEvidence,
     LossSubject,

@@ -429,12 +429,16 @@ and reserves no place.
 Waiting ends when the connection closes or the advertised budget expires.
 The host divides 4.75 seconds among its endpoints and sends the remaining
 time for the current endpoint, allowing time to receive the reply. A timed-out
-submission may still finish committing. After uncertain delivery a retry in
-that term can recover the exact retained confirmation or make the first
-proposal for a heartbeat that never applied. The store retains 64 confirmations
-per epoch across all hosts. Once the ledger recognizes a heartbeat whose
-confirmation is gone, the retry expires and the worker asks the supervisor for
-a fresh challenge. Replicated execution state
+submission may still finish committing and keeps its daemon turn until the
+store finishes. The store queues up to eight commands, including the active
+write. A full store queue returns `unavailable` with an explicit
+`not_submitted` marker, so the host keeps its prior submission state.
+After uncertain delivery a retry in that term can recover the exact retained
+confirmation or make the first proposal for a heartbeat that never applied.
+The store keeps the latest confirmation per execution generation, capped at
+512 per epoch. Retirement frees that generation's slot. Once the ledger
+recognizes a heartbeat whose confirmation is gone, the retry expires and the
+worker asks the supervisor for a fresh challenge. Replicated execution state
 rejects reused challenges with different contents and non-increasing
 challenges or send stamps for new requests. A newer term may confirm the
 identical request again. The grant carries the applied position and the

@@ -952,6 +952,9 @@ coverage:
           - canaveral_store::replication::tests::leader_command_apply_rolls_back_local_cutoff
           - canaveral_store::replication::tests::leader_command_can_confirm_after_an_intent_snapshot
   - capabilities:
+      - leader-command-op:propose_leader_command_with_guard
+      - leader-command-error:QueueFull
+      - leader-command-error:Unavailable
       - feature:bounded-leader-command-queue
       - feature:leader-command-per-phase-deadlines
     checks:
@@ -2888,11 +2891,14 @@ coverage:
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::disabled_voter_applies_renewal_and_refuses_heartbeat_authority
   - capabilities:
       - feature:lease-control-bounded-concurrent-renewal
+      - feature:lease-control-store-queue-overflow-not-submitted
+      - feature:lease-control-keyed-confirmation-retention
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::renewal::omitted_or_oversized_wait_uses_the_cadence_limit
-          - canaverald-bin::node_enrolment::control::renewal_tests::fifty_enrolled_hosts_renew_within_one_cadence
+          - canaverald-bin::node_enrolment::control::renewal_tests::fifty_enrolled_hosts_share_the_fifo_renewal_lane
+          - canaverald-bin::node_enrolment::control::renewal_tests::saturated_store_queue_refuses_without_submitting_over_mtls
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
   - capabilities:
       - feature:lease-daemon-supervisor-mailbox

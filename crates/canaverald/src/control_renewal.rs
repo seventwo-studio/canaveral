@@ -102,6 +102,19 @@ impl ConsensusGate for ControlRenewalGate {
         renewal_command(command).is_some()
     }
 
+    fn renewal_execution_key(&self, command: &Command) -> Option<uuid::Uuid> {
+        renewal_command(command).map(|(_, renewal, _)| renewal.execution.execution_generation)
+    }
+
+    fn retired_renewal_execution_key(&self, Command::V2(body): &Command) -> Option<uuid::Uuid> {
+        match body.mutation {
+            Mutation::RetireProtectedExecution {
+                execution_generation,
+            } => Some(execution_generation),
+            _ => None,
+        }
+    }
+
     fn requires_leader_proof(&self, command: &Command) -> bool {
         admission_command(command)
     }

@@ -580,6 +580,7 @@ async fn assert_follower_refuses(
     let Reply::RenewalRefused {
         reason: renewal::Refused::NotLeader,
         leader: Some(hint),
+        ..
     } = reply
     else {
         panic!("seed {SEED}: follower did not return a leader hint");
@@ -672,7 +673,8 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
                     code: ErrorCode::Unavailable
                 } | Reply::RenewalRefused {
                     reason: renewal::Refused::Unavailable,
-                    leader: None
+                    leader: None,
+                    ..
                 }
             ));
         }
@@ -694,7 +696,8 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         refused,
         Reply::RenewalRefused {
             reason: renewal::Refused::Unavailable,
-            leader: None
+            leader: None,
+            ..
         }
     ));
     if new != follower {
@@ -712,7 +715,8 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         stale,
         Reply::RenewalRefused {
             reason: renewal::Refused::Unavailable,
-            leader: None
+            leader: None,
+            ..
         }
     ));
     let after = verified_grant(
@@ -798,7 +802,8 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
             .await,
             Reply::RenewalRefused {
                 reason: renewal::Refused::Disabled,
-                leader: None
+                leader: None,
+                ..
             }
         ));
     }
@@ -1014,7 +1019,7 @@ async fn heartbeat_exchange(
         .unwrap()
 }
 
-async fn send_heartbeat(
+pub(super) async fn send_heartbeat(
     stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
     heartbeat: Heartbeat,
     attempt: Option<renewal::Attempt>,
@@ -1039,7 +1044,7 @@ async fn heartbeat_connection(
     connect_heartbeat(endpoint, root, (&client.leaf_key, &client.issued)).await
 }
 
-async fn connect_heartbeat(
+pub(super) async fn connect_heartbeat(
     endpoint: SocketAddr,
     root: &PublicControlCa,
     identity: (&KeyPair, &Issued),

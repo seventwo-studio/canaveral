@@ -281,3 +281,20 @@ Replicated clock commands use the store’s leader-proven command path. A
 confirmation in the intent’s originating term establishes that the leader
 observed that intent committed and applied. Queue integration must register
 clock commands and reset the clock baseline when leadership changes.
+
+Ordinary lease renewals use a FIFO daemon lane of 64 authenticated requests,
+including the active writer. The lane submits one request at a time to
+the store, whose leader-command queue holds eight commands including the
+active write. A timeout or disconnect withdraws a request still waiting to
+write. Once dispatched, the store holds the daemon's turn until the write
+finishes, even if the request has timed out. A full daemon lane returns
+`busy`. A full store queue returns `unavailable` with a
+`not_submitted` marker. Either refusal leaves the host's previous
+submission state intact. After uncertain delivery, the same term and original
+heartbeat can recover its exact confirmation or make the first proposal.
+
+The store retains the latest confirmation for each execution generation, up
+to 512 per epoch. A successful retirement frees that execution's slot in
+the same transaction as the domain change. At capacity, a new generation
+receives `receipt_quota_exceeded`. A superseded or retired confirmation
+cannot authorize a retry.

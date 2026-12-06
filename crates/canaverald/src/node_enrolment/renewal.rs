@@ -3,7 +3,9 @@ use canaveral_domain::{
     LeaseAdmission, LeasePosition, LeaseRenewal, ProtectedExecution, LEASE_DURATION_NS, LEASE_EPOCH,
 };
 use canaveral_store::{
-    replication::{LeaderCommandAuthority, RenewalCommitEvidence, RenewalError, Revision},
+    replication::{
+        LeaderCommandAuthority, LeaderCommandError, RenewalCommitEvidence, RenewalError, Revision,
+    },
     SqliteStore,
 };
 use canaveral_supervisor::{
@@ -29,6 +31,7 @@ pub(super) enum Refused {
     RequestConflict,
     AlreadyRecorded,
     RequestExpired,
+    ReceiptQuotaExceeded,
     NotLeader,
     RenewalMembershipChanged,
     ClockUnavailable,
@@ -124,6 +127,7 @@ impl Refused {
     pub(super) fn reply(self) -> Reply {
         Reply::RenewalRefused {
             reason: self,
+            not_submitted: false,
             leader: None,
         }
     }
@@ -374,6 +378,7 @@ pub(super) async fn answer(
             });
         return Reply::RenewalRefused {
             reason: Refused::NotLeader,
+            not_submitted: false,
             leader: contact,
         };
     }
@@ -448,22 +453,26 @@ pub(super) async fn grant(
     // The writer reuses a retained exact confirmation in this term. On a
     // miss the durable execution ledger distinguishes a request that never
     // applied from an expired confirmation or a different request.
-    let writer = Arc::clone(store);
-    let submitted = command.clone();
     #[cfg(test)]
     if let Some(before_write) = &lane.before_write {
         before_write();
     }
-    // The client can leave after submission. Keep the queue slot and turn
-    // with the writer until the store call settles.
-    let (_slot, _pinned, receipt) = tokio::spawn(async move {
-        let receipt = writer.propose_leader_command(authority, submitted).await;
-        drop(writer);
-        (slot, pinned, receipt)
-    })
-    .await
-    .map_err(|_| Refused::Unavailable)?;
-    let receipt = receipt.map_err(|_| Refused::Unavailable)?;
+    // The store releases the lane on cancellation before dispatch and
+    // holds it until completion after dispatch.
+    let (_turn, receipt) = match store
+        .propose_leader_command_with_guard(authority, command.clone(), (slot, pinned))
+        .await
+    {
+        Ok(completed) => completed,
+        Err(LeaderCommandError::QueueFull) => {
+            return Ok(Reply::RenewalRefused {
+                reason: Refused::Unavailable,
+                not_submitted: true,
+                leader: None,
+            });
+        }
+        Err(LeaderCommandError::Unavailable) => return Err(Refused::Unavailable),
+    };
     if let Outcome::V1(Applied::Rejected(code)) = receipt.outcome {
         return Err(match code {
             ErrorCode::OperationConflict | ErrorCode::AlreadyExists if attempt.retry => {
@@ -471,6 +480,7 @@ pub(super) async fn grant(
             }
             ErrorCode::OperationConflict => Refused::RequestConflict,
             ErrorCode::AlreadyExists => Refused::AlreadyRecorded,
+            ErrorCode::ReceiptQuotaExceeded => Refused::ReceiptQuotaExceeded,
             _ => Refused::NotAdmitted,
         });
     }

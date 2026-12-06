@@ -6063,12 +6063,26 @@ async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
     let pause = Pause::default();
     *lane.pause_leader_confirmation.lock().unwrap() = Some(pause.clone());
     let first = heartbeat_fixture(store, 9_550, "Cancelled renewal");
-    let mut caller = Box::pin(store.propose_leader_command(authority, first.clone()));
+    let stale = LeaderCommandAuthority {
+        term: authority.term + 1,
+        ..authority
+    };
+    assert!(matches!(
+        store
+            .propose_leader_command_with_guard(stale, first.clone(), ())
+            .await,
+        Err(LeaderCommandError::Unavailable)
+    ));
+    let guard = Arc::new(());
+    let owner = Arc::downgrade(&guard);
+    let mut caller =
+        Box::pin(store.propose_leader_command_with_guard(authority, first.clone(), guard));
     tokio::select! {
         result = &mut caller => panic!("seed {seed}: first renewal finished before its pause: {result:?}"),
         result = tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified()) => result.unwrap(),
     }
     drop(caller);
+    assert_eq!(owner.strong_count(), 1);
 
     let mut waiting = Vec::new();
     for index in 1..LEADER_COMMAND_CAPACITY {
@@ -6084,6 +6098,15 @@ async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
         std::task::Poll::Ready(Err(canaveral_domain::StoreError::Unavailable))
     ));
 
+    assert!(matches!(
+        futures_util::poll!(Box::pin(store.propose_leader_command_with_guard(
+            authority,
+            heartbeat_fixture(store, 9_571, "Classified overflow"),
+            (),
+        ))),
+        std::task::Poll::Ready(Err(LeaderCommandError::QueueFull))
+    ));
+
     let next = waiting.remove(0);
     drop(waiting);
     assert_eq!(
@@ -6092,6 +6115,7 @@ async fn cancelled_leader_command_allows_the_next_queued_renewal_to_complete() {
     );
     pause.resume.notify_one();
     let second = next.await.unwrap();
+    assert_eq!(owner.strong_count(), 0);
     let original = store
         .lookup_renewal_confirmation(authority.term, &first)
         .await
@@ -7030,7 +7054,7 @@ async fn leave_loss_for_successor(
     *successor.pause_loss_append_reply.lock().unwrap() = Some(pause.clone());
     let lane = group.node(0).replication.as_ref().unwrap().clone();
     let original = tokio::spawn(async move {
-        lane.write_leader_command(authority, leader_test_command())
+        lane.write_leader_command(authority, leader_test_command(), ())
             .await
     });
     tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
