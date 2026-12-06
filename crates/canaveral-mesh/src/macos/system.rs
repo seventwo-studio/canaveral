@@ -168,23 +168,114 @@ pub(super) fn network_step<T>(
     })
 }
 
-/// The runtime directory holds the owner lock. Trust it only if it is a real
-/// directory owned by this service with mode 0700, as on Linux.
-pub(super) fn private_directory(path: &std::path::Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::symlink_metadata(path)?;
-    // SAFETY: geteuid has no arguments or side effects.
-    let owner = unsafe { libc::geteuid() };
-    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "mesh runtime directory {} must be owned by the service with mode 0700",
-                path.display()
-            ),
-        ));
+/// The runtime directory, opened once. Owner, type and mode are checked on
+/// the open descriptor, and every file in it is opened relative to that
+/// descriptor, so a path swapped after the check cannot redirect the lock.
+pub(super) struct RuntimeDirectory {
+    directory: OwnedFd,
+}
+
+impl RuntimeDirectory {
+    /// Trust the directory only if it is a real directory owned by `owner`
+    /// (the service's effective user in production) with mode 0700.
+    pub fn open(path: &std::path::Path, owner: libc::uid_t) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| invalid("runtime directory path contains a NUL byte"))?;
+        // SAFETY: open reads a NUL-terminated path and returns a new descriptor.
+        let fd = result(unsafe {
+            libc::open(
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })?;
+        // SAFETY: fd is new and owned only here.
+        let directory = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: fstat writes one stat struct for an open descriptor.
+        let mut status = unsafe { std::mem::zeroed::<libc::stat>() };
+        result(unsafe { libc::fstat(directory.as_raw_fd(), &mut status) })?;
+        if status.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || status.st_uid != owner
+            || status.st_mode & 0o777 != 0o700
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "mesh runtime directory {} must be owned by the service with mode 0700",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(Self { directory })
     }
-    Ok(())
+
+    fn name(name: &str) -> io::Result<CString> {
+        if name.is_empty() || name.contains('/') || name.starts_with('.') {
+            return Err(invalid("runtime file name must be one plain component"));
+        }
+        CString::new(name).map_err(|_| invalid("runtime file name contains a NUL byte"))
+    }
+
+    fn open_at(&self, name: &CStr, flags: libc::c_int) -> io::Result<File> {
+        // SAFETY: openat reads a NUL-terminated name relative to an open directory.
+        let fd = result(unsafe {
+            libc::openat(
+                self.directory.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        })?;
+        // SAFETY: fd is new and owned only here.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Open or create a file for the owner lock.
+    pub fn lock_file(&self, name: &str) -> io::Result<File> {
+        self.open_at(&Self::name(name)?, libc::O_RDWR | libc::O_CREAT)
+    }
+
+    /// Replace `name` atomically with `contents`, synced before the rename.
+    pub fn publish(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+        let target = Self::name(name)?;
+        let temporary = CString::new(format!(".{name}.{}", std::process::id()))
+            .map_err(|_| invalid("runtime file name contains a NUL byte"))?;
+        let mut file = self.open_at(&temporary, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)?;
+        let written = file.write_all(contents).and_then(|()| file.sync_all());
+        // SAFETY: renameat reads two NUL-terminated names relative to one open directory.
+        let renamed = written.and_then(|()| {
+            result(unsafe {
+                libc::renameat(
+                    self.directory.as_raw_fd(),
+                    temporary.as_ptr(),
+                    self.directory.as_raw_fd(),
+                    target.as_ptr(),
+                )
+            })
+            .map(|_| ())
+        });
+        if renamed.is_err() {
+            // SAFETY: unlinkat reads a NUL-terminated name relative to an open directory.
+            unsafe { libc::unlinkat(self.directory.as_raw_fd(), temporary.as_ptr(), 0) };
+        }
+        renamed
+    }
+
+    /// Remove `name` if it exists.
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        let name = Self::name(name)?;
+        // SAFETY: unlinkat reads a NUL-terminated name relative to an open directory.
+        match result(unsafe { libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) }) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+}
+
+/// The service's effective user.
+pub(super) fn service_user() -> libc::uid_t {
+    // SAFETY: geteuid has no arguments or side effects.
+    unsafe { libc::geteuid() }
 }
 
 /// Wait until one descriptor is readable or the timeout passes. Errors and
@@ -204,6 +295,19 @@ pub(super) fn wait(descriptors: &[i32], timeout: std::time::Duration) -> io::Res
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
         other => other.map(|_| ()),
     }
+}
+
+/// Whether a descriptor has input queued now, without reading it.
+#[cfg(all(test, feature = "macos-wire-tests"))]
+pub(super) fn readable(descriptor: i32) -> io::Result<bool> {
+    let mut polled = libc::pollfd {
+        fd: descriptor,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll reads and writes only this one pollfd.
+    result(unsafe { libc::poll(&mut polled, 1, 0) })?;
+    Ok(polled.revents & libc::POLLIN != 0)
 }
 
 /// A nonblocking close-on-exec pipe: the read end, then the write end.
@@ -391,6 +495,18 @@ impl Tunnel {
         self.file.read(bytes)
     }
 
+    /// A stand-in utun for unprivileged tests: any nonblocking datagram
+    /// file, named after an existing interface.
+    #[cfg(test)]
+    pub fn for_test(file: File, name: &CStr) -> io::Result<Self> {
+        Ok(Self {
+            file,
+            name: name.to_owned(),
+            index: interface_index(name)?,
+            local: Vec::new(),
+        })
+    }
+
     pub fn write(&mut self, packet: &[u8]) -> io::Result<usize> {
         let version = packet.first().map(|byte| byte >> 4);
         let family = match version {
@@ -527,8 +643,12 @@ fn parse_route(bytes: &[u8]) -> io::Result<Route> {
         .get(HEADER..)
         .ok_or_else(|| invalid("short PF_ROUTE message"))?;
     let bits = i32_at(bytes, ADDRS);
+    if bits & !((1 << libc::RTAX_MAX) - 1) != 0 {
+        return Err(invalid("unknown PF_ROUTE address bits"));
+    }
     let mut destination = None;
     let mut mask = None;
+    let mut last = 0;
     for slot in 0..libc::RTAX_MAX {
         let bit = 1 << slot;
         if bits & bit == 0 {
@@ -542,6 +662,7 @@ fn parse_route(bytes: &[u8]) -> io::Result<Route> {
         let field = addresses
             .get(..len)
             .ok_or_else(|| invalid("short route sockaddr"))?;
+        last = len;
         match bit {
             RTA_DST => {
                 destination = match field.get(1).copied().map(i32::from) {
@@ -581,6 +702,11 @@ fn parse_route(bytes: &[u8]) -> io::Result<Route> {
                 .get(aligned(len)..)
                 .ok_or_else(|| invalid("short route alignment"))?;
         }
+    }
+    // Only the last address's alignment padding may follow it.
+    let rest = addresses.get(last..).unwrap_or_default();
+    if rest.len() > aligned(last) - last || rest.iter().any(|&byte| byte != 0) {
+        return Err(invalid("trailing bytes after PF_ROUTE addresses"));
     }
     Ok(Route {
         flags: i32_at(bytes, FLAGS),
@@ -625,14 +751,18 @@ impl Route {
         if !prefix.contains(self.destination) || !specific {
             return false;
         }
-        // Scoped routes serve only sockets bound to their interface, and a
-        // reject or blackhole route never carries a packet.
-        if self.flags & (RTF_IFSCOPE | RTF_REJECT | RTF_BLACKHOLE) != 0 {
+        // A reject or blackhole route never carries a packet. A scoped route
+        // does: XNU can select it for a socket bound to its interface, so it
+        // gets no exemption.
+        if self.flags & (RTF_REJECT | RTF_BLACKHOLE) != 0 {
             return false;
         }
         let Some(owned) = owned else {
             return true;
         };
+        // Exactly what the adapter and XNU install for the owned utun: a
+        // direct host route per peer, the point-to-point route to each local
+        // address, and XNU's own-address loopback route.
         let direct_host = self.flags & (RTF_HOST | RTF_GATEWAY) == RTF_HOST;
         let owned_host = direct_host
             && self.index == owned.tunnel
@@ -718,11 +848,79 @@ fn dumped_routes(mut table: &[u8]) -> io::Result<Vec<Route>> {
     Ok(routes)
 }
 
+/// A routing socket the packet driver reads between full scans. XNU sends
+/// every route add, change and delete to every routing socket.
+pub(super) struct RouteMonitor {
+    file: File,
+}
+
+impl RouteMonitor {
+    pub fn open() -> io::Result<Self> {
+        let fd = socket(libc::PF_ROUTE, libc::SOCK_RAW, 0)?;
+        // A larger queue makes overflow, which is treated as a change, rarer.
+        sockopt(&fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &(256 * 1024i32))?;
+        // SAFETY: fcntl changes only the flags of an owned descriptor.
+        result(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+        Ok(Self { file: fd.into() })
+    }
+
+    pub fn descriptor(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+
+    /// Read every pending message. True when an add, change or delete has a
+    /// destination inside one of `prefixes`, a route message cannot be
+    /// parsed, or messages may have been lost (a read error or a queue
+    /// that does not empty).
+    pub fn touched(&self, prefixes: &[OverlayPrefix]) -> bool {
+        let mut buffer = [0u8; 4096];
+        let mut touched = false;
+        for _ in 0..4096 {
+            match (&self.file).read(&mut buffer) {
+                Ok(size) => touched |= route_message_touches(&buffer[..size], prefixes),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return touched,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
+        }
+        true
+    }
+}
+
+const RTM_CHANGE: u8 = 3;
+
+fn route_message_touches(message: &[u8], prefixes: &[OverlayPrefix]) -> bool {
+    if message.len() < HEADER
+        || message[VERSION] != libc::RTM_VERSION as u8
+        || usize::from(u16::from_ne_bytes([message[0], message[1]])) != message.len()
+    {
+        return true;
+    }
+    match message[TYPE] {
+        RTM_ADD | RTM_DELETE | RTM_CHANGE => parse_route(message).map_or(true, |route| {
+            prefixes
+                .iter()
+                .any(|prefix| prefix.contains(route.destination))
+        }),
+        _ => false,
+    }
+}
+
 pub(super) struct RoutingSocket {
     file: File,
     scoped: bool,
     #[cfg(all(test, feature = "macos-wire-tests"))]
-    fixture_peers: Vec<IpAddr>,
+    fixture: Fixture,
+}
+
+/// What a fixture node on a shared host tolerates of the other fixture
+/// node: routes on that node's utun, and loopback host routes to its
+/// address.
+#[cfg(all(test, feature = "macos-wire-tests"))]
+#[derive(Default)]
+struct Fixture {
+    addresses: Vec<IpAddr>,
+    interfaces: Vec<u16>,
 }
 
 impl RoutingSocket {
@@ -738,16 +936,23 @@ impl RoutingSocket {
             file: fd.into(),
             scoped: false,
             #[cfg(all(test, feature = "macos-wire-tests"))]
-            fixture_peers: Vec::new(),
+            fixture: Fixture::default(),
         })
     }
 
-    /// Two fixture adapters share one host. Each tolerates the other's
-    /// kernel-created route to its own local address, and nothing else.
+    /// Two fixture adapters share one host and use scoped routes. Each
+    /// tolerates only what `tolerate_fixture_peer` names.
     #[cfg(all(test, feature = "macos-wire-tests"))]
-    pub fn scope_for_fixture(&mut self, peers: &[IpAddr]) {
+    pub fn scope_for_fixture(&mut self) {
         self.scoped = true;
-        self.fixture_peers = peers.to_vec();
+    }
+
+    /// Tolerate the other fixture node: every route on its utun, and a
+    /// loopback host route to its local address.
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub fn tolerate_fixture_peer(&mut self, address: Option<IpAddr>, interface: Option<u16>) {
+        self.fixture.addresses.extend(address);
+        self.fixture.interfaces.extend(interface);
     }
 
     /// Refuse any route inside `prefix` that could carry traffic for an
@@ -772,8 +977,10 @@ impl RoutingSocket {
                 let loopback = interface_index(c"lo0")?;
                 for route in dumped_routes(&route_table(family)?)? {
                     #[cfg(all(test, feature = "macos-wire-tests"))]
-                    if self.fixture_peers.contains(&route.destination)
-                        && route.flags & RTF_HOST != 0
+                    if self.fixture.interfaces.contains(&route.index)
+                        || (route.index == loopback
+                            && route.flags & RTF_HOST != 0
+                            && self.fixture.addresses.contains(&route.destination))
                     {
                         continue;
                     }
@@ -1042,8 +1249,10 @@ mod tests {
             route(host, tunnel, peer, None),
             route(host, tunnel, local, None),
             route(host, loopback, local, None),
-            route(host | RTF_IFSCOPE, other, peer, None),
+            route(host | RTF_IFSCOPE, tunnel, peer, None),
+            route(host | RTF_IFSCOPE, loopback, local, None),
             route(host | RTF_REJECT, loopback, [198, 18, 221, 7].into(), None),
+            route(host | RTF_IFSCOPE | RTF_BLACKHOLE, other, peer, None),
             route(RTF_UP | RTF_GATEWAY, other, [0, 0, 0, 0].into(), Some(0)),
             route(RTF_UP, other, [198, 18, 0, 0].into(), Some(16)),
             route(host, other, [198, 18, 222, 1].into(), None),
@@ -1058,6 +1267,10 @@ mod tests {
             route(host, loopback, peer, None),
             route(RTF_UP, other, [198, 18, 221, 128].into(), Some(25)),
             route(RTF_UP, other, network, Some(24)),
+            // XNU can pick a foreign scoped route for a socket bound there.
+            route(host | RTF_IFSCOPE, other, peer, None),
+            route(RTF_UP | RTF_IFSCOPE, other, network, Some(24)),
+            route(host | RTF_IFSCOPE, loopback, peer, None),
             route(
                 RTF_UP | RTF_STATIC | RTF_REJECT,
                 loopback,
@@ -1065,12 +1278,84 @@ mod tests {
                 Some(24),
             ),
         ];
-        for route in &planted[..6] {
+        for route in &planted[..9] {
             assert!(route.shadows(prefix, loopback, Some(&owned)), "{route:?}");
         }
         // Without an owned utun every unscoped live route inside counts.
         assert!(route(host, tunnel, peer, None).shadows(prefix, loopback, None));
-        assert!(!planted[6].shadows(prefix, loopback, None));
+        assert!(!planted[9].shadows(prefix, loopback, None));
+    }
+
+    fn route_message(kind: u8, destination: IpAddr, extra: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; HEADER];
+        bytes[VERSION] = libc::RTM_VERSION as u8;
+        bytes[TYPE] = kind;
+        bytes[ADDRS..ADDRS + 4].copy_from_slice(&RTA_DST.to_ne_bytes());
+        let address = sockaddr(destination);
+        bytes.extend(&address);
+        bytes.resize(HEADER + aligned(address.len()), 0);
+        bytes.extend(extra);
+        let length = bytes.len() as u16;
+        bytes[..2].copy_from_slice(&length.to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn route_parser_refuses_unknown_address_bits_and_trailing_bytes() {
+        let inside = IpAddr::from([198, 18, 221, 9]);
+        let message = route_message(RTM_ADD, inside, &[]);
+        assert_eq!(parse_route(&message).unwrap().destination, inside);
+        let mut unknown = message.clone();
+        unknown[ADDRS..ADDRS + 4].copy_from_slice(&(RTA_DST | 1 << 8).to_ne_bytes());
+        assert!(parse_route(&unknown).is_err());
+        assert!(parse_route(&route_message(RTM_ADD, inside, &[0; 4])).is_err());
+        assert!(parse_route(&route_message(RTM_ADD, inside, &[1])).is_err());
+        let ipv6 = route_message(RTM_ADD, "fd42::9".parse().unwrap(), &[]);
+        assert!(parse_route(&ipv6).is_ok());
+    }
+
+    #[test]
+    fn route_monitor_closes_on_any_change_inside_a_prefix() {
+        let prefixes = [
+            OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap(),
+            OverlayPrefix::new("fd42::".parse().unwrap(), 64).unwrap(),
+        ];
+        let inside = IpAddr::from([198, 18, 221, 9]);
+        for kind in [RTM_ADD, RTM_DELETE, RTM_CHANGE] {
+            assert!(route_message_touches(
+                &route_message(kind, inside, &[]),
+                &prefixes
+            ));
+            // Including the guard itself.
+            assert!(route_message_touches(
+                &route_message(kind, [198, 18, 221, 0].into(), &[]),
+                &prefixes
+            ));
+            assert!(route_message_touches(
+                &route_message(kind, "fd42::7".parse().unwrap(), &[]),
+                &prefixes
+            ));
+            assert!(!route_message_touches(
+                &route_message(kind, [198, 18, 222, 9].into(), &[]),
+                &prefixes
+            ));
+        }
+        // Lookups and unrelated messages are ignored; damaged ones are not.
+        assert!(!route_message_touches(
+            &route_message(RTM_GET, inside, &[]),
+            &prefixes
+        ));
+        let mut truncated = route_message(RTM_ADD, [198, 18, 222, 9].into(), &[]);
+        truncated.pop();
+        assert!(route_message_touches(&truncated, &prefixes));
+        let mut version = route_message(RTM_ADD, [198, 18, 222, 9].into(), &[]);
+        version[VERSION] += 1;
+        assert!(route_message_touches(&version, &prefixes));
+        let unparsable = route_message(RTM_ADD, [198, 18, 222, 9].into(), &[7]);
+        assert!(route_message_touches(&unparsable, &prefixes));
+        // An idle live monitor reports nothing.
+        let monitor = RouteMonitor::open().unwrap();
+        assert!(!monitor.touched(&prefixes));
     }
 
     #[test]
@@ -1093,19 +1378,50 @@ mod tests {
         let runtime = parent.path().join("runtime");
         std::fs::create_dir(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
-        private_directory(&runtime).unwrap();
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let owner = service_user();
+        let directory = RuntimeDirectory::open(&runtime, owner).unwrap();
+        // Another owner is refused even with the right mode.
         assert_eq!(
-            private_directory(&runtime).unwrap_err().kind(),
+            RuntimeDirectory::open(&runtime, owner + 1)
+                .err()
+                .unwrap()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            RuntimeDirectory::open(&runtime, owner)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        // Files are opened through the checked descriptor, not the path: a
+        // directory swapped in at the path afterwards is never written.
+        let moved = parent.path().join("moved");
+        std::fs::rename(&runtime, &moved).unwrap();
+        std::fs::create_dir(&runtime).unwrap();
+        drop(directory.lock_file("node.lock").unwrap());
+        directory.publish("node.utun", b"utun9 boot\n").unwrap();
+        assert_eq!(
+            std::fs::read(moved.join("node.utun")).unwrap(),
+            b"utun9 boot\n"
+        );
+        assert!(moved.join("node.lock").exists());
+        assert!(std::fs::read_dir(&runtime).unwrap().next().is_none());
+        directory.remove("node.utun").unwrap();
+        directory.remove("node.utun").unwrap();
+        assert!(directory.lock_file("../escape").is_err());
+        std::fs::remove_dir(&runtime).unwrap();
+        std::fs::rename(&moved, &runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
         let link = parent.path().join("link");
         std::os::unix::fs::symlink(&runtime, &link).unwrap();
-        assert!(private_directory(&link).is_err());
+        assert!(RuntimeDirectory::open(&link, owner).is_err());
         let file = parent.path().join("file");
         std::fs::write(&file, b"").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(private_directory(&file).is_err());
+        assert!(RuntimeDirectory::open(&file, owner).is_err());
     }
 }

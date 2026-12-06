@@ -918,6 +918,13 @@ coverage:
       - job: core/linux-mesh-wire
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
   - capabilities:
+      - feature:linux-mesh-netlink-key-copies-wiped
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::set_device_is_built_in_one_exact_allocation
+          - canaveral_mesh::linux::wire::tests::key_buffers_grow_by_copy_and_keep_their_contents
+  - capabilities:
       - feature:linux-mesh-netlink-codec
       - feature:linux-mesh-gate-rule-generation
     checks:
@@ -1048,6 +1055,39 @@ coverage:
     checks:
       - job: core/macos-mesh-wire
         tests: [canaveral_mesh::macos::native::qualification::macos_production_route_fixture]
+  - capabilities:
+      - feature:macos-mesh-renewal-decided-after-assignment
+      - feature:macos-mesh-fresh-admission-discards-backlog
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::renewal_without_a_stall_keeps_sessions_and_queued_traffic
+          - canaveral_mesh::macos::native::tests::renewal_stalled_past_the_old_deadline_is_a_fresh_admission
+          - canaveral_mesh::macos::native::tests::fresh_admission_discards_input_that_arrives_during_the_drain
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-route-monitor-closes-the-gate
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::system::tests::route_monitor_closes_on_any_change_inside_a_prefix
+          - canaveral_mesh::macos::system::tests::route_parser_refuses_unknown_address_bits_and_trailing_bytes
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-driver-restart-isolation
+      - feature:macos-mesh-bounded-send-failures
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::an_old_driver_handle_cannot_stop_its_replacement
+          - canaveral_mesh::macos::native::tests::drive_panic_closes_admission_and_relay_like_the_driver
+          - canaveral_mesh::macos::native::tests::persistent_send_errors_close_after_a_bound_and_path_errors_do_not_count
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-strict-per-peer-endpoint
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::wire::tests::transport_from_another_pinned_peers_endpoint_is_dropped]
 
 unhosted:
   - capability: linux-mesh-physical-suspend

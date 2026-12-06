@@ -7,10 +7,17 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_BYTES: usize = 24 * 1024;
 const BATCH_ACKS: usize = 64;
+const RECEIVE_BYTES: usize = 65536;
+
+/// Netlink replies. Generic netlink WireGuard GET always includes the
+/// device private key, and the kernel has no flag to leave it out, so every
+/// reply is wiped when dropped.
+pub type Replies = Zeroizing<Vec<Vec<u8>>>;
 
 pub struct Socket {
     fd: OwnedFd,
@@ -70,7 +77,7 @@ impl Socket {
         commands: impl IntoIterator<Item = (u16, u16, &'a [u8])>,
     ) -> io::Result<()> {
         let until = Instant::now() + TRANSACTION_TIMEOUT;
-        let mut requests = Vec::new();
+        let mut requests = Zeroizing::new(Vec::new());
         let mut expected = BTreeMap::new();
         for (kind, flags, body) in commands {
             let frame = self.frame(kind, flags | wire::ACK, body)?;
@@ -81,10 +88,10 @@ impl Socket {
             {
                 self.write(&requests, until)?;
                 self.acknowledge(&mut expected, until)?;
-                requests.clear();
+                requests.zeroize();
             }
             expected.insert(wire::u32_at(&frame, 8)?, frame[..16].try_into().unwrap());
-            requests.extend(frame);
+            wire::append_wiped(&mut requests, &frame);
         }
         if !requests.is_empty() {
             self.write(&requests, until)?;
@@ -98,7 +105,7 @@ impl Socket {
         expected: &mut BTreeMap<u32, [u8; 16]>,
         until: Instant,
     ) -> io::Result<()> {
-        let mut buffer = vec![0; 65536];
+        let mut buffer = Zeroizing::new(vec![0; RECEIVE_BYTES]);
         while !expected.is_empty() {
             let size = self.read(&mut buffer, until)?;
             for message in wire::messages(&buffer[..size])? {
@@ -114,7 +121,7 @@ impl Socket {
         Ok(())
     }
 
-    pub fn request(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    pub fn request(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Replies> {
         let dump = flags & wire::DUMP == wire::DUMP && flags & wire::ECHO == 0;
         let flags = if dump { flags } else { flags | wire::ACK };
         let until = Instant::now() + TRANSACTION_TIMEOUT;
@@ -128,8 +135,8 @@ impl Socket {
             _ => kind,
         };
         self.write(&frame, until)?;
-        let mut buffer = vec![0; 65536];
-        let mut replies = Vec::new();
+        let mut buffer = Zeroizing::new(vec![0; RECEIVE_BYTES]);
+        let mut replies = Replies::default();
         let mut total = 0;
         loop {
             let size = self.read(&mut buffer, until)?;
@@ -162,14 +169,14 @@ impl Socket {
         }
     }
 
-    fn frame(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Vec<u8>> {
+    fn frame(&self, kind: u16, flags: u16, body: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
         let sequence = self
             .sequence
             .get()
             .checked_add(1)
             .ok_or_else(wire::malformed)?;
         self.sequence.set(sequence);
-        Ok(wire::request(kind, flags, sequence, body))
+        Ok(Zeroizing::new(wire::request(kind, flags, sequence, body)))
     }
 
     fn write(&self, request: &[u8], until: Instant) -> io::Result<()> {

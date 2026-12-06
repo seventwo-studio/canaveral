@@ -304,11 +304,36 @@ prefixes. The adapter verifies the guard before adding owned utun host routes
 and during grant read-back. At configure, install, every grant and every
 read-back it also dumps the routing table for each prefix's address family and
 refuses any route inside the prefix, at least as specific as the prefix, that
-could carry a packet past the guard: anything other than the guard itself, a
-reject or blackhole route, an interface-scoped route, or a direct host route on
-the owned utun (or `lo0`) for an owned peer or local address. A more specific
-route anywhere in the prefix would otherwise outlive the daemon and carry
-plaintext. A refused check closes the gate. The guard belongs to the installation and remains
+could carry a packet past the guard. It allows only the guard itself, reject
+and blackhole routes (scoped or not), and exactly the routes the adapter and
+XNU install for the owned utun: a direct host route on the owned utun to an
+owned peer address or to a local address (the point-to-point destination
+route), and a direct host route on `lo0` to a local address. Anything else is
+refused, in both address families, including an interface-scoped route on any
+other interface. A more specific route anywhere in the prefix would otherwise
+outlive the daemon and carry plaintext. A refused check closes the gate.
+
+Between full scans the adapter listens on a `PF_ROUTE` socket. Any add,
+change or delete message whose destination is inside a prefix closes the gate
+on the driver's next pass, whatever the route is and whoever changed it (the
+guard and the adapter's own routes included). A message that does not parse, a
+read error, or a queue that does not empty counts as a change. The gate stays
+closed until a grant passes a full scan again; the grant first discards the
+messages already queued, under the same lock as its scan, so its own installs
+do not close it. The monitor cannot see:
+
+- changes while no driver runs: only the driver thread and `drive` read it,
+  and the next grant's full scan covers what they missed;
+- messages XNU drops from a full socket buffer without reporting an error;
+- anything that is not a route message, such as packet filter rules, NECP and
+  content filter policy, or an interface address change except through the
+  routes it creates.
+
+Closing the gate stops the adapter's own traffic within one driver wakeup. It
+cannot stop a plaintext packet that an application sends over a shadowing
+route, because the kernel forwards that packet without the adapter. The
+monitor bounds how long the overlay keeps working over a changed table; the
+guard and the scans are what keep plaintext off the underlay. The guard belongs to the installation and remains
 in the kernel when a daemon exits, crashes or uninstalls its utun. Remove it
 only during clean installation teardown, after withdrawing overlay workloads
 and removing all owned utun routes. Without the guard, an overlay destination
@@ -323,16 +348,20 @@ before it restarts the daemon.
 
 ## macOS adapter
 
-The runtime directory holds the owner lock. The adapter refuses to open unless
-that directory is a real directory owned by the service's effective user with
-mode 0700, as on Linux.
+The runtime directory holds the owner lock. The adapter opens the directory
+once, without following a symbolic link, and refuses to open unless that
+descriptor is a directory owned by the service's effective user with mode
+0700, as on Linux. It opens the lock and writes its records relative to that
+descriptor, so replacing the path afterwards cannot redirect them.
 
 The adapter moves packets in userspace. `Adapter::packet_driver` (reached
 through `Mesh::packet_driver`) starts the one thread that reads the utun and
 the UDP socket, encrypts, decrypts and releases; nothing else encrypts or sends
 overlay traffic. The daemon holds the returned handle for as long as the mesh
-runs, and dropping or stopping it ends the thread. A second driver is refused
-while one runs. The thread waits with `poll` on the utun, the UDP socket and a
+runs, and dropping or stopping it ends the thread. Each driver has its own stop
+flag, so stopping or dropping an old handle ends only its own thread, never a
+driver started after the adapter was configured again. A second driver is
+refused while one runs. The thread waits with `poll` on the utun, the UDP socket and a
 wake pipe. On each wakeup it moves up to 64 frames from each descriptor, and
 every 250 ms it runs the WireGuard timers and resets GotaTun's per-source
 handshake counters directly, so a source over the limit of 100 handshakes is
@@ -341,18 +370,43 @@ datagrams find their peer through an endpoint index, so per-packet cost does not
 grow with the peer count; the timer pass is O(peers) every 250 ms, up to the
 1,024-peer limit. `MacosAdapter::drive` runs one such batch without waiting.
 
-Adapter methods and the driver share the devices and the admission state under
-two locks, always taken in that order. Closing the gate takes the devices lock
-first, so it returns only after any batch in flight has finished. If the driver
-returns an error or panics, it closes admission before it ends; the adapter then
-refuses every grant and every new driver until it is uninstalled and configured
-again. Relay sends check the same admission state, so they stop as well.
+Adapter methods and the driver share the devices, the relay sockets and the
+admission state under three locks, always taken in that order. Closing the
+gate takes the devices lock first, so it returns only after any batch in
+flight has finished. If a batch returns an error or panics, on the driver
+thread or in `drive`, it closes admission and the adapter fails; it then
+refuses every grant, every relay send and every new driver until it is
+uninstalled and configured again. A poisoned lock fails closed the same way.
+
+A send that fails because a queue is full or the underlay cannot reach the
+destination now (`EWOULDBLOCK`, `ENOBUFS`, `EHOSTUNREACH`, `ENETUNREACH`,
+`EHOSTDOWN`, `ENETDOWN`) drops that datagram, as a full or broken link would,
+and WireGuard retries. Any other send error counts. After 32 consecutive
+counted failures with no successful send between them, the batch ends with an
+error and the adapter fails closed as above, so a persistent error is reported
+and neither spins the driver nor ends it silently. Each send answers one input
+or timer, so failed sends cannot loop on their own.
+
+**Admission.** Set-gate holds the devices lock, so no batch runs while it
+decides. It checks the routes, then decides under the admission lock whether
+the grant renews a live one, assigns it, and decides again from a clock read
+taken after the assignment. If the old grant has lapsed by then, including
+after a stall between the first decision and the assignment, the grant is a
+fresh admission: the adapter clears every WireGuard session, then discards
+everything queued on the utun, the UDP socket and the relay sockets, in full
+passes until one pass reads nothing (at most 4,096 reads, or the grant fails).
+Input still queued after that arrived after the gate opened. Input that lands
+during the drain, before its queue's last empty read, is discarded with it.
+While the gate is closed the driver keeps reading and discards utun, UDP and
+relay input as it arrives, so the backlog a fresh admission meets is what
+arrived since the driver's last pass.
 
 **Release guarantee.** `deadline_in_kernel` is false on macOS. The driver checks
 admission immediately before each send syscall, for overlay traffic and for
 relay datagrams alike. A driver that is not scheduled sends nothing. After a
-stall between that check and the syscall, at most one datagram per in-flight
-send can leave after the deadline or revocation; receivers that have applied
+stall between that check and the syscall, at most one datagram can leave after
+the deadline or revocation for each checked send syscall in flight: one on the
+driver thread, plus one for each relay send in progress on a caller's thread; receivers that have applied
 the revocation reject it. For a node with `deadline_in_kernel: false`, the lease
 model's network exclusion rests on the receivers having applied the revocation,
 or run out of lease, never on the sender's own deadline. Placement decisions
@@ -383,22 +437,38 @@ Apple silicon runner. The two-node fixture puts both adapters on one host and
 therefore uses interface-scoped routes with an IP gateway; it checks
 first-grant and revision fencing, relay release, removal and rotation,
 host-route drift, a stopped and killed daemon, restart, and that a foreign route
-inside the prefix fails read-back. The production-route fixture runs one adapter
+inside the prefix fails read-back. Each node's route monitor closes its gate on
+the other node's route changes, so the fixture grants a node again after the
+other one installs routes. Its negative checks are captured on `lo0` from node
+1's UDP socket; node 1 runs in a child process, so their windows are the fixed
+300 ms ones. The production-route fixture runs one adapter
 in the production route mode (unscoped host routes with a link gateway, and
 applications bound to the overlay address without an interface scope) against a
 peer simulated in the same process with GotaTun on a loopback UDP socket. It
 checks default drop, required-revision fencing, both directions, in-place
 renewal across the replaced deadline without a new handshake, deadline expiry,
-a planted host route inside the prefix, removal of the reject route, and a
-driver panic. Each negative egress check is backed by a `tcpdump` capture on
-`lo0` of everything the adapter's UDP socket sends, closed by a sentinel
-datagram. When the runner permits it, the same fixture provisions an IPv6
-reject route and utun address and checks both directions over IPv6; otherwise
-it reports `IPV6_UNAVAILABLE` and continues with IPv4. The job then reruns the
-production-route fixture twice with a test-only switch
+a renewal stalled past the old deadline (`stalled-renewal-egress`: sessions
+cleared and the datagram queued during the stall never sent), input that lands
+during a fresh admission's drain (`fresh-admission-backlog`), a planted host
+route inside the prefix, an inert route added and deleted inside the prefix
+(the monitor closes the gate although the full scan passes), removal of the
+reject route, a driver panic, and a restart after uninstall and configure in
+which the old driver handle stops only its own thread. Each negative check is
+backed by a `tcpdump` capture on `lo0` of everything the watched UDP socket
+sends. Control datagrams sent from that same socket open and close the window,
+and the capture must record both, so its filter is shown to match the socket's
+sends at each end. In-process windows end on an observed event: the driver
+has read three of the test datagrams and finished another full pass. When the
+runner permits it, the same fixture provisions an IPv6 reject route and utun
+address and checks both directions over IPv6. It skips IPv6 only when the
+runner refuses it with `EPERM`, `EACCES` or `EOPNOTSUPP`, and prints
+`IPV6_UNAVAILABLE` with that errno; any other error fails. The job then
+reruns the production-route fixture twice with a test-only switch
 (`MESH_MACOS_MUTATION=deadline` and `revision`) that disables one admission
 check; each run must fail its own labelled assertion (`deadline-egress` and
-`required-revision-egress`).
+`required-revision-egress`). Every run must show that libtest ran exactly
+one test, and the job prints one `FIXTURE_RUN` or `MUTATION_RUN` line per
+run and fails if any of the four is missing.
 
 Remaining native gaps on macOS:
 
@@ -409,8 +479,10 @@ Remaining native gaps on macOS:
   production-route fixture does not check interoperability.
 - IPv6 runs only when the hosted runner permits the reject route and the utun
   address; a run that prints `IPV6_UNAVAILABLE` has not exercised it.
-- The release bound above is userspace: one datagram per in-flight send can
-  leave late after a stall. Downstream kernel and NIC queues, physical suspend,
+- The release bound above is userspace: one datagram per checked send in
+  flight can leave late after a stall.
+- Two-node negative windows are fixed 300 ms windows, because node 1 runs in
+  a child process whose driver counters the fixture cannot read. Downstream kernel and NIC queues, physical suspend,
   and trials 3, 5 and 9 are not covered by the hosted runner.
 
 ## Linux adapter
@@ -431,6 +503,15 @@ bpffs are privileged setup operations. The running adapter enters an
 already-provisioned namespace at service launch and needs neither
 `CAP_SYS_ADMIN` nor the capability to load modules. The service sandbox must
 allow the `bpf` syscall, netlink sockets and access to both private directories.
+
+The device private key passes through netlink in two places: the request that
+sets it, and every WireGuard generic netlink GET reply, which always includes
+it (the kernel has no flag to leave it out). The adapter builds the set request
+in one allocation of its exact size, keeps request frames, batch buffers,
+receive buffers and replies in buffers that are wiped when dropped, and grows a
+batch buffer by copying into a new buffer and wiping the old one, so a
+reallocation leaves no unwiped copy behind. Parsing a reply keeps only whether
+a private key is set.
 
 The adapter opens in a dedicated data-plane namespace. An addressed inside
 bridge has exactly one port, the inside end of the owned veth pair. The outside

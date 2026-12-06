@@ -386,7 +386,7 @@ impl LinuxAdapter {
         let index = self.index()?;
         let messages =
             netlink::generic()?.request(self.family, wire::DUMP, &wire::get_peers(index))?;
-        wire::peers(index, messages)
+        wire::peers(index, messages.iter())
     }
 
     fn create_wireguard(&mut self) -> io::Result<u32> {
@@ -737,7 +737,7 @@ impl Adapter for LinuxAdapter {
                 "WireGuard device identity, listen port or mark changed",
             ));
         }
-        let peers: BTreeMap<_, _> = wire::peers(index, frames)?
+        let peers: BTreeMap<_, _> = wire::peers(index, frames.iter())?
             .into_iter()
             .map(|(key, peer)| (key, peer.projection()))
             .collect();
@@ -1022,7 +1022,7 @@ fn recover_wireguard(
                 &config.wireguard,
                 intent,
                 &wire::device(link.index, &frames)?,
-            ) && wire::peers(link.index, &frames)?.is_empty()
+            ) && wire::peers(link.index, frames.iter())?.is_empty()
             {
                 mark_wireguard(&config.wireguard, owner, link.index)?;
                 remove_intent(config)?;
@@ -1119,7 +1119,10 @@ fn check_bridge(
 
 fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
     let loopback = netlink::link("lo")?.ok_or_else(wire::malformed)?.index;
-    for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
+    for data in netlink::route()?
+        .request(wire::GET_ROUTE, wire::DUMP, &[0; 12])?
+        .iter()
+    {
         if data.get(7) != Some(&1) {
             continue;
         } // RTN_UNICAST
@@ -1145,22 +1148,28 @@ fn check_routes(underlay: u32, overlay: Option<u32>) -> io::Result<()> {
 
 fn addresses(index: u32) -> io::Result<BTreeSet<IpAddr>> {
     let mut addresses = BTreeSet::new();
-    for data in netlink::route()?.request(wire::GET_ADDR, wire::DUMP, &[0; 8])? {
-        addresses.extend(wire::address(&data, index)?);
+    for data in netlink::route()?
+        .request(wire::GET_ADDR, wire::DUMP, &[0; 8])?
+        .iter()
+    {
+        addresses.extend(wire::address(data, index)?);
     }
     Ok(addresses)
 }
 
 fn overlay_routes(index: u32) -> io::Result<BTreeSet<IpAddr>> {
     let mut routes = BTreeSet::new();
-    for data in netlink::route()?.request(wire::GET_ROUTE, wire::DUMP, &[0; 12])? {
+    for data in netlink::route()?
+        .request(wire::GET_ROUTE, wire::DUMP, &[0; 12])?
+        .iter()
+    {
         let attrs = wire::attrs(data.get(12..).ok_or_else(wire::malformed)?)?;
         if data[7] == 1
             && attrs
                 .iter()
                 .any(|attr| attr.0 == 4 && wire::u32_at(attr.1, 0).ok() == Some(index))
         {
-            let address = wire::route(&data, index)?.ok_or_else(|| {
+            let address = wire::route(data, index)?.ok_or_else(|| {
                 invalid("unmanaged unicast route through Linux WireGuard interface")
             })?;
             if !routes.insert(address) {

@@ -414,8 +414,27 @@ pub fn get_peers(index: u32) -> Vec<u8> {
     wg_request(0, index)
 }
 
+/// Append to a buffer that may hold key material without leaving a copy in
+/// memory that `Vec` growth would free unwiped: grow into a new buffer and
+/// wipe the old one.
+pub fn append_wiped(buffer: &mut zeroize::Zeroizing<Vec<u8>>, bytes: &[u8]) {
+    let needed = buffer.len() + bytes.len();
+    if needed > buffer.capacity() {
+        let mut grown =
+            zeroize::Zeroizing::new(Vec::with_capacity(needed.max(2 * buffer.capacity())));
+        grown.extend_from_slice(buffer);
+        *buffer = grown;
+    }
+    buffer.extend_from_slice(bytes);
+}
+
+/// The exact size of a `set_device` request, so building it never moves the
+/// private key to a new allocation.
+const SET_DEVICE_BYTES: usize = 4 + 8 + 36 + 8 + 8;
+
 pub fn set_device(index: u32, private: &PublicKey, port: u16) -> Vec<u8> {
-    let mut bytes = wg_request(1, index);
+    let mut bytes = Vec::with_capacity(SET_DEVICE_BYTES);
+    bytes.extend(wg_request(1, index));
     attr(&mut bytes, 3, private);
     attr(&mut bytes, 6, &port.to_ne_bytes());
     attr(&mut bytes, 7, &0u32.to_ne_bytes());
@@ -575,12 +594,17 @@ pub fn device(index: u32, fragments: &[Vec<u8>]) -> io::Result<Device> {
                 1 if u32_at(value, 0)? == index => saw_index = true,
                 1 => return Err(malformed()),
                 2 => result.name = Some(text(value)?.to_owned()),
-                3 | 4 => {
+                3 => {
+                    // The private key: only whether it is set leaves here.
+                    let key = zeroize::Zeroizing::new(
+                        PublicKey::try_from(value).map_err(|_| malformed())?,
+                    );
+                    result.has_key |= *key != [0; 32];
+                }
+                4 => {
                     let key = PublicKey::try_from(value).map_err(|_| malformed())?;
                     result.has_key |= key != [0; 32];
-                    if kind == 4 {
-                        result.public_key = Some(key);
-                    }
+                    result.public_key = Some(key);
                 }
                 6 => result.port = Some(u16_at(value, 0)?),
                 7 => result.mark = Some(u32_at(value, 0)?),
@@ -687,6 +711,40 @@ pub fn peers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_buffers_grow_by_copy_and_keep_their_contents() {
+        use zeroize::{Zeroize, Zeroizing};
+        let mut buffer = Zeroizing::new(Vec::with_capacity(4));
+        let mut expected = Vec::new();
+        for round in 0u8..40 {
+            let bytes = [round; 7];
+            let before = buffer.capacity();
+            append_wiped(&mut buffer, &bytes);
+            expected.extend_from_slice(&bytes);
+            assert_eq!(*buffer, expected);
+            if buffer.capacity() != before {
+                assert!(buffer.capacity() >= 2 * before);
+            }
+        }
+        buffer.zeroize();
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn set_device_is_built_in_one_exact_allocation() {
+        // Growth would move the private key and free the old buffer unwiped;
+        // a capacity of exactly the request size shows no growth happened.
+        let bytes = set_device(7, &[9; 32], 51820);
+        assert_eq!(bytes.len(), SET_DEVICE_BYTES);
+        assert_eq!(bytes.capacity(), SET_DEVICE_BYTES);
+        let fields = attrs(&bytes[4..]).unwrap();
+        assert_eq!(
+            fields.iter().map(|field| field.0).collect::<Vec<_>>(),
+            [1, 3, 6, 7]
+        );
+        assert_eq!(fields[1].1, [9; 32]);
+    }
 
     #[test]
     fn renews_only_across_continuous_admission() {

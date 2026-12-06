@@ -403,6 +403,33 @@ mod tests {
         assert!(a.incoming(endpoint(2), &delayed).is_none());
     }
 
+    #[test]
+    fn transport_from_another_pinned_peers_endpoint_is_dropped() {
+        // Peer 11 is pinned at endpoint 1 and peer 33 at endpoint 3, so
+        // endpoint 3 passes the known-endpoint check. Only the per-peer match
+        // stops 11's traffic arriving from there.
+        let mut a = configured(11, 1, 22, 2);
+        let mut b = Wire::new(&PrivateKey::new([22; 32]), [ip(2)].into());
+        b.replace(
+            [public(11), public(33)],
+            [(ip(1), public(11)), (ip(3), public(33))].into(),
+        )
+        .unwrap();
+        b.set_endpoint(public(11), Some(endpoint(1))).unwrap();
+        b.set_endpoint(public(33), Some(endpoint(3))).unwrap();
+        handshake(&mut a, &mut b);
+
+        let original = packet(1, 2);
+        let encrypted = network(a.outgoing(&original), 2, 4);
+        assert!(b.incoming(endpoint(3), &encrypted).is_none());
+        // The control: the same datagram from 11's own endpoint is accepted,
+        // which also shows the drop above did not consume its counter.
+        let Some(Output::Tunnel(clear)) = b.incoming(endpoint(1), &encrypted) else {
+            panic!("expected the packet from the pinned endpoint");
+        };
+        assert_eq!(clear.as_ref(), original);
+    }
+
     fn sized(source: u8, destination: u8, len: usize) -> Vec<u8> {
         let mut bytes = vec![0; len];
         bytes[..21].copy_from_slice(&packet(source, destination));

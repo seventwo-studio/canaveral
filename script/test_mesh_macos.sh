@@ -16,6 +16,21 @@ fixture=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "can
 logs=$(mktemp -d)
 trap 'rm -rf "$logs"' EXIT
 
+ran="$logs/ran"
+: >"$ran"
+
+# ran_exactly LOG OUTCOME: libtest ran one test and it had OUTCOME. A filter
+# that matches nothing runs zero tests and exits 0, so exit status alone does
+# not show that the named fixture ran.
+ran_exactly() {
+  local log=$1 outcome=$2
+  grep -qx 'running 1 test' "$log" || return 1
+  case $outcome in
+  ok) grep -Eq '^test result: ok\. 1 passed; 0 failed' "$log" ;;
+  failed) grep -Eq '^test result: FAILED\. 0 passed; 1 failed' "$log" ;;
+  esac
+}
+
 # run_fixture NAME [MUTATION LABEL]
 # Without a mutation the fixture must pass. With one, the test-only switch
 # disables that admission check and the fixture must fail at LABEL: the
@@ -28,8 +43,10 @@ run_fixture() {
   sudo -n /usr/bin/env MESH_MACOS_HOSTED=1 ${mutation:+MESH_MACOS_MUTATION=$mutation} "$fixture" \
     --exact "macos::native::qualification::$name" --ignored --nocapture >"$log" 2>&1 || status=$?
   if [[ -n $mutation ]]; then
-    if ((status != 0)) && grep -q "WIRE_ASSERT_FAIL $label$" "$log"; then
-      echo "MUTATION caught $mutation at $label"
+    if ((status != 0)) && ran_exactly "$log" failed && grep -qx "MUTATION $mutation" "$log" &&
+      grep -q "WIRE_ASSERT_FAIL $label$" "$log"; then
+      grep -E '^(MUTATION |ASSERT )|WIRE_ASSERT_FAIL ' "$log"
+      echo "MUTATION_RUN mutation=$mutation fixture=$name failed_at=$label required_failure=yes" | tee -a "$ran"
       return
     fi
     cat "$log" >&2
@@ -37,11 +54,16 @@ run_fixture() {
     printf 'FAILED: mutation %s: expected WIRE_ASSERT_FAIL %s / %s\n' "$mutation" "$label" "${observed:-fixture exited $status}" >&2
     exit 1
   fi
-  if ((status == 0)); then
+  if ((status == 0)) && ran_exactly "$log" ok; then
     cat "$log"
+    echo "FIXTURE_RUN fixture=$name result=passed" | tee -a "$ran"
     return
   fi
   cat "$log" >&2
+  if ((status == 0)); then
+    printf 'FAILED: %s: the fixture did not run exactly one test\n' "$name" >&2
+    exit 1
+  fi
   assertion=$(awk '/^ASSERT / { sub(/^ASSERT /, ""); last=$0 } END { print last }' "$log")
   observed=$(awk '/FIXTURE_PANIC / { sub(/^.*FIXTURE_PANIC /, ""); print; exit }' "$log")
   printf 'FAILED: %s: %s: expected success / %s\n' "$name" "${assertion:-macOS fixture startup}" "${observed:-fixture exited $status}" >&2
@@ -52,3 +74,18 @@ run_fixture macos_wire_fixture
 run_fixture macos_production_route_fixture
 run_fixture macos_production_route_fixture deadline deadline-egress
 run_fixture macos_production_route_fixture revision required-revision-egress
+
+# Every run must have left its line; a skipped or silently passing run fails.
+expected=(
+  "FIXTURE_RUN fixture=macos_wire_fixture result=passed"
+  "FIXTURE_RUN fixture=macos_production_route_fixture result=passed"
+  "MUTATION_RUN mutation=deadline fixture=macos_production_route_fixture failed_at=deadline-egress required_failure=yes"
+  "MUTATION_RUN mutation=revision fixture=macos_production_route_fixture failed_at=required-revision-egress required_failure=yes"
+)
+for line in "${expected[@]}"; do
+  if ! grep -qxF "$line" "$ran"; then
+    printf 'FAILED: missing run record: %s\n' "$line" >&2
+    exit 1
+  fi
+done
+echo "QUALIFIED macOS wire: ${#expected[@]} runs recorded"
