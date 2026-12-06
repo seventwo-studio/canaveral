@@ -6,6 +6,10 @@ mod lifecycle;
 mod providers;
 #[path = "capability_routes/rfb.rs"]
 mod rfb;
+#[path = "capability_routes/ssh.rs"]
+mod ssh;
+#[path = "capability_routes/ssh_fixture.rs"]
+mod ssh_fixture;
 use canaveral_agent_protocol as wire;
 use canaveral_capability::{self as cap, conformance};
 use canaverald::{

@@ -54,7 +54,10 @@ access. The server never renews automatically or releases on exit.
 | Power | `lifecycle_start`, `lifecycle_stop`, `lifecycle_restart` | Apply an explicit power operation. Rediscover the channel after a channel change and use the same operation ID when retrying the same lifecycle intent. |
 
 Terminal streams need a streaming client. Network tunnels also need a local
-listener. Neither is exposed as a tool in this step.
+listener. Neither is exposed as a tool in this step. Call `capabilities_list`
+before selecting a target tool. For example, an SSH-backed target can offer
+commands without Display, Input, or confined file access. Use an empty
+`cwd` or list `path` to address the target root.
 
 The schemas reject unknown arguments, including credentials and project
 identifiers. The transport caps input lines at 256 KiB and allows eight calls
@@ -83,6 +86,8 @@ or repeat an effect automatically.
 | --- | --- | --- |
 | `not_found`, `unauthenticated`, `forbidden`, `capability_not_found` | `isError` with the API code | Retry when access or the target changes. |
 | `capability_unsupported` | `isError` with the same stable code | Choose an operation the target supports. |
+| `display_size_exceeded` | `isError` with the same code and status 422 | Capture again after the guest fits the view limits. |
+| `ssh_host_key_changed` | `isError` with the same code and status 502 | Resolve the host identity change with the operator before retrying. |
 | `request_timeout` or `deadline_exceeded` after sending a mutation, or a connection loss with no definitive reply | `outcome_unknown` with `operationId` and the API code when available | Replay the same intent and operation ID. Ordered mutations must also reuse their channel and number. |
 | `lease_key_claim_raced` or a lost claim response | API code or `outcome_unknown` for the internal claim | Retry the same tool in the same process, which keeps the claim ID. |
 | `lease_key_already_issued` with no cached key | `isError` with the same code | Release the lease and request a new one. |

@@ -1,0 +1,508 @@
+use super::{CapabilityFuture, CapabilityResult};
+use canaveral_domain::{ErrorCode, LeaseTarget, ProjectScope};
+use russh::{
+    client,
+    keys::{
+        self,
+        key::PrivateKeyWithHashAlg,
+        ssh_key::{private::Ed25519Keypair, Algorithm, Fingerprint, HashAlg},
+    },
+    Preferred,
+};
+use rustix::fs::{Mode, OFlags};
+use std::{
+    borrow::Cow,
+    fs::File,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    task::JoinHandle,
+    time::timeout,
+};
+use uuid::Uuid;
+
+pub(super) const SSH_WINDOW: u32 = 32 * 1024;
+pub(super) const SSH_PACKET: u32 = 32 * 1024;
+pub(super) const PHASE: Duration = Duration::from_secs(5);
+
+trait Transport: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Transport for T {}
+
+/// A connection on the assigned execution's private attachment.
+pub struct SshSocket(Box<dyn Transport>);
+
+impl SshSocket {
+    pub fn from_stream(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Self {
+        Self(Box::new(stream))
+    }
+}
+
+/// Resolve the target through the supervisor's lease attachment and fence the
+/// supplied execution. The caller cannot select a destination or address.
+pub trait SshEndpoint: Send + Sync {
+    fn connect(&self, target: LeaseTarget, execution: Uuid) -> CapabilityFuture<'_, SshSocket>;
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct SshProjectSecret {
+    pub project: ProjectScope,
+    pub secret: Uuid,
+}
+
+/// Resolve credential material using the installation's project secret store.
+pub trait SshSecretResolver: Send + Sync {
+    fn resolve(
+        &self,
+        target: LeaseTarget,
+        reference: SshProjectSecret,
+    ) -> CapabilityFuture<'_, SshKey>;
+}
+
+/// An Ed25519 credential. A driver can obtain only its public representation.
+pub struct SshKey(Arc<keys::PrivateKey>);
+
+impl SshKey {
+    pub fn generate() -> CapabilityResult<Self> {
+        let mut seed = zeroize::Zeroizing::new([0; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|_| ErrorCode::Internal)?;
+        let keypair = Ed25519Keypair::from_seed(&seed);
+        let key = keys::PrivateKey::new(keypair.into(), "").map_err(|_| ErrorCode::Internal)?;
+        Ok(Self(Arc::new(key)))
+    }
+
+    pub fn from_openssh(encoded: &str) -> CapabilityResult<Self> {
+        if encoded.len() > 16 * 1024 {
+            return Err(ErrorCode::CapabilityPermissionDenied);
+        }
+        let key = keys::decode_secret_key(encoded, None)
+            .map_err(|_| ErrorCode::CapabilityPermissionDenied)?;
+        if key.algorithm() != Algorithm::Ed25519 {
+            return Err(ErrorCode::CapabilityPermissionDenied);
+        }
+        Ok(Self(Arc::new(key)))
+    }
+
+    pub fn public_key(&self) -> CapabilityResult<String> {
+        self.0
+            .public_key()
+            .to_openssh()
+            .map_err(|_| ErrorCode::Internal)
+    }
+}
+
+pub enum SshCredential {
+    Injected(Arc<SshKey>),
+    Project {
+        reference: SshProjectSecret,
+        resolver: Arc<dyn SshSecretResolver>,
+    },
+}
+
+impl SshCredential {
+    pub(super) async fn key(&self, target: LeaseTarget) -> CapabilityResult<Arc<keys::PrivateKey>> {
+        match self {
+            Self::Injected(key) => Ok(key.0.clone()),
+            Self::Project {
+                reference,
+                resolver,
+            } => {
+                if reference.project != target.scope.project || reference.secret.is_nil() {
+                    return Err(ErrorCode::CapabilityPermissionDenied);
+                }
+                Ok(deadline(resolver.resolve(target, *reference)).await??.0)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct SshHostKey([u8; 32]);
+
+impl SshHostKey {
+    pub fn from_openssh(encoded: &str) -> CapabilityResult<Self> {
+        if encoded.len() > 4096 {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let parsed =
+            keys::PublicKey::from_openssh(encoded).map_err(|_| ErrorCode::InvalidRequest)?;
+        Self::from_key(&parsed).ok_or(ErrorCode::InvalidRequest)
+    }
+
+    fn from_key(key: &keys::PublicKey) -> Option<Self> {
+        if key.algorithm() != Algorithm::Ed25519 {
+            return None;
+        }
+        match key.fingerprint(HashAlg::Sha256) {
+            Fingerprint::Sha256(digest) => Some(Self(digest)),
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct Pin {
+    directory: File,
+    path: std::path::PathBuf,
+    attested: Option<SshHostKey>,
+    cached: Mutex<Option<SshHostKey>>,
+}
+
+impl Pin {
+    pub fn new(
+        directory: &Path,
+        execution: Uuid,
+        attested: Option<SshHostKey>,
+    ) -> io::Result<Self> {
+        let handle = File::from(rustix::fs::open(
+            directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let metadata = handle.metadata()?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        Ok(Self {
+            directory: handle,
+            path: directory.join(format!("ssh-{execution}.host-key")),
+            attested,
+            cached: Mutex::new(None),
+        })
+    }
+
+    fn read(&self) -> CapabilityResult<Option<SshHostKey>> {
+        let cached = *self.cached.lock().map_err(|_| ErrorCode::Internal)?;
+        let expected = cached.or(self.attested);
+        let filename = self
+            .path
+            .file_name()
+            .ok_or(ErrorCode::CapabilityUnavailable)?;
+        let mut file = match rustix::fs::openat(
+            &self.directory,
+            filename,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(rustix::io::Errno::NOENT) => {
+                if cached.is_some() {
+                    return Err(ErrorCode::CapabilityUnavailable);
+                }
+                return Ok(self.attested);
+            }
+            Err(_) => return Err(ErrorCode::CapabilityUnavailable),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|_| ErrorCode::CapabilityUnavailable)?;
+        if !metadata.is_file() || metadata.len() != 32 {
+            return Err(ErrorCode::CapabilityUnavailable);
+        }
+        let mut digest = [0; 32];
+        file.read_exact(&mut digest)
+            .map_err(|_| ErrorCode::CapabilityUnavailable)?;
+        let key = SshHostKey(digest);
+        if expected.is_some_and(|expected| key != expected) {
+            return Err(ErrorCode::CapabilitySshHostKeyChanged);
+        }
+        Ok(Some(key))
+    }
+
+    fn save(&self, actual: SshHostKey) -> CapabilityResult<()> {
+        if self.read()?.is_some_and(|expected| expected != actual) {
+            return Err(ErrorCode::CapabilitySshHostKeyChanged);
+        }
+        let parent = self.path.parent().ok_or(ErrorCode::CapabilityUnavailable)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|_| ErrorCode::CapabilityUnavailable)?;
+        temp.write_all(&actual.0)
+            .and_then(|_| temp.as_file().sync_all())
+            .map_err(|_| ErrorCode::CapabilityUnavailable)?;
+        match temp.persist_noclobber(&self.path) {
+            Ok(_) => self
+                .directory
+                .sync_all()
+                .map_err(|_| ErrorCode::CapabilityUnavailable),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                if self.read()? == Some(actual) {
+                    self.directory
+                        .sync_all()
+                        .map_err(|_| ErrorCode::CapabilityUnavailable)
+                } else {
+                    Err(ErrorCode::CapabilitySshHostKeyChanged)
+                }
+            }
+            Err(_) => Err(ErrorCode::CapabilityUnavailable),
+        }?;
+        *self.cached.lock().map_err(|_| ErrorCode::Internal)? = Some(actual);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PeerError(ErrorCode);
+
+impl From<russh::Error> for PeerError {
+    fn from(_: russh::Error) -> Self {
+        Self(ErrorCode::CapabilityIo)
+    }
+}
+
+pub(super) struct Peer {
+    expected: Arc<Mutex<Option<SshHostKey>>>,
+    initial_exchange_complete: bool,
+}
+
+impl client::Handler for Peer {
+    type Error = PeerError;
+
+    async fn check_server_key(
+        &mut self,
+        public: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let keys::PublicKeyOrCertificate::PublicKey { key, .. } = public else {
+            return Err(PeerError(ErrorCode::CapabilitySshHostKeyChanged));
+        };
+        let actual =
+            SshHostKey::from_key(key).ok_or(PeerError(ErrorCode::CapabilitySshHostKeyChanged))?;
+        let mut expected = self
+            .expected
+            .lock()
+            .map_err(|_| PeerError(ErrorCode::Internal))?;
+        if expected.is_some_and(|old| old != actual) {
+            return Err(PeerError(ErrorCode::CapabilitySshHostKeyChanged));
+        }
+        *expected = Some(actual);
+        Ok(true)
+    }
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        names: &russh::Names,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        // russh 0.66 checks the server key only on the initial exchange.
+        if self.initial_exchange_complete {
+            return Err(PeerError(ErrorCode::CapabilityChannelLost));
+        }
+        if !names.strict_kex() {
+            return Err(PeerError(ErrorCode::CapabilityUnsupported));
+        }
+        self.initial_exchange_complete = true;
+        Ok(())
+    }
+}
+
+struct Proxy(JoinHandle<()>);
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) struct Connection {
+    pub handle: client::Handle<Peer>,
+    _proxy: Proxy,
+}
+
+pub(super) async fn deadline<T>(
+    future: impl std::future::Future<Output = T>,
+) -> CapabilityResult<T> {
+    timeout(PHASE, future)
+        .await
+        .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)
+}
+
+impl Connection {
+    pub async fn connect(
+        endpoint: &dyn SshEndpoint,
+        target: LeaseTarget,
+        execution: Uuid,
+        pin: &Pin,
+        user: &str,
+        key: Arc<keys::PrivateKey>,
+    ) -> CapabilityResult<Self> {
+        let expected = Arc::new(Mutex::new(pin.read()?));
+        let SshSocket(mut remote) = deadline(endpoint.connect(target, execution)).await??;
+        let (local, mut proxy) = tokio::io::duplex(SSH_WINDOW as usize);
+        let proxy = Proxy(tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut proxy, &mut remote).await;
+        }));
+        let config = client::Config {
+            window_size: SSH_WINDOW,
+            maximum_packet_size: SSH_PACKET,
+            channel_buffer_size: 4,
+            keepalive_interval: Some(Duration::from_secs(10)),
+            keepalive_max: 2,
+            inactivity_timeout: Some(Duration::from_secs(300)),
+            preferred: Preferred {
+                kex: Cow::Borrowed(&[
+                    russh::kex::CURVE25519,
+                    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+                ]),
+                key: Cow::Borrowed(&[Algorithm::Ed25519]),
+                host_key_certificates: Cow::Borrowed(&[]),
+                cipher: Cow::Borrowed(&[russh::cipher::AES_256_GCM, russh::cipher::AES_128_GCM]),
+                mac: Cow::Borrowed(&[russh::mac::HMAC_SHA256]),
+                compression: Cow::Borrowed(&[russh::compression::NONE]),
+            },
+            ..Default::default()
+        };
+        let mut handle = deadline(client::connect_stream(
+            Arc::new(config),
+            local,
+            Peer {
+                expected: expected.clone(),
+                initial_exchange_complete: false,
+            },
+        ))
+        .await?
+        .map_err(|error| error.0)?;
+        let key = PrivateKeyWithHashAlg::new(key, None);
+        let authentication = deadline(handle.authenticate_publickey(user, key))
+            .await?
+            .map_err(|_| ErrorCode::CapabilityIo)?;
+        if !authentication.success() {
+            return Err(ErrorCode::CapabilityPermissionDenied);
+        }
+        let actual = expected
+            .lock()
+            .map_err(|_| ErrorCode::Internal)?
+            .ok_or(ErrorCode::CapabilityIo)?;
+        pin.save(actual)?;
+        Ok(Self {
+            handle,
+            _proxy: proxy,
+        })
+    }
+
+    pub async fn channel(&self) -> CapabilityResult<russh::Channel<client::Msg>> {
+        deadline(self.handle.channel_open_session())
+            .await?
+            .map_err(|_| ErrorCode::CapabilityIo)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaveral_domain::{LeaseScope, NodeActor};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    struct Raw(Mutex<Option<DuplexStream>>);
+
+    impl SshEndpoint for Raw {
+        fn connect(&self, _: LeaseTarget, _: Uuid) -> CapabilityFuture<'_, SshSocket> {
+            Box::pin(async {
+                Ok(SshSocket::from_stream(
+                    self.0.lock().unwrap().take().unwrap(),
+                ))
+            })
+        }
+    }
+
+    struct StalledAttachment;
+
+    impl SshEndpoint for StalledAttachment {
+        fn connect(&self, _: LeaseTarget, _: Uuid) -> CapabilityFuture<'_, SshSocket> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn injected_keys_are_fresh_and_expose_only_the_public_half() {
+        let first = SshKey::generate().unwrap().public_key().unwrap();
+        let second = SshKey::generate().unwrap().public_key().unwrap();
+        assert_ne!(first, second);
+        assert!(SshHostKey::from_openssh(&first).is_ok());
+        assert_eq!(
+            SshKey::from_openssh(&first).err(),
+            Some(ErrorCode::CapabilityPermissionDenied)
+        );
+    }
+
+    fn target() -> LeaseTarget {
+        LeaseTarget {
+            scope: LeaseScope {
+                project: ProjectScope {
+                    organisation_id: Uuid::from_u128(1),
+                    project_id: Uuid::from_u128(2),
+                },
+                request_id: Uuid::from_u128(3),
+                lease_id: Uuid::from_u128(4),
+            },
+            node: NodeActor {
+                node_id: Uuid::from_u128(5),
+                incarnation: 1,
+            },
+        }
+    }
+
+    async fn handshake(endpoint: &dyn SshEndpoint) -> CapabilityResult<Connection> {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let execution = Uuid::from_u128(6);
+        let pin = Pin::new(root.path(), execution, None).unwrap();
+        Connection::connect(
+            endpoint,
+            target(),
+            execution,
+            &pin,
+            "fixture",
+            SshKey::generate().unwrap().0,
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_ssh_banner_and_packet_are_refused_without_waiting_for_more_bytes() {
+        for incoming in [
+            [b'x'; 256].to_vec(),
+            [
+                b"SSH-2.0-fixture\r\n".as_slice(),
+                &(8 * 1024 * 1024u32).to_be_bytes(),
+            ]
+            .concat(),
+        ] {
+            let (node, mut peer) = tokio::io::duplex(8192);
+            peer.write_all(&incoming).await.unwrap();
+            let start = tokio::time::Instant::now();
+            let result = handshake(&Raw(Mutex::new(Some(node)))).await;
+            assert_eq!(result.err(), Some(ErrorCode::CapabilityIo));
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            drop(peer);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attachment_identification_and_key_exchange_stalls_time_out() {
+        let start = tokio::time::Instant::now();
+        let result = handshake(&StalledAttachment).await;
+        assert_eq!(result.err(), Some(ErrorCode::CapabilityDeadlineExceeded));
+        assert_eq!(start.elapsed(), PHASE);
+        for banner in [false, true] {
+            let (node, mut peer) = tokio::io::duplex(8192);
+            if banner {
+                peer.write_all(b"SSH-2.0-fixture\r\n").await.unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let result = handshake(&Raw(Mutex::new(Some(node)))).await;
+            assert_eq!(result.err(), Some(ErrorCode::CapabilityDeadlineExceeded));
+            assert_eq!(start.elapsed(), PHASE);
+            let mut hello = Vec::new();
+            timeout(Duration::from_secs(1), peer.read_to_end(&mut hello))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(hello.starts_with(b"SSH-2.0-"));
+            assert!(hello.len() <= SSH_WINDOW as usize);
+        }
+    }
+}

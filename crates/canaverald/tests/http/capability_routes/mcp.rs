@@ -7,14 +7,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 const MCP_PROTOCOL: &str = "2026-07-28";
 const RPC_WAIT: Duration = Duration::from_secs(30);
 
-struct Peer {
+pub(in super::super) struct Peer {
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
 }
 
 impl Peer {
-    fn new(base: &str, project: ProjectScope, key: &str) -> Self {
+    pub(in super::super) fn new(base: &str, project: ProjectScope, key: &str) -> Self {
         let arguments = [
             "--api".into(),
             base.into(),
@@ -70,7 +70,7 @@ impl Peer {
         assert_eq!(reply["id"], id);
         reply
     }
-    async fn call(&mut self, name: &str, arguments: Value) -> Value {
+    pub(in super::super) async fn call(&mut self, name: &str, arguments: Value) -> Value {
         let response = self
             .rpc(
                 110,
@@ -84,7 +84,7 @@ impl Peer {
         );
         response["result"].clone()
     }
-    async fn success(&mut self, name: &str, arguments: Value) -> Value {
+    pub(in super::super) async fn success(&mut self, name: &str, arguments: Value) -> Value {
         let outcome = self.call(name, arguments).await;
         assert_ne!(
             outcome["isError"], true,
@@ -93,7 +93,7 @@ impl Peer {
         );
         outcome
     }
-    async fn finish(self, secrets: &[&str]) {
+    pub(in super::super) async fn finish(self, secrets: &[&str]) {
         let Self {
             child,
             input,
@@ -398,7 +398,7 @@ async fn mcp_tool_success_and_target_output() {
     let scope = args(lease.clone(), json!({"channel":channel}));
     peer.success(
         "files_list",
-        args(scope.clone(), json!({"path":".","limit":20})),
+        args(scope.clone(), json!({"path":"","limit":20})),
     )
     .await;
     let unsupported = peer
@@ -618,6 +618,14 @@ async fn mcp_protocol_negotiation_and_framing() {
     assert_eq!(
         tools,
         peer.rpc(8, "tools/list", modern(json!({}))).await["result"]["tools"]
+    );
+    let capability_errors = json!([
+        {"code": ErrorCode::CapabilityDisplaySizeExceeded.code(), "status": ErrorCode::CapabilityDisplaySizeExceeded.status()},
+        {"code": ErrorCode::CapabilitySshHostKeyChanged.code(), "status": ErrorCode::CapabilitySshHostKeyChanged.status()}
+    ]);
+    assert_eq!(
+        capability_errors,
+        serde_json::from_str::<Value>(include_str!("../../fixtures/mcp-tool-errors.json")).unwrap()
     );
     let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-tools.json");
     if std::env::var_os("CANAVERAL_UPDATE_MCP_GOLDEN").is_some() {

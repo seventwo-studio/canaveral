@@ -407,7 +407,7 @@ mutation returns its receipt. A changed request using that number returns
 The daemon's default connector refuses with `capability_unavailable`.
 Hosted fixtures exercise the guest and host routes with child processes.
 The real VM transport, power and framebuffer bindings, mesh hop, agent-side
-display, gestures, Accessibility, Apps, SSH and RDP fallbacks, clipboard
+display, gestures, Accessibility, Apps, RDP fallback, clipboard
 and audio remain to be built. Native VM acceptance is tracked separately
 from the hosted fixtures.
 
@@ -442,11 +442,16 @@ execution record, reports it in `LifecycleStatus` and implements a durable
 compare-and-set in `LifecycleDriver::record_sequence`. The daemon reserves
 the next sequence there, writes the ledger, then confirms the sequence
 before dispatch. Keep the sequence record separate from the ledger's
-backup and restore lifecycle.
+backup and restore lifecycle. Restoring both records to the same older,
+matching checkpoint is undetectable by the daemon. The supervisor must
+preserve the monotonic execution record across ledger restores.
 
 A missing, invalid, rolled-back or partially checkpointed ledger places the
 execution on hold. Lifecycle calls return `capability_unavailable` and
-the node refuses guest admission. The supervisor must retain that binding
+the node refuses guest admission. The provider reports a held checkpoint
+through `LifecycleProvider::ledger_held` and logs the operator-visible
+condition `lifecycle_ledger_held` when reattachment enters the hold. The
+supervisor must retain that binding
 even if the ledger or its directory becomes unreadable. Hold the execution
 for recorded operator recovery, which requires independent proof of the
 last power effect and restoration of the matching execution record and
@@ -563,16 +568,23 @@ frame with changed dimensions. A reconnect on the same view receives the
 latest frame newer than its cursor. Skipped sequences are normal. Send
 `close` to detach, or invoke `display.close` to release the view.
 
-The node sends at most four full frames a second, each up to 4 MiB. The
-adapter keeps the decoded surface, the newest encoded image and at most
-one snapshot held by the subscribed viewer. The encoder can construct one
-additional image while publishing a replacement. New snapshots replace the
-old ones while the viewer waits for credit. Read and encode work continues
-independently of viewer backpressure. An idle Display WebSocket closes
-after five minutes. Lease revocation interrupts frame delivery and
-prevents an incomplete image from being committed. A Lifecycle restart
-ends the old view with `capability_channel_lost`. Rediscover the channel
-and open a new view on the replacement execution.
+The node sends up to four frames a second, each up to 4 MiB. It waits for
+a grant before requesting and encoding a new frame. The first request
+and the request after a resize ask for the full surface. Later requests
+are incremental. A desktop that stays unchanged can leave a grant pending
+without expiring the view. With no grant, there is no new framebuffer
+read or encode work. Input-only sessions make no framebuffer requests.
+The adapter keeps a decoded surface, the newest image, a snapshot held
+by the viewer, and at most one image under construction. A WebSocket
+waiting for its next grant closes after five minutes.
+
+Lease revocation interrupts frame delivery and prevents an incomplete
+image from being committed. A Lifecycle restart ends the old view with
+`capability_channel_lost`. Rediscover the channel and open a view on the
+replacement execution. A resize beyond the negotiated dimensions ends the
+view with `display_size_exceeded`. A malformed update or stalled rectangle
+ends it with `capability_channel_lost`. After a display endpoint failure,
+open a fresh view. The next Display or Input call reconnects the endpoint.
 
 Input uses the ordinary lease capability PUT route and ordered mutation
 numbers. Pointer positions are framebuffer pixels. Button bits 0–2 are
@@ -581,11 +593,15 @@ pulses. Each pulse sends a press and release while preserving held buttons.
 Keys use DOM physical code identifiers for letters, digits, punctuation,
 modifiers, navigation and F1–F12. Unmapped codes are refused. Each call
 allows up to 32 key codes. Text accepts up to 64 printable ASCII characters
-(U+0020 through U+007E), each typed as a press and release. A lease target
-allows 128 RFB input events per one-second window, including scroll pulses
-and text expansion. The node rechecks live lease access for every request.
-The provider writes input within the authorized call and holds no detached
-input queue.
+(U+0020 through U+007E) on a US keyboard layout with Caps Lock off. It
+synthesizes Shift for upper case and shifted punctuation, releases modifiers
+that would change the text and restores their prior held state. A lease
+target allows 128 RFB input events per one-second window, including scroll
+pulses and modifier changes. The node rechecks live lease access for every
+call. It holds no detached input queue. Viewer detach, view close, endpoint
+failure, lease revocation and Lifecycle restart release the keys and buttons
+held by the connection. The release attempt has a 500 ms deadline. A peer
+that has already closed its socket cannot accept that cleanup.
 
 The adapter speaks RFB 3.8, chooses SecurityType None and selects 32-bit
 little-endian pixels with 24-bit RGB color and shifts 16, 8 and 0. It
@@ -593,8 +609,11 @@ decodes Raw and CopyRect plus the DesktopSize pseudo-encoding. Frame and
 rectangle dimensions, source and destination geometry, pixel layout,
 encoding, name length and rectangle count are checked before using them.
 The parser caps the desktop name at 4 KiB, an update at 256 rectangles
-and the combined rectangle area at one surface. There is a three-second
-deadline on each read and write and on the whole handshake or update.
+and the combined rectangle area at one surface. The adapter discards Bell and
+ServerCutText and allows up to 64 notification messages and 64 KiB per
+clipboard message while waiting for an update. The handshake and writes
+have three-second deadlines. Once an update or clipboard body starts it
+must finish within three seconds.
 SecurityType None is allowed on the supervisor's private Unix socket.
 The adapter treats the RFB server as hostile even over that socket.
 
@@ -608,3 +627,93 @@ channel rediscovery and supplies the replacement execution's path after
 Lifecycle restart. Remove the old path only after the old execution has
 ended. The SDK and dashboard must adopt the authenticated subprotocol,
 frame credit and manifest check, and input mappings above.
+
+## SSH fallback
+
+A supervisor can bind the node's SSH adapter to a lease execution running a
+standard SSH service. The API continues to use the ordinary lease capability
+routes and ordered mutation numbers. The client receives neither an SSH
+credential nor an address it can dial. An SSH binding can coexist with
+Display and Input over RFB and with the Lifecycle provider.
+
+| Capability | Operations supplied |
+| --- | --- |
+| Commands | Run, inspect stdout and stderr by byte cursor, cancel by requesting KILL and waiting for an exit report |
+| Terminal | Open an SSH PTY, read or write it, request a resize, reconnect to the same live PTY, and close |
+| Files | List, stat, read, write, upload, download, and delete over SFTP v3 when the supervisor supplies a confined workspace |
+| Other operations | Return `capability_unsupported`, including Files mkdir and all forwarding |
+
+The supervisor binds an `SshBinding` and implements `SshEndpoint::connect`
+on the lease's private attachment. The endpoint must fence the binding's
+execution ID before returning a stream. The binding supplies the destination,
+account and credential reference. Supply a new binding and execution ID
+after a restart that replaces the SSH endpoint.
+
+Credentials are Ed25519 keys. For injection the node creates an `SshKey`
+and retains its private half in memory. The supervisor receives the public
+half for first boot. For a supplied key the supervisor binds an
+`SshProjectSecret`, and the node checks that its project matches the lease
+before invoking `SshSecretResolver`. The resolver reads and decodes the
+secret from the project store. Credential material is excluded from capability
+receipts, events, problems and logs. Actual secret storage and first-boot
+injection belong to their respective packages.
+
+The driver can supply the expected Ed25519 host key from a trusted image
+manifest or supervisor observation. That key is checked during key exchange,
+before user authentication. Otherwise the first authenticated connection
+establishes a trust-on-first-use pin. Before that connection the node knows
+the lease attachment and execution identity, and has no independent proof of
+the server's host key. Later connections compare the host key to the
+execution-scoped SHA-256 pin in the supervisor's private directory. A change
+returns `ssh_host_key_changed` before authentication. Keep the pin with the
+execution record through daemon restarts.
+
+The node uses `russh` with the workspace's `ring` backend and `russh-sftp`.
+The client requires strict key exchange and offers Curve25519, Ed25519,
+AES-GCM, and no compression. The client closes the transport at rekey because
+the library exposes the server key only during the initial exchange. Reopen
+the capability channel to authenticate against the existing pin. SSH messages
+advertise a 32 KiB maximum channel packet and window, with a four-message
+channel queue. The library bounds identification lines at 255 bytes and
+accepts at most 20 preceding lines. It rejects transport packet lengths above
+256 KiB plus 33 bytes of framing and padding before allocation. SFTP permits
+one outstanding request, 64 KiB packets and handles up to 256 bytes.
+
+Secret resolution, attachment, identification and key exchange, authentication,
+channel and session requests, and each SFTP request have five-second phase
+deadlines. SSH keepalive probes run at ten-second intervals with a limit of
+two unanswered probes and a five-minute inactivity timeout. The node rechecks
+the lease before dispatch and drops the transport on lease end, revocation
+or Lifecycle transition. The SSH service and the supervisor remain responsible
+for reaping remote processes that survive a channel close.
+
+Commands and Terminal require a POSIX login shell and pass literal arguments.
+The adapter quotes the arguments and supplies only `TERM`, `LANG`, `LC_ALL`,
+and `LC_CTYPE` from the caller's environment. There are two command and two
+PTY slots. Stdout, stderr and PTY replay are bounded to 128 KiB each.
+A PTY reconnect uses a saved byte cursor on the same live capability
+channel within 30 seconds of its previous read. Command requests use
+the same scoped mutation receipts as the agent. A lost exec reply retires the
+channel and holds new command execution on that SSH provider generation.
+An uncertain command must be resolved at the execution boundary before a
+replacement command is submitted.
+
+The node validates relative SFTP paths, checks every component with `lstat`,
+and rejects visible symlinks and special files for reads and mutations. SFTP
+v3 cannot pin remote directory handles across path requests or prove a file
+has one hard link. Bind Files only for a supervisor-confined workspace
+whose account and filesystem prevent those alias and race escapes.
+Listing scans at most 1,024 entries. Two transfers can hold up to 4 MiB each.
+Uploads are staged and verified in the node, written to an exclusive sibling in
+the target, checked over the remote handle, and renamed into place. Replacement
+requires `posix-rename@openssh.com`. Downloads advertise a manifest for the
+bounded copy held by the node. Applications that edit the remote file in place
+must coordinate with the reader if they require a point-in-time copy. Staged
+remote names left by a severed connection belong to supervisor cleanup of that
+workspace.
+
+The SDK and dashboard use the existing capability advertisements, WebSocket
+requests and cursor handling. They must handle an SSH host-key refusal and
+rediscover capabilities after channel loss. The fixtures cover POSIX
+behavior. Windows OpenSSH path and process behavior is outside this adapter's
+verified scope.

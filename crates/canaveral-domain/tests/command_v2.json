@@ -158,10 +158,12 @@
     {"version":"1","outcome":{"kind":"rejected","value":"permission_denied"}},
     {"version":"1","outcome":{"kind":"rejected","value":"conflict"}},
     {"version":"1","outcome":{"kind":"rejected","value":"limit_exceeded"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"display_size_exceeded"}},
     {"version":"1","outcome":{"kind":"rejected","value":"integrity_mismatch"}},
     {"version":"1","outcome":{"kind":"rejected","value":"cancelled"}},
     {"version":"1","outcome":{"kind":"rejected","value":"deadline_exceeded"}},
     {"version":"1","outcome":{"kind":"rejected","value":"io"}},
+    {"version":"1","outcome":{"kind":"rejected","value":"ssh_host_key_changed"}},
     {"version":"1","outcome":{"kind":"rejected","value":"internal"}},
     {"version":"1","outcome":{"kind":"rejected","value":"unavailable"}}
   ]

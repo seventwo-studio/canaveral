@@ -232,7 +232,7 @@ paths:
           problem: {$ref: "#/components/schemas/CapabilityFrame"}
           binary: true
       x-websocket-refusals:
-        "4400": [invalid_request, limit_exceeded]
+        "4400": [invalid_request, limit_exceeded, display_size_exceeded]
         "4404": [not_found, capability_not_found]
         "4408": deadline_exceeded
         "4410": capability_lease_ended
@@ -2901,13 +2901,13 @@ components:
               - {$ref: '#/components/schemas/Problem'}
               - properties:
                   status: {const: 422}
-                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve, capability_unsupported, limit_exceeded, integrity_mismatch]}
+                  code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve, capability_unsupported, limit_exceeded, display_size_exceeded, integrity_mismatch]}
                 anyOf:
                   - required: [field]
                     properties:
                       code: {enum: [budget_cpu_exceeded, budget_memory_exceeded, budget_disk_exceeded, budget_gpu_memory_exceeded, invalid_failover_reserve]}
                   - properties:
-                      code: {enum: [capability_unsupported, limit_exceeded, integrity_mismatch]}
+                      code: {enum: [capability_unsupported, limit_exceeded, display_size_exceeded, integrity_mismatch]}
     Problem426:
       description: WebSocket upgrade required
       content:
@@ -2989,7 +2989,7 @@ components:
               - {$ref: '#/components/schemas/Problem'}
               - properties:
                   status: {const: 502}
-                  code: {enum: [io]}
+                  code: {enum: [io, ssh_host_key_changed]}
     Problem504:
       description: Capability deadline exceeded
       content:
@@ -3623,10 +3623,12 @@ components:
         - capability_busy
         - capability_lease_ended
         - capability_channel_lost
+        - ssh_host_key_changed
         - invalid_path
         - permission_denied
         - conflict
         - limit_exceeded
+        - display_size_exceeded
         - integrity_mismatch
         - cancelled
         - deadline_exceeded

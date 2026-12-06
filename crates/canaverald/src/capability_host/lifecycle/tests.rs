@@ -409,6 +409,7 @@ async fn lifecycle_reopen_holds_missing_and_rolled_back_ledgers() {
         let held = LifecycleProvider::open(directory.path(), target(), driver.clone())
             .await
             .unwrap();
+        assert!(held.ledger_held());
         assert_eq!(held.agent(target()).await, None);
         for (operation, id) in [
             (LifecycleOperation::Restart, 1),

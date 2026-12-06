@@ -457,7 +457,9 @@ pub(super) async fn receive_text(
 
 fn close_code(error: ErrorCode) -> u16 {
     match error {
-        ErrorCode::InvalidRequest | ErrorCode::CapabilityLimitExceeded => 4400,
+        ErrorCode::InvalidRequest
+        | ErrorCode::CapabilityLimitExceeded
+        | ErrorCode::CapabilityDisplaySizeExceeded => 4400,
         ErrorCode::NotFound | ErrorCode::CapabilityNotFound => 4404,
         ErrorCode::CapabilityDeadlineExceeded => 4408,
         ErrorCode::CapabilityLeaseEnded => 4410,

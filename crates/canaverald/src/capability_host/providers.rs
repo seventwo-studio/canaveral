@@ -28,7 +28,9 @@ pub trait HostCapabilityProvider: Send + Sync {
     }
 
     /// Discard channel-scoped resources after its in-flight call is dropped.
-    fn disconnected(&self, _target: LeaseTarget, _channel: Uuid) {}
+    fn disconnected(&self, _target: LeaseTarget, _channel: Uuid) -> CapabilityFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Exactly one answerer may be selected for an operation.
@@ -68,12 +70,12 @@ impl ProviderBindings {
             .any(|(_, provider)| matches!(provider, CapabilityProvider::Guest))
     }
 
-    pub(super) fn disconnected(&self, target: LeaseTarget, channel: Uuid) {
+    pub(super) async fn disconnected(&self, target: LeaseTarget, channel: Uuid) {
         let mut closed = Vec::new();
         for (_, provider) in &self.0 {
             if let CapabilityProvider::Host(provider) = provider {
                 if !closed.iter().any(|other| Arc::ptr_eq(other, provider)) {
-                    provider.disconnected(target, channel);
+                    let _ = provider.disconnected(target, channel).await;
                     closed.push(provider.clone());
                 }
             }

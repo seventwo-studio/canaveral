@@ -810,10 +810,12 @@ errors! {
     CapabilityPermissionDenied => ("permission_denied", 403, "Capability permission denied"),
     CapabilityConflict => ("conflict", 409, "Capability state conflict"),
     CapabilityLimitExceeded => ("limit_exceeded", 422, "Capability limit exceeded"),
+    CapabilityDisplaySizeExceeded => ("display_size_exceeded", 422, "Display dimensions exceed the view limit"),
     CapabilityIntegrityMismatch => ("integrity_mismatch", 422, "Capability transfer integrity mismatch"),
     CapabilityCancelled => ("cancelled", 409, "Capability operation cancelled"),
     CapabilityDeadlineExceeded => ("deadline_exceeded", 504, "Capability deadline exceeded"),
     CapabilityIo => ("io", 502, "Target capability I/O failed"),
+    CapabilitySshHostKeyChanged => ("ssh_host_key_changed", 502, "SSH host key changed"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
 }

@@ -154,8 +154,11 @@ impl HostCapabilityProvider for BlockedHost {
         }
     }
 
-    fn disconnected(&self, _: LeaseTarget, _: Uuid) {
-        self.disconnected.notify_one();
+    fn disconnected(&self, _: LeaseTarget, _: Uuid) -> CapabilityFuture<'_, ()> {
+        Box::pin(async {
+            self.disconnected.notify_one();
+            Ok(())
+        })
     }
 
     fn invoke(

@@ -15,11 +15,14 @@ const FRAME_WINDOW: usize = 4 * 1024 * 1024;
 enum Screen {
     Size(u16, u16),
     Stall,
+    BadMessage,
+    Notices,
+    Idle,
 }
 
 #[derive(Debug)]
 enum Received {
-    Update(u64, u16, u16),
+    Request(bool),
     Stalled,
     Key(bool, u32),
     Pointer(u8, u16, u16),
@@ -69,10 +72,22 @@ async fn run_screen(
             Ok(3) => {
                 let mut request = [0; 9];
                 peer.read_exact(&mut request).await?;
-                assert_eq!(&request[..5], &[0; 5]);
+                assert!(request[0] <= 1);
+                assert_eq!(&request[1..5], &[0; 4]);
+                let _ = events.send(Received::Request(request[0] == 1));
                 assert_eq!(&request[5..7], &width.to_be_bytes());
                 assert_eq!(&request[7..], &height.to_be_bytes());
                 let mode = *screen.borrow();
+                if matches!(mode, Screen::Idle) {
+                    continue;
+                }
+                if matches!(mode, Screen::BadMessage) {
+                    peer.write_all(&[255]).await?;
+                    continue;
+                }
+                if matches!(mode, Screen::Notices) {
+                    peer.write_all(&[2, 3, 0, 0, 0, 0, 0, 0, 1, b'x']).await?;
+                }
                 if let Screen::Size(w, h) = mode {
                     if (w, h) != (width, height) {
                         let mut resize = vec![0, 0, 0, 1, 0, 0, 0, 0];
@@ -98,7 +113,6 @@ async fn run_screen(
                         raw.extend([0, 0, updates as u8, 0]);
                     }
                     peer.write_all(&raw).await?;
-                    let _ = events.send(Received::Update(updates, width, height));
                 }
             }
             Ok(4) => {
@@ -120,16 +134,16 @@ async fn run_screen(
     }
 }
 
-struct Scripted {
+pub(super) struct Scripted {
     screen: watch::Sender<Screen>,
     events: mpsc::UnboundedReceiver<Received>,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     task: JoinHandle<()>,
     _root: tempfile::TempDir,
 }
 
 impl Scripted {
-    fn new(width: u16, height: u16) -> Self {
+    pub(super) fn new(width: u16, height: u16) -> Self {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
         let path = root.path().join("rfb");
@@ -138,15 +152,21 @@ impl Scripted {
         let (screen, selected) = watch::channel(Screen::Size(width, height));
         let (send, events) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let (peer, _) = listener.accept().await.unwrap();
-            if let Err(error) = run_screen(peer, (width, height), selected, send).await {
-                assert!(
-                    matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
-                    ),
-                    "{error}"
-                );
+            loop {
+                let (peer, _) = listener.accept().await.unwrap();
+                if let Err(error) =
+                    run_screen(peer, (width, height), selected.clone(), send.clone()).await
+                {
+                    assert!(
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::UnexpectedEof
+                        ),
+                        "{error}"
+                    );
+                }
             }
         });
         Self {
@@ -349,7 +369,7 @@ impl Desktop {
     }
 }
 
-async fn open_view(h: &Harness<'_>, mutation: u64) -> cap::ViewId {
+pub(super) async fn open_view(h: &Harness<'_>, mutation: u64) -> cap::ViewId {
     let request = cap::Request::new(
         cap::Operation::DisplayOpen,
         Some(mutation),
@@ -381,7 +401,7 @@ async fn open_view(h: &Harness<'_>, mutation: u64) -> cap::ViewId {
     serde_json::from_slice(&reply.bytes).unwrap()
 }
 
-async fn open_stream(h: &Harness<'_>, view: u64, cursor: u64) -> Socket {
+pub(super) async fn open_stream(h: &Harness<'_>, view: u64, cursor: u64) -> Socket {
     let mut socket = ws_protocol(h.server, &h.base, &h.key, SUBPROTOCOL)
         .await
         .unwrap();
@@ -408,7 +428,7 @@ async fn open_stream(h: &Harness<'_>, view: u64, cursor: u64) -> Socket {
     socket
 }
 
-async fn event(socket: &mut Socket) -> Value {
+pub(super) async fn event(socket: &mut Socket) -> Value {
     let Message::Text(text) = next_network(socket).await else {
         panic!("expected Display event")
     };
@@ -426,11 +446,11 @@ async fn event(socket: &mut Socket) -> Value {
     value
 }
 
-async fn credit(socket: &mut Socket) {
+pub(super) async fn credit(socket: &mut Socket) {
     send_network(socket, json!({"type":"credit", "bytes": FRAME_WINDOW})).await;
 }
 
-async fn frame(socket: &mut Socket) -> cap::DisplayFrame {
+pub(super) async fn frame(socket: &mut Socket) -> cap::DisplayFrame {
     let meta = event(socket).await;
     assert_eq!(meta["type"], "frame");
     let descriptor: cap::DisplayFrame = serde_json::from_value(meta["frame"].clone()).unwrap();
@@ -456,7 +476,7 @@ async fn frame(socket: &mut Socket) -> cap::DisplayFrame {
 }
 
 #[tokio::test]
-async fn display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpoint() {
+async fn display_credit_controls_reads_and_input_reaches_only_the_bound_endpoint() {
     let mut guest = Scripted::new(2, 2);
     let d = Desktop::new(vec![guest.path.clone()], false, true).await;
     let mut h = d.display().await;
@@ -526,20 +546,19 @@ async fn display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpo
     let first = frame(&mut socket).await;
     assert_eq!((first.width, first.height), (2, 2));
 
-    // The guest completes several framebuffer updates with no viewer grant.
-    // The next grant must retrieve a recent snapshot rather than the oldest.
     guest
-        .wait(|event| matches!(event, Received::Update(n, _, _) if n >= first.sequence + 5))
+        .wait(|event| matches!(event, Received::Request(false)))
         .await;
+    assert!(timeout(Duration::from_millis(400), guest.events.recv())
+        .await
+        .is_err());
     credit(&mut socket).await;
-    assert!(frame(&mut socket).await.sequence >= first.sequence + 4);
+    assert_eq!(frame(&mut socket).await.sequence, first.sequence + 1);
+    guest
+        .wait(|event| matches!(event, Received::Request(true)))
+        .await;
 
     guest.screen.send_replace(Screen::Size(3, 2));
-    for _ in 0..2 {
-        guest
-            .wait(|event| matches!(event, Received::Update(_, 3, 2)))
-            .await;
-    }
     credit(&mut socket).await;
     assert_eq!(
         event(&mut socket).await,
@@ -599,28 +618,161 @@ async fn display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpo
     )
     .await
     .unwrap();
-    guest
-        .wait(|message| matches!(message, Received::Key(true, 33)))
-        .await;
-    guest
-        .wait(|message| matches!(message, Received::Key(false, 33)))
-        .await;
+    for (down, key) in [(true, 0xffe1), (true, 49), (false, 49), (false, 0xffe1)] {
+        guest.wait(|message| matches!(message, Received::Key(pressed, symbol) if pressed == down && symbol == key)).await;
+    }
     h.invoke::<cap::Empty>(cap::Operation::DisplayClose, Some(9), view)
         .await
         .unwrap();
     assert!(matches!(next_network(&mut socket).await, Message::Close(_)));
+    guest
+        .wait(|message| matches!(message, Received::Pointer(0, 2, 1)))
+        .await;
     assert_eq!(d.endpoint.connected.load(Ordering::SeqCst), 1);
     d.server.stop().await;
 }
 
+async fn hold_shift(h: &mut Harness<'_>, mutation: u64) {
+    h.invoke::<cap::Empty>(
+        cap::Operation::InputKeys,
+        Some(mutation),
+        cap::Keys {
+            codes: vec!["ShiftLeft".into()],
+            pressed: true,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn display_faults_release_held_input_and_reopen_the_endpoint() {
+    for (mode, expected, close) in [
+        (Screen::Stall, ErrorCode::CapabilityChannelLost, 4412),
+        (Screen::BadMessage, ErrorCode::CapabilityChannelLost, 4412),
+        (
+            Screen::Size(1281, 2),
+            ErrorCode::CapabilityDisplaySizeExceeded,
+            4400,
+        ),
+    ] {
+        let mut guest = Scripted::new(2, 2);
+        let d = Desktop::new(vec![guest.path.clone()], false, false).await;
+        let mut h = d.display().await;
+        let view = open_view(&h, 1).await;
+        hold_shift(&mut h, 2).await;
+        guest
+            .wait(|event| matches!(event, Received::Key(true, 0xffe1)))
+            .await;
+        let mut socket = open_stream(&h, view.view, 0).await;
+        assert_eq!(event(&mut socket).await, json!({"type":"open"}));
+        guest.screen.send_replace(mode);
+        credit(&mut socket).await;
+        network_problem(&mut socket, expected, close).await;
+        guest
+            .wait(|event| matches!(event, Received::Key(false, 0xffe1)))
+            .await;
+        guest.screen.send_replace(Screen::Notices);
+        let view = open_view(&h, 3).await;
+        assert_eq!(d.endpoint.connected.load(Ordering::SeqCst), 2);
+        let mut socket = open_stream(&h, view.view, 0).await;
+        assert_eq!(event(&mut socket).await, json!({"type":"open"}));
+        credit(&mut socket).await;
+        assert_eq!(frame(&mut socket).await.width, 2);
+        drop(socket);
+        d.server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn idle_display_keeps_the_view_and_detach_releases_input() {
+    let mut guest = Scripted::new(2, 2);
+    let d = Desktop::new(vec![guest.path.clone()], false, false).await;
+    let mut h = d.display().await;
+    let view = open_view(&h, 1).await;
+    let mut socket = open_stream(&h, view.view, 0).await;
+    assert_eq!(event(&mut socket).await, json!({"type":"open"}));
+    credit(&mut socket).await;
+    let cursor = frame(&mut socket).await.sequence;
+    guest
+        .wait(|event| matches!(event, Received::Request(false)))
+        .await;
+    hold_shift(&mut h, 2).await;
+    guest
+        .wait(|event| matches!(event, Received::Key(true, 0xffe1)))
+        .await;
+    guest.screen.send_replace(Screen::Idle);
+    credit(&mut socket).await;
+    guest
+        .wait(|event| matches!(event, Received::Request(true)))
+        .await;
+    assert!(timeout(Duration::from_secs(4), socket.next())
+        .await
+        .is_err());
+    send_network(&mut socket, json!({"type":"close"})).await;
+    assert!(matches!(next_network(&mut socket).await, Message::Close(_)));
+    guest
+        .wait(|event| matches!(event, Received::Key(false, 0xffe1)))
+        .await;
+    let mut resumed = open_stream(&h, view.view, cursor).await;
+    assert_eq!(event(&mut resumed).await, json!({"type":"open"}));
+    assert_eq!(d.endpoint.connected.load(Ordering::SeqCst), 1);
+    drop(resumed);
+    d.server.stop().await;
+}
+
+#[tokio::test]
+async fn input_only_applies_http_wire_event_budget_without_requesting_frames() {
+    let mut guest = Scripted::new(2, 2);
+    let d = Desktop::new(vec![guest.path.clone()], false, false).await;
+    let mut h = d.display().await;
+    let request = cap::Request::new(
+        cap::Operation::InputText,
+        Some(1),
+        cap::Text {
+            text: "Aa".repeat(32),
+        },
+    )
+    .unwrap();
+    d.server
+        .send(
+            Method::PUT,
+            &format!("{}/capabilities/input.text", d.base),
+            &d.key,
+            Some(json!(CapabilityCall {
+                channel: h.ad.channel,
+                request
+            })),
+            None,
+        )
+        .await
+        .code(ErrorCode::CapabilityBusy);
+    hold_shift(&mut h, 2).await;
+    assert!(matches!(
+        timeout(WAIT, guest.events.recv()).await.unwrap(),
+        Some(Received::Key(true, 0xffe1))
+    ));
+    assert!(timeout(Duration::from_millis(400), guest.events.recv())
+        .await
+        .is_err());
+    d.server.stop().await;
+    guest
+        .wait(|event| matches!(event, Received::Key(false, 0xffe1)))
+        .await;
+}
+
 #[tokio::test]
 async fn display_truncated_frame_never_completes_after_lease_end() {
-    for end in [End::Release, End::Expire] {
+    for end in [End::Release, End::Expire, End::DisableOrganisation] {
         let mut guest = Scripted::new(2, 2);
         guest.screen.send_replace(Screen::Stall);
         let mut d = Desktop::new(vec![guest.path.clone()], false, false).await;
-        let h = d.display().await;
+        let mut h = d.display().await;
         let view = open_view(&h, 1).await;
+        hold_shift(&mut h, 2).await;
+        guest
+            .wait(|event| matches!(event, Received::Key(true, 0xffe1)))
+            .await;
         let mut socket = open_stream(&h, view.view, 0).await;
         assert_eq!(event(&mut socket).await, json!({"type":"open"}));
         credit(&mut socket).await;
@@ -633,9 +785,32 @@ async fn display_truncated_frame_never_completes_after_lease_end() {
         assert!(
             matches!(next_network(&mut socket).await, Message::Pong(bytes) if bytes.as_ref() == [42])
         );
+        let channel = h.ad.channel;
         drop(h);
         revoke(end, &d.fixture, &mut d.server, &d.lease, 2600).await;
         network_problem(&mut socket, ErrorCode::CapabilityLeaseEnded, 4410).await;
+        guest
+            .wait(|event| matches!(event, Received::Key(false, 0xffe1)))
+            .await;
+        let request = cap::Request::new(
+            cap::Operation::InputKeys,
+            Some(3),
+            cap::Keys {
+                codes: vec!["KeyA".into()],
+                pressed: true,
+            },
+        )
+        .unwrap();
+        d.server
+            .send(
+                Method::PUT,
+                &format!("{}/capabilities/input.keys", d.base),
+                &d.key,
+                Some(json!(CapabilityCall { channel, request })),
+                None,
+            )
+            .await
+            .code(ErrorCode::NotFound);
         d.server
             .send(
                 Method::GET,
@@ -652,7 +827,7 @@ async fn display_truncated_frame_never_completes_after_lease_end() {
 
 #[tokio::test]
 async fn display_restart_ends_the_old_view_and_uses_the_new_endpoint() {
-    let guest = Scripted::new(2, 2);
+    let mut guest = Scripted::new(2, 2);
     let replacement = Scripted::new(3, 3);
     let d = Desktop::new(
         vec![guest.path.clone(), replacement.path.clone()],
@@ -660,8 +835,12 @@ async fn display_restart_ends_the_old_view_and_uses_the_new_endpoint() {
         false,
     )
     .await;
-    let h = d.display().await;
+    let mut h = d.display().await;
     let view = open_view(&h, 1).await;
+    hold_shift(&mut h, 2).await;
+    guest
+        .wait(|message| matches!(message, Received::Key(true, 0xffe1)))
+        .await;
     let mut old = open_stream(&h, view.view, 0).await;
     assert_eq!(event(&mut old).await, json!({"type":"open"}));
     credit(&mut old).await;
@@ -682,6 +861,9 @@ async fn display_restart_ends_the_old_view_and_uses_the_new_endpoint() {
         .await
         .assert_status(200);
     network_problem(&mut old, ErrorCode::CapabilityChannelLost, 4412).await;
+    guest
+        .wait(|message| matches!(message, Received::Key(false, 0xffe1)))
+        .await;
     let mut stale = open_stream(&h, view.view, 0).await;
     network_problem(&mut stale, ErrorCode::CapabilityChannelLost, 4412).await;
     let fresh = d.display().await;
@@ -792,6 +974,61 @@ async fn display_child_endpoint_refuses_excess_credit_and_allows_resume() {
         .success());
 }
 
+async fn serial_output(path: &Path, expected: &[u8]) {
+    timeout(WAIT, async {
+        while !std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(expected)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("guest BIOS serial output deadline");
+}
+
+async fn keyboard_boot_disk(root: &Path) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rfb-keyboard.S");
+    let object = root.join("keyboard.o");
+    let image = root.join("keyboard.img");
+    let as_args = [
+        "--32",
+        "-o",
+        object.to_str().unwrap(),
+        source.to_str().unwrap(),
+    ];
+    let ld_args = [
+        "-m",
+        "elf_i386",
+        "-Ttext",
+        "0x7c00",
+        "--oformat",
+        "binary",
+        "-o",
+        image.to_str().unwrap(),
+        object.to_str().unwrap(),
+    ];
+    for (tool, args) in [("as", as_args.as_slice()), ("ld", ld_args.as_slice())] {
+        let status = timeout(
+            WAIT,
+            tokio::process::Command::new(tool)
+                .args(args)
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.success(), "guest boot fixture {tool} failed");
+    }
+    let bytes = std::fs::read(&image).unwrap();
+    assert_eq!(&bytes[510..], &[0x55, 0xaa]);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(1_474_560)
+        .unwrap();
+    image
+}
+
 #[tokio::test]
 async fn display_qemu_software_smoke() {
     if !cfg!(target_os = "linux") {
@@ -814,12 +1051,23 @@ async fn display_qemu_software_smoke() {
     std::fs::set_permissions(root.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let path = root.path().join("vnc");
     let address = format!("unix:{}", path.display());
+    let disk = keyboard_boot_disk(root.path()).await;
+    let drive = format!("file={},format=raw,if=floppy,readonly=on", disk.display());
+    let serial = root.path().join("serial");
+    let serial_device = format!("file:{}", serial.display());
     let mut qemu = tokio::process::Command::new("qemu-system-x86_64")
         .args([
             "-machine",
             "pc,accel=tcg",
-            "-S",
             "-nodefaults",
+            "-boot",
+            "a",
+            "-drive",
+            &drive,
+            "-serial",
+            &serial_device,
+            "-k",
+            "en-us",
             "-device",
             "VGA",
             "-m",
@@ -834,16 +1082,25 @@ async fn display_qemu_software_smoke() {
         .spawn()
         .unwrap();
     wait_for_rfb_socket(&mut qemu, &path).await;
+    serial_output(&serial, b"READY\n").await;
     let d = Desktop::new(vec![path], false, false).await;
-    let h = d.display().await;
+    let mut h = d.display().await;
     let view = open_view(&h, 1).await;
     let mut socket = open_stream(&h, view.view, 0).await;
     assert_eq!(event(&mut socket).await, json!({"type":"open"}));
     credit(&mut socket).await;
     let image = frame(&mut socket).await;
     assert!(image.width > 0 && image.height > 0);
+    h.invoke::<cap::Empty>(
+        cap::Operation::InputText,
+        Some(2),
+        cap::Text { text: "A!".into() },
+    )
+    .await
+    .unwrap();
+    serial_output(&serial, b"READY\nA!\n").await;
     eprintln!(
-        "RFB QEMU smoke: ran against TCG over a private Unix socket, {}x{}",
+        "RFB QEMU smoke: ran against TCG over a private Unix socket, {}x{}, guest BIOS returned A!",
         image.width, image.height
     );
     drop(socket);
@@ -852,4 +1109,4 @@ async fn display_qemu_software_smoke() {
 }
 
 #[path = "mcp.rs"]
-mod mcp;
+pub(super) mod mcp;

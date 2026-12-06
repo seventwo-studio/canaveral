@@ -96,13 +96,7 @@ async fn inner<S: Store>(
         let frame = tokio::select! {
             frame = stream.next() => frame?,
             result = state.capabilities.channel_end(caller, call.channel) => return result,
-            frame = receive_text(Instant::now() + IDLE, socket) => {
-                match frame? {
-                    None => return Ok(()),
-                    Some(text) if matches!(serde_json::from_str(&text), Ok(Control::Close)) => return Ok(()),
-                    _ => return Err(ErrorCode::InvalidRequest),
-                }
-            }
+            result = wait_for_viewer_close(socket) => return result,
         };
         if frame.bytes.len() > FRAME_WINDOW as usize {
             return Err(ErrorCode::CapabilityLimitExceeded);
@@ -117,6 +111,23 @@ async fn inner<S: Store>(
         }
         stream.delivered();
         previous_size = Some(size);
+    }
+}
+
+async fn wait_for_viewer_close(socket: &mut WebSocket) -> Result<(), ErrorCode> {
+    loop {
+        match socket.recv().await {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Text(text)))
+                if matches!(serde_json::from_str(&text), Ok(Control::Close)) =>
+            {
+                return Ok(())
+            }
+            Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                return Err(ErrorCode::InvalidRequest)
+            }
+            _ => return Ok(()),
+        }
     }
 }
 

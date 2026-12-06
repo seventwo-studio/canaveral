@@ -336,7 +336,7 @@
         },
         "path": {
           "maxLength": 4096,
-          "minLength": 1,
+          "minLength": 0,
           "type": "string"
         },
         "requestId": {
@@ -589,7 +589,7 @@
         },
         "cwd": {
           "maxLength": 4096,
-          "minLength": 1,
+          "minLength": 0,
           "type": "string"
         },
         "env": {

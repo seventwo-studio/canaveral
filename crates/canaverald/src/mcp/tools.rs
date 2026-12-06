@@ -174,7 +174,7 @@ fn build_list() -> Vec<Value> {
         target_tool(
             "files_list",
             "List files at a target path.",
-            &[path(), cursor(), limit(200)],
+            &[("path", string(0, MAX_TEXT), true), cursor(), limit(200)],
             false,
         ),
         target_tool("files_stat", "Read target file metadata.", &[path()], false),
@@ -211,7 +211,7 @@ fn build_list() -> Vec<Value> {
                     json!({"type":"object","maxProperties":32,"propertyNames":string(1,128),"additionalProperties":string(0,MAX_TEXT)}),
                     true,
                 ),
-                ("cwd", string(1, MAX_TEXT), true),
+                ("cwd", string(0, MAX_TEXT), true),
                 ("stdin", string(0, MAX_FILE_BYTES.div_ceil(3) * 4), true),
                 ("timeout_ms", integer(1, 300_000), true),
                 ("waitMs", integer(1, MAX_WAIT_MS), false),
@@ -565,7 +565,7 @@ async fn screenshot(
         .filter(|view| *view != 0)
         .ok_or_else(|| Problem::local("invalid_api_response"))?;
     let image = target.screenshot(channel, view).await;
-    target
+    let close = target
         .invoke(
             channel,
             "display.close",
@@ -573,8 +573,9 @@ async fn screenshot(
             json!({"view":view}),
             id,
         )
-        .await?;
+        .await;
     let image = image?;
+    close?;
     if contains_credential(&image) {
         return Err(Problem::local("credential_in_target_output"));
     }

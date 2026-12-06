@@ -9,6 +9,8 @@ pub(super) const MAX_WIDTH: u16 = 1280;
 pub(super) const MAX_HEIGHT: u16 = 1024;
 const MAX_NAME: u32 = 4096;
 const MAX_RECTANGLES: u16 = 256;
+const MAX_CUT_TEXT: u32 = 64 * 1024;
+const MAX_NOTICE_MESSAGES: u32 = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const VERSION: &[u8; 12] = b"RFB 003.008\n";
 const RAW: i32 = 0;
@@ -205,22 +207,30 @@ impl Framebuffer {
         [3, u8::from(incremental), 0, 0, 0, 0, w1, w2, h1, h2]
     }
 
-    /// The caller sets the request rate. One deadline covers the entire
-    /// update, including servers that send bytes just before each read ends.
+    /// An unchanged incremental screen can stay silent indefinitely. Once a
+    /// message starts, its complete body must arrive within the I/O deadline.
     pub async fn update(&mut self, reader: &mut (impl AsyncRead + Unpin)) -> Result<bool> {
-        timeout(IO_TIMEOUT, self.read_update(reader))
-            .await
-            .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)?
+        for _ in 0..MAX_NOTICE_MESSAGES {
+            match reader.read_u8().await.map_err(|_| invalid())? {
+                0 => {
+                    return timeout(IO_TIMEOUT, self.read_update(reader))
+                        .await
+                        .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)?
+                }
+                2 => {} // Bell
+                3 => timeout(IO_TIMEOUT, discard_cut_text(reader))
+                    .await
+                    .map_err(|_| ErrorCode::CapabilityDeadlineExceeded)??,
+                _ => return Err(invalid()),
+            }
+        }
+        Err(ErrorCode::CapabilityLimitExceeded)
     }
 
     async fn read_update(&mut self, reader: &mut (impl AsyncRead + Unpin)) -> Result<bool> {
-        let mut header = [0; 4];
-        read(reader, &mut header[..1]).await?;
-        if header[0] != 0 {
-            return Err(invalid());
-        }
-        read(reader, &mut header[1..]).await?;
-        let count = be16(&header[2..]);
+        let mut header = [0; 3];
+        read(reader, &mut header).await?;
+        let count = be16(&header[1..]);
         if count > MAX_RECTANGLES {
             return Err(ErrorCode::CapabilityLimitExceeded);
         }
@@ -240,9 +250,10 @@ impl Framebuffer {
                 if index + 1 != count || area.x != 0 || area.y != 0 {
                     return Err(invalid());
                 }
-                let size = Size::new(u32::from(area.width), u32::from(area.height))?;
+                let size = Size::new(u32::from(area.width), u32::from(area.height))
+                    .map_err(|_| ErrorCode::CapabilityDisplaySizeExceeded)?;
                 if size.width > self.allowed.width || size.height > self.allowed.height {
-                    return Err(ErrorCode::CapabilityLimitExceeded);
+                    return Err(ErrorCode::CapabilityDisplaySizeExceeded);
                 }
                 self.size = size;
                 self.pixels = vec![0; 3 * size.pixels()];
@@ -301,6 +312,22 @@ impl Framebuffer {
         }
         Ok(false)
     }
+}
+
+async fn discard_cut_text(reader: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+    let mut header = [0; 7];
+    read(reader, &mut header).await?;
+    let mut len = be32(&header[3..]);
+    if len > MAX_CUT_TEXT {
+        return Err(ErrorCode::CapabilityLimitExceeded);
+    }
+    let mut scratch = [0; 1024];
+    while len > 0 {
+        let take = len.min(scratch.len() as u32);
+        read(reader, &mut scratch[..take as usize]).await?;
+        len -= take;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -456,6 +483,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cumulative_rectangles_cannot_cover_more_than_one_surface() {
+        let mut frame = framebuffer(2, 2);
+        let mut packet = vec![0, 0, 0, 2];
+        let rect = header(0, 0, 2, 2, RAW);
+        for _ in 0..2 {
+            packet.extend(&rect[4..]);
+            packet.extend([0; 16]);
+        }
+        assert_eq!(
+            frame.update(&mut packet.as_slice()).await,
+            Err(ErrorCode::CapabilityLimitExceeded),
+        );
+        assert_eq!(frame.pixels.capacity(), 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incremental_idle_can_stay_silent_and_interleaved_notices_are_discarded() {
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let mut frame = framebuffer(1, 1);
+        let update = frame.update(&mut client);
+        tokio::pin!(update);
+        assert!(timeout(Duration::from_secs(30), &mut update).await.is_err());
+        let mut packet = vec![2, 3, 0, 0, 0, 0, 0, 0, 3, b'a', b'b', b'c', 2];
+        packet.extend(header(0, 0, 1, 1, RAW));
+        packet.extend([3, 2, 1, 0]);
+        server.write_all(&packet).await.unwrap();
+        assert_eq!(update.await, Ok(false));
+        let oversized_notice = [3, 0, 0, 0, 0, 1, 0, 1];
+        let mut frame = framebuffer(1, 1);
+        assert_eq!(
+            frame.update(&mut oversized_notice.as_slice()).await,
+            Err(ErrorCode::CapabilityLimitExceeded),
+        );
+    }
+
     #[test]
     fn png_uses_rgb24_and_stays_within_the_maximum_frame() {
         let size = Size::new(MAX_WIDTH.into(), MAX_HEIGHT.into()).unwrap();
@@ -497,6 +560,9 @@ mod tests {
         const SEED: u64 = 0x6114_0308;
         eprintln!("RFB frame parser seed {SEED:#x}");
         let mut seed = SEED;
+        let valid = [
+            0, 4, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         for _ in 0..2048 {
             let mut rng = || {
                 seed ^= seed << 13;
@@ -504,19 +570,37 @@ mod tests {
                 seed ^= seed << 17;
                 seed
             };
+            let mut init = valid;
+            let field = rng() as usize % init.len();
+            init[field] ^= rng() as u8;
+            if let Ok(frame) = init_packet(&init).await {
+                assert!(frame.pixels.capacity() <= 8 * 8 * 3);
+            }
             let mut frame = framebuffer(4, 4);
-            let mut packet = header(
-                if rng() % 3 == 0 {
-                    rng() as u16
-                } else {
-                    (rng() % 8) as u16
-                },
-                (rng() % 8) as u16,
-                (1 + rng() % 8) as u16,
-                (1 + rng() % 8) as u16,
-                [RAW, COPY_RECT, DESKTOP_SIZE, i32::MAX][rng() as usize % 4],
-            );
-            packet.extend([0; 24]);
+            let count = (1 + rng() % 6) as u16;
+            let mut packet = vec![0, 0, 0, count as u8];
+            for _ in 0..count {
+                let encoding = [RAW, COPY_RECT, DESKTOP_SIZE, i32::MAX][rng() as usize % 4];
+                let width = (1 + rng() % 8) as u16;
+                let height = (1 + rng() % 8) as u16;
+                let rect = header(
+                    if rng().is_multiple_of(3) {
+                        rng() as u16
+                    } else {
+                        (rng() % 8) as u16
+                    },
+                    (rng() % 8) as u16,
+                    width,
+                    height,
+                    encoding,
+                );
+                packet.extend(&rect[4..]);
+                match encoding {
+                    RAW => packet.extend(vec![0; usize::from(width * height) * 4]),
+                    COPY_RECT => packet.extend([0; 4]),
+                    _ => {}
+                }
+            }
             let _ = frame.update(&mut packet.as_slice()).await;
             assert!(frame.pixels.capacity() <= 8 * 8 * 3, "seed {SEED:#x}");
         }
