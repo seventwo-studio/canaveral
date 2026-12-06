@@ -74,6 +74,9 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         }
         EnrolNode { node_id, .. } => return Ok(cluster::internal_access("enrol", node_id)),
         ActivateNode { node, .. } => return Ok(cluster::internal_access("activate", node.node_id)),
+        PublishControlCa { node, .. } => {
+            return Ok(cluster::internal_access("publish-control-ca", node.node_id))
+        }
         Reserve { node, .. } => return Ok(cluster::internal_access("reserve", node.node_id)),
         Release { node, .. } => return Ok(cluster::internal_access("release", node.node_id)),
         ConfigureNode { node, .. } => (
@@ -219,7 +222,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
-    command: &CommandV1,
+    command: &CommandV2,
 ) -> Decision<Plan> {
     let at = command.at;
     let version = command.if_match;
@@ -296,13 +299,18 @@ pub(super) fn prepare(
         }
         Mutation::EditNode {
             node_id,
+            incarnation,
             name: new_name,
         } => {
             name(new_name)?;
             let object = obj(Collection::Nodes, *node_id);
-            let Resource::Node(mut value) = required(reader, object)? else {
-                return Err(StoreError::Corrupt.into());
-            };
+            let mut value = current_node(
+                reader,
+                NodeActor {
+                    node_id: *node_id,
+                    incarnation: *incarnation,
+                },
+            )?;
             expect_version(value.version, version)?;
             if value.cluster.state == NodeState::Removed {
                 return Err(ErrorCode::NodeNotActive.into());

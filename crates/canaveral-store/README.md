@@ -29,6 +29,10 @@ schema. A newer schema is refused with its own error. On open, SQLite
 `quick_check` checks the database before Raft starts. Schema migration runs
 inside an exclusive SQLite transaction.
 
+Phase 1 uses schema marker 5 and Raft format 2. Phase 0 state is unreleased
+and fails at open with an incompatible-format error before Raft can replay
+its version 1 commands. Use a fresh state directory for phase 1.
+
 | Table | Contents |
 | --- | --- |
 | `identity` | Installation and node UUIDs as 16-byte blobs, plus the separate `raft_format` version |

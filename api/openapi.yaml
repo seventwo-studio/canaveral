@@ -122,6 +122,7 @@ paths:
       operationId: listNodes
       x-domain-binding: "QueryKind::List(Nodes)"
       summary: List nodes
+      description: Each active control node with a published CA carries one entry in the cluster trust bundle.
       x-authorization:
         - action: read_node
           actors:
@@ -1870,7 +1871,7 @@ components:
                   status:
                     const: 403
                   code:
-                    enum: [forbidden, origin_rejected]
+                    enum: [forbidden, origin_rejected, certificate_change_forbidden]
     Problem404:
       description: Resource not found
       content:
@@ -1918,7 +1919,7 @@ components:
                   status:
                     const: 409
                   code:
-                    enum: [operation_conflict, already_exists, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_not_active, no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve]
+                    enum: [operation_conflict, already_exists, parent_not_empty, membership_fanout_exceeded, last_owner, stale_incarnation, last_control_node, node_has_reservations, node_identity_in_use, role_has_reservations, node_not_active]
     Problem410:
       description: Cursor expired
       content:
@@ -2098,6 +2099,9 @@ components:
       properties:
         certificateFingerprint:
           anyOf: [{"type":"string","minLength":1,"maxLength":2048},{"type":"null"}]
+        certificateIssuer:
+          readOnly: true
+          anyOf: [{$ref: '#/components/schemas/ControlCaIssuer'}, {type: "null"}]
         meshPublicKey:
           type: "string"
           maxLength: 2048
@@ -2113,13 +2117,35 @@ components:
           type: "integer"
           minimum: 0
           maximum: 9007199254740991
+    ControlCaIssuer:
+      type: object
+      additionalProperties: false
+      required: [nodeId, caFingerprint]
+      properties:
+        nodeId: {$ref: '#/components/schemas/Id'}
+        caFingerprint: {$ref: '#/components/schemas/CaFingerprint'}
+    CaFingerprint:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+      description: Lowercase hexadecimal SHA-256 of the certificate DER.
+    PublicControlCa:
+      type: object
+      additionalProperties: false
+      required: [fingerprint, certificate]
+      properties:
+        fingerprint: {$ref: '#/components/schemas/CaFingerprint'}
+        certificate:
+          type: string
+          contentEncoding: base64
+          contentMediaType: application/pkix-cert
+          minLength: 4
+          maxLength: 21848
+          description: A public X.509 CA certificate in standard base64-encoded DER.
     NodeIdentityPatch:
       type: "object"
       additionalProperties: false
-      required: ["certificateFingerprint","meshPublicKey","endpoints"]
+      required: ["meshPublicKey","endpoints"]
       properties:
-        certificateFingerprint:
-          anyOf: [{"type":"string","minLength":1,"maxLength":2048},{"type":"null"}]
         meshPublicKey:
           type: "string"
           minLength: 1
@@ -2134,7 +2160,7 @@ components:
     NodeCluster:
       type: "object"
       additionalProperties: false
-      required: ["state","incarnation","roles","budgets","identity","joinedAt","updatedAt","ledgerRevision","overCommitted"]
+      required: ["state","incarnation","roles","budgets","identity","controlCa","joinedAt","updatedAt","ledgerRevision","overCommitted"]
       properties:
         state:
           type: "string"
@@ -2143,6 +2169,10 @@ components:
         roles: {"$ref":"#/components/schemas/NodeRoles"}
         budgets: {"$ref":"#/components/schemas/NodeBudgets"}
         identity: {"$ref":"#/components/schemas/PublicNodeIdentity"}
+        controlCa:
+          readOnly: true
+          description: This node's trust-bundle entry. Null until published and after removal or loss of the control role.
+          anyOf: [{$ref: '#/components/schemas/PublicControlCa'}, {type: "null"}]
         joinedAt: {"$ref":"#/components/schemas/Timestamp"}
         updatedAt: {"$ref":"#/components/schemas/Timestamp"}
         ledgerRevision: {"$ref":"#/components/schemas/Version"}
@@ -2268,6 +2298,11 @@ components:
         - precondition_required
         - receipt_quota_exceeded
         - rate_limited
+        - certificate_change_forbidden
+        - node_identity_in_use
+        - untrusted_certificate_issuer
+        - role_has_reservations
+        - assignment_already_reserved
         - stale_incarnation
         - last_control_node
         - node_has_reservations
@@ -2286,6 +2321,20 @@ components:
         - invalid_failover_reserve
         - internal
         - unavailable
+    EnrolmentProblem:
+      description: Internal refusal when an issuing control node or CA fingerprint does not match the trust bundle.
+      allOf:
+        - {$ref: '#/components/schemas/Problem'}
+        - properties:
+            status: {const: 409}
+            code: {const: untrusted_certificate_issuer}
+    PlacementProblem:
+      description: Internal scheduler admission refusal. This schema is not returned by public routes.
+      allOf:
+        - {$ref: '#/components/schemas/Problem'}
+        - properties:
+            status: {const: 409}
+            code: {enum: [no_role, architecture_mismatch, insufficient_cpu, insufficient_memory, insufficient_disk, insufficient_gpu_memory, insufficient_failover_reserve, assignment_already_reserved]}
     Problem:
       type: object
       additionalProperties: false

@@ -10,7 +10,7 @@ It was written from an interview with the project owner after a survey of the
 repository. Four kinds of statement appear and are kept apart:
 
 - **Decided**: an answer the owner gave. Listed in the [decision log](#decision-log)
-  as D1 to D33 and cited where it is used.
+  as D1 to D34 and cited where it is used.
 - **Derived**: a consequence that follows from the decisions. Stated as plain
   design text. A derived point can be challenged without reopening a decision.
 - **Default**: a recommendation of this document, adopted as the working
@@ -472,9 +472,14 @@ network. A small control-only node on a cloud machine fills that role and is
 also the tiebreaker for a two-machine installation. Canaveral does not depend
 on a relay or discovery service run by anyone else.
 
-A joining node cannot use the mesh yet. Its join token names a reachable node
-and the cluster's certificate, and the first exchange runs over an ordinary
-TLS connection to that node.
+A joining node cannot use the mesh yet. Its join token names a reachable
+control node and that node's public CA certificate. The first exchange runs
+over an ordinary TLS connection to that node. Each control node keeps its own CA
+private key locally and publishes its public CA certificate to the replicated
+trust bundle. The issuing control node is recorded when activating a node.
+Node certificates are short-lived. Removing a control node or taking away its
+control role drops its CA in the same commit (D34). Peers need the updated
+bundle before accepting certificates issued by a new control node.
 
 ### Workload networks
 
@@ -959,7 +964,7 @@ so each stays a first candidate until its phase's trial passes.
 
 ## Open decisions
 
-None on 5 December 2026. A new question is added here with a recommendation,
+None on 6 December 2026. A new question is added here with a recommendation,
 and work does not build on it until it is settled.
 
 The earlier numbers are retired and not reused: O1 became D33, O4, O5, O7 and
@@ -969,8 +974,9 @@ O15 became D24 to D32, and the rest became A1 to A11 as listed above.
 
 Decisions from the owner interviews of 5 December 2026. D1 to D23 come from
 the first interview, D24 to D32 from the second, which settled the four
-decisions that blocked the cluster phase, and D33 from the third. Quoted text
-is the owner's own wording where it differed from the offered options.
+decisions that blocked the cluster phase, and D33 from the third. The owner
+settled D34 on 6 December 2026. Quoted text is the owner's own wording where
+it differed from the offered options.
 
 | # | Topic | Decision |
 | --- | --- | --- |
@@ -1007,3 +1013,4 @@ is the owner's own wording where it differed from the offered options.
 | D31 | A cut-off node | Stops its failover-protected workloads at the deadline. A node that can still reach a control node reporting no majority keeps running. |
 | D32 | A returning node | Rejoins automatically. Its out-of-date cluster state is discarded; its old volume copies are kept as stale copies until resynchronised or discarded by the operator. |
 | D33 | Features built in 0.9 | Asked which of four built features stay (warm pools and snapshots; recording, live view and tunnels; events, usage and alerts; the qualification-record system): "Forget about it just focus on getting working vms and containers, simulators and browsers." |
+| D34 | Certificate authority custody (6 December 2026) | One CA per control node. Its private key stays local. Replicate public CA certificates in a trust bundle and drop a CA in the same commit as removal or loss of its control role. Record the issuer at activation and issue short-lived node certificates. This leaves former control nodes without a trusted signing key once peers apply the update. Peers need the updated bundle before accepting certificates from a new CA. |

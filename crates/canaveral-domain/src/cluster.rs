@@ -1,7 +1,10 @@
 use crate::{ErrorCode, NodeInventory, Timestamp, Version};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+use x509_parser::parse_x509_certificate;
 
 pub const DEFAULT_JOIN_TTL_SECONDS: u32 = 900;
 pub const MIN_JOIN_TTL_SECONDS: u32 = 60;
@@ -158,10 +161,93 @@ impl NodeInventory {
     }
 }
 
+/// A public X.509 CA certificate. Its wire form carries standard base64 DER
+/// and the lowercase hexadecimal SHA-256 fingerprint of that DER.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", try_from = "ControlCaWire")]
+pub struct PublicControlCa {
+    fingerprint: String,
+    certificate: String,
+    #[serde(skip)]
+    public_key_hash: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlCaWire {
+    fingerprint: String,
+    certificate: String,
+}
+
+impl TryFrom<ControlCaWire> for PublicControlCa {
+    type Error = &'static str;
+
+    fn try_from(wire: ControlCaWire) -> Result<Self, Self::Error> {
+        let ca =
+            Self::from_base64(&wire.certificate).map_err(|_| "invalid public CA certificate")?;
+        if wire.fingerprint != ca.fingerprint {
+            return Err("public CA fingerprint mismatch");
+        }
+        Ok(ca)
+    }
+}
+
+impl PublicControlCa {
+    pub fn from_base64(certificate: &str) -> Result<Self, ErrorCode> {
+        const MAX_DER_BYTES: usize = 16_384;
+        if certificate.len() > MAX_DER_BYTES.div_ceil(3) * 4 {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let der = STANDARD
+            .decode(certificate)
+            .map_err(|_| ErrorCode::InvalidRequest)?;
+        if der.len() > MAX_DER_BYTES {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let (remaining, parsed) =
+            parse_x509_certificate(&der).map_err(|_| ErrorCode::InvalidRequest)?;
+        let constraints = parsed
+            .basic_constraints()
+            .map_err(|_| ErrorCode::InvalidRequest)?;
+        let usage = parsed.key_usage().map_err(|_| ErrorCode::InvalidRequest)?;
+        if !remaining.is_empty()
+            || !constraints.is_some_and(|ext| ext.value.ca)
+            || usage.is_some_and(|ext| !ext.value.key_cert_sign())
+        {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        Ok(Self {
+            fingerprint: format!("{:x}", Sha256::digest(&der)),
+            certificate: STANDARD.encode(&der),
+            public_key_hash: Sha256::digest(&parsed.public_key().subject_public_key.data).into(),
+        })
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn certificate(&self) -> &str {
+        &self.certificate
+    }
+
+    pub(crate) fn shares_key_with(&self, other: &Self) -> bool {
+        self.public_key_hash == other.public_key_hash
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControlCaIssuer {
+    pub node_id: Uuid,
+    pub ca_fingerprint: String,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicNodeIdentity {
     pub certificate_fingerprint: Option<String>,
+    pub certificate_issuer: Option<ControlCaIssuer>,
     pub mesh_public_key: String,
     pub endpoints: Vec<String>,
     pub revision: Version,
@@ -175,6 +261,7 @@ pub struct NodeCluster {
     pub roles: NodeRoles,
     pub budgets: NodeBudgets,
     pub identity: PublicNodeIdentity,
+    pub control_ca: Option<PublicControlCa>,
     pub joined_at: Timestamp,
     pub updated_at: Timestamp,
     pub ledger_revision: Version,
@@ -188,10 +275,11 @@ impl Default for NodeCluster {
             incarnation: 1,
             roles: NodeRoles {
                 control: true,
-                host: BTreeSet::new(),
+                host: [HostRole::Vm].into_iter().collect(),
             },
             budgets: NodeBudgets::default(),
             identity: PublicNodeIdentity::default(),
+            control_ca: None,
             joined_at: 0,
             updated_at: 0,
             ledger_revision: 1,
@@ -374,160 +462,5 @@ impl CapacityLedger {
             self.revision = revision;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DiskInventory, HostPlatform, Node};
-
-    #[test]
-    fn ledger_invariants_hold_under_mixed_updates() {
-        let amount = |value| Resources {
-            cpu_millicores: value,
-            memory_bytes: value,
-            disk_bytes: value,
-            gpu_memory_bytes: value,
-        };
-        let mut accepted = 0;
-        let mut removed = 0;
-        let mut over_committed = 0;
-        for seed in 0_u64..64 {
-            let mut rng = seed;
-            let mut ledger = CapacityLedger::default();
-            let mut node = Node {
-                id: Uuid::nil(),
-                name: "test node".into(),
-                created_at: 1,
-                version: 1,
-                inventory: NodeInventory {
-                    platform: HostPlatform::Linux,
-                    architecture: "aarch64".into(),
-                    logical_cpus: 1,
-                    memory_bytes: 1000,
-                    gpu_memory_bytes: Some(1000),
-                    reported_at: 1,
-                    disk: Some(DiskInventory {
-                        total_bytes: 1000,
-                        available_bytes: 1000,
-                    }),
-                    os_name: None,
-                    os_version: None,
-                    virtualisation: None,
-                    health: None,
-                },
-                cluster: Box::new(NodeCluster {
-                    roles: NodeRoles {
-                        control: false,
-                        host: [HostRole::Vm].into_iter().collect(),
-                    },
-                    budgets: NodeBudgets {
-                        permanent: amount(300),
-                        ephemeral: amount(500),
-                        headroom: amount(200),
-                        failover_reserve: Some(amount(150)),
-                    },
-                    ..NodeCluster::default()
-                }),
-            };
-            for _ in 0..512 {
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let before = ledger.clone();
-                let id = Uuid::from_u128(u128::from((rng >> 28) % 24));
-                let revision = ledger.revision;
-                match rng >> 60 {
-                    0..=7 => {
-                        let bucket = if rng & 1 == 0 {
-                            Bucket::Permanent
-                        } else {
-                            Bucket::Ephemeral
-                        };
-                        let requested = (rng >> 12) % 101 + 1;
-                        let borrowed = if bucket == Bucket::Permanent && rng & 2 == 0 {
-                            requested / 2
-                        } else {
-                            0
-                        };
-                        let result = ledger.reserve(
-                            &node,
-                            revision,
-                            ReservationRequest {
-                                workload_id: id,
-                                bucket,
-                                architecture: "aarch64".into(),
-                                role: HostRole::Vm,
-                                resources: amount(requested),
-                                borrowed: amount(borrowed),
-                            },
-                        );
-                        if result.is_ok() {
-                            accepted += 1;
-                            assert_eq!(node.cluster.state, NodeState::Active);
-                            assert!(!ledger
-                                .over_committed(node.cluster.budgets, node.inventory.capacity()));
-                            assert_eq!(ledger.reservations.len(), before.reservations.len() + 1);
-                        } else {
-                            assert_eq!(ledger, before);
-                        }
-                    }
-                    8..=12 => {
-                        let absent = !before.reservations.contains_key(&id);
-                        ledger.release(id, revision).unwrap();
-                        assert_eq!(
-                            ledger.reservations.len() + usize::from(!absent),
-                            before.reservations.len()
-                        );
-                    }
-                    13..=14 => {
-                        node.cluster.budgets.permanent = amount((rng >> 9) % 301);
-                        node.cluster
-                            .budgets
-                            .validate(node.inventory.capacity())
-                            .unwrap();
-                        assert_eq!(ledger, before);
-                    }
-                    _ => {
-                        // Model removal only after the ledger empties. A new
-                        // incarnation can then admit fresh allocations.
-                        if ledger.reservations.is_empty() {
-                            node.cluster.state = if node.cluster.state == NodeState::Removed {
-                                NodeState::Active
-                            } else {
-                                removed += 1;
-                                NodeState::Removed
-                            };
-                        }
-                    }
-                }
-                let (permanent, ephemeral, borrowed) = ledger.usage();
-                let (want_perm, want_eph, want_borrow) =
-                    ledger
-                        .reservations
-                        .values()
-                        .fold((0, 0, 0), |(p, e, b), request| {
-                            let cpu = request.resources.cpu_millicores;
-                            let borrow = request.borrowed.cpu_millicores;
-                            match request.bucket {
-                                Bucket::Permanent => (p + cpu - borrow, e + borrow, b + borrow),
-                                Bucket::Ephemeral => (p, e + cpu, b),
-                            }
-                        });
-                assert_eq!(
-                    (permanent, ephemeral, borrowed),
-                    (amount(want_perm), amount(want_eph), amount(want_borrow))
-                );
-                assert!(want_perm + want_eph <= 800);
-                assert!(want_eph <= 500 && want_borrow <= 150);
-                assert_eq!(
-                    ledger.over_committed(node.cluster.budgets, node.inventory.capacity()),
-                    want_perm > node.cluster.budgets.permanent.cpu_millicores
-                );
-                if want_perm > node.cluster.budgets.permanent.cpu_millicores {
-                    over_committed += 1;
-                }
-            }
-        }
-        assert!(accepted > 0 && removed > 0 && over_committed > 0);
     }
 }

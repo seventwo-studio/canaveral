@@ -561,7 +561,7 @@ mod tests {
         assert!(frame.is_some());
 
         let delivery = bounded_send(std::future::pending::<Result<(), ()>>());
-        let write = state.propose(CommandV1 {
+        let write = state.propose(CommandV2 {
             actor: Actor::Internal,
             at: now(),
             operation: None,

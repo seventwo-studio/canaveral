@@ -15,6 +15,7 @@ use mutation::{mutation_access, prepare, Plan};
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
     CapacityLedger(Uuid),
+    AssignmentNode(Uuid),
     NodeDefaults,
     JoinVerifier(Verifier),
     JoinBinding(Uuid),
@@ -72,6 +73,7 @@ pub struct SetupRecord {
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Record {
     CapacityLedger(CapacityLedger),
+    AssignmentNode(Uuid),
     JoinBinding(Node),
     Resource(Resource),
     Tombstone,
@@ -606,7 +608,7 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
 
 pub fn apply(
     tx: &mut impl Transaction,
-    Command::V1(mut command): Command,
+    Command::V2(mut command): Command,
 ) -> StorageResult<Outcome> {
     command.at = maintenance::advance(tx, command.at)?;
     let decision = apply_command(tx, &command);
@@ -617,7 +619,7 @@ pub fn apply(
     }
 }
 
-fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Outcome> {
+fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Outcome> {
     let identity = identify(tx, command.actor, command.at)?;
     let access = mutation_access(&command.mutation)?;
     match command.mutation {
@@ -636,9 +638,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
         }
         _ => {}
     }
-    if let Some(outcome) = mutation::cluster_guard(tx, identity, command)? {
-        return Ok(outcome);
-    }
+    let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
         && !matches!(command.mutation, Mutation::ReportInventory { .. })
         && !matches!(
@@ -671,18 +671,21 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
             path: access.path,
             operation_id: operation.id,
         }),
-        (
-            Some(method),
-            identity @ (Identity::Internal | Identity::Node(_) | Identity::Join(_)),
-            Some(operation),
-        ) => Some(ReceiptKey {
-            principal: match identity {
-                Identity::Internal => ReceiptPrincipal::Internal,
-                Identity::Node(node) => ReceiptPrincipal::Node(node),
-                Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
-                _ => return Err(ErrorCode::Unauthenticated.into()),
-            },
-            method: method.to_owned(),
+        (Some(method), identity @ (Identity::Node(_) | Identity::Join(_)), Some(operation)) => {
+            Some(ReceiptKey {
+                principal: match identity {
+                    Identity::Node(node) => ReceiptPrincipal::Node(node),
+                    Identity::Join(verifier) => ReceiptPrincipal::Join(verifier),
+                    _ => return Err(ErrorCode::Unauthenticated.into()),
+                },
+                method: method.to_owned(),
+                path: access.path,
+                operation_id: operation.id,
+            })
+        }
+        (Some("INTERNAL"), Identity::Internal, Some(operation)) => Some(ReceiptKey {
+            principal: ReceiptPrincipal::Internal,
+            method: "INTERNAL".to_owned(),
             path: access.path,
             operation_id: operation.id,
         }),
@@ -713,10 +716,13 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
             return Err(ErrorCode::ReceiptQuotaExceeded.into());
         }
     }
-    let plan = match prepare(tx, identity, command) {
-        Ok(plan) => plan,
-        Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
-        Err(error) => return Err(error),
+    let plan = match binding_replay {
+        Some(Outcome::V1(applied)) => Plan::new(applied),
+        None => match prepare(tx, identity, command) {
+            Ok(plan) => plan,
+            Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
+            Err(error) => return Err(error),
+        },
     };
     let mut applied = plan.outcome;
     if !plan.events.is_empty() {
@@ -1212,3 +1218,6 @@ fn watch_target(watch: WatchScope, subject: Subject) -> Option<(Action, Target)>
         }
     }
 }
+
+#[cfg(test)]
+mod cluster_tests;

@@ -64,7 +64,7 @@ impl<S: Store> State<S> {
             .await??)
     }
 
-    pub async fn propose(self: &Arc<Self>, command: CommandV1) -> ApiResult<Applied>
+    pub async fn propose(self: &Arc<Self>, command: CommandV2) -> ApiResult<Applied>
     where
         S: 'static,
     {
@@ -77,7 +77,7 @@ impl<S: Store> State<S> {
         let result = tokio::spawn(async move {
             let _queued = queued;
             let _ordered = state.changes.write().await;
-            let result = state.store.propose(Command::V1(command)).await;
+            let result = state.store.propose(Command::V2(command)).await;
             state.config.change_signal.notify();
             result
         })
@@ -388,6 +388,20 @@ async fn dispatch<S: Store + 'static>(
     } else {
         None
     };
+    let node_incarnation = if matches!(endpoint, Endpoint::Node) {
+        let snapshot = state
+            .read(
+                credentials.actor,
+                QueryKind::Get(Subject::Object(endpoint.object(&ids)?)),
+            )
+            .await?;
+        let View::Resource(Resource::Node(node)) = snapshot.value else {
+            return Err(ErrorCode::Internal.into());
+        };
+        Some(node.cluster.incarnation)
+    } else {
+        None
+    };
     let request = Request::from_parts(parts, body);
     if matches!(endpoint, Endpoint::Login) {
         // Browser cookies may be left over from an expired session. They
@@ -404,12 +418,12 @@ async fn dispatch<S: Store + 'static>(
     } else {
         (
             credentials.actor,
-            input::mutation(endpoint, &expected, ids, request).await?,
+            input::mutation(endpoint, &expected, ids, node_incarnation, request).await?,
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
     let outcome = state
-        .propose(CommandV1 {
+        .propose(CommandV2 {
             actor,
             at: now(),
             operation: Some(Operation { id, fingerprint }),

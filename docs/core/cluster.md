@@ -9,8 +9,8 @@ existing node fields and adds `cluster` for lifecycle and configuration.
 | Node state | Entry | Allowed transitions |
 | --- | --- | --- |
 | Joining | A join token reserves an ID and incarnation. Public mesh key and advertised endpoints are recorded. | An active control node can activate it after certificate issuance, or the operator can remove it. |
-| Active | Bootstrap, or activation records the certificate fingerprint. | It can report inventory, rotate public identity, or be removed. A new token can also re-enrol a returning node with the current incarnation and the same public key. |
-| Removed | The operator removes it. The record and incarnation remain reserved. | A fresh join token can re-enrol the ID with a higher incarnation. If the caller supplies the previous incarnation, it must match. |
+| Active | Bootstrap, or activation records the certificate fingerprint. | It can report inventory, rotate its mesh key and endpoints, or be removed. |
+| Removed | The operator removes it. The record and incarnation remain reserved. | An operator can enrol the retired ID with a fresh token and fresh mesh key at a higher incarnation. If the caller supplies the previous incarnation, it must match. |
 
 The first incarnation is 1. Every re-enrolment increments it. Node-originated
 commands carry the authenticated node ID and incarnation. The store rejects
@@ -20,8 +20,7 @@ produce an empty outcome. A report cannot change platform or architecture.
 
 Roles are control intent and a set of phase 1 host capabilities. The
 membership package turns intent into actual membership. The domain refuses
-to remove or demote the last active node with control intent. It also refuses
-to put that sole active control node back into joining. Removal requires an
+to remove or demote the last active node with control intent. Join tokens cannot put active nodes back into joining. Returning nodes under D32 belong to recovery, where they prove identity, confirm what they run, advance incarnation, and get a new mesh key. Removal requires an
 empty capacity ledger unless forced. Force retains outstanding reservations
 for explicit release. Re-enrolment requires those reservations to be cleared.
 
@@ -44,19 +43,27 @@ default of 900. Lists expose metadata and the consuming node ID.
 | Token state | Entry | Redeemer response |
 | --- | --- | --- |
 | Available | Operator creation before the deadline. | Enrol the node and atomically bind the token to its node ID and public mesh key. |
-| Used | Successful enrolment. | Before expiry, the same ID and public key replay the original enrolment result. Any other claim returns invalid credentials. |
+| Used | Successful enrolment. | While the bound incarnation remains joining and the token is unexpired, the same node ID and key permit recovery. The same operation ID still requires the original fingerprint. An active node or a different claim returns invalid credentials. |
 | Expired | The deadline passes. Expiry is derived from read time for lists. | Invalid credentials. |
 | Revoked | Operator revocation, with the current version. | Invalid credentials, including on an otherwise matching retry. |
 
 The transport package connects to a reachable control node over TLS with the
 expected cluster trust material. It passes a verified join credential, an
 operation ID, stable node UUID, optional prior incarnation, node name,
-inventory, and public mesh key and endpoints to `EnrolNode`. It must verify
-key ownership before issuing any certificate. The store returns the joining
-node and assigned incarnation. A control node subsequently proposes
-`ActivateNode` with that incarnation and the issued certificate fingerprint.
+inventory, public mesh key and endpoints to `EnrolNode`. The transport must
+prove possession of the supplied key before proposing enrolment. The store
+returns the joining node and assigned incarnation. The issuing control node
+proposes `ActivateNode` with that incarnation, the issued certificate
+fingerprint, its own node ID and its CA fingerprint. The issuer must match
+the trust bundle. A mismatch returns `untrusted_certificate_issuer`. A node
+or operator can rotate the mesh key and endpoints. The certificate
+fingerprint and issuer stay fixed during rotation. A certificate fingerprint
+or mesh key already held by another non-removed node is refused.
 Enrolment can be retried after a lost reply using the same token, UUID and key
-while the token remains unexpired and unrevoked. Reject an unknown token, a
+while the bound incarnation remains joining and the token is unexpired and
+unrevoked. Reusing the original operation ID with a different fingerprint
+returns operation conflict. A fresh operation ID for the same node and key can
+recover the bound result. Reject an unknown token, a
 revoked or expired token, or a token used by another claim with the same
 invalid-credentials response. A valid claim can separately fail due to
 incarnation, control-role, reservation, or inventory and budget constraints.
@@ -71,7 +78,7 @@ management and node records.
 | --- | --- |
 | Capacity | CPU millicores, memory bytes, disk bytes and GPU memory bytes are checked separately. Missing disk or GPU inventory contributes zero in that dimension. |
 | Budgets | Permanent, ephemeral and headroom together must fit reported capacity. A 422 problem points to the budget and carries a dimension-specific code. An explicit failover reserve must fit within ephemeral budget. |
-| Admission | A reservation requires an active node, matching architecture and the requested host role. It uses a cluster-wide assignment UUID, separate from a tenant-scoped workload ID. The expected ledger revision is compared before writing. |
+| Admission | A cluster-wide assignment can hold a reservation on one node at a time. Dropping a host role with live reservations is refused. A reservation requires an active node, matching architecture and the requested host role. It uses a cluster-wide assignment UUID, separate from a tenant-scoped workload ID. The expected ledger revision is compared before writing. |
 | Reserve | A permanent assignment may explicitly charge part of its request to the configured failover reserve. That charge consumes ephemeral capacity as well. The ledger accepts allocation intent and makes no failover decisions. |
 | Reduction | Lowering a budget or reporting lower physical capacity can put the ledger over commitment. Existing allocations remain. New reservations are refused until usage fits. |
 | Release | Removing an existing allocation advances the revision. Releasing an absent allocation at the current revision is a no-op. |
@@ -83,6 +90,30 @@ it is over-committed. They do not expose assignment IDs. Tests cover node
 identity, stale incarnations, one-time token use and replay, last-control and
 reservation guards, and the ledger's bounds across mixed updates.
 
+## Certificate authority custody
+
+Each control node has its own CA (D34). Its private key stays on that node.
+The replicated trust bundle is the set of public CA entries on active control
+nodes. Activation publishes the new control node’s CA in the same commit.
+An already active control node, such as the bootstrap node or a promoted host,
+can publish its initial CA with `PublishControlCa`. A CA key belongs to one
+control node. Removal or loss of the control role clears the node’s trust
+entry in the same commit as the node update. The certificate issuer remains on
+node identities as issuance history.
+
+Operators can read the entries in `Node.cluster.controlCa` on the existing
+node resources. Each entry contains a public X.509 CA certificate in base64
+DER and its SHA-256 fingerprint. The transport issues short-lived node
+certificates, verifies possession of the CA key before proposing publication,
+and distributes bundle updates before peers can accept a new control CA or
+reject a removed one. Once peers remove a trust entry, they reject certificates
+signed by that CA. The signing key was held only by the removed control node.
+
+Encrypted replication of a shared CA key was rejected because it copies the
+key and requires separately recoverable wrapping authority. Keeping a single
+CA on the bootstrap node was rejected because loss of that node could halt
+issuance before custody was transferred.
+
 ## Deferred decisions
 
 This slice stops at identity, roles, budgets and reservation accounting.
@@ -91,27 +122,16 @@ maintenance, mesh behavior, certificate signing and private material are
 outside this contract. Placement policy, quotas, queuing and preemption
 remain separate.
 
-| CA custody option | Joining through any control node | Loss and recovery by approval |
-| --- | --- | --- |
-| Replicate an encrypted CA key, with a wrapping key at each control node | Any authorized control node can issue if it can unwrap the key and commit activation. | A survivor can restore issuing after approved recovery. Unwrap authority must survive separately from the snapshot, and removal must address copies held by former controls. |
-| Generate per-control keys and cross-sign them | A trusted, cross-signed control can issue locally. | Losing one signer need not stop issuance. Recovery must define which signer chains survive and how an abandoned signer is revoked. |
-| Keep the CA key on the bootstrap node until the next control joins | Joining depends on reaching the bootstrap signer until custody is transferred or shared. | Losing that signer before transfer stops issuance. Approved recovery needs an independently backed-up key or a trust reset. |
-
-Recommend reviewing encrypted replication first if joining through any live
-control node is required. Settle wrapping-key custody, former-control
-revocation and recovery prerequisites before enabling issuance. This domain
-contract leaves the choice open.
-
 Inventory reports can show separate GPU and host memory figures. The hardware
 package must settle how shared physical memory is reported on unified-memory
 hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
-Before upgrading an existing deployment, settle how phase 0 report commands
-are migrated. Materialized node records can deserialize with bootstrap
-defaults for the new fields. New report commands require a node actor and
-incarnation, and old report log entries lack both. Recommend committing a
-snapshot and verifying a restart before enabling the new report format.
-Treat the 256-receipt quota for internal commands as a foundation limit.
-Placement needs a separately reviewed throughput and receipt-retention
-policy before it is enabled.
+Phase 0 command logs cannot be replayed. Phase 1 writes command version 2 and
+leaves the outcome envelope at version 1. The store uses schema marker 5 and
+Raft format 2, and rejects old stores at open. Phase 0 was unreleased. For
+development, use a fresh state directory.
+
+The scheduler needs a throughput and retention policy before using the
+internal receipt principal. The foundation quota of 256 receipts cannot
+support placement volume.

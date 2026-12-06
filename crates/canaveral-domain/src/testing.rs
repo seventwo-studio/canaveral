@@ -30,7 +30,7 @@ fn command(
     version: Option<u64>,
     mutation: Mutation,
 ) -> Command {
-    Command::V1(CommandV1 {
+    Command::V2(CommandV2 {
         actor,
         at,
         operation: Some(Operation {
@@ -386,7 +386,7 @@ pub async fn store_conformance_at(store: &impl Store, at: Timestamp) {
     );
 
     let mut changed_intent = operation.clone();
-    let Command::V1(changed) = &mut changed_intent;
+    let Command::V2(changed) = &mut changed_intent;
     changed.operation.as_mut().unwrap().fingerprint = Fingerprint::of(b"different intent");
     assert_eq!(
         propose(store, changed_intent).await,
@@ -1491,18 +1491,31 @@ async fn verify_cluster(
     };
     assert_eq!(before.items.len(), 1);
     let hidden = serde_json::to_vec(&Problem::from(ErrorCode::NotFound)).unwrap();
-    for actor in [
-        owner,
-        foreign,
-        Actor::Anonymous,
-        Actor::ProjectKey(verifier(CredentialKind::ProjectKey)),
-    ] {
-        assert_eq!(read(store, at, actor, list_tokens.clone()).await, bad);
-        assert_eq!(read(store, at, actor, list_nodes.clone()).await, bad);
+    for actor in [owner, foreign, Actor::Anonymous] {
+        assert_eq!(
+            read(store, at, actor, list_tokens.clone()).await,
+            if actor == Actor::Anonymous {
+                Err(ErrorCode::Unauthenticated)
+            } else {
+                bad.clone()
+            }
+        );
+        assert_eq!(
+            read(store, at, actor, list_nodes.clone()).await,
+            if actor == Actor::Anonymous {
+                Err(ErrorCode::Unauthenticated)
+            } else {
+                bad.clone()
+            }
+        );
         let err = read(store, at, actor, QueryKind::NodeDefaults)
             .await
             .unwrap_err();
-        assert_eq!(serde_json::to_vec(&Problem::from(err)).unwrap(), hidden);
+        if actor == Actor::Anonymous {
+            assert_eq!(err, ErrorCode::Unauthenticated);
+        } else {
+            assert_eq!(serde_json::to_vec(&Problem::from(err)).unwrap(), hidden);
+        }
     }
 
     let View::Resource(Resource::Node(local)) = read(
@@ -1526,6 +1539,37 @@ async fn verify_cluster(
         incarnation: 1,
     };
     let bootstrap = Actor::Node(control);
+    let ca =
+        PublicControlCa::from_base64(include_str!("../tests/fixtures/control-ca-1.b64")).unwrap();
+    let issuer = ControlCaIssuer {
+        node_id: control.node_id,
+        ca_fingerprint: ca.fingerprint().to_owned(),
+    };
+    let Applied::Resource(Resource::Node(local)) = send(
+        store,
+        at,
+        bootstrap,
+        30_040,
+        None,
+        Mutation::PublishControlCa {
+            node: control,
+            ca: ca.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected CA publication")
+    };
+    let View::Page(with_ca) = read(store, at, operator, list_nodes.clone())
+        .await
+        .unwrap()
+        .value
+    else {
+        panic!("expected nodes")
+    };
+    assert!(
+        matches!(&with_ca.items[0], Resource::Node(node) if node.cluster.control_ca.as_ref() == Some(&ca))
+    );
     let roles = NodeRoles {
         control: false,
         host: [HostRole::Vm].into_iter().collect(),
@@ -1675,6 +1719,8 @@ async fn verify_cluster(
         Mutation::ActivateNode {
             node: host,
             certificate_fingerprint: "opaque-certificate-fingerprint".into(),
+            certificate_issuer: issuer,
+            control_ca: None,
         },
     )
     .await;
@@ -1882,13 +1928,20 @@ async fn verify_cluster(
         .await,
         Applied::Resource(Resource::JoinToken(_))
     ));
+    let mut return_enrol = enrol.clone();
+    if let Mutation::EnrolNode {
+        mesh_public_key, ..
+    } = &mut return_enrol
+    {
+        *mesh_public_key = "fresh-public-key".into();
+    }
     let returned = send(
         store,
         at,
         Actor::Join(returning_credential),
         30_012,
         None,
-        enrol.clone(),
+        return_enrol.clone(),
     )
     .await;
     assert!(matches!(

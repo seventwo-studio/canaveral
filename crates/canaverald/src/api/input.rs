@@ -168,6 +168,7 @@ pub(super) async fn mutation(
     endpoint: Endpoint,
     method: &Method,
     ids: Ids,
+    node_incarnation: Option<u64>,
     request: Request,
 ) -> ApiResult<Mutation> {
     use Endpoint::*;
@@ -181,6 +182,7 @@ pub(super) async fn mutation(
         },
         (Node, &Method::PATCH) => Mutation::EditNode {
             node_id: required(ids.node_id)?,
+            incarnation: node_incarnation.ok_or(ErrorCode::Internal)?,
             name: name(body::<Name>(request).await?.name)?,
         },
         (Me, &Method::PATCH) => Mutation::EditMe {

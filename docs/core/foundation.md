@@ -276,7 +276,7 @@ Backend tests can enable the domain's `testing` feature and
 `await canaveral_domain::testing::store_conformance(&store)` with a fresh store.
 Use `store_conformance_at(&store, initial_time)` to choose the fixture clock.
 A real backend still needs restart, crash, durability and native acceptance
-tests. The version 1 command and outcome fixture in `tests/command_v1.json`
+tests. The version 2 command and version 1 outcome fixture in `tests/command_v2.json`
 guards the replicated wire format.
 
 ## Remaining phase 0 work

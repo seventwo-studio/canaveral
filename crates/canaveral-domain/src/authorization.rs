@@ -89,6 +89,7 @@ pub fn authorise(
     if matches!(action, ManageCluster | ReadNode | EditNode) {
         return match principal {
             Session { operator: true, .. } => Ok(()),
+            Anonymous | RevokedSession | Setup { .. } => Err(ErrorCode::Unauthenticated),
             _ => Err(ErrorCode::NotFound),
         };
     }

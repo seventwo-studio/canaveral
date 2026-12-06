@@ -212,7 +212,7 @@ pub struct MemoryStore {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct MemoryTransaction {
+pub(crate) struct MemoryTransaction {
     rows: BTreeMap<RecordKey, Record>,
     changes: VecDeque<ChangeRecord>,
     cursor: Cursor,
@@ -305,7 +305,7 @@ impl Store for MemoryStore {
 mod tests {
     use super::*;
     use crate::{
-        CommandV1, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
+        CommandV2, CredentialKind, HostPlatform, Maintenance, Mutation, NodeInventory, SetupGrant,
     };
     use std::task::{Context, Poll, Waker};
 
@@ -327,7 +327,7 @@ mod tests {
         };
         let kind = CredentialKind::Setup;
         let verifier = kind.verifier(&kind.generate().unwrap()).unwrap();
-        let command = Command::V1(CommandV1 {
+        let command = Command::V2(CommandV2 {
             actor: Actor::Internal,
             at: 2,
             operation: None,

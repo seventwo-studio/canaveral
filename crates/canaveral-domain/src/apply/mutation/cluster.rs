@@ -61,18 +61,53 @@ fn authenticate_join(
     reader: &impl Reader,
     identity: Identity,
     at: Timestamp,
-) -> Decision<JoinToken> {
+    node_id: Uuid,
+    mesh_public_key: &str,
+) -> Decision<(JoinToken, Option<Node>)> {
     let Identity::Join(verifier) = identity else {
         return Err(ErrorCode::InvalidCredentials.into());
     };
-    let Some(Record::Grant(object)) = reader.get(&RecordKey::JoinVerifier(verifier))? else {
-        return Err(ErrorCode::InvalidCredentials.into());
+    let grant = reader.get(&RecordKey::JoinVerifier(verifier))?;
+    let token_id = match grant {
+        Some(Record::Grant(object)) => Some(object.id),
+        _ => None,
     };
-    let token = read_token(reader, object.id)?;
-    if token.state == JoinTokenState::Revoked || at >= token.expires_at {
-        return Err(ErrorCode::InvalidCredentials.into());
-    }
-    Ok(token)
+    // These are exact-key lookups, including when the verifier has no index row.
+    // A real nil-ID token still requires its own authenticated verifier.
+    let lookup_id = token_id.unwrap_or(Uuid::nil());
+    let token = reader.get(&RecordKey::Subject(Subject::Object(token_object(
+        lookup_id,
+    ))))?;
+
+    let bound = reader.get(&RecordKey::JoinBinding(lookup_id))?;
+    let target = object_resource(reader, node_object(node_id))?;
+
+    let decision = match (token_id, token, bound) {
+        (Some(_), Some(Record::Resource(Resource::JoinToken(token))), bound)
+            if at < token.expires_at =>
+        {
+            match (token.state, bound) {
+                (JoinTokenState::Available, None)
+                    if (target.is_none()
+                        || matches!(&target, Some(Resource::Node(value)) if value.cluster.state == NodeState::Removed)) =>
+                {
+                    Some((token, None))
+                }
+                (JoinTokenState::Used, Some(Record::JoinBinding(node)))
+                    if node.id == node_id
+                        && node.cluster.identity.mesh_public_key == mesh_public_key
+                        && matches!(&target, Some(Resource::Node(current))
+                                if current.cluster.state == NodeState::Joining
+                                    && current.cluster.incarnation == node.cluster.incarnation) =>
+                {
+                    Some((token, Some(node)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    decision.ok_or(ErrorCode::InvalidCredentials.into())
 }
 
 fn guard_node(
@@ -80,7 +115,7 @@ fn guard_node(
     identity: Identity,
     expected: NodeActor,
     control: bool,
-) -> Decision<()> {
+) -> Decision<Node> {
     let Identity::Node(actor) = identity else {
         return Err(ErrorCode::Unauthenticated.into());
     };
@@ -91,38 +126,81 @@ fn guard_node(
     if source.cluster.state != NodeState::Active || (control && !source.cluster.roles.control) {
         return Err(ErrorCode::Forbidden.into());
     }
-    current_node(reader, expected)?;
-    Ok(())
+    if actor != expected {
+        current_node(reader, expected)?;
+    }
+    Ok(source)
 }
 
 pub(in crate::apply) fn cluster_guard(
     reader: &impl Reader,
     identity: Identity,
-    command: &CommandV1,
+    command: &CommandV2,
 ) -> Decision<Option<Outcome>> {
     match &command.mutation {
         Mutation::ReportInventory {
             node_id,
             incarnation,
             ..
-        } => guard_node(
-            reader,
-            identity,
-            NodeActor {
-                node_id: *node_id,
-                incarnation: *incarnation,
-            },
-            false,
-        )?,
-        Mutation::ActivateNode { node, .. } => guard_node(reader, identity, *node, true)?,
+        } => {
+            guard_node(
+                reader,
+                identity,
+                NodeActor {
+                    node_id: *node_id,
+                    incarnation: *incarnation,
+                },
+                false,
+            )?;
+        }
+        Mutation::ActivateNode {
+            node,
+            certificate_issuer,
+            ..
+        } => {
+            let source = guard_node(reader, identity, *node, true)?;
+            if source.id != certificate_issuer.node_id
+                || !source
+                    .cluster
+                    .control_ca
+                    .as_ref()
+                    .is_some_and(|ca| ca.fingerprint() == certificate_issuer.ca_fingerprint)
+            {
+                return Err(ErrorCode::UntrustedCertificateIssuer.into());
+            }
+        }
+        Mutation::PublishControlCa { node, .. } => {
+            if !guard_node(reader, identity, *node, false)?
+                .cluster
+                .roles
+                .control
+            {
+                return Err(ErrorCode::Forbidden.into());
+            }
+        }
         Mutation::RotateNodeIdentity { node, .. } if matches!(identity, Identity::Node(_)) => {
-            guard_node(reader, identity, *node, false)?
+            guard_node(reader, identity, *node, false)?;
         }
         Mutation::Reserve { node, .. } | Mutation::Release { node, .. } => {
             if !matches!(identity, Identity::Internal) {
                 return Err(ErrorCode::Unauthenticated.into());
             }
             current_node(reader, *node)?;
+        }
+        Mutation::EditNode {
+            node_id,
+            incarnation,
+            ..
+        } => {
+            if matches!(identity, Identity::Person { operator: true, .. }) {
+                current_node(
+                    reader,
+                    NodeActor {
+                        node_id: *node_id,
+                        incarnation: *incarnation,
+                    },
+                )?;
+            }
         }
         Mutation::ConfigureNode { node, .. }
         | Mutation::RemoveNode { node, .. }
@@ -136,27 +214,43 @@ pub(in crate::apply) fn cluster_guard(
             mesh_public_key,
             ..
         } => {
-            let token = authenticate_join(reader, identity, command.at)?;
-            if command.operation.is_none() {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
-            if token.state == JoinTokenState::Used {
-                let Some(Record::JoinBinding(bound)) =
-                    reader.get(&RecordKey::JoinBinding(token.id))?
-                else {
-                    return Err(StoreError::Corrupt.into());
-                };
-                if bound.id != *node_id
-                    || bound.cluster.identity.mesh_public_key != *mesh_public_key
-                {
-                    return Err(ErrorCode::InvalidCredentials.into());
-                }
-                return Ok(Some(Applied::Resource(Resource::Node(bound)).into()));
-            }
+            let (_, bound) =
+                authenticate_join(reader, identity, command.at, *node_id, mesh_public_key)?;
+            return Ok(bound.map(|node| Applied::Resource(Resource::Node(node)).into()));
         }
         _ => {}
     }
     Ok(None)
+}
+
+fn unique_identity(
+    reader: &impl Reader,
+    id: Uuid,
+    key: Option<&str>,
+    fingerprint: Option<&str>,
+) -> Decision<()> {
+    if any_object(reader, Collection::Nodes, |object, resource| {
+        Ok(object.id != id
+            && matches!(resource, Resource::Node(node)
+            if node.cluster.state != NodeState::Removed
+                && (key == Some(node.cluster.identity.mesh_public_key.as_str())
+                    || fingerprint.is_some_and(|candidate|
+                        node.cluster.identity.certificate_fingerprint.as_deref() == Some(candidate)))))
+    })? {
+        return Err(ErrorCode::NodeIdentityInUse.into());
+    }
+    Ok(())
+}
+
+fn unique_ca(reader: &impl Reader, id: Uuid, ca: &PublicControlCa) -> Decision<()> {
+    if any_object(reader, Collection::Nodes, |object, resource| {
+        Ok(object.id != id
+            && matches!(resource, Resource::Node(other)
+            if other.cluster.control_ca.as_ref().is_some_and(|other| other.shares_key_with(ca))))
+    })? {
+        return Err(ErrorCode::NodeIdentityInUse.into());
+    }
+    Ok(())
 }
 
 fn validate_public(value: &str) -> Decision<()> {
@@ -212,7 +306,7 @@ fn wire_budget_limit() -> Resources {
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
-    command: &CommandV1,
+    command: &CommandV2,
     mutation: &Mutation,
 ) -> Decision<Plan> {
     let at = command.at;
@@ -261,6 +355,14 @@ pub(super) fn prepare(
             if let Some(roles) = roles {
                 if !roles.control {
                     protect_control(reader, &value)?;
+                    value.cluster.control_ca = None;
+                }
+                if node_ledger(reader, node.node_id)?
+                    .reservations
+                    .values()
+                    .any(|request| !roles.host.contains(&request.role))
+                {
+                    return Err(ErrorCode::RoleHasReservations.into());
                 }
                 value.cluster.roles = roles.clone();
             }
@@ -354,10 +456,12 @@ pub(super) fn prepare(
             mesh_public_key,
             endpoints,
         } => {
-            let mut token = authenticate_join(reader, identity, at)?;
+            let (mut token, _) =
+                authenticate_join(reader, identity, at, *node_id, mesh_public_key)?;
             name(node_name)?;
             validate_public(mesh_public_key)?;
             validate_endpoints(endpoints)?;
+            unique_identity(reader, *node_id, Some(mesh_public_key), None)?;
             let prior = match object_resource(reader, node_object(*node_id))? {
                 Some(Resource::Node(node)) => Some(node),
                 None => None,
@@ -373,12 +477,10 @@ pub(super) fn prepare(
                     return Err(ErrorCode::StaleIncarnation.into());
                 }
                 if old.cluster.state != NodeState::Removed
-                    && (*previous_incarnation != Some(old.cluster.incarnation)
-                        || old.cluster.identity.mesh_public_key != *mesh_public_key)
+                    || old.cluster.identity.mesh_public_key == *mesh_public_key
                 {
                     return Err(ErrorCode::InvalidCredentials.into());
                 }
-                protect_control(reader, &old)?;
                 if !ledger.reservations.is_empty() {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
@@ -415,10 +517,12 @@ pub(super) fn prepare(
                     budgets: defaults.budgets,
                     identity: PublicNodeIdentity {
                         certificate_fingerprint: None,
+                        certificate_issuer: None,
                         mesh_public_key: mesh_public_key.clone(),
                         endpoints: endpoints.clone(),
                         revision,
                     },
+                    control_ca: None,
                     joined_at: at,
                     updated_at: at,
                     ledger_revision: ledger.revision,
@@ -445,12 +549,23 @@ pub(super) fn prepare(
         Mutation::ActivateNode {
             node,
             certificate_fingerprint,
+            certificate_issuer,
+            control_ca,
         } => {
             let mut value = current_node(reader, *node)?;
             if value.cluster.state != NodeState::Joining {
                 return Err(ErrorCode::NodeNotActive.into());
             }
             validate_public(certificate_fingerprint)?;
+            if value.cluster.roles.control != control_ca.is_some() {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            if let Some(ca) = control_ca {
+                unique_ca(reader, node.node_id, ca)?;
+            }
+            unique_identity(reader, node.node_id, None, Some(certificate_fingerprint))?;
+            value.cluster.identity.certificate_issuer = Some(certificate_issuer.clone());
+            value.cluster.control_ca.clone_from(control_ca);
             value.cluster.state = NodeState::Active;
             value.cluster.identity.certificate_fingerprint = Some(certificate_fingerprint.clone());
             value.cluster.identity.revision = value
@@ -459,6 +574,19 @@ pub(super) fn prepare(
                 .revision
                 .checked_add(1)
                 .ok_or(StoreError::Corrupt)?;
+            write_node(value, at)
+        }
+        Mutation::PublishControlCa { node, ca } => {
+            let mut value = current_node(reader, *node)?;
+            match &value.cluster.control_ca {
+                Some(current) if current == ca => {
+                    return Ok(Plan::new(Applied::Resource(Resource::Node(value))))
+                }
+                Some(_) => return Err(ErrorCode::CertificateChangeForbidden.into()),
+                None => {}
+            }
+            unique_ca(reader, node.node_id, ca)?;
+            value.cluster.control_ca = Some(ca.clone());
             write_node(value, at)
         }
         Mutation::RemoveNode { node, force } => {
@@ -472,6 +600,7 @@ pub(super) fn prepare(
                 return Err(ErrorCode::NodeHasReservations.into());
             }
             value.cluster.state = NodeState::Removed;
+            value.cluster.control_ca = None;
             let mut plan = write_node(value, at)?;
             plan.outcome = Applied::Empty;
             Ok(plan)
@@ -485,9 +614,17 @@ pub(super) fn prepare(
             if value.cluster.state != NodeState::Active {
                 return Err(ErrorCode::NodeNotActive.into());
             }
-            if let Some(fingerprint) = &replacement.certificate_fingerprint {
-                validate_public(fingerprint)?;
+            if replacement.certificate_fingerprint != value.cluster.identity.certificate_fingerprint
+                || replacement.certificate_issuer != value.cluster.identity.certificate_issuer
+            {
+                return Err(ErrorCode::CertificateChangeForbidden.into());
             }
+            unique_identity(
+                reader,
+                node.node_id,
+                Some(&replacement.mesh_public_key),
+                None,
+            )?;
             validate_public(&replacement.mesh_public_key)?;
             validate_endpoints(&replacement.endpoints)?;
             let revision = value
@@ -509,8 +646,18 @@ pub(super) fn prepare(
         } => {
             let value = current_node(reader, *node)?;
             let mut ledger = node_ledger(reader, node.node_id)?;
+            let key = RecordKey::AssignmentNode(request.workload_id);
+            match reader.get(&key)? {
+                Some(Record::AssignmentNode(owner)) if owner != node.node_id => {
+                    return Err(ErrorCode::AssignmentAlreadyReserved.into())
+                }
+                Some(Record::AssignmentNode(_)) | None => {}
+                _ => return Err(StoreError::Corrupt.into()),
+            }
             ledger.reserve(&value, *expected_revision, request.clone())?;
-            write_ledger(value, ledger, at)
+            let mut plan = write_ledger(value, ledger, at)?;
+            plan.put(key, Record::AssignmentNode(node.node_id));
+            Ok(plan)
         }
         Mutation::Release {
             node,
@@ -523,7 +670,13 @@ pub(super) fn prepare(
             if ledger.revision == *expected_revision {
                 return Ok(Plan::new(Applied::Empty));
             }
-            write_ledger(value, ledger, at)
+            let key = RecordKey::AssignmentNode(*workload_id);
+            if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {
+                return Err(StoreError::Corrupt.into());
+            }
+            let mut plan = write_ledger(value, ledger, at)?;
+            plan.put(key, Record::Pruned);
+            Ok(plan)
         }
         _ => Err(StoreError::Corrupt.into()),
     }

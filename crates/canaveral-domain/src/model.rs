@@ -1,6 +1,6 @@
 use crate::{
-    Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults, NodeRoles,
-    PasswordHash, PublicNodeIdentity, ReservationRequest, Verifier,
+    ControlCaIssuer, Fingerprint, JoinToken, NodeActor, NodeBudgets, NodeCluster, NodeDefaults,
+    NodeRoles, PasswordHash, PublicControlCa, PublicNodeIdentity, ReservationRequest, Verifier,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -313,7 +313,7 @@ impl Resource {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "verifier", rename_all = "snake_case")]
+#[serde(from = "ActorWire", into = "ActorWire")]
 pub enum Actor {
     Anonymous,
     Session(Verifier),
@@ -322,6 +322,62 @@ pub enum Actor {
     Join(Verifier),
     Node(NodeActor),
     Internal,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum ActorWire {
+    Anonymous,
+    Session { verifier: Verifier },
+    ProjectKey { verifier: Verifier },
+    Setup { verifier: Verifier },
+    Join { verifier: Verifier },
+    Node { node_id: Uuid, incarnation: u64 },
+    Internal,
+}
+
+impl From<Actor> for ActorWire {
+    fn from(actor: Actor) -> Self {
+        match actor {
+            Actor::Anonymous => Self::Anonymous,
+            Actor::Session(verifier) => Self::Session { verifier },
+            Actor::ProjectKey(verifier) => Self::ProjectKey { verifier },
+            Actor::Setup(verifier) => Self::Setup { verifier },
+            Actor::Join(verifier) => Self::Join { verifier },
+            Actor::Node(NodeActor {
+                node_id,
+                incarnation,
+            }) => Self::Node {
+                node_id,
+                incarnation,
+            },
+            Actor::Internal => Self::Internal,
+        }
+    }
+}
+
+impl From<ActorWire> for Actor {
+    fn from(wire: ActorWire) -> Self {
+        match wire {
+            ActorWire::Anonymous => Self::Anonymous,
+            ActorWire::Session { verifier } => Self::Session(verifier),
+            ActorWire::ProjectKey { verifier } => Self::ProjectKey(verifier),
+            ActorWire::Setup { verifier } => Self::Setup(verifier),
+            ActorWire::Join { verifier } => Self::Join(verifier),
+            ActorWire::Node {
+                node_id,
+                incarnation,
+            } => Self::Node(NodeActor {
+                node_id,
+                incarnation,
+            }),
+            ActorWire::Internal => Self::Internal,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -386,6 +442,12 @@ pub enum Mutation {
     ActivateNode {
         node: NodeActor,
         certificate_fingerprint: String,
+        certificate_issuer: ControlCaIssuer,
+        control_ca: Option<PublicControlCa>,
+    },
+    PublishControlCa {
+        node: NodeActor,
+        ca: PublicControlCa,
     },
     RemoveNode {
         node: NodeActor,
@@ -410,6 +472,7 @@ pub enum Mutation {
     },
     EditNode {
         node_id: Uuid,
+        incarnation: u64,
         name: String,
     },
     CreateOrganisation {
@@ -500,7 +563,7 @@ pub struct Operation {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CommandV1 {
+pub struct CommandV2 {
     pub actor: Actor,
     pub at: Timestamp,
     pub operation: Option<Operation>,
@@ -511,8 +574,8 @@ pub struct CommandV1 {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "version", content = "command")]
 pub enum Command {
-    #[serde(rename = "1")]
-    V1(CommandV1),
+    #[serde(rename = "2")]
+    V2(CommandV2),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -566,6 +629,11 @@ errors! {
     PreconditionRequired => ("precondition_required", 428, "If-Match required"),
     ReceiptQuotaExceeded => ("receipt_quota_exceeded", 429, "Operation receipt quota reached"),
     RateLimited => ("rate_limited", 429, "Too many requests"),
+    CertificateChangeForbidden => ("certificate_change_forbidden", 403, "Certificate changes require a control node"),
+    UntrustedCertificateIssuer => ("untrusted_certificate_issuer", 409, "Issuing control node CA is not in the trust bundle"),
+    NodeIdentityInUse => ("node_identity_in_use", 409, "Public identity already used by another node"),
+    RoleHasReservations => ("role_has_reservations", 409, "Host role still has reservations"),
+    AssignmentAlreadyReserved => ("assignment_already_reserved", 409, "Assignment is reserved on another node"),
     StaleIncarnation => ("stale_incarnation", 409, "Node incarnation changed"),
     LastControlNode => ("last_control_node", 409, "At least one control node is required"),
     NodeHasReservations => ("node_has_reservations", 409, "Node still has reservations"),

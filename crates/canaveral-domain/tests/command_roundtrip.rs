@@ -102,6 +102,7 @@ fn samples() -> Golden {
             Actor::Session(verifier),
             Mutation::EditNode {
                 node_id: id,
+                incarnation: 1,
                 name: name.clone(),
             },
         ),
@@ -235,8 +236,14 @@ fn samples() -> Golden {
         host: [HostRole::Vm].into_iter().collect(),
     };
     let budgets = NodeBudgets::default();
+    let ca = PublicControlCa::from_base64(include_str!("fixtures/control-ca-1.b64")).unwrap();
+    let issuer = ControlCaIssuer {
+        node_id: id,
+        ca_fingerprint: ca.fingerprint().to_owned(),
+    };
     let public = PublicNodeIdentity {
         certificate_fingerprint: Some("fingerprint".into()),
+        certificate_issuer: Some(issuer.clone()),
         mesh_public_key: "public".into(),
         endpoints: vec!["endpoint".into()],
         revision: 1,
@@ -285,6 +292,15 @@ fn samples() -> Golden {
             Mutation::ActivateNode {
                 node,
                 certificate_fingerprint: "fingerprint".into(),
+                certificate_issuer: issuer.clone(),
+                control_ca: Some(ca.clone()),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::PublishControlCa {
+                node,
+                ca: ca.clone(),
             },
         ),
         (
@@ -329,7 +345,7 @@ fn samples() -> Golden {
         .into_iter()
         .chain(cluster_mutations)
         .map(|(actor, mutation)| {
-            Command::V1(CommandV1 {
+            Command::V2(CommandV2 {
                 actor,
                 at,
                 operation: Some(Operation {
@@ -365,7 +381,15 @@ fn samples() -> Golden {
             version,
         }),
         Resource::Node(Node {
-            cluster: Box::default(),
+            cluster: Box::new(NodeCluster {
+                control_ca: Some(ca),
+                identity: PublicNodeIdentity {
+                    certificate_fingerprint: Some("fingerprint".into()),
+                    certificate_issuer: Some(issuer),
+                    ..PublicNodeIdentity::default()
+                },
+                ..NodeCluster::default()
+            }),
             id,
             name: name.clone(),
             created_at: at,
@@ -475,15 +499,15 @@ fn command_roundtrip() {
     );
     if std::env::var_os("CANAVERAL_UPDATE_GOLDEN").is_some() {
         std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/command_v1.json"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/command_v2.json"),
             &encoded,
         )
         .unwrap();
         return;
     }
-    let golden = include_str!("command_v1.json");
+    let golden = include_str!("command_v2.json");
     assert_eq!(encoded, golden);
     assert_eq!(serde_json::from_str::<Golden>(golden).unwrap(), fixture);
-    assert!(serde_json::from_str::<Command>(r#"{"version":"2","command":{}}"#).is_err());
+    assert!(serde_json::from_str::<Command>(r#"{"version":"1","command":{}}"#).is_err());
     assert!(serde_json::from_str::<Outcome>(r#"{"version":"2","outcome":{}}"#).is_err());
 }
