@@ -189,8 +189,8 @@ fn kvm_available() -> bool {
     OpenOptions::new().read(true).write(true).open(KVM).is_ok()
 }
 
-fn retryable_lock(root: &Path, id: Uuid) -> Result<File> {
-    disk::lock(root, id, BootInstant::after(LOCK_TIMEOUT))
+fn retryable_lock(root: &Path, id: Uuid, deadline: BootInstant) -> Result<File> {
+    disk::lock(root, id, deadline)
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable))
 }
 
@@ -363,10 +363,18 @@ impl QemuDriver {
     }
 
     fn lock_owned(&self, handle: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
+        self.lock_owned_until(handle, BootInstant::after(LOCK_TIMEOUT))
+    }
+
+    fn lock_owned_until(
+        &self,
+        handle: &InstanceHandle,
+        deadline: BootInstant,
+    ) -> Result<(File, PathBuf, Record)> {
         if handle.installation != self.config.installation {
             return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
         }
-        let lock = retryable_lock(&self.config.root, handle.id)?;
+        let lock = retryable_lock(&self.config.root, handle.id, deadline)?;
         let dir = self.instance_directory(handle.id);
         let record = self
             .record(&dir)?
@@ -425,8 +433,8 @@ impl QemuDriver {
         supervised: bool,
         base: File,
         base_stamp: disk::BaseStamp,
+        deadline: BootInstant,
     ) -> Result<()> {
-        let deadline = BootInstant::after(START_TIMEOUT);
         let generation = Uuid::new_v4();
         #[cfg(feature = "testing")]
         let cut = self.cut.lock().unwrap().take();
@@ -499,7 +507,15 @@ impl QemuDriver {
         let mut deadline = BootInstant::after(START_TIMEOUT);
         let mut launched = false;
         while !deadline.expired() {
-            let (lock, dir, record) = self.lock_owned(handle)?;
+            // The watchdog holds the instance lock while it commits process
+            // identity. Our launch can wait for that handoff within its own
+            // deadline, even when it outlasts the normal lock budget.
+            let lock_deadline = if launched {
+                deadline
+            } else {
+                BootInstant::after(LOCK_TIMEOUT).min(deadline)
+            };
+            let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline)?;
             if self.retiring_identity(handle.id)? {
                 return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
             }
@@ -634,7 +650,7 @@ impl QemuDriver {
                     })?;
                 }
                 deadline = BootInstant::after(START_TIMEOUT);
-                self.launch(&dir, paused, base, stamp)?;
+                self.launch(&dir, paused, base, stamp, deadline)?;
                 launched = true;
                 continue;
             }
@@ -1025,7 +1041,7 @@ impl Driver for QemuDriver {
             return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));
         }
         let dir = self.instance_directory(id);
-        let _lock = retryable_lock(&self.config.root, id)?;
+        let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
         if let Some(record) = self.record(&dir)? {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
@@ -1067,7 +1083,7 @@ impl Driver for QemuDriver {
         self.verify_firecracker_engine()?;
         let (base, stamp) = disk::open_base(&spec.disk.base, &spec.disk.sha256, None, &dir)
             .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
-        let _lock = retryable_lock(&self.config.root, id)?;
+        let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
         if let Some(record) = self.record(&dir)? {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
@@ -1119,7 +1135,7 @@ impl Driver for QemuDriver {
             else {
                 continue;
             };
-            let _lock = retryable_lock(&self.config.root, id)?;
+            let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
             if let Some(record) = self.record(&entry.path())? {
                 if record.handle.installation == self.config.installation
                     && record.handle.id == id
@@ -1254,7 +1270,11 @@ impl Driver for QemuDriver {
                 if self.firecracker.is_some()
                     && handle.installation == self.config.installation =>
             {
-                let _lock = retryable_lock(&self.config.root, handle.id)?;
+                let _lock = retryable_lock(
+                    &self.config.root,
+                    handle.id,
+                    BootInstant::after(LOCK_TIMEOUT),
+                )?;
                 if self.record(&self.instance_directory(handle.id))?.is_none() {
                     return self.clear_firecracker_reap(handle.id, Some(handle));
                 }

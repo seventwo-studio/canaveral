@@ -1193,6 +1193,11 @@ coverage:
       - job: core/host-supervisor
         tests: [supervision::file_recovery_fences_on_every_load_failure]
   - capabilities:
+      - feature:vm-linux-startup-lock-handoff-after-expired-intent
+    checks:
+      - job: core/vm-linux
+        tests: [linux_driver::expired intent waits for watchdog handoff]
+  - capabilities:
       - feature:supervisor-authority-receipt-crash-recovery
       - feature:supervisor-legacy-empty-receipt-refusal
     checks:
