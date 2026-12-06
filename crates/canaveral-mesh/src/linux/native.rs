@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 use super::gate::KernelGate;
-use super::{netlink, program, wire};
+use super::{context, netlink, program, wire};
 use crate::{
     Adapter, AppliedRevision, ContinuousClock, Enforcement, Gate, InterfaceConfig, NodeId, Pair,
     Path, PeerIdentity, PeerStats, PublicKey, RelayDatagram, Scope, Tick, MAX_REGISTRATIONS,
@@ -22,12 +22,15 @@ pub struct LinuxClock {
 
 impl LinuxClock {
     pub fn open() -> io::Result<Self> {
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let boot = context(
+            fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+            "read Linux boot ID from /proc/sys/kernel/random/boot_id",
+        )?;
         let boot = boot
             .trim()
             .parse()
             .map_err(|_| invalid("invalid Linux boot ID"))?;
-        boot_time()?;
+        context(boot_time(), "read CLOCK_BOOTTIME")?;
         Ok(Self { boot })
     }
 }
@@ -123,14 +126,27 @@ impl LinuxAdapter {
                 return Err(invalid("invalid Linux mesh interface name"));
             }
         }
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(config.runtime.join(config.owner_directory()))?;
-        lock.try_lock().map_err(io::Error::from)?;
+        let lock_path = config.runtime.join(config.owner_directory());
+        let lock = context(
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path),
+            format_args!("open Linux mesh lock {}", lock_path.display()),
+        )?;
+        context(
+            lock.try_lock().map_err(io::Error::from),
+            format_args!("acquire Linux mesh lock {}", lock_path.display()),
+        )?;
         let owner = config.ownership_marker();
+        let wireguard = context(
+            netlink::link(&config.wireguard),
+            format_args!("look up WireGuard interface {}", config.wireguard),
+        )?
+        .map(|link| check_owner(link, &owner, "wireguard").map(|owned| owned.index))
+        .transpose()?;
         let inside = owned_link(&config.inside, &owner, "veth")?;
         let outside = owned_link(&config.outside, &owner, "veth")?;
         if inside.index == outside.index
@@ -144,8 +160,15 @@ impl LinuxAdapter {
             ));
         }
         let underlay = owned_link(&config.underlay, &owner, "bridge")?;
-        let outside_bridge = check_bridge(&inside, &outside, &underlay)?;
-        let mut gate = KernelGate::open(&config.bpffs.join(config.owner_directory()))?;
+        let outside_bridge = context(
+            check_bridge(&inside, &outside, &underlay),
+            format_args!("inspect Linux mesh bridge topology for {}", config.underlay),
+        )?;
+        let pin_dir = config.bpffs.join(config.owner_directory());
+        let mut gate = context(
+            KernelGate::open(&pin_dir),
+            format_args!("open mesh gate bpffs directory {}", pin_dir.display()),
+        )?;
         gate.protect(
             "from-inside",
             inside.index,
@@ -175,26 +198,13 @@ impl LinuxAdapter {
             program::Mode::Release,
         )?;
         gate.deny_host_ingress(outside_bridge)?;
-        gate.close()?;
-
-        let existing = netlink::link(&config.wireguard)?;
-        let wireguard = match existing {
-            Some(link) => {
-                let index = check_owner(link, &owner, "wireguard")?.index;
-                protect_overlay(&mut gate, index)?;
-                Some(index)
-            }
-            None => {
-                gate.stamp(None)?;
-                None
-            }
-        };
-        let family = netlink::generic()?
-            .request(wire::GENL_CONTROL, 0, &wire::family_request())?
-            .first()
-            .map(|message| wire::family(message))
-            .transpose()?
-            .ok_or_else(wire::malformed)?;
+        context(gate.close(), "close mesh TCX admission")?;
+        if let Some(index) = wireguard {
+            protect_overlay(&mut gate, index)?;
+        } else {
+            context(gate.stamp(None), "reset mesh TCX revision stamp")?;
+        }
+        let family = wireguard_family()?;
         let clock = LinuxClock::open()?;
         Ok(Self {
             config,
@@ -638,9 +648,32 @@ fn protect_overlay(gate: &mut KernelGate, index: u32) -> io::Result<()> {
 
 fn owned_link(name: &str, owner: &str, kind: &str) -> io::Result<wire::Link> {
     check_owner(
-        netlink::link(name)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?,
+        context(
+            netlink::link(name),
+            format_args!("look up mesh {kind} interface {name}"),
+        )?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing mesh {kind} interface {name}"),
+            )
+        })?,
         owner,
         kind,
+    )
+}
+
+fn wireguard_family() -> io::Result<u16> {
+    context(
+        (|| {
+            netlink::generic()?
+                .request(wire::GENL_CONTROL, 0, &wire::family_request())?
+                .first()
+                .map(|message| wire::family(message))
+                .transpose()?
+                .ok_or_else(wire::malformed)
+        })(),
+        "resolve kernel WireGuard generic-netlink family",
     )
 }
 

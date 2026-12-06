@@ -10,13 +10,21 @@ if [[ $EUID != 0 ]]; then
   exec sudo -n bash "$0" "$1"
 fi
 fixture=$1
-for tool in ip wg tc tcpdump ping mountpoint modprobe timeout awk xxd; do
+for tool in ip wg tc tcpdump ping mount umount stat modprobe timeout awk xxd; do
   command -v "$tool" >/dev/null || { echo "mesh wire test requires $tool" >&2; exit 1; }
 done
-modprobe wireguard 2>/dev/null || true
-modprobe sch_netem 2>/dev/null || true
+echo "PREFLIGHT kernel $(uname -srvm)"
+echo "PREFLIGHT host capabilities (effective mask; BPF=39, NET_ADMIN=12, SYS_ADMIN=21)"
+awk '/^(Uid|CapEff|CapBnd|Seccomp):/' /proc/self/status
+for module in wireguard sch_netem; do
+  if modprobe "$module"; then
+    echo "PREFLIGHT modprobe $module OK"
+  else
+    echo "PREFLIGHT modprobe $module failed; checking the live facility for built-in support"
+  fi
+done
 scratch=$(mktemp -d)
-pins="/sys/fs/bpf/canaveral-test-$$"
+pins="$scratch/bpffs"
 a="cnv-mesh-a-$$"
 b="cnv-mesh-b-$$"
 pida='' pidb='' capture='' mounted=''
@@ -25,31 +33,56 @@ cleanup() {
   trap - EXIT
   if [[ $result != 0 ]]; then
     echo "Mesh wire test failed. Fixture and capture logs:" >&2
-    cat "$scratch"/*.log >&2 || true
+    for log in "$scratch"/*.log; do
+      if [[ -f $log ]]; then cat "$log" >&2 || true; fi
+    done
   fi
   for pid in "$pida" "$pidb" "$capture"; do
     if [[ -n $pid ]]; then kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   done
   ip netns del "$a" 2>/dev/null || true
   ip netns del "$b" 2>/dev/null || true
-  rm -rf "$pins" "$scratch"
-  if [[ -n $mounted ]]; then umount /sys/fs/bpf; fi
+  if [[ -n $mounted ]]; then
+    if ! umount "$pins"; then
+      echo "Could not unmount fixture bpffs at $pins" >&2
+      exit 1
+    fi
+  fi
+  rm -rf "$scratch"
   exit "$result"
 }
 trap cleanup EXIT
-if ! mountpoint -q /sys/fs/bpf; then
-  mount -t bpf bpf /sys/fs/bpf || { echo "mesh wire test requires writable bpffs" >&2; exit 1; }
-  mounted=1
-fi
+# ip netns exec remounts /sys in the child mount namespace. A mount under
+# this scratch directory remains visible there and is shared across restarts.
 mkdir -m 700 "$pins"
-ip netns add "$a"
-ip netns add "$b"
-# Prove kernel WireGuard availability before using the native adapter.
-if ! ip -n "$a" link add wg-probe type wireguard; then
-  echo "mesh wire test requires kernel WireGuard (CONFIG_WIREGUARD)" >&2
-  exit 1
+mount -t bpf -o mode=0700 bpf "$pins" || { echo "PREFLIGHT missing writable bpffs or CAP_SYS_ADMIN at $pins" >&2; exit 1; }
+mounted=1
+preflight_failed=0
+for ns in "$a" "$b"; do
+  ip netns add "$ns" || { echo "PREFLIGHT cannot create network namespace $ns" >&2; exit 1; }
+  echo "PREFLIGHT $ns capabilities (effective mask; BPF=39, NET_ADMIN=12, SYS_ADMIN=21)"
+  ip netns exec "$ns" awk '/^(Uid|CapEff|CapBnd|Seccomp):/' /proc/self/status
+  # 0xcafe4a11 is BPF_FS_MAGIC; %T's spelling depends on coreutils.
+  if fs=$(ip netns exec "$ns" stat -f -c '%t' "$pins") && [[ $fs == cafe4a11 ]]; then
+    echo "PREFLIGHT $ns bpffs visible at $pins"
+  else
+    echo "PREFLIGHT $ns missing bpffs at $pins (filesystem: ${fs:-unavailable})" >&2
+    preflight_failed=1
+  fi
+done
+if ip -n "$a" link add wg-probe type wireguard; then
+  echo "PREFLIGHT kernel WireGuard link creation OK"
+  if ip netns exec "$a" wg show wg-probe listen-port; then
+    echo "PREFLIGHT WireGuard generic-netlink device read OK"
+  else
+    echo "PREFLIGHT WireGuard generic-netlink device read failed" >&2
+    preflight_failed=1
+  fi
+  ip -n "$a" link del wg-probe
+else
+  echo "PREFLIGHT kernel WireGuard link creation failed (CONFIG_WIREGUARD or CAP_NET_ADMIN)" >&2
+  preflight_failed=1
 fi
-ip -n "$a" link del wg-probe
 installation=00000000-0000-0000-0000-000000000011
 for node in 1 2; do
   ns=$a
@@ -66,6 +99,22 @@ for node in 1 2; do
   ip -n "$ns" addr add "198.18.123.$node/24" dev mesh-lan
   for device in lo mesh-lan mesh-wan g-in g-out; do ip -n "$ns" link set "$device" up; done
 done
+
+if ip netns exec "$a" tc qdisc add dev g-in root netem delay 1ms; then
+  ip netns exec "$a" tc qdisc del dev g-in root
+  echo "PREFLIGHT netem qdisc add and delete OK"
+else
+  echo "PREFLIGHT netem qdisc unavailable (CONFIG_NET_SCH_NETEM or CAP_NET_ADMIN)" >&2
+  preflight_failed=1
+fi
+if ! ip netns exec "$a" env "MESH_FIXTURE_PINS=$pins" \
+  "$fixture" --exact linux::native::qualification::linux_kernel_preflight --ignored --nocapture; then
+  preflight_failed=1
+fi
+if [[ $preflight_failed != 0 ]]; then
+  echo "PREFLIGHT failed. The required Linux wire assertions did not run." >&2
+  exit 1
+fi
 ip -n "$a" link add uplink type veth peer name uplink netns "$b"
 for ns in "$a" "$b"; do
   ip -n "$ns" link set uplink addrgenmode none

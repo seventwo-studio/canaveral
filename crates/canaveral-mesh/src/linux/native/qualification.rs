@@ -4,6 +4,90 @@ use std::io::{BufRead, Write};
 
 #[test]
 #[ignore = "requires the Linux mesh namespace and capabilities fixture"]
+fn linux_kernel_preflight() {
+    let pins =
+        PathBuf::from(std::env::var_os("MESH_FIXTURE_PINS").expect("set preflight bpffs root"));
+    let mut passed = preflight(
+        "adapter WireGuard generic-netlink family",
+        wireguard_family(),
+    )
+    .is_some();
+    let index = preflight(
+        "rtnetlink veth g-in",
+        netlink::link("g-in").and_then(|link| {
+            link.filter(|link| link.kind == "veth")
+                .map(|link| link.index)
+                .ok_or_else(|| invalid("missing preflight veth g-in"))
+        }),
+    );
+    passed &= index.is_some();
+    if let Some(index) = index {
+        for (name, attach_type) in [("ingress", program::INGRESS), ("egress", program::EGRESS)] {
+            passed &= preflight(
+                &format!("BPF SCHED_CLS and TCX {name} link"),
+                super::super::gate::probe_tcx(index, attach_type),
+            )
+            .is_some();
+        }
+    }
+
+    match preflight(
+        "BPF hash maps, bpffs pins and state read/write",
+        KernelGate::open(&pins.join("kernel-preflight")),
+    ) {
+        Some(mut gate) => {
+            if let Some(index) = index {
+                let grant = (|| {
+                    gate.protect("probe-in", index, program::INGRESS, program::Mode::Release)?;
+                    gate.protect(
+                        "probe-out",
+                        index,
+                        program::EGRESS,
+                        program::Mode::Tag {
+                            accepts_relay: true,
+                        },
+                    )?;
+                    gate.stamp(Some(AppliedRevision {
+                        epoch: 1,
+                        revision: 1,
+                    }))?;
+                    gate.open_grant(Gate {
+                        deadline: boot_time()? + Duration::from_secs(2),
+                        required_revision: 1,
+                        epoch: 1,
+                    })
+                })();
+                passed &=
+                    preflight("TCX permit ordering and BPF boot-time helper", grant).is_some();
+            }
+            passed &= preflight("remove preflight BPF pins and links", gate.remove()).is_some();
+        }
+        None => {
+            println!("PREFLIGHT TCX permit ordering and BPF boot-time helper unavailable for testing without pinned maps");
+            passed = false;
+        }
+    }
+    assert!(
+        passed,
+        "Linux kernel preflight failed. See the named checks above."
+    );
+}
+
+fn preflight<T>(name: &str, result: io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => {
+            println!("PREFLIGHT {name} OK");
+            Some(value)
+        }
+        Err(error) => {
+            eprintln!("PREFLIGHT {name} failed: {error}");
+            None
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the Linux mesh namespace and capabilities fixture"]
 fn linux_wire_fixture() {
     let dir = PathBuf::from(std::env::var_os("MESH_FIXTURE_DIR").unwrap());
     let pins = PathBuf::from(std::env::var_os("MESH_FIXTURE_PINS").unwrap());
@@ -32,6 +116,7 @@ fn linux_wire_fixture() {
             if std::env::var_os("MESH_EXPECT_FOREIGN").is_some()
                 && error.kind() == io::ErrorKind::PermissionDenied =>
         {
+            assert_eq!(error.to_string(), "foreign Linux mesh interface");
             println!("OK foreign");
             return;
         }
@@ -59,7 +144,7 @@ fn linux_wire_fixture() {
             listen: remote_addr(node),
         },
     )
-    .unwrap();
+    .expect("initialize fenced adapter mesh-wg and its revision journal");
 
     println!("OK ready");
     io::stdout().flush().unwrap();

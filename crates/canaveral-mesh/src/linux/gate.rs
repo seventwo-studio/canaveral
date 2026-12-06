@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use super::{program, wire};
+use super::{context, program, wire};
 use crate::{AppliedRevision, Gate, MAX_REGISTRATIONS};
 use std::ffi::CString;
 use std::fs;
@@ -96,8 +96,14 @@ impl KernelGate {
             }
             Err(error) => return Err(error),
         }
-        let state_map = open_map(&directory.join("state"), STATE_LEN, 1)?;
-        let relay_map = open_map(&directory.join("relay"), RELAY_LEN, MAX_REGISTRATIONS)?;
+        let state_map = context(
+            open_map(&directory.join("state"), STATE_LEN, 1),
+            "open or create pinned BPF state map",
+        )?;
+        let relay_map = context(
+            open_map(&directory.join("relay"), RELAY_LEN, MAX_REGISTRATIONS),
+            "open or create pinned BPF relay map",
+        )?;
         let this = Self {
             directory: directory.to_owned(),
             state_map,
@@ -106,12 +112,13 @@ impl KernelGate {
         };
         match this.state() {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                this.set_state(State::default())?
-            }
-            Err(error) => return Err(error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => context(
+                this.set_state(State::default()),
+                "initialize BPF gate state",
+            )?,
+            Err(error) => return context(Err(error), "read BPF gate state"),
         }
-        this.clear_relay()?;
+        context(this.clear_relay(), "clear BPF relay permits")?;
         Ok(this)
     }
 
@@ -122,11 +129,17 @@ impl KernelGate {
         attach_type: u32,
         mode: program::Mode,
     ) -> io::Result<()> {
-        self.add_hook(label, index, attach_type, Some(mode))
+        context(
+            self.add_hook(label, index, attach_type, Some(mode)),
+            format_args!("protect TCX hook {label} on ifindex {index}"),
+        )
     }
 
     pub fn deny_host_ingress(&mut self, index: u32) -> io::Result<()> {
-        self.add_hook("outside-host", index, program::INGRESS, None)
+        context(
+            self.add_hook("outside-host", index, program::INGRESS, None),
+            format_args!("protect TCX outside bridge ingress on ifindex {index}"),
+        )
     }
 
     fn add_hook(
@@ -140,22 +153,28 @@ impl KernelGate {
         let deny = match object(&path, None) {
             Ok(fd) => fd,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if !query(index, attach_type)?.is_empty() {
+                if !context(query(index, attach_type), "query empty TCX chain")?.is_empty() {
                     return Err(io::Error::other("foreign TCX program on mesh boundary"));
                 }
                 let prog = load(&program::deny(), attach_type)?;
-                let link = attach(&prog, index, attach_type, None)?;
-                object(&path, Some(&link))?;
+                let link = context(
+                    attach(&prog, index, attach_type, None),
+                    "attach TCX deny link",
+                )?;
+                context(
+                    object(&path, Some(&link)),
+                    format_args!("pin TCX deny link {}", path.display()),
+                )?;
                 link
             }
             Err(error) => return Err(error),
         };
-        let info = info::<64>(&deny)?;
+        let info = context(info::<64>(&deny), "read TCX deny link info")?;
         let id = wire::u32_at(&info, 4)?;
         if wire::u32_at(&info, 0)? != TCX_LINK
             || wire::u32_at(&info, 16)? != index
             || wire::u32_at(&info, 20)? != attach_type
-            || query(index, attach_type)? != [id]
+            || context(query(index, attach_type), "verify pinned TCX deny chain")? != [id]
         {
             return Err(io::Error::other("unexpected TCX links on mesh boundary"));
         }
@@ -301,8 +320,14 @@ fn open_map(path: &Path, size: usize, entries: usize) -> io::Result<OwnedFd> {
             put32(&mut attributes, 4, 4);
             put32(&mut attributes, 8, size as u32);
             put32(&mut attributes, 12, entries as u32);
-            let fd = descriptor(MAP_CREATE, &mut attributes)?;
-            object(path, Some(&fd))?;
+            let fd = context(
+                descriptor(MAP_CREATE, &mut attributes),
+                "BPF_MAP_CREATE hash map",
+            )?;
+            context(
+                object(path, Some(&fd)),
+                format_args!("pin BPF hash map {}", path.display()),
+            )?;
             fd
         }
         Err(error) => return Err(error),
@@ -434,4 +459,28 @@ fn descriptor(command: u32, attributes: &mut [u8]) -> io::Result<OwnedFd> {
     let fd = syscall(command, attributes)? as i32;
     // SAFETY: these commands return a newly owned descriptor on success.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(test)]
+pub(super) fn probe_tcx(index: u32, attach_type: u32) -> io::Result<()> {
+    let program = context(
+        load(&program::deny(), attach_type),
+        "load BPF SCHED_CLS program",
+    )?;
+    let link = context(
+        attach(&program, index, attach_type, None),
+        "create TCX link",
+    )?;
+    let link_id = wire::u32_at(&context(info::<64>(&link), "read TCX link info")?, 4)?;
+    if context(query(index, attach_type), "query TCX link IDs")? != [link_id] {
+        return Err(io::Error::other("TCX probe did not find its sole link"));
+    }
+    // The test runs on a dedicated veth, and the final link reference is local.
+    drop(link);
+    if !context(query(index, attach_type), "query TCX chain after link drop")?.is_empty() {
+        return Err(io::Error::other(
+            "TCX probe link survived dropping its descriptor",
+        ));
+    }
+    Ok(())
 }

@@ -14,3 +14,8 @@ mod netlink;
 
 #[cfg(target_os = "linux")]
 pub use native::{LinuxAdapter, LinuxClock, LinuxConfig};
+
+#[cfg(target_os = "linux")]
+fn context<T>(result: std::io::Result<T>, operation: impl std::fmt::Display) -> std::io::Result<T> {
+    result.map_err(|error| std::io::Error::new(error.kind(), format!("{operation}: {error}")))
+}
