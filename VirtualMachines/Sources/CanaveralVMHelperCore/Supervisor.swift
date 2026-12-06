@@ -3,9 +3,14 @@ import Foundation
 
 public enum GuestState: String, Sendable {
     case configured, installing, running, paused, stopping, stopped, unknown
+    case installed, install_failed, install_cancelled
 }
 
-public enum PolicyError: String, Error {
+public enum InstallPhase: String, Codable, Sendable {
+    case installing, installed, install_failed, install_cancelled
+}
+
+public enum PolicyError: String, Error, Codable {
     case staleEpoch = "deadline_epoch_stale"
     case expired = "deadline_or_launch_generation_expired"
     case unarmed = "deadline_required"
@@ -26,6 +31,7 @@ public enum PolicyError: String, Error {
     var requiresInstallation: Bool { get }
     func install() async throws
     func cancelInstallation()
+    func recordInstallation(_ phase: InstallPhase, reason: PolicyError?) throws
 }
 
 public extension Guest {
@@ -33,6 +39,7 @@ public extension Guest {
     var requiresInstallation: Bool { false }
     func install() async throws { throw PolicyError.installRequired }
     func cancelInstallation() {}
+    func recordInstallation(_ phase: InstallPhase, reason: PolicyError?) throws {}
 }
 
 public func continuousNanoseconds() -> UInt64 {
@@ -55,14 +62,22 @@ public func continuousNanoseconds() -> UInt64 {
     private var stopTask: Task<Bool, Never>?
     private var installing = false
     private var installFailure: PolicyError?
+    private var installPhase: InstallPhase?
+    private let beforeExecution: () throws -> Void
 
-    public init(guest: any Guest, supervised: Bool, now: @escaping @Sendable () -> UInt64 = continuousNanoseconds) {
+    public init(guest: any Guest, supervised: Bool, now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
+                beforeExecution: @escaping () throws -> Void = {}) {
         self.guest = guest
         self.supervised = supervised
         self.now = now
+        self.beforeExecution = beforeExecution
     }
 
-    public var state: GuestState { installing ? .installing : guest.state }
+    public var state: GuestState {
+        guard installing || guest.state == .configured else { return guest.state }
+        guard let installPhase else { return guest.state }
+        return GuestState(rawValue: installPhase.rawValue) ?? .unknown
+    }
     private var expired: Bool { deadline.map { now() >= $0 } ?? false }
 
     public func arm(instant: UInt64, epoch proposed: UInt64) throws {
@@ -87,7 +102,7 @@ public func continuousNanoseconds() -> UInt64 {
         transition = true
         do {
             switch guest.state {
-            case .configured: try await guest.start()
+            case .configured: try beforeExecution(); try await guest.start()
             case .paused: try await guest.resume()
             case .running: break
             default: throw PolicyError.transition
@@ -110,14 +125,40 @@ public func continuousNanoseconds() -> UInt64 {
         if let installFailure { throw installFailure }
         guard guest.requiresInstallation else { return }
         guard !transition, guest.state == .configured else { throw PolicyError.transition }
+        try guest.recordInstallation(.installing, reason: nil)
+        installPhase = .installing
         transition = true
         installing = true
         Task {
             defer { installing = false; transition = false }
-            guard !fenced, !expired else { return }
-            do { try await guest.install() }
-            catch { installFailure = (error as? PolicyError) ?? .installFailed }
+            do {
+                if !fenced && !expired {
+                    try beforeExecution()
+                    try await guest.install()
+                }
+                if fenced || expired {
+                    try recordCancellation()
+                } else {
+                    try guest.recordInstallation(.installed, reason: nil)
+                    installPhase = .installed
+                }
+            } catch {
+                if fenced || expired {
+                    try? recordCancellation()
+                } else {
+                    let reason = (error as? PolicyError) ?? .installFailed
+                    installFailure = reason
+                    try? guest.recordInstallation(.install_failed, reason: reason)
+                    installPhase = .install_failed
+                }
+            }
         }
+    }
+
+    private func recordCancellation() throws {
+        guard installPhase != .install_cancelled else { return }
+        try guest.recordInstallation(.install_cancelled, reason: nil)
+        installPhase = .install_cancelled
     }
 
     public func pause() async throws {
@@ -187,6 +228,7 @@ public func continuousNanoseconds() -> UInt64 {
     public func forceStop() async -> Bool {
         fenced = true
         if installing {
+            try? recordCancellation()
             guest.cancelInstallation()
             return false
         }

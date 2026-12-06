@@ -25,6 +25,7 @@ private final class Clock: @unchecked Sendable {
     var installationGate: CheckedContinuation<Bool, Never>?
     var onInstall: (() -> Void)?
     var onInstallExit: (() -> Void)?
+    var installationRecords: [InstallPhase] = []
 
     func install() async throws {
         events.append("install")
@@ -34,9 +35,12 @@ private final class Clock: @unchecked Sendable {
         }
         defer { onInstallExit?() }
         guard completed else { throw PolicyError.installFailed }
-        requiresInstallation = false
     }
     func cancelInstallation() { events.append("cancel install") }
+    func recordInstallation(_ phase: InstallPhase, reason: PolicyError?) throws {
+        installationRecords.append(phase)
+        if phase == .installed { requiresInstallation = false }
+    }
     func start() async throws { events.append("start"); state = .running }
     func pause() async throws {
         events.append("pause")
@@ -82,11 +86,13 @@ final class SupervisorTests: XCTestCase {
         XCTAssertEqual(guest.events, ["install", "cancel install"])
         let exited = expectation(description: "installer relinquished the writer")
         guest.onInstallExit = { exited.fulfill() }
-        guest.installationGate?.resume(returning: false)
+        // The native callback may report success even after cancellation.
+        guest.installationGate?.resume(returning: true)
         await fulfillment(of: [exited], timeout: 2)
         let stopped = await supervisor.parentDied()
         XCTAssertTrue(stopped)
         XCTAssertTrue(guest.requiresInstallation)
+        XCTAssertEqual(guest.installationRecords, [.installing, .install_cancelled])
         XCTAssertThrowsError(try supervisor.install()) { XCTAssertEqual($0 as? PolicyError, .expired) }
     }
 
@@ -104,7 +110,7 @@ final class SupervisorTests: XCTestCase {
         guest.onInstallExit = { exited.fulfill() }
         guest.installationGate?.resume(returning: true)
         await fulfillment(of: [exited], timeout: 2)
-        XCTAssertEqual(supervisor.state, .configured)
+        XCTAssertEqual(supervisor.state, .installed)
         try supervisor.install()
         XCTAssertEqual(guest.events, ["install"])
         try await supervisor.resume()
@@ -314,5 +320,24 @@ extension SupervisorTests {
         clock.set(1_000_000_060)
         XCTAssertEqual(expired.wait(timeout: .now() + 1), .success)
         withExtendedLifetime((lease, owner)) {}
+    }
+}
+
+extension SupervisorTests {
+    @MainActor func testFailedMacInstallDoesNotLookConfigured() async throws {
+        let guest = FakeGuest()
+        guest.requiresInstallation = true
+        let now = Clock()
+        let supervisor = Supervisor(guest: guest, supervised: true, now: now.get)
+        try supervisor.arm(instant: 30, epoch: 1)
+        let entered = expectation(description: "installer entered")
+        guest.onInstall = { entered.fulfill() }
+        try supervisor.install()
+        await fulfillment(of: [entered], timeout: 2)
+        let exited = expectation(description: "installer reported failure")
+        guest.onInstallExit = { exited.fulfill() }
+        guest.installationGate?.resume(returning: false)
+        await fulfillment(of: [exited], timeout: 2)
+        XCTAssertEqual(supervisor.state.rawValue, "install_failed")
     }
 }

@@ -863,3 +863,68 @@ fn macos_install_is_armed_and_missing_state_never_releases_the_instance() {
     assert_eq!(scoped.observe(&instance).unwrap().state, VmState::Stopped);
     scoped.destroy(&instance).unwrap();
 }
+
+#[test]
+fn macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let token = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&token);
+    let spec = mac_spec(&fixture);
+    let instance = scoped.prepare(Uuid::new_v4(), &spec).unwrap().instance;
+    let run = scoped.start_paused(&instance).unwrap();
+    assert_eq!(driver.observe_macos_install(&run, &token).unwrap(), None);
+    let receipt = fixture
+        .root
+        .path()
+        .join(instance.id.to_string())
+        .join(format!("mac-install-{}.json", run.generation));
+    fixture.backend.live.lock().unwrap().remove(&run.generation);
+    for (state, reason) in [
+        (VmState::Installing, None),
+        (VmState::InstallFailed, Some(ErrorCode::MacOsInstallFailed)),
+        (VmState::InstallCancelled, None),
+        (VmState::Installed, None),
+    ] {
+        let outcome = canaveral_vm::apple::MacOsInstallation {
+            generation: run.generation,
+            state,
+            reason,
+        };
+        fs::write(&receipt, serde_json::to_vec(&outcome).unwrap()).unwrap();
+        assert_eq!(
+            fixture
+                .reopen()
+                .observe_macos_install(&run, &token)
+                .unwrap(),
+            Some(outcome)
+        );
+    }
+    assert!(matches!(
+        driver.observe_macos_install(&run, &SupervisorToken::issue()),
+        Err(DriverError::Refused(ErrorCode::SupervisorTokenMismatch))
+    ));
+    fs::write(
+        receipt,
+        serde_json::to_vec(&canaveral_vm::apple::MacOsInstallation {
+            generation: Uuid::new_v4(),
+            state: VmState::Installed,
+            reason: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        driver.observe_macos_install(&run, &token),
+        Err(DriverError::OutcomeUnknown(_))
+    ));
+    assert_eq!(
+        fixture
+            .reopen()
+            .for_supervisor(&token)
+            .observe(&instance)
+            .unwrap()
+            .state,
+        VmState::Unknown
+    );
+}

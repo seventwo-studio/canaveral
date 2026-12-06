@@ -65,8 +65,10 @@ pub struct NativeBackend {
     grace: Duration,
     live: Arc<Mutex<HashMap<Uuid, ProcessChannel>>>,
     attached: Arc<Mutex<HashMap<Uuid, SharedFifo>>>,
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     test_boot_session: Option<Uuid>,
+    #[cfg(test)]
+    test_host_identity: Option<Uuid>,
 }
 
 impl NativeBackend {
@@ -79,8 +81,10 @@ impl NativeBackend {
             grace: Duration::ZERO,
             live: Arc::default(),
             attached: Arc::default(),
-            #[cfg(feature = "testing")]
+            #[cfg(any(test, feature = "testing"))]
             test_boot_session: None,
+            #[cfg(test)]
+            test_host_identity: None,
         })
     }
 
@@ -91,11 +95,19 @@ impl NativeBackend {
     }
 
     fn boot_session(&self) -> Result<Uuid> {
-        #[cfg(feature = "testing")]
+        #[cfg(any(test, feature = "testing"))]
         if let Some(boot) = self.test_boot_session {
             return Ok(boot);
         }
         boot_session()
+    }
+
+    fn host_identity(&self) -> Result<Uuid> {
+        #[cfg(test)]
+        if let Some(host) = self.test_host_identity {
+            return Ok(host);
+        }
+        host_identity()
     }
 }
 
@@ -212,6 +224,11 @@ impl Backend for NativeBackend {
             &Rendezvous {
                 generation: run.generation,
                 boot: self.boot_session()?,
+                host: if load_owner(directory)?.is_some_and(|owner| owner.spec.boot.is_macos()) {
+                    Some(self.host_identity()?)
+                } else {
+                    None
+                },
                 ticket: Uuid::new_v4(),
                 grace_nanos: self.grace.as_nanos() as u64,
                 fifos,
@@ -348,13 +365,81 @@ impl Backend for NativeBackend {
         if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
             return Ok(true);
         }
-        if load_owner(directory)?.is_some_and(|owner| owner.spec.boot.is_macos()) {
-            return Ok(false);
+        let macos = load_owner(directory)?.is_some_and(|owner| owner.spec.boot.is_macos());
+        if macos {
+            #[derive(Deserialize)]
+            struct Session {
+                host: Uuid,
+            }
+            #[derive(Deserialize)]
+            struct Attestation {
+                run: RunRef,
+                session: Session,
+                reason: String,
+            }
+            if load::<Attestation>(&directory.join("macos-operator-stop.json"))?.is_some_and(
+                |receipt| {
+                    receipt.run == *run
+                        && !receipt.reason.trim().is_empty()
+                        && self.host_identity().ok() == Some(receipt.session.host)
+                },
+            ) {
+                return Ok(true);
+            }
         }
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
             return Ok(false);
         };
-        Ok(record.generation == run.generation && record.boot != self.boot_session()?)
+        Ok(record.generation == run.generation
+            && !record.boot.is_nil()
+            && (!macos
+                || record
+                    .host
+                    .is_some_and(|host| self.host_identity().ok() == Some(host)))
+            && record.boot != self.boot_session()?)
+    }
+
+    fn recover_unstarted_macos(&self, run: &RunRef, directory: &Path) -> Result<()> {
+        self.run_slot_tool("--macos-recover-unstarted", run, directory)
+    }
+
+    fn reconcile_macos_slot(&self, run: &RunRef, directory: &Path) -> Result<()> {
+        self.run_slot_tool("--macos-reconcile-slot", run, directory)
+    }
+}
+
+impl NativeBackend {
+    fn run_slot_tool(&self, mode: &str, run: &RunRef, directory: &Path) -> Result<()> {
+        let mut helper = Command::new(&self.helper)
+            .arg(mode)
+            .current_dir(directory)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| unknown())?;
+        let result = (|| {
+            serde_json::to_writer(helper.stdin.take().ok_or_else(unknown)?, run)
+                .map_err(|_| unknown())?;
+            let deadline = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < deadline {
+                if let Some(status) = helper.try_wait().map_err(|_| unknown())? {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(unknown())
+                    };
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(unknown())
+        })();
+        if result.is_err() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+        result
     }
 }
 
@@ -362,6 +447,8 @@ impl Backend for NativeBackend {
 struct Rendezvous {
     generation: Uuid,
     boot: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<Uuid>,
     ticket: Uuid,
     grace_nanos: u64,
     #[serde(default)]
@@ -454,6 +541,21 @@ fn terminate_helper(helper: HelperIdentity, limit: Duration) -> io::Result<bool>
     }
 }
 
+fn host_identity() -> Result<Uuid> {
+    let mut buffer = [0; 16];
+    let timeout = libc::timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    // SAFETY: Darwin writes exactly one 16-byte UUID into the buffer.
+    let status = unsafe { libc::gethostuuid(buffer.as_mut_ptr(), &timeout) };
+    let identity = Uuid::from_bytes(buffer);
+    if status != 0 || identity.is_nil() {
+        return Err(unknown());
+    }
+    Ok(identity)
+}
+
 fn boot_session() -> Result<Uuid> {
     let mut buffer = [0u8; 64];
     let mut size = buffer.len();
@@ -473,6 +575,7 @@ fn boot_session() -> Result<Uuid> {
     std::str::from_utf8(&buffer[..size])
         .ok()
         .and_then(|value| value.trim_end_matches('\0').parse().ok())
+        .filter(|value: &Uuid| !value.is_nil())
         .ok_or(DriverError::OutcomeUnknown(ErrorCode::CannotReadBootId))
 }
 
@@ -709,10 +812,13 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn macos_needs_generation_proof_even_after_a_boot_change() {
+    fn macos_accepts_only_same_host_verified_boot_changes_or_generation_proof() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
-        let backend = NativeBackend::new(std::env::current_exe().unwrap()).unwrap();
+        let host = Uuid::new_v4();
+        let mut backend = NativeBackend::new(std::env::current_exe().unwrap()).unwrap();
+        backend.test_host_identity = Some(host);
+        backend.test_boot_session = Some(Uuid::new_v4());
         let run = RunRef {
             instance: InstanceHandle::issue(Uuid::new_v4(), Uuid::new_v4()),
             generation: Uuid::new_v4(),
@@ -725,17 +831,24 @@ mod tests {
             macos_generation: Some(run.generation),
         };
         save(&path.join("owner.json"), &OwnerFile::new(&owner, true)).unwrap();
-        save(
-            &path.join("attach.json"),
-            &Rendezvous {
-                generation: run.generation,
-                boot: Uuid::new_v4(),
-                ticket: Uuid::new_v4(),
-                grace_nanos: 0,
-                fifos: vec![],
-            },
-        )
-        .unwrap();
+        let mut rendezvous = Rendezvous {
+            generation: run.generation,
+            boot: Uuid::new_v4(),
+            host: None,
+            ticket: Uuid::new_v4(),
+            grace_nanos: 0,
+            fifos: vec![],
+        };
+        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        rendezvous.host = Some(Uuid::new_v4());
+        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(!backend.stopped_proof(&run, path).unwrap());
+        rendezvous.host = Some(host);
+        save(&path.join("attach.json"), &rendezvous).unwrap();
+        assert!(backend.stopped_proof(&run, path).unwrap());
+        rendezvous.boot = Uuid::nil();
+        save(&path.join("attach.json"), &rendezvous).unwrap();
         assert!(!backend.stopped_proof(&run, path).unwrap());
         save(&path.join("framework-stopped.json"), &Uuid::new_v4()).unwrap();
         assert!(!backend.stopped_proof(&run, path).unwrap());

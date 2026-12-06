@@ -180,9 +180,10 @@ unavailable. The macOS shape uses `Network::None` and can expose a raw vsock
 channel. Use a guest-side listener for channel tests.
 
 Prepare with the supervisor token, call `start_paused`, arm the generation,
-then call `AppleDriver::install_macos` for its `RunRef`. While `Installing`,
-renew the deadline as needed. After it returns to `Paused`, `resume` boots
-the installed guest. Replays use the same install operation, and a later
+then call `AppleDriver::install_macos` for its `RunRef`. Poll
+`observe_macos_install` for the durable installation outcome. While
+`Installing`, renew the deadline as needed. After `Installed`, `resume`
+boots the guest. Replays use the same install operation, and a later
 generation can retry an interrupted install after stop has been proven. The
 disk, auxiliary storage, hardware model copy and machine identifier belong
 to the instance. Restart after a proved stop uses the installed disk and
@@ -193,6 +194,8 @@ The helper reserves two macOS slots across its instance roots and retains a
 slot until framework stop is proved. Apple's framework can also refuse
 admission when other software occupies the host limit. Keep the service
 account's slot journal and instance state intact while resolving uncertainty.
+See the [macOS recovery guide](../../docs/core/macos-guests.md) for
+provisioning and recovery.
 Use licensed Apple-branded hardware, permitted restore media, an entitled
 helper, and a use permitted by the licence for that release. Check the
 virtualization and service-use terms before offering guest access to others.

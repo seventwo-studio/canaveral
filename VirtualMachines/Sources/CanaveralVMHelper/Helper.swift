@@ -26,6 +26,7 @@ struct Rendezvous: Codable, Sendable {
     let generation: UUID
     var ticket: UUID
     let boot: UUID
+    var host: UUID? = nil
     let grace_nanos: UInt64
     let fifos: [FIFOIdentity]
 
@@ -71,6 +72,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     private var backgroundStop = false
     private var configuring = false
     private var macClaim: Reference?
+    private var macLease: MacSlotLease?
     private let macSlots: MacGuestSlots
     private(set) var terminal = false
     private let makeGuest: @MainActor (Spec, URL) async throws -> any Guest
@@ -182,15 +184,22 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             do {
                 let guest: any Guest
                 if restore {
-                    try macSlots.reserve(run)
+                    let lease = try MacSlotLease(in: directory, create: true)
+                    try macSlots.reserve(run, in: directory)
                     macClaim = run
+                    macLease = lease
                     guest = try await makeMacGuest(spec, directory, run)
                 } else {
                     guest = try await makeGuest(spec, directory)
                 }
                 self.reference = run
                 self.supervisorVerifier = verifier
-                self.supervisor = Supervisor(guest: guest, supervised: supervised)
+                self.supervisor = Supervisor(guest: guest, supervised: supervised, beforeExecution: { [weak self] in
+                    if restore {
+                        guard let self else { throw PolicyError.unproven }
+                        try self.macSlots.markStarted(run, in: self.directory)
+                    }
+                })
                 configuring = false
                 if parentLost || terminationRequested {
                     requestTermination()
@@ -199,7 +208,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             } catch let failure as ConfigurationError {
                 configuring = false
                 if !recordStopped() { requestTermination() }
-                return try failureReply(failure.rawValue, kind: failure == .guestLimit ? "Refused" : "Failed")
+                return try failureReply(failure.rawValue, kind: [.guestLimit, .slotJournalUnavailable].contains(failure) ? "Refused" : "Failed")
             } catch {
                 configuring = false
                 if !recordStopped() { requestTermination() }
@@ -261,6 +270,8 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             case .hello, .attach, .configure, .unknown:
                 return try Reply.frame(id: request.id, .unknown)
             }
+        } catch let failure as ConfigurationError {
+            return try failureReply(failure.rawValue)
         } catch let failure as PolicyError {
             return try failureReply(failure.rawValue, kind: failure == .unproven ? "OutcomeUnknown" : "Refused")
         } catch {
@@ -273,12 +284,13 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         if terminal { return true }
         guard !configuring else { return false }
         do {
-            if let macClaim {
-                try macSlots.releaseStopped(macClaim)
-                self.macClaim = nil
-            }
             try persistFrameworkStopProof(rendezvous.generation, in: directory)
             terminal = true
+            if let macClaim {
+                try? macSlots.reconcile(macClaim)
+                self.macClaim = nil
+                macLease = nil
+            }
             fenceLog.notice("framework stop proof persisted")
             return true
         } catch {
@@ -368,6 +380,30 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
 
 @main struct Helper {
     @MainActor static func main() async {
+        umask(0o077)
+        if CommandLine.arguments.count == 2 {
+            let mode = CommandLine.arguments[1]
+            if ["--macos-init-empty-slots", "--macos-recover-unstarted", "--macos-reconcile-slot", "--macos-attest-stopped"].contains(mode) {
+                do {
+                    let slots = MacGuestSlots.host()
+                    let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                    switch mode {
+                    case "--macos-init-empty-slots": try slots.initializeEmpty()
+                    case "--macos-recover-unstarted":
+                        let run = try JSONDecoder().decode(Reference.self, from: FileHandle.standardInput.readDataToEndOfFile())
+                        try slots.recoverUnstarted(run, in: directory)
+                    case "--macos-reconcile-slot":
+                        let run = try JSONDecoder().decode(Reference.self, from: FileHandle.standardInput.readDataToEndOfFile())
+                        try slots.reconcile(run)
+                    default:
+                        struct Attestation: Decodable { let run: Reference; let reason: String }
+                        let input = try JSONDecoder().decode(Attestation.self, from: FileHandle.standardInput.readDataToEndOfFile())
+                        try slots.attestStopped(input.run, in: directory, reason: input.reason)
+                    }
+                    exit(0)
+                } catch { exit(2) }
+            }
+        }
         if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--macos-preflight" {
             do {
                 let data = FileHandle.standardInput.readDataToEndOfFile()
@@ -386,7 +422,6 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
               let bytes = try? Data(contentsOf: URL(fileURLWithPath: "attach.json")),
               let rendezvous = try? JSONDecoder().decode(Rendezvous.self, from: bytes)
         else { exit(2) }
-        umask(0o077)
         signal(SIGPIPE, SIG_IGN)
         let service = Service(rendezvous: rendezvous)
         guard service.watchParent(parent), getppid() == parent else { await service.terminate(); exit(2) }

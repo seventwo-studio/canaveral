@@ -825,6 +825,12 @@ coverage:
   - capabilities:
       - state:VmState.Installing
       - apple-state:installing
+      - apple-state:installed
+      - apple-state:install_failed
+      - apple-state:install_cancelled
+      - state:VmState.Installed
+      - state:VmState.InstallFailed
+      - state:VmState.InstallCancelled
       - apple-refusal:installRequired
       - apple-refusal:installFailed
       - error:VmErrorCode.MacOsInstallRequired
@@ -835,25 +841,38 @@ coverage:
         tests:
           - contract::complete_wire_vocabulary_roundtrips
           - apple_driver::macos_install_is_armed_and_missing_state_never_releases_the_instance
+          - apple_driver::macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss
       - job: core/apple-helper
         tests:
           - CanaveralVMHelperTests::SupervisorTests.testInterruptedInstallRetainsWriterUntilCallback
           - CanaveralVMHelperTests::SupervisorTests.testSuccessfulInstallReplaysBeforeExplicitBoot
-          - canaveral_vm::apple::native::tests::macos_needs_generation_proof_even_after_a_boot_change
+          - CanaveralVMHelperTests::SupervisorTests.testFailedMacInstallDoesNotLookConfigured
+          - CanaveralVMHelperTests::ProtocolTests.testNativeInstallerCancellationCancelsProgress
+          - canaveral_vm::apple::native::tests::macos_accepts_only_same_host_verified_boot_changes_or_generation_proof
   - capabilities:
       - error:VmErrorCode.MacOsGuestLimitReached
+      - error:VmErrorCode.MacOsSlotJournalUnavailable
       - apple-refusal:guestLimit
       - feature:vm-apple-macos-host-slot-limit
     checks:
       - job: core/apple-helper
         tests:
           - CanaveralVMHelperTests::ProtocolTests.testMacOSSlotsCountAcrossInstallationsAndRejectStaleRelease
+          - CanaveralVMHelperTests::ProtocolTests.testMissingMacSlotJournalRefusesAnUnprovisionedHost
+          - CanaveralVMHelperTests::ProtocolTests.testMacSlotRecoveryRequiresAnUnstartedLeaseOrSameHostReboot
   - capabilities:
-      - feature:vm-apple-macos-owned-install-storage
+      - feature:vm-apple-macos-install-receipt-binding
     checks:
       - job: core/apple-helper
         tests:
           - CanaveralVMHelperTests::ProtocolTests.testInstalledMacReceiptBindsInstanceAndAuxiliaryFile
+  - capabilities:
+      - feature:vm-apple-macos-private-restore-inspection
+    checks:
+      - job: core/apple-helper
+        tests:
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreInspectionUsesPinnedPrivateCopyAndRefusesWritableSource
+          - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
   - capabilities:
       - apple-refusal:staleEpoch
       - apple-refusal:expired

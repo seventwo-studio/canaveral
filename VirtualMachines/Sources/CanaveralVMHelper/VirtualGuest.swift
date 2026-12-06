@@ -13,6 +13,7 @@ enum ConfigurationError: String, Error {
     case restoreUnsupported = "mac_os_restore_unsupported"
     case wrongOS = "wrong_guest_os"
     case guestLimit = "mac_os_guest_limit_reached"
+    case slotJournalUnavailable = "mac_os_slot_journal_unavailable"
 }
 
 struct Spec: Codable, Sendable {
@@ -350,9 +351,6 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
             throw PolicyError.guestLimit
         }
         guard vm.state == .stopped else { throw PolicyError.unproven }
-        try disk.synchronize()
-        try macMedia.finishInstallation()
-        installed = true
         #else
         throw ConfigurationError.wrongOS
         #endif
@@ -360,7 +358,20 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
 
     func cancelInstallation() {
         #if arch(arm64)
-        if let progress = installer?.progress, !progress.isCancelled { progress.cancel() }
+        if let progress = installer?.progress { cancelMacInstallerProgress(progress) }
         #endif
     }
+
+    func recordInstallation(_ phase: InstallPhase, reason: PolicyError?) throws {
+        #if arch(arm64)
+        guard let macMedia else { throw ConfigurationError.wrongOS }
+        if phase == .installed { try disk.synchronize() }
+        try macMedia.recordInstallation(phase, reason: reason)
+        if phase == .installed { installed = true }
+        #endif
+    }
+}
+
+func cancelMacInstallerProgress(_ progress: Progress) {
+    if !progress.isCancelled { progress.cancel() }
 }

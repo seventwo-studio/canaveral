@@ -64,6 +64,20 @@ pub trait Backend: Send + Sync + 'static {
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
     }
+    fn recover_unstarted_macos(&self, _run: &RunRef, _directory: &Path) -> Result<()> {
+        Err(unknown())
+    }
+    fn reconcile_macos_slot(&self, _run: &RunRef, _directory: &Path) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Durable result of an explicit install request, independent of VM power state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MacOsInstallation {
+    pub generation: Uuid,
+    pub state: VmState,
+    pub reason: Option<ErrorCode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,6 +288,33 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 impl<B: Backend> AppleDriver<B> {
+    pub fn observe_macos_install(
+        &self,
+        run: &RunRef,
+        token: &SupervisorToken,
+    ) -> Result<Option<MacOsInstallation>> {
+        let (_lock, directory, owner) = self.lock_owned(&run.instance)?;
+        authorize_supervisor(owner.supervisor_verifier, Some(*token))?;
+        if !owner.spec.boot.is_macos() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
+        let result = load::<MacOsInstallation>(
+            &directory.join(format!("mac-install-{}.json", run.generation)),
+        )?;
+        if result.as_ref().is_some_and(|value| {
+            value.generation != run.generation
+                || match value.state {
+                    VmState::Installing | VmState::Installed | VmState::InstallCancelled => {
+                        value.reason.is_some()
+                    }
+                    VmState::InstallFailed => value.reason.is_none(),
+                    _ => true,
+                }
+        }) {
+            return Err(unknown());
+        }
+        Ok(result)
+    }
     /// Begin or replay installation for this armed, supervisor-owned run.
     /// A successful call schedules installation. Observe `Installing` and
     /// wait for `Paused` before requesting the first boot with `resume`.
@@ -510,6 +551,10 @@ impl<B: Backend> AppleDriver<B> {
         if let Some(run) = load_run(&directory, &owner)? {
             match self.observe_run(&mut sessions, &directory, &run)? {
                 VmState::Stopped => {
+                    if run.macos {
+                        self.backend
+                            .reconcile_macos_slot(&run.reference, &directory)?;
+                    }
                     sessions.remove(&run.reference.generation);
                     self.backend.release(&run.reference);
                 }
@@ -518,7 +563,7 @@ impl<B: Backend> AppleDriver<B> {
                         ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
                     ))
                 }
-                VmState::Running | VmState::Paused | VmState::Installing
+                VmState::Running | VmState::Paused | VmState::Installing | VmState::Installed
                     if run.supervised != supervised =>
                 {
                     return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
@@ -535,7 +580,7 @@ impl<B: Backend> AppleDriver<B> {
                     }
                     return Ok(run.reference);
                 }
-                VmState::Running | VmState::Paused | VmState::Installing => {
+                VmState::Running | VmState::Paused | VmState::Installing | VmState::Installed => {
                     return Ok(run.reference)
                 }
                 _ => return Err(unknown()),
@@ -600,6 +645,17 @@ impl<B: Backend> AppleDriver<B> {
         let cache = self.instance_sessions(reference.instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
         if self.has_stop_proof(&directory, &run)? {
+            sessions.remove(&reference.generation);
+            self.backend.release(reference);
+            return Ok(StopOutcome::Stopped);
+        }
+        if run.macos
+            && self
+                .backend
+                .recover_unstarted_macos(reference, &directory)
+                .is_ok()
+            && self.has_stop_proof(&directory, &run)?
+        {
             sessions.remove(&reference.generation);
             self.backend.release(reference);
             return Ok(StopOutcome::Stopped);
@@ -897,6 +953,10 @@ impl<B: Backend> Driver for AppleDriver<B> {
                 return Err(DriverError::Refused(
                     ErrorCode::InstanceStillHasALiveProcess,
                 ));
+            }
+            if run.macos {
+                self.backend
+                    .reconcile_macos_slot(&run.reference, &directory)?;
             }
             sessions.remove(&run.reference.generation);
             self.backend.release(&run.reference);

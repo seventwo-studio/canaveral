@@ -2,73 +2,8 @@ import CanaveralVMHelperCore
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Virtualization
-
-/// One journal for all Apple drivers using the host service account.
-struct MacGuestSlots: Sendable {
-    let directory: URL
-    private let name = "slots.json"
-
-    static func host() -> Self {
-        Self(directory: FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".canaveral-macos-slots", isDirectory: true))
-    }
-
-    private func transact(_ change: (inout [Reference]) throws -> Void) throws {
-        if mkdir(directory.path, 0o700) != 0 && errno != EEXIST {
-            throw PolicyError.unproven
-        }
-        var info = stat()
-        guard lstat(directory.path, &info) == 0, info.st_uid == geteuid(),
-              info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o077 == 0
-        else { throw PolicyError.unproven }
-        let lockPath = directory.appendingPathComponent("lock").path
-        let flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC
-        var lock = open(lockPath, flags | O_CREAT | O_EXCL, 0o600)
-        let fresh = lock >= 0
-        if !fresh && errno == EEXIST { lock = open(lockPath, flags) }
-        guard lock >= 0 else { throw PolicyError.unproven }
-        defer { close(lock) }
-        guard fstat(lock, &info) == 0, info.st_uid == geteuid(),
-              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0
-        else { throw PolicyError.unproven }
-        let end = continuousNanoseconds() + 250_000_000
-        while flock(lock, LOCK_EX | LOCK_NB) != 0 {
-            guard errno == EWOULDBLOCK || errno == EINTR, continuousNanoseconds() < end
-            else { throw PolicyError.unproven }
-            usleep(1_000)
-        }
-        let path = directory.appendingPathComponent(name)
-        var slots: [Reference]
-        if lstat(path.path, &info) == 0 {
-            guard info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
-                  info.st_mode & 0o077 == 0 else { throw PolicyError.unproven }
-            slots = try JSONDecoder().decode([Reference].self, from: Data(contentsOf: path))
-            guard slots.count <= 2 else { throw PolicyError.unproven }
-        } else {
-            guard fresh, errno == ENOENT else { throw PolicyError.unproven }
-            slots = []
-            try persistVMReceipt(slots, named: name, in: directory)
-        }
-        try change(&slots)
-        try persistVMReceipt(slots, named: name, in: directory)
-    }
-
-    func reserve(_ run: Reference) throws {
-        try transact { slots in
-            guard !slots.contains(where: { $0.instance == run.instance }) else {
-                throw PolicyError.transition
-            }
-            guard slots.count < 2 else { throw ConfigurationError.guestLimit }
-            slots.append(run)
-        }
-    }
-
-    /// The caller has proved that the framework and its writer are stopped.
-    func releaseStopped(_ run: Reference) throws {
-        try transact { slots in slots.removeAll { $0 == run } }
-    }
-}
 
 #if arch(arm64)
 private struct OwnedMacPlatform: Codable {
@@ -104,7 +39,7 @@ private func readOptional<T: Decodable>(_ type: T.Type, at url: URL) throws -> T
     return try JSONDecoder().decode(type, from: Data(contentsOf: url))
 }
 
-private func openRestore(_ media: Spec.RestoreBoot.Image) throws -> FileHandle {
+func openRestore(_ media: Spec.RestoreBoot.Image) throws -> FileHandle {
     guard media.path.hasPrefix("/"), media.sha256.count == 32 else { throw ConfigurationError.restoreUnverified }
     let fd = open(media.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
     guard fd >= 0 else { throw ConfigurationError.restoreUnverified }
@@ -144,7 +79,7 @@ private func restoreStamp(_ file: FileHandle) throws -> RestoreStamp {
     return RestoreStamp(info)
 }
 
-private func copyRestore(_ media: Spec.RestoreBoot.Image, to url: URL) throws {
+func copyRestore(_ media: Spec.RestoreBoot.Image, to url: URL) throws {
     let source = try openRestore(media)
     if fclonefileat(source.fileDescriptor, AT_FDCWD, url.path, 0) != 0 {
         let fd = open(url.path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0o400)
@@ -166,18 +101,63 @@ private struct RestoreRequirements: Sendable {
     let memory: UInt64
 }
 
-private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirements {
+func boundedRestoreLookup<T: Sendable>(seconds: Double = 60,
+    _ lookup: @Sendable (@escaping @Sendable (Result<T, Error>) -> Void) -> Void) async throws -> T {
     try await withCheckedThrowingContinuation { continuation in
+        let pending = OSAllocatedUnfairLock(initialState: Optional(continuation))
+        let finish: @Sendable (Result<T, Error>) -> Void = { result in
+            let waiter = pending.withLock { state in
+                let waiter = state
+                state = nil
+                return waiter
+            }
+            waiter?.resume(with: result)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+            finish(.failure(ConfigurationError.restoreUnsupported))
+        }
+        lookup(finish)
+    }
+}
+
+private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirements {
+    try await boundedRestoreLookup { finish in
         VZMacOSRestoreImage.load(from: url) { result in
             do {
                 guard let requirements = try result.get().mostFeaturefulSupportedConfiguration,
                       requirements.hardwareModel.isSupported else { throw ConfigurationError.restoreUnsupported }
-                continuation.resume(returning: RestoreRequirements(hardware: requirements.hardwareModel.dataRepresentation,
+                finish(.success(RestoreRequirements(hardware: requirements.hardwareModel.dataRepresentation,
                                                                     cpus: requirements.minimumSupportedCPUCount,
-                                                                    memory: requirements.minimumSupportedMemorySize))
-            } catch { continuation.resume(throwing: ConfigurationError.restoreUnsupported) }
+                                                                    memory: requirements.minimumSupportedMemorySize)))
+            } catch { finish(.failure(ConfigurationError.restoreUnsupported)) }
         }
     }
+}
+
+func stageRestore(_ image: Spec.RestoreBoot.Image, in directory: URL) throws -> Spec.RestoreBoot.Image {
+    let staging = directory.appendingPathComponent(".restore-\(UUID().uuidString)")
+    guard mkdir(staging.path, 0o700) == 0 else { throw ConfigurationError.restoreUnverified }
+    let path = staging.appendingPathComponent("restore.ipsw")
+    do { try copyRestore(image, to: path) }
+    catch { try? FileManager.default.removeItem(at: staging); throw error }
+    return Spec.RestoreBoot.Image(path: path.path, sha256: image.sha256)
+}
+
+@MainActor func inspectStagedRestore<T>(_ image: Spec.RestoreBoot.Image, in directory: URL,
+    inspect: (Spec.RestoreBoot.Image) async throws -> T) async throws -> (Spec.RestoreBoot.Image, T) {
+    let staged = try await Task.detached { try stageRestore(image, in: directory) }.value
+    do { return (staged, try await inspect(staged)) }
+    catch {
+        try? FileManager.default.removeItem(at: URL(fileURLWithPath: staged.path).deletingLastPathComponent())
+        throw error
+    }
+}
+
+private struct MacInstallOutcome: Codable {
+    let generation: UUID
+    let state: InstallPhase
+    let reason: PolicyError?
+    let completion: MacInstallReceipt?
 }
 
 @MainActor private func restoreHardware(_ media: Spec.RestoreBoot.Image, spec: Spec) async throws -> VZMacHardwareModel {
@@ -214,7 +194,6 @@ private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirem
     let image: URL?
     let directory: URL
     let run: Reference
-    private let record: OwnedMacPlatform
 
     private static let platformName = "mac-platform.json"
     private nonisolated static let auxiliaryName = "mac-auxiliary.bin"
@@ -223,12 +202,11 @@ private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirem
         guard let restore = spec.macOSRestore else { throw ConfigurationError.restoreRequired }
         let platformURL = directory.appendingPathComponent(platformName)
         let auxiliary = directory.appendingPathComponent(auxiliaryName)
-        let image = directory.appendingPathComponent("mac-restore.ipsw")
         let prior = try readOptional(OwnedMacPlatform.self, at: platformURL)
         guard prior?.instance == run.instance || prior == nil else { throw ConfigurationError.invalidBase }
         let platform = VZMacPlatformConfiguration()
         let disk: FileHandle
-        if let prior, let completion = prior.installed {
+        if let prior, let completion = try installedReceipt(prior, in: directory) {
             guard completion.matches(auxiliary, owner: run.instance),
                   let hardware = VZMacHardwareModel(dataRepresentation: prior.hardware), hardware.isSupported,
                   let identity = VZMacMachineIdentifier(dataRepresentation: prior.identifier)
@@ -238,10 +216,21 @@ private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirem
             platform.hardwareModel = hardware
             platform.machineIdentifier = identity
             platform.auxiliaryStorage = VZMacAuxiliaryStorage(contentsOf: auxiliary)
-            return Self(platform: platform, disk: disk, image: nil, directory: directory, run: run, record: prior)
+            return Self(platform: platform, disk: disk, image: nil, directory: directory, run: run)
         }
 
-        let hardware = try await restoreHardware(restore, spec: spec)
+        try await Task.detached {
+            for entry in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                where entry.lastPathComponent.hasPrefix(".restore-") {
+                try FileManager.default.removeItem(at: entry)
+            }
+        }.value
+        let (staged, hardware) = try await inspectStagedRestore(restore, in: directory) {
+            try await restoreHardware($0, spec: spec)
+        }
+        let image = URL(fileURLWithPath: staged.path)
+        var ready = false
+        defer { if !ready { try? FileManager.default.removeItem(at: image.deletingLastPathComponent()) } }
         let identity: VZMacMachineIdentifier
         let record: OwnedMacPlatform
         if let prior {
@@ -269,32 +258,49 @@ private func readRestoreRequirements(_ url: URL) async throws -> RestoreRequirem
                 let url = directory.appendingPathComponent(path)
                 if unlink(url.path) != 0 && errno != ENOENT { throw ConfigurationError.invalidBase }
             }
-            try copyRestore(restore, to: image)
         }.value
         disk = try await Task.detached { try diskHandle(spec.disk, directory: directory) }.value
         platform.hardwareModel = hardware
         platform.machineIdentifier = identity
         platform.auxiliaryStorage = try VZMacAuxiliaryStorage(creatingStorageAt: auxiliary, hardwareModel: hardware)
         guard chmod(auxiliary.path, 0o600) == 0 else { throw ConfigurationError.invalidBase }
-        return Self(platform: platform, disk: disk, image: image, directory: directory, run: run, record: record)
+        ready = true
+        return Self(platform: platform, disk: disk, image: image, directory: directory, run: run)
     }
 
-    func finishInstallation() throws {
-        let auxiliary = directory.appendingPathComponent(Self.auxiliaryName)
-        let info = try ownedMacFile(auxiliary)
-        let handle = try FileHandle(forWritingTo: auxiliary)
-        try handle.synchronize()
-        try handle.close()
-        var completed = record
-        completed.installed = MacInstallReceipt(run: run, auxiliaryDevice: info.st_dev, auxiliaryInode: info.st_ino)
-        try persistVMReceipt(completed, named: Self.platformName, in: directory)
-        if let image { _ = unlink(image.path) }
+    private static func installedReceipt(_ platform: OwnedMacPlatform, in directory: URL) throws -> MacInstallReceipt? {
+        for path in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where path.lastPathComponent.hasPrefix("mac-install-") {
+            guard let status = try readOptional(MacInstallOutcome.self, at: path), status.state == .installed else { continue }
+            guard let completion = status.completion, completion.run.instance == platform.instance,
+                  completion.run.generation == status.generation else { throw ConfigurationError.invalidBase }
+            return completion
+        }
+        return platform.installed
+    }
+
+    func recordInstallation(_ state: InstallPhase, reason: PolicyError?) throws {
+        var completion: MacInstallReceipt?
+        if state == .installed {
+            let auxiliary = directory.appendingPathComponent(Self.auxiliaryName)
+            let info = try ownedMacFile(auxiliary)
+            let handle = try FileHandle(forWritingTo: auxiliary)
+            try handle.synchronize()
+            try handle.close()
+            completion = MacInstallReceipt(run: run, auxiliaryDevice: info.st_dev, auxiliaryInode: info.st_ino)
+        }
+        try persistVMReceipt(MacInstallOutcome(generation: run.generation, state: state, reason: reason, completion: completion),
+                             named: "mac-install-\(run.generation.uuidString.lowercased()).json", in: directory)
+        if state == .installed, let image { try? FileManager.default.removeItem(at: image.deletingLastPathComponent()) }
     }
 }
 
 @MainActor func preflightMacGuest(_ spec: Spec) async throws {
     guard let image = spec.macOSRestore else { throw ConfigurationError.restoreRequired }
-    _ = try await restoreHardware(image, spec: spec)
+    let (staged, _) = try await inspectStagedRestore(image, in: FileManager.default.temporaryDirectory) {
+        try await restoreHardware($0, spec: spec)
+    }
+    try FileManager.default.removeItem(at: URL(fileURLWithPath: staged.path).deletingLastPathComponent())
 }
 #else
 struct MacGuestMaterial {}
