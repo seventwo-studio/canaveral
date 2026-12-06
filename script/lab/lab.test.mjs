@@ -230,6 +230,32 @@ test('macOS rehearsal budgets the restore, guest disk and free-space floor', () 
   assert.match(plan('69206016', '3G').stderr, /plan expects free KiB and IPSW bytes/);
 });
 
+test('macOS split budget reserves the internal IPSW copy and the external floor', () => {
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  const plan = (internal, external) => spawnSync(apple, [
+    'macos-split-plan', internal, external, '25595954706',
+  ], { encoding: 'utf8' });
+  assert.equal(plan('94202066', '147849216').status, 0);
+  assert.match(plan('94202065', '147849216').stderr, /split disk budget/);
+  assert.match(plan('94202066', '147849215').stderr, /split disk budget/);
+});
+
+test('macOS split disk guard checks both volumes even when the internal check fails', (t) => {
+  const root = mkdtempSync('/tmp/cnv-split-disk-test.');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const disk = fileURLToPath(new URL('./apple-disk', import.meta.url));
+  writeFileSync(join(root, 'df'), '#!/bin/sh\nprintf "header\\nvolume size used %s capacity mount\\n" "$2"\n', { mode: 0o755 });
+  const env = { ...process.env, PATH: `${root}:${process.env.PATH}` };
+  const sample = (internal, external) => spawnSync(disk, ['sample', internal, external], { env, encoding: 'utf8' });
+  assert.equal(sample('15728640', '104857600').status, 0);
+  assert.match(sample('15728640', '104857599').stderr, /100 GiB running floor \(external\)/);
+  const both = sample('15728639', '104857599');
+  assert.equal(both.status, 1);
+  assert.match(both.stdout, /internal available KiB: 15728639/);
+  assert.match(both.stdout, /external available KiB: 104857599/);
+  assert.match(both.stderr, /15 GiB running floor \(internal\)/);
+});
+
 test('macOS disk guard refuses low or unreadable space and records samples', (t) => {
   const root = mkdtempSync('/tmp/cnv-disk-test.');
   t.after(() => rmSync(root, { recursive: true, force: true }));

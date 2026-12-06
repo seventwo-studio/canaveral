@@ -113,10 +113,19 @@ fn stop_failed_run(driver: &dyn Driver, run: &RunRef) -> Result<()> {
 }
 
 impl Trial {
+    fn external_root(&self) -> Result<Option<PathBuf>> {
+        match fs::read_to_string(self.work.join("external-path")) {
+            Ok(path) => Ok(Some(path.trim().into())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn sample_disk(&self) -> Result<()> {
         let output = Command::new(&self.disk_probe)
             .arg("sample")
             .arg(&self.root)
+            .args(self.external_root()?)
             .output()?;
         use io::Write;
         io::stdout().write_all(&output.stdout)?;
@@ -157,7 +166,7 @@ impl Trial {
         })
     }
 
-    fn record_pid(&self, instance: &Path) -> Result<()> {
+    fn record_pid(&self, instance: &Path) -> Result<u64> {
         use io::Write;
         let record: (Uuid, Value) =
             serde_json::from_slice(&fs::read(instance.join("helper-process.json"))?)?;
@@ -170,7 +179,7 @@ impl Trial {
             "{pid}"
         )?;
         println!("Helper PID: {pid}");
-        Ok(())
+        Ok(pid)
     }
 
     fn launcher(&self) -> Result<()> {
@@ -206,37 +215,52 @@ impl Trial {
                     self.sample_disk()?;
                     last_sample = Instant::now();
                 }
-                let state = driver.observe(&run.instance)?.state;
+                let outcome = apple.observe_macos_install(&run, &owner.token)?;
                 if wall_start.elapsed() >= INSTALL_LIMIT {
                     return Err("macOS install exceeded 90 minutes".into());
                 }
-                if state == VmState::Installing {
-                    if !installing {
-                        println!("Driver observation: Installing");
-                        installing = true;
-                    }
-                    return Ok(None);
+                match outcome {
+                    None => Ok(None),
+                    Some(outcome) => match outcome.state {
+                        VmState::Installing => {
+                            if !installing {
+                                println!("Driver install outcome: Installing");
+                                installing = true;
+                            }
+                            Ok(None)
+                        }
+                        VmState::Installed => {
+                            println!("Driver install outcome: Installed");
+                            self.sample_disk()?;
+                            Ok(Some(start))
+                        }
+                        VmState::InstallCancelled => {
+                            Err("driver install outcome: InstallCancelled".into())
+                        }
+                        VmState::InstallFailed => Err(format!(
+                            "driver install outcome: InstallFailed ({:?})",
+                            outcome.reason
+                        )
+                        .into()),
+                        state => Err(format!("unexpected install outcome {state:?}").into()),
+                    },
                 }
-                if state != VmState::Paused {
-                    return Err(format!("unexpected install state {state:?}").into());
-                }
-                let platform: Value =
-                    serde_json::from_slice(&fs::read(directory.join("mac-platform.json"))?)?;
-                if !platform["installed"].is_object() {
-                    // Replaying the install surfaces a latched asynchronous error.
-                    apple.install_macos(&run, &owner.token)?;
-                    return Err("Paused without a durable macOS install receipt".into());
-                }
-                println!("Driver observation: Paused with a durable install receipt");
-                self.sample_disk()?;
-                Ok(Some(start))
             })
         })();
         let start = match installed {
             Ok(start) => start,
             Err(error) => {
                 eprintln!("Install aborted: {error}");
-                stop_failed_run(&*driver, &run)?;
+                if let Err(stop_error) = stop(&*driver, &run) {
+                    eprintln!("No confirmed stop: {stop_error}; writer uncertain, slot charged.");
+                    return Err(error);
+                }
+                println!(
+                    "Install outcome after stop: {:?}",
+                    apple.observe_macos_install(&run, &owner.token)?
+                );
+                driver.destroy(&run.instance)?;
+                println!("Inventory after aborted install: {}", driver.list()?.len());
                 return Err(error);
             }
         };
@@ -255,8 +279,13 @@ impl Trial {
             driver.resume(&run)?;
             observed(&*driver, &run.instance, VmState::Running)?;
             let running = Instant::now();
+            let mut last_sample = running;
             while running.elapsed() < Duration::from_secs(60) {
                 thread::sleep(Duration::from_secs(1));
+                if last_sample.elapsed() >= DISK_SAMPLE_INTERVAL {
+                    self.sample_disk()?;
+                    last_sample = Instant::now();
+                }
                 let state = driver.observe(&run.instance)?.state;
                 if state != VmState::Running {
                     return Err(
@@ -328,17 +357,25 @@ impl Trial {
             .and_then(|line| line.split_whitespace().nth(3))
             .ok_or("cannot read free disk space")?
             .parse()?;
-        if !disk.status.success() || available < (25_u64 << 20) + 2 * (64 << 10) {
+        let restore_copy = if self.external_root()?.is_some() {
+            let restore = fs::read_to_string(self.work.join("restore-path"))?;
+            fs::metadata(restore.trim())?.len().div_ceil(1024)
+        } else {
+            0
+        };
+        if !disk.status.success() || available < (25_u64 << 20) + 2 * (64 << 10) + restore_copy {
             return Err("slot check does not fit the free-space floor".into());
         }
         let second_guest = second.prepare(Uuid::new_v4(), &spec)?;
         let third_guest = third.prepare(Uuid::new_v4(), &spec)?;
         capacity()?;
+        self.sample_disk()?;
         let first = installed.start_paused(first)?;
         let mut second_run = None;
         let result: Result<()> = (|| {
             self.record_pid(&self.root.join(first.instance.id.to_string()))?;
             capacity()?;
+            self.sample_disk()?;
             let next = second.start_paused(&second_guest.instance)?;
             second_run = Some(next.clone());
             self.record_pid(&roots[0].join(next.instance.id.to_string()))?;
@@ -349,7 +386,8 @@ impl Trial {
                 Err(DriverError::Refused(ErrorCode::MacOsGuestLimitReached)) => {
                     let third_directory = roots[1].join(third_guest.instance.id.to_string());
                     if third_directory.join("helper-process.json").is_file() {
-                        self.record_pid(&third_directory)?;
+                        let pid = self.record_pid(&third_directory)?;
+                        fs::write(self.logs.join("refused-helper.pid"), format!("{pid}\n"))?;
                     }
                     println!("Third guest received typed MacOsGuestLimitReached.");
                 }
@@ -399,7 +437,8 @@ impl Trial {
         let driver = successor.for_supervisor(&owner.token);
         let now =
             || -> Result<u64> { Ok(driver.continuous_now()?.elapsed().as_millis().try_into()?) };
-        let ready: Ready = wait(INSTALL_LIMIT + Duration::from_secs(145), || {
+        // The driver separately bounds restore preflight and configure.
+        let ready: Ready = wait(INSTALL_LIMIT + Duration::from_secs(520), || {
             if let Some(status) = child.0.try_wait()? {
                 return Err(
                     format!("launcher exited before installation and boot: {status}").into(),

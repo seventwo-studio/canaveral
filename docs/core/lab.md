@@ -144,6 +144,7 @@ a separate empty evidence directory for the install rehearsal.
 
 ```sh
 script/lab/apple macos-plan FREE_KIB IPSW_BYTES
+script/lab/apple macos-split-plan INTERNAL_FREE_KIB EXTERNAL_FREE_KIB IPSW_BYTES
 script/lab/apple macos-fetch /path/to/private-fetch-evidence
 script/lab/apple /path/to/worktree REF /path/to/private-run-evidence macos RESTORE_IPSW SHA256
 ```
@@ -159,15 +160,35 @@ Clone refusal stops the rehearsal. Each guest is capped at 8 GiB, with
 60% free memory required before admission. Run one Mac-native rehearsal
 at a time with the Lima guests stopped.
 
+Set `CNV_APPLE_MACOS_WORK_ROOT` to an external scratch directory containing
+the public IPSW, and optionally `CNV_APPLE_MACOS_BUILD_ROOT` to a separate
+build directory on that volume. The split budget reserves 100 GiB free
+externally plus working files and room for one retained disk. The driver
+keeps its active disk, restore staging and private control files in the
+same instance directory, so those stay on the internal volume with the
+journal and evidence. The internal budget reserves 25 GiB free, the disk,
+working files and one full restore copy. The external volume holds the
+public inputs and unsigned build output. Copy the helper and runner back
+to private scratch before signing and running them.
+
+For a fresh account, set `CNV_APPLE_INIT_MACOS_SLOTS=1` after accounting for
+all local guests and disk writers. The signed helper provisions the
+account's empty journal. It refuses to overwrite an existing journal.
+
 The download and installer record free disk space about every 20 seconds.
 Below 15 GiB, the fetch stops the transfer and removes the partial file.
 During installation the harness stops the guest through the driver and
-keeps the evidence. It also stops the guest if the install exceeds 90
+keeps the evidence. With split storage it checks both volumes, with a
+15 GiB internal stop threshold and a 100 GiB external stop threshold.
+It also stops the guest if the install exceeds 90
 minutes. If the framework refuses the 40 GiB disk, report the requested
 minimum if available and leave the disk size unchanged.
 
-The install milestone is the framework installer’s completion reported
-by the driver. The harness then starts the guest, observes `Running` for
+The install milestone is the driver's generation-matched `Installed`
+outcome from `observe_macos_install`. The harness records `InstallFailed`
+with its typed reason and `InstallCancelled` as terminal outcomes. An
+unproved stop leaves the writer uncertain and the slot charged. After
+`Installed`, the harness starts the guest, observes `Running` for
 60 seconds, pauses it and resumes it. It kills the launcher before expiry,
 checks the generation-matched stop proof, and restarts the same instance
 with a fresh generation while checking continuity of the disk, auxiliary
@@ -175,6 +196,8 @@ storage and machine identifier. Admission uses that instance and a second,
 configured but uninstalled guest in a separate root. The third request
 must return the typed limit refusal. With proved stops, the harness retains
 one installed disk at `macos/installed.raw` in the evidence directory.
+With split storage it exports that disk after stop proof and cleanup,
+verifies its digest, and records the external path in the cleanup log.
 The retained disk is an artifact of that instance.
 
 This rehearsal exercises framework lifecycle observations on one Mac.
