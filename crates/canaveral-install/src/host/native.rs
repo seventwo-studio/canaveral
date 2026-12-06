@@ -3,8 +3,8 @@ use crate::{layout::BIND, Error, Layout, Platform, Result, SETUP_FILE};
 use rustix::process::geteuid;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
-    net::TcpStream,
+    io::{self, IsTerminal, Read, Write},
+    net::{SocketAddr, TcpStream},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
@@ -372,7 +372,7 @@ impl Host for NativeHost {
                 (executable.to_str()?, None)
             }
         };
-        probe_state_format(program, owner)
+        probe_state_format(program, owner, Duration::from_secs(8))
     }
 
     fn source_image(&self) -> Result<Vec<u8>> {
@@ -387,25 +387,8 @@ impl Host for NativeHost {
         uuid::Uuid::new_v4().to_string()
     }
 
-    fn api_ready(&self) -> bool {
-        let timeout = Duration::from_millis(300);
-        let Ok(mut stream) = TcpStream::connect_timeout(&BIND.parse().expect("loopback"), timeout)
-        else {
-            return false;
-        };
-        let request = b"GET /api/v1/installation HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n";
-        if stream.set_read_timeout(Some(timeout)).is_err()
-            || stream.set_write_timeout(Some(timeout)).is_err()
-            || stream.write_all(request).is_err()
-        {
-            return false;
-        }
-        let mut first_line = Vec::new();
-        BufReader::new(stream)
-            .take(256)
-            .read_until(b'\n', &mut first_line)
-            .is_ok()
-            && first_line.starts_with(b"HTTP/1.1 401 ")
+    fn api_ready(&self, deadline: Instant) -> bool {
+        probe_api(BIND.parse().expect("loopback"), deadline)
     }
 
     fn pause(&self) {
@@ -452,20 +435,60 @@ impl Host for NativeHost {
     }
 }
 
-fn probe_state_format(program: &str, owner: Option<(u32, u32)>) -> Option<u32> {
-    let output = run_command(
-        program,
-        &["--state-format-version"],
-        owner,
-        Duration::from_secs(8),
-        None,
-    )
-    .ok()?;
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let time_left = deadline.saturating_duration_since(Instant::now());
+    if time_left.is_zero() {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    Ok(time_left)
+}
+
+fn probe_api(address: SocketAddr, deadline: Instant) -> bool {
+    // Limit a silent peer to one short attempt while preserving the overall deadline.
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+    check_api_response(address, deadline).unwrap_or(false)
+}
+
+fn check_api_response(address: SocketAddr, deadline: Instant) -> io::Result<bool> {
+    let mut stream = TcpStream::connect_timeout(&address, remaining(deadline)?)?;
+    let mut request =
+        b"GET /api/v1/installation HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n"
+            .as_slice();
+    while !request.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let written = stream.write(request)?;
+        if written == 0 {
+            return Ok(false);
+        }
+        request = &request[written..];
+    }
+
+    let mut response = [0; 256];
+    let mut received = 0;
+    while received < response.len() {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let read = stream.read(&mut response[received..])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        received += read;
+        if let Some(end) = response[..received].iter().position(|byte| *byte == b'\n') {
+            let line = &response[..=end];
+            return Ok(line.starts_with(b"HTTP/1.1 401 ")
+                && line.ends_with(b"\r\n")
+                && Instant::now() < deadline);
+        }
+    }
+    Ok(false)
+}
+
+fn probe_state_format(program: &str, owner: Option<(u32, u32)>, timeout: Duration) -> Option<u32> {
+    let output = run_command(program, &["--state-format-version"], owner, timeout, None).ok()?;
     output.success().then_some(())?;
     let line = std::str::from_utf8(&output.stdout)
         .ok()?
         .strip_suffix('\n')?;
-    if line.is_empty() || !line.bytes().all(|byte| byte.is_ascii_digit()) {
+    if line.is_empty() || line.len() > 10 || !line.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     line.parse().ok().filter(|value| *value > 0)
@@ -769,6 +792,84 @@ mod tests {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+    use std::{net::TcpListener, sync::mpsc, thread};
+
+    fn loopback(
+        response: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            response(stream);
+        });
+        (address, server)
+    }
+
+    #[test]
+    fn api_probe_rejects_trickling_response_after_deadline() {
+        let (address, server) = loopback(|mut stream| {
+            stream.set_nodelay(true).unwrap();
+            for byte in b"HTTP/1.1 401 Unauthorized\r\n" {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let ready = probe_api(address, start + Duration::from_millis(120));
+        let elapsed = start.elapsed();
+        server.join().unwrap();
+        assert!(!ready);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "probe took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn api_probe_honors_deadline_when_peer_never_replies() {
+        let (release, wait) = mpsc::channel();
+        let (address, server) = loopback(move |_stream| {
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        });
+        let start = Instant::now();
+        let ready = probe_api(address, start + Duration::from_millis(35));
+        let elapsed = start.elapsed();
+        let _ = release.send(());
+        server.join().unwrap();
+        assert!(!ready);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "probe took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn api_probe_requires_a_complete_status_line_within_the_byte_limit() {
+        for (line, expected) in [
+            ("HTTP/1.1 401 Unauthorized\r\n".to_owned(), true),
+            ("HTTP/1.1 401 Unauthorized".to_owned(), false),
+            (format!("HTTP/1.1 401 {}\r\n", "a".repeat(256)), false),
+        ] {
+            let (address, server) = loopback(move |mut stream| {
+                let _ = stream.write_all(line.as_bytes());
+            });
+            let ready = probe_api(address, Instant::now() + Duration::from_secs(1));
+            server.join().unwrap();
+            assert_eq!(ready, expected);
+        }
+    }
 
     #[test]
     fn fake_binary_reports_only_a_positive_state_format_number() {
@@ -783,10 +884,42 @@ mod probe_tests {
             fs::write(&executable, format!("#!/bin/sh\n[ \"$1\" = --state-format-version ] || exit 5\nprintf '{response}'\n")).unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
-                probe_state_format(executable.to_str().unwrap(), None),
+                probe_state_format(executable.to_str().unwrap(), None, Duration::from_secs(2)),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn state_format_command_caps_both_output_streams_and_times_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("candidate with spaces; one program");
+        let program = executable.to_str().unwrap();
+        fs::write(&executable, "#!/bin/sh\n[ \"$1\" = --state-format-version ] && [ \"$PWD\" = / ] || exit 5\nhead -c 131072 /dev/zero\nhead -c 131072 /dev/zero >&2\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = run_command(
+            program,
+            &["--state-format-version"],
+            None,
+            Duration::from_secs(2),
+            None,
+        )
+        .unwrap();
+        assert!(output.success());
+        assert_eq!(output.stdout.len(), 64 * 1024);
+        assert_eq!(output.stderr.len(), 64 * 1024);
+        assert_eq!(
+            probe_state_format(program, None, Duration::from_secs(2)),
+            None
+        );
+
+        fs::write(&executable, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            probe_state_format(program, None, Duration::from_millis(50)),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

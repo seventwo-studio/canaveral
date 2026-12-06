@@ -280,7 +280,9 @@ pub(crate) fn healthy(host: &impl Host, layout: Layout, owner: (u32, u32)) -> Re
         return Ok(false);
     }
     let status = local_status(host, layout, owner, STATUS_TIMEOUT)?;
-    Ok(status.daemon_running && status.raft_running && host.api_ready())
+    Ok(status.daemon_running
+        && status.raft_running
+        && api_is_ready(host, Instant::now() + Duration::from_millis(300)))
 }
 
 pub(crate) fn wait_healthy(host: &impl Host, layout: Layout, owner: (u32, u32)) -> Result<()> {
@@ -296,13 +298,15 @@ pub(crate) fn wait_healthy(host: &impl Host, layout: Layout, owner: (u32, u32)) 
         };
         if service.running {
             let time_left = deadline.saturating_duration_since(Instant::now());
-            // Reserve enough time for the loopback connection, write and read.
-            let time_left = time_left.saturating_sub(Duration::from_secs(1));
             if time_left.is_zero() {
                 break;
             }
             match local_status(host, layout, owner, time_left.min(STATUS_TIMEOUT)) {
-                Ok(status) if status.daemon_running && status.raft_running && host.api_ready() => {
+                Ok(status)
+                    if status.daemon_running
+                        && status.raft_running
+                        && api_is_ready(host, deadline) =>
+                {
                     return Ok(())
                 }
                 Ok(_) | Err(Error::Command(_)) => {}
@@ -315,4 +319,8 @@ pub(crate) fn wait_healthy(host: &impl Host, layout: Layout, owner: (u32, u32)) 
         host.pause();
     }
     Err(Error::Unhealthy)
+}
+
+fn api_is_ready(host: &impl Host, deadline: Instant) -> bool {
+    Instant::now() < deadline && host.api_ready(deadline) && Instant::now() < deadline
 }

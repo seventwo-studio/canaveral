@@ -1,5 +1,8 @@
 use crate::{Error, Layout, Result};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -65,7 +68,7 @@ pub trait Host {
     fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32>;
     fn source_image(&self) -> Result<Vec<u8>>;
     fn new_marker(&self) -> String;
-    fn api_ready(&self) -> bool;
+    fn api_ready(&self, deadline: Instant) -> bool;
     fn pause(&self);
     fn confirm(&self, name: &str) -> Result<bool>;
     fn setup_file(&self, layout: Layout, owner: (u32, u32)) -> Result<bool>;

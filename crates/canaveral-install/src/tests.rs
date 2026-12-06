@@ -602,7 +602,7 @@ impl Host for Fake {
         MARKER.into()
     }
 
-    fn api_ready(&self) -> bool {
+    fn api_ready(&self, _deadline: std::time::Instant) -> bool {
         fs::read(self.path(self.layout.binary))
             .is_ok_and(|bytes| bytes != self.state.borrow().fail_health)
     }
