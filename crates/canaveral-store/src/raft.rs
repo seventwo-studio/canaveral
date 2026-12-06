@@ -767,7 +767,7 @@ impl RaftStateMachine<Types> for Backend {
                     );
                     let outcome = match entry.payload {
                         Payload::Normal(Prepared::Command(command)) => {
-                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
+                            if (database.is_replicated() && crate::clock_tick(&command)) || database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
@@ -785,10 +785,11 @@ impl RaftStateMachine<Types> for Backend {
                             } else {
                                 let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
                                 let renewal = gate.is_renewal(&request.command);
-                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) && !renewal {
+                                let single_voter = crate::replication::single_voter_command(gate.as_ref(), &request.command);
+                                if !gate.requires_leader_proof(&request.command) && !single_voter && !renewal {
                                     return Err(StoreError::Unavailable);
                                 }
-                                if gate.requires_single_voter(&request.command) {
+                                if single_voter {
                                     let membership: Membership = raft_state(&tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
                                     if !matches!(membership.get_joint_config().as_slice(), [voters] if voters.len() == 1) {
                                         previous = Some(entry.log_id);

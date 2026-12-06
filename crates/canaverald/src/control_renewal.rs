@@ -102,6 +102,10 @@ impl ConsensusGate for ControlRenewalGate {
         renewal_command(command).is_some()
     }
 
+    fn requires_single_voter(&self, Command::V2(body): &Command) -> bool {
+        matches!(body.mutation, Mutation::AdvanceClock { .. })
+    }
+
     fn requires_leader_proof(&self, command: &Command) -> bool {
         admission_command(command)
     }

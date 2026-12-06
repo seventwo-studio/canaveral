@@ -589,8 +589,35 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    async fn ephemeral_clock_available(&self) -> StorageResult<bool> {
+        if let Some(lane) = &self.replication {
+            if self.database.gate().is_none() {
+                return Ok(false);
+            }
+            let Some(applied) = self.read_control_snapshot().await? else {
+                return Ok(false);
+            };
+            let (committed, effective) = lane
+                .memberships()
+                .await
+                .map_err(|_| StoreError::Unavailable)?;
+            let revision = (*effective.log_id()).map(replication::Revision::from_log_id);
+            return Ok(revision == Some(applied.membership)
+                && effective.log_id() == committed.log_id()
+                && matches!(effective.get_joint_config().as_slice(), [voters] if voters.len() == 1));
+        }
+        raft::is_only_voter(&self.raft, self.marker.node_id)
+            .await
+            .map_err(|_| StoreError::Unavailable)
+    }
+
     async fn propose(&self, command: Command) -> StorageResult<Outcome> {
-        if !matches_identity(&command, self.identity()) {
+        let Command::V2(body) = &command;
+        let local_clock = clock_tick(&command)
+            && body.actor == Actor::Internal
+            && self.replication.is_none()
+            && self.ephemeral_clock_available().await?;
+        if !local_clock && !matches_identity(&command, self.identity()) {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         if let Some(lane) = &self.replication {
@@ -628,8 +655,14 @@ impl Store for SqliteStore {
     }
 }
 
+fn clock_tick(Command::V2(command): &Command) -> bool {
+    matches!(command.mutation, Mutation::AdvanceClock { .. })
+}
+
 fn matches_identity(Command::V2(command): &Command, identity: Identity) -> bool {
     match (command.actor, &command.mutation) {
+        // Forwarded proposals use the same identity check.
+        (_, Mutation::AdvanceClock { .. }) => false,
         (
             Actor::Internal,
             Mutation::Initialise {

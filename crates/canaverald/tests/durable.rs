@@ -306,7 +306,7 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 21);
+    assert_eq!(local["schemaVersion"], 22);
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -812,7 +812,7 @@ fn state_format_version_is_a_standalone_probe() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 21);
+    assert_eq!(expected, 22);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
@@ -1250,6 +1250,76 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
         .timeout(Duration::from_secs(8))
         .build()
         .unwrap();
+    let org = leader
+        .cli(
+            &control,
+            &["org", "create", "Clock fixture", "--self-owner"],
+        )
+        .await;
+    let org = org["organisation"]["id"].as_str().unwrap();
+    let project = leader
+        .cli(
+            &control,
+            &["project", "--organisation", org, "create", "Clock fixture"],
+        )
+        .await;
+    let project = project["project"]["projectId"].as_str().unwrap();
+    let requests = format!("/api/v1/organisations/{org}/projects/{project}/ephemeral-requests");
+    let list_clock = |address: SocketAddr| {
+        let client = &client;
+        let requests = &requests;
+        async move {
+            let response = client
+                .get(format!("http://{address}{requests}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            response.headers()["canaveral-logical-time"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        }
+    };
+    let initial = list_clock(leader.address).await;
+    timeout(TIMEOUT, async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            poll.tick().await;
+            if list_clock(leader.address).await > initial {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("single control voter never advanced committed time");
+    let queued_path = format!("{requests}/{}", Uuid::new_v4());
+    let created = client.put(format!("http://{}{queued_path}", leader.address))
+        .bearer_auth(token)
+        .header("Operation-Id", Uuid::new_v4().to_string())
+        .json(&json!({
+            "kind": "linux_sandbox", "image": "fixture:1", "imageSource": "installation",
+            "architecture": std::env::consts::ARCH, "workloadKind": "general",
+            "resources": { "cpuMillicores": 1, "memoryBytes": 0, "diskBytes": 0, "gpuMemoryBytes": 0 },
+            "durationSeconds": 60, "priority": 1, "preemptible": true, "access": [],
+            "queueTtlSeconds": 600
+        }))
+        .send().await.unwrap();
+    assert_eq!(created.status(), 201, "{}", created.text().await.unwrap());
+    let explanation = client
+        .get(format!("http://{}{queued_path}/placement", leader.address))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        explanation.status(),
+        200,
+        "{}",
+        explanation.text().await.unwrap()
+    );
     let submit = |addr: SocketAddr, op: Uuid, body: Value| {
         client
             .put(format!(
@@ -1659,6 +1729,32 @@ async fn three_daemons_grow_and_fence_lost_quorum() {
     assert_eq!(prepared.status(), 200, "{}", prepared.text().await.unwrap());
     finalize(live.clone(), op, expected.clone(), true).await;
     let before = control_set(leader.address).await;
+    assert_eq!(
+        before["current"]["voterSets"][0].as_array().unwrap().len(),
+        3
+    );
+    let frozen = list_clock(leader.address).await;
+    for &address in &live {
+        let response = client
+            .get(format!("http://{address}{queued_path}/placement"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "ephemeral_clock_unavailable"
+        );
+        let existing = client
+            .get(format!("http://{address}{queued_path}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(existing.status(), 200);
+        assert_eq!(list_clock(address).await, frozen);
+    }
     assert!(before["awaitingConfirmation"]
         .as_array()
         .unwrap()
@@ -2014,6 +2110,9 @@ async fn open_fixture_replica(control: &WorkingDirectory) -> canaveral_store::Sq
         .attach(PeerIdentity::from_marker(local, 1))
         .unwrap();
     let mut options = ReplicationOptions::new(transport);
+    options.gate = std::sync::Arc::new(canaverald::control_renewal::ControlRenewalGate::new(
+        Default::default(),
+    ));
     options.membership_domain_effect = Some(std::sync::Arc::new(canaverald::ControlDomainEffect));
     let store = SqliteStore::open_replicated(path.join("store/state.sqlite3"), local, options)
         .await

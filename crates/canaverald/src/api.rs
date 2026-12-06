@@ -25,7 +25,7 @@ use std::{
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-mod input;
+pub(crate) mod input;
 
 #[derive(Clone)]
 pub struct ApiConfig {
@@ -111,6 +111,16 @@ enum Endpoint {
     ControlMembership,
     Nodes,
     Placement,
+    EphemeralRequests,
+    EphemeralRequest,
+    CancelEphemeral,
+    RenewEphemeral,
+    ReleaseEphemeral,
+    ExplainEphemeral,
+    OrganisationEphemeralPolicy,
+    OrganisationEphemeralCeiling,
+    ProjectEphemeralPolicy,
+    EphemeralQueue,
     Node,
     NodeUsage,
     JoinMaterial,
@@ -170,6 +180,20 @@ routes! {
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
     GET "/placement" => Placement,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests" => EphemeralRequests,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}" => EphemeralRequest,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}" => EphemeralRequest,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/cancel" => CancelEphemeral,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/renew" => RenewEphemeral,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/release" => ReleaseEphemeral,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-requests/{requestId}/placement" => ExplainEphemeral,
+    GET "/organisations/{organisationId}/ephemeral-policy" => OrganisationEphemeralPolicy,
+    PUT "/organisations/{organisationId}/ephemeral-policy" => OrganisationEphemeralPolicy,
+    GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy" => ProjectEphemeralPolicy,
+    PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy" => ProjectEphemeralPolicy,
+    GET "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
+    PUT "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
+    GET "/ephemeral-queue" => EphemeralQueue,
     GET "/nodes/{nodeId}" => Node,
     GET "/nodes/{nodeId}/usage" => NodeUsage,
     GET "/installation/join-material" => JoinMaterial,
@@ -310,6 +334,7 @@ async fn request_log(mut request: Request, next: Next, limits: Limits) -> Respon
 struct Ids {
     node_id: Option<Uuid>,
     join_token_id: Option<Uuid>,
+    request_id: Option<Uuid>,
     organisation_id: Option<Uuid>,
     organisation_member_id: Option<Uuid>,
     setup_id: Option<Uuid>,
@@ -354,6 +379,9 @@ impl Endpoint {
         Ok(match self {
             Self::Node | Self::Nodes => Collection::Nodes,
             Self::JoinTokens => Collection::JoinTokens,
+            Self::EphemeralRequest | Self::EphemeralRequests => Collection::Ephemeral {
+                project: ids.project()?,
+            },
             Self::Organisation | Self::Organisations => Collection::Organisations,
             Self::OrganisationMember | Self::OrganisationMembers => {
                 Collection::OrganisationMembers {
@@ -379,6 +407,7 @@ impl Endpoint {
     fn object(self, ids: &Ids) -> ApiResult<Object> {
         let id = match self {
             Self::Node => ids.node_id,
+            Self::EphemeralRequest => ids.request_id,
             Self::Organisation => ids.organisation_id,
             Self::OrganisationMember => ids.organisation_member_id,
             Self::Project => ids.project_id,
@@ -431,8 +460,30 @@ async fn dispatch<S: Store + 'static>(
         .await
         .map_err(|_| ErrorCode::InvalidRequest)?;
 
+    let requires_ephemeral_clock = matches!(
+        endpoint,
+        Endpoint::RenewEphemeral | Endpoint::ExplainEphemeral
+    ) || (matches!(endpoint, Endpoint::EphemeralRequest)
+        && protected);
+    if requires_ephemeral_clock
+        && !state
+            .store
+            .ephemeral_clock_available()
+            .await
+            .map_err(crate::ApiError::from)?
+    {
+        return Err(ErrorCode::EphemeralClockUnavailable.into());
+    }
     if expected == Method::GET {
-        return get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await;
+        let mut response =
+            get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await?;
+        if matches!(
+            endpoint,
+            Endpoint::EphemeralRequests | Endpoint::JoinTokens | Endpoint::SetupCredentials
+        ) {
+            timing_headers(&state, &mut response, None).await?;
+        }
+        return Ok(response);
     }
     if matches!(endpoint, Endpoint::ControlMembership) {
         diagnostics::require_operator(&state, credentials.actor, Action::ManageCluster)
@@ -510,14 +561,31 @@ async fn dispatch<S: Store + 'static>(
             mutation,
         })
         .await?;
+    let (outcome, expiry) = match outcome {
+        Applied::Timed {
+            outcome,
+            expires_at,
+        } => (*outcome, Some(expires_at)),
+        other => (other, None),
+    };
     match outcome {
+        Applied::EphemeralPolicyChanged { waiting, held } => Ok(Json(
+            serde_json::json!({ "waitingOverLimit": waiting, "heldOverLimit": held }),
+        )
+        .into_response()),
         Applied::Resource(resource) => {
-            let status = if expected == Method::PUT {
+            let status = if expected == Method::PUT
+                && !matches!(
+                    endpoint,
+                    Endpoint::CancelEphemeral
+                        | Endpoint::RenewEphemeral
+                        | Endpoint::ReleaseEphemeral
+                ) {
                 StatusCode::CREATED
             } else {
                 StatusCode::OK
             };
-            resource_response(status, resource)
+            timed_resource_response(&state, status, resource, expiry).await
         }
         Applied::Empty => {
             let mut response = StatusCode::NO_CONTENT.into_response();
@@ -526,10 +594,60 @@ async fn dispatch<S: Store + 'static>(
                     .headers_mut()
                     .insert(header::SET_COOKIE, auth::cookie("", 0, state.config.secure));
             }
+            if expiry.is_some() {
+                timing_headers(&state, &mut response, expiry).await?;
+            }
             Ok(response)
         }
         _ => Err(ErrorCode::Internal.into()),
     }
+}
+
+async fn timed_resource_response<S: Store>(
+    state: &State<S>,
+    status: StatusCode,
+    resource: Resource,
+    fallback: Option<Timestamp>,
+) -> ApiResult<Response> {
+    let expires_at = match &resource {
+        Resource::Ephemeral(value) => Some(
+            value
+                .lease
+                .map_or(value.spec.queue_deadline, |lease| lease.deadline),
+        ),
+        Resource::JoinToken(value) => Some(value.expires_at),
+        Resource::SetupAudit(value) => Some(value.expires_at),
+        _ => fallback,
+    };
+    let mut response = resource_response(status, resource)?;
+    if expires_at.is_some() {
+        timing_headers(state, &mut response, expires_at).await?;
+    }
+    Ok(response)
+}
+
+pub(crate) async fn timing_headers<S: Store>(
+    state: &State<S>,
+    response: &mut Response,
+    expires_at: Option<Timestamp>,
+) -> ApiResult<()> {
+    let View::Clock(at) = state.read(Actor::Internal, QueryKind::Clock).await?.value else {
+        return Err(ErrorCode::Internal.into());
+    };
+    response
+        .headers_mut()
+        .insert("canaveral-logical-time", header::HeaderValue::from(at));
+    if let Some(expires_at) = expires_at {
+        response.headers_mut().insert(
+            "canaveral-expires-at",
+            header::HeaderValue::from(expires_at),
+        );
+        response.headers_mut().insert(
+            "canaveral-remaining-seconds",
+            header::HeaderValue::from(expires_at.saturating_sub(at)),
+        );
+    }
+    Ok(())
 }
 
 fn version(headers: &axum::http::HeaderMap) -> ApiResult<Option<u64>> {
@@ -620,10 +738,27 @@ async fn get<S: Store>(
             node_id: required(ids.node_id)?,
         },
         Endpoint::JoinMaterial => QueryKind::JoinMaterial,
+        Endpoint::OrganisationEphemeralCeiling => QueryKind::EphemeralCeiling {
+            organisation_id: ids.organisation()?,
+        },
+        Endpoint::EphemeralQueue => QueryKind::EphemeralQueue,
+        Endpoint::ExplainEphemeral => QueryKind::ExplainEphemeral {
+            project: ids.project()?,
+            request_id: required(ids.request_id)?,
+        },
+        Endpoint::OrganisationEphemeralPolicy => {
+            QueryKind::EphemeralPolicy(EphemeralScope::Organisation {
+                organisation_id: ids.organisation()?,
+            })
+        }
+        Endpoint::ProjectEphemeralPolicy => QueryKind::EphemeralPolicy(EphemeralScope::Project {
+            project: ids.project()?,
+        }),
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
         Endpoint::ControlSet => return diagnostics::control_set(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
+        | Endpoint::EphemeralRequests
         | Endpoint::JoinTokens
         | Endpoint::Organisations
         | Endpoint::OrganisationMembers
@@ -636,7 +771,9 @@ async fn get<S: Store>(
         _ => QueryKind::Get(Subject::Object(endpoint.object(ids)?)),
     };
     match state.read(actor, kind).await?.value {
-        View::Resource(resource) => resource_response(StatusCode::OK, resource),
+        View::Resource(resource) => {
+            timed_resource_response(state, StatusCode::OK, resource, None).await
+        }
         View::Me(me) => Ok(Json(me).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
         View::NodeUsage(usage) => Ok(Json(usage).into_response()),
@@ -653,6 +790,9 @@ async fn get<S: Store>(
             }
             Ok(Json(material).into_response())
         }
+        View::EphemeralPlacement(explanation) => Ok(Json(explanation).into_response()),
+        View::EphemeralPolicy(policy) => Ok(Json(policy).into_response()),
+        View::EphemeralQueue(summary) => Ok(Json(summary).into_response()),
         _ => Err(ErrorCode::Internal.into()),
     }
 }

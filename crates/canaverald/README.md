@@ -261,6 +261,14 @@ Set the renewal window below the configured lifetime for normal operation.
 Keep clocks synchronised within 60 seconds. A certificate outside its
 validity interval produces a clock-synchronisation diagnostic.
 
+The logical clock driver requires a standalone Raft voter. With multiple
+voters the clock stands still until the store can prove the issuing node
+led the term that committed the tick. Leases, sessions, setup credentials,
+join tokens, preemption holds and notices do not expire while it stands
+still. Refusal windows do not reopen. The daemon refuses ephemeral
+submissions, renewals and placement explanations with
+`ephemeral_clock_unavailable` (503) when the store cannot advance time.
+
 The listener permits up to 32 simultaneous TLS handshakes, four per IPv4
 /24 or IPv6 /64, with a two-second deadline. It then allows up to six
 seconds for a 16 KiB request and 128 KiB reply. The post-handshake pools

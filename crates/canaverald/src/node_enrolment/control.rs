@@ -1803,12 +1803,15 @@ mod tests {
             store,
             None,
             Actor::Internal,
-            Mutation::SignIn {
-                account_id,
-                checked_version: 1,
-                session_id: Uuid::new_v4(),
-                verifier: operator_session,
-                expires_at: now() + 600,
+            Mutation::RelativeTime {
+                seconds: Some(600),
+                mutation: Box::new(Mutation::SignIn {
+                    account_id,
+                    checked_version: 1,
+                    session_id: Uuid::new_v4(),
+                    verifier: operator_session,
+                    expires_at: 0,
+                }),
             },
             operation(b"session"),
         )
@@ -1930,33 +1933,36 @@ mod tests {
         let expired = CredentialKind::Join.generate().unwrap();
         let revoked = CredentialKind::Join.generate().unwrap();
         let revoked_id = Uuid::new_v4();
-        for (credential, at, id) in [
-            (&expired, now(), Uuid::new_v4()),
-            (&revoked, now(), revoked_id),
-        ] {
+        let mut expired_at = None;
+        for (credential, ttl, id) in [(&expired, 60, Uuid::new_v4()), (&revoked, 600, revoked_id)] {
             let Outcome::V1(applied) = store
                 .propose(Command::V2(CommandV2 {
                     actor: operator,
-                    at,
+                    at: now(),
                     if_match: None,
                     operation: operation(b"test-token"),
                     mutation: Mutation::CreateJoinToken {
                         id,
                         verifier: CredentialKind::Join.verifier(credential).unwrap(),
-                        ttl_seconds: Some(60),
+                        ttl_seconds: Some(ttl),
                         name: None,
                         roles: None,
                     },
                 }))
                 .await
                 .unwrap();
-            assert!(matches!(applied, Applied::Resource(Resource::JoinToken(_))));
+            let Applied::Resource(Resource::JoinToken(token)) = applied else {
+                panic!("join token not issued")
+            };
+            if ttl == 60 {
+                expired_at = Some(token.expires_at);
+            }
         }
+        canaveral_domain::testing::tick_to(&*store, expired_at.unwrap()).await;
         let Outcome::V1(applied) = store
             .propose(Command::V2(CommandV2 {
                 actor: operator,
-                // Advance the committed clock past the 60-second token TTL.
-                at: now() + 120,
+                at: now(),
                 if_match: Some(1),
                 operation: operation(b"revoke"),
                 mutation: Mutation::RevokeJoinToken { id: revoked_id },

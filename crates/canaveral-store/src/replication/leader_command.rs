@@ -202,13 +202,14 @@ impl Replication {
         if self.database.gate().is_none()
             || body.actor != Actor::Internal
             || !bounded_command(&command)
-            || !crate::matches_identity(
-                &command,
-                crate::Identity {
-                    installation_id: self.local.installation_id,
-                    node_id: self.local.node_id,
-                },
-            )
+            || !(crate::clock_tick(&command)
+                || crate::matches_identity(
+                    &command,
+                    crate::Identity {
+                        installation_id: self.local.installation_id,
+                        node_id: self.local.node_id,
+                    },
+                ))
             || !self.requires_leader_proof(&command)
         {
             return Err(refused());

@@ -229,7 +229,11 @@ impl ConsensusGate for TestGate {
         state: &mut GateState<'_>,
     ) -> io::Result<()> {
         let Command::V2(body) = command;
-        if matches!(body.mutation, canaveral_domain::Mutation::Initialise { .. }) {
+        if matches!(
+            body.mutation,
+            canaveral_domain::Mutation::Initialise { .. }
+                | canaveral_domain::Mutation::AdvanceClock { .. }
+        ) {
             assert_eq!(outcome, &Outcome::V1(canaveral_domain::Applied::Empty));
         } else {
             assert!(matches!(
@@ -4549,6 +4553,32 @@ async fn forwarded_node_actors_require_self_or_an_explicit_committed_voter_relay
         command.actor = Actor::Node(actor);
         Request::Propose(Command::V2(command))
     };
+    let ready = |actor| {
+        Request::Propose(Command::V2(canaveral_domain::CommandV2 {
+            actor: Actor::Node(actor),
+            at: 0,
+            operation: None,
+            if_match: None,
+            mutation: canaveral_domain::Mutation::ReadyEphemeral {
+                project: canaveral_domain::ProjectScope {
+                    organisation_id: Uuid::from_u128(2),
+                    project_id: Uuid::from_u128(3),
+                },
+                request_id: Uuid::from_u128(4),
+                lease_id: Uuid::from_u128(5),
+            },
+        }))
+    };
+    assert!(matches!(
+        lane.dispatch(from, ready(own), &mut None).await,
+        Ok(Response::Outcome(Outcome::V1(
+            canaveral_domain::Applied::Rejected(_)
+        )))
+    ));
+    assert!(lane
+        .dispatch(from, ready(foreign), &mut None)
+        .await
+        .is_err());
     assert!(lane.dispatch(from, proposal(own), &mut None).await.is_ok());
     assert!(lane
         .dispatch(from, proposal(foreign), &mut None)
@@ -4644,6 +4674,7 @@ async fn single_voter_command_requires_the_exact_effective_stable_revision() {
             departing: BTreeMap::new(),
         },
     };
+    let at = committed_clock(leader).await;
     let prepared = leader.prepare_membership(change.clone()).await.unwrap();
     group.applied(learner, prepared.index).await;
     group
@@ -4668,6 +4699,28 @@ async fn single_voter_command_requires_the_exact_effective_stable_revision() {
             assert_eq!(view.committed.voter_sets.len(), 1);
             assert_eq!(view.effective.voter_sets.len(), 2);
             let joint = leader.leader_command_authority().await.unwrap();
+            assert!(leader
+                .propose_leader_command(joint, clock_tick(at))
+                .await
+                .is_err());
+            let unchanged = leader
+                .database
+                .snapshot(|rows| {
+                    Ok(canaveral_domain::read_view(
+                        rows,
+                        canaveral_domain::Query {
+                            actor: canaveral_domain::Actor::Internal,
+                            at: 0,
+                            kind: canaveral_domain::QueryKind::Clock,
+                        },
+                    ))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .value;
+            assert_eq!(unchanged, canaveral_domain::View::Clock(at));
             assert_eq!(
                 leader
                     .propose_leader_command(joint, command)
@@ -6389,5 +6442,197 @@ async fn append_gate_screens_only_new_entries_and_refuses_applied_conflicts() {
         .await
         .unwrap();
     assert!(matches!(reply, Response::Append(Ok(Some(id)), _) if id == through));
+    group.close().await;
+}
+
+fn clock_tick(expected_at: u64) -> Command {
+    Command::V2(canaveral_domain::CommandV2 {
+        actor: canaveral_domain::Actor::Internal,
+        at: u64::MAX,
+        operation: None,
+        if_match: None,
+        mutation: canaveral_domain::Mutation::AdvanceClock {
+            expected_at,
+            elapsed_seconds: 1,
+        },
+    })
+}
+
+async fn committed_clock(store: &SqliteStore) -> u64 {
+    let view = store
+        .read(canaveral_domain::Query {
+            actor: canaveral_domain::Actor::Internal,
+            at: u64::MAX,
+            kind: canaveral_domain::QueryKind::Clock,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let canaveral_domain::View::Clock(at) = view.value else {
+        panic!("clock view")
+    };
+    at
+}
+
+#[tokio::test(start_paused = true)]
+async fn clock_requires_the_current_single_voter_proof() {
+    let seed = 9079;
+    println!("seed {seed}: clock admission and stale revision");
+    let mut group = Group::start_group(seed, 1, GateMode::Test, true).await;
+    let stale = group.node(0).leader_command_authority().await.unwrap();
+    group.stage_test_learner(0).await;
+    let leader = group.node(0);
+    let at = committed_clock(leader).await;
+    let tick = clock_tick(at);
+    assert!(leader.ephemeral_clock_available().await.unwrap());
+    assert_eq!(
+        leader.propose(tick.clone()).await.unwrap(),
+        rejected_leader_command()
+    );
+    assert!(leader
+        .propose_leader_command(stale, tick.clone())
+        .await
+        .is_err());
+    let authority = leader.leader_command_authority().await.unwrap();
+    let Command::V2(mut foreign) = tick.clone();
+    foreign.actor = canaveral_domain::Actor::Anonymous;
+    assert_eq!(
+        leader.propose(Command::V2(foreign.clone())).await.unwrap(),
+        rejected_leader_command()
+    );
+    assert!(leader
+        .propose_leader_command(authority, Command::V2(foreign))
+        .await
+        .is_err());
+    assert_eq!(committed_clock(leader).await, at);
+    for _ in 0..2 {
+        assert_eq!(
+            leader
+                .propose_leader_command(authority, tick.clone())
+                .await
+                .unwrap()
+                .outcome,
+            Outcome::V1(canaveral_domain::Applied::Empty)
+        );
+        assert_eq!(committed_clock(leader).await, at + 1);
+    }
+    group.close().await;
+
+    let group = Group::start_group(seed + 1, 3, GateMode::Test, true).await;
+    let leader = group.node(0);
+    let at = committed_clock(leader).await;
+    let tick = clock_tick(at);
+    let authority = leader.leader_command_authority().await.unwrap();
+    assert!(!leader.ephemeral_clock_available().await.unwrap());
+    assert_eq!(
+        group.node(1).propose(tick.clone()).await.unwrap(),
+        rejected_leader_command()
+    );
+    assert!(leader
+        .replication
+        .as_ref()
+        .unwrap()
+        .dispatch(
+            group.identities[1],
+            Request::Propose(tick.clone()),
+            &mut None
+        )
+        .await
+        .is_err());
+    assert!(leader
+        .propose_leader_command(authority, tick)
+        .await
+        .is_err());
+    assert_eq!(committed_clock(leader).await, at);
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_retains_ephemeral_rows_and_pending_clock_authority() {
+    use canaveral_domain::{Collection, Object, Query, QueryKind, Resource, Subject, View};
+    let seed = 9081;
+    println!("seed {seed}: snapshot during pending clock intent");
+    let mut group = Group::start_group(seed, 1, GateMode::Test, true).await;
+    let learner = group.stage_test_learner(0).await;
+    let leader = group.node(0);
+    let (_, project, request_id, _) = crate::tests::seed_ephemeral_queue(leader).await;
+    let at = committed_clock(leader).await;
+    let tick = clock_tick(at);
+    let authority = leader.leader_command_authority().await.unwrap();
+    let pause = Pause::default();
+    *leader
+        .replication
+        .as_ref()
+        .unwrap()
+        .pause_leader_confirmation
+        .lock()
+        .unwrap() = Some(pause.clone());
+    let (result, ()) = tokio::join!(
+        leader.propose_leader_command(authority, tick.clone()),
+        async {
+            tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
+                .await
+                .unwrap();
+            let vote = leader
+                .raft
+                .with_raft_state(|state| *state.vote_ref())
+                .await
+                .unwrap();
+            let image = snapshot::build(&leader.database).await.unwrap();
+            let receiver = group.node(learner);
+            receiver
+                .raft
+                .install_full_snapshot(vote, image)
+                .await
+                .unwrap();
+            receiver
+                .database
+                .run(move |handle| {
+                    let pending = super::leader_command::pending(&handle.connection)?.unwrap();
+                    let pending = serde_json::to_value(pending).unwrap();
+                    assert_eq!(
+                        pending["request"]["authority"],
+                        serde_json::to_value(authority).unwrap()
+                    );
+                    assert_eq!(
+                        pending["request"]["command"],
+                        serde_json::to_value(tick).unwrap()
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let trust = receiver.applied_trust();
+            assert!(trust.borrow().leaf_pins.contains_key(&group.id(learner)));
+            let view = receiver
+                .database
+                .snapshot(move |rows| {
+                    Ok(canaveral_domain::read_view(
+                        rows,
+                        Query {
+                            actor: crate::tests::operator(),
+                            at: u64::MAX,
+                            kind: QueryKind::Get(Subject::Object(Object {
+                                id: request_id,
+                                collection: Collection::Ephemeral { project },
+                            })),
+                        },
+                    ))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .value;
+            assert!(
+                matches!(view, View::Resource(Resource::Ephemeral(request)) if request.id == request_id)
+            );
+            assert_eq!(committed_clock(leader).await, at);
+            pause.resume.notify_one();
+        },
+    );
+    let receipt = result.unwrap();
+    group.applied(learner, receipt.applied.index).await;
+    assert_eq!(committed_clock(group.node(learner)).await, at + 1);
     group.close().await;
 }

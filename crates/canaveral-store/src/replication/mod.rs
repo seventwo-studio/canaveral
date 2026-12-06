@@ -707,7 +707,7 @@ impl Replication {
 
     pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
         self.options.gate.requires_leader_proof(command)
-            || self.options.gate.requires_single_voter(command)
+            || single_voter_command(self.options.gate.as_ref(), command)
             || self.options.gate.is_renewal(command)
     }
 
@@ -788,7 +788,7 @@ impl Replication {
         });
         let single_voter = commands_for_policy
             .clone()
-            .any(|command| self.options.gate.requires_single_voter(command));
+            .any(|command| single_voter_command(self.options.gate.as_ref(), command));
         let renewal = commands_for_policy.any(|command| self.options.gate.is_renewal(command));
         if (single_voter || renewal) && stamped.is_none() {
             return Err(refused());
@@ -1597,6 +1597,10 @@ impl RaftNetworkV2<Types> for Client {
 
 fn deferred() -> RPCError<Types> {
     NetworkError::from_string("consensus admission deferred").into()
+}
+
+pub(crate) fn single_voter_command(gate: &dyn ConsensusGate, command: &Command) -> bool {
+    crate::clock_tick(command) || gate.requires_single_voter(command)
 }
 
 pub(crate) fn bounded_command(command: &Command) -> bool {

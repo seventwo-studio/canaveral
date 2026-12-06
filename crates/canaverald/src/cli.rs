@@ -2,7 +2,7 @@ use crate::{
     config::{self, Serve},
     local, private_file,
 };
-use canaveral_domain::{CredentialKind, ErrorCode, MAX_SETUP_LIFETIME};
+use canaveral_domain::{CredentialKind, ErrorCode};
 use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -398,16 +398,6 @@ fn secret(file: Option<&Path>, prompt: &str) -> Result<String, Failure> {
 fn token(kind: CredentialKind) -> Result<String, Failure> {
     kind.generate()
         .map_err(|_| local("could not generate credentials"))
-}
-
-fn expires_at() -> u64 {
-    // Use a margin so ordinary clock skew does not exceed the 24 hour limit.
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        + MAX_SETUP_LIFETIME
-        - 60
 }
 
 pub async fn run(args: Args) -> Result<Option<Value>, Failure> {

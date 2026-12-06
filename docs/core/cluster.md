@@ -217,8 +217,8 @@ issuance before custody was transferred.
 This slice covers identity, roles, budgets, placement and reservation accounting.
 Liveness, leases, promises, loss, fencing, failover execution, recovery,
 maintenance, mesh behavior, certificate signing and private material are
-outside this contract. Project quotas, queuing and preemption
-remain separate.
+outside this contract. [The ephemeral queue](ephemeral.md) uses the same
+placement and capacity ledger.
 
 Inventory reports can show separate GPU and host memory figures. The hardware
 package must settle how shared physical memory is reported on unified-memory
@@ -226,14 +226,21 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 21. Raft format 18 includes
-the protected execution ledger and retains exact committed renewal confirmations
-across snapshot and restart. Earlier prototype formats require fresh stores.
+version 1. SQLite schema and state format are both 22. Raft format 19 includes
+the ephemeral queue, its leases and the protected execution ledger. It retains
+exact committed renewal confirmations across snapshot and restart. Earlier prototype formats require fresh stores.
 Managed snapshots need a 32 MiB frame limit for the control header.
 The membership policy screens local proposals and first-voter bootstrap.
 Inbound appends, snapshot install and empty learner startup follow the
 committed intent without running that policy. The store rejects
-the parent formats and older prototypes at open.
+the parent formats and older prototypes at open. Replication uses snapshot
+magic `CNVSNP14`, frame magic `CNVC` and TLS ALPN `canaveral-store/12`.
+
+The committed clock advances on a standalone store or under a proven,
+stable single voter. A healthy multi-voter cluster can serve quorum reads
+and ordinary writes, but it does not expire sessions, setup credentials,
+join tokens or receipts. Queue operations that need a ticking clock return
+`ephemeral_clock_unavailable`.
 For development, use a fresh state directory.
 
 ### Replicated control constraints

@@ -4,7 +4,9 @@ use crate::{
     local_status::{self, Monitor},
     node_enrolment, private_file,
 };
-use canaveral_domain::ErrorCode;
+use canaveral_domain::{
+    Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
+};
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
@@ -451,6 +453,7 @@ impl Serve {
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
                     _ = replica_transport => Err(local("replication trust refresh stopped")),
+                    () = drive_clock(&store, replication.is_some(), change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -467,6 +470,92 @@ impl Serve {
             .map_err(|_| local("could not close the durable store"));
         result.and(close)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockAuthority {
+    Local,
+    Replicated(canaveral_store::replication::LeaderCommandAuthority),
+}
+
+async fn clock_authority(store: &SqliteStore, replicated: bool) -> Option<ClockAuthority> {
+    if replicated {
+        let permit = canaverald::control_features::require_ephemeral_clock(store)
+            .await
+            .ok()?;
+        return permit
+            .authority(store)
+            .await
+            .ok()
+            .map(ClockAuthority::Replicated);
+    }
+    matches!(store.ephemeral_clock_available().await, Ok(true)).then_some(ClockAuthority::Local)
+}
+
+async fn drive_clock(
+    store: &SqliteStore,
+    replicated: bool,
+    signal: Option<&canaverald::ChangeSignal>,
+) {
+    let mut authority = clock_authority(store, replicated).await;
+    let mut previous = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let observed = clock_authority(store, replicated).await;
+        if observed != authority {
+            authority = observed;
+            previous = tokio::time::Instant::now();
+            continue;
+        }
+        let Some(elapsed_seconds) = clock_step(&mut previous, tokio::time::Instant::now()) else {
+            continue;
+        };
+        let Some(authority) = authority else { continue };
+        let query = Query {
+            actor: Actor::Internal,
+            at: 0,
+            kind: QueryKind::Clock,
+        };
+        let Ok(Ok(reply)) = store.read(query.clone()).await else {
+            continue;
+        };
+        let View::Clock(expected_at) = reply.value else {
+            continue;
+        };
+        let command = Command::V2(CommandV2 {
+            actor: Actor::Internal,
+            at: 0,
+            if_match: None,
+            operation: None,
+            mutation: Mutation::AdvanceClock {
+                expected_at,
+                elapsed_seconds,
+            },
+        });
+        match authority {
+            ClockAuthority::Local => {
+                let _ = store.propose(command).await;
+            }
+            ClockAuthority::Replicated(authority) => {
+                let _ = store.propose_leader_command(authority, command).await;
+            }
+        }
+        if let (Some(signal), Ok(Ok(after))) = (signal, store.read(query).await) {
+            if after.cursor != reply.cursor {
+                signal.notify();
+            }
+        }
+    }
+}
+
+fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instant) -> Option<u8> {
+    let elapsed = observed.duration_since(*previous).as_secs();
+    if elapsed == 0 {
+        return None;
+    }
+    // Consume this interval even if the caller cannot commit the tick.
+    *previous += std::time::Duration::from_secs(elapsed);
+    Some(elapsed.min(5) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {
@@ -601,6 +690,23 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_step_consumes_elapsed_time_even_when_a_tick_fails() {
+        use std::time::Duration;
+        let start = tokio::time::Instant::now();
+        let observed = |ms| start + Duration::from_millis(ms);
+        let mut baseline = start;
+        assert_eq!(clock_step(&mut baseline, observed(999)), None);
+        // The first proposal fails; no later proposal can reuse its second.
+        assert_eq!(clock_step(&mut baseline, observed(1_000)), Some(1));
+        assert_eq!(clock_step(&mut baseline, observed(1_999)), None);
+        // A stall consumes all seven intervening seconds but contributes five.
+        assert_eq!(clock_step(&mut baseline, observed(8_125)), Some(5));
+        assert_eq!(clock_step(&mut baseline, observed(8_999)), None);
+        assert_eq!(clock_step(&mut baseline, observed(9_000)), Some(1));
+        assert_eq!(baseline, observed(9_000));
+    }
 
     #[tokio::test]
     async fn daemon_reapplies_snapshot_limits_on_startup() {
