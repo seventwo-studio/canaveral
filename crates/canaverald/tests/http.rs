@@ -255,6 +255,9 @@ impl Server {
                         raft_running: true,
                         size_bytes: 0,
                         last_applied: None,
+                        snapshot_size_bytes: None,
+                        snapshot_install_limit_bytes: 0,
+                        snapshot_approaching_limit: false,
                     })
                 })
             },
