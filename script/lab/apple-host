@@ -20,7 +20,7 @@ inventory() {
   local agent='--pidfile[=[:space:]]+(.+)/([^/[:space:]]+)/ha\.pid([[:space:]]|$)'
   local machine='^[^[:space:]]*(Virtualization\.VirtualMachine|qemu-system-[^[:space:]]+|vmware-vmx|VBoxHeadless|prl_vm_app)([[:space:]]|$)'
   local lima_dirs=()
-  snapshot=$(/bin/ps -axo pid=,command=) || return 2
+  snapshot=$(ps -axo pid=,command=) || return 2
   while read -r pid command; do
     [[ $command =~ $is_agent ]] || continue
     if [[ ! $command =~ $agent ]]; then

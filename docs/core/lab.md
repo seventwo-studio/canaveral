@@ -44,13 +44,17 @@ before operating on it. Use a dedicated Lima home and let the harness own
 its instance definitions. Lima caches the downloaded image in its usual
 download cache. Each guest has 4 vCPUs, 6 GiB of RAM and a 30 GiB sparse disk.
 The harness checks host memory pressure and disk availability and allows at
-most two active lab guests in that Lima home. Creation requires 80 GiB free
+most two active lab guests in a default-profile Lima home. Creation requires 80 GiB free
 to allow the new disk to grow while leaving 50 GiB free.
+
+Use the [three-guest cluster recipe](../../script/lab/cluster.md) for the
+smaller, opt-in cluster profile and direct containerd setup.
 
 Guests share Lima's unprivileged `user-v2` network. Use
 `ip -br -4 addr show` in each guest to confirm its address before a
-multi-node trial. Only Lima's loopback SSH listener is forwarded to the Mac.
-Use `run` to reach endpoints bound to guest loopback.
+multi-node trial. Lima automatically forwards only its loopback SSH
+listener. Use `run` to reach guest-loopback endpoints or `forward` for one
+explicit Mac-loopback tunnel.
 Run namespace, routing, service and account operations inside the guest.
 The template has no host mounts, SSH agent forwarding or host bridge.
 [Lima user-mode networking](https://lima-vm.io/docs/config/network/user-v2/).
@@ -141,6 +145,10 @@ budget before downloading. It then verifies the downloaded size and reads
 the image with the framework to check its build, version and hardware
 requirements. It records the SHA-256 and retains a read-only IPSW. Use
 a separate empty evidence directory for the install rehearsal.
+Set `CNV_APPLE_MACOS_WORK_ROOT` on fetch to retain the IPSW on an external
+volume while keeping verification evidence internal. The fetch checks both
+volumes and publishes the image after size, framework metadata and digest
+verification.
 
 ```sh
 script/lab/apple macos-plan FREE_KIB IPSW_BYTES
@@ -189,10 +197,12 @@ all local guests and disk writers. Set `CNV_APPLE_MACOS_ROOTS_FILE` to a
 private JSON file with `{"roots": [...]}` containing the absolute paths of
 all existing Apple driver pools for the account. The harness adds its new
 root. An existing journal requires separate operator reconciliation before
-provisioning. After that reconciliation, the operator may set
-`CNV_APPLE_MIGRATE_LEGACY_SLOTS=1` to archive a verified empty legacy
-journal. This mode requires that the sibling ownership inventory is absent.
-Keep an existing ownership inventory through any repair.
+provisioning. After that reconciliation and after draining account VM
+writers, the operator may set `CNV_APPLE_MIGRATE_LEGACY_SLOTS=1` to
+archive an empty legacy journal. Where an older ownership inventory
+exists, it must agree with the journal and stays in place. Successful
+provisioning with the current helper verifies access to its boot-bound
+POSIX shared-memory watermark.
 
 The download and installer record free disk space about every 20 seconds.
 Below 15 GiB, the fetch stops the transfer and removes the partial file.
@@ -208,7 +218,8 @@ outcome from `observe_macos_install`. The harness records `InstallFailed`
 with its typed reason and `InstallCancelled` as terminal outcomes. The
 driver checks live helper evidence before reporting an in-progress receipt.
 The harness records `mac_os_install_outcome_unavailable` and retains
-unresolved state when there is no proved stop. After
+the media for inspection when installation lacks an `Installed` receipt,
+even if a separate stop is proved. After
 `Installed`, the harness starts the guest, observes `Running` for
 60 seconds, pauses it and resumes it. It kills the launcher before expiry,
 checks the generation-matched stop proof, and restarts the same instance
@@ -220,6 +231,12 @@ one installed disk at `macos/installed.raw` in the evidence directory.
 With split storage it exports that disk after stop proof and cleanup,
 verifies its digest, and records the external path in the cleanup log.
 The retained disk is an artifact of that instance.
+
+The private evidence includes per-PID install and fence NDJSON from
+Unified Log, plus driver stop replies and the generation-matched receipt
+timestamps. A build read from inside the guest needs an existing guest
+access path. The default isolated, headless rehearsal has neither network
+access nor an agent connection.
 
 This rehearsal exercises framework lifecycle observations on one Mac.
 Guest-side readiness, vsock listener provisioning and unattended

@@ -8,7 +8,8 @@ use canaveral_vm::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         process::ExitStatusExt,
@@ -16,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
@@ -94,27 +95,79 @@ fn install_outcome(
     Ok(outcome?)
 }
 
-fn stop(driver: &dyn Driver, run: &RunRef) -> Result<()> {
-    let proof = driver.force_stop(run)?;
-    println!("Driver stop outcome: {proof:?}");
-    if proof != StopOutcome::Stopped {
-        return Err("driver did not prove stop".into());
-    }
-    observed(driver, &run.instance, VmState::Stopped)
-}
-
-fn stop_failed_run(driver: &dyn Driver, run: &RunRef) -> Result<()> {
-    stop(driver, run)?;
-    driver.destroy(&run.instance)?;
-    let remaining = driver.list()?.len();
-    println!("Inventory after aborted run: {remaining}");
-    if remaining != 0 {
-        return Err("runtime inventory remains after abort".into());
-    }
-    Ok(())
+fn unix_ns(time: SystemTime) -> Result<String> {
+    Ok(time
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos()
+        .to_string())
 }
 
 impl Trial {
+    fn write_stop_event(&self, run: &RunRef, directory: &Path, event: Value) -> Result<()> {
+        let process: (Uuid, Value) =
+            serde_json::from_slice(&fs::read(directory.join("helper-process.json"))?)?;
+        if process.0 != run.generation {
+            return Err("helper PID record has a different generation".into());
+        }
+        let record = serde_json::json!({
+            "generation": run.generation,
+            "processID": std::process::id(),
+            "helperPID": process.1["pid"].as_u64().ok_or("helper record has no PID")?,
+            "observedUnixNs": unix_ns(SystemTime::now())?,
+            "event": event,
+        });
+        writeln!(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.logs.join("stop.ndjson"))?,
+            "{record}"
+        )?;
+        Ok(())
+    }
+
+    fn record_stop_receipt(&self, run: &RunRef, directory: &Path) -> Result<()> {
+        let receipt = directory.join("framework-stopped.json");
+        let metadata = match fs::metadata(&receipt) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let generation: Uuid = serde_json::from_slice(&fs::read(receipt)?)?;
+        if generation != run.generation {
+            return Err("stop proof generation mismatch".into());
+        }
+        self.write_stop_event(
+            run,
+            directory,
+            serde_json::json!({
+                "kind": "framework-stop-receipt",
+                "modifiedUnixNs": unix_ns(metadata.modified()?)?,
+            }),
+        )
+    }
+
+    fn stop(&self, driver: &dyn Driver, run: &RunRef, directory: &Path) -> Result<()> {
+        let requested = SystemTime::now();
+        let reply = driver.force_stop(run);
+        self.write_stop_event(
+            run,
+            directory,
+            serde_json::json!({
+                "kind": "driver-stop-reply",
+                "requestedUnixNs": unix_ns(requested)?,
+                "reply": format!("{reply:?}"),
+            }),
+        )?;
+        self.record_stop_receipt(run, directory)?;
+        let proof = reply?;
+        println!("Driver stop outcome: {proof:?}");
+        if proof != StopOutcome::Stopped {
+            return Err("driver did not prove stop".into());
+        }
+        observed(driver, &run.instance, VmState::Stopped)
+    }
+
     fn capacity(&self, guests: &str) -> Result<()> {
         let status = Command::new(self.disk_probe.with_file_name("apple-host"))
             .args(["sample", guests])
@@ -139,7 +192,6 @@ impl Trial {
             .arg(&self.root)
             .args(self.external_root()?)
             .output()?;
-        use io::Write;
         io::stdout().write_all(&output.stdout)?;
         io::stderr().write_all(&output.stderr)?;
         if !output.status.success() {
@@ -275,7 +327,7 @@ impl Trial {
             Ok(start) => start,
             Err(error) => {
                 eprintln!("Install aborted: {error}");
-                if let Err(stop_error) = stop(&*driver, &run) {
+                if let Err(stop_error) = self.stop(&*driver, &run, &directory) {
                     eprintln!("No confirmed stop: {stop_error}; writer uncertain, slot charged.");
                     return Err(error);
                 }
@@ -283,8 +335,7 @@ impl Trial {
                     "Install outcome after stop: {:?}",
                     install_outcome(&apple, &run, &owner.token)?
                 );
-                driver.destroy(&run.instance)?;
-                println!("Inventory after aborted install: {}", driver.list()?.len());
+                println!("Retaining the disk and install receipt for operator inspection.");
                 return Err(error);
             }
         };
@@ -302,6 +353,7 @@ impl Trial {
             driver.arm_deadline(&run, boot_limit, 1)?;
             driver.resume(&run)?;
             observed(&*driver, &run.instance, VmState::Running)?;
+            println!("Guest build verification unavailable with guest network and agent access disabled.");
             let running = Instant::now();
             let mut last_sample = running;
             while running.elapsed() < Duration::from_secs(60) {
@@ -325,7 +377,7 @@ impl Trial {
         })();
         if let Err(error) = boot {
             eprintln!("Boot milestone failed: {error}");
-            stop_failed_run(&*driver, &run)?;
+            self.stop(&*driver, &run, &directory)?;
             return Err(error);
         }
         let deadline = driver
@@ -418,24 +470,29 @@ impl Trial {
                     println!("Third guest received typed MacOsGuestLimitReached.");
                 }
                 Ok(run) => {
-                    stop(&*third, &run)?;
+                    self.stop(&*third, &run, &roots[1].join(run.instance.id.to_string()))?;
                     return Err("third guest was unexpectedly admitted".into());
                 }
                 Err(error) => return Err(error.into()),
             }
             Ok(())
         })();
-        let first_stop = stop(installed, &first);
+        let first_stop = self.stop(
+            installed,
+            &first,
+            &self.root.join(first.instance.id.to_string()),
+        );
         if let Some(run) = second_run {
-            stop(&*second, &run)?;
+            self.stop(&*second, &run, &roots[0].join(run.instance.id.to_string()))?;
         }
         first_stop?;
+        result?;
         second.destroy(&second_guest.instance)?;
         third.destroy(&third_guest.instance)?;
         if !second.list()?.is_empty() || !third.list()?.is_empty() {
             return Err("slot-test inventory is not empty".into());
         }
-        result
+        Ok(())
     }
 
     fn supervise(&self) -> Result<()> {
@@ -506,6 +563,7 @@ impl Trial {
             "Matching generation {} stopped at {stopped} continuous ms.",
             ready.run.generation
         );
+        self.record_stop_receipt(&ready.run, &directory)?;
         if stopped < ready.deadline_ms || stopped >= killed + 5000 {
             return Err("stop proof was outside the deadline-before-grace window".into());
         }
@@ -546,9 +604,9 @@ impl Trial {
             );
             Ok(())
         })();
-        stop(&*driver, &restart)?;
+        self.stop(&*driver, &restart, &directory)?;
         result?;
-        let admission = self.admission(&*driver, &restart.instance, owner.installation);
+        self.admission(&*driver, &restart.instance, owner.installation)?;
         observed(&*driver, &restart.instance, VmState::Stopped)?;
         println!("Inventory before destroy: {}", driver.list()?.len());
         fs::rename(directory.join("disk.raw"), self.logs.join("installed.raw"))?;
@@ -558,7 +616,7 @@ impl Trial {
         if remaining != 0 {
             return Err("runtime inventory remains".into());
         }
-        admission
+        Ok(())
     }
 }
 

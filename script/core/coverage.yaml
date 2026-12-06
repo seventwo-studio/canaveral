@@ -17,6 +17,10 @@ coverage:
       - feature:lab_macos_split_disk_guard
       - feature:lab_macos_host_capacity
       - feature:lab_macos_slot_root_inventory
+      - feature:lab_apple_lifecycle_evidence
+      - feature:lab_linux_cluster_profile
+      - feature:lab_linux_loopback_forward
+      - feature:lab_linux_cluster_recipe
     checks:
       - job: core/lab
         tests:
@@ -36,6 +40,10 @@ coverage:
           - "lab::macOS split disk guard checks both volumes even when the internal check fails"
           - "lab::macOS host budget reserves each guest and enforces the load bound"
           - "lab::macOS slot provisioning keeps the full supplied root inventory"
+          - "lab::Apple evidence keeps only helper lifecycle events for the requested PID"
+          - "lab::cluster profile sizes three guests and reserves host resources"
+          - "lab::HTTP forwarding uses only an owned guest and one foreground loopback tunnel"
+          - "lab::cluster recipe is read-only and runtime installation is sent only to an owned guest"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

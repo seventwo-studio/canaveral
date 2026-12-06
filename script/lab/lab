@@ -9,6 +9,9 @@ Usage: script/lab/lab create NAME [--no-nested]
        script/lab/lab destroy NAME
        script/lab/lab sync NAME WORKTREE [REF]
        script/lab/lab run NAME [--root] -- COMMAND [ARG...]
+       script/lab/lab forward NAME HOST_PORT GUEST_PORT
+       script/lab/lab container-runtime NAME
+       script/lab/lab cluster
        script/lab/lab --help
 
 NAME is cnv-lab- followed by 1–24 lowercase letters, digits or hyphens
@@ -19,6 +22,9 @@ Run streams guest output and returns the command's status.
 
 Use --no-nested on Macs without nested virtualisation.
 CANAVERAL_LAB_HOME overrides the dedicated Lima home (~/.lima-canaveral).
+CANAVERAL_LAB_PROFILE=cluster enables three smaller guests in a dedicated home.
+Forward runs until stopped and binds only to 127.0.0.1 on the Mac.
+Cluster prints the rehearsal recipe without creating guests.
 HELP
 }
 
@@ -38,8 +44,12 @@ if [[ $# == 0 || ( $# == 1 && $1 == --help ) ]]; then
   exit 0
 fi
 verb=$1
+if [[ $verb == cluster && ( $# == 1 || ( $# == 2 && $2 == --help ) ) ]]; then
+  cat "$(dirname "${BASH_SOURCE[0]}")/cluster.md"
+  exit
+fi
 case "$verb" in
-  create|start|stop|destroy|sync|run)
+  create|start|stop|destroy|sync|run|forward|container-runtime)
     if [[ $# == 2 && $2 == --help ]]; then usage; exit 0; fi ;;
   *) bad_usage "unknown verb: $verb" ;;
 esac
@@ -52,9 +62,10 @@ case "$verb" in
       [[ $# == 2 ]] || bad_usage 'create requires NAME [--no-nested]'
     fi
     ;;
-  start|stop|destroy) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
+  start|stop|destroy|container-runtime) [[ $# == 2 ]] || bad_usage "$verb requires NAME" ;;
   sync) [[ $# == 3 || $# == 4 ]] || bad_usage 'sync requires NAME WORKTREE [REF]' ;;
   run) [[ $# -ge 4 ]] || bad_usage 'run requires NAME [--root] -- COMMAND [ARG...]' ;;
+  forward) [[ $# == 4 ]] || bad_usage 'forward requires NAME HOST_PORT GUEST_PORT' ;;
 esac
 name=$2
 shift 2
@@ -67,6 +78,12 @@ if ! valid_name; then
 fi
 
 guest_env=(env)
+valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 )); }
+if [[ $verb == forward ]]; then
+  if ! valid_port "$1" || ! valid_port "$2"; then
+    bad_usage 'ports must be decimal integers from 1 to 65535'
+  fi
+fi
 if [[ $verb == run ]]; then
   if [[ $1 == --root ]]; then
     guest_env=(sudo -n -- env)
@@ -79,6 +96,15 @@ fi
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 export LIMA_HOME="${CANAVERAL_LAB_HOME:-$HOME/.lima-canaveral}"
 [[ $LIMA_HOME == /* ]] || die 'CANAVERAL_LAB_HOME must be absolute'
+profile=${CANAVERAL_LAB_PROFILE:-default}
+case "$profile" in
+  default) ;;
+  cluster)
+    [[ -n ${CANAVERAL_LAB_HOME:-} ]] || die 'the cluster profile needs an explicit dedicated CANAVERAL_LAB_HOME'
+    create_options=(--nested-virt=false --cpus=2 --memory=4 --disk=16)
+    ;;
+  *) die 'unknown lab capacity profile' ;;
+esac
 instance="$LIMA_HOME/$name"
 config="$instance/lima.yaml"
 owner="$instance/.canaveral-lab.yaml"
@@ -102,27 +128,62 @@ lock_lifecycle() {
 }
 
 check_capacity() {
-  local other status active=0 required=$1
+  local other status active=0 required_kib=$(($1 * 1024 * 1024)) cluster_count=0 allocated=0 blocks
   for other in "$LIMA_HOME"/cnv-lab-*; do
-    [[ -d $other && ! -L $other && ${other##*/} != "$name" ]] || continue
+    [[ -d $other && ! -L $other ]] || continue
+    if [[ $profile == cluster ]]; then
+      [[ -f $other/.canaveral-lab-cluster && ! -L $other/.canaveral-lab-cluster ]] ||
+        die 'the cluster profile requires a dedicated Lima home'
+      cluster_count=$((cluster_count + 1))
+      if [[ -f $other/disk && ! -L $other/disk ]]; then
+        blocks=$(du -k "$other/disk" | awk 'NR == 1 {print $1}')
+        [[ $blocks =~ ^[0-9]+$ ]] || die 'cannot size the cluster guest disk'
+        if (( blocks > 16 * 1024 * 1024 )); then blocks=$((16 * 1024 * 1024)); fi
+        allocated=$((allocated + blocks))
+      fi
+    fi
+    [[ ${other##*/} != "$name" ]] || continue
     status=$(limactl list --format '{{.Status}}' "${other##*/}")
     if [[ $status != Stopped ]]; then
       active=$((active + 1))
     fi
   done
-  [[ $active -lt 2 ]] || die 'two lab instances are already active'
-
-  memory_pressure -Q
+  if [[ $profile == cluster ]]; then
+    [[ $active -lt 3 ]] || die 'three cluster guests are already active'
+    if [[ $verb == create && $cluster_count -ge 3 ]]; then die 'the cluster already has three guests'; fi
+    local remaining=$((3 - active))
+    if [[ $verb == start ]] && [[ $(limactl list --format '{{.Status}}' "$name") == Running ]]; then
+      remaining=$((remaining - 1))
+    fi
+    local inventory busy_cpus memory total load
+    inventory=$("$script_dir/apple-host" inventory) || die 'cannot account for active host virtual machines'
+    busy_cpus=$(awk -F '\t' '/^Active Lima guest/ { total += $2 } END {print total+0}' <<< "$inventory")
+    total=$(sysctl -n hw.logicalcpu)
+    [[ $total =~ ^[0-9]+$ && $((busy_cpus + 2 * remaining + 4)) -le $total ]] ||
+      die 'cluster plus active VMs must leave four logical CPUs for the host'
+    total=$(sysctl -n hw.memsize)
+    memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
+    load=$(sysctl -n vm.loadavg | awk '{ print $2 }')
+    awk -v total="$total" -v free="$memory" -v load="$load" -v remaining="$remaining" 'BEGIN {
+      exit !(total ~ /^[0-9]+$/ && free ~ /^[0-9]+$/ && free <= 100 &&
+             load ~ /^[0-9]+([.][0-9]+)?$/ && load < 12 &&
+             total * free / 100 >= (8 + 4 * remaining) * 1073741824)
+    }' || die 'cluster needs load below 12 and 8 GiB free after its remaining guests'
+    required_kib=$(((50 + 3 * 16) * 1024 * 1024 - allocated))
+  else
+    [[ $active -lt 2 ]] || die 'two lab instances are already active'
+    memory_pressure -Q
+  fi
   local available
   available=$(df -Pk "$LIMA_HOME" | awk 'NR == 2 { print $4 }')
-  [[ $available =~ ^[0-9]+$ && $available -ge $((required * 1024 * 1024)) ]] \
-    || die "need at least $required GiB free on the Lima volume"
+  [[ $available =~ ^[0-9]+$ && $available -ge $required_kib ]] \
+    || die "need at least $(((required_kib + 1048575) / 1048576)) GiB free on the Lima volume"
 }
 
 boot() {
   limactl start --timeout=10m "$name"
   if [[ ! -f $instance/.lab-provisioned ]]; then
-    limactl shell --workdir / "$name" bash -s < "$script_dir/provision.sh"
+    limactl shell --workdir / "$name" bash -s -- "$profile" < "$script_dir/provision.sh"
     touch "$instance/.lab-provisioned"
   fi
 }
@@ -150,6 +211,7 @@ case "$verb" in
     # Lima may leave instance metadata behind if image preparation fails.
     # Keep it identifiable so the author can inspect or remove that instance.
     if [[ -f $config && ! -L $config && ! -L $instance ]]; then cp "$config" "$owner"; fi
+    if [[ $profile == cluster && -f $owner && ! -L $owner ]]; then touch "$instance/.canaveral-lab-cluster"; fi
     if [[ $create_status != 0 ]]; then exit "$create_status"; fi
     check_owner
     boot
@@ -157,6 +219,12 @@ case "$verb" in
   start)
     lock_lifecycle
     check_owner
+    if [[ $profile == cluster ]]; then
+      [[ -f $instance/.canaveral-lab-cluster && ! -L $instance/.canaveral-lab-cluster ]] ||
+        die 'instance was created without the cluster profile'
+    elif [[ -f $instance/.canaveral-lab-cluster ]]; then
+      die 'this instance requires the cluster capacity profile'
+    fi
     check_capacity 50
     boot
     ;;
@@ -197,5 +265,23 @@ case "$verb" in
       "PATH=$guest_lab/cargo/bin:$guest_lab/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
       "CARGO_HOME=$guest_lab/cargo" "RUSTUP_HOME=$guest_lab/rustup" \
       "CARGO_TARGET_DIR=$guest_lab/target" CARGO_BUILD_JOBS=2 "$@"
+    ;;
+  forward)
+    endpoint=$(limactl list --json "$name" | jq -er '
+      select(.status == "Running" and .sshAddress == "127.0.0.1") |
+      [.config.user.name, .sshLocalPort, .IdentityFile] | @tsv') ||
+      die 'forward requires a running guest with loopback SSH'
+    IFS=$'\t' read -r ssh_user ssh_port identity <<< "$endpoint"
+    if [[ ! $ssh_user =~ ^[a-zA-Z_][a-zA-Z_0-9.-]*$ || $identity != /* || ! -f $identity ||
+      ! -f $instance/ssh.known_hosts || -L $instance/ssh.known_hosts ]] ||
+      ! valid_port "$ssh_port"; then die 'invalid Lima SSH endpoint'; fi
+    exec ssh -F /dev/null -N -T -o BatchMode=yes -o ExitOnForwardFailure=yes \
+      -o GatewayPorts=no -o IdentitiesOnly=yes -o IdentityAgent=none \
+      -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+      -o "HostKeyAlias=lima-$name" -o "UserKnownHostsFile=$instance/ssh.known_hosts" \
+      -i "$identity" -p "$ssh_port" -L "127.0.0.1:$1:127.0.0.1:$2" "$ssh_user@127.0.0.1"
+    ;;
+  container-runtime)
+    limactl shell --workdir "$guest_lab/source" "$name" bash -s < "$script_dir/container-runtime.sh"
     ;;
 esac

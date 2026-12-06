@@ -3,11 +3,13 @@
 set -euo pipefail
 
 lab=/opt/canaveral-lab
+runtime_packages=()
+if [[ ${1:-default} == cluster ]]; then runtime_packages=(e2fsprogs util-linux); fi
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   build-essential ca-certificates curl xz-utils git jq pkg-config \
   iproute2 iputils-ping kmod tcpdump wireguard-tools xxd \
-  qemu-system-arm qemu-utils busybox-static cpio
+  qemu-system-arm qemu-utils busybox-static cpio "${runtime_packages[@]}"
 
 sudo -n install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$lab"
 mkdir -p "$lab/bin" "$lab/source" "$lab/target" "$lab/cargo" "$lab/rustup"

@@ -59,6 +59,7 @@ echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
   };
   return {
     root,
+    executable,
     archive: env.LAB_TEST_ARCHIVE,
     run(args, overrides) {
       return spawnSync(cli, args, { env: { ...env, ...overrides }, encoding: 'utf8' });
@@ -140,6 +141,63 @@ test('creation bounds capacity and subsequent lifecycle operations use the owned
   assert.ok(!calls.includes('--force'));
   assert.equal(calls.filter(arg => arg === 'shell').length, 1, 'provision only on the first boot');
   for (const verb of ['create', 'start', 'stop', 'delete']) assert.ok(calls.includes(verb));
+});
+
+test('cluster profile sizes three guests and reserves host resources', t => {
+  const lab = fixture(t);
+  lab.executable('ps', '#!/bin/sh\nexit 0\n');
+  lab.executable('memory_pressure', '#!/bin/sh\nprintf "System-wide memory free percentage: 91%%\\n"\n');
+  lab.executable('sysctl', '#!/bin/sh\ncase "$2" in hw.logicalcpu) echo "${LAB_TEST_CPUS:-14}" ;; hw.memsize) echo 38654705664 ;; vm.loadavg) echo "{ ${LAB_TEST_LOAD:-5.32} 5.50 5.47 }" ;; esac\n');
+  const profile = { CANAVERAL_LAB_PROFILE: 'cluster', LAB_TEST_FREE_KIB: '110000000' };
+  const create = (name, env = {}) => lab.run(['create', name], { ...profile, ...env });
+  assert.match(create('cnv-lab-c1', { LAB_TEST_FREE_KIB: '100000000' }).stderr, /98 GiB/);
+  assert.match(create('cnv-lab-c1', { LAB_TEST_CPUS: '9' }).stderr, /four logical CPUs/);
+  assert.match(create('cnv-lab-c1', { LAB_TEST_LOAD: '12' }).stderr, /load below 12/);
+  assert.equal(create('cnv-lab-c1').status, 0);
+  assert.equal(create('cnv-lab-c2', { LAB_TEST_INSTANCE_STATUS: 'Running' }).status, 0);
+  assert.equal(create('cnv-lab-c3', { LAB_TEST_INSTANCE_STATUS: 'Running' }).status, 0);
+  assert.match(create('cnv-lab-c4', { LAB_TEST_INSTANCE_STATUS: 'Running' }).stderr, /three cluster guests/);
+  for (const arg of ['--cpus=2', '--memory=4', '--disk=16', '--nested-virt=false']) {
+    assert.equal(lab.calls().filter(call => call === arg).length, 3);
+  }
+  lab.instance('cnv-lab-legacy');
+  assert.match(create('cnv-lab-c4').stderr, /dedicated Lima home/);
+});
+
+test('HTTP forwarding uses only an owned guest and one foreground loopback tunnel', t => {
+  const lab = fixture(t);
+  const instance = lab.instance('cnv-lab-a');
+  writeFileSync(join(instance, 'ssh.known_hosts'), '');
+  writeFileSync(join(lab.root, 'identity'), '');
+  lab.executable('limactl', '#!/bin/sh\njq -cn --arg identity "$LIMA_HOME/identity" --arg address "${LAB_TEST_SSH_ADDRESS:-127.0.0.1}" \'{status:"Running",sshAddress:$address,sshLocalPort:22022,IdentityFile:$identity,config:{user:{name:"guest"}}}\'\n');
+  lab.executable('ssh', '#!/bin/sh\nprintf "%s\\0" ssh "$@" >> "$LAB_TEST_CALLS"\nexit 47\n');
+  assert.equal(lab.run(['forward', 'cnv-lab-a', '0', '8080']).status, 2);
+  assert.equal(lab.run(['forward', 'cnv-lab-a', '18080', '65536']).status, 2);
+  assert.equal(lab.run(['forward', 'cnv-lab-foreign', '18080', '8080']).status, 1);
+  const command = ['forward', 'cnv-lab-a', '18080', '8080'];
+  assert.match(lab.run(command, { LAB_TEST_SSH_ADDRESS: '0.0.0.0' }).stderr, /loopback SSH/);
+  assert.deepEqual(lab.calls(), []);
+  assert.equal(lab.run(command).status, 47);
+  const ssh = lab.calls();
+  assert.deepEqual(ssh.slice(0, 5), ['ssh', '-F', '/dev/null', '-N', '-T']);
+  assert.deepEqual(ssh.slice(-3), ['-L', '127.0.0.1:18080:127.0.0.1:8080', 'guest@127.0.0.1']);
+  assert.ok(ssh.includes('ExitOnForwardFailure=yes'));
+  assert.ok(ssh.includes('StrictHostKeyChecking=yes'));
+  assert.ok(!ssh.includes('-f'));
+});
+
+test('cluster recipe is read-only and runtime installation is sent only to an owned guest', t => {
+  const lab = fixture(t);
+  const recipe = lab.run(['cluster']);
+  assert.equal(recipe.status, 0);
+  assert.match(recipe.stdout, /DAEMON PLACEHOLDER/);
+  assert.match(recipe.stdout, /cargo build --locked -p canaverald/);
+  assert.match(recipe.stdout, /require exactly 200/);
+  assert.equal(lab.run(['container-runtime', 'cnv-lab-foreign']).status, 1);
+  assert.deepEqual(lab.calls(), []);
+  lab.instance('cnv-lab-a');
+  assert.equal(lab.run(['container-runtime', 'cnv-lab-a']).status, 0);
+  assert.deepEqual(lab.calls(), ['--tty=false', 'shell', '--workdir', '/opt/canaveral-lab/source', 'cnv-lab-a', 'bash', '-s']);
 });
 
 test('run preserves arguments, stdout, stderr and the guest exit status', t => {
@@ -257,6 +315,29 @@ test('macOS slot provisioning keeps the full supplied root inventory', (t) => {
   assert.equal(inventory('{"roots":["relative"]}').status, 5);
   assert.equal(inventory('{"roots":["/valid",null]}').status, 5);
   assert.equal(inventory('{"roots":[]} {"roots":[]}').status, 5);
+});
+
+test('Apple evidence keeps only helper lifecycle events for the requested PID', () => {
+  const filter = fileURLToPath(new URL('./apple-events.jq', import.meta.url));
+  const events = [
+    { timestamp: 't1', processID: 42, eventMessage: 'installer callback succeeded; state=2 progress=1.0', path: '/private/data' },
+    { timestamp: 't2', processID: 42, eventMessage: 'install guest-stop delegate called' },
+    { timestamp: 't3', processID: 42, eventMessage: 'checking for install halt; framework state=1' },
+    { timestamp: 't4', processID: 42, eventMessage: 'launcher loss source: control pipe ended' },
+    { timestamp: 't5', processID: 42, eventMessage: 'installer callback succeeded; state=2 progress=/private/data' },
+    { timestamp: 't6', processID: 11, eventMessage: 'installer callback succeeded; state=2 progress=1.0' },
+    { timestamp: 't7', processID: 42, eventMessage: 'framework stop proof persisted' },
+  ];
+  const collect = category => {
+    const result = spawnSync('jq', ['-c', '--argjson', 'pid', '42', '--arg', 'category', category, '-f', filter], {
+      input: events.map(event => JSON.stringify(event)).join('\n'), encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  };
+  assert.deepEqual(collect('install'), events.slice(0, 3).map(({ timestamp, processID, eventMessage }) =>
+    ({ timestamp, processID, category: 'install', eventMessage })));
+  assert.deepEqual(collect('fence').map(event => event.timestamp), ['t4', 't7']);
 });
 
 test('macOS host budget reserves each guest and enforces the load bound', () => {

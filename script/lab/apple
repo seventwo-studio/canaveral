@@ -26,16 +26,36 @@ slot_roots() {
 }
 archive_legacy_slots() {
   local directory="$HOME/.canaveral-macos-slots" ownership="$HOME/.canaveral-macos-slots.ownership"
-  local journal="$directory/slots.json" backup mode
+  local journal="$directory/slots.json" backup mode writers
   [[ -d $directory && ! -L $directory && -O $directory && -f $journal && ! -L $journal && -O $journal &&
-    ! -e $ownership && ! -L $ownership ]] || fail 'legacy migration requires the original private journal and no ownership inventory'
+    ! -L $ownership ]] || fail 'legacy migration requires private journal paths'
   mode=$(stat -f %Lp "$directory")
   (( (8#$mode & 0077) == 0 )) || fail 'legacy journal directory must be owner-only'
   mode=$(stat -f %Lp "$journal")
   (( (8#$mode & 0077) == 0 )) || fail 'legacy journal must be owner-only'
-  jq -e 'type == "object" and (keys | sort) == ["host", "reservations"] and
-    (.host | type == "string" and length > 0) and .reservations == []' "$journal" >/dev/null ||
-    fail 'legacy migration requires an empty, readable pre-inventory journal'
+  if [[ -d $ownership ]]; then
+    [[ -O $ownership && -f $ownership/owners.json && ! -L $ownership/owners.json &&
+      -O $ownership/owners.json ]] || fail 'cannot verify the existing ownership inventory'
+    for location in "$ownership" "$ownership/owners.json"; do
+      mode=$(stat -f %Lp "$location")
+      (( (8#$mode & 0077) == 0 )) || fail 'ownership inventory must be owner-only'
+    done
+    jq -es 'length == 2 and .[0] == .[1] and (.[0] | type == "object" and
+      (keys | sort) == ["host", "reservations", "roots", "sequence"] and
+      (.host | type == "string" and length > 0) and (.roots | type == "array") and
+      (.sequence | type == "number" and . > 0) and .reservations == [])' \
+      "$journal" "$ownership/owners.json" >/dev/null ||
+      fail 'upgrade requires matching empty journals from before the boot-bound watermark'
+  else
+    [[ ! -e $ownership ]] || fail 'unexpected ownership inventory path'
+    jq -e 'type == "object" and (keys | sort) == ["host", "reservations"] and
+      (.host | type == "string" and length > 0) and .reservations == []' "$journal" >/dev/null ||
+      fail 'legacy migration requires an empty, readable pre-inventory journal'
+  fi
+  writers=$(ps -axo uid=,comm=) || fail 'cannot census account VM writers before moving the legacy journal'
+  if awk -v owner="$(id -u)" '$1 == owner && /CanaveralVMHelper|CanaveralVMRunner|com.apple.Virtualization|\/VirtualMachine$/ { found=1 } END { exit !found }' <<< "$writers"; then
+    fail 'account VM writers must drain before moving the legacy journal'
+  fi
   backup=$(mktemp -d "$directory/legacy.XXXXXXXX")
   mv -- "$journal" "$backup/slots.json"
   printf 'Archived the empty legacy journal at %s.\n' "$backup/slots.json" >> "$evidence/slots.log"
@@ -132,6 +152,16 @@ external_build=''
 local_stage_ready=false
 runtime_dir=/private/tmp
 provision_slots=false
+external_copy_kib=0
+if $fetch_restore && [[ -n ${CNV_APPLE_MACOS_WORK_ROOT:-} ]]; then
+  external=$(cd "$CNV_APPLE_MACOS_WORK_ROOT" && pwd -P)
+  runtime_device=$(stat -f %d "$runtime_dir")
+  [[ $(stat -f %d "$external") != "$runtime_device" && $(stat -f %d "$evidence") == "$runtime_device" ]] ||
+    fail 'split restore fetch requires external restore storage and internal evidence'
+  if git -C "$external" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    fail 'external restore storage must be outside any Git worktree'
+  fi
+fi
 if [[ ${modes[0]} == macos ]] && ! $fetch_restore; then
   if [[ ${CNV_APPLE_INIT_MACOS_SLOTS:-} == 1 ]]; then
     provision_slots=true
@@ -164,7 +194,7 @@ if [[ ${modes[0]} == macos ]] && ! $fetch_restore; then
   fi
 fi
 minimum_kib=$(macos_required_kib 0)
-if [[ -n $external ]]; then minimum_kib=$(macos_required_kib "$restore_bytes"); fi
+if [[ -n $external ]] && ! $fetch_restore; then minimum_kib=$(macos_required_kib "$restore_bytes"); fi
 preflight() {
   date -u '+%FT%TZ'
   memory_pressure -Q
@@ -172,6 +202,7 @@ preflight() {
   if [[ ${modes[0]} == macos ]]; then LC_ALL=C df -Pk "$evidence"; else df -h /; fi
   if $fetch_restore; then
     printf 'macOS download budget: %s KiB plus the restore image.\n' "$minimum_kib"
+    if [[ -n $external ]]; then LC_ALL=C df -Pk "$external"; fi
   elif [[ -n $restore ]]; then
     printf 'macOS launch budget: %s KiB free required with the restore image already on disk.\n' "$minimum_kib"
     if [[ -n $external ]]; then
@@ -196,7 +227,8 @@ check_capacity() {
     [[ $available =~ ^[0-9]+$ && $available -ge $minimum_kib ]] || fail 'macOS rehearsal does not fit the disk budget'
     if [[ -n $external ]]; then
       available=$(LC_ALL=C df -Pk "$external" | awk 'NR == 2 { print $4 }')
-      [[ $available =~ ^[0-9]+$ && $available -ge $(macos_external_required_kib) ]] || fail 'macOS rehearsal does not fit the external disk budget'
+      [[ $available =~ ^[0-9]+$ && $available -ge $(( $(macos_external_required_kib) + external_copy_kib )) ]] ||
+        fail 'macOS rehearsal does not fit the external disk budget'
     fi
     if $fetch_restore; then
       local memory
@@ -230,7 +262,7 @@ check_macos_host() {
   done
 }
 preflight | tee "$evidence/preflight.log"
-if [[ -n $restore ]]; then check_macos_host "$evidence/preflight.log"; fi
+if [[ -n $restore || -n $external ]]; then check_macos_host "$evidence/preflight.log"; fi
 check_capacity
 
 if [[ -n $external ]]; then
@@ -241,6 +273,7 @@ fi
 build_work=''
 state=''
 partial=''
+transfer=''
 download=''
 retained=''
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
@@ -250,6 +283,7 @@ cleanup() {
     wait "$download" 2>/dev/null || true
   fi
   if [[ -n $partial ]]; then rm -f -- "$partial"; fi
+  if [[ -n $transfer ]]; then rmdir "$transfer"; fi
   if [[ -n $retained ]]; then rm -rf -- "$retained"; fi
   if [[ -n $state ]]; then
     if [[ -n $(find "$state" \( -type s -o -type p -o -name disk.raw -o -name run.json \) -print -quit) ]]; then
@@ -271,7 +305,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 work=$(cd "$work" && pwd -P)
 build_work=$work
-if [[ -n $external ]]; then build_work=$(mktemp -d "$external_build/cnv-apple-build.XXXXXXXX"); fi
+if [[ -n $external_build ]]; then build_work=$(mktemp -d "$external_build/cnv-apple-build.XXXXXXXX"); fi
 export CLANG_MODULE_CACHE_PATH="$build_work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE="$build_work/clang-cache"
 
 sign_development() {
@@ -315,11 +349,20 @@ if $fetch_restore; then
   restore_bytes=$(awk 'tolower($1) == "content-length:" { sub(/\r$/, "", $2); length_bytes = $2 } END { print length_bytes }' "$work/headers")
   [[ $restore_bytes =~ ^[1-9][0-9]{0,13}$ ]] || fail 'Apple restore content length is missing'
   minimum_kib=$(macos_required_kib "$restore_bytes")
+  if [[ -n $external ]]; then external_copy_kib=$(((restore_bytes + 1023) / 1024)); fi
   printf 'Apple restore bytes: %s\nRequired available KiB: %s\n' "$restore_bytes" "$minimum_kib" >> "$evidence/preflight.log"
   LC_ALL=C df -Pk "$evidence" | tee -a "$evidence/preflight.log"
   check_capacity
-  partial="$evidence/restore.partial.ipsw"
-  "$script_dir/apple-disk" watch "$evidence" "$evidence/download-disk.log" \
+  destination="$evidence/restore.ipsw"
+  guard=(watch)
+  if [[ -n $external ]]; then
+    destination="$external/restore.ipsw"
+    [[ ! -e $destination && ! -L $destination ]] || fail 'external restore destination already exists'
+    transfer=$(mktemp -d "$external/.cnv-fetch.XXXXXXXX")
+    guard=(watch-pair "$external")
+  fi
+  partial="${transfer:-$evidence}/restore.partial.ipsw"
+  "$script_dir/apple-disk" "${guard[@]}" "$evidence" "$evidence/download-disk.log" \
     /usr/bin/curl -q --proto '=https' --fail --silent --connect-timeout 15 \
     --speed-limit 1024 --speed-time 60 --max-filesize "$restore_bytes" --output "$partial" "$url" 2>/dev/null &
   download=$!
@@ -331,7 +374,8 @@ if $fetch_restore; then
   cmp -s "$work/local" "$evidence/framework.log" || fail 'downloaded restore metadata differs from Apple framework metadata'
   recorded=$(shasum -a 256 "$partial")
   chmod 0444 "$partial"
-  mv "$partial" "$evidence/restore.ipsw"
+  mv -n "$partial" "$destination"
+  [[ ! -e $partial ]] || fail 'restore destination was created by another process'
   partial=''
   printf 'Verified read-only IPSW of %s bytes, SHA-256 %s.\n' "$restore_bytes" "${recorded%% *}" | tee "$evidence/image.log"
   exit 0
@@ -452,8 +496,13 @@ if [[ -n $restore ]]; then
     "$helper" --restore-staging-policy clone-only >/dev/null 2>&1 ||
     fail 'signed helper does not support the clone-only restore policy'
   printf '%s\n' 'Signed helper passed the clone-only capability probe.' >> "$evidence/storage.log"
+  if [[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.app-sandbox' "$work/entitlements.plist" 2>/dev/null || true) == true ]]; then
+    printf '%s\n' 'Signed helper App Sandbox entitlement is enabled; POSIX shared memory is checked by provisioning.' >> "$evidence/signing.log"
+  else
+    printf '%s\n' 'Signed helper has no enabled App Sandbox entitlement; POSIX shared memory is checked by provisioning.' >> "$evidence/signing.log"
+  fi
 fi
-printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
+printf '%s\n' 'Verified development signature and virtualization entitlement.' >> "$evidence/signing.log"
 
 if [[ ${modes[0]} != control && -z $restore ]]; then
 # Add a tiny throwaway guest-side echo server after the root mount. Keep the
@@ -495,14 +544,12 @@ if [[ -n $external ]]; then
   cp "$runner" "$work/lab_apple_rehearsal"
   runner="$work/lab_apple_rehearsal"
 fi
-predicate='subsystem == "studio.seventwo.canaveral.vmhelper" AND category == "fence"'
-
-capture_fence() {
-  local pid=$1 start=$2 end=$3
-  # Persist only the expected static event messages and UTC timestamps.
-  /usr/bin/log show --start "$start" --end "$end" --timezone UTC --style ndjson \
-    --process "$pid" --predicate "$predicate" 2>/dev/null |
-    jq -c 'select(.eventMessage? | strings | test("^(launcher lost; attempting detach|detach pause confirmed; reconnect grace started|detach pause unconfirmed; requesting framework stop|framework stop requested|framework stop proof persisted|framework stop proof persistence failed|framework stop unconfirmed; watchdog remains armed|control pause confirmed|control pause unconfirmed|control stop requested|watchdog fallback: (deadline|parent|sleep|stop))$")) | {timestamp, eventMessage}'
+capture_events() {
+  local pid=$1 start=$2 end=$3 category=$4
+  # Only allowlisted messages and numeric framework fields enter evidence.
+  /usr/bin/log show --info --start "$start" --end "$end" --timezone UTC --style ndjson \
+    --process "$pid" --predicate "subsystem == \"studio.seventwo.canaveral.vmhelper\" AND category == \"$category\"" 2>/dev/null |
+    jq -c --argjson pid "$pid" --arg category "$category" -f "$script_dir/apple-events.jq"
 }
 
 capture_crash() {
@@ -523,6 +570,22 @@ capture_crash() {
   done
 }
 
+capture_retained_receipts() {
+  local root=$1 receipt directory modified
+  while IFS= read -r -d '' receipt; do
+    directory=$(dirname "$receipt")
+    [[ -f $directory/run.json && -f $directory/helper-process.json ]] || continue
+    modified=$(stat -f %Fm "$receipt")
+    jq -nc --slurpfile run "$directory/run.json" --slurpfile proof "$receipt" \
+      --slurpfile helper "$directory/helper-process.json" --arg modified "$modified" '
+      def generation: select(type == "string") | ascii_downcase;
+      ($run[0].reference.generation | generation) as $generation |
+      select(($proof[0] | generation) == $generation and ($helper[0][0] | generation) == $generation) |
+      {generation: $generation, helperPID: $helper[0][1].pid,
+       event: {kind: "framework-stop-receipt", modifiedUnixSeconds: $modified}}'
+  done < <(find "$root" -mindepth 2 -maxdepth 3 -type f -name framework-stopped.json -print0)
+}
+
 result=0
 for mode in "${modes[@]}"; do
   probe="$script_dir/apple-ready.awk"
@@ -540,6 +603,10 @@ for mode in "${modes[@]}"; do
     "$helper" --macos-init-empty-slots < "$work/slot-roots.json" >> "$evidence/slots.log" 2>&1 ||
       fail 'slot journal provisioning refused. See slots.log in the private evidence directory'
     printf '%s\n' 'Provisioned the empty account slot journal with the signed helper and the supplied root inventory.' >> "$evidence/slots.log"
+    if jq -es 'length == 2 and .[0] == .[1] and (.[0] | .boot != null and .journalID != null and .reservations == [])' \
+      "$HOME/.canaveral-macos-slots/slots.json" "$HOME/.canaveral-macos-slots.ownership/owners.json" >/dev/null; then
+      printf '%s\n' 'The signed helper used POSIX shared memory to provision a boot- and journal-bound watermark.' >> "$evidence/slots.log"
+    fi
   fi
   if [[ $mode == macos ]]; then
     prepare_macos_media "$6"
@@ -559,6 +626,9 @@ for mode in "${modes[@]}"; do
   end=$(date -u -v+1S '+%Y-%m-%d %H:%M:%S+0000')
   cat "$case_evidence/run.log"
   shasum -a 256 -c "$work/raw.sha256" >> "$case_evidence/cleanup.log"
+  if [[ $mode == macos && $case_result != 0 ]]; then
+    capture_retained_receipts "$state" > "$case_evidence/retained-stop.ndjson"
+  fi
   if [[ -s $case_evidence/helper.pid ]]; then
     refused_pid=''
     if [[ -s $case_evidence/refused-helper.pid ]]; then
@@ -568,12 +638,16 @@ for mode in "${modes[@]}"; do
       suffix=''
       if [[ $mode == macos ]]; then suffix="-$pid"; fi
       fence_file="$case_evidence/fence$suffix.ndjson"
-      if ! capture_fence "$pid" "$start" "$end" > "$fence_file" ||
+      if ! capture_events "$pid" "$start" "$end" fence > "$fence_file" ||
         [[ ! -s $fence_file ]]; then
         if [[ $pid != "$refused_pid" ]]; then
           printf '%s\n' 'No fence events captured for this helper in its run window.' >&2
           case_result=1
         fi
+      fi
+      if [[ $mode == macos ]]; then
+        capture_events "$pid" "$start" "$end" install > "$case_evidence/install$suffix.ndjson" ||
+          printf 'Install log query failed for helper PID %s.\n' "$pid" >> "$case_evidence/cleanup.log"
       fi
       if [[ $case_result == 0 && $mode != macos ]] && ! grep -Fq 'framework stop proof persisted' "$fence_file"; then
         printf '%s\n' 'The successful VM run is missing its Unified Log proof event.' >&2
