@@ -59,6 +59,9 @@ test('replication traits, limits, membership and gate changes are derived from R
   assert.ok(names.trait.includes('MembershipPolicy.allow'));
   assert.ok(names.trait.includes('MembershipDomainEffect.remove_control_authority'));
   assert.ok(names.trait.includes('Transport.apply_trust'));
+  assert.ok(names.trait.includes('Transport.active_leaf_pin'));
+  assert.ok(names['membership-op'].includes('archive_trust_checkpoint'));
+  assert.ok(names['membership-error'].includes('CheckpointRequired'));
   assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
   assert.ok(names['membership-op'].includes('transition'));
   assert.ok(names['membership-op'].includes('committed_trust_evidence'));

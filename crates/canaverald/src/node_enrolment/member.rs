@@ -740,6 +740,7 @@ mod tests {
             peers: Default::default(),
             leaf_pins: Default::default(),
             final_disposition: None,
+            alternate_leaf_pins: Default::default(),
         };
         let mut state = MemberState {
             installation_id: Uuid::nil(),

@@ -306,7 +306,7 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 13);
+    assert_eq!(local["schemaVersion"], 14);
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -812,7 +812,7 @@ fn state_format_version_is_a_standalone_probe() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 13);
+    assert_eq!(expected, 14);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
@@ -959,7 +959,7 @@ async fn prepare_fixture_learner(
         .unwrap()
         .unwrap()
         .membership;
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = rcgen::CertificateParams::default();
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
     let cert = params.self_signed(&key).unwrap();

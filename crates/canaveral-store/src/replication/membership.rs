@@ -53,6 +53,8 @@ pub struct Configuration {
     pub peers: BTreeMap<Uuid, Peer>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub leaf_pins: BTreeMap<Uuid, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternate_leaf_pins: BTreeMap<Uuid, Vec<u8>>,
     pub endpoints: BTreeMap<Uuid, Vec<std::net::SocketAddr>>,
 }
 
@@ -85,6 +87,7 @@ pub struct MembershipView {
     pub effective: Configuration,
     pub progress: BTreeMap<Uuid, PeerProgress>,
     pub pending: Option<super::PendingMembership>,
+    pub checkpoint_blocker: Option<LogPosition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,6 +130,8 @@ pub enum MembershipError {
     PolicyRefused,
     IntentConflict,
     EvidenceUnavailable,
+    CheckpointRequired(LogPosition),
+    LeafKeyInactive,
 }
 
 impl Replication {
@@ -234,6 +239,19 @@ impl Replication {
             .map_err(|_| MembershipError::Unavailable)?;
         if !vote.is_committed() || *vote.leader_id().node_id() != self.local.node_id {
             return Err(MembershipError::Unavailable);
+        }
+        if let Some((pending, _)) = intent {
+            match &pending.intent.change {
+                super::MembershipChange::UpdateEndpoints {
+                    leaf_spki: Some(_), ..
+                } => {
+                    self.wait_pin_overlap(old, pending.position).await?;
+                }
+                super::MembershipChange::RetireLeafPin { identity, .. } => {
+                    self.check_active_leaf_pin(old, *identity).await?;
+                }
+                _ => {}
+            }
         }
         let progress = if step == MembershipStep::Joint {
             let [_, target] = proposed.get_joint_config().as_slice() else {
@@ -404,6 +422,11 @@ impl SqliteStore {
             committed: config_view(&committed),
             effective: configuration,
             progress,
+            checkpoint_blocker: state
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.joint)
+                .and_then(|_| super::archive::missing_checkpoint(&state)),
             pending: state.pending,
         })
     }
@@ -534,7 +557,9 @@ impl SqliteStore {
             )
             .await
     }
-    async fn read_control_state(&self) -> Result<control::ControlState, MembershipError> {
+    pub(super) async fn read_control_state(
+        &self,
+    ) -> Result<control::ControlState, MembershipError> {
         self.database
             .run(|handle| control::control_state(&handle.connection))
             .await
@@ -759,6 +784,13 @@ impl SqliteStore {
             }
             let (step, proposed) =
                 control::next_config(&old, &pending.intent.change, cluster.local)?;
+            if step == MembershipStep::Final {
+                if let Some(position) =
+                    super::archive::missing_checkpoint(&self.read_control_state().await?)
+                {
+                    return Err(MembershipError::CheckpointRequired(position));
+                }
+            }
             revision = cluster
                 .append_config(&old, proposed, step, Some((&pending, revision)))
                 .await?;
@@ -853,6 +885,73 @@ impl SqliteStore {
 }
 
 impl Replication {
+    async fn wait_pin_overlap(
+        self: &std::sync::Arc<Self>,
+        old: &Membership,
+        staged: LogPosition,
+    ) -> Result<(), MembershipError> {
+        let peers = self.database.applied_trust();
+        let identities = peers.borrow().issuers.keys().copied().collect::<Vec<_>>();
+        let checks = identities
+            .into_iter()
+            .filter(|id| *id != self.local.node_id)
+            .map(|id| async move {
+                let member = old.get_node(&id).ok_or(MembershipError::StaleRevision)?;
+                let response = self
+                    .rpc(
+                        &member.peer(self.local),
+                        super::Request::Progress,
+                        RPC_TIMEOUT,
+                    )
+                    .await;
+                match response {
+                    Ok(super::Response::Progress(Some(position)))
+                        if position.index >= staged.index =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(MembershipError::LearnerBehind),
+                }
+            });
+        futures_util::future::try_join_all(checks).await.map(|_| ())
+    }
+
+    async fn check_active_leaf_pin(
+        self: &std::sync::Arc<Self>,
+        old: &Membership,
+        identity: super::PeerIdentity,
+    ) -> Result<(), MembershipError> {
+        let expected = self
+            .database
+            .applied_trust()
+            .borrow()
+            .leaf_pins
+            .get(&identity.node_id)
+            .cloned()
+            .ok_or(MembershipError::LeafKeyInactive)?;
+        let active = if identity == self.local {
+            self.options.transport.active_leaf_pin()
+        } else {
+            let member = old
+                .get_node(&identity.node_id)
+                .ok_or(MembershipError::StaleRevision)?;
+            match self
+                .rpc(
+                    &member.peer(self.local),
+                    super::Request::ActiveLeafPin,
+                    RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(super::Response::ActiveLeafPin(pin)) => pin,
+                _ => None,
+            }
+        };
+        (active.as_ref() == Some(&expected))
+            .then_some(())
+            .ok_or(MembershipError::LeafKeyInactive)
+    }
+
     async fn catch_up_sample(
         self: &std::sync::Arc<Self>,
         old: &Membership,
@@ -862,19 +961,27 @@ impl Replication {
         let old_voters: BTreeSet<_> = old.voter_ids().collect();
         let promotions: BTreeSet<_> = target.difference(&old_voters).copied().collect();
         let removing = !old_voters.is_subset(target);
+        let managed = control::trusted(old);
+        let observes_old_quorum = managed && !promotions.is_empty();
+        let old_majority = old_voters.len() / 2 + 1;
+        let mut informed_old_voters = usize::from(old_voters.contains(&self.local.node_id));
         let mut observations = Vec::new();
         for (id, member) in old.nodes() {
             if *id == self.local.node_id {
                 continue;
             }
             let promotion = promotions.contains(id);
-            // Managed peers authenticate through applied enrolment. Before a
-            // promotion, all old voters must know the admitted learner. Before
-            // a rotation, remaining learners must know its predecessor.
-            let needs_predecessor = control::trusted(old)
-                && ((!promotions.is_empty() && old_voters.contains(id))
-                    || (removing && !old_voters.contains(id) && !promotion));
-            if !promotion && !needs_predecessor {
+            let old_voter = old_voters.contains(id);
+            // Retained voters must authenticate a possible new leader. A departing
+            // voter is needed only if its observation completes the old majority.
+            let retained = observes_old_quorum && old_voter && target.contains(id);
+            let departing = observes_old_quorum && old_voter && !retained;
+            let learner = managed && removing && !old_voter && !promotion;
+            if !promotion
+                && !retained
+                && !learner
+                && (!departing || informed_old_voters >= old_majority)
+            {
                 continue;
             }
             let response = self
@@ -885,9 +992,21 @@ impl Replication {
                 )
                 .await;
             let Ok(super::Response::Progress(Some(position))) = response else {
+                if departing {
+                    continue;
+                }
                 return Err(MembershipError::LearnerBehind);
             };
+            if position.index < revision && departing {
+                continue;
+            }
+            if old_voter {
+                informed_old_voters += 1;
+            }
             observations.push((LogPosition::from_log_id(&position), revision, promotion));
+        }
+        if observes_old_quorum && informed_old_voters < old_majority {
+            return Err(MembershipError::LearnerBehind);
         }
         Ok(observations)
     }

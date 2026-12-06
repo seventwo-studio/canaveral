@@ -2416,7 +2416,8 @@ components:
                 expectedRevision: {$ref: "#/components/schemas/ControlLogPosition"}
                 jointRevision:
                   anyOf: [{$ref: "#/components/schemas/ControlLogPosition"}, {type: "null"}]
-                kind: {enum: [add_learner, remove_learner, transition_voters]}
+                checkpointRequired: {$ref: "#/components/schemas/ControlLogPosition"}
+                kind: {enum: [add_learner, remove_learner, transition_voters, update_endpoints, retire_leaf_pin]}
                 nodes:
                   type: array
                   maxItems: 32

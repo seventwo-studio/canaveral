@@ -20,7 +20,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const ALPN: &[u8] = b"canaveral-store/3";
+const ALPN: &[u8] = b"canaveral-store/4";
 const IDENTITY_PREFIX: &str = "urn:canaveral:store:";
 
 /// Mutual TLS 1.3. In addition to trust chains and key possession, the lane
@@ -154,6 +154,8 @@ impl TlsTransport {
                 pending_learner: None,
                 endpoints: Default::default(),
                 leaf_pins: admission.leaf_pins.clone(),
+                alternate_leaf_pins: admission.alternate_leaf_pins.clone(),
+                staged_key: None,
             },
         )
     }
@@ -210,6 +212,15 @@ impl TlsTransport {
             return Err(refused());
         }
         let mut credentials = self.credentials.lock().unwrap();
+        if let Some(primary) = credentials
+            .applied
+            .as_ref()
+            .and_then(|trust| trust.leaf_pins.get(&self.identity.node_id))
+        {
+            if leaf_spki(&leaf)? != *primary {
+                return Err(refused());
+            }
+        }
         let replacement = Credentials::new(
             if credentials.applied.is_some() {
                 credentials.roots.clone()
@@ -324,7 +335,20 @@ impl Transport for TlsTransport {
         {
             return Ok(());
         }
+        if let Some(primary) = trust.leaf_pins.get(&self.identity.node_id) {
+            let current = leaf_spki(&credentials.leaf)?;
+            let old = trust.alternate_leaf_pins.get(&self.identity.node_id);
+            if current != *primary
+                && (trust.staged_key == Some(self.identity.node_id) || old != Some(&current))
+            {
+                return Err(refused());
+            }
+        }
         self.install_trust(&mut credentials, trust)
+    }
+
+    fn active_leaf_pin(&self) -> Option<Vec<u8>> {
+        leaf_spki(&self.credentials.lock().unwrap().leaf).ok()
     }
 
     fn identity(&self) -> PeerIdentity {
@@ -367,6 +391,7 @@ impl Transport for TlsTransport {
                     tls.peer_certificates(),
                     tls.alpn_protocol(),
                     enrolled.as_deref(),
+                    applied.as_deref(),
                 )?;
                 if identity != peer.identity {
                     return Err(refused());
@@ -403,6 +428,7 @@ impl Transport for TlsTransport {
                 tls.peer_certificates(),
                 tls.alpn_protocol(),
                 enrolled.as_deref(),
+                applied.as_deref(),
             )?;
             if !self.identity.same_group(identity) {
                 return Err(refused());
@@ -450,7 +476,13 @@ fn verify_issuer(
     };
     if let Some(pin) = trust.leaf_pins.get(&identity.node_id) {
         let (_, certificate) = parse_x509_certificate(leaf.as_ref()).map_err(|_| refused())?;
-        if certificate.public_key().raw != pin {
+        if certificate.public_key().raw != pin
+            && trust
+                .alternate_leaf_pins
+                .get(&identity.node_id)
+                .map(Vec::as_slice)
+                != Some(certificate.public_key().raw)
+        {
             return Err(refused());
         }
     }
@@ -498,6 +530,7 @@ fn tls_identity(
     certificates: Option<&[CertificateDer<'_>]>,
     alpn: Option<&[u8]>,
     enrolled: Option<&EnrolledPeers>,
+    trust: Option<&AppliedTrust>,
 ) -> io::Result<PeerIdentity> {
     if alpn != Some(ALPN) {
         return Err(protocol_mismatch());
@@ -508,11 +541,22 @@ fn tls_identity(
     let identity = certificate_identity(leaf)?;
     if let Some(peers) = enrolled {
         let (_, certificate) = parse_x509_certificate(leaf.as_ref()).map_err(|_| refused())?;
-        if peers.get(&identity).map(Vec::as_slice) != Some(certificate.public_key().raw) {
+        let pin = certificate.public_key().raw;
+        let alternate = trust
+            .and_then(|trust| trust.alternate_leaf_pins.get(&identity.node_id))
+            .map(Vec::as_slice);
+        if !peers.contains_key(&identity)
+            || (peers.get(&identity).map(Vec::as_slice) != Some(pin) && alternate != Some(pin))
+        {
             return Err(refused());
         }
     }
     Ok(identity)
+}
+
+fn leaf_spki(leaf: &CertificateDer<'_>) -> io::Result<Vec<u8>> {
+    let (_, parsed) = parse_x509_certificate(leaf.as_ref()).map_err(|_| refused())?;
+    Ok(parsed.public_key().raw.to_vec())
 }
 
 fn certificate_identity(leaf: &CertificateDer<'_>) -> io::Result<PeerIdentity> {

@@ -102,6 +102,14 @@ impl Fixture {
             epoch: 1,
             incarnation: 1,
         });
+        for (index, key) in control_fixture_keys().iter().enumerate() {
+            write_private(
+                &directory
+                    .path()
+                    .join(format!("control-fixture-{index}.pk8")),
+                key,
+            );
+        }
         let issuer = issuer();
         write_private(&directory.path().join("ca.der"), issuer.der().as_ref());
         for (index, identity) in identities.iter().enumerate() {
@@ -379,8 +387,7 @@ async fn tls_child() {
                         },
                     };
                     store.prepare_membership(intent.clone()).await.unwrap();
-                    store
-                        .apply_membership(intent.operation_id, revision)
+                    apply_test_membership(&store, intent.operation_id, revision)
                         .await
                         .unwrap()
                         .position
@@ -401,7 +408,7 @@ async fn tls_child() {
             "applyControl" => {
                 let operation_id = serde_json::from_value(request["operation"].clone()).unwrap();
                 let revision = serde_json::from_value(request["revision"].clone()).unwrap();
-                match store.apply_membership(operation_id, revision).await {
+                match apply_test_membership(&store, operation_id, revision).await {
                     Ok(receipt) => json!({"receipt":receipt}),
                     Err(error) => json!({"error":format!("{error:?}")}),
                 }
@@ -796,7 +803,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/3".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/4".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -823,7 +830,7 @@ async fn learner_intent_refuses_reissued_ca_and_duplicate_leaf_keys() {
     use canaveral_domain::PublicControlCa;
     let fixture = Fixture::new();
     let [first, second, _] = fixture.identities;
-    let ca_key = KeyPair::generate().unwrap();
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let authority = |serial| {
         let mut params = CertificateParams::default();
         params.serial_number = Some(rcgen::SerialNumber::from(serial));
@@ -833,7 +840,7 @@ async fn learner_intent_refuses_reissued_ca_and_duplicate_leaf_keys() {
     let original = authority(71_u64);
     let reissued = authority(72_u64);
     assert_ne!(original, reissued);
-    let other_ca = PublicControlCa::from_der(fixture.issuer.der()).unwrap();
+    let other_ca = control_ca(5);
     let leaf_pin = || rcgen::PublicKeyData::subject_public_key_info(&KeyPair::generate().unwrap());
     let pin = leaf_pin();
     let network = MemoryNetwork::new(SEED, Arc::new(TokioClock));
@@ -908,6 +915,7 @@ async fn empty_learner_uses_the_admitted_issuers_and_voter_pins() {
         learners: [(learner.node_id, peer(other))].into_iter().collect(),
         peers: [(voter.node_id, peer(voter))].into_iter().collect(),
         leaf_pins: [(voter.node_id, pin.clone())].into_iter().collect(),
+        alternate_leaf_pins: Default::default(),
         endpoints: Default::default(),
     };
     assert!(listener.pin_seed_issuers(&admission, &authorities).is_err());
@@ -1427,6 +1435,8 @@ async fn enrolled_transport_rejects_the_right_pin_signed_by_the_wrong_member_ca(
         pending_learner: None,
         endpoints: Default::default(),
         leaf_pins: Default::default(),
+        alternate_leaf_pins: Default::default(),
+        staged_key: None,
     };
     listener.apply_trust(&trust).unwrap();
     let wrong = TlsTransport::bind(

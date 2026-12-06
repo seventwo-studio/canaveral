@@ -699,6 +699,10 @@ impl RaftStateMachine<Types> for Backend {
                             ),
                             *command,
                         )?),
+                        Payload::Normal(Prepared::ArchiveTrust(archive)) => {
+                            crate::replication::apply_trust_archive(&tx, *archive)?;
+                            None
+                        }
                         Payload::Normal(Prepared::MembershipIntent(intent)) => {
                             crate::replication::commit_control_intent(&tx, entry.log_id, *intent)?;
                             None
@@ -849,6 +853,7 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
 pub(crate) enum Prepared {
     Command(Box<Command>),
     MembershipIntent(Box<crate::replication::MembershipIntent>),
+    ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
     WithdrawMembership {
         operation_id: Uuid,
         intent_position: crate::replication::LogPosition,

@@ -1,5 +1,8 @@
 //! Internal cluster API for control-node replication.
 
+mod archive;
+pub(crate) use archive::apply_trust_archive;
+pub use archive::TrustCheckpointArchive;
 mod control;
 mod diagnostics;
 mod membership;
@@ -269,6 +272,10 @@ impl Replication {
         let mut seeds = std::collections::BTreeSet::new();
         if !local.matches(marker)
             || options.seed_peers.len() >= MAX_PEERS
+            || options
+                .bootstrap_ca
+                .as_ref()
+                .is_some_and(|ca| !archive::can_sign_checkpoints(ca))
             || options.advertised_addresses.len() > 4
             || !valid_control_endpoints(&options.bootstrap_control_endpoints)
             || !valid_control_endpoints(options.bootstrap_api_address.as_slice())
@@ -899,6 +906,12 @@ impl Replication {
                     Ok(Response::Append(result.map_err(Into::into), applied))
                 })
                 .await
+            }
+            Request::ActiveLeafPin => {
+                self.authorize(from).await?;
+                Ok(Response::ActiveLeafPin(
+                    self.options.transport.active_leaf_pin(),
+                ))
             }
             Request::Progress => {
                 self.authorize(from).await?;

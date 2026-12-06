@@ -714,6 +714,34 @@ coverage:
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
   - capabilities:
+      - membership-op:archive_trust_checkpoint
+      - membership-error:CheckpointRequired
+      - feature:archived-control-proof-after-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::archived_checkpoint_survives_replacement_of_the_only_old_voter
+  - capabilities:
+      - membership-error:LeafKeyInactive
+      - trait:Transport.active_leaf_pin
+      - feature:committed-leaf-key-overlap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leaf_rotation_waits_for_offline_learner_to_apply_overlap
+  - capabilities:
+      - feature:promotion-around-failed-departing-voter
+      - feature:seeded-managed-membership-model
+      - feature:withdrawal-replay-and-leader-endpoint-after-failover
+      - feature:replicated-domain-effect-version-mismatch
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::departing_failed_voter_does_not_block_promotion
+          - canaveral_store::replication::tests::managed_membership_scripts_match_the_durable_model
+          - canaveral_store::replication::tests::withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot
+          - canaveral_store::replication::tests::replica_refuses_membership_with_a_different_domain_effect_version
+  - capabilities:
       - feature:replication-protocol-version-refusal
     checks:
       - job: core/foundation
