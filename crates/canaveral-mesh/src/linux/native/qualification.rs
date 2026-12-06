@@ -233,7 +233,7 @@ fn linux_wire_fixture() {
         InterfaceConfig {
             scope,
             node: id,
-            private_key: [private; 32],
+            private_key: crate::PrivateKey::new([private; 32]),
             overlay_addresses: BTreeSet::from([local(node)]),
             listen: remote_addr(node),
         },

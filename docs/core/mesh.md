@@ -301,7 +301,14 @@ Before starting the adapter, the network administrator provisions an unscoped,
 nonexpiring static reject or blackhole route on `lo0` for each dedicated overlay
 prefix. Provisioning must exclude unrelated more-specific routes into those
 prefixes. The adapter verifies the guard before adding owned utun host routes
-and during grant read-back. The guard belongs to the installation and remains
+and during grant read-back. At configure, install, every grant and every
+read-back it also dumps the routing table for each prefix's address family and
+refuses any route inside the prefix, at least as specific as the prefix, that
+could carry a packet past the guard: anything other than the guard itself, a
+reject or blackhole route, an interface-scoped route, or a direct host route on
+the owned utun (or `lo0`) for an owned peer or local address. A more specific
+route anywhere in the prefix would otherwise outlive the daemon and carry
+plaintext. A refused check closes the gate. The guard belongs to the installation and remains
 in the kernel when a daemon exits, crashes or uninstalls its utun. Remove it
 only during clean installation teardown, after withdrawing overlay workloads
 and removing all owned utun routes. Without the guard, an overlay destination
@@ -313,6 +320,98 @@ deadlines in userspace at release. The hosted SIGKILL fixture verifies both
 the persistent prefix and the route selected for a formerly permitted address
 before it restarts the daemon.
 [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+## macOS adapter
+
+The runtime directory holds the owner lock. The adapter refuses to open unless
+that directory is a real directory owned by the service's effective user with
+mode 0700, as on Linux.
+
+The adapter moves packets in userspace. `Adapter::packet_driver` (reached
+through `Mesh::packet_driver`) starts the one thread that reads the utun and
+the UDP socket, encrypts, decrypts and releases; nothing else encrypts or sends
+overlay traffic. The daemon holds the returned handle for as long as the mesh
+runs, and dropping or stopping it ends the thread. A second driver is refused
+while one runs. The thread waits with `poll` on the utun, the UDP socket and a
+wake pipe. On each wakeup it moves up to 64 frames from each descriptor, and
+every 250 ms it runs the WireGuard timers and resets GotaTun's per-source
+handshake counters directly, so a source over the limit of 100 handshakes is
+answered again after GotaTun's one-second period whatever the peer state. Inbound
+datagrams find their peer through an endpoint index, so per-packet cost does not
+grow with the peer count; the timer pass is O(peers) every 250 ms, up to the
+1,024-peer limit. `MacosAdapter::drive` runs one such batch without waiting.
+
+Adapter methods and the driver share the devices and the admission state under
+two locks, always taken in that order. Closing the gate takes the devices lock
+first, so it returns only after any batch in flight has finished. If the driver
+returns an error or panics, it closes admission before it ends; the adapter then
+refuses every grant and every new driver until it is uninstalled and configured
+again. Relay sends check the same admission state, so they stop as well.
+
+**Release guarantee.** `deadline_in_kernel` is false on macOS. The driver checks
+admission immediately before each send syscall, for overlay traffic and for
+relay datagrams alike. A driver that is not scheduled sends nothing. After a
+stall between that check and the syscall, at most one datagram per in-flight
+send can leave after the deadline or revocation; receivers that have applied
+the revocation reject it. For a node with `deadline_in_kernel: false`, the lease
+model's network exclusion rests on the receivers having applied the revocation,
+or run out of lease, never on the sender's own deadline. Placement decisions
+that need a sender-side bound belong to the control side and must read this
+capability.
+
+The utun is created with the mesh MTU (`MESH_MTU`, 1280 bytes, as on Linux).
+Configure and every grant read it back and refuse admission if it differs.
+Overlay packets longer than the MTU are dropped in both directions, and
+datagrams longer than the largest transport message are dropped before
+decryption.
+
+Every `apply` closes the gate and rebuilds all peers with fresh sessions, as on
+Linux, so a revocation committed anywhere drops every session on every node.
+Inbound traffic from a peer that still holds its old session can stay
+undeliverable for up to about 15 seconds, until WireGuard's new-handshake timer
+on that peer fires. An in-place renewal keeps sessions. Endpoint pinning is
+strict: the adapter accepts a datagram only from the endpoint the path selector
+installed for that peer, and WireGuard roaming is not used.
+
+The wire format matches Linux. A recorded Linux handshake initiation is replayed
+into a `Wire` holding the responder's key, which answers it, and the recorded
+transport packet is decrypted independently with the capture's published keys
+(see `src/macos/fixtures/README.md`).
+
+The required `macOS mesh wire` job runs two privileged fixtures on a disposable
+Apple silicon runner. The two-node fixture puts both adapters on one host and
+therefore uses interface-scoped routes with an IP gateway; it checks
+first-grant and revision fencing, relay release, removal and rotation,
+host-route drift, a stopped and killed daemon, restart, and that a foreign route
+inside the prefix fails read-back. The production-route fixture runs one adapter
+in the production route mode (unscoped host routes with a link gateway, and
+applications bound to the overlay address without an interface scope) against a
+peer simulated in the same process with GotaTun on a loopback UDP socket. It
+checks default drop, required-revision fencing, both directions, in-place
+renewal across the replaced deadline without a new handshake, deadline expiry,
+a planted host route inside the prefix, removal of the reject route, and a
+driver panic. Each negative egress check is backed by a `tcpdump` capture on
+`lo0` of everything the adapter's UDP socket sends, closed by a sentinel
+datagram. When the runner permits it, the same fixture provisions an IPv6
+reject route and utun address and checks both directions over IPv6; otherwise
+it reports `IPV6_UNAVAILABLE` and continues with IPv4. The job then reruns the
+production-route fixture twice with a test-only switch
+(`MESH_MACOS_MUTATION=deadline` and `revision`) that disables one admission
+check; each run must fail its own labelled assertion (`deadline-egress` and
+`required-revision-egress`).
+
+Remaining native gaps on macOS:
+
+- No live exchange between a Linux and a macOS node has run. Interoperability
+  rests on the recorded Linux capture. A live exchange in both directions
+  needs root on a Mac host and an approved Linux peer.
+- The simulated peer uses the same GotaTun code as the adapter, so the
+  production-route fixture does not check interoperability.
+- IPv6 runs only when the hosted runner permits the reject route and the utun
+  address; a run that prints `IPV6_UNAVAILABLE` has not exercised it.
+- The release bound above is userspace: one datagram per in-flight send can
+  leave late after a stall. Downstream kernel and NIC queues, physical suspend,
+  and trials 3, 5 and 9 are not covered by the hosted runner.
 
 ## Linux adapter
 

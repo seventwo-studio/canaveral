@@ -20,6 +20,7 @@ const fn write_ioctl<T>(number: u8) -> libc::c_ulong {
         | number as libc::c_ulong
 }
 const SIOCGIFFLAGS: libc::c_ulong = 0xc020_6911;
+const SIOCGIFMTU: libc::c_ulong = 0xc020_6933;
 const RTM_ADD: u8 = 1;
 const RTM_DELETE: u8 = 2;
 const RTM_GET: u8 = 4;
@@ -167,6 +168,59 @@ pub(super) fn network_step<T>(
     })
 }
 
+/// The runtime directory holds the owner lock. Trust it only if it is a real
+/// directory owned by this service with mode 0700, as on Linux.
+pub(super) fn private_directory(path: &std::path::Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path)?;
+    // SAFETY: geteuid has no arguments or side effects.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "mesh runtime directory {} must be owned by the service with mode 0700",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Wait until one descriptor is readable or the timeout passes. Errors and
+/// hang-ups also wake the caller, which then reads and handles them.
+pub(super) fn wait(descriptors: &[i32], timeout: std::time::Duration) -> io::Result<()> {
+    let mut polled: Vec<_> = descriptors
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: poll reads and writes only the initialized pollfd array.
+    match result(unsafe { libc::poll(polled.as_mut_ptr(), polled.len() as _, millis) }) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+        other => other.map(|_| ()),
+    }
+}
+
+/// A nonblocking close-on-exec pipe: the read end, then the write end.
+pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends = [0; 2];
+    // SAFETY: pipe writes two new descriptors into the array.
+    result(unsafe { libc::pipe(ends.as_mut_ptr()) })?;
+    // SAFETY: Both descriptors are new and owned only here.
+    let ends = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    for end in [&ends.0, &ends.1] {
+        // SAFETY: fcntl changes only the flags of an owned descriptor.
+        result(unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) })?;
+        result(unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok(ends)
+}
+
 pub(super) fn bind_udp(address: SocketAddr, index: u16) -> io::Result<UdpSocket> {
     let interface = format!("ifindex {index}");
     let socket = network_step("UDP bind", &interface, address, || UdpSocket::bind(address))?;
@@ -240,6 +294,7 @@ impl Tunnel {
         let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
         let mut request = tunnel.ifreq()?;
         request.ifr_ifru.ifru_mtu = MTU as libc::c_int;
+        // SIOCSIFMTU on a fresh utun; read-back checks it at every grant.
         ioctl(&control, write_ioctl::<libc::ifreq>(52), &mut request)?;
         Ok(tunnel)
     }
@@ -311,6 +366,25 @@ impl Tunnel {
 
     pub fn name(&self) -> &CStr {
         &self.name
+    }
+
+    pub fn index(&self) -> u16 {
+        self.index
+    }
+
+    /// The utun control socket, for waiting on readable frames.
+    pub fn descriptor(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+
+    /// The MTU the kernel reports for the owned utun.
+    pub fn mtu(&self) -> io::Result<usize> {
+        let control = socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+        let mut request = self.ifreq()?;
+        ioctl(&control, SIOCGIFMTU, &mut request)?;
+        // SAFETY: SIOCGIFMTU returns the MTU field of the union.
+        usize::try_from(unsafe { request.ifr_ifru.ifru_mtu })
+            .map_err(|_| io::Error::other("negative utun MTU"))
     }
 
     pub fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
@@ -534,9 +608,121 @@ fn append_host_route_addresses(bytes: &mut Vec<u8>, link: &[u8], local: Option<I
     RTA_GATEWAY | RTA_IFP | if local.is_some() { RTA_IFA } else { 0 }
 }
 
+/// Routes inside an overlay prefix that are allowed besides the guard.
+pub(super) struct Owned<'a> {
+    /// Interface index of the owned utun.
+    pub tunnel: u16,
+    pub hosts: &'a std::collections::BTreeSet<IpAddr>,
+    pub local: &'a std::collections::BTreeSet<IpAddr>,
+}
+
+impl Route {
+    /// True when this route can carry traffic for an address in `prefix`
+    /// on a path other than the guard or the owned utun.
+    fn shadows(&self, prefix: OverlayPrefix, loopback: u16, owned: Option<&Owned<'_>>) -> bool {
+        let specific =
+            self.flags & RTF_HOST != 0 || self.mask.is_none_or(|mask| mask >= prefix.length);
+        if !prefix.contains(self.destination) || !specific {
+            return false;
+        }
+        // Scoped routes serve only sockets bound to their interface, and a
+        // reject or blackhole route never carries a packet.
+        if self.flags & (RTF_IFSCOPE | RTF_REJECT | RTF_BLACKHOLE) != 0 {
+            return false;
+        }
+        let Some(owned) = owned else {
+            return true;
+        };
+        let direct_host = self.flags & (RTF_HOST | RTF_GATEWAY) == RTF_HOST;
+        let owned_host = direct_host
+            && self.index == owned.tunnel
+            && (owned.hosts.contains(&self.destination) || owned.local.contains(&self.destination));
+        let local_loopback =
+            direct_host && self.index == loopback && owned.local.contains(&self.destination);
+        !(owned_host || local_loopback)
+    }
+}
+
+fn route_table(family: libc::c_int) -> io::Result<Vec<u8>> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        family,
+        libc::NET_RT_DUMP,
+        0,
+    ];
+    for _ in 0..8 {
+        let mut size = 0;
+        // SAFETY: A null buffer asks only for the required size.
+        result(unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                ptr::null_mut(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        })?;
+        // The table can grow between the two calls.
+        size += size / 4 + 1024;
+        let mut buffer = vec![0u8; size];
+        // SAFETY: The kernel writes at most `size` bytes into the buffer.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 {
+            buffer.truncate(size);
+            return Ok(buffer);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOMEM) {
+            return Err(error);
+        }
+    }
+    Err(io::Error::other(
+        "macOS routing table kept growing during the dump",
+    ))
+}
+
+/// Every route in a NET_RT_DUMP buffer. A message that cannot be parsed is
+/// an error, never skipped, so an unreadable route cannot hide a shadow.
+fn dumped_routes(mut table: &[u8]) -> io::Result<Vec<Route>> {
+    let mut routes = Vec::new();
+    while !table.is_empty() {
+        let length = usize::from(u16::from_ne_bytes(
+            table
+                .get(..2)
+                .ok_or_else(|| invalid("short routing table entry"))?
+                .try_into()
+                .unwrap(),
+        ));
+        let message = table
+            .get(..length)
+            .filter(|message| message.len() >= HEADER)
+            .ok_or_else(|| invalid("truncated routing table entry"))?;
+        if message[VERSION] != libc::RTM_VERSION as u8 {
+            return Err(invalid("unexpected routing message version"));
+        }
+        routes.push(parse_route(message)?);
+        table = &table[length..];
+    }
+    Ok(routes)
+}
+
 pub(super) struct RoutingSocket {
     file: File,
     scoped: bool,
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    fixture_peers: Vec<IpAddr>,
 }
 
 impl RoutingSocket {
@@ -551,12 +737,55 @@ impl RoutingSocket {
         Ok(Self {
             file: fd.into(),
             scoped: false,
+            #[cfg(all(test, feature = "macos-wire-tests"))]
+            fixture_peers: Vec::new(),
         })
     }
 
+    /// Two fixture adapters share one host. Each tolerates the other's
+    /// kernel-created route to its own local address, and nothing else.
     #[cfg(all(test, feature = "macos-wire-tests"))]
-    pub fn scope_for_fixture(&mut self) {
+    pub fn scope_for_fixture(&mut self, peers: &[IpAddr]) {
         self.scoped = true;
+        self.fixture_peers = peers.to_vec();
+    }
+
+    /// Refuse any route inside `prefix` that could carry traffic for an
+    /// overlay address other than through the guard or the owned utun. Without
+    /// this, a more specific route anywhere in the prefix would bypass the
+    /// guard once the daemon died and could carry plaintext.
+    pub fn verify_no_shadow(
+        &mut self,
+        prefix: OverlayPrefix,
+        owned: Option<&Owned<'_>>,
+    ) -> io::Result<()> {
+        let family = if prefix.network.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        network_step(
+            "scan routing table inside overlay prefix",
+            "-",
+            prefix.network,
+            || {
+                let loopback = interface_index(c"lo0")?;
+                for route in dumped_routes(&route_table(family)?)? {
+                    #[cfg(all(test, feature = "macos-wire-tests"))]
+                    if self.fixture_peers.contains(&route.destination)
+                        && route.flags & RTF_HOST != 0
+                    {
+                        continue;
+                    }
+                    if route.shadows(prefix, loopback, owned) {
+                        return Err(io::Error::other(format!(
+                            "route inside overlay prefix {prefix:?} bypasses the guard: {route:?}"
+                        )));
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     pub fn verify_guard(&mut self, address: IpAddr, prefix: OverlayPrefix) -> io::Result<()> {
@@ -779,5 +1008,104 @@ mod tests {
         let bits = append_host_route_addresses(&mut fields, &link, None);
         assert_eq!(bits, RTA_GATEWAY | RTA_IFP);
         assert_eq!(fields, [&link[..], &link].concat());
+    }
+
+    #[test]
+    fn shadow_scan_allows_only_the_guard_owned_hosts_and_inert_routes() {
+        let network = IpAddr::from([198, 18, 221, 0]);
+        let prefix = OverlayPrefix::new(network, 24).unwrap();
+        let (loopback, tunnel, other) = (1, 9, 4);
+        let peer = IpAddr::from([198, 18, 221, 2]);
+        let local = IpAddr::from([198, 18, 221, 1]);
+        let hosts = [peer].into();
+        let locals = [local].into();
+        let owned = Owned {
+            tunnel,
+            hosts: &hosts,
+            local: &locals,
+        };
+        let route = |flags, index, destination: IpAddr, mask| Route {
+            flags,
+            index,
+            destination,
+            mask,
+            expires: 0,
+        };
+        let host = RTF_UP | RTF_HOST | RTF_STATIC;
+        let allowed = [
+            route(
+                RTF_UP | RTF_STATIC | RTF_REJECT,
+                loopback,
+                network,
+                Some(24),
+            ),
+            route(host, tunnel, peer, None),
+            route(host, tunnel, local, None),
+            route(host, loopback, local, None),
+            route(host | RTF_IFSCOPE, other, peer, None),
+            route(host | RTF_REJECT, loopback, [198, 18, 221, 7].into(), None),
+            route(RTF_UP | RTF_GATEWAY, other, [0, 0, 0, 0].into(), Some(0)),
+            route(RTF_UP, other, [198, 18, 0, 0].into(), Some(16)),
+            route(host, other, [198, 18, 222, 1].into(), None),
+        ];
+        for route in &allowed {
+            assert!(!route.shadows(prefix, loopback, Some(&owned)), "{route:?}");
+        }
+        let planted = [
+            route(host, other, [198, 18, 221, 79].into(), None),
+            route(host, tunnel, [198, 18, 221, 79].into(), None),
+            route(host | RTF_GATEWAY, tunnel, peer, None),
+            route(host, loopback, peer, None),
+            route(RTF_UP, other, [198, 18, 221, 128].into(), Some(25)),
+            route(RTF_UP, other, network, Some(24)),
+            route(
+                RTF_UP | RTF_STATIC | RTF_REJECT,
+                loopback,
+                network,
+                Some(24),
+            ),
+        ];
+        for route in &planted[..6] {
+            assert!(route.shadows(prefix, loopback, Some(&owned)), "{route:?}");
+        }
+        // Without an owned utun every unscoped live route inside counts.
+        assert!(route(host, tunnel, peer, None).shadows(prefix, loopback, None));
+        assert!(!planted[6].shadows(prefix, loopback, None));
+    }
+
+    #[test]
+    fn routing_table_dump_parses_every_live_entry() {
+        // Reading the table needs no privilege. Every message must parse.
+        let routes = dumped_routes(&route_table(libc::AF_INET).unwrap()).unwrap();
+        assert!(routes
+            .iter()
+            .any(|route| route.destination == IpAddr::from([127, 0, 0, 1])));
+        assert!(routes.iter().all(|route| route.destination.is_ipv4()));
+        let routes = dumped_routes(&route_table(libc::AF_INET6).unwrap()).unwrap();
+        assert!(routes.iter().all(|route| route.destination.is_ipv6()));
+        assert!(dumped_routes(&[4, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn runtime_directory_must_be_private_to_the_service() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let runtime = parent.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        private_directory(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            private_directory(&runtime).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&runtime, &link).unwrap();
+        assert!(private_directory(&link).is_err());
+        let file = parent.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_directory(&file).is_err());
     }
 }

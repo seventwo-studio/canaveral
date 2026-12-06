@@ -13,18 +13,42 @@ if ! sudo -n /usr/bin/true; then
 fi
 artifacts=$(cargo test -p canaveral-mesh --lib --features macos-wire-tests --locked --no-run --message-format=json)
 fixture=$(jq -er 'select(.reason == "compiler-artifact" and .target.name == "canaveral_mesh" and .profile.test) | .executable' <<<"$artifacts")
-fixture_log=$(mktemp)
-trap 'rm -f "$fixture_log"' EXIT
-# Keep the diagnostics readable by the runner account after the privileged test.
-# shellcheck disable=SC2024
-if sudo -n /usr/bin/env MESH_MACOS_HOSTED=1 "$fixture" \
-  --exact macos::native::qualification::macos_wire_fixture --ignored --nocapture >"$fixture_log" 2>&1; then
-  cat "$fixture_log"
-else
-  status=$?
-  cat "$fixture_log" >&2
-  assertion=$(awk '/^ASSERT / { sub(/^ASSERT /, ""); last=$0 } END { print last }' "$fixture_log")
-  observed=$(awk '/FIXTURE_PANIC / { sub(/^.*FIXTURE_PANIC /, ""); print; exit }' "$fixture_log")
-  printf 'FAILED: %s: expected success / %s\n' "${assertion:-macOS fixture startup}" "${observed:-fixture exited $status}" >&2
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+
+# run_fixture NAME [MUTATION LABEL]
+# Without a mutation the fixture must pass. With one, the test-only switch
+# disables that admission check and the fixture must fail at LABEL: the
+# designated assertion, not an earlier or unrelated one.
+run_fixture() {
+  local name=$1 mutation=${2:-} label=${3:-}
+  local log="$logs/$name${mutation:+-$mutation}.log" status=0
+  # Keep the diagnostics readable by the runner account after the privileged test.
+  # shellcheck disable=SC2024
+  sudo -n /usr/bin/env MESH_MACOS_HOSTED=1 ${mutation:+MESH_MACOS_MUTATION=$mutation} "$fixture" \
+    --exact "macos::native::qualification::$name" --ignored --nocapture >"$log" 2>&1 || status=$?
+  if [[ -n $mutation ]]; then
+    if ((status != 0)) && grep -q "WIRE_ASSERT_FAIL $label$" "$log"; then
+      echo "MUTATION caught $mutation at $label"
+      return
+    fi
+    cat "$log" >&2
+    observed=$(awk '/WIRE_ASSERT_FAIL / { sub(/^.*WIRE_ASSERT_FAIL /, ""); print; exit }' "$log")
+    printf 'FAILED: mutation %s: expected WIRE_ASSERT_FAIL %s / %s\n' "$mutation" "$label" "${observed:-fixture exited $status}" >&2
+    exit 1
+  fi
+  if ((status == 0)); then
+    cat "$log"
+    return
+  fi
+  cat "$log" >&2
+  assertion=$(awk '/^ASSERT / { sub(/^ASSERT /, ""); last=$0 } END { print last }' "$log")
+  observed=$(awk '/FIXTURE_PANIC / { sub(/^.*FIXTURE_PANIC /, ""); print; exit }' "$log")
+  printf 'FAILED: %s: %s: expected success / %s\n' "$name" "${assertion:-macOS fixture startup}" "${observed:-fixture exited $status}" >&2
   exit "$status"
-fi
+}
+
+run_fixture macos_wire_fixture
+run_fixture macos_production_route_fixture
+run_fixture macos_production_route_fixture deadline deadline-egress
+run_fixture macos_production_route_fixture revision required-revision-egress

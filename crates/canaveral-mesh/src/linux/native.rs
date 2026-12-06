@@ -633,11 +633,13 @@ impl Adapter for LinuxAdapter {
                 0,
                 &wire::set_link_mtu(index, crate::MESH_MTU.into()),
             )?;
-            self.wg(&wire::set_device(
+            // The request carries the private key; clear our copy after sending.
+            let device = zeroize::Zeroizing::new(wire::set_device(
                 index,
-                &config.private_key,
+                config.private_key.expose(),
                 config.listen.port(),
-            ))?;
+            ));
+            self.wg(&device)?;
             self.reconcile_addresses(index, &config.overlay_addresses)?;
             set_link_state(index, true)?;
             let frames =

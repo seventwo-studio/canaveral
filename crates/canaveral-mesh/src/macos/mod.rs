@@ -56,7 +56,11 @@ struct Admission {
 
 impl Admission {
     fn admits(&self, now: Tick) -> bool {
-        crate::admits(now, self.stamp, self.grant)
+        #[cfg(all(test, feature = "macos-wire-tests"))]
+        let (now, grant) = mutation::apply(now, self.grant);
+        #[cfg(not(all(test, feature = "macos-wire-tests")))]
+        let grant = self.grant;
+        crate::admits(now, self.stamp, grant)
     }
 
     fn relay(&self, now: Tick, stamp: AppliedRevision, gate: Gate, deadline: Tick) -> bool {
@@ -64,6 +68,33 @@ impl Admission {
             && self.admits(now)
             && crate::admits(now, Some(stamp), Some(gate))
             && now < deadline
+    }
+}
+
+/// Test-only: `MESH_MACOS_MUTATION=deadline|revision` disables that one
+/// admission check, so the hosted fixture shows that its designated
+/// assertion fails because the check is gone.
+#[cfg(all(test, feature = "macos-wire-tests"))]
+mod mutation {
+    use crate::{Gate, Tick};
+    use std::sync::OnceLock;
+
+    pub(super) fn apply(now: Tick, grant: Option<Gate>) -> (Tick, Option<Gate>) {
+        static MUTATION: OnceLock<Option<String>> = OnceLock::new();
+        match MUTATION
+            .get_or_init(|| std::env::var("MESH_MACOS_MUTATION").ok())
+            .as_deref()
+        {
+            Some("deadline") => (Tick::ZERO, grant),
+            Some("revision") => (
+                now,
+                grant.map(|gate| Gate {
+                    required_revision: 0,
+                    ..gate
+                }),
+            ),
+            _ => (now, grant),
+        }
     }
 }
 

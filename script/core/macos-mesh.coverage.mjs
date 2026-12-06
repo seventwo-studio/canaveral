@@ -10,7 +10,10 @@ export const rustRuns = [{
   command: 'bash script/test_mesh_macos.sh',
   inventoryCommand: 'cargo test -p canaveral-mesh --lib --features macos-wire-tests --locked',
   targets: ['canaveral_mesh'],
-  explicitIgnored: ['macos::native::qualification::macos_wire_fixture'],
+  explicitIgnored: [
+    'macos::native::qualification::macos_wire_fixture',
+    'macos::native::qualification::macos_production_route_fixture',
+  ],
   platformJob: true,
 }];
 

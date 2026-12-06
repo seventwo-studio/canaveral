@@ -581,13 +581,20 @@ coverage:
       - trait:Adapter.receive_relay
       - trait:Adapter.kernel_endpoints
       - trait:Adapter.uninstall
+      - trait:Adapter.packet_driver
       - mesh-operation:Mesh.bind_relay
       - mesh-operation:Mesh.receive_relay
       - mesh-operation:Mesh.kernel_endpoints
       - mesh-operation:Mesh.uninstall
+      - mesh-operation:Mesh.packet_driver
     checks:
       - job: core/mesh-control
         tests: [mesh::mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle]
+  - capabilities:
+      - feature:mesh-private-key-redacted-and-zeroized-on-drop
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::private_key_is_redacted_and_only_lent_to_the_adapter]
   - capabilities:
       - trait:Adapter.configure
       - trait:Adapter.set_gate
@@ -987,6 +994,60 @@ coverage:
     checks:
       - job: core/macos-mesh-wire
         tests: [canaveral_mesh::macos::wire::tests::linux_capture_decodes_with_matching_handshake_and_transport_indices]
+  - capabilities:
+      - feature:macos-mesh-answers-linux-initiation-and-decrypts-its-transport
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::wire::tests::linux_initiation_is_answered_and_its_transport_decrypts_with_the_key_log]
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.packet_driver
+      - feature:macos-mesh-owned-packet-driver-thread
+      - feature:macos-mesh-driver-failure-closes-admission-and-relay
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::one_packet_driver_runs_until_stopped_or_the_adapter_drops
+          - canaveral_mesh::macos::native::tests::packet_driver_panic_closes_admission_and_relay_release
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-handshake-rate-counters-reset
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::wire::tests::handshake_rate_counters_reset_on_the_timer_schedule]
+  - capabilities:
+      - feature:macos-mesh-overlay-mtu
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::wire::tests::mesh_mtu_bounds_overlay_packets_in_both_directions
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-guard-shadow-scan
+      - feature:macos-mesh-guard-removal-closes-the-gate
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::system::tests::shadow_scan_allows_only_the_guard_owned_hosts_and_inert_routes
+          - canaveral_mesh::macos::system::tests::routing_table_dump_parses_every_live_entry
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-private-runtime-directory
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::system::tests::runtime_directory_must_be_private_to_the_service
+          - canaveral_mesh::macos::native::tests::runtime_directory_is_checked_before_its_lock_is_trusted
+  - capabilities:
+      - feature:macos-mesh-production-unscoped-routes
+      - feature:macos-mesh-captured-egress-negatives
+      - feature:macos-mesh-in-place-renewal
+      - feature:macos-mesh-deadline-and-revision-mutations
+      - feature:macos-mesh-ipv6-dual-stack-when-the-runner-permits
+    checks:
+      - job: core/macos-mesh-wire
+        tests: [canaveral_mesh::macos::native::qualification::macos_production_route_fixture]
 
 unhosted:
   - capability: linux-mesh-physical-suspend

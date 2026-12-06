@@ -5,3 +5,13 @@ The source capture has SHA-256
 The concatenated payloads are 148, 92 and 128 bytes. They carry a handshake
 initiation, its response and the first encrypted transport packet respectively.
 The transport receiver index belongs to the sender of the response.
+
+The decryption test uses the static and ephemeral keys that Wireshark publishes
+for this capture in its decryption test suite
+([`test/suite_decryption.py`](https://github.com/wireshark/wireshark/blob/master/test/suite_decryption.py),
+WireGuard section). They are public test keys, not secrets. With the
+responder's static private key a `Wire` accepts the recorded Linux
+initiation and answers it. GotaTun cannot take an injected ephemeral key, so
+the test derives the transport keys independently (Noise IKpsk2 with BLAKE2s
+and ChaCha20-Poly1305) from the published keys and decrypts the recorded
+transport packet with them.
