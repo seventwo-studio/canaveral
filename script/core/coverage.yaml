@@ -569,3 +569,199 @@ coverage:
           - coverage-checker::test command removed from the workflow fails
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
+
+  # Target capability and guest channel contracts
+  - capabilities:
+      - capability-operation:files.list
+      - capability-operation:files.stat
+      - capability-operation:files.read
+      - capability-operation:files.write
+      - capability-operation:files.upload
+      - capability-operation:files.download
+      - capability-operation:files.delete
+      - capability-operation:terminal.open
+      - capability-operation:terminal.attach
+      - capability-operation:terminal.resize
+      - capability-operation:terminal.write
+      - capability-operation:terminal.reconnect
+      - capability-operation:terminal.close
+      - capability-operation:commands.run
+      - capability-operation:commands.inspect
+      - capability-operation:commands.cancel
+      - capability-operation:display.open
+      - capability-operation:display.frames
+      - capability-operation:display.close
+      - capability-operation:input.pointer
+      - capability-operation:input.keys
+      - capability-operation:input.text
+      - capability-operation:input.gestures
+      - capability-operation:accessibility.tree
+      - capability-operation:accessibility.query
+      - capability-operation:accessibility.act
+      - capability-operation:apps.install
+      - capability-operation:apps.launch
+      - capability-operation:apps.terminate
+      - capability-operation:apps.list
+      - capability-operation:network.tunnel
+      - capability-operation:network.forward
+      - capability-operation:lifecycle.start
+      - capability-operation:lifecycle.stop
+      - capability-operation:lifecycle.restart
+      - capability-operation:lifecycle.snapshot
+      - capability-operation:lifecycle.restore
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::operation_and_error_goldens
+          - agent_conformance::in_process_conformance
+          - agent_conformance::child_process_conformance
+      - job: core/capability-windows
+        tests:
+          - contracts::operation_and_error_goldens
+  - capabilities:
+      - capability-error:capability_unsupported
+      - capability-error:invalid_request
+      - capability-error:invalid_path
+      - capability-error:not_found
+      - capability-error:permission_denied
+      - capability-error:conflict
+      - capability-error:limit_exceeded
+      - capability-error:integrity_mismatch
+      - capability-error:cursor_expired
+      - capability-error:cancelled
+      - capability-error:deadline_exceeded
+      - capability-error:io
+      - capability-error:unknown
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::operation_and_error_goldens
+          - contracts::unknown_values_do_not_alias_supported_operations
+      - job: core/capability-windows
+        tests:
+          - contracts::operation_and_error_goldens
+          - contracts::unknown_values_do_not_alias_supported_operations
+  - capabilities:
+      - agent-message:hello
+      - agent-message:ready
+      - agent-message:request
+      - agent-message:reply
+      - agent-message:cancel
+      - agent-message:stream_open
+      - agent-message:stream_ready
+      - agent-message:stream_credit
+      - agent-message:stream_data
+      - agent-message:stream_end
+      - agent-message:stream_abort
+      - agent-message:ping
+      - agent-message:pong
+      - agent-message:unknown
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::message_goldens
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_keep_buffered_bytes_charged
+      - job: core/capability-windows
+        tests:
+          - protocol::message_goldens
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_keep_buffered_bytes_charged
+  - capabilities:
+      - capability-limit:list_entries
+      - capability-limit:list_bytes
+      - capability-limit:directory_scan_entries
+      - capability-limit:file_bytes
+      - capability-limit:transfer_bytes
+      - capability-limit:chunk_bytes
+      - capability-limit:concurrent_transfers
+      - capability-limit:concurrent_commands
+      - capability-limit:concurrent_terminals
+      - capability-limit:process_output_bytes
+      - capability-limit:terminal_replay_bytes
+      - capability-limit:timeout_ms
+      - capability-limit:reconnect_ms
+      - capability-limit:receipts
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::operation_and_error_goldens
+          - agent_conformance::adapter_bounds_and_deadlines
+      - job: core/capability-windows
+        tests:
+          - contracts::operation_and_error_goldens
+  - capabilities:
+      - agent-protocol-limit:MAX_FRAME_BYTES
+      - agent-protocol-limit:IO_TIMEOUT
+      - agent-protocol-limit:MAX_VERSIONS
+      - agent-protocol-limit:MAX_PENDING
+      - agent-protocol-limit:MAX_STREAMS
+      - agent-protocol-limit:MAX_STREAM_CREDIT
+      - agent-protocol-limit:MAX_CONNECTION_CREDIT
+      - agent-protocol-limit:MAX_STREAM_TRANSFER_BYTES
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::oversized_truncated_and_slow_peers
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_keep_buffered_bytes_charged
+      - job: core/capability-windows
+        tests:
+          - protocol::oversized_truncated_and_slow_peers
+          - protocol::handshake_and_keepalive
+          - protocol::request_correlation_and_hostile_peers
+          - protocol::multiplex_credit_and_hostile_streams
+          - protocol::aborted_streams_keep_buffered_bytes_charged
+  - capabilities:
+      - feature:agent-path-confinement
+      - feature:agent-file-types
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::file_symlink_race_and_path_types
+  - capabilities:
+      - feature:capability-path-and-page-bounds
+      - feature:capability-chunk-and-resume
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::path_and_page_bounds
+          - contracts::seeded_chunked_transfer_properties
+      - job: core/capability-windows
+        tests:
+          - contracts::path_and_page_bounds
+          - contracts::seeded_chunked_transfer_properties
+  - capabilities:
+      - feature:agent-process-group-cleanup
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::process_group_cancellation_and_clean_exit_kill_descendants
+  - capabilities:
+      - feature:agent-terminal-reconnect
+    checks:
+      - job: core/capability-agent
+        tests:
+          - agent_conformance::terminal_reconnect_and_credited_stream
+          - agent_conformance::wire_cancellation_and_terminal_replay_overflow
+  - capabilities:
+      - feature:agent-frame-fragmentation
+    checks:
+      - job: core/capability-agent
+        tests:
+          - protocol::seeded_fragmentation_properties
+      - job: core/capability-windows
+        tests:
+          - protocol::seeded_fragmentation_properties
+  - capabilities:
+      - feature:agent-unsupported-platform
+    checks:
+      - job: core/capability-windows
+        tests:
+          - canaveral_agent::unsupported::tests::fallback_refuses_every_operation

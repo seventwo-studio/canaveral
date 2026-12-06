@@ -1,0 +1,100 @@
+{
+  "operations": [
+    "files.list",
+    "files.stat",
+    "files.read",
+    "files.write",
+    "files.upload",
+    "files.download",
+    "files.delete",
+    "terminal.open",
+    "terminal.attach",
+    "terminal.resize",
+    "terminal.write",
+    "terminal.reconnect",
+    "terminal.close",
+    "commands.run",
+    "commands.inspect",
+    "commands.cancel",
+    "display.open",
+    "display.frames",
+    "display.close",
+    "input.pointer",
+    "input.keys",
+    "input.text",
+    "input.gestures",
+    "accessibility.tree",
+    "accessibility.query",
+    "accessibility.act",
+    "apps.install",
+    "apps.launch",
+    "apps.terminate",
+    "apps.list",
+    "network.tunnel",
+    "network.forward",
+    "lifecycle.start",
+    "lifecycle.stop",
+    "lifecycle.restart",
+    "lifecycle.snapshot",
+    "lifecycle.restore"
+  ],
+  "capabilities": [
+    "files",
+    "terminal",
+    "commands",
+    "display",
+    "input",
+    "accessibility",
+    "apps",
+    "network",
+    "lifecycle"
+  ],
+  "errors": [
+    "capability_unsupported",
+    "invalid_request",
+    "invalid_path",
+    "not_found",
+    "permission_denied",
+    "conflict",
+    "limit_exceeded",
+    "integrity_mismatch",
+    "cursor_expired",
+    "cancelled",
+    "deadline_exceeded",
+    "io",
+    "unknown"
+  ],
+  "request": {
+    "version": 1,
+    "operation": "files.read",
+    "arguments": {
+      "path": "notes.txt",
+      "offset": 2,
+      "limit": 3
+    }
+  },
+  "response": {
+    "status": "ok",
+    "value": {
+      "offset": 2,
+      "data": "YWJj",
+      "eof": true
+    }
+  },
+  "limits": {
+    "list_entries": 128,
+    "list_bytes": 32768,
+    "directory_scan_entries": 16384,
+    "file_bytes": 67108864,
+    "transfer_bytes": 67108864,
+    "chunk_bytes": 32768,
+    "concurrent_transfers": 4,
+    "concurrent_commands": 4,
+    "concurrent_terminals": 4,
+    "process_output_bytes": 131072,
+    "terminal_replay_bytes": 131072,
+    "timeout_ms": 300000,
+    "reconnect_ms": 30000,
+    "receipts": 128
+  }
+}
