@@ -188,3 +188,42 @@ jobs:
   # Add package-group jobs here.
   # The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
+
+  container:
+    name: Container runtime (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: cargo fmt -p canaveral-container --check
+      - run: cargo clippy -p canaveral-container --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-container --lib --locked
+      - run: node script/core/check-coverage.mjs --job core/container
+
+  container-native:
+    name: Containerd and runc (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: |
+          source script/core/container-fixture.sh
+          cargo test -p canaveral-container --features native-fixture --test containerd_native --locked
+          check_container_fixture_cleanup
+      - run: node script/core/check-coverage.mjs --job core/container-native

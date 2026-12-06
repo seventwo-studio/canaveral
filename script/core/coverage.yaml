@@ -1327,6 +1327,83 @@ coverage:
     checks:
       - job: core/vm-firecracker
         tests: [firecracker_native::deadline_after_launcher_death]
+  - capabilities:
+      - container-operation:create
+      - container-operation:start
+      - container-operation:stop
+      - container-operation:destroy
+      - container-operation:observe
+      - container-operation:seal_operations_through
+      - container-effect:Create
+      - container-effect:Start
+      - container-effect:Stop
+      - container-effect:Destroy
+      - container-outcome:Applied
+      - container-outcome:Observed
+      - container-refusal:OperationConflict
+      - container-refusal:OperationSealed
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::every_operation_replays_and_conflicts_are_refused]
+  - capabilities:
+      - container-lifecycle:Running
+      - container-lifecycle:Exited
+      - container-lifecycle:Absent
+      - container-lifecycle:Unknown
+      - container-readiness:Ready
+      - container-readiness:Unready
+      - container-readiness:Unknown
+      - feature:container-evidence-and-readiness
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::restart_evidence_is_monotonic_and_readiness_only_reports]
+  - capabilities:
+      - container-outcome:Held
+      - container-error:EngineUnavailable
+      - feature:container-ambiguous-replica-and-engine-restart
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::partial_replica_and_lost_engine_are_held
+          - canaveral_container::runtime::tests::matching_object_stamp_is_required_to_clear_a_hold
+  - capabilities:
+      - container-refusal:Ownership
+      - feature:container-dual-ownership-and-foreign-inventory
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::ownership_substitutions_and_foreign_objects_are_never_mutated]
+  - capabilities:
+      - container-outcome:Refused
+      - container-refusal:InvalidSpec
+      - container-refusal:UnsupportedInput
+      - container-refusal:StaleExecution
+      - container-refusal:WrongPhase
+      - container-refusal:Capacity
+      - container-error:PrivateDirectory
+      - container-limit:cpu_millis
+      - container-limit:memory_bytes
+      - container-limit:processes
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::invalid_inputs_and_wrong_phase_have_no_effect]
+  - capabilities:
+      - container-error:Io
+      - container-error:Journal
+      - feature:container-journal-crash-and-freshness
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::every_journal_cut_fences_or_recovers_without_redispatch
+          - canaveral_container::runtime::tests::restoring_checkpoint_or_removing_it_refuses_reopen
+          - canaveral_container::runtime::tests::flushes_precede_each_effect_and_receipt
+  - capabilities:
+      - feature:containerd-runc-native-lifecycle
+      - feature:containerd-private-socket-and-pinned-artifacts
+      - feature:containerd-cgroup-stop-proof
+      - feature:containerd-default-deny-oci-isolation
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
 
 unhosted:
   - capability: vm-native-kvm-boot
@@ -1345,3 +1422,5 @@ unhosted:
     reason: The hosted job uses x86-64, and the same suite runs on ARM64 in the nested KVM lab
   - capability: firecracker-physical-host-reboot
     reason: Requires an authorized reboot with persistent state on a physical Linux host
+  - capability: container-shared-host-and-macos-native
+    reason: Requires the per-organisation Linux execution VM and authorized Linux and physical Mac trials

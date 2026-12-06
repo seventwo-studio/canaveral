@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Source inside the native hosted job. Own a separate containerd socket and state.
+set -euo pipefail
+
+downloads=$(mktemp -d)
+CNV_CONTAINER_FIXTURE=$(sudo mktemp -d /var/lib/canaveral-container.XXXXXXXX)
+export CNV_CONTAINER_FIXTURE
+fixture=$CNV_CONTAINER_FIXTURE
+namespace=org-00000000000000000000000000000001
+socket=$fixture/run/containerd.sock
+engine=
+
+fixture_ctr() {
+  sudo -n "$fixture/bin/ctr" --address "$socket" --timeout 5s --namespace "$namespace" "$@"
+}
+cleanup_container_fixture() {
+  local result=$?
+  trap - EXIT
+  if [[ -n "$engine" ]]; then
+    # In failure cases only, clean tasks from this throwaway engine.
+    if (( result != 0 )); then
+      local task
+      while IFS= read -r task; do
+        [[ -n "$task" ]] || continue
+        fixture_ctr tasks kill --signal SIGKILL --all "$task" || true
+        fixture_ctr tasks delete --force "$task" || true
+      done < <(fixture_ctr tasks list --quiet || true)
+      cat "$downloads/engine.log" >&2
+    fi
+    sudo -n kill -TERM "$engine" 2>/dev/null || true
+    wait "$engine" 2>/dev/null || true
+  fi
+  sudo rm -rf -- "$fixture"
+  rm -rf -- "$downloads"
+  exit "$result"
+}
+trap cleanup_container_fixture EXIT
+
+pins=crates/host-installer/src/pins.json
+arch=$(uname -m)
+fetch_pin() {
+  local name=$1 url digest bytes
+  url=$(jq -er --arg arch "$arch" --arg name "$name" '.[$arch][] | select(.name == $name) | .url' "$pins")
+  digest=$(jq -er --arg arch "$arch" --arg name "$name" '.[$arch][] | select(.name == $name) | .sha256' "$pins")
+  bytes=$(jq -er --arg arch "$arch" --arg name "$name" '.[$arch][] | select(.name == $name) | .bytes' "$pins")
+  curl --fail --location --retry 2 --max-time 120 --output "$downloads/$name" "$url"
+  test "$(wc -c < "$downloads/$name" | tr -d ' ')" = "$bytes"
+  printf '%s  %s\n' "$digest" "$downloads/$name" | sha256sum --check
+}
+fetch_pin containerd
+fetch_pin runc
+sudo install -d -m 0700 "$fixture"/{run,journal,state,root}
+sudo tar -xzf "$downloads/containerd" --no-same-owner -C "$fixture"
+sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc"
+for tool in ctr containerd-shim-runc-v2 runc; do
+  sudo sha256sum "$fixture/bin/$tool" | cut -d ' ' -f1 | sudo tee "$fixture/$tool.sha256" >/dev/null
+done
+jq -er --arg arch "$arch" '.[$arch][] | select(.name == "containerd") | .version' "$pins" |
+  sudo tee "$fixture/version" >/dev/null
+cat <<CONFIG | sudo tee "$fixture/config.toml" >/dev/null
+version = 3
+root = "$fixture/root"
+state = "$fixture/state"
+disabled_plugins = ["io.containerd.cri.v1.images", "io.containerd.cri.v1.runtime", "io.containerd.nri.v1.nri"]
+
+[grpc]
+  address = "$socket"
+CONFIG
+# The unprivileged runner owns the diagnostic log, so it opens the redirect.
+# shellcheck disable=SC2024
+sudo -n bash -c 'umask 077; exec "$1/bin/containerd" --config "$1/config.toml"' bash "$fixture"   >"$downloads/engine.log" 2>&1 &
+engine=$!
+deadline=$((SECONDS + 30))
+until fixture_ctr version >/dev/null 2>&1; do
+  kill -0 "$engine" && (( SECONDS < deadline )) || exit 1
+done
+sudo chmod 0600 "$socket"
+
+check_container_fixture_cleanup() {
+  test -z "$(fixture_ctr tasks list --quiet)"
+  test -z "$(fixture_ctr containers list --quiet)"
+  fixture_ctr snapshots ls | awk 'NR > 1 && $1 ~ /^cnv-/ { exit 1 }'
+}

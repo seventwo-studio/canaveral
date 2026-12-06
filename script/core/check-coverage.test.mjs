@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { assertFixtureRequiresSetup, checkRegistry, checkSkippedTests, rustInventory, rustMembers, swiftTestNames } from './check-coverage.mjs';
+import { derive as deriveContainer, rustRuns as containerRuns } from './container.coverage.mjs';
 import { rustRuns as vmRuns } from './vm.coverage.mjs';
 
 test('Swift inventory selects the workflow filter within the registered target', () => {
@@ -128,6 +129,21 @@ test('supervisor registration derives the Rust surface and requires mapped proof
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
   assert.throws(() => checkRegistry(data), /Missing capability supervisor-command:Arm/);
+});
+
+test('container registration derives its contract and requires a real native fixture', () => {
+  const sources = {};
+  deriveContainer((kind, names) => {
+    sources[kind] = names.map(name => kind + ':' + name);
+  }, rustMembers);
+  assert.ok(sources['container-operation'].includes('container-operation:seal_operations_through'));
+  assert.ok(sources['container-lifecycle'].includes('container-lifecycle:Unknown'));
+  assert.ok(sources['container-limit'].includes('container-limit:processes'));
+  const native = containerRuns.find(run => run.job === 'core/container-native');
+  assert.deepEqual(native.requiredSetup, { containerd_native: ['CNV_CONTAINER_FIXTURE'] });
+  const data = fixture();
+  data.sources = { ...data.sources, ...sources };
+  assert.throws(() => checkRegistry(data), /Missing capability container-lifecycle:Unknown/);
 });
 
 test('native inventory rejects fixtures that silently skip missing setup', () => {

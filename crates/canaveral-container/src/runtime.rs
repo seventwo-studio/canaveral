@@ -1,0 +1,583 @@
+use crate::journal::{Boundary, Journal};
+use crate::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use uuid::Uuid;
+
+const MAX_SPEC_BYTES: usize = 16 * 1024;
+const MAX_INVENTORY_NAMES: usize = 32;
+const MAX_OBJECT_NAME: usize = 128;
+const MAX_REPLICAS: usize = 1024;
+const MAX_RECEIPTS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EngineMember {
+    Missing,
+    Prepared,
+    Running,
+    Exited(u32),
+    Stopped,
+    Unknown,
+    Foreign,
+}
+
+pub(crate) struct Probe {
+    pub(crate) states: Vec<EngineMember>,
+    pub(crate) other: Vec<String>,
+}
+
+pub(crate) struct Target<'a> {
+    pub(crate) root: Uuid,
+    pub(crate) execution: Execution,
+    pub(crate) namespace_owner: Option<Execution>,
+    pub(crate) spec: &'a ReplicaSpec,
+    pub(crate) stamp: Uuid,
+}
+
+pub(crate) trait Engine: Send {
+    fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
+    fn dispatch(
+        &mut self,
+        target: &Target<'_>,
+        prior: Option<Uuid>,
+        effect: Effect,
+    ) -> Result<(), Error>;
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+enum Phase {
+    Creating,
+    Created,
+    Started,
+    Stopped,
+    Destroyed,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Pending {
+    operation: OperationId,
+    effect: Effect,
+    stamp: Uuid,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Entry {
+    execution: Execution,
+    spec: ReplicaSpec,
+    phase: Phase,
+    stamp: Uuid,
+    pending: Option<Pending>,
+    evidence: Vec<Lifecycle>,
+    replica_evidence: Lifecycle,
+}
+
+impl Entry {
+    fn target(&self, root: Uuid, namespace_owner: Option<Execution>) -> Target<'_> {
+        Target {
+            root,
+            execution: self.execution,
+            namespace_owner,
+            spec: &self.spec,
+            stamp: self.pending.map_or(self.stamp, |pending| pending.stamp),
+        }
+    }
+
+    fn complete(&mut self, pending: Pending) {
+        self.stamp = pending.stamp;
+        self.pending = None;
+        self.phase = match pending.effect {
+            Effect::Create => Phase::Created,
+            Effect::Start => Phase::Started,
+            Effect::Stop => Phase::Stopped,
+            Effect::Destroy => Phase::Destroyed,
+        };
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+enum Operation {
+    Create([u8; 32]),
+    Mutate(Effect),
+    Observe(Readiness),
+}
+
+#[derive(Deserialize, Serialize)]
+struct Receipt {
+    execution: Execution,
+    operation: Operation,
+    outcome: Outcome,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct State {
+    replicas: Vec<Entry>,
+    receipts: BTreeMap<OperationId, Receipt>,
+    floor: Option<OperationId>,
+    sequence: u64,
+}
+
+/// A single owner of a private runtime journal and its engine namespace set.
+pub struct Runtime {
+    engine: Box<dyn Engine>,
+    journal: Journal,
+    state: State,
+    root: Uuid,
+}
+
+impl Runtime {
+    pub(crate) fn build(path: &Path, engine: Box<dyn Engine>) -> Result<Self, Error> {
+        let mut journal = Journal::open(path)?;
+        let state: State = journal.load()?;
+        let root = journal.root()?;
+        Ok(Self {
+            engine,
+            journal,
+            state,
+            root,
+        })
+    }
+
+    fn namespace_owner(&self, execution: Execution) -> Option<Execution> {
+        self.state
+            .replicas
+            .iter()
+            .find(|entry| entry.execution.organisation == execution.organisation)
+            .map(|entry| entry.execution)
+    }
+
+    fn find(&self, execution: Execution) -> Option<usize> {
+        self.state
+            .replicas
+            .iter()
+            .position(|entry| entry.execution == execution)
+    }
+
+    fn reply(&self, request: Request, operation: &Operation) -> Result<Option<Outcome>, Error> {
+        self.journal.healthy()?;
+        if self
+            .state
+            .floor
+            .is_some_and(|floor| request.operation <= floor)
+        {
+            return Ok(Some(Outcome::Refused(Refusal::OperationSealed)));
+        }
+        if let Some(receipt) = self.state.receipts.get(&request.operation) {
+            return Ok(Some(
+                if receipt.execution == request.execution && &receipt.operation == operation {
+                    receipt.outcome.clone()
+                } else {
+                    Outcome::Refused(Refusal::OperationConflict)
+                },
+            ));
+        }
+        Ok((self.state.receipts.len() >= MAX_RECEIPTS)
+            .then_some(Outcome::Refused(Refusal::Capacity)))
+    }
+
+    fn record(
+        &mut self,
+        request: Request,
+        operation: Operation,
+        outcome: Outcome,
+    ) -> Result<Outcome, Error> {
+        self.state.receipts.insert(
+            request.operation,
+            Receipt {
+                execution: request.execution,
+                operation,
+                outcome: outcome.clone(),
+            },
+        );
+        self.journal.store(&self.state)?;
+        Ok(outcome)
+    }
+
+    fn dispatch(
+        &mut self,
+        index: usize,
+        request: Request,
+        operation: Operation,
+        effect: Effect,
+    ) -> Result<Outcome, Error> {
+        let pending = Pending {
+            operation: request.operation,
+            effect,
+            stamp: Uuid::new_v4(),
+        };
+        self.state.replicas[index].pending = Some(pending);
+        self.record(request, operation, Outcome::Held)?;
+        self.journal.boundary(Boundary::Dispatch)?;
+        let entry = &self.state.replicas[index];
+        let namespace_owner = self.namespace_owner(entry.execution);
+        let prior = (effect != Effect::Create).then_some(entry.stamp);
+        if self
+            .engine
+            .dispatch(&entry.target(self.root, namespace_owner), prior, effect)
+            .is_err()
+        {
+            return Ok(Outcome::Held);
+        }
+        self.complete(index, pending)?;
+        self.journal.store(&self.state)?;
+        Ok(Outcome::Applied(effect))
+    }
+
+    fn complete(&mut self, index: usize, pending: Pending) -> Result<(), Error> {
+        self.state.replicas[index].complete(pending);
+        // A sealed operation can still be reconciled, but cannot mint a new receipt.
+        if let Some(receipt) = self.state.receipts.get_mut(&pending.operation) {
+            receipt.outcome = Outcome::Applied(pending.effect);
+        } else if self
+            .state
+            .floor
+            .is_none_or(|floor| pending.operation > floor)
+        {
+            return Err(Error::Journal);
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, request: Request, effect: Effect) -> Result<Outcome, Error> {
+        let operation = Operation::Mutate(effect);
+        if let Some(outcome) = self.reply(request, &operation)? {
+            return Ok(outcome);
+        }
+        let Some(index) = self.find(request.execution) else {
+            return self.record(
+                request,
+                operation,
+                Outcome::Refused(Refusal::StaleExecution),
+            );
+        };
+        let entry = &self.state.replicas[index];
+        if entry.pending.is_some() {
+            return self.record(request, operation, Outcome::Held);
+        }
+        let allowed = matches!(
+            (entry.phase, effect),
+            (Phase::Created, Effect::Start | Effect::Stop)
+                | (Phase::Started, Effect::Stop)
+                | (Phase::Stopped, Effect::Destroy)
+        );
+        if !allowed {
+            return self.record(request, operation, Outcome::Refused(Refusal::WrongPhase));
+        }
+        let target = entry.target(self.root, self.namespace_owner(entry.execution));
+        let probe = self.engine.probe(&target);
+        let Ok(probe) = probe else {
+            return self.record(request, operation, Outcome::Held);
+        };
+        if probe.states.contains(&EngineMember::Foreign) {
+            return self.record(request, operation, Outcome::Refused(Refusal::Ownership));
+        }
+        let accounted = probe.states.len() == entry.spec.containers.len()
+            && probe.states.iter().all(|member| match entry.phase {
+                Phase::Created => matches!(member, EngineMember::Prepared | EngineMember::Stopped),
+                Phase::Started => matches!(
+                    member,
+                    EngineMember::Running | EngineMember::Exited(_) | EngineMember::Stopped
+                ),
+                Phase::Stopped => *member == EngineMember::Stopped,
+                _ => false,
+            });
+        if !accounted {
+            return self.record(request, operation, Outcome::Held);
+        }
+        self.dispatch(index, request, operation, effect)
+    }
+
+    fn inspect(
+        &mut self,
+        execution: Execution,
+        readiness: Readiness,
+    ) -> Result<Observation, Error> {
+        let Some(index) = self.find(execution) else {
+            let empty = ReplicaSpec {
+                containers: Vec::new(),
+            };
+            let target = Target {
+                root: self.root,
+                execution,
+                namespace_owner: self.namespace_owner(execution),
+                spec: &empty,
+                stamp: Uuid::nil(),
+            };
+            let foreign = self.engine.probe(&target).map_or_else(
+                |_| Vec::new(),
+                |probe| self.untracked(execution, probe.other),
+            );
+            return Ok(Observation {
+                execution,
+                replica: Lifecycle::Unknown,
+                members: Vec::new(),
+                readiness,
+                held: true,
+                foreign,
+            });
+        };
+        let entry = &self.state.replicas[index];
+        let target = entry.target(self.root, self.namespace_owner(entry.execution));
+        let probe = self.engine.probe(&target).unwrap_or_else(|_| Probe {
+            states: vec![EngineMember::Unknown; entry.spec.containers.len()],
+            other: Vec::new(),
+        });
+        let mut foreign: BTreeSet<_> = self.untracked(execution, probe.other).into_iter().collect();
+        let correct_count = probe.states.len() == entry.spec.containers.len();
+        if let Some(pending) = entry.pending {
+            let confirmed = correct_count
+                && probe.states.iter().all(|state| match pending.effect {
+                    Effect::Create => *state == EngineMember::Prepared,
+                    Effect::Start => {
+                        matches!(state, EngineMember::Running | EngineMember::Exited(_))
+                    }
+                    Effect::Stop => *state == EngineMember::Stopped,
+                    // Disappearance alone cannot reconcile a dispatch that lost
+                    // its reply. A successful destroy records the terminal receipt.
+                    Effect::Destroy => false,
+                });
+            if confirmed {
+                self.complete(index, pending)?;
+            }
+        }
+        let entry = &mut self.state.replicas[index];
+        let mut held = entry.pending.is_some() || !correct_count;
+        let mut members = Vec::with_capacity(entry.spec.containers.len());
+        for (position, member) in entry.spec.containers.iter().enumerate() {
+            let observed = probe
+                .states
+                .get(position)
+                .copied()
+                .unwrap_or(EngineMember::Unknown);
+            if observed == EngineMember::Foreign {
+                foreign.insert(execution.object(&member.name));
+            }
+            let lifecycle = match observed {
+                EngineMember::Running => Lifecycle::Running,
+                EngineMember::Exited(status) => Lifecycle::Exited {
+                    status,
+                    sequence: 0,
+                },
+                EngineMember::Prepared if entry.phase == Phase::Created => {
+                    Lifecycle::Absent { sequence: 0 }
+                }
+                EngineMember::Stopped => Lifecycle::Absent { sequence: 0 },
+                EngineMember::Missing if entry.phase == Phase::Destroyed => {
+                    Lifecycle::Absent { sequence: 0 }
+                }
+                _ => Lifecycle::Unknown,
+            };
+            held |= lifecycle == Lifecycle::Unknown;
+            let evidence = assign_sequence(
+                lifecycle,
+                &mut entry.evidence[position],
+                &mut self.state.sequence,
+            )?;
+            members.push(MemberObservation {
+                member: member.name.clone(),
+                lifecycle: evidence,
+            });
+        }
+        let replica = if held {
+            Lifecycle::Unknown
+        } else if members
+            .iter()
+            .all(|member| member.lifecycle == Lifecycle::Running)
+        {
+            Lifecycle::Running
+        } else if let Some(status) = members.iter().find_map(|member| match member.lifecycle {
+            Lifecycle::Exited { status, .. } => Some(status),
+            _ => None,
+        }) {
+            Lifecycle::Exited {
+                status,
+                sequence: 0,
+            }
+        } else if members
+            .iter()
+            .all(|member| matches!(member.lifecycle, Lifecycle::Absent { .. }))
+        {
+            Lifecycle::Absent { sequence: 0 }
+        } else {
+            held = true;
+            Lifecycle::Unknown
+        };
+        let replica = assign_sequence(
+            replica,
+            &mut entry.replica_evidence,
+            &mut self.state.sequence,
+        )?;
+        Ok(Observation {
+            execution,
+            replica,
+            members,
+            readiness,
+            held,
+            foreign: foreign.into_iter().take(MAX_INVENTORY_NAMES).collect(),
+        })
+    }
+
+    fn untracked(&self, execution: Execution, names: Vec<String>) -> Vec<String> {
+        names
+            .into_iter()
+            .filter(|name| {
+                name.len() <= MAX_OBJECT_NAME
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| {
+                !self.state.replicas.iter().any(|entry| {
+                    entry.execution.organisation == execution.organisation
+                        && entry.phase != Phase::Destroyed
+                        && entry
+                            .spec
+                            .containers
+                            .iter()
+                            .any(|member| entry.execution.object(&member.name) == *name)
+                })
+            })
+            .take(MAX_INVENTORY_NAMES)
+            .collect()
+    }
+}
+
+fn assign_sequence(
+    current: Lifecycle,
+    previous: &mut Lifecycle,
+    sequence: &mut u64,
+) -> Result<Lifecycle, Error> {
+    let repeated = match (current, *previous) {
+        (Lifecycle::Exited { status: new, .. }, Lifecycle::Exited { status: old, .. }) => {
+            new == old
+        }
+        (Lifecycle::Absent { .. }, Lifecycle::Absent { .. }) => true,
+        _ => false,
+    };
+    if repeated {
+        return Ok(*previous);
+    }
+    *previous = match current {
+        Lifecycle::Exited { status, .. } => {
+            *sequence = sequence.checked_add(1).ok_or(Error::Journal)?;
+            Lifecycle::Exited {
+                status,
+                sequence: *sequence,
+            }
+        }
+        Lifecycle::Absent { .. } => {
+            *sequence = sequence.checked_add(1).ok_or(Error::Journal)?;
+            Lifecycle::Absent {
+                sequence: *sequence,
+            }
+        }
+        other => other,
+    };
+    Ok(*previous)
+}
+
+impl ContainerRuntime for Runtime {
+    fn create(&mut self, request: Request, spec: ReplicaSpec) -> Result<Outcome, Error> {
+        use sha2::{Digest, Sha256};
+        let spec_bytes = serde_json::to_vec(&spec).map_err(|_| Error::Journal)?;
+        let operation = Operation::Create(Sha256::digest(&spec_bytes).into());
+        if let Some(outcome) = self.reply(request, &operation)? {
+            return Ok(outcome);
+        }
+        let refusal = if spec_bytes.len() > MAX_SPEC_BYTES || !spec.validate() {
+            Some(Refusal::InvalidSpec)
+        } else if spec.needs_delivery() {
+            Some(Refusal::UnsupportedInput)
+        } else if self.state.replicas.iter().any(|entry| {
+            entry.execution.same_slot(request.execution)
+                && (entry.phase != Phase::Destroyed
+                    || entry.execution == request.execution
+                    || entry.execution.generation > request.execution.generation
+                    || entry.execution.node_incarnation > request.execution.node_incarnation)
+        }) {
+            Some(Refusal::StaleExecution)
+        } else if self.state.replicas.len() == MAX_REPLICAS {
+            Some(Refusal::Capacity)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return self.record(request, operation, Outcome::Refused(refusal));
+        }
+        let candidate = Entry {
+            execution: request.execution,
+            evidence: vec![Lifecycle::Unknown; spec.containers.len()],
+            replica_evidence: Lifecycle::Unknown,
+            spec,
+            phase: Phase::Creating,
+            stamp: Uuid::nil(),
+            pending: None,
+        };
+        let target = candidate.target(self.root, self.namespace_owner(candidate.execution));
+        let prior = self.engine.probe(&target);
+        match prior {
+            Ok(probe)
+                if probe
+                    .states
+                    .iter()
+                    .all(|state| *state == EngineMember::Missing)
+                    && probe.states.len() == candidate.spec.containers.len() => {}
+            Ok(probe)
+                if probe.states.iter().any(|state| {
+                    matches!(
+                        state,
+                        EngineMember::Foreign
+                            | EngineMember::Prepared
+                            | EngineMember::Running
+                            | EngineMember::Exited(_)
+                            | EngineMember::Stopped
+                    )
+                }) =>
+            {
+                return self.record(request, operation, Outcome::Refused(Refusal::Ownership));
+            }
+            _ => return self.record(request, operation, Outcome::Held),
+        }
+        let index = self.state.replicas.len();
+        self.state.replicas.push(candidate);
+        self.dispatch(index, request, operation, Effect::Create)
+    }
+
+    fn start(&mut self, request: Request) -> Result<Outcome, Error> {
+        self.change(request, Effect::Start)
+    }
+
+    fn stop(&mut self, request: Request) -> Result<Outcome, Error> {
+        self.change(request, Effect::Stop)
+    }
+
+    fn destroy(&mut self, request: Request) -> Result<Outcome, Error> {
+        self.change(request, Effect::Destroy)
+    }
+
+    fn observe(&mut self, request: Request, readiness: Readiness) -> Result<Outcome, Error> {
+        let operation = Operation::Observe(readiness);
+        if let Some(outcome) = self.reply(request, &operation)? {
+            return Ok(outcome);
+        }
+        let observed = self.inspect(request.execution, readiness)?;
+        self.record(request, operation, Outcome::Observed(observed))
+    }
+
+    fn seal_operations_through(&mut self, through: OperationId) -> Result<(), Error> {
+        self.journal.healthy()?;
+        if self.state.floor.is_some_and(|floor| through <= floor) {
+            return Ok(());
+        }
+        self.state
+            .receipts
+            .retain(|operation, _| *operation > through);
+        self.state.floor = Some(through);
+        self.journal.store(&self.state)
+    }
+}
+
+#[cfg(test)]
+mod tests;
