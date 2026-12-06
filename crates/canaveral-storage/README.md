@@ -10,12 +10,13 @@ volume API.
 | --- | --- |
 | `LocalVolumes::open`, `recover` | Open an absolute private 0700 directory on a supported local filesystem and return fresh root inventory after recovery. Both take the caller's committed floors. |
 | `provision`, `grow` | Create or grow a sparse copy at a block-aligned size. Grow requires a detached copy. Usage reports logical length and allocated 512-byte blocks in bytes. |
-| `attach` | Take the exposure (`DescriptorOnly` or `Path`) as part of the request. Commit the new attachment epoch, then record the holder on the data file, before returning the writer capability. Replay returns the receipt without minting another handle. |
+| `attach` | Take the exposure (`Descriptor(Confinement)` or `Path`) as part of the request. The epoch must be greater than the copy's current epoch, which the provision sets, or the attach is refused `Stale`. Commit the new attachment epoch, then record the holder on the data file, before returning the writer capability. Replay returns the receipt without minting another handle. |
 | `detach` | Supply the exact attachment on the first attempt. A path exposure also requires the stop attestation for the exact holder. The engine flushes and closes the descriptor, independently locks the file, then durably releases the data file's record before recording detach. A duplicate of the writer descriptor keeps detach unconfirmed. |
 | `resolve_detach` | Supply a trusted stop attestation for the recorded volume, copy, generation, epoch and consumer. The engine also requires exclusive access and a successful full flush. |
 | `delete` | Record intent and verify detached state, the journal binding and the data file's ownership and fencing record before unlinking. |
 | `observe`, `compact` | Observe returns a journaled sample. Compact retires the caller's acknowledged operation-ID prefix and keeps the remaining receipts and generation floors. |
-| `Attachment::disk`, `path` | The locked descriptor while the attachment lives. `path` is absent for a descriptor-only attachment. |
+| `Attachment::disk`, `path` | The locked descriptor while the attachment lives. `path` is absent for a descriptor attachment. |
+| Outcomes | `Provisioned`, `Attached`, `Detached`, `Grown`, `Resolved` and `Deleted` carry the `CopyFloor` to commit. `Refused`, `Observed` and `Compacted` carry none. A replay returns the same floor. |
 
 Volume, copy, consumer and proof IDs are non-nil UUIDs with a canonical text
 form. The caller allocates nonzero generations, attachment epochs and
@@ -34,13 +35,17 @@ file records together) is indistinguishable from the real past here. The
 cluster's committed state is the authority, and the daemon passes it in.
 
 1. **Floors from committed state.** Pass `Floors` to `open` and to every
-   call. For each copy placed on this root, `copies` holds the generation
-   and attachment epoch of the last engine outcome the cluster committed,
-   and `deleted` once the cluster committed that generation's `Deleted`
-   outcome. `deleted_volumes` lists volumes whose deletion is committed.
-   Floors never name an operation the engine has not answered: commit the
-   outcome first, then raise the floor. The engine keeps the highest floors
-   it has seen for the life of the `LocalVolumes` value.
+   call. Build them with `Floors::committed` from the `CopyFloor` values
+   the engine issued in successful outcomes the cluster committed, and the
+   volumes whose deletion it committed. Only an issued floor is ever
+   committed: never derive one from a request, from a refusal or from an
+   operation the engine has not answered. A request epoch is not a floor;
+   a grow at a higher request epoch leaves the copy's epoch where it was,
+   and a floor taken from it would refuse the whole root. Use
+   `Floors::unplaced()` only for a root the cluster has never placed a copy
+   on. Every attach raises the copy's epoch, so each committed attach
+   raises its floor above any earlier state of the root. The engine keeps
+   the highest floors it has seen for the life of the `LocalVolumes` value.
    - A root that is behind its floors (a floored copy missing or at an older
      generation or epoch, a committed delete not applied, a live copy of a
      deleted volume) fails every call with `Error::JournalBehind` before
@@ -54,13 +59,27 @@ cluster's committed state is the authority, and the daemon passes it in.
    scope and records it. The journal keeps only the latest attestation per
    copy, by design: earlier ones stay in their receipts until compaction,
    and the lasting record of stop proofs belongs to the cluster.
-3. **Exposure mode.** Choose `DescriptorOnly` when the consumer receives
-   only the locked descriptor or duplicates of it; the lock then proves that
-   no writer remains and a plain detach is enough. Choose `Path` when a
-   writer opens the file by name (Firecracker and the Apple helper). Such a
-   writer holds no lock, so detach without the holder's stop attestation is
-   refused `InvalidProof` and the copy stays held. The engine never returns
-   the path of a descriptor-only attachment.
+3. **Exposure and confinement.** A descriptor names its file:
+   `F_GETPATH` on macOS and `/proc/self/fd` on Linux let any holder reopen
+   it without the engine's lock, and such a writer is invisible to detach.
+   `Exposure::Descriptor` is therefore a declaration that the consumer
+   cannot reopen the file, with its reason:
+   - `Confinement::OtherUser`: the consumer runs as a different,
+     unprivileged UID. The root is 0700 and the file 0600, so that user can
+     neither traverse to the path nor open the `/proc` link. It must not
+     share the engine's UID or hold `CAP_DAC_OVERRIDE` or root.
+   - `Confinement::Sandbox`: the consumer runs as the engine's UID in a
+     sandbox that denies every path into the root, including
+     `/proc/self/fd` on Linux.
+
+   The lock then proves that no writer remains and a plain detach is
+   enough; an optional stop attestation is checked and recorded. Every
+   other consumer, including any that opens the file by name (Firecracker
+   and the Apple helper), attaches with `Path`. Detach without the holder's
+   stop attestation is then refused `InvalidProof` and the copy stays held.
+   The engine cannot verify the declaration; the daemon is accountable for
+   it. The engine records it in the journal and the data file and never
+   returns the path of a descriptor attachment.
 4. **One writer across hosts.** The engine fences writers on this host only.
    Two copies of one volume ID that accept writers at once, on one host or
    several, is placement's responsibility. Neither `Ready` nor a successful
@@ -73,7 +92,7 @@ cluster's committed state is the authority, and the daemon passes it in.
 
 ## Recovery
 
-The version 2 `CNVOL02` journal is a checksummed JSON checkpoint with a
+The version 3 `CNVOL03` journal is a checksummed JSON checkpoint with a
 bounded receipt table, ownership bindings, the attachment exposure,
 generation floors, the last holder, the latest resolution attestation and at
 most one pending intent. Three extended attributes keep state outside it:
@@ -81,7 +100,7 @@ most one pending intent. Three extended attributes keep state outside it:
 | Attribute | On | JSON content |
 | --- | --- | --- |
 | `user.canaveral.root-v2` | the private root | Root ID, the pinned lock file's device and inode, the SHA-256 of the newest checkpoint and the name of its staging file. |
-| `user.canaveral.volume-v2` | each data file | The binding nonce, the copy identity and generation, the last holder and the attachment exposure. |
+| `user.canaveral.volume-v3` | each data file | The binding nonce, the copy identity and generation, the last holder and the attachment exposure with its confinement. |
 | `user.canaveral.stage-v2` | each staging file | Root ID and the staging file's own device and inode. |
 
 A publication writes and flushes a staging file, flushes the directory,
@@ -93,7 +112,12 @@ directory flushes. macOS uses `F_FULLFSYNC`.
 Recovery accepts only the journal whose digest the watermark pins. It
 completes a pinned publication from its staging file. It refuses an older
 or missing journal with `JournalBehind` and never starts an initialised root
-empty; a root with a journal but no watermark is refused with `Journal`.
+empty: a root with neither journal nor watermark whose directory still
+holds a data file with a volume record is refused `JournalBehind` and left
+as it is. A root with a journal but no watermark is refused with `Journal`.
+If writing a new staging file's marker fails, the engine removes that file
+by name only while the name still resolves to the inode it created, so
+failed publications cannot fill the directory.
 It removes staging files whose marker names this root and their own inode,
 and reports every other name as unowned. Debris from an interrupted first
 initialisation has no pinned root ID and stays unowned.
@@ -152,8 +176,13 @@ rejects extended ACLs through a descriptor-relative Darwin check.
 
 ## Host adapters
 
-For QEMU, attach `DescriptorOnly` and pass the locked open file description
-through the inherited fd set as a writable block device. For Firecracker,
+For QEMU, the daemon runs QEMU as a dedicated unprivileged user (attach
+`Descriptor(Confinement::OtherUser)`) or inside a sandbox that denies the
+root and `/proc/self/fd` (attach `Descriptor(Confinement::Sandbox)`), and
+passes the locked open file description through the inherited fd set as a
+writable block device. QEMU must not receive the path. When the daemon can
+guarantee neither, it attaches with `Path` and detaches with a stop proof
+once QEMU has exited. For Firecracker,
 attach with `Path`, expose the verified file inside the jail at the drive
 path, and detach with the supervisor's stop proof once the VM and its drive
 are closed. The Apple helper needs a separate disk attachment request with a

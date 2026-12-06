@@ -13,11 +13,12 @@ export function derive(add, rustMembers) {
     ['volume-refusal', 'Refusal'],
     ['volume-error', 'Error'],
     ['volume-exposure', 'Exposure'],
+    ['volume-confinement', 'Confinement'],
   ]) {
     add(kind, rustMembers(local, `pub enum ${type}\\b`, /^    ([A-Z]\w*)[ {(,]/gm));
   }
   add('volume-limit', rustMembers(local, 'pub struct Limits\\b', /^    pub (\w+):/gm));
-  add('volume-floor', rustMembers(local, 'pub struct Floors\\b', /^    pub (\w+):/gm));
+  add('volume-floor', rustMembers(local, 'impl Floors\\b', /^    pub (?:const )?fn (\w+)\b/gm));
   add('volume-operation', rustMembers(local, 'impl LocalVolumes\\b', /^    pub fn (\w+)\b/gm));
   add('volume-attachment', rustMembers(local, 'impl Attachment\\b', /^    pub fn (\w+)\b/gm));
 }

@@ -4,8 +4,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use canaveral_storage::{
-    ConsumerId, CopyId, Exposure, Floors, Identity, Limits, LocalVolumes, Outcome, ProofId,
-    Refusal, Request, StopAttestation, VolumeId, VolumeState,
+    Confinement, ConsumerId, CopyId, Exposure, Floors, Identity, Limits, LocalVolumes, Outcome,
+    ProofId, Refusal, Request, StopAttestation, VolumeId, VolumeState,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
@@ -21,7 +21,7 @@ const LIMITS: Limits = Limits {
     max_receipts: 64,
     max_logical_bytes: 64 * 1024 * 1024,
 };
-const NO: &Floors = &Floors::NONE;
+const NO: &Floors = &Floors::unplaced();
 const BLOCK: u64 = 4096;
 
 fn sequence(value: u64) -> NonZeroU64 {
@@ -52,7 +52,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, LocalVolumes) {
     let engine = LocalVolumes::open(&path, LIMITS, NO).unwrap();
     assert!(matches!(
         engine.provision(req(1, 1), 8 * BLOCK, NO).unwrap(),
-        Outcome::Provisioned(_)
+        Outcome::Provisioned(..)
     ));
     (dir, path, engine)
 }
@@ -74,9 +74,9 @@ fn holder_process() {
     };
     let engine = LocalVolumes::open(Path::new(&path), LIMITS, NO).unwrap();
     let reply = engine
-        .attach(req(2, 1), Exposure::DescriptorOnly, NO)
+        .attach(req(2, 2), Exposure::Descriptor(Confinement::OtherUser), NO)
         .unwrap();
-    assert_eq!(reply.outcome, Outcome::Attached);
+    assert!(matches!(reply.outcome, Outcome::Attached(floor) if floor.epoch().get() == 2));
     let _holder = reply.attachment.unwrap();
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "LOCAL VOLUME HELD").unwrap();
@@ -126,10 +126,10 @@ fn recovery_observes_another_process_and_holds_after_exit() {
     assert_eq!(state(&restored), VolumeState::AttachedLive);
     let proof = StopAttestation {
         proof: ProofId::try_from(Uuid::from_u128(99)).unwrap(),
-        stopped: id(1),
+        stopped: id(2),
     };
     assert_eq!(
-        restored.resolve_detach(req(3, 1), proof, NO).unwrap(),
+        restored.resolve_detach(req(3, 2), proof, NO).unwrap(),
         Outcome::Refused(Refusal::Busy)
     );
     child.0.stdin.take().unwrap().write_all(&[1]).unwrap();
@@ -137,10 +137,10 @@ fn recovery_observes_another_process_and_holds_after_exit() {
     assert!(child.0.wait().unwrap().success());
     reader.join().unwrap();
     assert_eq!(state(&restored), VolumeState::AttachedUncertain);
-    assert_eq!(
-        restored.resolve_detach(req(4, 1), proof, NO).unwrap(),
-        Outcome::Resolved
-    );
+    assert!(matches!(
+        restored.resolve_detach(req(4, 2), proof, NO).unwrap(),
+        Outcome::Resolved(floor) if floor.epoch().get() == 2
+    ));
     assert_eq!(state(&restored), VolumeState::Ready);
 }
 

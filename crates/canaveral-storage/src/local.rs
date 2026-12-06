@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
 const BLOCK: u64 = 4096;
-const JOURNAL_MAGIC: &[u8] = b"CNVOL02\0";
+const JOURNAL_MAGIC: &[u8] = b"CNVOL03\0";
 const CHECKSUM_LENGTH: usize = 32;
 
 macro_rules! id {
@@ -94,19 +94,58 @@ pub struct Request {
     pub identity: Identity,
 }
 
-/// The identity of the last outcome for one copy that the cluster has
-/// committed. A floor never names an operation the engine has not answered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// The state of one copy after a successful outcome. The engine issues it in
+/// that outcome; the caller commits it unchanged with the outcome and passes
+/// it back in `Floors`. Refusals and observations issue none. The caller
+/// never derives a floor from a request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CopyFloor {
-    pub generation: NonZeroU64,
-    pub epoch: NonZeroU64,
-    /// The cluster committed this generation's delete outcome.
-    pub deleted: bool,
+    volume: VolumeId,
+    copy: CopyId,
+    generation: NonZeroU64,
+    epoch: NonZeroU64,
+    deleted: bool,
 }
 
 impl CopyFloor {
+    fn of(entry: &Entry) -> Self {
+        let current = entry.current();
+        Self {
+            volume: current.volume,
+            copy: current.copy,
+            generation: current.generation,
+            epoch: current.epoch,
+            deleted: entry.deleted,
+        }
+    }
+
+    fn key(self) -> (VolumeId, CopyId) {
+        (self.volume, self.copy)
+    }
+
     fn rank(self) -> (NonZeroU64, bool, NonZeroU64) {
         (self.generation, self.deleted, self.epoch)
+    }
+
+    pub fn volume(self) -> VolumeId {
+        self.volume
+    }
+
+    pub fn copy(self) -> CopyId {
+        self.copy
+    }
+
+    pub fn generation(self) -> NonZeroU64 {
+        self.generation
+    }
+
+    /// The epoch of the last attachment, or of the provision before one.
+    pub fn epoch(self) -> NonZeroU64 {
+        self.epoch
+    }
+
+    pub fn deleted(self) -> bool {
+        self.deleted
     }
 }
 
@@ -114,30 +153,50 @@ impl CopyFloor {
 /// cannot detect a consistent restore of the whole root from local state;
 /// these floors are the authority that refuses one. The engine keeps the
 /// highest floors it has been given for the life of the value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Floors {
-    pub copies: BTreeMap<(VolumeId, CopyId), CopyFloor>,
-    /// Volumes whose deletion is committed. No copy of them may live.
-    pub deleted_volumes: BTreeSet<VolumeId>,
+    copies: BTreeMap<(VolumeId, CopyId), CopyFloor>,
+    deleted_volumes: BTreeSet<VolumeId>,
 }
 
 impl Floors {
-    /// No committed state. Use only for a root the cluster has never placed.
-    pub const NONE: Self = Self {
-        copies: BTreeMap::new(),
-        deleted_volumes: BTreeSet::new(),
-    };
+    /// The cluster has never placed a copy on this root and has deleted no
+    /// volume. Any other root must be opened with `committed`.
+    pub const fn unplaced() -> Self {
+        Self {
+            copies: BTreeMap::new(),
+            deleted_volumes: BTreeSet::new(),
+        }
+    }
+
+    /// The floors the cluster committed from this root's outcomes, and the
+    /// volumes whose deletion it committed. No copy of those may live.
+    pub fn committed(
+        copies: impl IntoIterator<Item = CopyFloor>,
+        deleted_volumes: impl IntoIterator<Item = VolumeId>,
+    ) -> Self {
+        let mut floors = Self::unplaced();
+        for floor in copies {
+            floors.raise(floor);
+        }
+        floors.deleted_volumes.extend(deleted_volumes);
+        floors
+    }
+
+    fn raise(&mut self, floor: CopyFloor) {
+        self.copies
+            .entry(floor.key())
+            .and_modify(|current| {
+                if floor.rank() > current.rank() {
+                    *current = floor;
+                }
+            })
+            .or_insert(floor);
+    }
 
     fn merge(&mut self, other: &Self) {
-        for (key, floor) in &other.copies {
-            self.copies
-                .entry(*key)
-                .and_modify(|current| {
-                    if floor.rank() > current.rank() {
-                        *current = *floor;
-                    }
-                })
-                .or_insert(*floor);
+        for floor in other.copies.values() {
+            self.raise(*floor);
         }
         self.deleted_volumes
             .extend(other.deleted_volumes.iter().copied());
@@ -253,14 +312,15 @@ pub enum Refusal {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Each successful change carries the floor to commit with it.
 pub enum Outcome {
-    Provisioned(Usage),
-    Attached,
-    Detached,
-    Grown(Usage),
-    Deleted,
+    Provisioned(Usage, CopyFloor),
+    Attached(CopyFloor),
+    Detached(CopyFloor),
+    Grown(Usage, CopyFloor),
+    Deleted(CopyFloor),
     Observed(Observation),
-    Resolved,
+    Resolved(CopyFloor),
     Compacted,
     Refused(Refusal),
 }
@@ -312,13 +372,28 @@ pub struct StopAttestation {
     pub stopped: Identity,
 }
 
-/// How the consumer reaches the disk. A path lets writers open the file
-/// without the engine's lock, so releasing a path exposure needs a stop
-/// attestation for the consumer execution.
+/// How the consumer reaches the disk, declared by the caller at attach.
+///
+/// The descriptor itself names the file: `F_GETPATH` on macOS and
+/// `/proc/self/fd` on Linux let its holder reopen the file without the
+/// engine's lock. A plain detach is therefore safe only when the consumer
+/// cannot reopen the file, and the caller states why. Every other consumer
+/// uses `Path`, whose detach needs a stop attestation for the execution.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Exposure {
-    DescriptorOnly,
+    Descriptor(Confinement),
     Path,
+}
+
+/// Why a descriptor consumer cannot reopen the volume file.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Confinement {
+    /// The consumer runs as another user. The engine keeps the root 0700
+    /// and the file 0600, so that user can neither reach nor reopen it.
+    OtherUser,
+    /// The consumer runs as the engine's user inside a sandbox that denies
+    /// every path into the root, including `/proc/self/fd` on Linux.
+    Sandbox,
 }
 
 /// The fencing record kept on the data file itself.
@@ -519,7 +594,7 @@ impl LocalVolumes {
         let engine = Self {
             root: Root::open(path)?,
             limits,
-            floors: Mutex::new(Floors::NONE),
+            floors: Mutex::new(Floors::unplaced()),
             #[cfg(test)]
             cut: std::cell::Cell::new(None),
             #[cfg(test)]
@@ -938,7 +1013,9 @@ impl LocalVolumes {
             Action::Attach(_) | Action::Grow(_) | Action::Delete if entry.attached.is_some() => {
                 return refused(Refusal::NotDetached)
             }
-            Action::Attach(_) if entry.last_holder.is_some_and(|last| id.epoch <= last.epoch) => {
+            // Every attachment raises the epoch, so a committed attach always
+            // raises the floor above the state before it.
+            Action::Attach(_) if id.epoch <= entry.current().epoch => {
                 return refused(Refusal::Stale)
             }
             Action::Detach(_)
@@ -1015,7 +1092,7 @@ impl LocalVolumes {
         self.root
             .set_marker(&file, entry.binding, entry.marker(), FsEvent::Hold)?;
         Ok(AttachReply {
-            outcome: Outcome::Attached,
+            outcome: Outcome::Attached(CopyFloor::of(entry)),
             attachment: Some(Attachment {
                 identity,
                 root: self.root.id,
@@ -1030,7 +1107,7 @@ impl LocalVolumes {
         entry: &mut Entry,
         attachment: Option<&mut Attachment>,
         proof: Option<StopAttestation>,
-        outcome: Outcome,
+        outcome: fn(CopyFloor) -> Outcome,
     ) -> Result<Outcome, Error> {
         if let Some(attachment) = attachment {
             let file = attachment.file.as_ref().ok_or(Error::Journal)?;
@@ -1058,7 +1135,7 @@ impl LocalVolumes {
         // The flush after the release covers the data and the marker.
         self.root
             .set_marker(&file, entry.binding, entry.marker(), FsEvent::Release)?;
-        Ok(outcome)
+        Ok(outcome(CopyFloor::of(entry)))
     }
 
     fn finish_disk_effect(
@@ -1079,8 +1156,9 @@ impl LocalVolumes {
         if recovering && intent.action == Action::Delete && matches!(data, Err(Refusal::Missing)) {
             // Make the interrupted unlink durable before recording it.
             self.root.sync_names()?;
-            journal.entries[slot.ok_or(Error::Journal)?].deleted = true;
-            return Ok(Outcome::Deleted);
+            let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
+            entry.deleted = true;
+            return Ok(Outcome::Deleted(CopyFloor::of(entry)));
         }
         let (file, marker) = match data {
             Ok(data) => data,
@@ -1099,12 +1177,13 @@ impl LocalVolumes {
         match intent.action {
             Action::Provision(size) if current == 0 || current == size => {
                 self.root.set_len(&file, size)?;
-                Ok(Outcome::Provisioned(usage(&file)?))
+                Ok(Outcome::Provisioned(usage(&file)?, CopyFloor::of(&entry)))
             }
             Action::Grow(size) if current == entry.logical || (recovering && current == size) => {
                 self.root.set_len(&file, size)?;
-                journal.entries[slot.ok_or(Error::Journal)?].logical = size;
-                Ok(Outcome::Grown(usage(&file)?))
+                let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
+                entry.logical = size;
+                Ok(Outcome::Grown(usage(&file)?, CopyFloor::of(entry)))
             }
             Action::Delete if current == entry.logical => {
                 if !self.root.remove(&name, &file)? {
@@ -1112,8 +1191,9 @@ impl LocalVolumes {
                     // inode keeps its link elsewhere; nothing is recorded.
                     return Ok(Outcome::Refused(Refusal::Ownership));
                 }
-                journal.entries[slot.ok_or(Error::Journal)?].deleted = true;
-                Ok(Outcome::Deleted)
+                let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
+                entry.deleted = true;
+                Ok(Outcome::Deleted(CopyFloor::of(entry)))
             }
             _ => Ok(Outcome::Refused(Refusal::Ownership)),
         }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub(super) const JOURNAL: &str = ".volumes";
 pub(super) const LOCK: &str = ".volumes.lock";
 /// Ownership and fencing record on each data file.
-pub(super) const MARKER: &str = "user.canaveral.volume-v2";
+pub(super) const MARKER: &str = "user.canaveral.volume-v3";
 /// Journal watermark on the private root directory.
 pub(super) const ROOT_MARKER: &str = "user.canaveral.root-v2";
 /// Proof that a staging file belongs to this root's publication.
@@ -99,12 +99,15 @@ pub(super) enum FsEvent {
     Export,
 }
 
-#[cfg(test)]
+/// Test interception points. Production builds only name `StageMarker`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Hook {
     BeforeDataOpen,
     AfterRootFlock,
     BeforeUnlink,
+    /// Before the staging marker write, which a queued fault fails.
+    StageMarker,
 }
 
 /// Linux filesystems with local `flock` on open file descriptions, durable
@@ -269,6 +272,8 @@ pub(super) struct Root {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub(super) hooks: std::cell::RefCell<Vec<(Hook, Box<dyn FnOnce()>)>>,
+    #[cfg(test)]
+    pub(super) faults: std::cell::RefCell<Vec<Hook>>,
 }
 
 impl Root {
@@ -309,6 +314,8 @@ impl Root {
             events: Default::default(),
             #[cfg(test)]
             hooks: Default::default(),
+            #[cfg(test)]
+            faults: Default::default(),
         })
     }
 
@@ -320,6 +327,58 @@ impl Root {
             drop(hooks);
             hook();
         }
+    }
+
+    /// Run a test hook at `point`, then fail once if a test queued a fault there.
+    fn fault(&self, point: Hook) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            self.hook(point);
+            let mut faults = self.faults.borrow_mut();
+            if let Some(index) = faults.iter().position(|at| *at == point) {
+                faults.remove(index);
+                return Err(Errno::NOSPC.into());
+            }
+        }
+        let _ = point;
+        Ok(())
+    }
+
+    /// Remove `name` only while it still leads to the inode we created.
+    fn discard(&self, name: &str, created: FileId) {
+        if fs::statat(&self.directory, name, fs::AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|stat| FileId::of(&stat) == created)
+        {
+            let _ = fs::unlinkat(&self.directory, name, fs::AtFlags::empty());
+        }
+    }
+
+    /// True when any regular file in `names` carries a volume record.
+    fn holds_volume_records(&self, names: &[Vec<u8>]) -> Result<bool, Error> {
+        for name in names {
+            let name = OsStr::from_bytes(name);
+            match fs::statat(&self.directory, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {}
+                Ok(_) | Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let file = match fs::openat(
+                &self.directory,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(file) => File::from(file),
+                Err(Errno::NOENT | Errno::LOOP | Errno::ACCESS) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            match fs::fgetxattr(&file, MARKER, &mut [0; 0][..]) {
+                Ok(_) | Err(Errno::RANGE) => return Ok(true),
+                Err(error) if missing_attribute(error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn record(&self, event: FsEvent) {
@@ -535,7 +594,12 @@ impl Root {
                 return Err(Error::Journal);
             }
             // A new root has no authority to adopt or clean existing names.
-            self.scan(max_entries)?;
+            let names = self.scan(max_entries)?;
+            // A data file with an engine record means this root lost both its
+            // journal and its watermark. It is not new.
+            if self.holds_volume_records(&names)? {
+                return Err(Error::JournalBehind);
+            }
             self.publish_checkpoint(empty, lock.id, None, |_| Ok(()))?;
             return Ok(empty.to_vec());
         };
@@ -582,12 +646,20 @@ impl Root {
         let stage = Uuid::new_v4();
         let staging = staging_name(stage);
         let mut file = self.open_file(&staging, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
-        fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         let owner = StageOwner {
             root,
             file: FileId::from(&file.metadata()?),
         };
-        write_attribute(&file, STAGE_MARKER, &owner, XattrFlags::CREATE)?;
+        // Cleanup recognises a staging file only by its marker. Until the
+        // marker exists, a failure removes the file this descriptor created.
+        let marked = fs::fchmod(&file, Mode::RUSR | Mode::WUSR)
+            .map_err(Error::from)
+            .and_then(|()| self.fault(Hook::StageMarker))
+            .and_then(|()| write_attribute(&file, STAGE_MARKER, &owner, XattrFlags::CREATE));
+        if let Err(error) = marked {
+            self.discard(&staging, owner.file);
+            return Err(error);
+        }
         file.write_all(bytes)?;
         self.sync_file(&file, FsEvent::JournalSync)?;
         self.sync_directory(FsEvent::StageDirectorySync)?;

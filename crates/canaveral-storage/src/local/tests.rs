@@ -7,12 +7,14 @@ const LIMITS: Limits = Limits {
     max_receipts: 64,
     max_logical_bytes: 64 * 1024 * 1024,
 };
-const NO: &Floors = &Floors::NONE;
+const NO: &Floors = &Floors::unplaced();
+const SEALED: Exposure = Exposure::Descriptor(Confinement::OtherUser);
 
 fn sequence(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
 
+/// Provision uses epoch 1; the first attachment uses epoch 2.
 fn id(epoch: u64) -> Identity {
     Identity {
         volume: VolumeId::try_from(Uuid::from_u128(1)).unwrap(),
@@ -37,17 +39,47 @@ fn proof(epoch: u64) -> StopAttestation {
     }
 }
 
+/// The floor the engine issues for volume 1, copy 2.
+fn fl(generation: u64, epoch: u64, deleted: bool) -> CopyFloor {
+    CopyFloor {
+        volume: id(1).volume,
+        copy: id(1).copy,
+        generation: sequence(generation),
+        epoch: sequence(epoch),
+        deleted,
+    }
+}
+
 fn floor(generation: u64, epoch: u64) -> Floors {
-    Floors {
-        copies: BTreeMap::from([(
-            id(1).key(),
-            CopyFloor {
-                generation: sequence(generation),
-                epoch: sequence(epoch),
-                deleted: false,
-            },
-        )]),
-        deleted_volumes: BTreeSet::new(),
+    Floors::committed([fl(generation, epoch, false)], [])
+}
+
+fn attached(epoch: u64) -> Outcome {
+    Outcome::Attached(fl(1, epoch, false))
+}
+
+fn detached(epoch: u64) -> Outcome {
+    Outcome::Detached(fl(1, epoch, false))
+}
+
+fn resolved(epoch: u64) -> Outcome {
+    Outcome::Resolved(fl(1, epoch, false))
+}
+
+fn deleted(epoch: u64) -> Outcome {
+    Outcome::Deleted(fl(1, epoch, true))
+}
+
+/// The floor carried by a successful outcome.
+fn issued(outcome: &Outcome) -> CopyFloor {
+    match outcome {
+        Outcome::Provisioned(_, floor)
+        | Outcome::Attached(floor)
+        | Outcome::Detached(floor)
+        | Outcome::Grown(_, floor)
+        | Outcome::Deleted(floor)
+        | Outcome::Resolved(floor) => *floor,
+        other => panic!("no floor in {other:?}"),
     }
 }
 
@@ -81,25 +113,24 @@ fn path(engine: &LocalVolumes) -> PathBuf {
 
 fn provision(engine: &LocalVolumes) -> Outcome {
     let outcome = engine.provision(req(1, 1), 8 * BLOCK, NO).unwrap();
-    assert!(matches!(outcome, Outcome::Provisioned(_)));
+    assert!(matches!(outcome, Outcome::Provisioned(..)));
+    assert_eq!(issued(&outcome), fl(1, 1, false));
     outcome
 }
 
 fn attach_as(engine: &LocalVolumes, request: Request, exposure: Exposure) -> Attachment {
     let result = engine.attach(request, exposure, NO).unwrap();
-    assert_eq!(result.outcome, Outcome::Attached);
+    assert_eq!(result.outcome, attached(request.identity.epoch.get()));
     result.attachment.unwrap()
 }
 
+/// The first attachment after `provision`, at epoch 2.
 fn attach(engine: &LocalVolumes) -> Attachment {
-    attach_as(engine, req(2, 1), Exposure::DescriptorOnly)
+    attach_as(engine, req(2, 2), SEALED)
 }
 
 fn refused_attach(engine: &LocalVolumes, request: Request) -> Outcome {
-    engine
-        .attach(request, Exposure::DescriptorOnly, NO)
-        .unwrap()
-        .outcome
+    engine.attach(request, SEALED, NO).unwrap().outcome
 }
 
 fn detach(engine: &LocalVolumes, request: Request, handle: &mut Attachment) -> Outcome {
@@ -159,36 +190,42 @@ fn operation_replay_and_compaction_are_durable() {
         Outcome::Refused(Refusal::OperationConflict)
     );
     let mut handle = attach(&engine);
-    let replay = engine
-        .attach(req(2, 1), Exposure::DescriptorOnly, NO)
-        .unwrap();
-    assert_eq!(replay.outcome, Outcome::Attached);
+    let replay = engine.attach(req(2, 2), SEALED, NO).unwrap();
+    assert_eq!(replay.outcome, attached(2));
     assert!(replay.attachment.is_none());
     assert_eq!(
         engine
-            .attach(req(2, 1), Exposure::Path, NO)
+            .attach(req(2, 2), Exposure::Path, NO)
             .unwrap()
             .outcome,
         Outcome::Refused(Refusal::OperationConflict)
     );
     assert_eq!(
-        refused_attach(&engine, req(2, 2)),
+        engine
+            .attach(req(2, 2), Exposure::Descriptor(Confinement::Sandbox), NO)
+            .unwrap()
+            .outcome,
         Outcome::Refused(Refusal::OperationConflict)
     );
-    assert_eq!(detach(&engine, req(3, 1), &mut handle), Outcome::Detached);
+    assert_eq!(
+        refused_attach(&engine, req(2, 3)),
+        Outcome::Refused(Refusal::OperationConflict)
+    );
+    assert_eq!(detach(&engine, req(3, 2), &mut handle), detached(2));
     assert!(handle.disk().is_none());
     assert_eq!(
-        engine.detach(req(3, 1), None, None, NO).unwrap(),
-        Outcome::Detached
+        engine.detach(req(3, 2), None, None, NO).unwrap(),
+        detached(2)
     );
     assert_eq!(
-        engine.detach(req(3, 1), None, Some(proof(1)), NO).unwrap(),
+        engine.detach(req(3, 2), None, Some(proof(2)), NO).unwrap(),
         Outcome::Refused(Refusal::OperationConflict)
     );
-    let grown = engine.grow(req(4, 1), 16 * BLOCK, NO).unwrap();
-    assert!(matches!(grown, Outcome::Grown(_)));
-    assert_eq!(engine.grow(req(4, 1), 16 * BLOCK, NO).unwrap(), grown);
-    let observed = engine.observe(req(5, 1), NO).unwrap();
+    let grown = engine.grow(req(4, 2), 16 * BLOCK, NO).unwrap();
+    assert!(matches!(grown, Outcome::Grown(..)));
+    assert_eq!(issued(&grown), fl(1, 2, false));
+    assert_eq!(engine.grow(req(4, 2), 16 * BLOCK, NO).unwrap(), grown);
+    let observed = engine.observe(req(5, 2), NO).unwrap();
     assert!(matches!(
         observed,
         Outcome::Observed(Observation {
@@ -196,20 +233,20 @@ fn operation_replay_and_compaction_are_durable() {
             ..
         })
     ));
-    assert_eq!(engine.delete(req(6, 1), NO).unwrap(), Outcome::Deleted);
-    assert_eq!(engine.delete(req(6, 1), NO).unwrap(), Outcome::Deleted);
-    assert_eq!(engine.observe(req(5, 1), NO).unwrap(), observed);
+    assert_eq!(engine.delete(req(6, 2), NO).unwrap(), deleted(2));
+    assert_eq!(engine.delete(req(6, 2), NO).unwrap(), deleted(2));
+    assert_eq!(engine.observe(req(5, 2), NO).unwrap(), observed);
     assert_eq!(
-        engine.compact(req(7, 1), sequence(5), NO).unwrap(),
+        engine.compact(req(7, 2), sequence(5), NO).unwrap(),
         Outcome::Compacted
     );
     let restored = reopen(&engine).unwrap();
     assert_eq!(
-        restored.compact(req(7, 1), sequence(5), NO).unwrap(),
+        restored.compact(req(7, 2), sequence(5), NO).unwrap(),
         Outcome::Compacted
     );
     assert_eq!(
-        restored.compact(req(8, 1), sequence(8), NO).unwrap(),
+        restored.compact(req(8, 2), sequence(8), NO).unwrap(),
         Outcome::Refused(Refusal::InvalidCompaction)
     );
     assert_eq!(
@@ -217,7 +254,7 @@ fn operation_replay_and_compaction_are_durable() {
         Outcome::Refused(Refusal::OperationRetired)
     );
     assert_eq!(
-        restored.provision(req(9, 1), 8 * BLOCK, NO).unwrap(),
+        restored.provision(req(9, 2), 8 * BLOCK, NO).unwrap(),
         Outcome::Refused(Refusal::Stale)
     );
     assert!(!path(&restored).exists());
@@ -227,12 +264,15 @@ fn operation_replay_and_compaction_are_durable() {
 fn crash_at_each_publication_boundary() {
     use Boundary::{Created, Effect, JournalDurable, JournalPinned, JournalRenamed, JournalStaged};
     let journal = [JournalStaged, JournalPinned, JournalRenamed, JournalDurable];
-    for action in [
-        Action::Provision(8 * BLOCK),
-        Action::Attach(Exposure::DescriptorOnly),
-        Action::Detach(None),
-        Action::Grow(16 * BLOCK),
-        Action::Delete,
+    // Every action runs as operation 3 at epoch 2, after provision at epoch 1.
+    for (action, held) in [
+        (Action::Provision(8 * BLOCK), None),
+        (Action::Attach(SEALED), None),
+        (Action::Detach(None), Some(SEALED)),
+        (Action::Detach(Some(proof(2))), Some(Exposure::Path)),
+        (Action::Resolve(proof(2)), Some(Exposure::Path)),
+        (Action::Grow(16 * BLOCK), None),
+        (Action::Delete, None),
     ] {
         let mut expected = journal.to_vec();
         if matches!(action, Action::Provision(_)) {
@@ -246,12 +286,16 @@ fn crash_at_each_publication_boundary() {
             if !matches!(action, Action::Provision(_)) {
                 provision(&engine);
             }
-            let mut handle = (action == Action::Detach(None)).then(|| attach(&engine));
+            let mut handle = held.map(|exposure| attach_as(&engine, req(2, 2), exposure));
+            if matches!(action, Action::Resolve(_)) {
+                // The holder's handle is gone; only the stop proof remains.
+                handle = None;
+            }
             engine.trace.borrow_mut().clear();
             if position < expected.len() {
                 engine.cut.set(Some(position));
             }
-            let result = engine.run(req(3, 1), action, handle.as_mut(), NO);
+            let result = engine.run(req(3, 2), action, handle.as_mut(), NO);
             let error = result.as_ref().err().map(ToString::to_string);
             assert_eq!(
                 result.is_err(),
@@ -285,10 +329,16 @@ fn crash_at_each_publication_boundary() {
                 Action::Provision(_) => assert_eq!(state, Some(VolumeState::Ready)),
                 Action::Attach(_) if position == 0 => assert_eq!(state, Some(VolumeState::Ready)),
                 Action::Attach(_) => assert_eq!(state, Some(VolumeState::AttachedUncertain)),
-                Action::Detach(_) if position < 6 => {
-                    assert_eq!(state, Some(VolumeState::AttachedUncertain), "{position}")
+                Action::Detach(_) | Action::Resolve(_) if position < 6 => assert_eq!(
+                    state,
+                    Some(VolumeState::AttachedUncertain),
+                    "{action:?} at {position}"
+                ),
+                Action::Detach(_) | Action::Resolve(_) => {
+                    assert_eq!(state, Some(VolumeState::Ready), "{action:?}");
+                    let recorded = entry(&restored).last_resolution;
+                    assert_eq!(recorded, action.proof(), "{action:?}");
                 }
-                Action::Detach(_) => assert_eq!(state, Some(VolumeState::Ready)),
                 Action::Grow(_) => {
                     let observed = known(&restored).unwrap();
                     assert_eq!(observed.state, VolumeState::Ready);
@@ -307,6 +357,16 @@ fn crash_at_each_publication_boundary() {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+}
+
+impl Action {
+    fn proof(self) -> Option<StopAttestation> {
+        match self {
+            Action::Detach(proof) => proof,
+            Action::Resolve(proof) => Some(proof),
+            _ => None,
         }
     }
 }
@@ -348,32 +408,32 @@ fn every_operation_flushes_before_its_effect() {
         expect(&[&publish, &[Hold, DataSync], &publish, &[Export]]),
         "attach"
     );
-    assert_eq!(detach(&engine, req(3, 1), &mut handle), Outcome::Detached);
+    assert_eq!(detach(&engine, req(3, 2), &mut handle), detached(2));
     assert_eq!(
         events(&engine),
         expect(&[&publish, &[DataSync, Release, DataSync], &publish]),
         "detach"
     );
-    engine.grow(req(4, 1), 16 * BLOCK, NO).unwrap();
+    engine.grow(req(4, 2), 16 * BLOCK, NO).unwrap();
     assert_eq!(
         events(&engine),
         expect(&[&publish, &[Size, DataSync], &publish]),
         "grow"
     );
-    drop(attach_as(&engine, req(5, 2), Exposure::Path));
+    drop(attach_as(&engine, req(5, 3), Exposure::Path));
     events(&engine);
     assert_eq!(
-        engine.resolve_detach(req(6, 2), proof(2), NO).unwrap(),
-        Outcome::Resolved
+        engine.resolve_detach(req(6, 3), proof(3), NO).unwrap(),
+        resolved(3)
     );
     assert_eq!(
         events(&engine),
         expect(&[&publish, &[Release, DataSync], &publish]),
         "resolve"
     );
-    engine.observe(req(7, 2), NO).unwrap();
+    engine.observe(req(7, 3), NO).unwrap();
     assert_eq!(events(&engine), expect(&[&publish]), "observe");
-    assert_eq!(engine.delete(req(8, 2), NO).unwrap(), Outcome::Deleted);
+    assert_eq!(engine.delete(req(8, 3), NO).unwrap(), deleted(3));
     assert_eq!(
         events(&engine),
         expect(&[&publish, &[Unlink, DataDirectorySync], &publish]),
@@ -390,61 +450,61 @@ fn writer_handoff_preserves_data_and_requires_stop_proof() {
     let duplicate = File::from(holder.disk().unwrap().try_clone_to_owned().unwrap());
     duplicate.write_at(b"volume bytes", BLOCK).unwrap();
     assert_eq!(
-        refused_attach(&engine, req(3, 2)),
+        refused_attach(&engine, req(3, 3)),
         Outcome::Refused(Refusal::NotDetached)
     );
     assert_eq!(
-        engine.delete(req(4, 1), NO).unwrap(),
+        engine.delete(req(4, 2), NO).unwrap(),
         Outcome::Refused(Refusal::NotDetached)
     );
     assert_eq!(
-        engine.grow(req(5, 1), 16 * BLOCK, NO).unwrap(),
+        engine.grow(req(5, 2), 16 * BLOCK, NO).unwrap(),
         Outcome::Refused(Refusal::NotDetached)
     );
     assert_eq!(
-        detach(&engine, req(6, 1), &mut holder),
+        detach(&engine, req(6, 2), &mut holder),
         Outcome::Refused(Refusal::Busy)
     );
     assert_eq!(state(&engine), VolumeState::AttachedLive);
     drop(duplicate);
     assert_eq!(state(&engine), VolumeState::AttachedUncertain);
     assert_eq!(
-        refused_attach(&engine, req(7, 2)),
+        refused_attach(&engine, req(7, 3)),
         Outcome::Refused(Refusal::NotDetached)
     );
     assert_eq!(
-        engine.resolve_detach(req(8, 1), proof(2), NO).unwrap(),
+        engine.resolve_detach(req(8, 2), proof(3), NO).unwrap(),
         Outcome::Refused(Refusal::InvalidProof)
     );
     assert_eq!(
-        engine.resolve_detach(req(9, 1), proof(1), NO).unwrap(),
-        Outcome::Resolved
+        engine.resolve_detach(req(9, 2), proof(2), NO).unwrap(),
+        resolved(2)
     );
     assert_eq!(
-        engine.resolve_detach(req(9, 1), proof(1), NO).unwrap(),
-        Outcome::Resolved
+        engine.resolve_detach(req(9, 2), proof(2), NO).unwrap(),
+        resolved(2)
     );
     assert_eq!(
-        refused_attach(&engine, req(10, 1)),
+        refused_attach(&engine, req(10, 2)),
         Outcome::Refused(Refusal::Stale)
     );
-    let mut next = attach_as(&engine, req(11, 2), Exposure::DescriptorOnly);
+    let mut next = attach_as(&engine, req(11, 3), SEALED);
     let before = std::fs::read(path(&engine)).unwrap();
     assert_eq!(
         &before[BLOCK as usize..BLOCK as usize + 12],
         b"volume bytes"
     );
-    assert_eq!(detach(&engine, req(12, 2), &mut next), Outcome::Detached);
+    assert_eq!(detach(&engine, req(12, 3), &mut next), detached(3));
     assert_eq!(std::fs::read(path(&engine)).unwrap(), before);
-    drop(attach_as(&engine, req(13, 3), Exposure::DescriptorOnly));
+    drop(attach_as(&engine, req(13, 4), SEALED));
     assert_eq!(
-        engine.compact(req(14, 3), sequence(9), NO).unwrap(),
+        engine.compact(req(14, 4), sequence(9), NO).unwrap(),
         Outcome::Compacted
     );
     // Only the latest attestation stays on the entry, by design.
     assert_eq!(
         entry(&reopen(&engine).unwrap()).last_resolution,
-        Some(proof(1))
+        Some(proof(2))
     );
 }
 
@@ -452,7 +512,7 @@ fn writer_handoff_preserves_data_and_requires_stop_proof() {
 fn path_exposure_detach_requires_a_stop_proof() {
     let (_dir, engine) = fixture();
     provision(&engine);
-    let mut holder = attach_as(&engine, req(2, 1), Exposure::Path);
+    let mut holder = attach_as(&engine, req(2, 2), Exposure::Path);
     let exported = holder.path().unwrap().to_path_buf();
     assert_eq!(exported, path(&engine));
     // The consumer opens the exported path: a writer the lock cannot see.
@@ -461,44 +521,116 @@ fn path_exposure_detach_requires_a_stop_proof() {
         .open(&exported)
         .unwrap();
     assert_eq!(
-        detach(&engine, req(3, 1), &mut holder),
+        detach(&engine, req(3, 2), &mut holder),
         Outcome::Refused(Refusal::InvalidProof)
     );
     assert_eq!(
         engine
-            .detach(req(4, 1), Some(&mut holder), Some(proof(2)), NO)
+            .detach(req(4, 2), Some(&mut holder), Some(proof(3)), NO)
             .unwrap(),
         Outcome::Refused(Refusal::InvalidProof)
     );
     assert!(holder.disk().is_some());
     assert_eq!(
-        refused_attach(&engine, req(5, 2)),
+        refused_attach(&engine, req(5, 3)),
         Outcome::Refused(Refusal::NotDetached)
     );
     writer.write_at(b"late", 0).unwrap();
     drop(writer);
     assert_eq!(
         engine
-            .detach(req(6, 1), Some(&mut holder), Some(proof(1)), NO)
+            .detach(req(6, 2), Some(&mut holder), Some(proof(2)), NO)
             .unwrap(),
-        Outcome::Detached
+        detached(2)
     );
     assert!(holder.path().is_none());
     assert_eq!(state(&engine), VolumeState::Ready);
-    assert_eq!(entry(&engine).last_resolution, Some(proof(1)));
-    // A descriptor-only attachment never exposes the path and keeps the
+    assert_eq!(entry(&engine).last_resolution, Some(proof(2)));
+    // A confined descriptor attachment never exposes the path and keeps the
     // lock-proven detach. An optional proof is checked and recorded.
-    let mut sealed = attach_as(&engine, req(7, 2), Exposure::DescriptorOnly);
+    let mut sealed = attach_as(&engine, req(7, 3), SEALED);
     assert!(sealed.path().is_none());
     assert_eq!(
         engine
-            .detach(req(8, 2), Some(&mut sealed), Some(proof(1)), NO)
+            .detach(req(8, 3), Some(&mut sealed), Some(proof(2)), NO)
             .unwrap(),
         Outcome::Refused(Refusal::InvalidProof)
     );
-    assert_eq!(detach(&engine, req(9, 2), &mut sealed), Outcome::Detached);
+    assert_eq!(detach(&engine, req(9, 3), &mut sealed), detached(3));
 }
 
+#[test]
+fn attach_must_raise_the_epoch() {
+    let (_dir, engine) = fixture();
+    provision(&engine);
+    // Reusing the provision epoch would leave the committed floor unchanged.
+    for (operation, exposure) in [(2, SEALED), (3, Exposure::Path)] {
+        assert_eq!(
+            engine
+                .attach(req(operation, 1), exposure, NO)
+                .unwrap()
+                .outcome,
+            Outcome::Refused(Refusal::Stale)
+        );
+    }
+    let mut holder = attach_as(&engine, req(4, 2), SEALED);
+    assert_eq!(detach(&engine, req(5, 2), &mut holder), detached(2));
+    assert_eq!(
+        refused_attach(&engine, req(6, 2)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    assert_eq!(
+        engine.attach(req(7, 3), SEALED, NO).unwrap().outcome,
+        attached(3)
+    );
+}
+
+#[test]
+fn outcomes_issue_the_floor_to_commit() {
+    // A caller that commits only issued floors can always reopen the root,
+    // whatever epochs its requests carried.
+    let (_dir, engine) = fixture();
+    let opens = |floors: &[CopyFloor]| {
+        LocalVolumes::open(
+            &engine.root.path,
+            LIMITS,
+            &Floors::committed(floors.iter().copied(), []),
+        )
+        .map(drop)
+    };
+    let mut committed = vec![issued(&provision(&engine))];
+    // A grow at a request epoch above the copy's own leaves its floor.
+    let grown = engine.grow(req(2, 5), 16 * BLOCK, NO).unwrap();
+    assert_eq!(issued(&grown), fl(1, 1, false));
+    committed.push(issued(&grown));
+    assert!(opens(&committed).is_ok());
+    // Trap: committing the request epoch would refuse the whole root.
+    assert!(matches!(
+        opens(&[fl(1, 5, false)]),
+        Err(Error::JournalBehind)
+    ));
+    let reply = engine.attach(req(6, 2), SEALED, NO).unwrap();
+    assert_eq!(issued(&reply.outcome), fl(1, 2, false));
+    committed.push(issued(&reply.outcome));
+    let mut holder = reply.attachment.unwrap();
+    // A refused attach issues no floor. Committing its epoch is the trap.
+    let refused = refused_attach(&engine, req(3, 4));
+    assert_eq!(refused, Outcome::Refused(Refusal::NotDetached));
+    assert!(matches!(
+        opens(&[fl(1, 4, false)]),
+        Err(Error::JournalBehind)
+    ));
+    assert!(opens(&committed).is_ok());
+    let outcome = detach(&engine, req(4, 2), &mut holder);
+    assert_eq!(outcome, detached(2));
+    // A replay issues the same floor.
+    assert_eq!(engine.detach(req(4, 2), None, None, NO).unwrap(), outcome);
+    committed.push(issued(&outcome));
+    let removed = engine.delete(req(5, 2), NO).unwrap();
+    assert_eq!(removed, deleted(2));
+    committed.push(issued(&removed));
+    assert!(opens(&committed).is_ok());
+}
 #[test]
 fn older_checkpoint_is_refused() {
     let (_dir, engine) = fixture();
@@ -549,7 +681,7 @@ fn volume_marker_holds_when_journal_and_watermark_roll_back() {
 fn missing_journal_on_an_initialised_root_refuses() {
     let (_dir, engine) = fixture();
     provision(&engine);
-    assert_eq!(engine.delete(req(2, 1), NO).unwrap(), Outcome::Deleted);
+    assert_eq!(engine.delete(req(2, 1), NO).unwrap(), deleted(1));
     std::fs::remove_file(engine.root.path.join(JOURNAL)).unwrap();
     assert!(matches!(reopen(&engine), Err(Error::JournalBehind)));
     assert!(matches!(
@@ -561,17 +693,46 @@ fn missing_journal_on_an_initialised_root_refuses() {
 }
 
 #[test]
-fn committed_floors_refuse_a_consistent_restore() {
+fn removed_journal_and_watermark_do_not_start_the_root_empty() {
+    // Without floors, a root that lost both its journal and its watermark
+    // still holds volume records, so it is not a new root.
     let (_dir, engine) = fixture();
     provision(&engine);
+    drop(attach(&engine));
+    std::fs::remove_file(engine.root.path.join(JOURNAL)).unwrap();
+    rustix::fs::fremovexattr(File::open(&engine.root.path).unwrap(), ROOT_MARKER).unwrap();
+    assert!(matches!(reopen(&engine), Err(Error::JournalBehind)));
+    assert!(matches!(engine.recover(NO), Err(Error::JournalBehind)));
+    assert!(!engine.root.path.join(JOURNAL).exists());
+    assert!(path(&engine).is_file());
+    // An unowned file without a record does not block a new root.
+    let (_other, fresh) = private_root();
+    std::fs::write(fresh.join(id(1).name()), b"unowned").unwrap();
+    assert!(LocalVolumes::open(&fresh, LIMITS, NO).is_ok());
+}
+
+#[test]
+fn committed_floors_refuse_a_consistent_restore() {
+    let (_dir, engine) = fixture();
+    let provisioned = issued(&provision(&engine));
     // A whole-root restore: journal, watermark and marker all from before.
     let journal = engine.root.path.join(JOURNAL);
     let saved = std::fs::read(&journal).unwrap();
     let watermark = attribute(&engine.root.path, ROOT_MARKER);
     let marker = attribute(&path(&engine), MARKER);
-    let mut handle = attach_as(&engine, req(2, 2), Exposure::DescriptorOnly);
-    assert_eq!(detach(&engine, req(3, 2), &mut handle), Outcome::Detached);
-    let committed = floor(1, 2);
+    // An attach that reuses the provision epoch would leave the floor where
+    // the restore lands, and let a second writer in.
+    assert_eq!(
+        refused_attach(&engine, req(2, 1)),
+        Outcome::Refused(Refusal::Stale)
+    );
+    let reply = engine.attach(req(3, 2), SEALED, NO).unwrap();
+    let mut handle = reply.attachment.unwrap();
+    let issued_floor = issued(&reply.outcome);
+    assert_eq!(issued_floor, fl(1, 2, false));
+    assert!(issued_floor.epoch() > provisioned.epoch());
+    let outcome = detach(&engine, req(4, 2), &mut handle);
+    let committed = Floors::committed([provisioned, issued_floor, issued(&outcome)], []);
     assert!(LocalVolumes::open(&engine.root.path, LIMITS, &committed).is_ok());
     std::fs::write(&journal, &saved).unwrap();
     set_attribute(&engine.root.path, ROOT_MARKER, &watermark);
@@ -584,17 +745,14 @@ fn committed_floors_refuse_a_consistent_restore() {
     ));
     // Floors passed on one call hold for every later call.
     assert!(matches!(
-        engine.observe(req(4, 1), &committed),
+        engine.observe(req(5, 1), &committed),
         Err(Error::JournalBehind)
     ));
     assert!(matches!(engine.recover(NO), Err(Error::JournalBehind)));
 
     // A committed volume delete, a copy the root lost and requests below a
     // floor are refused as well.
-    let deleted = Floors {
-        copies: BTreeMap::new(),
-        deleted_volumes: BTreeSet::from([id(1).volume]),
-    };
+    let deleted = Floors::committed([], [id(1).volume]);
     let (_fresh, root) = private_root();
     let other = LocalVolumes::open(&root, LIMITS, NO).unwrap();
     assert_eq!(
@@ -608,9 +766,9 @@ fn committed_floors_refuse_a_consistent_restore() {
     let current = LocalVolumes::open(&root, LIMITS, NO).unwrap();
     assert!(matches!(
         current.provision(req(2, 1), 8 * BLOCK, NO).unwrap(),
-        Outcome::Provisioned(_)
+        Outcome::Provisioned(..)
     ));
-    drop(attach_as(&current, req(3, 3), Exposure::DescriptorOnly));
+    drop(attach_as(&current, req(3, 3), SEALED));
     assert_eq!(
         current
             .resolve_detach(req(4, 2), proof(2), &floor(1, 3))
@@ -620,6 +778,85 @@ fn committed_floors_refuse_a_consistent_restore() {
     assert!(matches!(
         current.delete(req(5, 3), &deleted),
         Err(Error::JournalBehind)
+    ));
+}
+
+#[test]
+fn confinement_is_recorded_and_never_exposes_the_path() {
+    let (_dir, engine) = fixture();
+    provision(&engine);
+    let mut epoch = 1;
+    for exposure in [
+        Exposure::Descriptor(Confinement::OtherUser),
+        Exposure::Descriptor(Confinement::Sandbox),
+        Exposure::Path,
+    ] {
+        epoch += 1;
+        let mut holder = attach_as(&engine, req(epoch * 10, epoch), exposure);
+        assert_eq!(holder.path().is_some(), exposure == Exposure::Path);
+        assert_eq!(entry(&engine).attached, Some(exposure));
+        let marker: serde_json::Value =
+            serde_json::from_slice(&attribute(&path(&engine), MARKER)).unwrap();
+        assert_eq!(
+            marker["state"]["attached"],
+            serde_json::to_value(Some(exposure)).unwrap()
+        );
+        let stop = (exposure == Exposure::Path).then(|| proof(epoch));
+        assert_eq!(
+            engine
+                .detach(req(epoch * 10 + 1, epoch), Some(&mut holder), stop, NO)
+                .unwrap(),
+            detached(epoch)
+        );
+    }
+}
+
+#[test]
+fn failed_staging_marker_removes_the_staging_file() {
+    let (_dir, engine) = fixture();
+    provision(&engine);
+    // More failures than the directory may hold: each must clean up after
+    // itself, or the root would fill with unowned staging files.
+    let failures = LIMITS.directory_entries() + 2;
+    for attempt in 0..failures {
+        engine.root.faults.borrow_mut().push(Hook::StageMarker);
+        assert!(engine.observe(req(2, 1), NO).is_err(), "attempt {attempt}");
+        assert!(engine.root.faults.borrow().is_empty());
+        let left = names(&engine);
+        assert!(
+            !left.iter().any(|name| name.starts_with(STAGE_PREFIX)),
+            "attempt {attempt}: {left:?}"
+        );
+    }
+    // The name is swapped before the failure: cleanup leaves the substitute.
+    let root = engine.root.path.clone();
+    engine.root.hooks.borrow_mut().push((
+        Hook::StageMarker,
+        Box::new(move || {
+            let staged = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .find(|name| name.starts_with(STAGE_PREFIX))
+                .unwrap();
+            std::fs::rename(root.join(&staged), root.join("displaced-stage")).unwrap();
+            std::fs::write(root.join(&staged), b"substitute").unwrap();
+        }),
+    ));
+    engine.root.faults.borrow_mut().push(Hook::StageMarker);
+    assert!(engine.observe(req(3, 1), NO).is_err());
+    let left: Vec<String> = names(&engine)
+        .into_iter()
+        .filter(|name| name.starts_with(STAGE_PREFIX))
+        .collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        std::fs::read(engine.root.path.join(&left[0])).unwrap(),
+        b"substitute"
+    );
+    assert_eq!(state(&engine), VolumeState::Ready);
+    assert!(matches!(
+        engine.observe(req(2, 1), NO).unwrap(),
+        Outcome::Observed(_)
     ));
 }
 
@@ -746,7 +983,7 @@ fn ownership_substitutions_are_refused() {
             "{substitution}"
         );
         assert_eq!(
-            refused_attach(&engine, req(2, 1)),
+            refused_attach(&engine, req(2, 2)),
             Outcome::Refused(Refusal::Ownership),
             "{substitution}"
         );
@@ -784,7 +1021,7 @@ fn volume_open_never_follows_a_swapped_symlink() {
         ));
         drop(hooks);
         assert_eq!(
-            refused_attach(&engine, req(2, 1)),
+            refused_attach(&engine, req(2, 2)),
             Outcome::Refused(Refusal::Ownership),
             "swap before open {skipped}"
         );
@@ -814,7 +1051,7 @@ fn unowned_and_missing_are_distinct_and_never_adopted() {
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(
         engine.provision(req(3, 1), 8 * BLOCK, NO).unwrap(),
-        Outcome::Provisioned(_)
+        Outcome::Provisioned(..)
     ));
     std::fs::remove_file(&path).unwrap();
     assert_eq!(state(&engine), VolumeState::Missing);
@@ -827,7 +1064,7 @@ fn unowned_and_missing_are_distinct_and_never_adopted() {
 #[test]
 fn sparse_usage_tracks_physical_blocks_and_grow_preserves_bytes() {
     let (_dir, engine) = fixture();
-    let Outcome::Provisioned(empty) = engine.provision(req(1, 1), 4 * 1024 * 1024, NO).unwrap()
+    let Outcome::Provisioned(empty, _) = engine.provision(req(1, 1), 4 * 1024 * 1024, NO).unwrap()
     else {
         panic!("not provisioned")
     };
@@ -839,10 +1076,10 @@ fn sparse_usage_tracks_physical_blocks_and_grow_preserves_bytes() {
         .collect();
     descriptor.write_all_at(&data, BLOCK).unwrap();
     drop(descriptor);
-    assert_eq!(detach(&engine, req(3, 1), &mut holder), Outcome::Detached);
+    assert_eq!(detach(&engine, req(3, 2), &mut holder), detached(2));
     let used = known(&engine).unwrap().usage.unwrap();
     assert!(used.allocated > empty.allocated, "{used:?}");
-    let Outcome::Grown(grown) = engine.grow(req(4, 1), empty.logical * 2, NO).unwrap() else {
+    let Outcome::Grown(grown, _) = engine.grow(req(4, 2), empty.logical * 2, NO).unwrap() else {
         panic!("not grown")
     };
     assert_eq!(grown.logical, empty.logical * 2);
@@ -854,7 +1091,7 @@ fn sparse_usage_tracks_physical_blocks_and_grow_preserves_bytes() {
         .unwrap();
     assert_eq!(read, data);
     assert_eq!(
-        engine.grow(req(5, 1), empty.logical, NO).unwrap(),
+        engine.grow(req(5, 2), empty.logical, NO).unwrap(),
         Outcome::Refused(Refusal::Shrink)
     );
 }
@@ -900,7 +1137,7 @@ fn limits_and_private_root_are_enforced() {
     );
     assert!(matches!(
         engine.provision(req(3, 1), BLOCK, NO).unwrap(),
-        Outcome::Provisioned(_)
+        Outcome::Provisioned(..)
     ));
     let another = Identity {
         copy: Uuid::from_u128(500).try_into().unwrap(),
@@ -984,7 +1221,7 @@ fn provision_keeps_the_root_recoverable_at_the_directory_limit() {
     std::fs::remove_file(engine.root.path.join("extra-0")).unwrap();
     assert!(matches!(
         engine.provision(req(2, 1), 8 * BLOCK, NO).unwrap(),
-        Outcome::Provisioned(_)
+        Outcome::Provisioned(..)
     ));
     assert_eq!(state(&engine), VolumeState::Ready);
 }
@@ -1115,7 +1352,7 @@ fn released_locks_do_not_wait_for_inherited_descriptors() {
     drop(probe);
     let mut holder = attach(&engine);
     drop(inherited);
-    assert_eq!(detach(&engine, req(3, 1), &mut holder), Outcome::Detached);
+    assert_eq!(detach(&engine, req(3, 2), &mut holder), detached(2));
 }
 
 #[test]
@@ -1150,13 +1387,13 @@ fn detach_requires_the_original_capability() {
     let (_dir, engine) = fixture();
     provision(&engine);
     let mut holder = attach(&engine);
-    assert_eq!(holder.identity(), id(1));
+    assert_eq!(holder.identity(), id(2));
     assert_eq!(
-        engine.detach(req(3, 1), None, None, NO).unwrap(),
+        engine.detach(req(3, 2), None, None, NO).unwrap(),
         Outcome::Refused(Refusal::AttachmentRequired)
     );
     assert_eq!(state(&engine), VolumeState::AttachedLive);
-    assert_eq!(detach(&engine, req(4, 1), &mut holder), Outcome::Detached);
+    assert_eq!(detach(&engine, req(4, 2), &mut holder), detached(2));
 }
 
 #[test]
