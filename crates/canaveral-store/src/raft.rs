@@ -410,6 +410,34 @@ impl RaftLogStorage<Types> for Backend {
         self.clone()
     }
 
+    async fn save_committed(&mut self, upto: Option<LogId>) -> io::Result<()> {
+        let Some(upto) = upto.filter(|_| self.0.renewal_commit_pending()) else {
+            return Ok(());
+        };
+        let database = self.0.clone();
+        self.0
+            .run(move |handle| {
+                let tx = handle.connection.transaction().map_err(sql_error)?;
+                let pending = crate::replication::renewal::committed(&tx, upto)?;
+                tx.commit().map_err(sql_error)?;
+                database.set_renewal_commit_pending(pending);
+                #[cfg(test)]
+                if let Some(fault) = &handle.fault {
+                    fault.reach(crate::tests::Point::AfterRenewalCommit);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(io_error)
+    }
+
+    async fn read_committed(&mut self) -> io::Result<Option<LogId>> {
+        self.0
+            .run(|handle| crate::replication::renewal::recover_committed(&handle.connection))
+            .await
+            .map_err(io_error)
+    }
+
     async fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let vote = *vote;
         let db = self.0.clone();
@@ -506,8 +534,11 @@ impl RaftLogStorage<Types> for Backend {
                         next += 1;
                     }
                 }
-                crate::replication::renewal::appended(&tx, &entries)?;
+                let staged = crate::replication::renewal::appended(&tx, &db, &entries)?;
                 tx.commit().map_err(sql_error)?;
+                if staged {
+                    db.set_renewal_commit_pending(true);
+                }
                 if let Some(change) = change {
                     notify_storage(&db, &change);
                 }
@@ -558,6 +589,9 @@ impl RaftLogStorage<Types> for Backend {
                     .map_err(sql_error)?;
                 } else {
                     tx.execute("DELETE FROM raft_log", []).map_err(sql_error)?;
+                }
+                if db.renewal_commit_pending() {
+                    crate::replication::renewal::truncate(&tx, boundary)?;
                 }
                 tx.commit().map_err(sql_error)?;
                 notify_storage(&db, &change);
@@ -631,17 +665,20 @@ fn apply_domain_command(
     mut rows: Rows<'_>,
     command: Command,
 ) -> StorageResult<Outcome> {
-    let Some(effect) = database.membership_domain_effect() else {
+    if !database.is_replicated() {
         return apply(&mut rows, command);
-    };
+    }
+    let effect = database.membership_domain_effect();
     tx.execute_batch("SAVEPOINT control_command")
         .map_err(sql_error)?;
     rows.track_node_writes();
     let outcome = apply(&mut rows, command)?;
-    if !crate::replication::permits_node_writes(tx, database.marker(), &rows, effect)? {
+    if let Some(code) =
+        crate::replication::node_write_rejection(tx, database.marker(), &rows, effect)?
+    {
         tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
             .map_err(sql_error)?;
-        return Ok(Applied::Rejected(ErrorCode::Forbidden).into());
+        return Ok(Applied::Rejected(code).into());
     }
     tx.execute_batch("RELEASE control_command")
         .map_err(sql_error)?;
@@ -759,21 +796,31 @@ impl RaftStateMachine<Types> for Backend {
                                         continue;
                                     }
                                 }
-                                let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
-                                if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
-                                    crate::replication::renewal::applied(
-                                        &tx, &database, intent,
+                                let replay = if renewal {
+                                    crate::replication::renewal::replay(&tx, &request)?
+                                } else {
+                                    None
+                                };
+                                let outcome = if let Some(outcome) = replay {
+                                    outcome
+                                } else {
+                                    let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
+                                    if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
+                                        crate::replication::renewal::applied(
+                                            &tx, &database, intent,
+                                            crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                            &request, &outcome,
+                                        )?;
+                                    }
+                                    gate.apply_leader_command(
+                                        request.authority,
                                         crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                        &request,
-                                    )?;
-                                }
-                                gate.apply_leader_command(
-                                    request.authority,
-                                    crate::replication::LogPosition::from_log_id(&entry.log_id),
-                                    &request.command,
-                                    &outcome,
-                                    &mut crate::replication::GateState::new(&tx),
-                                ).map_err(|_| StoreError::Unavailable)?;
+                                        &request.command,
+                                        &outcome,
+                                        &mut crate::replication::GateState::new(&tx),
+                                    ).map_err(|_| StoreError::Unavailable)?;
+                                    outcome
+                                };
                                 pending = None;
                                 changed_pending = true;
                                 Some(outcome)

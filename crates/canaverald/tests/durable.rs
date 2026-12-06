@@ -306,7 +306,7 @@ async fn acknowledged_cli_writes_survive_sigkill() {
     .expect("running daemon did not report store health");
     assert_eq!(local["storePresent"], true);
     assert_eq!(local["formatVersion"], 2);
-    assert_eq!(local["schemaVersion"], 17);
+    assert_eq!(local["schemaVersion"], 19);
     assert_eq!(local["daemonRunning"], true);
     assert!(local["lastApplied"].is_u64());
     assert!(local["sizeBytes"].as_u64().unwrap() > 0);
@@ -812,7 +812,7 @@ fn state_format_version_is_a_standalone_probe() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 17);
+    assert_eq!(expected, 19);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }
@@ -1182,7 +1182,7 @@ async fn store_rolls_back_control_authority_removal() {
             });
             assert!(matches!(
                 store.propose(command).await.unwrap(),
-                Outcome::V1(Applied::Rejected(ErrorCode::Forbidden))
+                Outcome::V1(Applied::Rejected(ErrorCode::ControlMembershipRequired))
             ));
             let after = store.read_control_snapshot().await.unwrap().unwrap();
             assert_eq!(before.nodes, after.nodes);

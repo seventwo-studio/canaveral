@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP09";
+const MAGIC: &[u8; 8] = b"CNVSNP11";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -211,6 +211,7 @@ pub(crate) struct Header {
     records: u64,
     control: crate::replication::ControlState,
     leader_command: Option<crate::replication::PendingLeaderCommand>,
+    renewals: crate::replication::renewal::History,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -388,6 +389,9 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot leader command"));
     }
+    if !header.renewals.valid(identity, id) {
+        return Err(invalid("invalid snapshot renewal history"));
+    }
     if !header.control.valid_snapshot(identity, id, membership) {
         return Err(invalid("invalid snapshot control state"));
     }
@@ -419,6 +423,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
             let header = Header {
                 control: crate::replication::control_state(&tx).map_err(io_error)?,
                 leader_command: crate::replication::pending(&tx).map_err(io_error)?,
+                renewals: crate::replication::renewal::history(&tx).map_err(io_error)?,
                 raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
@@ -690,6 +695,7 @@ pub(crate) async fn install(
                 &gated_db,
                 header.meta.last_log_id.unwrap(),
                 &header.meta.last_membership,
+                &header.renewals,
             )
             .map_err(io_error)?;
             tx.execute(
@@ -837,7 +843,14 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    for magic in [b"CNVSNP03", b"CNVSNP06", b"CNVSNP07", b"CNVSNP08"] {
+    for magic in [
+        b"CNVSNP03",
+        b"CNVSNP06",
+        b"CNVSNP07",
+        b"CNVSNP08",
+        b"CNVSNP09",
+        b"CNVSNP10",
+    ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();
         finish(&mut legacy, || Ok(())).unwrap();
@@ -911,6 +924,7 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         meta: header.meta.clone(),
         control: header.control.clone(),
         leader_command: header.leader_command.clone(),
+        renewals: header.renewals.clone(),
         ..header
     };
     write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();
@@ -1082,4 +1096,25 @@ async fn builds_above_the_old_snapshot_and_frame_caps() {
     );
     assert!(store.health().await.unwrap().raft_running);
     store.shutdown().await.unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn rewrite_test_header(
+    image: &mut SnapshotFile,
+    marker: crate::StoreMarker,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> File {
+    let limits = crate::SnapshotLimits::default();
+    let (header, bytes) = envelope(image, marker, limits).unwrap();
+    let mut modified = serde_json::to_value(&header).unwrap();
+    edit(&mut modified);
+    let mut out = tempfile::tempfile().unwrap();
+    out.write_all(MAGIC).unwrap();
+    write_frame(&mut out, &[&encode(&modified).unwrap()]).unwrap();
+    visit(&header, image, bytes, limits.frame_bytes, |row| {
+        write_frame(&mut out, &[&encode(&row).unwrap()])
+    })
+    .unwrap();
+    finish(&mut out, || Ok(())).unwrap();
+    out
 }

@@ -25,10 +25,10 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 17, state format 17 and Raft format 14. Open checks the database and
+schema 19, state format 19 and Raft format 16. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-schemas 12 through 16, and replication-only stores require a fresh
+schemas 12 through 18, and replication-only stores require a fresh
 state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
@@ -38,14 +38,14 @@ combined format. These steps do not migrate prototype data.
 The log and vote use the pinned Openraft serialization. A format change
 requires a checked migration or an explicit refusal of earlier state.
 Voter and learner data carry the node ID, incarnation, addresses and an
-optional public CA. The new Raft format adds typed membership intents and
-effects.
+optional public CA. The Raft format also carries typed membership intents
+and effects.
 
 | Table | Contents |
 | --- | --- |
 | `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
 | `raft_log` | Encoded Raft entries by log position |
-| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, purge boundary, and committed control state |
+| `raft_state` | Vote, applied log ID and membership, published snapshot metadata and size, purge boundary, committed control state, replicated `renewal_history` and local `renewal` cutoff and commit attribution |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
@@ -60,12 +60,12 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP09`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP11`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
-floor, latest cursor, record count and committed control state. Records
-follow in encoded-key order and changes in cursor order. The footer holds the total file length and the
-CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
+floor, latest cursor, record count, committed control state and retained
+renewals. Records follow in encoded-key order and changes in cursor order.
+The footer holds the total file length and the CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
 The store checks the snapshot encoding and its Raft format before install.
 Files are staged privately and copied in chunks of at most 64 KiB.
 
@@ -147,8 +147,12 @@ A voter change commits the joint voter sets before appending the final set.
 After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
+The daemon can pass an already-bound Tokio TCP listener to
+`TlsTransport::from_enrolled_listener`. The transport takes ownership
+and uses the socket's existing address with the enrolled TLS checks.
+
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/7`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/9`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -164,7 +168,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each `CNV7` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV9` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -200,7 +204,17 @@ The gate has four synchronous methods.
   gate must return true.
 - `check(&self, GateRequest<'_>) -> GateDecision` screens campaigns,
   local writes, and authenticated inbound requests. Local proposals and
-  campaigns use this screen before Raft assigns an index or term.
+  campaigns use this screen before Raft assigns an index or term. Inbound
+  append screens receive only the suffix that would be written, using
+  the same SQLite splice calculation as durable admission. A batch that
+  only probes or repeats an existing prefix passes an empty entries slice.
+  An already applied membership entry can be repeated without triggering
+  the renewal fence or a membership policy. A mismatch in retained applied
+  entry identity or contents returns a Raft conflict before any write.
+  Compaction leaves an exact boundary log ID. When a batch ends before
+  that anchor, the reply includes it as a conflict hint. The sender
+  compares it with its own log and uses it to direct another probe.
+  Only a successful Raft reply can advance the match.
 - `authorize(&self, &DurableChange<'_>, &mut GateState<'_>) -> io::Result<GateDecision>`
   checks the exact vote, append suffix, truncation, purge, snapshot or
   append acknowledgement. A vote includes the candidate's last position
@@ -312,7 +326,12 @@ The store checks it while applying the intent and before submitting the
 membership entry to Raft. Promotions check the newly added voters.
 Ordinary commands execute in a savepoint. They cannot invalidate the
 eligibility of a pending admission or remove the role or CA of a voter
-or trusted learner. They roll back domain writes, receipts and
+or trusted learner. Every Raft member keeps its domain incarnation and
+cannot be marked removed while it remains in the configuration. This
+includes learners whose control role and CA have already been revoked.
+These membership conflicts return `control_membership_required`. A write
+that invalidates a pending candidate still returns `forbidden`.
+Rejected commands roll back domain writes, receipts and
 change records together on refusal. Membership removal can project the loss
 of authority directly in the same transaction. The daemon supplies active
 node, incarnation, role, CA and key checks, plus this projection.
@@ -332,8 +351,9 @@ checkpoint’s required signer set and calls
 The store verifies the signer identities and bytes against exact evidence,
 then replicates the archive before finalization. Reads of
 `committed_trust_evidence` return the archived signatures with the evidence.
-The daemon should serve these signatures from current replicas when an
-anchor’s signing voters have left. In a first sole-voter expansion, the
+The daemon’s membership Archive action collects signatures and submits
+the archive. Current replicas serve archived signatures from committed
+evidence after an anchor’s signing voters have left. In a first sole-voter expansion, the
 sole voter signs all missing stable edges and the joint checkpoint. Resume
 the final step at the joint revision after archiving each blocker.
 
@@ -350,7 +370,9 @@ operation names the activating revision and checks that the target
 transport serves the new key. Inactive keys report `LeafKeyInactive`. If a
 replica will not return to apply the overlap, withdraw the staged update,
 resolve that member through the membership policy, and prepare the key
-change again. The daemon submits `RetireLeafPin` after the overlap
+change again. Provision each first leaf pin at bootstrap or learner admission.
+An existing unpinned member cannot gain its first pin through an endpoint
+update. The daemon submits `RetireLeafPin` after the overlap
 requirements hold. The store applies the update as control metadata without changing
 Openraft's immutable member data. `leader_barrier()` returns the quorum
 boundary, producing leader and optional committed HTTP address. A local
@@ -389,8 +411,10 @@ Beyond the retained chain, an operator needs to enrol from a separately
 authenticated pin. The store does not sign
 or distribute attestations. It retains the latest 16 membership evidence
 records and the oldest record’s immediate predecessor material across
-compaction and snapshot install. This preserves a bounded snapshot header
-alongside the latest 128 receipts. Missing or conflicting
+compaction and snapshot install. The window advances even if the oldest
+checkpoint has no archived signatures. The bounded snapshot header also
+retains the latest 128 receipts. A member whose anchor falls outside the
+retained chain needs a separately authenticated pin. Missing or conflicting
 positions return `EvidenceUnavailable`.
 
 `view().progress` and `health().peer_progress` expose diagnostic matched and
@@ -487,29 +511,42 @@ bound to the actual request. That belongs to the authentication layer.
 Pin the same stable revision on every replica with `pin_renewal_roster`.
 The store preserves the full Raft membership and applied trust metadata.
 Learners count towards roster equality. Local and authenticated inbound
-membership entries are refused while pinned. If a changed effective suffix
-is nevertheless stored, the append transaction durably records
+membership entries are refused while pinned. A catch-up batch may repeat
+an already-applied membership entry in its committed prefix. If a changed
+effective suffix is nevertheless stored, the append transaction durably records
 `RenewalMembershipChanged`. Truncation, restart and snapshot install
 preserve the local refusal. The pin has no reset within its epoch.
 
 Classify renewal commands in `ConsensusGate::is_renewal` and use the durable,
 local-only leader-command path. `validate_renewal_signing` checks the exact
 applied request against placement and authority through the domain reader.
-`sign_renewal` uses OpenRaft 0.10.2's current-term quorum commit frontier,
-checks the exact locally applied confirmation, obtains a fresh ReadIndex,
-and durably records the committing leader and term. It runs the short
-local signing callback only after checking leadership, the roster and
-the applied boundary again. The callback receives the stored command.
-A successor may apply an inherited confirmation, but cannot sign it as a
-fresh grant. The store retains signing evidence for the latest local
-renewal only. If a concurrent renewal supersedes it, retry the original
-request with its original send stamp.
+`lookup_renewal_confirmation(term, command)` takes the original full command
+envelope including its heartbeat stamp. A retry in the originating term
+uses this lookup and returns a refusal for missing or pruned history.
+Submit a fresh proposal with the original heartbeat stamp after a term
+change. The store retains the first successful confirmation per originating
+term and exact command while that key is in the window. It retains up to 64
+confirmations per installation epoch across all hosts and terms, with a
+16 KiB encoded limit per record. Applying a retained key reuses its outcome
+and confirmation. Inserting a new retained key evicts the oldest position
+when the window fills. A record above the size limit leaves no signable
+receipt.
+
+Before apply, OpenRaft 0.10.2 supplies the committed frontier. The originating
+leader durably records its same-term quorum attribution for the exact
+confirmation. Applied receipts travel in snapshots. Local attribution stays
+on the originating replica and survives reopening and snapshot install for
+retained positions. `sign_renewal` requires both the exact retained receipt
+and its local attribution, obtains a fresh ReadIndex, and rechecks leadership,
+roster, applied boundary and clock before calling the local signer with the
+original command. An inherited confirmation may apply and be found in
+history. Signing requires a confirmation committed in the current term.
 
 Supply a suspend-counting `renewal_clock` with a local origin identity.
 The successful apply transaction persists the grant, its position and its
 local cutoff together. Snapshot install conservatively charges a fresh
-wait from the receiver's clock and clears local signing evidence. A new
-or uncertain origin invalidates the old elapsed reading.
+wait from the receiver's clock. A new or uncertain origin invalidates the old
+elapsed reading.
 `renewal_cutoff` returns the rebased sample only after the writer commits
 it. The caller must enforce the model's full wait from the returned
 cutoff and keep loss disabled while the clock is unavailable.
@@ -537,7 +574,9 @@ and macOS. The memory schedule counts only noise-driven faults and also
 restarts seeded nodes. Two seeds in the required TLS suite kill a voter
 at a parked append boundary and verify the receipt after recovery.
 Windows is outside the Foundation
-platform set and lacks the Unix process fixtures. Hosted tests cover SIGKILL
+platform set and lacks the Unix process fixtures. The enrolled TLS tests
+cover key overlap and retirement on live channels. Restart during rotation
+with real enrolled TLS remains an acceptance gap. Hosted tests cover SIGKILL
 and simulated loss of an apply checkpoint. Physical power cuts, hardware
 fsync verification and stable disk-throughput measurements require a
 controlled machine.
