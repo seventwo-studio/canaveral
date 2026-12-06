@@ -43,7 +43,7 @@ default of 900. Lists expose metadata and the consuming node ID.
 | Token state | Entry | Redeemer response |
 | --- | --- | --- |
 | Available | Operator creation before the deadline. | Enrol the node and atomically bind the token to its node ID and public mesh key. |
-| Used | Successful enrolment. | While the bound incarnation remains joining and the token is unexpired, the same node ID and key permit recovery. The same operation ID still requires the original fingerprint. An active node or a different claim returns invalid credentials. |
+| Used | Successful enrolment. | An unexpired, unrevoked token can replay its original claim while the same incarnation remains joining or active with the enrolled key. The same operation ID still requires the original fingerprint. An active replay has no side effects. Other claims return invalid credentials. |
 | Expired | The deadline passes. Expiry is derived from read time for lists. | Invalid credentials. |
 | Revoked | Operator revocation, with the current version. | Invalid credentials, including on an otherwise matching retry. |
 
@@ -59,11 +59,13 @@ the trust bundle. A mismatch returns `untrusted_certificate_issuer`. A node
 or operator can rotate the mesh key and endpoints. The certificate
 fingerprint and issuer stay fixed during rotation. A certificate fingerprint
 or mesh key already held by another non-removed node is refused.
-Enrolment can be retried after a lost reply using the same token, UUID and key
-while the bound incarnation remains joining and the token is unexpired and
-unrevoked. Reusing the original operation ID with a different fingerprint
-returns operation conflict. A fresh operation ID for the same node and key can
-recover the bound result. Reject an unknown token, a
+Enrolment can be retried after a lost reply using the same token, UUID and keys
+while the bound incarnation remains joining or active and the token is unexpired
+and unrevoked. Reusing the original operation ID with a different fingerprint
+returns operation conflict. A receipt can contain the earlier joining outcome,
+so the transport reads the current node before activation. After activation it
+can reissue a certificate for the enrolled public key without a second
+activation. Reject an unknown token, a
 revoked or expired token, or a token used by another claim with the same
 invalid-credentials response. A valid claim can separately fail due to
 incarnation, control-role, reservation, or inventory and budget constraints.
@@ -108,6 +110,16 @@ certificates, verifies possession of the CA key before proposing publication,
 and distributes bundle updates before peers can accept a new control CA or
 reject a removed one. Once peers remove a trust entry, they reject certificates
 signed by that CA. The signing key was held only by the removed control node.
+
+The enrolled TLS public key is independent of the WireGuard mesh key. A
+mutual-TLS connection requires a certificate issued by a CA in the current
+bundle and the active node's enrolled key, installation ID and incarnation.
+Renewal signs that key again. The fingerprint and issuer recorded at
+activation describe first issuance. A control node may replace the TLS key
+with `ReplaceNodeEnrolmentKey` after authenticating the old key and verifying
+possession of the replacement. The change retains issuance history and
+rejects duplicate enrolled keys. `LocalCluster` is an internal query for the
+installation ID and current node records, including the public trust entries.
 
 Encrypted replication of a shared CA key was rejected because it copies the
 key and requires separately recoverable wrapping authority. Keeping a single

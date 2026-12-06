@@ -105,6 +105,7 @@ fn node(actor: NodeActor, control: bool) -> Node {
             budgets: budgets(),
             identity: PublicNodeIdentity {
                 mesh_public_key: format!("public-{}", actor.node_id),
+                enrolment_public_key: None,
                 certificate_fingerprint: Some(format!("cert-{}", actor.node_id)),
                 certificate_issuer: None,
                 endpoints: vec![],
@@ -160,6 +161,16 @@ fn put_person(tx: &mut MemoryTransaction, mark: u8, operator: bool) -> (Actor, U
 
 fn fixture() -> (MemoryTransaction, Actor) {
     let mut tx = MemoryTransaction::default();
+    put_resource(
+        &mut tx,
+        Subject::Installation,
+        Resource::Installation(Installation {
+            id: id(90),
+            name: "Fixture installation".into(),
+            created_at: AT,
+            version: 1,
+        }),
+    );
     put_node(&mut tx, node(CONTROL, true));
     put_node(&mut tx, node(HOST, false));
     put_node(&mut tx, node(SECOND, false));
@@ -545,6 +556,7 @@ fn join_claim(node: Uuid, key: &str) -> Mutation {
         name: "Joining".into(),
         inventory: inventory([2, 1_500, 1_600, 1_700], AT),
         mesh_public_key: key.into(),
+        enrolment_public_key: None,
         endpoints: vec![],
     }
 }
@@ -629,6 +641,100 @@ fn enrolment_replays_only_matching_receipts_and_bindings() {
         );
     }
     assert_eq!(fixture_node(&tx, joined).cluster.state, NodeState::Active);
+}
+
+#[test]
+fn activated_join_recovery_requires_the_original_token_and_current_enrolled_key() {
+    let (mut tx, _) = fixture();
+    let join = token(&mut tx, 40, JoinTokenState::Available, 1000);
+    let node = NodeActor {
+        node_id: id(41),
+        incarnation: 1,
+    };
+    let mut request = join_claim(node.node_id, "joining-mesh-key");
+    let Mutation::EnrolNode {
+        enrolment_public_key,
+        ..
+    } = &mut request
+    else {
+        unreachable!()
+    };
+    *enrolment_public_key = Some("original-enrolled-key".into());
+    let original = command(join, 1, None, request.clone());
+    let first = run(&mut tx, original.clone());
+    assert!(matches!(first, Applied::Resource(Resource::Node(_))));
+    let applied = run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            2,
+            None,
+            Mutation::ActivateNode {
+                node,
+                certificate_fingerprint: "first-leaf".into(),
+                certificate_issuer: fixture_issuer(),
+                control_ca: None,
+            },
+        ),
+    );
+    let Applied::Resource(Resource::Node(active)) = applied else {
+        panic!("activation failed")
+    };
+    let bounds = tx.change_bounds().unwrap();
+    assert_eq!(run(&mut tx, original.clone()), first);
+    assert_eq!(
+        run(&mut tx, command(join, 3, None, request.clone())),
+        Applied::Resource(Resource::Node(active.clone()))
+    );
+    assert_eq!(tx.change_bounds().unwrap(), bounds);
+    let mut wrong = request.clone();
+    let Mutation::EnrolNode {
+        enrolment_public_key,
+        ..
+    } = &mut wrong
+    else {
+        unreachable!()
+    };
+    *enrolment_public_key = Some("wrong-key".into());
+    assert_eq!(
+        run(&mut tx, command(join, 4, None, wrong)),
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
+
+    let mut other = fixture_node(&tx, HOST);
+    other.cluster.identity.enrolment_public_key = Some("already-enrolled".into());
+    put_node(&mut tx, other);
+    let replace = |key: &str| Mutation::ReplaceNodeEnrolmentKey {
+        node,
+        previous_key: "original-enrolled-key".into(),
+        replacement_key: key.into(),
+    };
+    assert_eq!(
+        run(
+            &mut tx,
+            command(Actor::Node(CONTROL), 5, None, replace("already-enrolled"))
+        ),
+        Applied::Rejected(ErrorCode::NodeIdentityInUse)
+    );
+    let result = run(
+        &mut tx,
+        command(Actor::Node(CONTROL), 6, None, replace("new-enrolled-key")),
+    );
+    let Applied::Resource(Resource::Node(rotated)) = result else {
+        panic!("replacement failed")
+    };
+    assert_eq!(
+        rotated.cluster.identity.enrolment_public_key.as_deref(),
+        Some("new-enrolled-key")
+    );
+    assert_eq!(
+        rotated.cluster.identity.certificate_fingerprint,
+        active.cluster.identity.certificate_fingerprint
+    );
+    assert_eq!(
+        run(&mut tx, original),
+        Applied::Rejected(ErrorCode::InvalidCredentials)
+    );
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -811,6 +917,7 @@ enum AccessCase {
     Enrol,
     Activate,
     PublishCa,
+    ReplaceKey,
     Remove,
     Rotate,
     Reserve,
@@ -829,6 +936,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::EnrolNode { .. } => Enrol,
         Mutation::ActivateNode { .. } => Activate,
         Mutation::PublishControlCa { .. } => PublishCa,
+        Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
         Mutation::Reserve { .. } => Reserve,
@@ -1030,7 +1138,7 @@ fn http_denial(who: Who) -> ErrorCode {
 fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
     match (case, who) {
         (AccessCase::Report | AccessCase::Rotate, Who::SelfNode)
-        | (AccessCase::Activate | AccessCase::PublishCa, Who::Control)
+        | (AccessCase::Activate | AccessCase::PublishCa | AccessCase::ReplaceKey, Who::Control)
         | (AccessCase::Reserve | AccessCase::Release, Who::Internal)
         | (AccessCase::Enrol, Who::Join)
         | (
@@ -1050,13 +1158,18 @@ fn expected(case: AccessCase, who: Who) -> Result<(), ErrorCode> {
         (AccessCase::PublishCa, Who::SelfNode | Who::OtherNode | Who::StaleNode) => {
             Err(ErrorCode::NotFound)
         }
-        (AccessCase::Activate, Who::StaleNode) => Err(ErrorCode::StaleIncarnation),
-        (AccessCase::Activate, Who::SelfNode | Who::OtherNode) => Err(ErrorCode::Forbidden),
+        (AccessCase::Activate | AccessCase::ReplaceKey, Who::StaleNode) => {
+            Err(ErrorCode::StaleIncarnation)
+        }
+        (AccessCase::Activate | AccessCase::ReplaceKey, Who::SelfNode | Who::OtherNode) => {
+            Err(ErrorCode::Forbidden)
+        }
         (AccessCase::Enrol, _) => Err(ErrorCode::InvalidCredentials),
         (
             AccessCase::Report
             | AccessCase::Activate
             | AccessCase::PublishCa
+            | AccessCase::ReplaceKey
             | AccessCase::Reserve
             | AccessCase::Release,
             _,
@@ -1129,6 +1242,14 @@ fn command_rows() -> Vec<(Mutation, Option<u64>)> {
             },
             None,
         ),
+        (
+            Mutation::ReplaceNodeEnrolmentKey {
+                node,
+                previous_key: "old-enrolment-key".into(),
+                replacement_key: "replacement".into(),
+            },
+            None,
+        ),
         (Mutation::RemoveNode { node, force: false }, Some(1)),
         (
             Mutation::RotateNodeIdentity {
@@ -1193,13 +1314,18 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
             .filter_map(|(mutation, _)| access_case(mutation))
             .collect::<BTreeSet<_>>()
             .len(),
-        13
+        14
     );
     let forbidden = serde_json::to_vec(&Problem::from(ErrorCode::NotFound)).unwrap();
     for (who, actor) in actors {
         for (mutation, version) in &rows {
             let case = access_case(mutation).unwrap();
             let mut tx = base.clone();
+            if case == AccessCase::ReplaceKey {
+                let mut host = fixture_node(&tx, HOST);
+                host.cluster.identity.enrolment_public_key = Some("old-enrolment-key".into());
+                put_node(&mut tx, host);
+            }
             if case == AccessCase::Activate {
                 let mut joining = fixture_node(&tx, SECOND);
                 joining.cluster.state = NodeState::Joining;
@@ -1256,6 +1382,7 @@ fn cluster_authority_matrix_and_indistinguishable_node_errors() {
                 node_id: HOST.node_id,
             },
             QueryKind::CapacityLedger { node: HOST },
+            QueryKind::LocalCluster,
         ] {
             let actual = read_as(&base, actor, kind).map(|_| ());
             let expected = match who {
