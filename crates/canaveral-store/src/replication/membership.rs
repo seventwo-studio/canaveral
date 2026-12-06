@@ -982,7 +982,7 @@ impl Replication {
             .ok_or(MembershipError::LeafKeyInactive)
     }
 
-    async fn catch_up_sample(
+    pub(super) async fn catch_up_sample(
         self: &std::sync::Arc<Self>,
         old: &Membership,
         target: &BTreeSet<Uuid>,

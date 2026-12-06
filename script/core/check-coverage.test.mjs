@@ -60,6 +60,9 @@ test('replication traits, limits, membership and gate changes are derived from R
   assert.ok(names.trait.includes('ConsensusGate.requires_single_voter'));
   assert.ok(names.trait.includes('ConsensusGate.allow_node_relay'));
   assert.ok(names.trait.includes('ConsensusGate.apply_leader_command'));
+  assert.ok(names['renewal-op'].includes('sign_renewal'));
+  assert.ok(names['renewal-error'].includes('RenewalMembershipChanged'));
+  assert.ok(names.trait.includes('ConsensusGate.renewal_clock'));
   assert.ok(names['leader-command-op'].includes('propose_leader_command'));
   assert.ok(names.trait.includes('MembershipPolicy.allow'));
   assert.ok(names.trait.includes('MembershipDomainEffect.remove_control_authority'));

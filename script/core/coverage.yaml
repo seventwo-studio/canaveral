@@ -765,6 +765,58 @@ coverage:
         tests:
           - canaveral_store::replication::tests::single_voter_command_requires_the_exact_effective_stable_revision
   - capabilities:
+      - feature:deposed-leader-command-receipt-refused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::successor_commits_confirmation_without_a_receipt_from_the_deposed_leader
+  - capabilities:
+      - trait:ConsensusGate.is_renewal
+      - trait:ConsensusGate.renewal_clock
+      - trait:ConsensusGate.validate_renewal_signing
+      - renewal-op:sign_renewal
+      - renewal-op:renewal_commit_evidence
+      - renewal-op:renewal_cutoff
+      - renewal-error:Unavailable
+      - renewal-error:ClockUnavailable
+      - renewal-error:ConfirmationUnavailable
+      - feature:renewal-quorum-commit-provenance
+      - feature:renewal-snapshot-clock-recovery
+      - feature:renewal-cutoff-apply-atomicity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::renewal_signing_uses_durable_same_term_prefix_and_receiver_clock
+          - canaveral_store::replication::tests::renewal_apply_failure_preserves_the_previous_cutoff
+  - capabilities:
+      - renewal-op:pin_renewal_roster
+      - renewal-error:RenewalMembershipChanged
+      - feature:renewal-durable-roster-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::renewal_roster_refusal_survives_suffix_overwrite_and_reopen
+  - capabilities:
+      - feature:leader-command-term-and-command-equality
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leader_command_rejects_changed_bytes_and_a_later_term_on_the_same_node
+  - capabilities:
+      - feature:archived-checkpoint-majority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::archived_checkpoint_requires_a_majority_of_three_voters
+  - capabilities:
+      - feature:informed-predecessor-voter-quorum
+      - feature:apply-checkpoint-final-step-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_promotion_requires_an_informed_old_majority
+          - canaveral_store::replication::tests::membership_apply_refuses_a_final_step_with_an_unarchived_joint_checkpoint
+  - capabilities:
       - leader-command-op:leader_command_authority
       - leader-command-op:propose_leader_command
       - trait:ConsensusGate.requires_leader_proof

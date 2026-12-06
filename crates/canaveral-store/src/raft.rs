@@ -506,6 +506,7 @@ impl RaftLogStorage<Types> for Backend {
                         next += 1;
                     }
                 }
+                crate::replication::renewal::appended(&tx, &entries)?;
                 tx.commit().map_err(sql_error)?;
                 if let Some(change) = change {
                     notify_storage(&db, &change);
@@ -722,9 +723,14 @@ impl RaftStateMachine<Types> for Backend {
                         pending = None;
                         changed_pending = true;
                     }
+                    let roster_may_change = matches!(
+                        entry.payload,
+                        Payload::Membership(_) | Payload::Control(..)
+                            | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. })
+                    );
                     let outcome = match entry.payload {
                         Payload::Normal(Prepared::Command(command)) => {
-                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command)) {
+                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
@@ -741,7 +747,8 @@ impl RaftStateMachine<Types> for Backend {
                                 Some(crate::replication::rejected_leader_command())
                             } else {
                                 let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
-                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) {
+                                let renewal = gate.is_renewal(&request.command);
+                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) && !renewal {
                                     return Err(StoreError::Unavailable);
                                 }
                                 if gate.requires_single_voter(&request.command) {
@@ -753,6 +760,13 @@ impl RaftStateMachine<Types> for Backend {
                                     }
                                 }
                                 let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
+                                if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
+                                    crate::replication::renewal::applied(
+                                        &tx, &database, intent,
+                                        crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                        &request,
+                                    )?;
+                                }
                                 gate.apply_leader_command(
                                     request.authority,
                                     crate::replication::LogPosition::from_log_id(&entry.log_id),
@@ -816,6 +830,9 @@ impl RaftStateMachine<Types> for Backend {
                         Payload::Blank => None,
                         Payload::ControlProposal(_) => return Err(StoreError::Corrupt),
                     };
+                    if roster_may_change {
+                        crate::replication::renewal::observe_applied(&tx, &database)?;
+                    }
                     previous = Some(entry.log_id);
                     responses.push((outcome, responder));
                 }

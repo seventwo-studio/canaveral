@@ -226,6 +226,8 @@ impl Replication {
             )
             .await?;
         let intent = LogPosition::from_log_id(&result.log_id);
+        #[cfg(test)]
+        super::tests::pause(&self.pause_leader_confirmation).await;
         let proof = self
             .submit_leader_command(
                 &request,
@@ -236,6 +238,9 @@ impl Replication {
                 LeaderCommandPhase::Confirmation { intent },
             )
             .await?;
+        if self.command_authority().await? != authority {
+            return Err(unavailable());
+        }
         Ok(LeaderCommandReceipt {
             authority,
             intent,
