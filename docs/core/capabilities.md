@@ -1,21 +1,23 @@
 # Target capabilities
 
-A target publishes `Advertisement { version, operations, limits }`. Clients use
-the same contract for a guest agent, driver adapter or standard-protocol
-fallback. Capability names and operations follow D15. The initial agent
-advertises Files, Commands and Terminal. An unadvertised operation answers
-`capability_unsupported` before dispatch.
+A target publishes `Advertisement { version, operations, limits }`. Guests,
+driver adapters and standard-protocol fallbacks use the same contract (D15).
+The initial agent advertises Files, Commands and Terminal. An unadvertised
+operation returns `capability_unsupported` before dispatch.
 
-The version 1 JSON request is `Request { version, operation, mutation?, arguments }`.
-An operation is named as `capability.operation` in lower snake case. The reply
-is `{"status":"ok","value":…}` or `{"status":"error","value":"error_code"}`.
-Known argument records and channel messages reject extra fields. An unknown
-operation or enum value decodes as `Unknown`. Unknown advertisement fields can
-be ignored by clients. Version negotiation precedes handling any request.
+Version 1 uses `Request { version, operation, mutation?, arguments }` and a
+reply of `{"status":"ok","value":…}` or `{"status":"error","value":"error_code"}`.
+Operations are named `capability.operation` in lower snake case. Known
+version 1 argument, result and channel records reject unrecognized fields.
+Add fields with changed semantics in a new contract version and offer both
+versions during negotiation. Advertisement extensions can be ignored.
+Unknown operation names and enum values decode as `Unknown`. Unknown reply
+statuses and error codes are peer failures on the channel, including errors in
+stream aborts.
 
 | Capability | Operation signatures |
 | --- | --- |
-| Files | `list(List) -> Page<FileInfo>`, `stat(Path) -> FileInfo`, `read(Read) -> ByteRange`, `write(Write) -> Written`, `upload(Upload) -> TransferPosition \| Empty`, `download(Download) -> DownloadReady \| ByteRange \| Empty`, `delete(Path) -> Empty` |
+| Files | `list(List) -> Page<FileInfo>`, `stat(Path) -> FileInfo`, `read(Read) -> ByteRange`, `write(Write) -> Written`, `upload(Upload) -> TransferPosition \| Empty`, `download(Download) -> DownloadReady \| ByteRange \| Empty`, `delete(Path) -> Empty`, `mkdir(Mkdir) -> Empty` |
 | Terminal | `open(TerminalOpen) -> TerminalId`, `attach(TerminalRead) -> TerminalOutput`, `resize(TerminalResize) -> Empty`, `write(TerminalWrite) -> Written`, `reconnect(TerminalRead) -> TerminalOutput`, `close(TerminalId) -> Empty` |
 | Commands | `run(Process) -> CommandId`, `inspect(Inspect) -> CommandStatus`, `cancel(CommandId) -> Empty` |
 | Display | `open(DisplayOpen) -> ViewId`, `frames(DisplayFrames) -> DisplayFrame`, `close(ViewId) -> Empty` |
@@ -35,48 +37,64 @@ be ignored by clients. Version negotiation precedes handling any request.
 | `integrity_mismatch` | Transfer length or digest differs from its manifest |
 | `cursor_expired` | Cursor outside retention or belonging to a different directory |
 | `cancelled`, `io` | Operation cancelled before dispatch or execution failed at the I/O boundary |
-| `unknown` | Unrecognized peer error, with no implied retry policy |
+| `unknown` | Fallback for an unrecognized enum value |
 
-Lists sort by UTF-8 bytes and cap both entries and encoded size. A cursor
-identifies the last name and its directory. Pagination observes the live
-directory. Transfers carry a declared byte count and lowercase SHA-256 digest.
-Upload steps are begin, chunk, status, finish and abort. Chunks advance one
-offset at a time, and status supplies the next offset after interruption.
-Finish checks the actual bytes and publishes atomically using the pinned
-parent. Download opens a bounded snapshot and returns its manifest. Clients
-seek by byte offset and verify the whole snapshot before committing it.
-Active transfers live in agent memory for one generation. Receipts replay
-bounded mutations in the same agent instance. An evicted or conflicting ID
-cannot dispatch again in that instance. After a restart the node must fence
-the old generation and reconcile uncertain mutations before permitting a retry.
+## Files and processes
 
-The files adapter pins directory descriptors and rejects absolute paths,
-traversal, symbolic links, hard links to regular files, cross-device resolution
-and non-file types. Linux uses `openat2` and procfs for regular-file reopening.
-macOS walks individual directory handles with no-follow opens, checks the
-leaf type and verifies the opened inode. Run the agent on a supervisor-owned
-workspace boundary. Keep device creation and mounts outside its authority.
-A dedicated workspace filesystem prevents a tenant from renaming a pinned
-subdirectory into a sibling namespace on the same filesystem.
+Lists sort by UTF-8 bytes and cap entries and encoded size. A cursor names the
+last entry and its directory. Pagination observes the live directory.
+`Page.skipped` counts names that had no wire representation across the scan.
+Symlinks, special files and multiply-linked regular files appear as `other`
+and are denied for reads and mutations. Colons and backslashes are legal
+segment characters on Unix. A Windows target rejects them. Relative paths
+are resolved from pinned directories. The supervisor provides a workspace
+filesystem boundary for untrusted workloads and excludes access to mounts
+and device creation. Linux uses `openat2` and procfs for exact-inode reads.
+macOS walks directory handles with no-follow opens and verifies the leaf
+type and identity. Writes, upload begin and mkdir accept permission bits
+up to octal 0777. Directory creation respects the process umask.
 
-Commands and terminals execute an absolute guest program with literal
-arguments and the pinned workspace as their starting directory. The process
-already runs under the configured, unprivileged user and group. The guest
-supervisor owns filesystem, network and process containment. Process group
-cleanup kills the command group and, for a PTY, its foreground group before
-reaping the leader. A guest supervisor must reap workloads that deliberately
-leave these groups. Keep inherited private channel descriptors close-on-exec.
+Uploads support begin, chunk, status, finish and abort. Finish verifies
+the supplied length and SHA-256 from the staged descriptor after the last
+chunk and publishes its inode via the pinned parent. Linux uses anonymous
+`O_TMPFILE` staging and requires a workspace filesystem supporting it.
+The Linux agent executable sets `PR_SET_DUMPABLE=0` before opening private
+descriptors, including unlinked download snapshots. Embedders should call
+`protect_process` themselves. macOS uses named upload staging with inode
+checks and unlinks download staging before copying. A same-UID process on
+macOS can access named upload staging or race changes around the final check
+and publication. A Linux replacement briefly acquires a staging name during
+rename, and both platforms expose published files to whatever their final
+access rules allow. Separate workload identity or additional supervisor
+confinement is required when the workload must have no access at all.
+Consumers verify downloaded bytes against the manifest before committing them.
+
+`Process { program, args, env, cwd, stdin, timeout_ms }` runs an absolute
+guest program with literal arguments and environment entries. The working
+directory is relative to the pinned workspace. Commands feed bounded stdin
+then close it. Terminal uses `terminal.write` for input. The supervisor starts
+the process under the configured unprivileged user and group and supplies
+filesystem and process containment. Wrapping a shell explicitly is allowed.
+Process groups for commands are cancelled on disconnect. A retained terminal
+can reconnect at a byte cursor within its detach window. Cleanup failures
+become `failed` command status with a typed `failure` and do not close the channel.
+
+On Linux, terminal cleanup also walks session members and signals checked
+members by pidfd. A process that creates a new session, or forks outside the
+cleanup snapshot, can survive until the supervisor reaps the workload. On
+macOS the leader's group and the terminal's foreground group are stopped.
+A separate background job-control group can survive until supervisor cleanup.
 
 ## Node to guest
 
 ```text
 node                         private ordered stream                    guest
- Hello {versions, binding} ---------------------------------------------->
+ Hello {versions, contract_versions, binding} -------------------------->
                            <--------------- Ready {version, binding, offer}
  Request {id, request} ------------------------------------------------->
                            <-------------------------------- Reply {id, reply}
  Cancel {id} ----------------------------------------------------------->
- StreamOpen {id, source, manifest?, terminal?} -------------------------->
+ StreamOpen {id, source, kind, manifest?, terminal?} -------------------->
                            <--------------------------------- StreamReady {id}
  consumer ---------------------- StreamCredit {id, bytes} -------> producer
  producer ----------------------- StreamData {id, offset, data} --> consumer
@@ -87,47 +105,63 @@ node                         private ordered stream                    guest
 ```
 
 Frames carry a 4-byte big-endian JSON length followed by UTF-8 JSON.
-`Binding {target, generation, session}` comes from the driver. Target and
-session are nonzero UUIDs, and generation is a positive integer. Version 1
-selects 1 from the offered set or refuses the connection. Correlation IDs and
-stream IDs increase independently, starting at 1. Cancellation can race with
-a committed reply. A caller that needs to stop a running command uses
-`commands.cancel`.
+`Binding {target, generation, session}` names the target and process
+incarnation and one connection. Hello offers frame and contract versions
+independently. Ready chooses a frame version and carries its contract
+selection in `advertisement.version`. The selection must have been offered.
+A request's version must match that selection. The initial agent implements
+v1. Call IDs and stream IDs increase independently.
 
-The node trusts the driver to deliver the private channel to the selected
-generation. The guest is untrusted. Oversize, wrong direction, unsolicited
-replies, incorrect offsets, credit floods and wrong stream length or digest
-fail with a typed channel fault. Release received credit only when the
-consumer has finished with the bytes. A stream digest detects inconsistency
-with the supplied manifest. It does not authenticate what the guest says is
-on disk. Use node-owned caps for admission and treat the advertised limits
-and returned content as peer claims. Close a channel after a framing,
-deadline or session fault. The node can send a Ping during idle periods,
-before the frame-read deadline.
+Transfer, terminal and display streams have one producer. Display returns
+`DisplayFrame { sequence, width, height, mime, stream, manifest }`. Its media
+bytes travel in chunks on the named display stream. A network stream uses
+one identity with independent credit, byte cursors and half-closes in both
+directions. A stream abort closes both directions. Credit stays charged for
+received bytes until the application consumes or discards them.
 
-Terminal attaches by byte cursor. An in-process agent can retain a detached
-PTY across driver connections to the same generation. Reconnect starts a
-new protocol session and replays from a retained cursor. A cursor before the
-oldest retained byte yields `cursor_expired`. A terminal output stream uses
-the same cursor and stays within the granted credit. Terminal input uses
-`terminal.write` with a reported byte count for partial writes. The stdio
-binary exits on EOF. A reconnecting driver must keep the agent instance
-alive and continue ticking its resource deadlines between connections.
+The node uses `NodeDriver` to validate peer frames and successful reply
+shapes, and drives it with `next` or `next_with` to apply deadlines even when
+the peer is sending heartbeats. Request expiry sends Cancel. An unanswered
+Cancel, missing StreamReady, exhausted producer credit or expired stream
+lifetime closes the connection with a typed failure. Frames, advertised
+limits and file metadata are peer claims. A digest proves consistency with
+a manifest. It cannot authenticate the contents of the guest filesystem.
+
+## Agent incarnation and defaults
+
+The guest broker runs over an inherited private Unix socketpair endpoint.
+The executable writes its fresh positive generation as eight big-endian
+bytes, then accepts one connected Unix channel descriptor per byte `1`
+sent with SCM_RIGHTS. The supervisor holds that endpoint until the agent
+acknowledges adoption with byte `1`. The agent keeps ticking between channels and opens no
+listener. Every private channel still binds its Hello to the selected target
+and generation. The agent serializes channels and keeps transfer offsets,
+terminal replay and bounded mutation receipts across connections. A new
+broker process has a fresh generation and refuses a prior incarnation.
+Stdio mode serves a single diagnostic connection. It sends its initial
+incarnation on stdout before framed messages. In either mode, the node
+discards the observed generation after process exit.
 
 | Bound | Default |
 | --- | --- |
 | Frame, chunk, frame I/O deadline | 128 KiB, 32 KiB, 30 s |
-| Versions, pending calls, live streams | 8, 16, 16 |
-| Credit per stream and connection | 128 KiB, 1 MiB |
+| Offered versions per layer, pending calls, live streams | 8, 16, 16 |
+| Credit per stream direction and connection | 128 KiB, 1 MiB |
 | Manifest-bearing stream, file, transfer | 64 MiB each |
+| Request and cancellation grace | 30 s, 5 s |
+| Stream readiness and producer credit starvation | 10 s each |
+| Transfer and display stream lifetime | 10 min each |
+| Terminal and network stream lifetime | 1 h each |
 | List entries, bytes, examined names | 128, 32 KiB, 16,384 |
 | Concurrent transfers, retained commands, terminals | 4 each |
 | Command output per pipe, terminal replay | 128 KiB each |
-| Command, terminal and transfer lifetime ceiling | 300 s |
-| Detached terminal replay window, mutation receipts | 30 s, 128 |
-| Paths and arguments | 4,096 path bytes, 255 bytes per segment, 128 arguments and 16 KiB for program plus arguments |
+| Command execution ceiling | 300 s |
+| Transfer and terminal idle ceiling, absolute lifetime | 300 s, 1 h |
+| Terminal detach, mutation receipts | 30 s, 128 |
+| Paths, program and arguments | 4,096 path bytes, 255 per segment, 128 arguments, 16 KiB for program plus arguments |
+| Process environment and stdin | 64 environment entries, 8 KiB total, 32 KiB stdin |
 
-The hosted suites exercise the byte stream and ordinary subprocesses.
+The hosted suites exercise hostile byte streams and ordinary subprocesses.
 Hardware acceptance remains a separate trial. API forwarding through the
-node, lease-key authorization, the six remaining capability implementations,
+node, lease-key authorization, the remaining six capability implementations,
 host-side adapters, SSH and VNC/RDP fallbacks are outside this package.

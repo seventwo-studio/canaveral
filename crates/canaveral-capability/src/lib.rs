@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod bounds;
+mod results;
+pub use results::*;
 pub mod conformance;
 pub mod types;
 pub use bounds::*;
@@ -67,7 +69,7 @@ operations! {
     Files {
         FilesList => "files.list": List, FilesStat => "files.stat": Path, FilesRead => "files.read": Read,
         FilesWrite => "files.write": Write, FilesUpload => "files.upload": Upload,
-        FilesDownload => "files.download": Download, FilesDelete => "files.delete": Path
+        FilesDownload => "files.download": Download, FilesDelete => "files.delete": Path, FilesMkdir => "files.mkdir": Mkdir
     },
     Terminal {
         TerminalOpen => "terminal.open": TerminalOpen, TerminalAttach => "terminal.attach": TerminalRead,
@@ -172,7 +174,7 @@ impl Reply {
 
     pub fn decode<T: serde::de::DeserializeOwned>(self) -> Result<T> {
         match self {
-            Self::Ok(value) => serde_json::from_value(value).map_err(|_| Error::InvalidRequest),
+            Self::Ok(value) => serde_json::from_value(value).map_err(|_| Error::Unknown),
             Self::Error(error) => Err(error),
             Self::Unknown => Err(Error::Unknown),
         }

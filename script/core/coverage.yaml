@@ -579,6 +579,7 @@ coverage:
       - capability-operation:files.upload
       - capability-operation:files.download
       - capability-operation:files.delete
+      - capability-operation:files.mkdir
       - capability-operation:terminal.open
       - capability-operation:terminal.attach
       - capability-operation:terminal.resize
@@ -684,6 +685,11 @@ coverage:
       - capability-limit:process_output_bytes
       - capability-limit:terminal_replay_bytes
       - capability-limit:timeout_ms
+      - capability-limit:idle_ms
+      - capability-limit:absolute_ms
+      - capability-limit:env_entries
+      - capability-limit:env_bytes
+      - capability-limit:stdin_bytes
       - capability-limit:reconnect_ms
       - capability-limit:receipts
     checks:
@@ -765,3 +771,78 @@ coverage:
       - job: core/capability-windows
         tests:
           - canaveral_agent::unsupported::tests::fallback_refuses_every_operation
+  - capabilities:
+      - node-deadline:request
+      - node-deadline:cancellation_grace
+      - node-deadline:stream_ready
+      - node-deadline:stream_credit
+      - node-deadline:transfer_lifetime
+      - node-deadline:terminal_lifetime
+      - node-deadline:display_lifetime
+      - node-deadline:network_lifetime
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::unanswered_requests_cancel_then_close_despite_heartbeats
+          - node_driver::cancellation_grace_accepts_reply_and_releases_slot
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+      - job: core/capability-windows
+        tests:
+          - node_driver::unanswered_requests_cancel_then_close_despite_heartbeats
+          - node_driver::cancellation_grace_accepts_reply_and_releases_slot
+          - node_driver::stream_ready_credit_and_lifetime_are_independent
+  - capabilities:
+      - feature:agent-node-driver-peer-faults
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::driver_faults_close_peer_and_reject_malformed_results_and_uploads
+          - node_driver::slow_reader_and_credit_flood_reach_driver_faults
+          - node_driver::driver_interleaves_outbound_work_with_a_partial_incoming_frame
+      - job: core/capability-windows
+        tests:
+          - node_driver::driver_faults_close_peer_and_reject_malformed_results_and_uploads
+          - node_driver::slow_reader_and_credit_flood_reach_driver_faults
+          - node_driver::driver_interleaves_outbound_work_with_a_partial_incoming_frame
+  - capabilities:
+      - feature:agent-contract-negotiation
+      - feature:agent-network-duplex
+    checks:
+      - job: core/capability-agent
+        tests:
+          - node_driver::handshake_negotiates_contract_separately_and_preserves_strict_v1
+          - node_driver::network_has_independent_directions_and_half_closes
+          - protocol::bidirectional_network_goldens
+      - job: core/capability-windows
+        tests:
+          - node_driver::handshake_negotiates_contract_separately_and_preserves_strict_v1
+          - node_driver::network_has_independent_directions_and_half_closes
+          - protocol::bidirectional_network_goldens
+  - capabilities:
+      - feature:capability-result-and-transfer-goldens
+      - feature:capability-property-shrinking
+    checks:
+      - job: core/capability-agent
+        tests:
+          - contracts::result_and_transfer_goldens
+          - contracts::shrinking_keeps_an_interior_failure
+      - job: core/capability-windows
+        tests:
+          - contracts::result_and_transfer_goldens
+          - contracts::shrinking_keeps_an_interior_failure
+  - capabilities:
+      - feature:agent-broker-incarnation
+      - feature:agent-transfer-staging-integrity
+      - feature:agent-idle-and-absolute-lifetimes
+      - feature:agent-process-context-and-cleanup
+    checks:
+      - job: core/capability-agent
+        tests:
+          - canaveral_agent::files::tests::upload_finish_checks_staged_digest_and_length_after_last_chunk
+          - canaveral_agent::lifetime::tests::activity_extends_idle_deadline_without_extending_absolute
+          - canaveral_agent::processes::tests::cleanup_failure_is_recorded_and_later_commands_still_work
+          - agent_conformance::broker_reconnect_preserves_terminals_transfers_and_receipts
+          - agent_conformance::literal_process_environment_working_directory_and_stdin
+          - agent_conformance::process_context_bounds_apply_before_spawn
+          - agent_conformance::shared_backpressure_and_timeout_contracts
+          - agent_conformance::terminal_close_cleans_platform_process_groups

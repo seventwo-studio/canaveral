@@ -1,0 +1,68 @@
+[
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_open",
+      "id": 1,
+      "source": "node",
+      "kind": "network",
+      "manifest": null,
+      "terminal": null
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_ready",
+      "id": 1
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_credit",
+      "id": 1,
+      "bytes": 4
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_credit",
+      "id": 1,
+      "bytes": 4
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_data",
+      "id": 1,
+      "offset": 0,
+      "data": "YWJjZA=="
+    }
+  },
+  {
+    "sender": "node",
+    "message": {
+      "type": "stream_end",
+      "id": 1
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_data",
+      "id": 1,
+      "offset": 0,
+      "data": "ZWZnaA=="
+    }
+  },
+  {
+    "sender": "agent",
+    "message": {
+      "type": "stream_end",
+      "id": 1
+    }
+  }
+]

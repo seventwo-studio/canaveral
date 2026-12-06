@@ -4,6 +4,8 @@
 use super::*;
 use std::future::Future;
 
+pub mod property;
+
 pub trait Harness {
     fn advertisement(&self) -> &Advertisement;
     fn call(&mut self, request: Request) -> impl Future<Output = Reply>;
@@ -36,39 +38,6 @@ pub async fn unsupported(h: &mut impl Harness) {
     }
 }
 
-pub struct OperationCase {
-    pub success: Request,
-    pub refusal: Request,
-    pub refusal_error: Error,
-    pub bounds: Request,
-    pub bounds_error: Error,
-    pub assert_success: fn(Value),
-}
-
-/// Adapters of additional capabilities supply target-specific successful and
-/// failed fixtures. The matrix rejects missing, duplicate or unadvertised cases.
-pub async fn matrix(h: &mut impl Harness, operations: &[Operation], cases: Vec<OperationCase>) {
-    for op in operations {
-        assert_eq!(
-            cases
-                .iter()
-                .filter(|case| case.success.operation == *op)
-                .count(),
-            usize::from(h.advertisement().supports(*op)),
-            "{op:?}"
-        );
-    }
-    for case in cases {
-        let op = case.success.operation;
-        assert!(operations.contains(&op) && h.advertisement().supports(op));
-        assert_eq!(case.refusal.operation, op);
-        assert_eq!(case.bounds.operation, op);
-        (case.assert_success)(h.call(case.success).await.decode().unwrap());
-        assert_eq!(h.call(case.refusal).await, Reply::Error(case.refusal_error));
-        assert_eq!(h.call(case.bounds).await, Reply::Error(case.bounds_error));
-    }
-}
-
 pub async fn files(h: &mut impl Harness) {
     use Operation::*;
     let path = "contract-file".to_owned();
@@ -77,6 +46,7 @@ pub async fn files(h: &mut impl Harness) {
         path: path.clone(),
         data: data.clone(),
         replace: false,
+        mode: 0o600,
     };
     let written: Written = call(h, FilesWrite, Some(1), &write).await.unwrap();
     assert_eq!(written.bytes, 5);
@@ -86,6 +56,7 @@ pub async fn files(h: &mut impl Harness) {
     );
     let replacement = Write {
         replace: true,
+        mode: 0o600,
         ..write.clone()
     };
     assert_eq!(
@@ -191,6 +162,7 @@ pub async fn files(h: &mut impl Harness) {
         path: path.clone(),
         manifest: manifest.clone(),
         replace: true,
+        mode: 0o600,
     };
     let too_large = UploadBegin {
         manifest: Manifest {
@@ -308,11 +280,67 @@ pub async fn files(h: &mut impl Harness) {
     )
     .await
     .unwrap();
-    let _: Empty = call(h, FilesDelete, Some(14), Path { path: path.clone() })
+    let dir = "contract-directory".to_owned();
+    assert_eq!(
+        call::<Empty>(
+            h,
+            FilesMkdir,
+            Some(14),
+            Mkdir {
+                path: dir.clone(),
+                mode: 0o4700
+            }
+        )
+        .await,
+        Err(Error::InvalidRequest)
+    );
+    let _: Empty = call(
+        h,
+        FilesMkdir,
+        Some(15),
+        Mkdir {
+            path: dir.clone(),
+            mode: 0o700,
+        },
+    )
+    .await
+    .unwrap();
+    let first: Page<FileInfo> = call(
+        h,
+        FilesList,
+        None,
+        List {
+            path: String::new(),
+            cursor: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let next: Page<FileInfo> = call(
+        h,
+        FilesList,
+        None,
+        List {
+            path: String::new(),
+            cursor: first.cursor,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.entries[0].name, dir);
+    assert_eq!(first.entries[0].kind, FileKind::Directory);
+    assert_eq!(next.entries[0].name, path);
+    assert!(next.cursor.is_none());
+    let _: Empty = call(h, FilesDelete, Some(16), Path { path: dir })
+        .await
+        .unwrap();
+    let _: Empty = call(h, FilesDelete, Some(17), Path { path: path.clone() })
         .await
         .unwrap();
     assert_eq!(
-        call::<Empty>(h, FilesDelete, Some(15), Path { path }).await,
+        call::<Empty>(h, FilesDelete, Some(18), Path { path }).await,
         Err(Error::NotFound)
     );
 }
@@ -415,25 +443,11 @@ pub async fn processes(h: &mut impl Harness, echo: Process, waiting: Process, te
     )
     .await
     .unwrap();
-    let restore: TerminalOutput = call(
-        h,
-        TerminalReconnect,
-        Some(107),
-        TerminalRead { session, cursor: 0 },
-    )
-    .await
-    .unwrap();
-    assert_eq!(restore.output.offset, 0);
-    assert_eq!(
-        call::<TerminalOutput>(
-            h,
-            TerminalReconnect,
-            Some(108),
-            TerminalRead { session, cursor: 0 }
-        )
-        .await,
-        Err(Error::Conflict)
-    );
+    let attached: TerminalOutput =
+        call(h, TerminalAttach, None, TerminalRead { session, cursor: 0 })
+            .await
+            .unwrap();
+    assert_eq!(attached.output.offset, 0);
     let line = b"terminal conformance";
     let written: Written = call(
         h,
@@ -517,4 +531,306 @@ pub async fn processes(h: &mut impl Harness, echo: Process, waiting: Process, te
         .await,
         Err(Error::InvalidRequest)
     );
+}
+
+/// Populate the three named entries with a link, a second hard link to a
+/// regular file, and a special file appropriate to the target.
+pub async fn other_files(h: &mut impl Harness, names: [&str; 3]) {
+    let list: Page<FileInfo> = call(
+        h,
+        Operation::FilesList,
+        None,
+        List {
+            path: String::new(),
+            cursor: None,
+            limit: h.advertisement().limits.list_entries,
+        },
+    )
+    .await
+    .unwrap();
+    for path in names {
+        assert!(list
+            .entries
+            .iter()
+            .any(|entry| entry.name == path && entry.kind == FileKind::Other));
+        let info: FileInfo = call(h, Operation::FilesStat, None, Path { path: path.into() })
+            .await
+            .unwrap();
+        assert_eq!(info.kind, FileKind::Other);
+        assert_eq!(
+            call::<ByteRange>(
+                h,
+                Operation::FilesRead,
+                None,
+                Read {
+                    path: path.into(),
+                    offset: 0,
+                    limit: 1
+                }
+            )
+            .await,
+            Err(Error::InvalidPath),
+        );
+    }
+}
+
+pub trait ReconnectingHarness: Harness {
+    fn reconnect(&mut self) -> impl Future<Output = ()>;
+}
+
+/// Fixtures supply a blocking process and a PTY echo process. The suite owns
+/// the expected state transitions, upload offsets and resulting bytes.
+pub async fn reconnecting(h: &mut impl ReconnectingHarness, waiting: Process, terminal: Process) {
+    use Operation::*;
+    let data = b"resumable";
+    let manifest = Manifest::of(data);
+    let path = "resume".to_owned();
+    let begun: TransferPosition = call(
+        h,
+        FilesUpload,
+        Some(1),
+        Upload::Begin(UploadBegin {
+            path: path.clone(),
+            manifest: manifest.clone(),
+            replace: false,
+            mode: 0o640,
+        }),
+    )
+    .await
+    .unwrap();
+    let transfer = begun.transfer;
+    let _: TransferPosition = call(
+        h,
+        FilesUpload,
+        Some(2),
+        Upload::Chunk(UploadChunk {
+            transfer,
+            offset: 0,
+            data: Bytes::new(data[..4].to_vec()).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+    let job: CommandId = call(h, CommandsRun, Some(3), waiting).await.unwrap();
+    let terminal: TerminalId = call(
+        h,
+        TerminalOpen,
+        Some(4),
+        crate::TerminalOpen {
+            process: terminal,
+            rows: 24,
+            cols: 80,
+        },
+    )
+    .await
+    .unwrap();
+    let cursor = TerminalRead {
+        session: terminal.session,
+        cursor: 0,
+    };
+    let _: TerminalOutput = call(h, TerminalAttach, None, &cursor).await.unwrap();
+    let _: Written = call(
+        h,
+        TerminalWrite,
+        Some(5),
+        crate::TerminalWrite {
+            session: terminal.session,
+            data: Bytes::new(b"proof\n".to_vec()).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let before = loop {
+        let reply: TerminalOutput = call(h, TerminalAttach, None, &cursor).await.unwrap();
+        if reply
+            .output
+            .data
+            .as_slice()
+            .windows(5)
+            .any(|bytes| bytes == b"proof")
+        {
+            break reply.output.data;
+        }
+        h.progress().await;
+    };
+    h.reconnect().await;
+    let status: CommandStatus = call(
+        h,
+        CommandsInspect,
+        None,
+        Inspect {
+            command: job.command,
+            stdout: 0,
+            stderr: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.state, ProcessState::Cancelled);
+    let after: TerminalOutput = call(h, TerminalReconnect, Some(6), cursor).await.unwrap();
+    assert!(after.output.data.as_slice().starts_with(before.as_slice()));
+    let position: TransferPosition = call(
+        h,
+        FilesUpload,
+        None,
+        Upload::Status(TransferId { transfer }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(position.offset, 4);
+    let _: TransferPosition = call(
+        h,
+        FilesUpload,
+        Some(7),
+        Upload::Chunk(UploadChunk {
+            transfer,
+            offset: position.offset,
+            data: Bytes::new(data[4..].to_vec()).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+    let finish = Upload::Finish(TransferId { transfer });
+    let receipt: TransferPosition = call(h, FilesUpload, Some(8), &finish).await.unwrap();
+    assert_eq!(receipt.offset, data.len() as u64);
+    assert_eq!(
+        call::<TransferPosition>(h, FilesUpload, Some(8), finish).await,
+        Ok(receipt)
+    );
+    let range: ByteRange = call(
+        h,
+        FilesRead,
+        None,
+        Read {
+            path: path.clone(),
+            offset: 0,
+            limit: data.len() as u32,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(range.data.as_slice(), data);
+
+    let wrong: TransferPosition = call(
+        h,
+        FilesUpload,
+        Some(9),
+        Upload::Begin(UploadBegin {
+            path: path.clone(),
+            manifest,
+            replace: true,
+            mode: 0o600,
+        }),
+    )
+    .await
+    .unwrap();
+    let transfer = wrong.transfer;
+    let _: TransferPosition = call(
+        h,
+        FilesUpload,
+        Some(10),
+        Upload::Chunk(UploadChunk {
+            transfer,
+            offset: 0,
+            data: Bytes::new(vec![b'x'; data.len()]).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call::<TransferPosition>(
+            h,
+            FilesUpload,
+            Some(11),
+            Upload::Finish(TransferId { transfer })
+        )
+        .await,
+        Err(Error::IntegrityMismatch)
+    );
+    let range: ByteRange = call(
+        h,
+        FilesRead,
+        None,
+        Read {
+            path,
+            offset: 0,
+            limit: data.len() as u32,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(range.data.as_slice(), data);
+    let _: Empty = call(h, TerminalClose, Some(12), terminal).await.unwrap();
+}
+
+/// The fixture emits a continuous byte stream without reading stdin.
+pub async fn process_backpressure(h: &mut impl Harness, fixture: Process) {
+    let limit = h.advertisement().limits.process_output_bytes;
+    let slots = h.advertisement().limits.concurrent_commands;
+    let mut ids = Vec::new();
+    for mutation in 1..=u64::from(slots) {
+        let id: CommandId = call(h, Operation::CommandsRun, Some(mutation), &fixture)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let next = u64::from(slots) + 1;
+    assert_eq!(
+        call::<CommandId>(h, Operation::CommandsRun, Some(next), &fixture).await,
+        Err(Error::LimitExceeded)
+    );
+    let mut inspect = Inspect {
+        command: ids[0].command,
+        stdout: u64::from(limit) + 1,
+        stderr: 0,
+    };
+    assert_eq!(
+        call::<CommandStatus>(h, Operation::CommandsInspect, None, &inspect).await,
+        Err(Error::InvalidRequest)
+    );
+    inspect.stdout = 0;
+    while inspect.stdout <= u64::from(limit) {
+        let reply: CommandStatus = call(h, Operation::CommandsInspect, None, &inspect)
+            .await
+            .unwrap();
+        assert_eq!(reply.state, ProcessState::Running);
+        assert_eq!(reply.stdout.offset, inspect.stdout);
+        inspect.stdout += reply.stdout.data.as_slice().len() as u64;
+        h.progress().await;
+    }
+    for (offset, id) in ids.into_iter().enumerate() {
+        let _: Empty = call(
+            h,
+            Operation::CommandsCancel,
+            Some(next + 1 + offset as u64),
+            id,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+pub async fn process_timeout(h: &mut impl Harness, fixture: Process) {
+    let id: CommandId = call(h, Operation::CommandsRun, Some(1), fixture)
+        .await
+        .unwrap();
+    loop {
+        let status: CommandStatus = call(
+            h,
+            Operation::CommandsInspect,
+            None,
+            Inspect {
+                command: id.command,
+                stdout: 0,
+                stderr: 0,
+            },
+        )
+        .await
+        .unwrap();
+        match status.state {
+            ProcessState::TimedOut => return,
+            ProcessState::Running => h.progress().await,
+            other => panic!("unexpected process state {other:?}"),
+        }
+    }
 }

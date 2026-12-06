@@ -28,6 +28,7 @@ fn advertisement() -> Advertisement {
 fn hello() -> Message {
     Message::Hello {
         versions: vec![VERSION],
+        contract_versions: vec![canaveral_capability::VERSION],
         binding: binding(),
     }
 }
@@ -76,6 +77,7 @@ fn stream(id: u64, manifest: Option<Manifest>) -> Message {
     Message::StreamOpen {
         id,
         source: Side::Agent,
+        kind: StreamKind::Transfer,
         manifest,
         terminal: None,
     }
@@ -157,6 +159,7 @@ fn handshake_and_keepalive() {
     assert_eq!(
         agent.incoming(&Message::Hello {
             versions: vec![VERSION + 1],
+            contract_versions: vec![canaveral_capability::VERSION],
             binding: binding()
         }),
         Err(Fault::Version)
@@ -165,6 +168,7 @@ fn handshake_and_keepalive() {
     assert_eq!(
         agent.incoming(&Message::Hello {
             versions: vec![VERSION; MAX_VERSIONS + 1],
+            contract_versions: vec![canaveral_capability::VERSION],
             binding: binding()
         }),
         Err(Fault::Version)
@@ -269,7 +273,7 @@ fn multiplex_credit_and_hostile_streams() {
     })
     .unwrap();
     node.incoming(&Message::StreamEnd { id: 2 }).unwrap();
-    node.consumed(2, 3).unwrap();
+    node.consumed(2, Side::Agent, 3).unwrap();
     node.incoming(&Message::StreamData {
         id: 1,
         offset: 0,
@@ -347,7 +351,7 @@ fn aborted_streams_keep_buffered_bytes_charged() {
         })
         .unwrap();
     }
-    node.consumed(1, 1).unwrap();
+    node.consumed(1, Side::Agent, 1).unwrap();
     node.outgoing(&stream(MAX_STREAMS as u64 + 1, None))
         .unwrap();
     assert_eq!(
@@ -389,50 +393,114 @@ async fn oversized_truncated_and_slow_peers() {
 }
 
 async fn frame_property(data: &[u8], fragment: usize) -> bool {
-    let message = Message::StreamData {
-        id: 1,
-        offset: 0,
-        data: Bytes::new(data.to_vec()).unwrap(),
-    };
-    let encoded = encode(&message).unwrap();
-    let (mut sender, mut receiver) = tokio::io::duplex(31);
+    let (mut sender, mut receiver) = tokio::io::duplex(8192);
     let (written, received) = tokio::join!(
         async {
-            for part in encoded.chunks(fragment) {
-                sender.write_all(part).await?;
+            let mut offset = 0;
+            for chunk in data.chunks(canaveral_capability::CHUNK_BYTES) {
+                let message = Message::StreamData {
+                    id: 1,
+                    offset,
+                    data: Bytes::new(chunk.to_vec()).unwrap(),
+                };
+                for part in encode(&message).unwrap().chunks(fragment) {
+                    sender.write_all(part).await?;
+                }
+                offset += chunk.len() as u64;
             }
             sender.shutdown().await
         },
-        receive(&mut receiver, OBSERVE)
+        async {
+            let mut offset = 0;
+            for chunk in data.chunks(canaveral_capability::CHUNK_BYTES) {
+                let expected = Message::StreamData {
+                    id: 1,
+                    offset,
+                    data: Bytes::new(chunk.to_vec()).unwrap(),
+                };
+                if receive(&mut receiver, OBSERVE).await != Ok(expected) {
+                    drop(receiver);
+                    return false;
+                }
+                offset += chunk.len() as u64;
+            }
+            receive(&mut receiver, OBSERVE).await == Err(Fault::Disconnected)
+        }
     );
-    written.is_ok() && received == Ok(message)
+    written.is_ok() && received
 }
 
-#[tokio::test]
-async fn seeded_fragmentation_properties() {
-    let seed = std::env::var("CANAVERAL_TEST_SEED")
+#[test]
+fn seeded_fragmentation_properties() {
+    use canaveral_capability::conformance::property::{seeds, shrink, Generator};
+    use std::hash::{BuildHasher, RandomState};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let configured = std::env::var("CANAVERAL_TEST_SEED")
         .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1729);
-    eprintln!("frame property seed {seed}");
-    let mut random = seed;
-    let mut next = || {
-        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-        random >> 32
-    };
-    for _ in 0..64 {
-        let length = next() as usize % 2048;
-        let mut fragment = next() as usize % 129 + 1;
-        let data: Vec<_> = (0..length).map(|_| next() as u8).collect();
-        if !frame_property(&data, fragment).await {
-            let mut prefix = data.len();
-            while prefix > 0 && !frame_property(&data[..prefix / 2], fragment).await {
-                prefix /= 2;
+        .and_then(|value| value.parse().ok());
+    for seed in seeds(configured, RandomState::new().hash_one("framing")) {
+        eprintln!("frame property seed {seed}");
+        let mut generator = Generator::new(seed);
+        let lengths = [
+            0,
+            1,
+            canaveral_capability::CHUNK_BYTES + 1,
+            MAX_STREAM_CREDIT as usize + 1,
+            MAX_CONNECTION_CREDIT as usize + 1,
+        ];
+        for index in 0..28 {
+            let length = lengths
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| generator.sample(MAX_STREAM_CREDIT as usize * 2));
+            let stride = 1 + generator.sample(4096);
+            let bytes = generator.bytes(length);
+            if !runtime.block_on(frame_property(&bytes, stride)) {
+                let (small, stride) = shrink(bytes, stride, |data, step| {
+                    !runtime.block_on(frame_property(data, step))
+                });
+                panic!(
+                    "frame property seed={seed}, failing length={}, fragment={stride}",
+                    small.len()
+                );
             }
-            while fragment > 1 && !frame_property(&data[..prefix], fragment / 2).await {
-                fragment /= 2;
-            }
-            panic!("frame property seed={seed}, failing prefix={prefix}, fragment={fragment}");
         }
     }
+}
+
+#[test]
+fn bidirectional_network_goldens() {
+    let golden: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/network-v1.json")).unwrap();
+    let mut node = active(Side::Node);
+    let mut agent = active(Side::Agent);
+    let mut data_directions = Vec::new();
+    for example in golden {
+        let sender: Side = serde_json::from_value(example["sender"].clone()).unwrap();
+        let message: Message = serde_json::from_value(example["message"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), example["message"]);
+        match sender {
+            Side::Node => {
+                node.outgoing(&message).unwrap();
+                agent.incoming(&message).unwrap();
+            }
+            Side::Agent => {
+                agent.outgoing(&message).unwrap();
+                node.incoming(&message).unwrap();
+            }
+            Side::Unknown => unreachable!(),
+        }
+        if let Message::StreamData { id, data, .. } = message {
+            data_directions.push(sender);
+            node.consumed(id, sender, data.as_slice().len() as u32)
+                .unwrap();
+            agent
+                .consumed(id, sender, data.as_slice().len() as u32)
+                .unwrap();
+        }
+    }
+    assert_eq!(data_directions, [Side::Node, Side::Agent]);
 }

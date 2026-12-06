@@ -128,13 +128,15 @@ fn path_and_page_bounds() {
         "a//b",
         "a/./b",
         "a/",
-        "C:/a",
-        "a\\b",
         "a/\0b",
         ".canaveral-tmp/x",
     ] {
         assert_eq!(path_parts(bad, true), Err(Error::InvalidPath), "{bad:?}");
     }
+    assert_eq!(path_parts_for("C:/a", true, true), Err(Error::InvalidPath));
+    assert_eq!(path_parts_for("a\\b", true, true), Err(Error::InvalidPath));
+    assert_eq!(path_parts_for("C:/a", true, false), Ok(vec!["C:", "a"]));
+    assert_eq!(path_parts_for("a\\b", true, false), Ok(vec!["a\\b"]));
     assert_eq!(path_parts("", true), Ok(Vec::new()));
     assert_eq!(path_parts("foo/bar", false), Ok(vec!["foo", "bar"]));
     assert_eq!(
@@ -150,20 +152,13 @@ fn path_and_page_bounds() {
         Err(Error::LimitExceeded)
     );
     assert!(serde_json::from_value::<Bytes>(json!("%%%")).is_err());
-    let page = Page::fit(vec!["one", "two"], false, 36, |entry| (*entry).into()).unwrap();
+    let page = Page::fit(vec!["one", "two"], false, 47, 2, |entry| (*entry).into()).unwrap();
     assert_eq!(page.entries, ["one"]);
     assert_eq!(page.cursor.as_deref(), Some("one"));
     assert_eq!(
-        Page::fit(vec!["one"], false, 5, |entry| (*entry).into()),
+        Page::fit(vec!["one"], false, 5, 0, |entry| (*entry).into()),
         Err(Error::LimitExceeded)
     );
-}
-
-fn next(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
 }
 
 fn transfer_property(data: &[u8], stride: usize) -> bool {
@@ -183,26 +178,35 @@ fn transfer_property(data: &[u8], stride: usize) -> bool {
 
 #[test]
 fn seeded_chunked_transfer_properties() {
-    let seed = std::env::var("CANAVERAL_TEST_SEED")
+    use canaveral_capability::conformance::property::{seeds, shrink, Generator};
+    use std::hash::{BuildHasher, RandomState};
+    let configured = std::env::var("CANAVERAL_TEST_SEED")
         .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1729);
-    eprintln!("transfer property seed {seed}");
-    let mut random = seed;
-    for _ in 0..96 {
-        let length = (next(&mut random) % (CHUNK_BYTES as u64 * 2)) as usize;
-        let stride = 1 + (next(&mut random) % CHUNK_BYTES as u64) as usize;
-        let bytes: Vec<_> = (0..length).map(|_| next(&mut random) as u8).collect();
-        if !transfer_property(&bytes, stride) {
-            let mut prefix = bytes.len();
-            while prefix > 0 && !transfer_property(&bytes[..prefix / 2], stride) {
-                prefix /= 2;
+        .and_then(|value| value.parse().ok());
+    for seed in seeds(configured, RandomState::new().hash_one("transfer")) {
+        eprintln!("transfer property seed {seed}");
+        let mut random = Generator::new(seed);
+        let lengths = [
+            CHUNK_BYTES - 1,
+            CHUNK_BYTES,
+            CHUNK_BYTES + 1,
+            (1024 * 1024) + 1,
+        ];
+        for index in 0..28 {
+            let length = lengths
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| random.sample(CHUNK_BYTES * 8));
+            let stride = 1 + random.sample(CHUNK_BYTES);
+            let bytes = random.bytes(length);
+            if !transfer_property(&bytes, stride) {
+                let (small, stride) =
+                    shrink(bytes, stride, |data, step| !transfer_property(data, step));
+                panic!(
+                    "transfer property seed={seed}, failing length={}, stride={stride}",
+                    small.len()
+                );
             }
-            let mut stride = stride;
-            while stride > 1 && !transfer_property(&bytes[..prefix], stride / 2) {
-                stride /= 2;
-            }
-            panic!("transfer property seed={seed}, failing prefix={prefix}, stride={stride}");
         }
     }
     let mut verifier = Verifier::new(Manifest::of(b"expected"), 8).unwrap();
@@ -222,4 +226,42 @@ fn seeded_chunked_transfer_properties() {
         .validate(0),
         Err(Error::InvalidRequest)
     );
+}
+
+#[test]
+fn result_and_transfer_goldens() {
+    let results: Value = serde_json::from_str(include_str!("fixtures/results-v1.json")).unwrap();
+    assert_eq!(results.as_object().unwrap().len(), RESULT_RECORDS.len());
+    for (name, validate) in RESULT_RECORDS {
+        let value = results
+            .get(name)
+            .unwrap_or_else(|| panic!("missing result fixture {name}"));
+        assert!(validate(value), "invalid result fixture {name}");
+        assert_eq!(
+            roundtrip_result_record(name, value).as_ref(),
+            Some(value),
+            "result fixture {name}"
+        );
+    }
+    let steps: Value = serde_json::from_str(include_str!("fixtures/transfers-v1.json")).unwrap();
+    fn verify<T: serde::de::DeserializeOwned + serde::Serialize>(samples: &Value, tags: &[&str]) {
+        let samples = samples.as_array().unwrap();
+        assert_eq!(samples.len(), tags.len());
+        for (sample, tag) in samples.iter().zip(tags) {
+            assert_eq!(sample["step"], *tag);
+            let parsed: T = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), *sample);
+        }
+    }
+    verify::<Upload>(&steps["upload"], Upload::STEPS);
+    verify::<Download>(&steps["download"], Download::STEPS);
+}
+
+#[test]
+fn shrinking_keeps_an_interior_failure() {
+    use canaveral_capability::conformance::property::shrink;
+    let (data, stride) = shrink(vec![1, 2, 91, 4, 5], 32, |data, step| {
+        data.contains(&91) && step >= 3
+    });
+    assert_eq!((data, stride), (vec![91], 3));
 }

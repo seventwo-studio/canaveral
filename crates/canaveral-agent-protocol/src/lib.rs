@@ -3,6 +3,8 @@
 //! Framing and a direction-aware state machine for the node–guest byte stream.
 
 mod codec;
+mod driver;
+pub use driver::*;
 mod session;
 pub use codec::*;
 pub use session::*;
@@ -54,11 +56,23 @@ impl Side {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    Transfer,
+    Terminal,
+    Display,
+    Network,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
     Hello {
         versions: Vec<u16>,
+        contract_versions: Vec<u16>,
         binding: Binding,
     },
     Ready {
@@ -80,6 +94,7 @@ pub enum Message {
     StreamOpen {
         id: u64,
         source: Side,
+        kind: StreamKind,
         manifest: Option<Manifest>,
         terminal: Option<TerminalRead>,
     },
@@ -125,6 +140,8 @@ pub enum Fault {
     Limit,
     Flow,
     Integrity,
+    PeerReply,
+    PeerDeadline(DeadlineKind),
 }
 
 pub type Result<T> = std::result::Result<T, Fault>;

@@ -8,3 +8,7 @@ processed, call `consumed` to release its charge against the connection.
 
 See the [protocol contract](../../docs/core/capabilities.md#node-to-guest) and
 the message examples under `tests/fixtures`.
+
+Node callers use `NodeDriver` to negotiate both versions, correlate and
+validate results, and enforce deadlines. Poll `next_with` with an outbound
+message future when the driver must service writes and reads concurrently.

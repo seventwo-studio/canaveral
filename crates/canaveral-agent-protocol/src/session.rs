@@ -1,5 +1,5 @@
-use crate::{Binding, Fault, Message, Result, Side, VERSION};
-use canaveral_capability::{Error, Reply, Verifier, CHUNK_BYTES};
+use crate::{Binding, Fault, Message, Result, Side, StreamKind, VERSION};
+use canaveral_capability::{Error, Reply, ReplyValidator, Verifier, CHUNK_BYTES};
 use std::collections::BTreeMap;
 
 pub const MAX_VERSIONS: usize = 8;
@@ -18,9 +18,8 @@ enum Phase {
     Failed,
 }
 
-struct Flow {
-    source: Side,
-    ready: bool,
+#[derive(Default)]
+struct Lane {
     ended: bool,
     credit: u32,
     buffered: u32,
@@ -28,15 +27,35 @@ struct Flow {
     check: Option<Verifier>,
 }
 
-/// One generation, one connection. Count received data as buffered until the
-/// consumer explicitly releases it. Nothing here queues payloads.
+struct Flow {
+    ready: bool,
+    lanes: [Option<Lane>; 2],
+}
+
+impl Flow {
+    fn drained(&self) -> bool {
+        self.lanes
+            .iter()
+            .flatten()
+            .all(|lane| lane.ended && lane.buffered == 0)
+    }
+}
+
+struct Pending {
+    cancelled: bool,
+    validate: ReplyValidator,
+}
+
+/// Direction and bounded accounting for one negotiated connection.
 pub struct Session {
     local: Side,
     binding: Binding,
     phase: Phase,
+    offered_contracts: Vec<u16>,
+    contract: Option<u16>,
     request_watermark: u64,
     stream_watermark: u64,
-    requests: BTreeMap<u64, bool>,
+    requests: BTreeMap<u64, Pending>,
     streams: BTreeMap<u64, Flow>,
     reserved: u32,
     pings: [Option<u64>; 2],
@@ -52,6 +71,8 @@ impl Session {
             local,
             binding,
             phase: Phase::Initial,
+            offered_contracts: Vec::new(),
+            contract: None,
             request_watermark: 0,
             stream_watermark: 0,
             requests: BTreeMap::new(),
@@ -65,6 +86,10 @@ impl Session {
         self.phase == Phase::Active
     }
 
+    pub fn contract_version(&self) -> Option<u16> {
+        self.contract
+    }
+
     pub fn outgoing(&mut self, message: &Message) -> Result<()> {
         self.apply(self.local, message)
     }
@@ -74,19 +99,22 @@ impl Session {
     }
 
     pub fn send_credit(&self, id: u64) -> u32 {
-        self.streams
-            .get(&id)
-            .filter(|flow| flow.source == self.local && flow.ready)
-            .map_or(0, |flow| flow.credit)
+        self.local
+            .index()
+            .ok()
+            .and_then(|index| {
+                self.streams.get(&id).filter(|flow| flow.ready)?.lanes[index].as_ref()
+            })
+            .map_or(0, |lane| lane.credit)
     }
 
-    /// The consumer has finished with data, or the producer has handed its
-    /// frame to the bounded writer. A consumer may now send a credit grant.
-    pub fn consumed(&mut self, id: u64, bytes: u32) -> Result<()> {
+    /// Release bytes already consumed or discarded, for the named producer.
+    pub fn consumed(&mut self, id: u64, source: Side, bytes: u32) -> Result<()> {
         let flow = self.streams.get_mut(&id).ok_or(Fault::Unexpected)?;
-        flow.buffered = flow.buffered.checked_sub(bytes).ok_or(Fault::Flow)?;
+        let lane = flow.lanes[source.index()?].as_mut().ok_or(Fault::Flow)?;
+        lane.buffered = lane.buffered.checked_sub(bytes).ok_or(Fault::Flow)?;
         self.reserved -= bytes;
-        if flow.ended && flow.buffered == 0 {
+        if flow.drained() {
             self.streams.remove(&id);
         }
         Ok(())
@@ -102,13 +130,26 @@ impl Session {
 
     fn apply_message(&mut self, from: Side, message: &Message) -> Result<()> {
         match (from, message) {
-            (Side::Node, Message::Hello { versions, binding }) if self.phase == Phase::Initial => {
+            (
+                Side::Node,
+                Message::Hello {
+                    versions,
+                    contract_versions,
+                    binding,
+                },
+            ) if self.phase == Phase::Initial => {
                 if binding != &self.binding {
                     return Err(Fault::Binding);
                 }
-                if versions.len() > MAX_VERSIONS || !versions.contains(&VERSION) {
+                if versions.len() > MAX_VERSIONS
+                    || !versions.contains(&VERSION)
+                    || contract_versions.is_empty()
+                    || contract_versions.len() > MAX_VERSIONS
+                    || contract_versions.contains(&0)
+                {
                     return Err(Fault::Version);
                 }
+                self.offered_contracts.clone_from(contract_versions);
                 self.phase = Phase::Offered;
                 return Ok(());
             }
@@ -123,12 +164,13 @@ impl Session {
                 if binding != &self.binding {
                     return Err(Fault::Binding);
                 }
-                if *version != VERSION || advertisement.version != canaveral_capability::VERSION {
+                if *version != VERSION || !self.offered_contracts.contains(&advertisement.version) {
                     return Err(Fault::Version);
                 }
                 if advertisement.operations.len() > canaveral_capability::Operation::ALL.len() {
                     return Err(Fault::Limit);
                 }
+                self.contract = Some(advertisement.version);
                 self.phase = Phase::Active;
                 return Ok(());
             }
@@ -137,26 +179,36 @@ impl Session {
         }
 
         match (from, message) {
-            (Side::Node, Message::Request { id, .. }) if *id > self.request_watermark => {
+            (Side::Node, Message::Request { id, request }) if *id > self.request_watermark => {
+                if Some(request.version) != self.contract {
+                    return Err(Fault::Version);
+                }
                 if self.requests.len() == MAX_PENDING {
                     return Err(Fault::Limit);
                 }
-                self.requests.insert(*id, false);
+                self.requests.insert(
+                    *id,
+                    Pending {
+                        cancelled: false,
+                        validate: request.success_validator(),
+                    },
+                );
                 self.request_watermark = *id;
             }
             (Side::Agent, Message::Reply { id, reply }) => {
-                if matches!(reply, Reply::Unknown) || self.requests.remove(id).is_none() {
-                    return Err(Fault::Unexpected);
+                let pending = self.requests.remove(id).ok_or(Fault::Unexpected)?;
+                match reply {
+                    Reply::Ok(value) if !(pending.validate)(value) => return Err(Fault::PeerReply),
+                    Reply::Unknown | Reply::Error(Error::Unknown) => return Err(Fault::PeerReply),
+                    _ => {}
                 }
             }
             (Side::Node, Message::Cancel { id }) if *id != 0 && *id <= self.request_watermark => {
-                // A reply may cross a cancellation on the wire. Retired IDs
-                // have no effect and are never reused.
-                if let Some(cancelled) = self.requests.get_mut(id) {
-                    if *cancelled {
+                if let Some(pending) = self.requests.get_mut(id) {
+                    if pending.cancelled {
                         return Err(Fault::Unexpected);
                     }
-                    *cancelled = true;
+                    pending.cancelled = true;
                 }
             }
             (
@@ -164,6 +216,7 @@ impl Session {
                 Message::StreamOpen {
                     id,
                     source,
+                    kind,
                     manifest,
                     terminal,
                 },
@@ -171,9 +224,15 @@ impl Session {
                 if self.streams.len() == MAX_STREAMS {
                     return Err(Fault::Limit);
                 }
-                source.index()?;
-                if terminal.is_some() && (*source != Side::Agent || manifest.is_some()) {
-                    return Err(Fault::Unexpected);
+                let index = source.index()?;
+                match kind {
+                    StreamKind::Terminal
+                        if *source == Side::Agent && terminal.is_some() && manifest.is_none() => {}
+                    StreamKind::Network if terminal.is_none() && manifest.is_none() => {}
+                    StreamKind::Display
+                        if *source == Side::Agent && terminal.is_none() && manifest.is_some() => {}
+                    StreamKind::Transfer if terminal.is_none() => {}
+                    _ => return Err(Fault::Unexpected),
                 }
                 let check = manifest
                     .clone()
@@ -182,16 +241,20 @@ impl Session {
                             .map_err(|_| Fault::Integrity)
                     })
                     .transpose()?;
+                let mut lanes = [None, None];
+                lanes[index] = Some(Lane {
+                    offset: terminal.as_ref().map_or(0, |request| request.cursor),
+                    check,
+                    ..Lane::default()
+                });
+                if *kind == StreamKind::Network {
+                    lanes[1 - index] = Some(Lane::default());
+                }
                 self.streams.insert(
                     *id,
                     Flow {
-                        source: *source,
                         ready: false,
-                        ended: false,
-                        credit: 0,
-                        buffered: 0,
-                        offset: terminal.as_ref().map_or(0, |terminal| terminal.cursor),
-                        check,
+                        lanes,
                     },
                 );
                 self.stream_watermark = *id;
@@ -207,18 +270,22 @@ impl Session {
                 if *bytes == 0 || *bytes > MAX_STREAM_CREDIT {
                     return Err(Fault::Flow);
                 }
+                let index = from.peer().index()?;
+                // Credit can cross the producer's half-close.
                 if from != self.local
                     && *id > 0
                     && *id <= self.stream_watermark
-                    && self.streams.get(id).is_none_or(|flow| flow.ended)
+                    && self.streams.get(id).is_none_or(|flow| {
+                        flow.lanes[index].as_ref().is_some_and(|lane| lane.ended)
+                    })
                 {
                     return Ok(());
                 }
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
+                let lane = flow.lanes[index].as_mut().ok_or(Fault::Flow)?;
                 if !flow.ready
-                    || flow.source == from
-                    || flow.ended
-                    || flow.credit + flow.buffered + bytes > MAX_STREAM_CREDIT
+                    || lane.ended
+                    || lane.credit + lane.buffered + bytes > MAX_STREAM_CREDIT
                 {
                     return Err(Fault::Flow);
                 }
@@ -226,57 +293,58 @@ impl Session {
                     return Err(Fault::Limit);
                 }
                 self.reserved += bytes;
-                flow.credit += bytes;
+                lane.credit += bytes;
             }
             (_, Message::StreamData { id, offset, data }) => {
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
+                let lane = flow.lanes[from.index()?].as_mut().ok_or(Fault::Flow)?;
                 let bytes = data.as_slice().len();
                 if !flow.ready
-                    || flow.ended
-                    || flow.source != from
-                    || *offset != flow.offset
+                    || lane.ended
+                    || *offset != lane.offset
                     || bytes == 0
                     || bytes > CHUNK_BYTES
-                    || bytes as u32 > flow.credit
+                    || bytes as u32 > lane.credit
                 {
                     return Err(Fault::Flow);
                 }
-                if let Some(check) = &mut flow.check {
+                if let Some(check) = &mut lane.check {
                     check.chunk(*offset, data).map_err(|_| Fault::Integrity)?;
                 }
-                flow.offset = offset.checked_add(bytes as u64).ok_or(Fault::Flow)?;
-                flow.credit -= bytes as u32;
-                flow.buffered += bytes as u32;
+                lane.offset = offset.checked_add(bytes as u64).ok_or(Fault::Flow)?;
+                lane.credit -= bytes as u32;
+                lane.buffered += bytes as u32;
             }
             (_, Message::StreamEnd { id }) => {
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
-                if !flow.ready || flow.ended || flow.source != from {
+                let lane = flow.lanes[from.index()?].as_mut().ok_or(Fault::Flow)?;
+                if !flow.ready || lane.ended {
                     return Err(Fault::Flow);
                 }
-                if let Some(check) = &flow.check {
+                if let Some(check) = &lane.check {
                     check.finish().map_err(|_| Fault::Integrity)?;
                 }
-                self.reserved -= flow.credit;
-                flow.credit = 0;
-                flow.ended = true;
-                if flow.buffered == 0 {
+                self.reserved -= lane.credit;
+                lane.credit = 0;
+                lane.ended = true;
+                if flow.drained() {
                     self.streams.remove(id);
                 }
             }
             (_, Message::StreamAbort { id, error }) => {
                 if *error == Error::Unknown {
-                    return Err(Fault::Unexpected);
+                    return Err(Fault::PeerReply);
                 }
                 let flow = self.streams.get_mut(id).ok_or(Fault::Unexpected)?;
-                if flow.ended {
+                if flow.lanes.iter().flatten().all(|lane| lane.ended) {
                     return Err(Fault::Unexpected);
                 }
-                // In-flight credit can be released, but bytes already handed
-                // to the caller remain charged until the caller discards them.
-                self.reserved -= flow.credit;
-                flow.credit = 0;
-                flow.ended = true;
-                if flow.buffered == 0 {
+                for lane in flow.lanes.iter_mut().flatten() {
+                    self.reserved -= lane.credit;
+                    lane.credit = 0;
+                    lane.ended = true;
+                }
+                if flow.drained() {
                     self.streams.remove(id);
                 }
             }

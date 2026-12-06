@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-const TICK: Duration = Duration::from_millis(20);
+pub const TICK: Duration = Duration::from_millis(20);
 
 pub trait ServedTarget: Target {
     fn accepts(&self, binding: &Binding) -> bool;
@@ -30,25 +30,69 @@ pub trait ServedTarget: Target {
 pub async fn serve(
     target: &mut impl ServedTarget,
     binding: Binding,
+    reader: impl AsyncRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+) -> protocol::Result<()> {
+    serve_with_tick(target, Some(binding), reader, writer, TICK).await
+}
+
+/// With a private broker, the transport's authenticated node provides the
+/// connection UUID. The target still checks its own target and incarnation.
+pub async fn serve_with_tick(
+    target: &mut impl ServedTarget,
+    expected: Option<Binding>,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    interval: Duration,
 ) -> protocol::Result<()> {
-    if !target.accepts(&binding) {
+    if interval.is_zero() {
+        return Err(Fault::Limit);
+    }
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let hello = {
+        let receive = protocol::receive(&mut reader, IO_TIMEOUT);
+        tokio::pin!(receive);
+        loop {
+            tokio::select! {
+                result = &mut receive => break result?,
+                _ = tick.tick() => target.tick().map_err(|_| Fault::Io)?,
+            }
+        }
+    };
+    let Message::Hello {
+        binding,
+        contract_versions,
+        ..
+    } = &hello
+    else {
+        return Err(Fault::Unexpected);
+    };
+    if expected
+        .as_ref()
+        .is_some_and(|expected| expected != binding)
+        || !target.accepts(binding)
+    {
         return Err(Fault::Binding);
     }
     let mut session = Session::new(Side::Agent, binding.clone())?;
-    session.incoming(&protocol::receive(&mut reader, IO_TIMEOUT).await?)?;
+    session.incoming(&hello)?;
+    // This adapter implements one contract version today. The channel selects
+    // it only when the node also offered it.
+    if !contract_versions.contains(&target.advertisement().version) {
+        return Err(Fault::Version);
+    }
     emit(
         &mut session,
         &mut writer,
         Message::Ready {
             version: protocol::VERSION,
-            binding,
+            binding: binding.clone(),
             advertisement: target.advertisement().clone(),
         },
     )
     .await?;
-    let result = active(target, &mut session, &mut reader, &mut writer).await;
+    let result = active(target, &mut session, &mut reader, &mut writer, tick).await;
     target.disconnected();
     result
 }
@@ -73,9 +117,8 @@ async fn active(
     session: &mut Session,
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
+    mut tick: tokio::time::Interval,
 ) -> protocol::Result<()> {
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending = BTreeMap::<u64, Option<Request>>::new();
     let mut terminals = BTreeMap::<u64, TerminalRead>::new();
 
@@ -176,7 +219,7 @@ async fn pump(
                         },
                     )
                     .await?;
-                    session.consumed(id, bytes)?;
+                    session.consumed(id, Side::Agent, bytes)?;
                     terminal.cursor += u64::from(bytes);
                 }
                 if output.eof {

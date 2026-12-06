@@ -10,15 +10,14 @@ canaveral-capability = { path = "../canaveral-capability" }
 canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time", "sync"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time", "sync", "net"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process", "pty", "termios"] }
+rustix = { version = "1", features = ["fs", "process", "pty", "termios", "net"] }
 sha2 = "0.10"
-tempfile = "3"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["process"] }
+tokio = { version = "1", features = ["process", "test-util"] }
 tempfile = "3"

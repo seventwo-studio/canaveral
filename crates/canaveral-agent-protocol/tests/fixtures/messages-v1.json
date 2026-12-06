@@ -8,7 +8,10 @@
       "target": "00000000-0000-0000-0000-000000000001",
       "generation": 7,
       "session": "00000000-0000-0000-0000-000000000002"
-    }
+    },
+    "contract_versions": [
+      1
+    ]
   },
   {
     "type": "ready",
@@ -37,7 +40,12 @@
         "terminal_replay_bytes": 131072,
         "timeout_ms": 300000,
         "reconnect_ms": 30000,
-        "receipts": 128
+        "receipts": 128,
+        "idle_ms": 300000,
+        "absolute_ms": 3600000,
+        "env_entries": 64,
+        "env_bytes": 8192,
+        "stdin_bytes": 32768
       }
     }
   },
@@ -71,7 +79,8 @@
     "id": 1,
     "source": "agent",
     "manifest": null,
-    "terminal": null
+    "terminal": null,
+    "kind": "transfer"
   },
   {
     "type": "stream_ready",

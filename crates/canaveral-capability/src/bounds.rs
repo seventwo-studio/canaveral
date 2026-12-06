@@ -21,6 +21,11 @@ pub struct Limits {
     pub process_output_bytes: u32,
     pub terminal_replay_bytes: u32,
     pub timeout_ms: u32,
+    pub idle_ms: u32,
+    pub absolute_ms: u32,
+    pub env_entries: u32,
+    pub env_bytes: u32,
+    pub stdin_bytes: u32,
     pub reconnect_ms: u32,
     pub receipts: u32,
 }
@@ -40,6 +45,11 @@ impl Default for Limits {
             process_output_bytes: 128 * 1024,
             terminal_replay_bytes: 128 * 1024,
             timeout_ms: 300_000,
+            idle_ms: 300_000,
+            absolute_ms: 3_600_000,
+            env_entries: 64,
+            env_bytes: 8 * 1024,
+            stdin_bytes: CHUNK_BYTES as u32,
             reconnect_ms: 30_000,
             receipts: 128,
         }
@@ -51,6 +61,7 @@ impl Default for Limits {
 pub struct Page<T> {
     pub entries: Vec<T>,
     pub cursor: Option<String>,
+    pub skipped: u32,
 }
 
 impl<T: Serialize> Page<T> {
@@ -59,6 +70,7 @@ impl<T: Serialize> Page<T> {
         mut entries: Vec<T>,
         mut more: bool,
         bytes: usize,
+        skipped: u32,
         cursor: impl Fn(&T) -> String,
     ) -> Result<Self> {
         loop {
@@ -70,6 +82,7 @@ impl<T: Serialize> Page<T> {
             let page = Self {
                 entries,
                 cursor: next,
+                skipped,
             };
             if serde_json::to_vec(&page).map_err(|_| Error::Io)?.len() <= bytes {
                 return Ok(page);
@@ -84,10 +97,15 @@ impl<T: Serialize> Page<T> {
 /// A portable relative path. The empty path denotes the root for directory calls.
 /// Adapters must resolve each segment using pinned directory handles.
 pub fn path_parts(path: &str, allow_root: bool) -> Result<Vec<&str>> {
+    path_parts_for(path, allow_root, cfg!(windows))
+}
+
+pub fn path_parts_for(path: &str, allow_root: bool, windows: bool) -> Result<Vec<&str>> {
     if path.is_empty() && allow_root {
         return Ok(Vec::new());
     }
-    if path.len() > MAX_PATH_BYTES || path.contains(['\0', '\\', ':']) {
+    if path.len() > MAX_PATH_BYTES || path.contains('\0') || (windows && path.contains(['\\', ':']))
+    {
         return Err(Error::InvalidPath);
     }
     let parts: Vec<_> = path.split('/').collect();
@@ -200,6 +218,10 @@ impl Verifier {
             offset: 0,
             digest: Sha256::new(),
         })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
     }
 
     pub fn offset(&self) -> u64 {

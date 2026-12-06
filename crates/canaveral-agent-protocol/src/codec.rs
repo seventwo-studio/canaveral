@@ -56,28 +56,57 @@ pub async fn send(
 }
 
 pub async fn receive(reader: &mut (impl AsyncRead + Unpin), budget: Duration) -> Result<Message> {
-    timeout(budget, async {
-        let mut length = [0; 4];
-        read_exact(reader, &mut length).await?;
-        let length = u32::from_be_bytes(length) as usize;
-        if !(1..=MAX_FRAME_BYTES).contains(&length) {
-            return Err(Fault::FrameSize);
-        }
-        let mut data = vec![0; length];
-        read_exact(reader, &mut data).await?;
-        serde_json::from_slice(&data).map_err(|_| Fault::InvalidJson)
-    })
-    .await
-    .map_err(|_| Fault::Deadline)?
+    FrameReader::default().receive(reader, budget).await
 }
 
-async fn read_exact(reader: &mut (impl AsyncRead + Unpin), data: &mut [u8]) -> Result<()> {
-    reader.read_exact(data).await.map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            Fault::Disconnected
-        } else {
-            Fault::Io
+/// Holds partial reads across scheduling decisions in the node driver.
+#[derive(Default)]
+pub(crate) struct FrameReader {
+    length: [u8; 4],
+    header_read: usize,
+    data: Vec<u8>,
+    body_read: usize,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl FrameReader {
+    pub(crate) async fn receive(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        budget: Duration,
+    ) -> Result<Message> {
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + budget);
+        tokio::time::timeout_at(deadline, self.read(reader))
+            .await
+            .map_err(|_| Fault::Deadline)?
+    }
+
+    async fn read(&mut self, reader: &mut (impl AsyncRead + Unpin)) -> Result<Message> {
+        while self.header_read < self.length.len() {
+            self.header_read += read_progress(reader, &mut self.length[self.header_read..]).await?;
         }
-    })?;
-    Ok(())
+        if self.data.is_empty() {
+            let bytes = u32::from_be_bytes(self.length) as usize;
+            if !(1..=MAX_FRAME_BYTES).contains(&bytes) {
+                return Err(Fault::FrameSize);
+            }
+            self.data.resize(bytes, 0);
+        }
+        while self.body_read < self.data.len() {
+            self.body_read += read_progress(reader, &mut self.data[self.body_read..]).await?;
+        }
+        let message = serde_json::from_slice(&self.data).map_err(|_| Fault::InvalidJson)?;
+        *self = Self::default();
+        Ok(message)
+    }
+}
+
+async fn read_progress(reader: &mut (impl AsyncRead + Unpin), buffer: &mut [u8]) -> Result<usize> {
+    match reader.read(buffer).await {
+        Ok(0) => Err(Fault::Disconnected),
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(Fault::Io),
+    }
 }

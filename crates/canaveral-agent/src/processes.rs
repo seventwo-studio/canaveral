@@ -1,4 +1,7 @@
-use crate::files::{io_error, os_error};
+use crate::{
+    files::{io_error, os_error},
+    lifetime::Lifetime,
+};
 use canaveral_capability::*;
 use rustix::fd::AsFd;
 use rustix::fs::{self, Mode, OFlags};
@@ -10,7 +13,8 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const MAX_ARGUMENTS: usize = 128;
 const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
@@ -54,6 +58,7 @@ struct Running {
     deadline: Instant,
     state: ProcessState,
     code: Option<i32>,
+    failure: Option<Error>,
 }
 
 impl Running {
@@ -63,6 +68,20 @@ impl Running {
             || spec.args.len() > MAX_ARGUMENTS
             || spec.program.len() + spec.args.iter().map(String::len).sum::<usize>()
                 > MAX_ARGUMENT_BYTES
+            || spec.env.len() > limits.env_entries as usize
+            || spec
+                .env
+                .iter()
+                .map(|(key, value)| key.len() + value.len())
+                .sum::<usize>()
+                > limits.env_bytes as usize
+            || spec
+                .env
+                .keys()
+                .any(|key| key.is_empty() || key.contains(['=', '\0']))
+            || spec.env.values().any(|value| value.contains('\0'))
+            || spec.stdin.as_slice().len() > limits.stdin_bytes as usize
+            || (slave.is_some() && !spec.stdin.as_slice().is_empty())
             || spec.timeout_ms == 0
             || spec.timeout_ms > limits.timeout_ms
         {
@@ -75,15 +94,22 @@ impl Running {
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
         let terminal = slave.is_some();
+        if terminal {
+            command.env("TERM", "xterm-256color");
+        }
+        command.envs(spec.env);
         if let Some(slave) = slave {
             command
-                .env("TERM", "xterm-256color")
                 .stdin(slave.try_clone().map_err(io_error)?)
                 .stdout(slave.try_clone().map_err(io_error)?)
                 .stderr(slave);
         } else {
             command
-                .stdin(Stdio::null())
+                .stdin(if spec.stdin.as_slice().is_empty() {
+                    Stdio::null()
+                } else {
+                    Stdio::piped()
+                })
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .process_group(0);
@@ -110,16 +136,39 @@ impl Running {
             deadline: Instant::now() + Duration::from_millis(spec.timeout_ms.into()),
             state: ProcessState::Running,
             code: None,
+            failure: None,
         })
     }
 
     fn finish(&mut self, state: ProcessState, terminal: Option<&File>) -> Result<()> {
+        self.finish_with(|process| process.stop(state, terminal))
+    }
+
+    fn finish_with(&mut self, stop: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         if self.state != ProcessState::Running {
-            return Ok(());
+            return self.failure.map_or(Ok(()), Err);
         }
+        let result = stop(self);
+        if let Err(error) = result {
+            self.fail(error);
+        }
+        result
+    }
+
+    fn fail(&mut self, error: Error) {
+        self.state = ProcessState::Failed;
+        self.failure = Some(error);
+        let _ = self.child.kill();
+    }
+
+    fn stop(&mut self, state: ProcessState, terminal: Option<&File>) -> Result<()> {
         let pid = Pid::from_child(&self.child);
         // Keep the leader waitable until after signalling its group, so the
         // kernel cannot recycle the process ID in between.
+        #[cfg(target_os = "linux")]
+        if terminal.is_some() {
+            kill_terminal_session(pid)?;
+        }
         if let Some(foreground) = terminal.and_then(|pty| termios::tcgetpgrp(pty).ok()) {
             if foreground != pid {
                 signal_group(foreground)?;
@@ -137,6 +186,9 @@ impl Running {
 
     fn tick(&mut self, now: Instant, terminal: Option<&File>) -> Result<()> {
         if self.state != ProcessState::Running {
+            if self.state == ProcessState::Failed {
+                let _ = self.child.try_wait();
+            }
             return Ok(());
         }
         if now >= self.deadline {
@@ -155,6 +207,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.finish(ProcessState::Cancelled, None);
+        let _ = self.child.try_wait();
     }
 }
 
@@ -253,10 +306,30 @@ struct Job {
     output: Buffer,
     errors: Buffer,
     expires: Instant,
+    input: Vec<u8>,
+    input_offset: usize,
 }
 
 impl Job {
     fn fill(&mut self, limits: &Limits) -> Result<()> {
+        if let Some(pipe) = &mut self.process.child.stdin {
+            match pipe.write(&self.input[self.input_offset..]) {
+                Ok(bytes) => self.input_offset += bytes,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    self.input_offset = self.input.len()
+                }
+                Err(error) => return Err(io_error(error)),
+            }
+            if self.input_offset == self.input.len() {
+                self.process.child.stdin.take();
+                self.input = Vec::new();
+            }
+        }
         let cap = limits.process_output_bytes as usize;
         if let Some(pipe) = &mut self.process.child.stdout {
             self.output.fill(pipe, cap, false)?;
@@ -281,6 +354,8 @@ struct Terminal {
     master: File,
     replay: Buffer,
     detach_deadline: Option<Instant>,
+    lifetime: Lifetime,
+    attached_once: bool,
 }
 
 impl Drop for Terminal {
@@ -300,27 +375,42 @@ pub(crate) struct Processes {
 impl Processes {
     pub fn tick(&mut self, now: Instant, limits: &Limits) -> Result<()> {
         for job in self.commands.values_mut() {
-            job.process.tick(now, None)?;
-            job.fill(limits)?;
+            if let Err(error) = job.process.tick(now, None).and_then(|()| job.fill(limits)) {
+                if job.process.failure.is_none() {
+                    job.process.fail(error);
+                }
+            }
         }
         self.commands
             .retain(|_, job| job.process.state == ProcessState::Running || now < job.expires);
         self.terminals.retain(|_, terminal| {
             terminal.detach_deadline.is_none_or(|expires| now < expires)
-                && now < terminal.process.deadline
+                && terminal.lifetime.live(now)
         });
         for terminal in self.terminals.values_mut() {
-            terminal.process.tick(now, Some(&terminal.master))?;
-            terminal.replay.fill(
-                &mut terminal.master,
-                limits.terminal_replay_bytes as usize,
-                true,
-            )?;
+            if let Err(error) = terminal
+                .process
+                .tick(now, Some(&terminal.master))
+                .and_then(|()| {
+                    terminal.replay.fill(
+                        &mut terminal.master,
+                        limits.terminal_replay_bytes as usize,
+                        true,
+                    )
+                })
+            {
+                if terminal.process.failure.is_none() {
+                    terminal.process.fail(error);
+                }
+            }
         }
         Ok(())
     }
 
     pub fn detach(&mut self, limits: &Limits) {
+        for job in self.commands.values_mut() {
+            let _ = job.process.finish(ProcessState::Cancelled, None);
+        }
         let deadline = Instant::now() + Duration::from_millis(limits.reconnect_ms.into());
         for terminal in self.terminals.values_mut() {
             terminal.detach_deadline.get_or_insert(deadline);
@@ -342,7 +432,11 @@ impl Processes {
                 return Err(Error::LimitExceeded);
             }
         }
+        let input = spec.stdin.as_slice().to_vec();
         let process = Running::spawn(spec, dir, limits, None)?;
+        if let Some(pipe) = &process.child.stdin {
+            nonblocking(pipe)?;
+        }
         nonblocking(process.child.stdout.as_ref().ok_or(Error::Io)?)?;
         nonblocking(process.child.stderr.as_ref().ok_or(Error::Io)?)?;
         let expires = Instant::now()
@@ -356,6 +450,8 @@ impl Processes {
                 output: Buffer::default(),
                 errors: Buffer::default(),
                 expires,
+                input,
+                input_offset: 0,
             },
         );
         Ok(CommandId { command: id })
@@ -374,6 +470,7 @@ impl Processes {
         Ok(CommandStatus {
             state: job.process.state,
             code: job.process.code,
+            failure: job.process.failure,
             stdout,
             stderr,
         })
@@ -399,7 +496,10 @@ impl Processes {
             return Err(Error::LimitExceeded);
         }
         let (master, slave) = pty(window(args.rows, args.cols)?)?;
-        let process = Running::spawn(args.process, dir, limits, Some(slave))?;
+        let idle_ms = args.process.timeout_ms.min(limits.idle_ms);
+        let mut process = Running::spawn(args.process, dir, limits, Some(slave))?;
+        process.deadline = Instant::now() + Duration::from_millis(limits.absolute_ms.into());
+        let lifetime = Lifetime::new(idle_ms, limits.absolute_ms);
         let detach_deadline =
             Some(Instant::now() + Duration::from_millis(limits.reconnect_ms.into()));
         self.terminals.insert(
@@ -409,6 +509,8 @@ impl Processes {
                 master,
                 replay: Buffer::default(),
                 detach_deadline,
+                lifetime,
+                attached_once: false,
             },
         );
         Ok(TerminalId { session: id })
@@ -424,10 +526,17 @@ impl Processes {
             .terminals
             .get_mut(&args.session)
             .ok_or(Error::NotFound)?;
-        if reconnect && terminal.detach_deadline.is_none() {
+        if reconnect && (!terminal.attached_once || terminal.detach_deadline.is_none()) {
             return Err(Error::Conflict);
         }
+        if let Some(error) = terminal.process.failure {
+            return Err(error);
+        }
         let output = terminal.replay.output(args.cursor, cap)?;
+        if !terminal.attached_once || reconnect || !output.data.as_slice().is_empty() {
+            terminal.lifetime.touch();
+        }
+        terminal.attached_once = true;
         terminal.detach_deadline = None;
         Ok(TerminalOutput {
             earliest: terminal.replay.start,
@@ -441,6 +550,7 @@ impl Processes {
             .get_mut(&args.session)
             .ok_or(Error::NotFound)?;
         termios::tcsetwinsize(&terminal.master, window(args.rows, args.cols)?).map_err(os_error)?;
+        terminal.lifetime.touch();
         Ok(Empty {})
     }
 
@@ -457,6 +567,9 @@ impl Processes {
             return Err(Error::Conflict);
         }
         let count = terminal.master.write(data).map_err(io_error)?;
+        if count > 0 {
+            terminal.lifetime.touch();
+        }
         Ok(Written {
             bytes: count as u32,
         })
@@ -502,4 +615,79 @@ fn only_exited_leader(pid: Pid) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn only_exited_leader(_pid: Pid) -> bool {
     false
+}
+
+// A terminal may create multiple process groups in its session. Linux pidfds
+// let us signal a checked session member without signalling a recycled PID.
+#[cfg(target_os = "linux")]
+fn kill_terminal_session(leader: Pid) -> Result<()> {
+    for entry in std::fs::read_dir("/proc").map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            .and_then(Pid::from_raw)
+        else {
+            continue;
+        };
+        if pid == leader || process::getsid(Some(pid)).ok() != Some(leader) {
+            continue;
+        }
+        let fd = match process::pidfd_open(pid, process::PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => continue,
+            Err(error) => return Err(os_error(error)),
+        };
+        if process::getsid(Some(pid)).ok() == Some(leader) {
+            match process::pidfd_send_signal(fd, Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => return Err(os_error(error)),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_failure_is_recorded_and_later_commands_still_work() {
+        let limits = Limits::default();
+        let directory = File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut processes = Processes::default();
+        let spec = Process {
+            program: "/bin/cat".to_owned(),
+            args: vec!["/dev/zero".to_owned()],
+            cwd: String::new(),
+            env: BTreeMap::new(),
+            stdin: Bytes::default(),
+            timeout_ms: 10_000,
+        };
+        processes
+            .run(spec.clone(), directory.try_clone().unwrap(), &limits, 1)
+            .unwrap();
+        let job = &mut processes.commands.get_mut(&1).unwrap().process;
+        assert_eq!(
+            job.finish_with(|_| Err(Error::PermissionDenied)),
+            Err(Error::PermissionDenied)
+        );
+        processes.tick(Instant::now(), &limits).unwrap();
+        let result = processes
+            .inspect(
+                Inspect {
+                    command: 1,
+                    stdout: 0,
+                    stderr: 0,
+                },
+                &limits,
+            )
+            .unwrap();
+        assert_eq!(result.state, ProcessState::Failed);
+        assert_eq!(result.failure, Some(Error::PermissionDenied));
+        processes.run(spec, directory, &limits, 2).unwrap();
+        processes.cancel(CommandId { command: 2 }).unwrap();
+    }
 }

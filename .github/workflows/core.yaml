@@ -87,6 +87,8 @@ jobs:
       - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
       - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'
   capability-windows:
     name: Capability contracts (Windows)
     runs-on: windows-2025
@@ -104,3 +106,5 @@ jobs:
       - run: cargo fmt -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --check
       - run: cargo clippy -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --all-targets --locked -- -D warnings
       - run: cargo test -p canaveral-capability -p canaveral-agent-protocol -p canaveral-agent --locked
+        env:
+          RUST_TEST_NOCAPTURE: '1'

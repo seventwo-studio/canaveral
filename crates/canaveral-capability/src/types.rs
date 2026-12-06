@@ -2,6 +2,7 @@
 
 use crate::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 macro_rules! records {
     ($($(#[$attr:meta])* $name:ident { $($field:ident: $type:ty),* $(,)? })+) => {
@@ -20,8 +21,9 @@ records! {
     List { path: String, cursor: Option<String>, limit: u32 }
     FileInfo { name: String, kind: FileKind, bytes: u64 }
     Read { path: String, offset: u64, limit: u32 }
-    Write { path: String, data: Bytes, replace: bool }
-    UploadBegin { path: String, manifest: crate::Manifest, replace: bool }
+    Mkdir { path: String, mode: u16 }
+    Write { path: String, data: Bytes, replace: bool, mode: u16 }
+    UploadBegin { path: String, manifest: crate::Manifest, replace: bool, mode: u16 }
     UploadChunk { transfer: u64, offset: u64, data: Bytes }
     TransferId { transfer: u64 }
     TransferPosition { transfer: u64, offset: u64 }
@@ -29,10 +31,10 @@ records! {
     DownloadRead { transfer: u64, offset: u64, limit: u32 }
     DownloadReady { transfer: u64, manifest: crate::Manifest }
     ByteRange { offset: u64, data: Bytes, eof: bool }
-    Process { program: String, args: Vec<String>, timeout_ms: u32 }
+    Process { program: String, args: Vec<String>, env: BTreeMap<String, String>, cwd: String, stdin: Bytes, timeout_ms: u32 }
     CommandId { command: u64 }
     Inspect { command: u64, stdout: u64, stderr: u64 }
-    CommandStatus { state: ProcessState, code: Option<i32>, stdout: ByteRange, stderr: ByteRange }
+    CommandStatus { state: ProcessState, code: Option<i32>, failure: Option<crate::Error>, stdout: ByteRange, stderr: ByteRange }
     TerminalOpen { process: Process, rows: u16, cols: u16 }
     TerminalId { session: u64 }
     TerminalRead { session: u64, cursor: u64 }
@@ -43,7 +45,7 @@ records! {
     DisplayOpen { max_width: u32, max_height: u32 }
     ViewId { view: u64 }
     DisplayFrames { view: u64, cursor: u64 }
-    DisplayFrame { sequence: u64, width: u32, height: u32, mime: String, data: Bytes }
+    DisplayFrame { sequence: u64, width: u32, height: u32, mime: String, stream: StreamId, manifest: crate::Manifest }
     Pointer { x: i32, y: i32, buttons: u32 }
     Keys { codes: Vec<String>, pressed: bool }
     Text { text: String }
@@ -67,6 +69,7 @@ records! {
 pub enum FileKind {
     File,
     Directory,
+    Other,
     #[serde(other)]
     Unknown,
 }
@@ -78,28 +81,41 @@ pub enum ProcessState {
     Exited,
     Cancelled,
     TimedOut,
+    Failed,
     #[serde(other)]
     Unknown,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Upload {
-    Begin(UploadBegin),
-    Chunk(UploadChunk),
-    Status(TransferId),
-    Finish(TransferId),
-    Abort(TransferId),
-    #[serde(other)]
-    Unknown,
+macro_rules! transfer_steps {
+    ($name:ident { $($step:ident($record:ty) => $wire:literal),+ $(,)? }) => {
+        #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "step", deny_unknown_fields)]
+        pub enum $name {
+            $(#[serde(rename = $wire)] $step($record),)+
+            #[serde(other, rename = "unknown")]
+            Unknown,
+        }
+
+        impl $name {
+            pub const STEPS: &[&str] = &[$($wire,)+ "unknown"];
+        }
+    };
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Download {
-    Open(DownloadOpen),
-    Read(DownloadRead),
-    Close(TransferId),
-    #[serde(other)]
-    Unknown,
+transfer_steps! {
+    Upload {
+        Begin(UploadBegin) => "begin",
+        Chunk(UploadChunk) => "chunk",
+        Status(TransferId) => "status",
+        Finish(TransferId) => "finish",
+        Abort(TransferId) => "abort",
+    }
+}
+
+transfer_steps! {
+    Download {
+        Open(DownloadOpen) => "open",
+        Read(DownloadRead) => "read",
+        Close(TransferId) => "close",
+    }
 }

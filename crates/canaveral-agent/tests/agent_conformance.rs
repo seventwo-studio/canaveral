@@ -50,6 +50,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
         let mut session = Session::new(Side::Node, binding.clone()).unwrap();
         let hello = Message::Hello {
             versions: vec![wire::VERSION],
+            contract_versions: vec![canaveral_capability::VERSION],
             binding,
         };
         session.outgoing(&hello).unwrap();
@@ -119,7 +120,14 @@ async fn memory(agent: Agent, binding: Binding) -> (MemoryClient, JoinHandle<Age
     let task = tokio::spawn(async move {
         let mut agent = agent;
         assert_eq!(
-            canaveral_agent::serve(&mut agent, agent_binding, a_read, a_write).await,
+            canaveral_agent::serve_with_tick(
+                &mut agent,
+                Some(agent_binding),
+                a_read,
+                a_write,
+                Duration::from_millis(1)
+            )
+            .await,
             Err(Fault::Disconnected),
         );
         agent
@@ -137,6 +145,9 @@ fn process(program: &str, args: &[&str]) -> Process {
     Process {
         program: program.into(),
         args: args.iter().map(|value| (*value).to_owned()).collect(),
+        cwd: String::new(),
+        env: Default::default(),
+        stdin: Bytes::default(),
         timeout_ms: 20_000,
     }
 }
@@ -168,28 +179,23 @@ async fn in_process_conformance() {
 async fn child_process_conformance() {
     let root = workspace();
     let (uid, gid) = identity();
-    let binding = binding();
+    use tokio::io::AsyncReadExt;
+    let mut binding = binding();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"))
         .arg(root.path())
-        .args([
-            uid.to_string(),
-            gid.to_string(),
-            binding.target.to_string(),
-            binding.generation.to_string(),
-            binding.session.to_string(),
-        ])
+        .args([uid.to_string(), gid.to_string(), binding.target.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut client = Client::connect(
-        child.stdout.take().unwrap(),
-        child.stdin.take().unwrap(),
-        binding,
-    )
-    .await;
+    let mut stdout = child.stdout.take().unwrap();
+    binding.generation = tokio::time::timeout(OBSERVE, stdout.read_u64())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut client = Client::connect(stdout, child.stdin.take().unwrap(), binding).await;
     tokio::time::timeout(OBSERVE, suite(&mut client))
         .await
         .unwrap();
@@ -283,6 +289,7 @@ async fn terminal_reconnect_and_credited_stream() {
         .send(Message::StreamOpen {
             id: 1,
             source: Side::Agent,
+            kind: wire::StreamKind::Terminal,
             manifest: None,
             terminal: Some(TerminalRead { session, cursor: 0 }),
         })
@@ -301,7 +308,7 @@ async fn terminal_reconnect_and_credited_stream() {
                     .unwrap(),
             }
         );
-        client.session.consumed(1, 4).unwrap();
+        client.session.consumed(1, Side::Agent, 4).unwrap();
         offset += 4;
     }
     client
@@ -420,18 +427,46 @@ async fn file_symlink_race_and_path_types() {
         .status()
         .unwrap()
         .success());
-    assert_eq!(
-        invoke::<FileInfo>(
-            &mut client,
-            Operation::FilesStat,
-            None,
-            Path {
-                path: "socket".into()
+    conformance::other_files(&mut client, ["escape", "hard", "socket"]).await;
+    // The local macOS filesystem can reject invalid UTF-8 before readdir.
+    let skipped = {
+        use std::os::unix::ffi::OsStrExt;
+        match std::fs::write(
+            root.path().join(std::ffi::OsStr::from_bytes(b"bad-\xff")),
+            b"",
+        ) {
+            Ok(()) => 1,
+            Err(error)
+                if cfg!(target_os = "macos")
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EPERM | libc::EINVAL | libc::EILSEQ)
+                    ) =>
+            {
+                0
             }
-        )
-        .await,
-        Err(Error::InvalidPath)
-    );
+            Err(error) => panic!("could not create fixture name: {error}"),
+        }
+    };
+    for path in ["a:b", "a\\b"] {
+        std::fs::write(root.path().join(path), b"").unwrap();
+    }
+    let listing: Page<FileInfo> = invoke(
+        &mut client,
+        Operation::FilesList,
+        None,
+        List {
+            path: String::new(),
+            cursor: None,
+            limit: 32,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(listing.skipped, skipped);
+    for path in ["a:b", "a\\b"] {
+        assert!(listing.entries.iter().any(|entry| entry.name == path));
+    }
 
     let (enter, mut parked) = tokio::sync::mpsc::channel(1);
     let (step, mut resume) = tokio::sync::mpsc::channel(1);
@@ -454,6 +489,7 @@ async fn file_symlink_race_and_path_types() {
             path: path.clone(),
             data: Bytes::new(b"inside".to_vec()).unwrap(),
             replace: true,
+            mode: 0o600,
         };
         let request = Request::new(Operation::FilesWrite, Some(id), write).unwrap();
         let (reply, result) = tokio::join!(client.call(request), step.send(()));
@@ -468,6 +504,7 @@ async fn file_symlink_race_and_path_types() {
         path: "moving/sentinel".into(),
         manifest: Manifest::of(b""),
         replace: true,
+        mode: 0o600,
     });
     let started: TransferPosition = invoke(&mut client, Operation::FilesUpload, Some(33), begin)
         .await
@@ -512,6 +549,7 @@ async fn wire_cancellation_and_terminal_replay_overflow() {
                 path: "never-written".to_owned(),
                 data: Bytes::default(),
                 replace: false,
+                mode: 0o600,
             },
         )
         .unwrap(),
@@ -651,6 +689,7 @@ async fn adapter_bounds_and_deadlines() {
                 path: "d".into(),
                 data: Bytes::new(b"12345".to_vec()).unwrap(),
                 replace: false,
+                mode: 0o600,
             }
         )
         .await,
@@ -661,6 +700,7 @@ async fn adapter_bounds_and_deadlines() {
         path: "d".into(),
         manifest: Manifest::of(b""),
         replace: false,
+        mode: 0o600,
     });
     let position: TransferPosition = invoke(&mut client, Operation::FilesUpload, Some(2), &begin)
         .await
@@ -824,6 +864,473 @@ async fn adapter_bounds_and_deadlines() {
     })
     .await
     .unwrap();
+    drop(client);
+    task.await.unwrap();
+}
+
+struct BrokerHarness {
+    control: tokio::net::UnixStream,
+    parent: Binding,
+    client: Option<Client<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>>,
+    child: tokio::process::Child,
+}
+
+impl BrokerHarness {
+    async fn start(root: &OsPath) -> Self {
+        use std::os::fd::AsRawFd;
+        use tokio::io::AsyncReadExt;
+        const CONTROL: i32 = 7;
+        let (control, guest) = std::os::unix::net::UnixStream::pair().unwrap();
+        let inherited = guest.as_raw_fd();
+        let (uid, gid) = identity();
+        let mut binding = binding();
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_canaveral-agent"));
+        command
+            .arg(root)
+            .args([
+                uid.to_string(),
+                gid.to_string(),
+                binding.target.to_string(),
+                format!("broker:{CONTROL}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        // SAFETY: the inherited Unix endpoint stays open until spawn returns.
+        // The post-fork callback calls only async-signal-safe descriptor operations.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(inherited, CONTROL) < 0 || libc::fcntl(CONTROL, libc::F_SETFD, 0) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        drop(guest);
+        control.set_nonblocking(true).unwrap();
+        let mut control = tokio::net::UnixStream::from_std(control).unwrap();
+        binding.generation = tokio::time::timeout(OBSERVE, control.read_u64())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(binding.generation, 0);
+        let mut owner = Self {
+            control,
+            parent: binding,
+            client: None,
+            child,
+        };
+        owner.connect().await;
+        owner
+    }
+
+    async fn offer(&mut self) -> tokio::net::UnixStream {
+        use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+        use std::io::IoSlice;
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsFd;
+        use tokio::io::AsyncReadExt;
+        let (guest, node) = std::os::unix::net::UnixStream::pair().unwrap();
+        node.set_nonblocking(true).unwrap();
+        let node = tokio::net::UnixStream::from_std(node).unwrap();
+        loop {
+            self.control.writable().await.unwrap();
+            let sent = self.control.try_io(tokio::io::Interest::WRITABLE, || {
+                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let mut buffer = SendAncillaryBuffer::new(&mut space);
+                let fds = [guest.as_fd()];
+                assert!(buffer.push(SendAncillaryMessage::ScmRights(&fds)));
+                sendmsg(
+                    &self.control,
+                    &[IoSlice::new(&[1])],
+                    &mut buffer,
+                    SendFlags::empty(),
+                )
+                .map_err(Into::into)
+            });
+            match sent {
+                Ok(1) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                other => panic!("broker did not accept descriptor {other:?}"),
+            }
+        }
+        assert_eq!(
+            tokio::time::timeout(OBSERVE, self.control.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        drop(guest);
+        node
+    }
+
+    async fn connect(&mut self) {
+        self.client.take();
+        self.parent.session = Uuid::new_v4();
+        let (read, write) = self.offer().await.into_split();
+        self.client = Some(Client::connect(read, write, self.parent.clone()).await);
+    }
+
+    async fn stop(mut self) {
+        drop(self.client.take());
+        drop(self.control);
+        assert!(tokio::time::timeout(OBSERVE, self.child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
+}
+
+impl Harness for BrokerHarness {
+    fn advertisement(&self) -> &Advertisement {
+        self.client.as_ref().unwrap().advertisement()
+    }
+    async fn call(&mut self, request: Request) -> Reply {
+        self.client.as_mut().unwrap().call(request).await
+    }
+    async fn progress(&mut self) {
+        self.client.as_mut().unwrap().progress().await
+    }
+}
+
+impl conformance::ReconnectingHarness for BrokerHarness {
+    async fn reconnect(&mut self) {
+        self.connect().await;
+    }
+}
+
+#[tokio::test]
+async fn broker_reconnect_preserves_terminals_transfers_and_receipts() {
+    let root = workspace();
+    let mut guest = BrokerHarness::start(root.path()).await;
+    let generation = guest.parent.generation;
+    tokio::time::timeout(
+        OBSERVE,
+        conformance::reconnecting(
+            &mut guest,
+            process("/bin/cat", &["/dev/zero"]),
+            process("/bin/cat", &[]),
+        ),
+    )
+    .await
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(root.path().join("resume"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let _: DownloadReady = invoke(
+            &mut guest,
+            Operation::FilesDownload,
+            Some(13),
+            Download::Open(DownloadOpen {
+                path: "resume".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        let pid = guest.child.id().unwrap();
+        // Descendants of the same UID cannot open the unlinked snapshot through
+        // the agent's procfs descriptors once it has disabled dumpability.
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{pid}/fd/0"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied,
+        );
+    }
+    guest.stop().await;
+    let mut restarted = BrokerHarness::start(root.path()).await;
+    restarted.client.take();
+    assert_ne!(restarted.parent.generation, generation);
+    let mut node = restarted.offer().await;
+    let mut stale = restarted.parent.clone();
+    stale.generation = generation;
+    wire::send(
+        &mut node,
+        &Message::Hello {
+            versions: vec![1],
+            contract_versions: vec![1],
+            binding: stale,
+        },
+        OBSERVE,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wire::receive(&mut node, OBSERVE).await,
+        Err(Fault::Disconnected)
+    );
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn literal_process_environment_working_directory_and_stdin() {
+    let root = workspace();
+    std::fs::create_dir(root.path().join("nested")).unwrap();
+    std::os::unix::fs::symlink(root.path(), root.path().join("link")).unwrap();
+    let mut client = BrokerHarness::start(root.path()).await;
+    let mut spec = process(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf '%s:' \"$CANAVERAL_TEST_VALUE\"; /bin/pwd; /bin/cat",
+        ],
+    );
+    spec.env
+        .insert("CANAVERAL_TEST_VALUE".into(), "literal ; 42".into());
+    spec.cwd = "nested".to_owned();
+    spec.stdin = Bytes::new(b"input\n".to_vec()).unwrap();
+    let mut invalid = spec.clone();
+    invalid.cwd = "link".into();
+    assert_eq!(
+        invoke::<CommandId>(&mut client, Operation::CommandsRun, Some(1), invalid).await,
+        Err(Error::InvalidPath)
+    );
+    let mut invalid = spec.clone();
+    invalid.env.insert("bad=name".into(), "x".into());
+    assert_eq!(
+        invoke::<CommandId>(&mut client, Operation::CommandsRun, Some(2), invalid).await,
+        Err(Error::InvalidRequest)
+    );
+    let id: CommandId = invoke(&mut client, Operation::CommandsRun, Some(3), spec)
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    tokio::time::timeout(OBSERVE, async {
+        loop {
+            let value: CommandStatus = invoke(
+                &mut client,
+                Operation::CommandsInspect,
+                None,
+                Inspect {
+                    command: id.command,
+                    stdout: bytes.len() as u64,
+                    stderr: 0,
+                },
+            )
+            .await
+            .unwrap();
+            bytes.extend_from_slice(value.stdout.data.as_slice());
+            if value.stdout.eof && value.state == ProcessState::Exited {
+                break;
+            }
+            client.progress().await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = root.path().join("nested").canonicalize().unwrap();
+    assert_eq!(
+        String::from_utf8(bytes).unwrap(),
+        format!("literal ; 42:{}\ninput\n", path.display())
+    );
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn shared_backpressure_and_timeout_contracts() {
+    let root = workspace();
+    let (mut client, task) = memory(
+        agent(
+            root.path(),
+            Limits {
+                process_output_bytes: 4096,
+                ..Limits::default()
+            },
+        ),
+        binding(),
+    )
+    .await;
+    tokio::time::timeout(
+        OBSERVE,
+        conformance::process_backpressure(&mut client, process("/bin/cat", &["/dev/zero"])),
+    )
+    .await
+    .unwrap();
+    drop(client);
+    task.await.unwrap();
+
+    let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
+    let mut blocking = process("/bin/cat", &["/dev/zero"]);
+    blocking.timeout_ms = 25;
+    tokio::time::timeout(OBSERVE, conformance::process_timeout(&mut client, blocking))
+        .await
+        .unwrap();
+    drop(client);
+    task.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn terminal_close_cleans_platform_process_groups() {
+    let root = workspace();
+    let lock_path = root.path().join("busy");
+    let file = std::fs::File::create(&lock_path).unwrap();
+    let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
+    let job = "set -m; flock busy -c 'printf locked; exec sleep 600' & wait";
+    let terminal: TerminalId = invoke(
+        &mut client,
+        Operation::TerminalOpen,
+        Some(1),
+        TerminalOpen {
+            process: process("/bin/bash", &["-c", job]),
+            rows: 24,
+            cols: 80,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(OBSERVE, async {
+        loop {
+            let reply: TerminalOutput = invoke(
+                &mut client,
+                Operation::TerminalAttach,
+                None,
+                TerminalRead {
+                    session: terminal.session,
+                    cursor: 0,
+                },
+            )
+            .await
+            .unwrap();
+            if reply
+                .output
+                .data
+                .as_slice()
+                .windows(6)
+                .any(|bytes| bytes == b"locked")
+            {
+                break;
+            }
+            client.progress().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mode = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+    assert_eq!(
+        rustix::fs::flock(&file, mode),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    );
+    let _: Empty = invoke(&mut client, Operation::TerminalClose, Some(2), terminal)
+        .await
+        .unwrap();
+    tokio::time::timeout(OBSERVE, async {
+        loop {
+            match rustix::fs::flock(&file, mode) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected lock error {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
+    task.await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn terminal_close_cleans_platform_process_groups() {
+    let root = workspace();
+    let (mut client, task) = memory(agent(root.path(), Limits::default()), binding()).await;
+    let shell = "printf '%s\n' \"$$\"; exec sleep 600";
+    let terminal: TerminalId = invoke(
+        &mut client,
+        Operation::TerminalOpen,
+        Some(1),
+        TerminalOpen {
+            process: process("/bin/sh", &["-c", shell]),
+            rows: 24,
+            cols: 80,
+        },
+    )
+    .await
+    .unwrap();
+    let pid = tokio::time::timeout(OBSERVE, async {
+        loop {
+            let reply: TerminalOutput = invoke(
+                &mut client,
+                Operation::TerminalAttach,
+                None,
+                TerminalRead {
+                    session: terminal.session,
+                    cursor: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let text = std::str::from_utf8(reply.output.data.as_slice()).unwrap();
+            if text.contains('\n') {
+                break text.trim().parse::<i32>().unwrap();
+            }
+            client.progress().await;
+        }
+    })
+    .await
+    .unwrap();
+    let _: Empty = invoke(&mut client, Operation::TerminalClose, Some(2), terminal)
+        .await
+        .unwrap();
+    assert_eq!(
+        rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()),
+        Err(rustix::io::Errno::SRCH)
+    );
+    drop(client);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn process_context_bounds_apply_before_spawn() {
+    let root = workspace();
+    let limits = Limits {
+        env_entries: 1,
+        env_bytes: 4,
+        stdin_bytes: 2,
+        ..Limits::default()
+    };
+    let (mut client, task) = memory(agent(root.path(), limits), binding()).await;
+    let base = process("/bin/cat", &[]);
+    for (index, spec) in [
+        Process {
+            env: [("A".into(), "x".into()), ("B".into(), "y".into())].into(),
+            ..base.clone()
+        },
+        Process {
+            env: [("A".into(), "1234".into())].into(),
+            ..base.clone()
+        },
+        Process {
+            stdin: Bytes::new(b"123".to_vec()).unwrap(),
+            ..base.clone()
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            invoke::<CommandId>(
+                &mut client,
+                Operation::CommandsRun,
+                Some(index as u64 + 1),
+                spec
+            )
+            .await,
+            Err(Error::InvalidRequest)
+        );
+    }
     drop(client);
     task.await.unwrap();
 }

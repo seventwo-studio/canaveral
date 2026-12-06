@@ -31,7 +31,8 @@
     "arguments": {
       "path": "notes.txt",
       "data": "",
-      "replace": false
+      "replace": false,
+      "mode": 384
     }
   },
   {
@@ -45,7 +46,8 @@
         "bytes": 0,
         "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
       },
-      "replace": false
+      "replace": false,
+      "mode": 384
     }
   },
   {
@@ -67,6 +69,15 @@
   },
   {
     "version": 1,
+    "operation": "files.mkdir",
+    "mutation": 8,
+    "arguments": {
+      "path": "dir",
+      "mode": 448
+    }
+  },
+  {
+    "version": 1,
     "operation": "terminal.open",
     "mutation": 8,
     "arguments": {
@@ -75,7 +86,10 @@
         "args": [
           "hello"
         ],
-        "timeout_ms": 1000
+        "timeout_ms": 1000,
+        "env": {},
+        "cwd": "",
+        "stdin": ""
       },
       "rows": 24,
       "cols": 80
@@ -134,7 +148,10 @@
       "args": [
         "hello"
       ],
-      "timeout_ms": 1000
+      "timeout_ms": 1000,
+      "env": {},
+      "cwd": "",
+      "stdin": ""
     }
   },
   {

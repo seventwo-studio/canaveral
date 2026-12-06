@@ -8,7 +8,7 @@ use canaveral_capability::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path as OsPath;
-use std::time::Instant;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 pub struct Agent {
@@ -75,12 +75,19 @@ impl Agent {
             FilesWrite => json(files.write(request.args()?, limits)?),
             FilesUpload => files.upload(request.args()?, id, limits),
             FilesDownload => files.download(request.args()?, id, limits),
+            FilesMkdir => json(files.mkdir(request.args()?)?),
             FilesDelete => json(files.delete(&request.args::<Path>()?.path)?),
-            CommandsRun => json(processes.run(request.args()?, files.directory()?, limits, id)?),
+            CommandsRun => {
+                let spec: Process = request.args()?;
+                let directory = files.directory(&spec.cwd)?;
+                json(processes.run(spec, directory, limits, id)?)
+            }
             CommandsInspect => json(processes.inspect(request.args()?, limits)?),
             CommandsCancel => json(processes.cancel(request.args()?)?),
             TerminalOpen => {
-                json(processes.open_terminal(request.args()?, files.directory()?, limits, id)?)
+                let args: canaveral_capability::TerminalOpen = request.args()?;
+                let directory = files.directory(&args.process.cwd)?;
+                json(processes.open_terminal(args, directory, limits, id)?)
             }
             TerminalAttach | TerminalReconnect => json(processes.read_terminal(
                 request.args()?,
@@ -107,7 +114,7 @@ impl Agent {
                 Download::Unknown => return Err(Error::CapabilityUnsupported),
                 _ => true,
             },
-            FilesWrite | FilesDelete | CommandsRun | CommandsCancel | TerminalOpen
+            FilesWrite | FilesDelete | FilesMkdir | CommandsRun | CommandsCancel | TerminalOpen
             | TerminalResize | TerminalWrite | TerminalClose | TerminalReconnect => true,
             _ => false,
         })
@@ -164,9 +171,14 @@ fn valid_limits(limits: &Limits) -> bool {
         process_output_bytes,
         terminal_replay_bytes,
         timeout_ms,
+        idle_ms,
+        absolute_ms,
+        env_entries,
+        env_bytes,
+        stdin_bytes,
         reconnect_ms,
         receipts,
-    )
+    ) && limits.idle_ms <= limits.absolute_ms
 }
 
 impl Target for Agent {
