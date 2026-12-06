@@ -120,6 +120,9 @@ jobs:
             target
           key: core-inventory-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: node --test script/core/check-coverage.test.mjs
+      - run: npm --prefix sdk/typescript ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix sdk/typescript run build
+      - run: npm --prefix dashboard/foundation ci --ignore-scripts --no-audit --no-fund
       - id: core-coverage
         run: |
           node script/core/check-coverage.mjs

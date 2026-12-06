@@ -49,6 +49,22 @@ const nodeRuns = [
   ...packages.flatMap(pkg => pkg.nodeRuns ?? []),
 ];
 const swiftRuns = packages.flatMap(pkg => pkg.swiftRuns ?? []);
+const webJobs = ['core/foundation-web', 'core/foundation-web-portable'];
+const webRuns = [
+  { jobs: webJobs, command: 'npm --prefix sdk/typescript test', target: 'sdk-unit', format: 'vitest' },
+  { jobs: webJobs, command: 'npm --prefix dashboard/foundation test', target: 'dashboard-unit', format: 'vitest' },
+  { jobs: ['core/foundation-browser'], command: 'npm --prefix dashboard/foundation run test:browser', format: 'playwright' },
+].flatMap(({ jobs, ...spec }) => jobs.map(job => ({ job, ...spec })));
+
+function httpOperations(contract) {
+  return Object.values(contract.paths).flatMap(path => Object.entries(path)
+    .filter(([method]) => /^(get|put|post|patch|delete|options|head|trace)$/.test(method))
+    .map(([, operation]) => operation.operationId));
+}
+
+export function sdkCapabilities(contract) {
+  return httpOperations(contract).map(name => `sdk-method:${name}`);
+}
 
 function rustMembers(path, declaration, memberPattern) {
   // These declarations use rustfmt's top-level layout. Match only member
@@ -98,12 +114,9 @@ function deriveCapabilities(contract, cli) {
     sources[kind] = [...(sources[kind] ?? []), ...ids];
   };
 
-  const operations = Object.values(contract.paths).flatMap(path =>
-    Object.entries(path)
-      .filter(([method]) => /^(get|put|post|patch|delete|options|head|trace)$/.test(method))
-      .map(([, operation]) => operation.operationId),
-  );
+  const operations = httpOperations(contract);
   add('api', operations);
+  add('sdk-method', sdkCapabilities(contract).map(id => id.slice('sdk-method:'.length)));
   const schemas = contract.components.schemas;
   add('error', schemas.ErrorCode.enum);
   add('state', Object.entries(schemas)
@@ -190,9 +203,16 @@ export function checkRegistry({ map, sources, inventories, validate, core, selec
         issues.push(`Unknown derived capability ${capability}`);
       }
     }
-    for (const { job, tests } of group.checks) {
+    for (const { job, tests, commands } of group.checks) {
       checkJob(job);
-      if (!tests?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
+      if (!tests?.length && !commands?.length) issues.push(`Hosted job ${job} has no tests for ${group.capabilities[0]}`);
+      for (const command of commands ?? []) {
+        const proof = typeof command === 'string' ? { command, cwd: '.' } : command;
+        if (!workflowCommands(workflows[job]).some(step => step.command === proof.command
+            && resolve(root, step.cwd) === resolve(root, proof.cwd))) {
+          issues.push(`Proof command ${proof.command} is absent or conditional in hosted job ${job}`);
+        }
+      }
       for (const test of tests ?? []) {
         const suite = inventories[job];
         const deferred = suite?.deferred && job !== selectedJob;
@@ -337,6 +357,45 @@ export function checkSkippedTests({ quarantine, extended }, skipped, today) {
   }
 }
 
+export function webInventory(report, format, target) {
+  const names = new Set();
+  const skipped = new Set();
+  if (format === 'vitest') {
+    if (!report.success) throw new Error(`Vitest failed for ${target}`);
+    for (const file of report.testResults) {
+      for (const entry of file.assertionResults) {
+        (entry.status === 'passed' ? names : skipped).add(`${target}::${entry.fullName}`);
+      }
+    }
+  } else {
+    function visit(suite, parents) {
+      for (const spec of suite.specs ?? []) {
+        for (const test of spec.tests) {
+          const title = [...parents, spec.title].join(' ');
+          (test.expectedStatus === 'passed' ? names : skipped).add(`browser-${test.projectName}::${title}`);
+        }
+      }
+      for (const nested of suite.suites ?? []) visit(nested, [...parents, nested.title]);
+    }
+    for (const suite of report.suites) visit(suite, []);
+  }
+  if (!names.size) throw new Error(`Empty ${format} inventory`);
+  return { names, skipped };
+}
+
+function webTestInventory({ command, format, target, cwd }) {
+  const args = ['--silent', ...command.split(' ').slice(1), '--', '--reporter=json'];
+  if (format === 'playwright') args.push('--list');
+  let report;
+  try {
+    report = JSON.parse(invoke('npm', args, {}, cwd));
+  } catch {
+    // Test output can contain assertion inputs. Do not copy it into the checker log.
+    throw new Error(`Could not collect the ${format} inventory for ${command}`);
+  }
+  return webInventory(report, format, target);
+}
+
 async function main() {
   const jobMode = process.argv[2] === '--job';
   const selectedJob = jobMode ? process.argv[3] : undefined;
@@ -344,7 +403,15 @@ async function main() {
   const inventories = {};
   const skipped = new Set();
   const cli = new Set();
-  for (const [runs, inventoryFor] of [[rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory]]) {
+  const webResults = new Map();
+  const webInventoryFor = spec => {
+    const key = JSON.stringify([spec.command, spec.cwd]);
+    if (!webResults.has(key)) webResults.set(key, webTestInventory(spec));
+    return webResults.get(key);
+  };
+  for (const [runs, inventoryFor] of [
+    [rustRuns, rustInventory], [nodeRuns, nodeInventory], [swiftRuns, swiftInventory], [webRuns, webInventoryFor],
+  ]) {
     for (const spec of runs) {
       const { job, command, cwd = '.', platformJob = false } = spec;
       const suite = inventories[job] ??= { commands: [], tests: new Set(), deferred: platformJob };
