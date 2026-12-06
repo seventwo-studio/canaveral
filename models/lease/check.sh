@@ -38,6 +38,11 @@ check() (
     mutation=$3
     expected=$4
     extra=${5:-}
+    case "${suite:-one}" in
+        positive) [ "$mutation" = none ] && [ "$expected" = pass ] || return 0 ;;
+        mutations) [ "$mutation" != none ] || return 0 ;;
+        witnesses) [ "$mutation" = none ] && [ "$expected" != pass ] || return 0 ;;
+    esac
     cfg="$run/$name.cfg"
     log="$run/$name.log"
     rm -rf "$run/states"
@@ -80,6 +85,21 @@ proofs() {
     done
     check KernelRun ReservationKernel none NoPendingMembership NoPendingMembership
     check StoreRefinement StoreRefinement none pass
+    check DecisionRefinement DecisionRefinement none pass
+    check AdapterAdmission AdapterAdmission none pass
+    check AdapterAdmission AdapterAdmission serialize-probe IndependentProgress
+    check AdapterAdmission AdapterAdmission write-held Exclusion
+    check AdapterAdmission AdapterAdmission vote FenceReplies
+    check AdapterAdmission AdapterAdmission covered-snapshot FenceReplies
+    check AdapterAdmission AdapterAdmission none NoOtherProgress NoOtherProgress
+    check EpochAdmission EpochAdmission none pass
+    check EpochAdmission EpochAdmission none NoPromoted NoPromoted
+    for mutation in ignore-epoch ignore-incarnation ignore-generation skip-revocations; do
+        check EpochAdmission EpochAdmission "$mutation" Guarantee
+    done
+    check JointTiming JointTiming none pass
+    check JointTiming JointTiming unscaled Guarantee
+    check JointTiming JointTiming only-old Guarantee
     for mutation in reserve-over-pin timed-pin store-over-reserve unsealed insufficient-blockers \
         no-seal early-append expire-support old-only untagged carry-starts; do
         check KernelInduction ReservationKernel "$mutation" Inv
@@ -96,9 +116,11 @@ proofs() {
         check PinInduction PinProof "$mutation" Inv
     done
 
-    for name in RecoveryProofBase RecoveryProofInduction RecoveryProofRun RecoveryPairBase RecoveryPairInduction; do
+    for name in RecoveryProofBase RecoveryProofInduction RecoveryProofRun RecoveryPairBase RecoveryPairInduction \
+        RecoveryJointBase RecoveryJointInduction RecoveryJointRun; do
         check "$name" RecoveryProof none pass
     done
+    check RecoveryJointRun RecoveryProof none NoJointStart NoJointStart
     for mutation in repeat-surrender forget-surrender missing-reply skip-recovery-wait joint-recovery false-list; do
         check RecoveryProofSafety RecoveryProof "$mutation" Guarantee
     done
@@ -137,6 +159,11 @@ regressions() {
     check InheritedGrant RaftLease none NoReplaced NoReplaced
     check DeposedHeartbeat RaftLease none NoDeposedAttempt NoDeposedAttempt
     check RaftSmallFree RaftLease none pass
+    check OverwrittenMinority RaftLease none pass
+    check JointAbort RaftLease none pass
+    check JointAbort RaftLease none NoJointAbort NoJointAbort
+    check JointBlocking RaftLease none pass
+    check JointBlocking RaftLease joint-old-only Guarantee
     check TargetPin RaftLease none NoUnrelatedCarry NoUnrelatedCarry
     check TargetPin RaftLease global-pin pass NoUnrelatedCarry
     check TargetPin RaftLease none NoTargetStopped NoTargetStopped
@@ -174,18 +201,24 @@ MUTATIONS
     check TimingWide4 HostTiming none NoAwakeReplacement NoAwakeReplacement
 }
 
+run_suite() (
+    suite=$1
+    proofs
+    regressions
+)
+
 case "${1:-fast}" in
-    fast) proofs; regressions ;;
+    fast) run_suite positive; run_suite mutations; run_suite witnesses ;;
     full)
-        proofs; regressions
+        run_suite positive
         check RaftProjectionFree RaftLease none pass
-        check OverwrittenMinority RaftLease none ProjectionStep
         ;;
+    mutations|witnesses) run_suite "$1" ;;
     one)
         [ "$#" -ge 5 ] && [ "$#" -le 6 ] || exit 2
         shift
         check "$@"
         ;;
-    *) printf 'Usage: %s [fast|full|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
+    *) printf 'Usage: %s [fast|full|mutations|witnesses|one NAME MODULE MUTATION EXPECTED [INVARIANT]]\n' "$0" >&2
        exit 2 ;;
 esac

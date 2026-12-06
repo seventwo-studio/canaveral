@@ -10,7 +10,11 @@ Unrestricted == <<>>
 Lease == 2
 Stop == 1
 PromiseWindow == 4
-IsQuorum(vs) == 2 * Cardinality(vs) > Cardinality(Voters)
+NewVoters == Voters
+JointVoters == Voters \ {1}
+JointIn(prefix) == \E i \in DOMAIN prefix: prefix[i].kind = "joint"
+Quorum(vs,joint) == CommitQuorum(vs,Voters,NewVoters,joint)
+ViewVoters(view) == IF view = "new" THEN NewVoters ELSE Voters
 EmptyMatch == [v \in Voters |-> 0]
 Replica == [term |-> 1, voted |-> 0, leader |-> FALSE, candidate |-> FALSE,
             ballots |-> {}, match |-> EmptyMatch, log |-> <<>>, commit |-> 0,
@@ -19,9 +23,9 @@ Replica == [term |-> 1, voted |-> 0, leader |-> FALSE, candidate |-> FALSE,
             recent |-> [t \in 0..Horizon |-> {}], majorityUntil |-> 0, up |-> TRUE, anchor |-> 0, grantCutoff |-> 0,
             assignment |-> OldHost, request |-> -1]
 Host == [clock |-> 0, validUntil |-> Lease, physicalUntil |-> Lease + Stop, certVoters |-> {}, certUntil |-> 0, endorsements |-> {},
-         ordinaryUntil |-> Lease]
+         ordinaryUntil |-> Lease, view |-> "old"]
 Packet == [kind |-> "", from |-> 0, to |-> 0, term |-> 0, previous |-> 0,
-           prevTerm |-> 0, entries |-> <<>>, index |-> 0, stamp |-> 0]
+           prevTerm |-> 0, entries |-> <<>>, index |-> 0, stamp |-> 0, view |-> "old"]
 
 Init ==
     /\ nodes = [v \in Voters |-> [Replica EXCEPT !.leader = v = 1, !.voted = 1,
@@ -91,6 +95,14 @@ AppendBarrier(c) ==
     /\ nodes' = [nodes EXCEPT ![c].log = Append(@,[term |-> x.term, kind |-> "barrier", stamp |-> 0, target |-> 0, subject |-> 0])]
     /\ UNCHANGED <<host,net,cut,now,owner,running,storedLoss>>
 
+AppendJoint(c) ==
+    LET x == nodes[c] IN
+    /\ Allow("joint",c,0) /\ Leader(c) /\ NewVoters # Voters
+    /\ Len(x.log) < MaxIndex /\ x.applied = Len(x.log) /\ ~JointIn(x.log)
+    /\ nodes' = [nodes EXCEPT ![c].log =
+        Append(@,[term |-> x.term, kind |-> "joint", stamp |-> 0, target |-> 0, subject |-> 0])]
+    /\ UNCHANGED <<host,net,cut,now,owner,running,storedLoss>>
+
 SendRequest(c,v,i,entries,op) ==
     LET x == nodes[c]
         m == [Packet EXCEPT !.kind = "append", !.from = c, !.to = v, !.term = x.term,
@@ -148,7 +160,9 @@ CommitPrefix(c,i) ==
     LET x == nodes[c] IN
     /\ Allow("commit",c,0) /\ Leader(c) /\ i > x.commit
     /\ x.log[i].term = x.term
-    /\ Mutation = "commit-minority" \/ IsQuorum({c} \cup {v \in Voters: x.match[v] >= i})
+    /\ Mutation = "commit-minority" \/
+       Quorum({c} \cup {v \in Voters: x.match[v] >= i},
+              Mutation # "joint-old-only" /\ JointIn(SubSeq(x.log,1,i)))
     /\ nodes' = [nodes EXCEPT ![c].commit = i]
     /\ UNCHANGED <<host,net,cut,now,owner,running,storedLoss>>
 
@@ -234,7 +248,7 @@ LearnHigherTerm(m) ==
 
 Install(c) ==
     LET x == nodes[c] IN
-    /\ Allow("install",c,0) /\ x.up /\ x.candidate /\ IsQuorum(x.ballots)
+    /\ Allow("install",c,0) /\ x.up /\ x.candidate /\ Quorum(x.ballots,JointIn(x.log))
     /\ nodes' = [nodes EXCEPT ![c].leader = TRUE, ![c].candidate = FALSE, ![c].anchor = nodes[c].clock]
     /\ UNCHANGED <<host,net,cut,now,owner,running,storedLoss>>
 
@@ -245,7 +259,7 @@ NotifyMajority(c,v,t) ==
         m == [Packet EXCEPT !.kind = "majority", !.from = c, !.to = v,
                     !.term = x.term, !.stamp = t]
     IN /\ Allow("majority",c,v) /\ Leader(c)
-       /\ IsQuorum(x.recent[t] \cup {c}) /\ x.clock < t + Lease /\ m \notin net
+       /\ Quorum(x.recent[t] \cup {c},JointIn(x.log)) /\ x.clock < t + Lease /\ m \notin net
        /\ net' = net \cup {m}
        /\ UNCHANGED <<nodes,host,cut,now,owner,running,storedLoss>>
 
@@ -259,7 +273,7 @@ HearMajority(m) ==
 
 Challenge(v,h) ==
     LET m == [Packet EXCEPT !.kind = "challenge", !.from = h, !.to = v,
-                              !.stamp = host[h].clock] IN
+                              !.stamp = host[h].clock, !.view = host[h].view] IN
     /\ Allow("challenge",v,h) /\ host[h].clock < host[h].validUntil /\ m \notin net
     /\ net' = net \cup {m}
     /\ UNCHANGED <<nodes,host,cut,now,owner,running,storedLoss>>
@@ -267,6 +281,8 @@ Challenge(v,h) ==
 Promise(m) ==
     LET v == m.to h == m.from x == nodes[v] IN
     /\ Allow("promise",v,h) /\ Delivered(m) /\ x.up /\ ~Pinned(v,h)
+    /\ v \in ViewVoters(m.view)
+    /\ m.view = "old" \/ JointIn(SubSeq(x.log,1,x.applied))
     /\ Mutation = "promise-with-majority" \/ x.clock >= x.majorityUntil
     /\ nodes' = [nodes EXCEPT ![v].promiseUntil[h] = Max(@,x.clock + PromiseWindow + Stop)]
     /\ net' = (net \ {m}) \cup {[m EXCEPT !.kind = "promise", !.from = v, !.to = h]}
@@ -274,11 +290,12 @@ Promise(m) ==
 
 UsePromise(m) ==
     LET h == m.to x == host[h] expiry == m.stamp + PromiseWindow
-        replies == x.endorsements \cup {<<m.from,m.stamp>>}
-        votes == {v \in Voters: <<v,m.stamp>> \in replies}
-        carry == Mutation = "single-promise" \/ 2 * Cardinality(votes) >= Cardinality(Voters)
+        replies == x.endorsements \cup {<<m.from,m.stamp,m.view>>}
+        votes == {v \in ViewVoters(m.view): <<v,m.stamp,m.view>> \in replies}
+        carry == Mutation = "single-promise" \/
+                 2 * Cardinality(votes) >= Cardinality(ViewVoters(m.view))
     IN /\ Allow("use",m.from,h) /\ Delivered(m) /\ x.clock < x.validUntil
-       /\ x.clock < expiry
+       /\ x.clock < expiry /\ m.view = x.view
        /\ host' = [host EXCEPT ![h] =
             IF carry THEN [x EXCEPT !.validUntil = Max(@,expiry),
                            !.physicalUntil = Max(@,expiry + Stop),
@@ -287,6 +304,19 @@ UsePromise(m) ==
             ELSE [x EXCEPT !.endorsements = replies]]
        /\ net' = net \ {m}
        /\ UNCHANGED <<nodes,cut,now,owner,running,storedLoss>>
+
+SendView(c,h) ==
+    LET x == nodes[c]
+        m == [Packet EXCEPT !.kind = "view", !.from = c, !.to = h, !.view = "new"]
+    IN /\ Allow("view",c,h) /\ x.up /\ JointIn(SubSeq(x.log,1,x.applied)) /\ m \notin net
+       /\ net' = net \cup {m}
+       /\ UNCHANGED <<nodes,host,cut,now,owner,running,storedLoss>>
+
+HearView(m) ==
+    /\ Allow("hear-view",m.from,m.to) /\ Delivered(m)
+    /\ host' = [host EXCEPT ![m.to].view = m.view]
+    /\ net' = net \ {m}
+    /\ UNCHANGED <<nodes,cut,now,owner,running,storedLoss>>
 
 Fault(c,up) ==
     /\ Allow(IF up THEN "restart" ELSE "crash",c,0) /\ nodes[c].up # up
@@ -316,16 +346,18 @@ Act ==
              [] m.kind = "challenge" -> Promise(m)
              [] m.kind = "placement" -> Start(m)
              [] m.kind = "majority" -> HearMajority(m)
+             [] m.kind = "view" -> HearView(m)
              [] OTHER -> UsePromise(m))
           \/ (m.kind \in {"append","election","ack","ballot"} /\ LearnHigherTerm(m))
           \/ (Allow("drop",m.from,m.to) /\ net' = net \ {m}
                       /\ UNCHANGED <<nodes,host,cut,now,owner,running,storedLoss>>)
     \/ \E c \in Voters:
-          AppendGrant(c) \/ Heartbeat(c) \/ AppendBarrier(c) \/ Install(c) \/ Campaign(c,nodes[c].term+1)
+          AppendGrant(c) \/ Heartbeat(c) \/ AppendBarrier(c) \/ AppendJoint(c) \/ Install(c) \/ Campaign(c,nodes[c].term+1)
           \/ (\E h \in Hosts: Challenge(c,h)) \/ Fault(c,TRUE) \/ Fault(c,FALSE)
           \/ (\E i \in DOMAIN nodes[c].log: CommitPrefix(c,i))
           \/ Apply(c) \/ (\E h \in Hosts: AppendLoss(c,h))
           \/ (\E v \in Voters, t \in 0..Horizon: NotifyMajority(c,v,t))
+          \/ (\E h \in Hosts: SendView(c,h))
           \/ (\E v \in Voters, i \in 0..Len(nodes[c].log): SendAppend(c,v,i) \/ SendProbe(c,v,i))
     \/ \E a,b \in (Voters \cup Hosts):
           /\ a # b /\ Allow("flip",a,b)
@@ -372,15 +404,18 @@ CommittedPrefix ==
     LET c == CHOOSE v \in Voters: \A other \in Voters: nodes[v].commit >= nodes[other].commit
     IN SubSeq(nodes[c].log,1,nodes[c].commit)
 
-CommittedLoss == {i \in DOMAIN CommittedPrefix: CommittedPrefix[i].kind = "loss"}
+(* Hold the same proof subject across overwrite and commitment. The wire
+   instance has one epoch. The first attempted loss is the observed index,
+   even when a different entry ends up committed there. *)
+AttemptedSlots == {p[1]: p \in storedLoss}
 ProjectedSlot ==
-    IF CommittedLoss # {} THEN CHOOSE i \in CommittedLoss: TRUE ELSE Len(CommittedPrefix) + 1
+    IF AttemptedSlots = {} THEN Len(CommittedPrefix) + 1
+    ELSE CHOOSE i \in AttemptedSlots: \A j \in AttemptedSlots: i <= j
 
 ProjectedStage ==
-    CASE owner # OldHost -> "applied"
-      [] CommittedLoss # {} -> "chosen"
-      [] \E v \in Voters: <<ProjectedSlot,v>> \in storedLoss -> "pending"
-      [] OTHER -> "open"
+    LET outcome == IF ProjectedSlot \notin DOMAIN CommittedPrefix THEN "pending"
+                   ELSE IF CommittedPrefix[ProjectedSlot].kind = "loss" THEN "loss" ELSE "conflict"
+    IN SlotStage(AttemptedSlots # {},outcome,\E v \in Voters: nodes[v].applied >= ProjectedSlot)
 
 Projected ==
     LET stage == ProjectedStage
@@ -394,10 +429,12 @@ Projected ==
         certificate |-> IF liveCert THEN [view |-> "old", voters |-> host[OldHost].certVoters]
                         ELSE [view |-> "none", voters |-> {}],
         ordinary |-> host[OldHost].clock < host[OldHost].ordinaryUntil + Stop, live |-> OldHost \in Physical,
-        replacement |-> running # {}]
+        replacement |-> stage = "applied" /\ running # {}]
 
 Abstract == INSTANCE ReservationKernel WITH Old <- Voters, New <- Voters,
                                             s <- Projected, checking <- FALSE
 ProjectionInvariant == Abstract!Inv
 ProjectionStep == [][Abstract!Next]_Projected
+NoJointAbort ==
+    ~(ProjectedStage = "aborted" /\ JointIn(CommittedPrefix) /\ nodes[1].applied >= ProjectedSlot)
 =============================================================================

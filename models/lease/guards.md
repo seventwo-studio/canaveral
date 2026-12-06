@@ -56,3 +56,40 @@ to initiate recovery without a viable majority remains operator policy.
 | Majority-proof freshness in the implementation | Delay and reorder quorum replies with directional partitions. Check that stale observations expire and that continuous fresh contact drains existing reservations. |
 
 Some protocol guards still lack a concrete `Guarantee` mutation. The [review ledger](review-ledger.md) lists the exact missing coverage.
+
+## Iteration 6 boundary checks
+
+| Guard or mechanism | Evidence or why an independent mutant is not present |
+| --- | --- |
+| Committed result and scope belong to the same epoch/index | `DecisionRefinement` projects arbitrary local commit, abort and apply. The selected key is constant for one step. A wrong-key commit mutant needs adjacent indexes and exact-entry wire evidence. |
+| Local overwrite alone does not retire the logical decision | `OverwrittenMinority` now passes projection. `forget-on-overwrite` checks physical retention. The logical-abort guard is tied to committed evidence, with full wire certification still open. |
+| Joint commit counts both lists | `JointBlocking/joint-old-only` and `JointTiming/only-old` reach `Guarantee`. Final sealing in the wire remains open. |
+| Joint reservation covers physical time on independent clocks | `JointTiming/unscaled` reaches `Guarantee`; repeated signatures and changes of clock origin require a further composition. |
+| Cross-epoch approval is allowed only with both lists authenticated | `RecoveryJointInduction` uses that evidence as an input. `joint-recovery` on the unknown-roster model deliberately bypasses it and fails `Guarantee`. No wire producer of the authenticated cut is modelled. |
+| Epoch, incarnation, generation and revocation readiness on the receiver | Four `EpochAdmission` mutations reach `Guarantee`. Authentic issuance, installed generation uniqueness, and native cleanup are inputs. |
+| Deferred suffix excludes same-target writes | `AdapterAdmission/write-held` fails `Exclusion`. `JointBlocking` and existing Raft promise-gate mutations cover workload safety. |
+| Held suffix does not block unrelated admissions or probes | `AdapterAdmission/serialize-probe` fails `IndependentProgress`. This is an enabledness obligation. Scheduling and real OpenRaft retry are separate. |
+| Replayed vote and covered-snapshot fast paths still check authority | The `vote` and `covered-snapshot` mutations in `AdapterAdmission` fail `FenceReplies`. Inspect the real reply paths with a current fence or surrender after prior success. |
+| Snapshot payload rank and membership identity by index | Native consistency tests are named in the refinement contract. The timed recovery proof has no payload state and thus cannot provide a rank-removal counterexample. |
+| Distinct packet identities | Voter evidence is a set. Exact duplicate IDs cannot contribute twice. Network replay across packets with changed epoch, round, and incarnation still requires a wire refinement. |
+| Progress beyond a retained older log index | A later operation whose prefix includes the held position may stall. A test requiring every later log entry to commit independently would contradict Raft prefix ordering. |
+
+### Guards outside the mutation surface
+
+The following are distinct remaining reasons for an absent mutation.
+They are inputs, choices of model bounds, or named gaps. They do not
+count as passed guard checks.
+
+| Guard family | Reason and closure check |
+| --- | --- |
+| Step limits, horizons, chosen roster sizes, source-state generators | These specify the finite experiment. Removing them changes the domain rather than deleting a protocol rule. |
+| Packet present, directed link delivers, process is up, and message kind matches handler | These specify the transport/process fault model. Check duplicate and delayed authenticated packets separately at the receiver boundary. Forgery and key rollback are outside this model. |
+| Sender/candidate term monotonicity and equality, first vote, candidate status, last log freshness, exact prefix/hash match | The executable subset implements these Raft checks. The store harness must test divergent suffixes, higher-term rejection, retry of a prior granted vote, restart and leader takeover. `stale-append` only mutates follower append validity; the other checks are not independently certified here. |
+| Indices in range, advance-by-one application, committed prefix cannot be overwritten, entry terms and current-term commit | These encode the exact-entry Raft contract for the small proof. Removing a range check can produce an undefined state. Removing the current-term rule needs a wire test with an inherited conflicting prefix beyond the existing checks. |
+| Lease entry starts after the local applied prefix; destination differs from the original; grant request present and assignment matches | The current wire uses one protected assignment generation. Tests with repeated grants, conflicting assignments, previous-incarnation requests and repeated replacement are needed to distinguish these conjuncts individually. |
+| Same stored scope, same challenge/view receipt, membership of signer and seal/no old reservation | Kernel scope and seal mutations cover aggregate safety. Final wire sealing and term-bound configuration certificates remain pending. A real vote/append must use the entry's effective lists at the actual index. |
+| Promise is fresh at use and host is still running | Kernel live-carry mutation covers fresh carry versus restart. Wire request freshness, late packets across reboot and repeated challenges still need a pending renewal model. Duplicate counting is excluded by set representation. |
+| Exact recovery candidate identity, genuine fencing and union snapshot currency | Recovery mutations isolate durability, exclusivity, complete survivor evidence and elapsed drain. The authenticated union and genuine physical fence are protocol inputs. Test independently that snapshot provenance matches the old epoch and committed union. |
+| Rejoin phase, one installed revocation position, and immutable admitted identity | `EpochAdmission` distinguishes the four receiver rules. Re-enrollment authority, cleanup, durable rollback resistance and real workload generation uniqueness are assumptions with named supervisor/store tests. |
+| Controller or host clock bound, watchdog scheduling, sleep counting and stop latency | Timing sweeps and mutants cover reduced domains. Hardware must validate rate, wake error, clock origin, physical stop, and progress during process failure. A false measured bound is an environmental violation rather than a controller guard. |
+| Local matching key before abort/apply and exact already-covered snapshot identity | The one-slot proof has one selected key per step, so an unrelated key cannot reach the action. The next refinement needs adjacent slots and actual duplicated snapshot responses. The adapter checks authority after fencing, not payload/index identity. |

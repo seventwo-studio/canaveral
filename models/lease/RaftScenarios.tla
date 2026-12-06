@@ -94,4 +94,16 @@ OverwrittenMinority ==
 
 HigherTermOnly ==
     A("barrier",1,0) \o A("campaign",2,0) \o A("higher-term",2,1)
+
+JointAbort ==
+    Ticks3 \o A("loss",1,0) \o VoteFor(2,3) \o A("joint",2,0) \o
+    Replicate(2,3) \o A("commit",2,0) \o A("apply",2,0) \o
+    Replicate(2,1) \o A("apply",1,0)
+
+JointBlocking ==
+    A("joint",1,0) \o Replicate(1,2) \o Replicate(1,3) \o A("commit",1,0) \o
+    A("apply",1,0) \o Replicate(1,3) \o A("apply",3,0) \o
+    A("view",1,4) \o A("hear-view",1,4) \o T \o PromiseFor(3,4) \o
+    Ticks2 \o A("loss",1,0) \o Replicate(1,2) \o O("commit",1,0) \o
+    O("apply",1,0) \o O("start",0,0)
 =============================================================================

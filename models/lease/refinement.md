@@ -78,98 +78,125 @@ origin. Verify that with stored entries inherited from a crashed leader.
 | `Seed`, `Start` | Static survivor set, each authentic surrender, latest committed snapshot and local elapsed bound. | Persist a conservative timer anchor when the candidate durably surrenders at approval. Wait through that bound and collect all replies before booting a group. Journal the selected committed snapshot and new epoch durably before emitting placement authority. Snapshot integrity and fresh-group creation are implementation obligations. |
 | `Join`, `Clean`, `Promote`, `OldCommand` | New group's committed admission, local incarnation and epoch, revocation and cleanup results. | Persist the new epoch and a higher incarnation before accepting new commands. Discard old vote/lease authority and complete revocation catch-up before new-group promotion. Reject old-epoch commands after reboot. Verify joint promotion and surviving old processes on real multi-controller runs. |
 
-Recovery liveness and joint recovery are outside these contracts. The
-model requires stable configuration at approval, and supplies no automatic
-way to resolve uncertainty about the last effective roster.
+Recovery liveness and the producer of a certified joint roster are
+outside these contracts. The timed recovery proof also covers one
+joint cut when both lists have already been authenticated and enough
+voters in each list are genuinely fenced. No process may substitute
+one local view for that certificate.
 
 ## Store adapter contract
 
-- The append gate receives the authenticated group/epoch, effective list
-  or joint lists, sender and durable local term, predecessor, applied
-  index, and the complete suffix. For each newly written loss, extract
-  its index and the **old host being declared lost**. The replacement
-  destination is a different field. Serialize the gate with promise
-  reservation writes and local application on the same replica.
-- Refuse or defer a write while a reservation for any newly written
-  target is still live. The reservation is keyed by host and covers
-  all eligible scopes on that replica, so a change of list cannot
-  bypass the hold. A deferred write must be revalidated against local
-  term, log and reservations when retried. A higher-term message can
-  advance durable term even when its vote or suffix is rejected.
-  Verify that a deferral can be represented as a retryable failure.
-  A permanent replica failure would preserve exclusion but does not
-  supply the drain-and-retry progress expected here.
-- In the inspected OpenRaft 0.10.2 source, `RaftLogStorage::append`
-  requires entries to be readable on return and uses `IOFlushed` for
-  durability. The core publishes accepted/submitted progress separately
-  from flushed progress. Those earlier notifications cannot attest to
-  a pin. `run_append_entries` awaits the storage method and treats its
-  error as a storage error. This interface does not expose a distinct
-  lease-deferral result. Awaiting a reservation in this method also
-  requires evidence that prefix probes and vote handling continue while
-  that core command is blocked. A worker alone does not establish that
-  property. The adapter needs a retryable admission point before Raft
-  consumes the suffix, or an independently progressing probe path plus
-  a demonstrated bounded storage queue.
-- Store the log change and every new `(index, subject)` pin before
-  reporting append success or counting leader self-storage. A
-  post-persist notification may attach a success response to the
-  durable write. A notification after an independent success path
-  cannot establish the ordering. An overwrite retains every pin at the
-  index, including pins for more than one historical target. Only
-  application of the matching committed position may release them.
-- Obtain fresh majority-contact evidence independently of a deferred
-  suffix. A matching prefix-only probe can succeed and acknowledge
-  exactly that prefix. Require authenticated same-term, same-round
-  distinct voters. The wire checker uses exact shared clock origins.
-  In a deployment, bind the proof to a voter nonce issued on the
-  voter's local elapsed clock, with the leader collecting its quorum
-  after receiving that nonce. Check the reply within the local
-  freshness window and charge drift. Test recovery of progress while
-  a follower is still deliberately rejecting the loss suffix.
-- Vote-save receives the epoch, term, candidate, authenticated
-  last-log evidence and local durable vote/surrender state. Persist
-  term and vote before a granted response. Reject older epochs and
-  candidates that fail Raft membership/log rules. Reject a vote that
-  would revive a surrendered epoch. A host-specific pin restricts
-  promises and same-host loss storage, not general election voting.
-- Test leader and follower storage, deferred retry after a term rise,
-  batch with one conflicting and one unrelated target, conflicting
-  splices, dirty restart, snapshot install and compaction. Test crash
-  before and after the vote-save and log-append persistence points.
-  Verify that no success can escape before all corresponding records
-  have reached the same durable boundary.
+### Firm now
+
+- Serialize suffix admission, promise reservation, term/vote writes and
+  local committed application at the replica. The gate takes the verified
+  group/epoch, effective list or lists at the index, sender term, local
+  durable term and vote, predecessor, applied index and suffix. Extract
+  the **old host being declared lost** from each newly written loss.
+- While a same-host reservation is live, defer the write. Revalidate
+  the request against the live term, log and reservation at retry.
+  Advance a higher term durably even if the request cannot be granted.
+  Persist the suffix and its `(epoch, index, subject)` pins before
+  any append success or leader self-storage vote. Accepted and submitted
+  notifications do not certify durable storage.
+- Preserve all historical pins if a suffix is overwritten. Local
+  application of that committed index, including a committed conflicting
+  entry, releases the pins there. Persist the applied prefix and cutoff
+  with the authority state. Recover an uncertain clock origin by
+  re-anchoring conservatively before any new loss proposal.
+- Persist a granted vote before replying. Repeated votes can reuse the
+  same durable vote only if current term, epoch, effective membership
+  and surrender/fence permission still agree. A host-specific loss pin
+  restricts promises and same-host storage. It does not prevent an
+  otherwise eligible vote.
+- Before a success for an already-covered snapshot, verify the current
+  epoch, term, and admission/fence state and the exact durable coverage
+  of the claimed applied position. A covered-snapshot fast path cannot
+  bypass the gate or discard unapplied pins. A snapshot that advances
+  local application must persist the resulting authority and the pin
+  journal together, before acknowledging coverage.
+
+### Depends on open parts
+
+- Put retryable admission **before Raft consumes the suffix**. Keep
+  pending writes keyed by target and ordering dependencies, and recheck
+  them immediately before durable admission. Prefix-only probes and
+  vote control must progress independently of deferred suffixes. A
+  successful probe proves only the matched prefix. Track a voter-local
+  nonce and freshness anchor for authenticated same-term majority
+  evidence. The wire checker uses exact shared clock origins.
+- OpenRaft 0.10.2 `RaftLogStorage::append` requires readable entries
+  on return and uses `IOFlushed` for durability. The core awaits that
+  storage call and treats errors as storage failures. Returning the
+  store gate's refusal there currently stops local Raft. Blocking that
+  call while the same core must service probes can also stall progress.
+  This contract requires a demonstrated retryable seam and independent
+  probe progress. `AdapterAdmission` checks bounded enabledness and
+  bypass safety, not a stock OpenRaft integration. Unrelated requests
+  can enter the adapter while a target is deferred. Once a loss is
+  in the Raft log, later entries still obey prefix ordering.
+- Membership-at-index certificates and old-list seals, full commit /
+  abort / application refinement, repeated-clock composition, and
+  cross-epoch admission remain separate obligations. Exercise leader
+  self-storage, follower batches, deferred retry after a higher term,
+  overwritten pins, repeated votes, covered-snapshot success, restart
+  before and after each persistence boundary, and concurrent prefix
+  probes with a deliberately held loss.
 
 ## Supervisor contract for the independent work
 
-The supervisor takes a verified authority envelope containing workload
-and host identities, group epoch, node incarnation, protected placement
-generation, applied revocation position, original host send time, and
-authority duration. The control client authenticates that envelope.
-The supervisor owns the monotonic deadline and keeps the guest fenced
-on startup, on stale or unknown state, and from the first instruction
-after wake until epoch, incarnation, revocation catch-up and remaining
-time have been checked. An exact replay computes the same deadline. A
-promise can extend current execution after the verified threshold and
-cannot start a stopped guest.
+1. **Bind authority to a local request.** Before sending, persist the
+   outstanding challenge, original send stamp and clock origin. Reject
+   expired, foreign-origin and nonmatching replies. Replays use the same
+   deadline. Verify committed placement and current admission separately
+   from authentication. Bind workload, host, group epoch, incarnation,
+   placement generation, admission/revocation position and duration.
+2. **Prevent rollback.** Persist epoch, incarnation, generation and
+   admission floors across supervisor restart. Fence existing execution
+   while the supervisor restarts. A machine reboot invalidates every grant
+   tied to the old clock origin. A process restart or stale on-disk grant
+   cannot reopen execution.
+3. **Fence physical execution.** No guest instructions may execute once
+   fenced. The independent watchdog initiates stop within latency `L`
+   of expiry and driver power-off completes within `S` host units.
+   Disable hypervisor auto-resume and driver auto-restart outside the
+   validated entry point. Test each supported driver. The README
+   records the static review of QEMU and Apple entry points.
+   Protected-path and physical-resume validation remain open.
+4. **Fence across sleep.** Pause before planned suspend. Measure and
+   enforce the unannounced pause bound `L`. Wake preserves physical
+   non-execution through validation. Expiry and stop initiation are
+   irreversible for that execution even if a renewal later arrives.
+   Uncertain elapsed time calls for a conservative bound or refusal.
+5. **Arm only protected workloads.** Ordinary workloads continue
+   during disconnection. Mesh ingress/relay expiry and revocation
+   enforcement belong to mesh.
+6. **Report physical state.** Include identities, authority origin,
+   deadline, running inventory, pause/stop initiation, last physical
+   execution, completion and failures. Give unsafe uncertainty a named
+   report condition. The return package confirms current assignments
+   and detaches obsolete volumes before readmission.
+7. **Measure timing inputs.** Native trials measure `a`, `b`, `L`,
+   `S` and aggregate forward controller error `E`. Published example
+   values are illustrative. Charge quantization and bounded lost host
+   elapsed time. The controller's proposal and reservation formulas are
+   interface obligations outside the supervisor package.
+8. **Limit authority.** Promise counting or extension, membership
+   activation, recovery and maintenance grants remain outside this
+   contract. Build the ordinary send-time stop and resume path first.
 
-A watchdog independent of daemon progress must initiate stop by the
-local deadline plus real latency `L` and finish physical stop within
-`S` host clock units after initiation. The host clock must include
-suspend or expose a conservative bound on missed elapsed time. Require
-authenticated applied placement and revocation input before re-start.
-Report deadline origin, pause, last physical execution and stop
-completion with monotonic timestamps. Native trials measure `a,b`
-(rate envelope), `E` (aggregate forward controller error over the
-relevant hold), `L` (wake/pause/watchdog initiation), and `S` (physical
-stop). Include hung daemon, unannounced suspend, a stale grant across
-reboot and revocation catch-up before resume.
+Required tests cover delayed, duplicate and reordered grants retaining
+their deadlines, restart and reboot rejecting stale grants, hung and
+killed daemons with physical stop, planned and unannounced suspend with
+overdue wake, stale epoch/incarnation/generation and missing revocation
+inputs, and protected-only stop with no late resurrection.
 
-For a promise duration `P` in host units, persist the reservation at
-least `ceil((b/a)(P+S) + bL + E)` in voter units from signing. A promise
-uses the earlier challenge send time at the host. A delayed issuance
-cannot shorten that bound. Use the same formula with `D` for the
-ordinary-loss proposal wait. If the host can lose `Ehost` local units
-of elapsed time across sleep, add `(b/a)Ehost` or fence until the clock
-origin is re-established. Charge clock and timer quantization where
-the native resolution differs from the checked lattice.
+### Controller timing interface
+
+For a promise duration `P` in host units, reserve for at least
+`ceil((b/a)(P+S) + bL + E)` in voter units from signing. Host authority
+uses the earlier challenge send time. With duration `D` the same bound
+applies to the ordinary-loss proposal wait. Charge `(b/a)Ehost` for
+a bounded host clock loss or fence until the origin is re-established.
+Charge clock and timer quantization where native resolution differs
+from the checked lattice.

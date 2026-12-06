@@ -17,4 +17,14 @@ Targets(pins) == {p[2]: p \in pins}
 MayWrite(held,before,after) == held \cap Targets(LossKeys(before,after)) = {}
 StorePins(pins,before,after) == pins \cup LossKeys(before,after)
 ApplyPins(pins,index) == {p \in pins: p[1] # index}
+
+MajorityOf(voters, members) == 2 * Cardinality(voters \cap members) > Cardinality(members)
+CommitQuorum(voters,old,new,joint) ==
+    MajorityOf(voters,old) /\ (~joint \/ MajorityOf(voters,new))
+SlotStage(attempted,outcome,applied) ==
+    IF ~attempted THEN "open"
+    ELSE CASE outcome = "pending" -> "pending"
+           [] outcome = "conflict" -> "aborted"
+           [] applied -> "applied"
+           [] OTHER -> "chosen"
 =============================================================================
