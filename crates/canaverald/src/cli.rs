@@ -14,6 +14,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod cluster;
 mod resources;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -73,6 +74,19 @@ impl Args {
 #[derive(Subcommand)]
 enum Operation {
     Serve(Box<Serve>),
+    Join(crate::node_enrolment::Join),
+    Node {
+        #[command(subcommand)]
+        command: cluster::Node,
+    },
+    NodeDefaults {
+        #[command(subcommand)]
+        command: cluster::Defaults,
+    },
+    JoinToken {
+        #[command(subcommand)]
+        command: cluster::Token,
+    },
     #[cfg(feature = "installer")]
     Install(crate::install_cli::Install),
     #[cfg(feature = "installer")]
@@ -371,6 +385,9 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     let command = args
         .command
         .expect("subcommand validated before starting the runtime");
+    if let Operation::Join(join) = command {
+        return crate::node_enrolment::join(join).await.map(Some);
+    }
     #[cfg(feature = "installer")]
     match &command {
         Operation::Install(options) => return crate::install_cli::install(options),
@@ -401,7 +418,12 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
-        Operation::Serve(_) | Operation::SetupCredential { .. } => unreachable!(),
+        Operation::Serve(_) | Operation::Join(_) | Operation::SetupCredential { .. } => {
+            unreachable!()
+        }
+        Operation::Node { command } => command.run(&api).await?,
+        Operation::NodeDefaults { command } => command.run(&api).await?,
+        Operation::JoinToken { command } => command.run(&api).await?,
         #[cfg(feature = "installer")]
         Operation::Install(_) | Operation::Uninstall(_) => unreachable!(),
         Operation::Setup {

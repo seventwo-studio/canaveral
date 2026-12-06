@@ -1795,6 +1795,7 @@ async fn verify_cluster(
         name: "Second node".into(),
         inventory: local.inventory.clone(),
         mesh_public_key: "opaque-public-key".into(),
+        enrolment_public_key: None,
         endpoints: vec!["opaque-endpoint".into()],
     };
     let enrolled = send(

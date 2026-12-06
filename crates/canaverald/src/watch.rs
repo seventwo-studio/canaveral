@@ -48,7 +48,8 @@ impl ChangeSignal {
         self.0.send_replace(());
     }
 
-    fn subscribe(&self) -> watch::Receiver<()> {
+    /// Subscribe to committed store changes and re-read the relevant snapshot.
+    pub fn subscribe(&self) -> watch::Receiver<()> {
         self.0.subscribe()
     }
 }

@@ -198,3 +198,67 @@ Apache-2.0).
 
 To measure sequential read and write round trips on a warm connection, run
 `cargo test -p canaverald --release --test durable durable_request_latency -- --ignored --nocapture`.
+
+## Enrol an inventory-only member
+
+Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
+enable the dedicated TLS listener. The tenant API still uses its own
+listener and authentication. Choose an address the member can reach.
+For a control node with a usable join listener, the operator runs
+`canaverald join-token create --endpoint ADDRESS:PORT`. The output contains
+metadata and the complete join string. Protect that string like a setup
+credential. The list returns metadata without the secret.
+
+The joining machine reads the string from standard input or
+`canaverald join --offer-file PATH --state-dir PATH`. The offer file must be
+user-only. Run `canaverald serve --state-dir PATH` on that machine after join
+succeeds. It reads the saved node identity and reports inventory over mTLS.
+It runs without a tenant API or replica. Join can resume an incomplete
+attempt with the original join string. To enrol a removed ID with a fresh
+token, use `join --node-id UUID --previous-incarnation N` in a fresh state
+directory. The recovery path for previous workloads and data is separate.
+
+The version-one join string is `cnv1.` followed by unpadded base64url JSON.
+It carries `installationId`, `endpoints`, `authorities` (public CA
+certificates and SHA-256 DER fingerprints), and the one-time `token`.
+Node messages use four-byte big-endian lengths followed by UTF-8 JSON.
+The joining client authenticates the server with the pinned authorities
+before sending the token. It sends a PKCS#10 request and a P-256 signature
+over the TLS 1.3 exporter and CSR hash. The control node validates the
+claim in the domain, activates it once and returns a node certificate
+and the current public trust bundle. Inventory and renewal use the
+enrolled certificate with mutual TLS. Fresh connections verify the
+current bundle and node record. The control node does not enable TLS
+resumption for enrolment or member connections.
+
+Control CA keys and member signing keys use ECDSA P-256 from the daemon's
+ring provider. The control CA has zero subordinate CA depth. Member leaves
+support client and server authentication and cannot issue certificates.
+The default leaf lifetime is 12 hours to limit the time an offline cert can
+be used. Members request renewal two hours early to tolerate interruptions.
+Set `--node-certificate-seconds` on the control daemon and
+`--node-renew-before-seconds` on members to override those defaults.
+Set the renewal window below the configured lifetime for normal operation.
+The listener uses eight-second connection deadlines, a 16 KiB request
+limit, at most 32 concurrent connections, and per-prefix and global limits.
+
+Private keys stay in owner-only files with mode 0600. The control node
+keeps `control-ca.json` in the state directory and publishes only the
+public certificate. Removing or demoting that node clears its trust
+entry and the local supervisor removes its key when it observes the
+committed change. The member persists `node-enrolment.json` before making
+the first request and atomically replaces it on activation and renewal.
+The pending record has a stable operation ID, node ID and key. It carries
+no copy of the token. Only one daemon or join operation can own the state
+directory at a time.
+
+Replication can read the current installation ID, node records and
+trusted public CA entries with `QueryKind::LocalCluster`. A
+`ChangeSignal::subscribe()` receiver marks the trust view stale after a
+committed change. Use the persisted local identity and replace TLS roots
+from a fresh snapshot before a new connection. The inventory transport
+does this per connection and also replaces the member's saved trust bundle
+after a successful contact. Store replication, workload recovery, setting
+up WireGuard, and the proof-authorized TLS key replacement exchange are
+separate. The domain supports deliberate replacement of the enrolled TLS
+key independently from ordinary renewal.

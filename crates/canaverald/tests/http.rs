@@ -60,16 +60,6 @@ fn deref(schema: &Value) -> &Value {
     }
 }
 
-const CONTRACT_ROUTES_NOT_YET_SERVED: &[(&str, &str)] = &[
-    ("DELETE", "/nodes/{nodeId}"),
-    ("PATCH", "/nodes/{nodeId}/identity"),
-    ("GET", "/installation/node-defaults"),
-    ("PATCH", "/installation/node-defaults"),
-    ("GET", "/join-tokens"),
-    ("PUT", "/join-tokens/{joinTokenId}"),
-    ("DELETE", "/join-tokens/{joinTokenId}"),
-];
-
 fn operations() -> impl Iterator<Item = (&'static str, &'static str, &'static Value)> {
     contract()["paths"]
         .as_object()
@@ -174,6 +164,11 @@ impl Reply {
     fn identical_missing(&self, other: &Self) {
         self.code(ErrorCode::NotFound);
         other.code(ErrorCode::NotFound);
+        self.identical_problem(other);
+    }
+
+    fn identical_problem(&self, other: &Self) {
+        assert_eq!(self.status, other.status);
         for name in [
             "content-type",
             "cache-control",
@@ -873,6 +868,10 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         ("projectMemberId", id(53)),
         ("keyId", id(70)),
         ("sessionId", Uuid::new_v4()),
+        (
+            "joinTokenId",
+            id(if actor == "operator_member" { 920 } else { 921 }),
+        ),
     ]);
     let setup = || {
         json!({
@@ -881,7 +880,23 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
-        "editInstallation" | "editNode" | "editProject" => Some(name()),
+        "editInstallation" | "editProject" => Some(name()),
+        "editNode" => Some(json!({
+            "name": "Changed", "roles": {"control": true, "host": ["vm"]},
+            "budgets": NodeBudgets::default(),
+        })),
+        "setNodeDefaults" => Some(json!({
+            "roles": NodeDefaults::default().roles, "budgets": NodeBudgets::default(),
+        })),
+        "rotateNodeIdentity" => Some(json!({"meshPublicKey": "fixture-key", "endpoints": []})),
+        "createJoinToken" => Some(json!({"token": credential(CredentialKind::Join)})),
+        "removeNode" => {
+            ids.insert(
+                "nodeId",
+                id(if actor == "operator_member" { 922 } else { 923 }),
+            );
+            None
+        }
         "createOrganisation" => {
             ids.insert(
                 "organisationId",
@@ -976,12 +991,7 @@ async fn openapi_conformance() {
         .iter()
         .map(|(method, path)| ((*method).to_owned(), *path))
         .collect();
-    let pending: BTreeSet<_> = CONTRACT_ROUTES_NOT_YET_SERVED
-        .iter()
-        .map(|(method, path)| ((*method).to_owned(), *path))
-        .collect();
-    assert!(router.is_disjoint(&pending));
-    assert_eq!(openapi, router.union(&pending).cloned().collect());
+    assert_eq!(openapi, router);
     let domain: BTreeSet<_> = HTTP_ROUTES
         .iter()
         .map(|route| (route.method.to_owned(), route.template))
@@ -1087,18 +1097,60 @@ async fn first_owner_setup_receipt_replays_after_redemption() {
 #[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
-        if CONTRACT_ROUTES_NOT_YET_SERVED
-            .iter()
-            .any(|(pending_method, pending_path)| {
-                method.eq_ignore_ascii_case(pending_method) && template == *pending_path
-            })
-        {
-            continue;
-        }
         let f = Fixture::build().await;
+        let name = operation["operationId"].as_str().unwrap();
+        if matches!(name, "removeNode" | "revokeJoinToken") {
+            let View::Resource(Resource::Node(local)) =
+                f.s.read(Query {
+                    actor: Actor::Internal,
+                    at: time(),
+                    kind: QueryKind::LocalNode { node_id: f.node },
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("missing local node")
+            };
+            for (token_id, node_id) in [(id(920), id(922)), (id(921), id(923))] {
+                let token = verifier(CredentialKind::Join, &credential(CredentialKind::Join));
+                proposal(
+                    &f.s,
+                    f.operator,
+                    Mutation::CreateJoinToken {
+                        id: token_id,
+                        verifier: token,
+                        ttl_seconds: None,
+                        name: None,
+                        roles: None,
+                    },
+                    None,
+                    time(),
+                )
+                .await;
+                if name == "removeNode" {
+                    proposal(
+                        &f.s,
+                        Actor::Join(token),
+                        Mutation::EnrolNode {
+                            node_id,
+                            previous_incarnation: None,
+                            name: "Joining node".into(),
+                            inventory: local.inventory.clone(),
+                            mesh_public_key: format!("fixture-{node_id}"),
+                            enrolment_public_key: None,
+                            endpoints: vec![],
+                        },
+                        None,
+                        time(),
+                    )
+                    .await;
+                }
+            }
+        }
         let server = f.serve().await;
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes()).unwrap();
-        let name = operation["operationId"].as_str().unwrap();
         let signup = if name == "redeemSetup" {
             let org = id(12);
             Some((org, organisation(&f.s, f.operator, org, id(1)).await))
@@ -1152,16 +1204,21 @@ async fn tenant_matrix() {
                     // Confirm the current version independently using the correct
                     // actor to avoid baking state changes into the matrix.
                     let reader = match name {
-                        "editInstallation" | "editNode" | "editOrganisation" => f.auth("operator"),
+                        "editInstallation" | "editNode" | "editOrganisation" | "removeNode"
+                        | "rotateNodeIdentity" | "setNodeDefaults" => f.auth("operator"),
                         "editProjectMember" | "deleteProjectMember" | "deleteProjectKey" => {
                             f.auth("project_owner")
                         }
                         "editMe" => f.auth(actor),
                         _ => f.auth("organisation_owner"),
                     };
-                    if is_allowed(actor) {
+                    if name == "revokeJoinToken" {
+                        case.version = Some(1);
+                    } else if is_allowed(actor) {
+                        let current_path =
+                            case.path.strip_suffix("/identity").unwrap_or(&case.path);
                         let current = server
-                            .send(Method::GET, &case.path, reader, None, None)
+                            .send(Method::GET, current_path, reader, None, None)
                             .await;
                         current.assert_status(200);
                         case.version = Some(if name == "editMe" {
@@ -1228,10 +1285,56 @@ async fn tenant_matrix() {
                     policy["scope"],
                     reply.status,
                 );
-                if matches!(name, "getInstallationDiagnostics" | "listGrantCandidates")
-                    && !is_allowed(actor)
+                if matches!(
+                    name,
+                    "getInstallationDiagnostics"
+                        | "listGrantCandidates"
+                        | "removeNode"
+                        | "rotateNodeIdentity"
+                        | "getNodeDefaults"
+                        | "setNodeDefaults"
+                        | "listJoinTokens"
+                        | "createJoinToken"
+                        | "revokeJoinToken"
+                ) && !is_allowed(actor)
                 {
                     reply.code(ErrorCode::NotFound);
+                }
+                if !is_allowed(actor)
+                    && matches!(
+                        name,
+                        "editNode"
+                            | "removeNode"
+                            | "rotateNodeIdentity"
+                            | "setNodeDefaults"
+                            | "createJoinToken"
+                            | "revokeJoinToken"
+                    )
+                {
+                    let missing = match name {
+                        "rotateNodeIdentity" => format!("/nodes/{}/identity", id(9999)),
+                        "editNode" | "removeNode" => format!("/nodes/{}", id(9999)),
+                        "createJoinToken" | "revokeJoinToken" => {
+                            format!("/join-tokens/{}", id(9999))
+                        }
+                        _ => "/installation/node-defaults/absent".into(),
+                    };
+                    let operation_id = Uuid::new_v4();
+                    let mut request = server
+                        .request(method.clone(), &missing, f.auth(actor))
+                        .header("Operation-Id", operation_id.to_string());
+                    if let Some(version) = case.version {
+                        request = request.header("If-Match", format!("\"{version}\""));
+                    }
+                    if let Some(body) = &case.body {
+                        request = request.json(body);
+                    }
+                    let missing = collect(request.send().await.unwrap()).await;
+                    if name == "editNode" {
+                        reply.identical_problem(&missing);
+                    } else {
+                        reply.identical_missing(&missing);
+                    }
                 }
                 if name == "issueFirstOwnerSetup" {
                     if is_allowed(actor) {
