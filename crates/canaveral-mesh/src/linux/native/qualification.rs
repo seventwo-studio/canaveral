@@ -29,6 +29,11 @@ fn linux_kernel_preflight() {
             )
             .is_some();
         }
+        passed &= preflight(
+            "refuse missing state and substituted deny program",
+            super::super::gate::probe_pin_integrity(&pins.join("pin-preflight"), index),
+        )
+        .is_some();
     }
 
     match preflight(
@@ -110,13 +115,48 @@ fn linux_wire_fixture() {
         bpffs: pins,
         runtime: dir.clone(),
     };
+    if std::env::var_os("MESH_FIXTURE_RESUME_UNINSTALL").is_some() {
+        LinuxAdapter::resume_uninstall(&config)
+            .expect("retry Linux mesh pin cleanup after device removal");
+        println!("OK uninstall-retry");
+        return;
+    }
+    if std::env::var_os("MESH_EXPECT_PROBE_REFUSAL").is_some() {
+        let lock = config.runtime.join(config.owner_directory());
+        let pin_dir = config.bpffs.join(config.owner_directory());
+        // Linux capability ABI v3: header (version, pid) and two zeroed
+        // effective/permitted/inheritable groups. This disposable child
+        // cannot regain any of the privileges it drops.
+        let mut header = [0x2008_0522u32, 0];
+        let capabilities = [0u32; 6];
+        // SAFETY: both arrays match the UAPI representation and stay live.
+        assert_eq!(
+            unsafe { libc::syscall(libc::SYS_capset, header.as_mut_ptr(), capabilities.as_ptr()) },
+            0
+        );
+        let error = LinuxAdapter::open(config)
+            .err()
+            .expect("unprivileged mesh adapter was opened");
+        assert!(
+            error.to_string().contains("probe mesh BPF program load"),
+            "{error}"
+        );
+        assert!(!lock.exists() && !pin_dir.exists());
+        println!("OK probe-refusal");
+        return;
+    }
     let adapter = match LinuxAdapter::open(config) {
         Ok(adapter) => adapter,
         Err(error)
             if std::env::var_os("MESH_EXPECT_FOREIGN").is_some()
                 && error.kind() == io::ErrorKind::PermissionDenied =>
         {
-            assert_eq!(error.to_string(), "foreign Linux mesh interface");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("foreign Linux mesh interface mesh-wg;"),
+                "{error}"
+            );
             println!("OK foreign");
             return;
         }
@@ -204,12 +244,17 @@ fn linux_wire_fixture() {
             }
             ["gate", minimum, lifetime] => {
                 let deadline = clock.now() + Duration::from_millis(lifetime.parse().unwrap());
+                let generation = mesh.adapter.gate.state().unwrap().generation;
+                let started = std::time::Instant::now();
                 mesh.set_gate(Some(Gate {
                     deadline,
                     required_revision: minimum.parse().unwrap(),
                     epoch: scope.epoch,
                 }))
                 .unwrap();
+                if mesh.adapter.gate.state().unwrap().generation == generation {
+                    println!("GATE_UPDATE live_us={}", started.elapsed().as_micros());
+                }
                 print_gate_state(&mesh.adapter);
                 println!("OK gate {}", deadline.as_millis());
             }
@@ -292,10 +337,23 @@ fn linux_wire_fixture() {
                     .unwrap());
                 println!("OK relay");
             }
-            ["mismatch"] => {
-                let read = mesh.adapter.read_back();
-                assert!(read.is_err() || read.unwrap() != mesh.adapter.expected);
-                println!("OK mismatch");
+            ["close"] => {
+                mesh.set_gate(None).unwrap();
+                println!("OK close");
+            }
+            ["reject-gate"] => {
+                let stamp = mesh.enforced().unwrap();
+                let error = mesh
+                    .set_gate(Some(Gate {
+                        epoch: stamp.epoch,
+                        required_revision: stamp.revision,
+                        deadline: clock.now() + Duration::from_secs(60),
+                    }))
+                    .expect_err("out-of-band Linux changes must deny admission");
+                assert_eq!(mesh.adapter.gate.state().unwrap().deadline, 0);
+                assert!(mesh.enforced().is_none());
+                println!("REJECTED_GRANT {error:?}");
+                println!("OK reject-gate");
             }
             ["capture"] => {
                 let index = mesh.adapter.index().unwrap();
@@ -317,8 +375,16 @@ fn linux_wire_fixture() {
                 println!("OK capture");
             }
             ["uninstall"] => {
-                mesh.adapter.uninstall().unwrap();
+                mesh.uninstall().unwrap();
                 println!("OK uninstall");
+                return;
+            }
+            ["deferred-uninstall"] => {
+                mesh.uninstall()
+                    .expect_err("an extra fixture directory must block final pin cleanup");
+                assert!(netlink::link("g-in").unwrap().is_none());
+                assert!(netlink::link("mesh-wg").unwrap().is_none());
+                println!("OK deferred-uninstall");
                 return;
             }
             ["quit"] => return,

@@ -58,6 +58,12 @@ as its first address.
 Path updates must preserve verified admissions and may change only the
 endpoint for the named identity.
 
+The daemon reads adapter capabilities through `Mesh::capabilities` and
+advertises its receive-only key overlap and kernel deadline support to the
+controller. A plan requesting unsupported overlap fails before closing the
+gate or reserving its revision. The daemon uses `Mesh` to bind relay listeners,
+receive datagrams, inspect selected native endpoints and uninstall the adapter.
+
 On a rotation the adapter invalidates pre-cutover sessions and removes old
 outgoing routes before acknowledging. The new key owns outgoing traffic.
 An optional overlap authorizes the previous key to establish fresh inbound
@@ -142,6 +148,11 @@ the change. If a queue can outlive a gate grant, packets retain the original
 admission context and must pass both its deadline and the active gate at
 release. Flushing such queues before reopening is also valid. A renewed grant
 cannot release a packet queued through a suspend past its previous deadline.
+When both the old and new grants admit the same enforced stamp and the old
+deadline has yet to expire, renewal continues the existing admission. It
+updates the deadline and required revision without closing the gate or
+discarding sessions. A revision fence, deliberate closure or expired lease
+requires fresh admission and invalidates the previous generation.
 This includes receive, tunnel, traffic-control and transmit queues. Packets
 already released on a physical link cannot be recalled.
 
@@ -272,7 +283,9 @@ machines must establish all of the following before claiming native enforcement.
 
 Linux requires kernel 6.6 or later with WireGuard, TCX, BPF syscall support,
 network namespaces, bridges and veth. Provision a private bpffs directory and
-a separate private directory for the adapter lock. The installer service
+a separate private directory for the adapter lock and creation intent. Use a
+dedicated service identity and mode 0700 directories owned by that identity.
+The installer service
 must grant `CAP_NET_ADMIN` for rtnetlink, generic netlink, TCX and marked UDP
 sockets, and `CAP_BPF` for program and map creation. In a systemd unit grant
 both with `AmbientCapabilities=CAP_NET_ADMIN CAP_BPF` and include them in
@@ -288,10 +301,14 @@ end of that pair connects to a separate, unaddressed bridge with the uplink.
 Both ends of the gate pair are in the same namespace so the skb mark survives
 the veth hop. Provision routes so WireGuard and bound relay sockets can use
 only the inside bridge for external destinations. The outside segment carries
-no routes or local sockets for the mesh. The namespace must contain no alternate
-mesh egress or downstream software queue that can buffer these packets past
-the release check. Other workloads and the TLS authority lane use separate
-paths. A permanent deny hook at the outside bridge's local ingress prevents
+no routes or local sockets for the mesh. The outside bridge has one owned
+uplink in addition to the veth. The adapter verifies `noqueue` on the outside
+veth, the outside bridge, the uplink and the configured WireGuard interface
+before granting admission. Provision both gate veth ends down until the first
+`open` attaches the deny chains. The lease and TLS authority traffic must use
+a separate namespace process or a socket created outside the mesh namespace
+so lease renewal and recovery still work when the data gate closes. Keep
+other workloads off this path. A permanent deny hook at the outside bridge's local ingress prevents
 the host stack from accepting packets directly on that segment. Only the
 network administrator may change the managed topology, qdiscs or programs.
 [Linux veth implementation](https://github.com/torvalds/linux/blob/v6.12/drivers/net/veth.c)
@@ -299,24 +316,39 @@ network administrator may change the managed topology, qdiscs or programs.
 This placement uses TCX at egress before the veth qdisc and at peer ingress
 after that queue. Egress records the active grant generation. Peer ingress
 checks it again against the kernel map and checks the boot-time deadline.
-Changing grants invalidates old generations. Overlay WireGuard ingress and
+Closing or expiring a grant invalidates its generation before admitting
+traffic again. Overlay WireGuard ingress and
 egress have additional local checks. Relay sockets issue a distinct kernel
 permit bound to the applied stamp and active generation, limited by the
 registration and grant deadlines. Revocation deletes that permit. The tag is
-local skb metadata and is cleared at release. Closing a grant and replacing
-WireGuard peers and relay receive sockets on renewal also flushes queues
-inside those endpoints. That conservative flush can cause a new handshake on
-renewal. Packets already released past the boundary, including those accepted
-by a downstream NIC, are outside this guarantee.
+local skb metadata and is cleared at release. After a real fence the
+adapter replaces WireGuard peers and relay receive sockets before reopening
+to flush endpoint queues. Live renewal retains the same links, generation,
+peers and sockets and makes one atomic BPF map update after checking topology
+and native read-back. The fixture measures that complete renewal path at
+five-second cadence. After the last managed release check the kernel still
+has to forward and submit the frame to the uplink. No software qdisc may
+hold it on that segment. Scheduler time and physical NIC buffering after
+release have no measured deadline bound yet and are part of the hardware trial.
 
 The kernel reads `bpf_ktime_get_boot_ns`. A suspended or stopped process is
 unnecessary for expiry. Each hook has a pinned deny link. The preceding
 permit link is held only by a close-on-exec daemon descriptor, so process
 death removes permission and leaves deny installed. Restart verifies the
-owned interface, reciprocal veth and TCX links, closes the gate, then opens the
-journal. Uninstall deletes the owned WireGuard link and veth pair before
-removing the pins. The installer owns cleanup of the surrounding bridges and
-namespace.
+owned interface, reciprocal veth, TCX links and deny program tags, then opens
+the journal with admission closed. Each pinned link has a program pin whose
+ID and tag must match the link and a freshly loaded deny program. An older
+pin layout or a state pin lost while boundary pins remain requires reprovisioning
+with the veth down. Detected missing or changed admission hooks put the owned
+tunnel and inside veth down on grant update. The runtime lock also protects a
+boot-bound create intent written before the exclusive WireGuard creation
+transaction. Restart adopts an unmarked link only when that intent matches
+and the link is down with no key, peers, listen port or mark. The alias is a
+public marker that any administrator with `CAP_NET_ADMIN` in the namespace
+can copy. Uninstall deletes the owned WireGuard link and veth pair before
+removing the pins. `LinuxAdapter::resume_uninstall` can finish pin removal
+after an interrupted cleanup once the configured names are absent. The
+installer owns cleanup of surrounding bridges and the namespace.
 
 An nftables set timeout would sit before the transmit qdisc and its jiffies
 timeout does not express a suspend-aware absolute deadline. TCX on the
@@ -325,7 +357,7 @@ software boundary places a check after the managed queue and supports
 drop-on-death using independent link lifetimes. The short eBPF program is
 assembled from the Linux UAPI in Rust and loaded directly with `BPF_PROG_LOAD`.
 There is no prebuilt object or extra compiler. It uses MIT-compatible helpers
-and links no WireGuard implementation. The Linux-only `libc` dependency
+and links no WireGuard implementation. The `libc` dependency
 provides socket, clock and syscall bindings.
 [Linux BPF UAPI](https://github.com/torvalds/linux/blob/v6.12/include/uapi/linux/bpf.h)
 
@@ -334,23 +366,31 @@ peer owner for an exact allowed prefix. Installing the old and new key on
 the same device would move that prefix between them. The controller must
 supply zero overlap for Linux nodes. Installation closes the gate while
 removing native peers and their sessions, rebuilding the complete key and
-host-prefix set, and publishing its stamp. Read-back parses the kernel
-dump. An independent endpoint read reports each peer's one roaming endpoint.
-Path installation confirms the chosen endpoint; WireGuard can update it on
+host-prefix set in bounded netlink batches, and publishing its stamp. Read-back
+compares the native device identity, listen port, disabled fwmark, preshared
+keys and persistent keepalive, the allowed addresses and exact overlay routes.
+`apply` and grant updates detect out-of-band changes through these reads.
+An independent endpoint read reports each peer's one roaming endpoint. Path
+installation confirms the chosen endpoint, and WireGuard can update it on
 authenticated traffic.
 
 After one side rebuilds its peers, the hosted fixture initiates traffic from
 that side to establish a fresh session before testing the reverse direction.
-The other side may still send with its previous session until WireGuard retries
-the handshake. The fixture checks that the old key cannot reconnect during
-rotation and tests delivery with the new key after the remote node switches.
+The other side may still send with its previous session until WireGuard's
+roughly 15-second new-handshake timer fires. During revocation and rotation the
+fixture observes old-session ciphertext and checks that it produces no plaintext
+on the rebuilt interface. It checks delivery after the remote node switches keys.
 
 The required Ubuntu 24.04 `Linux mesh wire` job uses disposable namespaces
 and the same script available to operators. It checks WireGuard and TCX
-availability, first-grant and revision fencing, traffic exchange, removal
-and rotation, native prefix mismatch, a stopped and killed daemon, restart,
-relayed UDP, a delayed packet held with netem, foreign-interface ownership
-and uninstall. The required mesh-control matrix also runs the pure netlink codec
+availability, first-grant and revision fencing, ten live renewals with traffic
+in both directions, removal and rotation, refusal to reopen after drift, a
+stopped and killed daemon, restart, relayed UDP, deadline and generation drops
+with an ordinary WireGuard datagram held in netem, ownership and uninstall.
+Far-uplink captures check fenced egress independently of the reply path.
+Test binaries repeat selected scenarios with the egress, revision or release
+deadline check disabled individually and require the corresponding assertion
+to fail. The required mesh-control matrix also runs the pure netlink codec
 and instruction tests on Ubuntu, macOS and Windows. The hosted runner
 cannot establish physical suspend behavior or downstream NIC buffering.
 For trial 3, put an authorized physical Linux test node to sleep with

@@ -1,5 +1,5 @@
 //! Native-endian Linux Netlink UAPI. Socket addresses preserve network order.
-use crate::{EnforcedPeer, PeerStats, PublicKey};
+use crate::{AppliedRevision, EnforcedPeer, Gate, PeerStats, PublicKey, Tick};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -9,6 +9,7 @@ pub const REQUEST: u16 = 1;
 pub const ACK: u16 = 4;
 pub const DUMP: u16 = 0x300;
 pub const CREATE_EXCLUSIVE: u16 = 0x600;
+pub const ECHO: u16 = 8;
 pub const ERROR: u16 = 2;
 pub const DONE: u16 = 3;
 pub const INTERRUPTED: u16 = 0x10;
@@ -29,6 +30,10 @@ const WG_REPLACE_PEERS: u32 = 1;
 const WG_REMOVE_PEER: u32 = 1;
 const WG_REPLACE_ALLOWED: u32 = 2;
 const WG_UPDATE_ONLY: u32 = 4;
+
+pub fn live_renewal(now: Tick, stamp: Option<AppliedRevision>, previous: Gate, next: Gate) -> bool {
+    crate::continuous_grant(now, stamp, Some(previous), Some(next))
+}
 
 pub fn malformed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid Linux netlink response")
@@ -117,6 +122,53 @@ pub fn messages(mut data: &[u8]) -> io::Result<Vec<Message<'_>>> {
     Ok(result)
 }
 
+pub fn ack<'a>(
+    message: &Message<'a>,
+    expected: &[u8; 16],
+) -> io::Result<Option<(i32, Option<&'a str>)>> {
+    let error = status(message.data)?;
+    if message.data.get(4..16) != Some(&expected[..12]) || message.data.len() < 20 {
+        return Err(malformed());
+    }
+    let payload = if error == 0 || message.flags & 0x100 != 0 {
+        20 // NLM_F_CAPPED
+    } else {
+        4 + (u32_at(expected, 0)? as usize).next_multiple_of(4)
+    };
+    status_result(message, error, payload)
+}
+
+pub fn done<'a>(message: &Message<'a>) -> io::Result<Option<(i32, Option<&'a str>)>> {
+    status_result(message, status(message.data)?, 4)
+}
+
+fn status(data: &[u8]) -> io::Result<i32> {
+    let error = u32_at(data, 0)? as i32;
+    if error > 0 {
+        return Err(malformed());
+    }
+    error.checked_neg().ok_or_else(malformed)
+}
+
+fn status_result<'a>(
+    message: &Message<'a>,
+    error: i32,
+    offset: usize,
+) -> io::Result<Option<(i32, Option<&'a str>)>> {
+    let tail = message.data.get(offset..).ok_or_else(malformed)?;
+    let mut detail = None;
+    if message.flags & 0x200 != 0 {
+        for Attr(kind, value) in attrs(tail)? {
+            if kind == 1 {
+                detail = Some(text(value)?);
+            }
+        }
+    } else if !tail.is_empty() {
+        return Err(malformed());
+    }
+    Ok((error != 0).then_some((error, detail)))
+}
+
 pub fn request(kind: u16, flags: u16, sequence: u32, body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(16 + body.len());
     bytes.extend(((16 + body.len()) as u32).to_ne_bytes());
@@ -137,17 +189,21 @@ pub struct Link {
     pub peer: Option<u32>,
     pub namespace: Option<u32>,
     pub master: Option<u32>,
+    pub up: bool,
+    pub qdisc: String,
 }
 
 pub fn link(data: &[u8]) -> io::Result<Link> {
     let mut result = Link {
         index: u32_at(data, 4)?,
+        up: u32_at(data, 8)? & 1 != 0,
         ..Link::default()
     };
     for Attr(kind, value) in attrs(data.get(16..).ok_or_else(malformed)?)? {
         match kind {
             3 => result.name = text(value)?.to_owned(),
             5 => result.peer = Some(u32_at(value, 0)?),
+            6 => result.qdisc = text(value)?.to_owned(),
             10 => result.master = Some(u32_at(value, 0)?),
             18 => {
                 for Attr(kind, value) in attrs(value)? {
@@ -201,10 +257,45 @@ pub fn owned_wireguard(link: Option<Link>, name: &str, owner: &str) -> io::Resul
     if link.index == 0 || link.kind != "wireguard" || link.owner != owner {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "foreign Linux mesh interface",
+            format!("foreign Linux mesh interface {name}; remove an abandoned unmarked link only after verifying ownership"),
         ));
     }
     Ok(Some(link.index))
+}
+
+pub fn inert_unmarked(link: &Link, name: &str, intent: bool, device: &Device) -> bool {
+    intent
+        && link.name == name
+        && link.index != 0
+        && link.kind == "wireguard"
+        && link.owner.is_empty()
+        && !link.up
+        && !device.has_key
+        && device.port == Some(0)
+        && device.mark == Some(0)
+}
+
+pub fn outside_queue_free(outside: &Link, bridge: &Link, links: &[Link]) -> io::Result<u32> {
+    let mut uplinks = links
+        .iter()
+        .filter(|link| link.master == Some(bridge.index) && link.index != outside.index);
+    let uplink = uplinks
+        .next()
+        .ok_or_else(|| io::Error::other("mesh outside bridge has no uplink"))?;
+    if uplinks.next().is_some() || uplink.owner != bridge.owner {
+        return Err(io::Error::other(
+            "mesh outside bridge must have one owned uplink",
+        ));
+    }
+    for link in [outside, bridge, uplink] {
+        if !(link.qdisc == "noqueue" || (!link.up && link.qdisc == "noop")) {
+            return Err(io::Error::other(format!(
+                "mesh downstream interface {} requires noqueue, found {:?}",
+                link.name, link.qdisc
+            )));
+        }
+    }
+    Ok(uplink.index)
 }
 
 pub fn prefix(ip: IpAddr) -> (u16, u8, Vec<u8>) {
@@ -255,7 +346,7 @@ pub fn route_request(index: u32, address: IpAddr) -> Vec<u8> {
 
 pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
     let header = data.get(..12).ok_or_else(malformed)?;
-    if header[4..8] != [254, 99, 253, 1] {
+    if header[2..8] != [0, 0, 254, 99, 253, 1] {
         return Ok(None);
     }
     let attrs = attrs(&data[12..])?;
@@ -264,6 +355,14 @@ pub fn route(data: &[u8], index: u32) -> io::Result<Option<IpAddr>> {
         .any(|field| field.0 == 4 && u32_at(field.1, 0).ok() == Some(index))
     {
         return Ok(None);
+    }
+    if attrs.iter().any(|field| {
+        matches!(field.0, 5 | 9 | 18 | 30)
+            || (field.0 == 15 && u32_at(field.1, 0).ok() != Some(254))
+    }) {
+        return Err(io::Error::other(
+            "unexpected next hop or table for mesh host route",
+        ));
     }
     attrs
         .iter()
@@ -305,6 +404,7 @@ pub fn set_device(index: u32, private: &PublicKey, port: u16) -> Vec<u8> {
     let mut bytes = wg_request(1, index);
     attr(&mut bytes, 3, private);
     attr(&mut bytes, 6, &port.to_ne_bytes());
+    attr(&mut bytes, 7, &0u32.to_ne_bytes());
     bytes
 }
 
@@ -312,6 +412,30 @@ pub fn clear_peers(index: u32) -> Vec<u8> {
     let mut bytes = wg_request(1, index);
     attr(&mut bytes, 5, &WG_REPLACE_PEERS.to_ne_bytes());
     bytes
+}
+
+pub fn replace_peers<'a>(
+    index: u32,
+    peers: impl IntoIterator<Item = (&'a PublicKey, &'a BTreeSet<IpAddr>, Option<SocketAddr>)>,
+) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut header = clear_peers(index);
+    let mut group = Vec::new();
+    for (key, addresses, endpoint) in peers {
+        let fields = peer_fields(key, WG_REPLACE_ALLOWED, Some(addresses), endpoint);
+        if group.len() + fields.len() + 4 > 16 * 1024 {
+            nested(&mut header, 8, &group);
+            frames.push(header);
+            header = wg_request(1, index);
+            group.clear();
+        }
+        nested(&mut group, 0, &fields);
+    }
+    if !group.is_empty() {
+        nested(&mut header, 8, &group);
+    }
+    frames.push(header);
+    frames
 }
 
 pub fn set_peer(
@@ -339,6 +463,19 @@ fn peer_request(
     endpoint: Option<SocketAddr>,
 ) -> Vec<u8> {
     let mut bytes = wg_request(1, index);
+    let fields = peer_fields(key, flags, addresses, endpoint);
+    let mut peers = Vec::new();
+    nested(&mut peers, 0, &fields);
+    nested(&mut bytes, 8, &peers);
+    bytes
+}
+
+fn peer_fields(
+    key: &PublicKey,
+    flags: u32,
+    addresses: Option<&BTreeSet<IpAddr>>,
+    endpoint: Option<SocketAddr>,
+) -> Vec<u8> {
     let mut fields = Vec::new();
     attr(&mut fields, 1, key);
     attr(&mut fields, 3, &flags.to_ne_bytes());
@@ -357,10 +494,7 @@ fn peer_request(
         }
         nested(&mut fields, 9, &allowed);
     }
-    let mut peers = Vec::new();
-    nested(&mut peers, 0, &fields);
-    nested(&mut bytes, 8, &peers);
-    bytes
+    fields
 }
 
 fn socket_address(address: SocketAddr) -> Vec<u8> {
@@ -406,6 +540,46 @@ pub struct KernelPeer {
     pub handshake_wall: Option<Duration>,
 }
 
+#[derive(Default)]
+pub struct Device {
+    pub name: Option<String>,
+    pub has_key: bool,
+    pub public_key: Option<PublicKey>,
+    pub port: Option<u16>,
+    pub mark: Option<u32>,
+}
+
+pub fn device(index: u32, fragments: &[Vec<u8>]) -> io::Result<Device> {
+    let mut result = Device::default();
+    let mut saw_index = false;
+    for fragment in fragments {
+        if fragment.get(..4) != Some(&[0, 1, 0, 0]) {
+            return Err(malformed());
+        }
+        for Attr(kind, value) in attrs(&fragment[4..])? {
+            match kind {
+                1 if u32_at(value, 0)? == index => saw_index = true,
+                1 => return Err(malformed()),
+                2 => result.name = Some(text(value)?.to_owned()),
+                3 | 4 => {
+                    let key = PublicKey::try_from(value).map_err(|_| malformed())?;
+                    result.has_key |= key != [0; 32];
+                    if kind == 4 {
+                        result.public_key = Some(key);
+                    }
+                }
+                6 => result.port = Some(u16_at(value, 0)?),
+                7 => result.mark = Some(u32_at(value, 0)?),
+                _ => {}
+            }
+        }
+    }
+    if !saw_index {
+        return Err(malformed());
+    }
+    Ok(result)
+}
+
 impl KernelPeer {
     pub fn projection(self) -> EnforcedPeer {
         EnforcedPeer {
@@ -442,6 +616,16 @@ pub fn peers(
                         let peer = peers.entry(key).or_default();
                         for Attr(kind, value) in fields {
                             match kind {
+                                2 if value.len() != 32 || value.iter().any(|&byte| byte != 0) => {
+                                    return Err(io::Error::other(
+                                        "unexpected WireGuard preshared key",
+                                    ));
+                                }
+                                5 if u16_at(value, 0)? != 0 => {
+                                    return Err(io::Error::other(
+                                        "unexpected WireGuard persistent keepalive",
+                                    ));
+                                }
                                 4 => peer.endpoint = Some(endpoint(value)?),
                                 6 => {
                                     let sec = u64_at(value, 0)?;
@@ -489,6 +673,161 @@ pub fn peers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renews_only_across_continuous_admission() {
+        let stamp = Some(AppliedRevision {
+            epoch: 8,
+            revision: 5,
+        });
+        let prior = Gate {
+            epoch: 8,
+            required_revision: 4,
+            deadline: Tick::from_secs(5),
+        };
+        let next = Gate {
+            required_revision: 5,
+            deadline: Tick::from_secs(10),
+            ..prior
+        };
+        assert!(live_renewal(Tick::from_secs(4), stamp, prior, next));
+        assert!(!live_renewal(Tick::from_secs(5), stamp, prior, next));
+        assert!(!live_renewal(
+            Tick::from_secs(4),
+            stamp,
+            prior,
+            Gate {
+                required_revision: 6,
+                ..next
+            }
+        ));
+        assert!(!live_renewal(
+            Tick::from_secs(4),
+            stamp,
+            prior,
+            Gate { epoch: 9, ..next }
+        ));
+        assert!(!live_renewal(Tick::from_secs(4), None, prior, next));
+    }
+
+    #[test]
+    fn downstream_accepts_only_one_owned_queue_free_uplink() {
+        let outside = Link {
+            index: 2,
+            master: Some(3),
+            qdisc: "noqueue".into(),
+            ..Link::default()
+        };
+        let outer = Link {
+            index: 3,
+            owner: "owner".into(),
+            qdisc: "noqueue".into(),
+            ..Link::default()
+        };
+        let mut ports = vec![Link {
+            index: 4,
+            master: Some(3),
+            owner: "owner".into(),
+            qdisc: "noqueue".into(),
+            ..Link::default()
+        }];
+        assert_eq!(outside_queue_free(&outside, &outer, &ports).unwrap(), 4);
+        ports[0].qdisc = "netem".into();
+        assert!(outside_queue_free(&outside, &outer, &ports).is_err());
+        ports[0].qdisc = "noqueue".into();
+        ports.push(Link {
+            index: 5,
+            master: Some(3),
+            ..Link::default()
+        });
+        assert!(outside_queue_free(&outside, &outer, &ports).is_err());
+    }
+
+    #[test]
+    fn abandoned_link_requires_matching_intent_and_inert_native_state() {
+        let mut link = Link {
+            index: 7,
+            name: "mesh-wg".into(),
+            kind: "wireguard".into(),
+            ..Link::default()
+        };
+        let mut device = Device {
+            port: Some(0),
+            mark: Some(0),
+            ..Device::default()
+        };
+        assert!(inert_unmarked(&link, "mesh-wg", true, &device));
+        assert!(!inert_unmarked(&link, "mesh-wg", false, &device));
+        assert!(!inert_unmarked(&link, "another", true, &device));
+        link.up = true;
+        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        link.up = false;
+        device.has_key = true;
+        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+        device.has_key = false;
+        device.port = Some(51820);
+        assert!(!inert_unmarked(&link, "mesh-wg", true, &device));
+    }
+
+    #[test]
+    fn capped_ack_validates_request_header_and_exposes_extended_error() {
+        let request = request(
+            NEW_LINK,
+            ACK | CREATE_EXCLUSIVE,
+            18,
+            &create_link("mesh-wg"),
+        );
+        let mut body = (-22i32).to_ne_bytes().to_vec();
+        body.extend(&request[..16]);
+        attr(&mut body, 1, b"invalid link attribute\0");
+        let message = Message {
+            kind: ERROR,
+            flags: 0x300,
+            sequence: 18,
+            data: &body,
+        };
+        assert_eq!(
+            ack(&message, request[..16].try_into().unwrap()).unwrap(),
+            Some((22, Some("invalid link attribute")))
+        );
+        let mut wrong = <[u8; 16]>::try_from(&request[..16]).unwrap();
+        wrong[8] ^= 1;
+        assert!(ack(&message, &wrong).is_err());
+        let short = Message {
+            data: &body[..19],
+            ..message
+        };
+        assert!(ack(&short, request[..16].try_into().unwrap()).is_err());
+    }
+
+    #[test]
+    fn peer_batches_replace_once_and_preserve_every_host_route() {
+        let addresses: BTreeSet<_> = (1..=32)
+            .map(|host| IpAddr::from([10, 0, 0, host]))
+            .collect();
+        let keys: Vec<_> = (0..100u32)
+            .map(|id| {
+                let mut key = [0; 32];
+                key[..4].copy_from_slice(&id.to_ne_bytes());
+                key
+            })
+            .collect();
+        let frames = replace_peers(7, keys.iter().map(|key| (key, &addresses, None)));
+        assert!(frames.len() > 1);
+        let mut peers = 0;
+        for (index, frame) in frames.iter().enumerate() {
+            let fields = attrs(&frame[4..]).unwrap();
+            assert_eq!(fields.iter().any(|field| field.0 == 5), index == 0);
+            let nested_peers = attrs(fields.iter().find(|field| field.0 == 8).unwrap().1).unwrap();
+            peers += nested_peers.len();
+            for peer in nested_peers {
+                let fields = attrs(peer.1).unwrap();
+                let routes = fields.iter().find(|field| field.0 == 9).unwrap();
+                assert_eq!(attrs(routes.1).unwrap().len(), addresses.len());
+            }
+        }
+        assert_eq!(peers, keys.len());
+    }
 
     // Fixed little-endian fixture for WG_CMD_GET_DEVICE, including a scoped
     // IPv6 endpoint, a public-key fixture and one allowed IPv4 host address.

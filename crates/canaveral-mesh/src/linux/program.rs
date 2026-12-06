@@ -122,6 +122,27 @@ pub fn admit(mode: Mode, state: i32, relay: i32) -> Vec<Instruction> {
     code
 }
 
+#[cfg(all(test, target_os = "linux", feature = "linux-wire-tests"))]
+pub(super) fn fixture_mutation(code: &mut [Instruction], hook: &str) {
+    let opcode = match std::env::var("MESH_FIXTURE_MUTATION").as_deref() {
+        Ok("revision") => 0xad,
+        Ok("deadline") if hook == "to-outside" => 0x3d,
+        Ok("egress") if matches!(hook, "overlay-out" | "from-inside" | "to-outside") => 0x3d,
+        _ => return,
+    };
+    // The first deadline branch guards the whole mesh state. Leave the local
+    // relay permit comparisons intact.
+    let guard = code.iter_mut().find(|insn| insn.code == opcode).unwrap();
+    *guard = Instruction::new(0x05, 0, 0, 0, 0);
+}
+
+#[cfg(all(test, target_os = "linux", feature = "linux-wire-tests"))]
+pub(super) fn fixture_pass() -> Vec<Instruction> {
+    let mut code = deny();
+    code[0].immediate = 0;
+    code
+}
+
 fn lookup(code: &mut Vec<Instruction>, fd: i32) {
     code.extend([
         Instruction::new(0x18, 1, 1, 0, fd), // pseudo map fd, ldimm64

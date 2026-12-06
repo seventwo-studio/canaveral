@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 const MAP_CREATE: u32 = 0;
@@ -75,26 +76,71 @@ pub struct KernelGate {
 
 struct Hook {
     path: PathBuf,
+    program_path: PathBuf,
     index: u32,
     attach_type: u32,
     mode: Option<program::Mode>,
     deny: OwnedFd,
+    tag: [u8; 8],
     // These are never pinned or inherited. Death detaches the permit programs.
     permit: Option<OwnedFd>,
 }
 
 impl KernelGate {
+    pub fn private_directory(directory: &Path) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(directory)?;
+        // SAFETY: geteuid has no pointer arguments or side effects.
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o777 != 0o700
+        {
+            return Err(io::Error::other(format!(
+                "mesh pin directory {} must be owned by the service with mode 0700",
+                directory.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn preflight(directory: &Path, index: u32) -> io::Result<()> {
+        Self::private_directory(directory)?;
+        let path = CString::new(directory.as_os_str().as_bytes())?;
+        // SAFETY: statfs writes this initialized result struct.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(path.as_ptr(), &mut stat) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if stat.f_type as u64 != 0xcafe4a11 {
+            return Err(io::Error::other("mesh pin directory is not on bpffs"));
+        }
+        for attach_type in [program::INGRESS, program::EGRESS] {
+            context(
+                load(&program::deny(), attach_type),
+                "probe mesh BPF program load (CAP_BPF and CAP_NET_ADMIN)",
+            )?;
+            context(
+                query(index, attach_type),
+                "probe mesh TCX query (Linux 6.6+ with TCX)",
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn open(directory: &Path) -> io::Result<Self> {
-        match fs::create_dir(directory) {
+        match fs::DirBuilder::new().mode(0o700).create(directory) {
             Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(directory)?.file_type().is_dir() {
-                    return Err(io::Error::other(
-                        "mesh BPF pin directory is not a directory",
-                    ));
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
+        }
+        Self::private_directory(directory)?;
+        let has_boundary = fs::read_dir(directory)?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|entry| entry.file_name() != "state" && entry.file_name() != "relay");
+        if has_boundary && !directory.join("state").try_exists()? {
+            return Err(io::Error::other(
+                "mesh boundary pins survive without state; fence and reprovision the boundary",
+            ));
         }
         let state_map = context(
             open_map(&directory.join("state"), STATE_LEN, 1),
@@ -112,7 +158,7 @@ impl KernelGate {
         };
         match this.state() {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => context(
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !has_boundary => context(
                 this.set_state(State::default()),
                 "initialize BPF gate state",
             )?,
@@ -150,13 +196,19 @@ impl KernelGate {
         mode: Option<program::Mode>,
     ) -> io::Result<()> {
         let path = self.directory.join(label);
+        let program_path = self.directory.join(format!("{label}-prog"));
+        let prog = load(&program::deny(), attach_type)?;
+        let tag = info::<64>(&prog)?[8..16].try_into().unwrap();
         let deny = match object(&path, None) {
             Ok(fd) => fd,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if !context(query(index, attach_type), "query empty TCX chain")?.is_empty() {
                     return Err(io::Error::other("foreign TCX program on mesh boundary"));
                 }
-                let prog = load(&program::deny(), attach_type)?;
+                // With no attached link, a leftover program pin is safe to
+                // replace in this private directory.
+                unlink(&program_path)?;
+                object(&program_path, Some(&prog))?;
                 let link = context(
                     attach(&prog, index, attach_type, None),
                     "attach TCX deny link",
@@ -175,15 +227,18 @@ impl KernelGate {
             || wire::u32_at(&info, 16)? != index
             || wire::u32_at(&info, 20)? != attach_type
             || context(query(index, attach_type), "verify pinned TCX deny chain")? != [id]
+            || !expected_deny(&info, &program_path, &tag)?
         {
             return Err(io::Error::other("unexpected TCX links on mesh boundary"));
         }
         self.hooks.push(Hook {
             path,
+            program_path,
             index,
             attach_type,
             mode,
             deny,
+            tag,
             permit: None,
         });
         Ok(())
@@ -235,6 +290,60 @@ impl KernelGate {
         result
     }
 
+    pub fn renew(
+        &self,
+        now: crate::Tick,
+        stamp: AppliedRevision,
+        previous: Gate,
+        next: Gate,
+    ) -> io::Result<bool> {
+        let mut state = self.state()?;
+        if state.stamp != Some(stamp)
+            || state.epoch != previous.epoch
+            || u128::from(state.deadline) != previous.deadline.as_nanos()
+            || state.required != previous.required_revision
+        {
+            return Err(io::Error::other("Linux mesh gate changed before renewal"));
+        }
+        if !wire::live_renewal(now, state.stamp, previous, next) {
+            return Ok(false);
+        }
+        state.deadline =
+            u64::try_from(next.deadline.as_nanos()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        state.required = next.required_revision;
+        self.set_state(state)?;
+        Ok(true)
+    }
+
+    pub fn verify(&self) -> io::Result<()> {
+        for (name, expected) in [("state", &self.state_map), ("relay", &self.relay_map)] {
+            let current = object(&self.directory.join(name), None)?;
+            if wire::u32_at(&info::<64>(&current)?, 4)? != wire::u32_at(&info::<64>(expected)?, 4)?
+            {
+                return Err(io::Error::other(format!("pinned mesh {name} map changed")));
+            }
+        }
+        for hook in &self.hooks {
+            let deny = info::<64>(&hook.deny)?;
+            let deny_id = wire::u32_at(&deny, 4)?;
+            let pinned = object(&hook.path, None)?;
+            if wire::u32_at(&info::<64>(&pinned)?, 4)? != deny_id
+                || !expected_deny(&deny, &hook.program_path, &hook.tag)?
+            {
+                return Err(io::Error::other("mesh TCX deny pin or program changed"));
+            }
+            let mut ids = Vec::new();
+            if let Some(permit) = &hook.permit {
+                ids.push(wire::u32_at(&info::<64>(permit)?, 4)?);
+            }
+            ids.push(deny_id);
+            if query(hook.index, hook.attach_type)? != ids {
+                return Err(io::Error::other("mesh TCX chain changed"));
+            }
+        }
+        Ok(())
+    }
+
     fn attach_permits(&mut self) -> io::Result<()> {
         for hook in &mut self.hooks {
             let id = wire::u32_at(&info::<64>(&hook.deny)?, 4)?;
@@ -244,8 +353,14 @@ impl KernelGate {
             let Some(mode) = hook.mode else {
                 continue;
             };
-            let instructions =
+            #[allow(unused_mut)]
+            let mut instructions =
                 program::admit(mode, self.state_map.as_raw_fd(), self.relay_map.as_raw_fd());
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            program::fixture_mutation(
+                &mut instructions,
+                hook.path.file_name().unwrap().to_str().unwrap(),
+            );
             let prog = load(&instructions, hook.attach_type)?;
             let permit = attach(&prog, hook.index, hook.attach_type, Some(&hook.deny))?;
             let permit_id = wire::u32_at(&info::<64>(&permit)?, 4)?;
@@ -303,13 +418,82 @@ impl KernelGate {
     }
 
     pub fn remove(&mut self) -> io::Result<()> {
-        self.close()?;
-        for hook in self.hooks.drain(..) {
-            fs::remove_file(hook.path)?;
+        self.detach_permits();
+        Self::remove_pins(&self.directory)?;
+        self.hooks.clear();
+        Ok(())
+    }
+
+    pub fn remove_overlay(&mut self) -> io::Result<()> {
+        for label in ["overlay-in", "overlay-out"] {
+            unlink(&self.directory.join(label))?;
+            unlink(&self.directory.join(format!("{label}-prog")))?;
         }
-        fs::remove_file(self.directory.join("state"))?;
-        fs::remove_file(self.directory.join("relay"))?;
-        fs::remove_dir(&self.directory)
+        self.hooks.retain(|hook| {
+            !hook
+                .path
+                .file_name()
+                .is_some_and(|name| name == "overlay-in" || name == "overlay-out")
+        });
+        Ok(())
+    }
+
+    pub fn remove_pins(directory: &Path) -> io::Result<()> {
+        match Self::private_directory(directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        }
+        for name in [
+            "from-inside",
+            "to-outside",
+            "from-outside",
+            "to-inside",
+            "outside-host",
+            "overlay-in",
+            "overlay-out",
+            "relay",
+            "state",
+            "probe-in",
+            "probe-out",
+        ] {
+            unlink(&directory.join(name))?;
+            unlink(&directory.join(format!("{name}-prog")))?;
+        }
+        fs::remove_dir(directory)
+    }
+
+    pub fn verify_boundary_detached(directory: &Path) -> io::Result<()> {
+        match Self::private_directory(directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        }
+        for label in [
+            "from-inside",
+            "to-outside",
+            "from-outside",
+            "to-inside",
+            "overlay-in",
+            "overlay-out",
+        ] {
+            match object(&directory.join(label), None) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Ok(link) if wire::u32_at(&info::<64>(&link)?, 16)? == 0 => {}
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "cannot remove attached mesh pin {label}"
+                    )))
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unlink(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -383,6 +567,18 @@ fn info<const N: usize>(fd: &OwnedFd) -> io::Result<[u8; N]> {
     put64(&mut attributes, 8, output.as_mut_ptr() as u64);
     syscall(OBJ_INFO, &mut attributes)?;
     Ok(output)
+}
+
+fn expected_deny(link: &[u8], path: &Path, tag: &[u8; 8]) -> io::Result<bool> {
+    let fd = context(
+        object(path, None),
+        format_args!(
+            "read verifier pin {}; reprovision an older boundary with the veth down",
+            path.display()
+        ),
+    )?;
+    let program = info::<64>(&fd)?;
+    Ok(wire::u32_at(link, 8)? == wire::u32_at(&program, 4)? && program[8..16] == *tag)
 }
 
 fn query(index: u32, attach_type: u32) -> io::Result<Vec<u32>> {
@@ -493,4 +689,31 @@ pub(super) fn probe_tcx(index: u32, attach_type: u32) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "linux-wire-tests"))]
+pub(super) fn probe_pin_integrity(directory: &Path, index: u32) -> io::Result<()> {
+    let mut gate = KernelGate::open(directory)?;
+    gate.protect("probe-in", index, program::INGRESS, program::Mode::Release)?;
+    fs::remove_file(directory.join("state"))?;
+    let error = KernelGate::open(directory).err().ok_or_else(|| {
+        io::Error::other("reinitialized a missing state pin with live boundary pins")
+    })?;
+    if !error.to_string().contains("survive without state") {
+        return Err(error);
+    }
+    object(&directory.join("state"), Some(&gate.state_map))?;
+    let pass = load(&program::fixture_pass(), program::INGRESS)?;
+    let mut attributes = [0; 16];
+    put32(&mut attributes, 0, gate.hooks[0].deny.as_raw_fd() as u32);
+    put32(&mut attributes, 4, pass.as_raw_fd() as u32);
+    syscall(29, &mut attributes)?; // BPF_LINK_UPDATE
+    let mut restarted = KernelGate::open(directory)?;
+    let error = restarted
+        .protect("probe-in", index, program::INGRESS, program::Mode::Release)
+        .expect_err("adopted a pinned link with a changed program");
+    if !error.to_string().contains("unexpected TCX links") {
+        return Err(error);
+    }
+    gate.remove()
 }

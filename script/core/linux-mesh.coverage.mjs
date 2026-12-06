@@ -20,12 +20,12 @@ export const nodeRuns = [{
 
 export function derive(add, rustMembers) {
   const file = 'crates/canaveral-mesh/src/linux/native.rs';
+  const operations = new Set();
   for (const name of ['LinuxAdapter', 'LinuxClock', 'LinuxConfig']) {
-    add('mesh-linux-operation', rustMembers(file, `impl ${name}\\b`, /^    pub fn (\w+)\b/gm)
-      .map(method => `${name}.${method}`));
+    for (const method of rustMembers(file, `impl ${name}\\b`, /^    pub fn (\w+)\b/gm)) operations.add(`${name}.${method}`);
   }
   for (const [trait, type] of [['Adapter', 'LinuxAdapter'], ['ContinuousClock', 'LinuxClock']]) {
-    add('mesh-linux-operation', rustMembers(file, `impl ${trait} for ${type}\\b`, /^    fn (\w+)\b/gm)
-      .map(method => `${type}.${method}`));
+    for (const method of rustMembers(file, `impl ${trait} for ${type}\\b`, /^    fn (\w+)\b/gm)) operations.add(`${type}.${method}`);
   }
+  add('mesh-linux-operation', [...operations]);
 }
