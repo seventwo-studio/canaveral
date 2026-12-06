@@ -64,5 +64,22 @@ jobs:
           persist-credentials: false
       - run: bash script/core/check-linux.sh
 
+  lab:
+    name: Lab harness (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: node --test script/lab/lab.test.mjs
+
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.

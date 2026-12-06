@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const cli = fileURLToPath(new URL('./lab', import.meta.url));
+
+function fixture(t) {
+  // Lima's socket path budget applies even with the fake backend.
+  const prefix = process.env.CANAVERAL_LAB_TEST_TMPDIR;
+  const root = mkdtempSync(prefix ? `${prefix}/` : '/tmp/cnv-lab-test.');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  const limaHome = root;
+  const log = join(root, 'calls');
+  const executable = (name, body) => writeFileSync(join(bin, name), body, { mode: 0o755 });
+  executable('limactl', `#!/usr/bin/env bash
+printf '%s\\0' "$@" >> "$LAB_TEST_CALLS"
+case "$2" in
+  create)
+    mkdir -p "$LIMA_HOME/$4"
+    printf 'generated configuration\\n' > "$LIMA_HOME/$4/lima.yaml"
+    ;;
+  list) printf '%s\\n' "\${LAB_TEST_INSTANCE_STATUS:-Stopped}" ;;
+  shell)
+    if [[ \${LAB_TEST_COMMAND_STATUS:-0} != 0 ]]; then
+      printf 'guest stdout\\n'
+      printf 'guest stderr\\n' >&2
+      exit "$LAB_TEST_COMMAND_STATUS"
+    fi
+    if [[ $4 == /opt/canaveral-lab ]]; then
+      cat > "$LAB_TEST_ARCHIVE"
+    fi
+    ;;
+esac
+`);
+  executable('uname', `#!/bin/bash
+case "$1" in
+  -s) echo Darwin ;;
+  -m) echo arm64 ;;
+esac
+`);
+  executable('memory_pressure', '#!/bin/bash\nexit 0\n');
+  executable('df', `#!/bin/bash
+echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'
+echo "disk 100000000 10000000 \${LAB_TEST_FREE_KIB:-90000000} 1% /"
+`);
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    CANAVERAL_LAB_HOME: limaHome,
+    LAB_TEST_CALLS: log,
+    LAB_TEST_ARCHIVE: join(root, 'source.tar'),
+  };
+  return {
+    root,
+    archive: env.LAB_TEST_ARCHIVE,
+    run(args, overrides) {
+      return spawnSync(cli, args, { env: { ...env, ...overrides }, encoding: 'utf8' });
+    },
+    calls() {
+      return existsSync(log) ? readFileSync(log, 'utf8').split('\0').slice(0, -1) : [];
+    },
+    instance(name, ownership = 'owned') {
+      const dir = join(limaHome, name);
+      mkdirSync(dir, { recursive: true });
+      const config = join(dir, 'lima.yaml');
+      const marker = join(dir, '.canaveral-lab.yaml');
+      writeFileSync(config, 'generated configuration\n');
+      if (ownership === 'owned') writeFileSync(marker, readFileSync(config));
+      if (ownership === 'modified') writeFileSync(marker, 'older configuration\n');
+      if (ownership === 'symlinked') symlinkSync(config, marker);
+      return dir;
+    },
+  };
+}
+
+test('help and invalid arguments never invoke Lima', t => {
+  const lab = fixture(t);
+  for (const verb of ['create', 'start', 'stop', 'destroy', 'sync', 'run']) {
+    assert.match(lab.run([verb, '--help']).stdout, /Usage:/);
+    assert.equal(lab.run([verb]).status, 2);
+  }
+  for (const args of [
+    ['unknown'], ['unknown', '--help'], ['create', 'cnv-lab-a', '--force'],
+    ['start', 'cnv-lab-a', '--force'], ['run', 'cnv-lab-a', 'echo', 'hello'],
+    ['run', 'cnv-lab-a', '--root', '--'], ['run', 'cnv-lab-a', '--', ''],
+    ['sync', 'cnv-lab-a', '/worktree', 'HEAD', 'extra'],
+  ]) {
+    assert.equal(lab.run(args).status, 2, args.join(' '));
+  }
+  assert.deepEqual(lab.calls(), []);
+});
+
+test('instance operations reject unsafe names and unowned or edited guests', t => {
+  const lab = fixture(t);
+  for (const name of ['', 'default', '--force', 'cnv-lab-', 'cnv-lab-..',
+    'cnv-lab-a/b', 'cnv-lab--a', 'cnv-lab-a-', 'cnv-lab-A', 'cnv-lab-' + 'a'.repeat(25)]) {
+    assert.equal(lab.run(['stop', name]).status, 2, name);
+  }
+  for (const ownership of ['foreign', 'modified', 'symlinked']) {
+    const name = `cnv-lab-${ownership}`;
+    lab.instance(name, ownership);
+    for (const args of [
+      ['start', name], ['stop', name], ['destroy', name], ['sync', name, lab.root],
+      ['run', name, '--root', '--', 'true'],
+    ]) {
+      const result = lab.run(args);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /not owned/);
+    }
+    assert.match(lab.run(['create', name]).stderr, /already exists/);
+  }
+  assert.deepEqual(lab.calls(), []);
+});
+
+test('creation bounds capacity and subsequent lifecycle operations use the owned instance', t => {
+  const lab = fixture(t);
+  const name = 'cnv-lab-a';
+  assert.match(lab.run(['create', name], { LAB_TEST_FREE_KIB: '80000000' }).stderr, /80 GiB/);
+  assert.deepEqual(lab.calls(), []);
+  lab.instance('cnv-lab-b');
+  lab.instance('cnv-lab-c');
+  const full = lab.run(['create', name], { LAB_TEST_INSTANCE_STATUS: 'Running' });
+  assert.equal(full.status, 1);
+  assert.match(full.stderr, /two lab instances/);
+  assert.ok(!lab.calls().includes('create'));
+  const created = lab.run(['create', name, '--no-nested']);
+  assert.equal(created.status, 0, created.stderr);
+  assert.equal(lab.run(['stop', name]).status, 0);
+  assert.equal(lab.run(['start', name]).status, 0);
+  assert.equal(lab.run(['destroy', name]).status, 0);
+  const calls = lab.calls();
+  assert.ok(calls.includes('--nested-virt=false'));
+  assert.ok(!calls.includes('--force'));
+  assert.equal(calls.filter(arg => arg === 'shell').length, 1, 'provision only on the first boot');
+  for (const verb of ['create', 'start', 'stop', 'delete']) assert.ok(calls.includes(verb));
+});
+
+test('run preserves arguments, stdout, stderr and the guest exit status', t => {
+  const lab = fixture(t);
+  lab.instance('cnv-lab-a');
+  lab.instance('cnv-lab-b');
+  const args = ['command', '--flag', "one 'argument'; $HOME", ''];
+  for (const [name, options, entry] of [
+    ['cnv-lab-a', [], ['env']],
+    ['cnv-lab-b', ['--root'], ['sudo', '-n', '--', 'env']],
+  ]) {
+    const result = lab.run(['run', name, ...options, '--', ...args], { LAB_TEST_COMMAND_STATUS: '23' });
+    assert.equal(result.status, 23);
+    assert.equal(result.stdout, 'guest stdout\n');
+    assert.equal(result.stderr, 'guest stderr\n');
+    const calls = lab.calls();
+    const envStart = calls.lastIndexOf(name) + 1;
+    assert.deepEqual(calls.slice(envStart, envStart + entry.length), entry);
+    assert.ok(calls.includes('CARGO_TARGET_DIR=/opt/canaveral-lab/target'));
+    assert.deepEqual(calls.slice(-args.length), args);
+  }
+});
+
+test('sync archives source edits without Git metadata or ignored build products', t => {
+  const lab = fixture(t);
+  lab.instance('cnv-lab-a');
+  const worktree = join(lab.root, 'worktree with spaces');
+  mkdirSync(worktree);
+  assert.equal(spawnSync('git', ['init', '-q', worktree]).status, 0);
+  writeFileSync(join(worktree, '.gitignore'), 'target/\n');
+  writeFileSync(join(worktree, 'source file'), 'edited\n');
+  mkdirSync(join(worktree, 'target'));
+  writeFileSync(join(worktree, 'target', 'build-product'), 'omit\n');
+  const synced = lab.run(['sync', 'cnv-lab-a', worktree]);
+  assert.equal(synced.status, 0, synced.stderr);
+  const members = spawnSync('tar', ['-tf', lab.archive], { encoding: 'utf8' });
+  assert.equal(members.status, 0, members.stderr);
+  assert.deepEqual(members.stdout.trim().split('\n').sort(), ['./.gitignore', './source file']);
+});

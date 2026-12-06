@@ -1,0 +1,140 @@
+# Linux rehearsal lab
+
+Use the lab to run privileged Linux tests on an Apple silicon Mac. Each
+result is a **single-machine rehearsal**. The architecture's
+[phase 0 and phase 1 proofs](../architecture.md#build-order) require separate
+real machines, and phase 2 requires leasing each environment kind on real
+hardware.
+
+## Start a guest
+
+Use Lima 2.3 or later and Git. Nested KVM requires an M3 or later with macOS 15
+or later. On a Mac without nested virtualisation, pass `--no-nested` to
+`create` for installer and mesh rehearsals. Verify that the guest can
+open `/dev/kvm` before running a KVM test.
+
+| Command | Effect |
+| --- | --- |
+| `script/lab/lab create cnv-lab-a` | Create, boot and provision a new guest. |
+| `script/lab/lab sync cnv-lab-a /path/to/worktree` | Copy tracked files and unignored edits from the worktree. |
+| `script/lab/lab sync cnv-lab-a /path/to/worktree COMMIT` | Copy the committed tree at a ref or SHA. |
+| `script/lab/lab run cnv-lab-a -- cargo test --locked -p canaverald` | Run in the guest source directory as the Lima user. |
+| `script/lab/lab run cnv-lab-a --root -- sh -ec 'test -c /dev/kvm; exec 3<>/dev/kvm'` | Verify root can open nested KVM inside the guest. |
+| `script/lab/lab stop cnv-lab-a` | Shut down the guest and retain its disk. |
+| `script/lab/lab start cnv-lab-a` | Boot the retained guest and retry provisioning if it did not finish. |
+| `script/lab/lab destroy cnv-lab-a` | Delete a stopped guest and its disk. |
+| `script/lab/lab --help` | Show syntax and valid names. |
+
+The template pins Ubuntu 24.04 Server ARM64 release `20261017` at
+`sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e`.
+Lima verifies the image before boot. Node 24.11.0 matches CI and is
+verified against the distribution checksums. Cargo uses the copied tree's
+`rust-toolchain.toml`, including its component list. Provisioning installs
+the Linux mesh CI tools (`iproute2`, `tcpdump`, `wireguard-tools` and
+`xxd`), their runtime prerequisites, build tools, QEMU for ARM64 and tools
+for preparing a small native boot fixture. APT resolves package updates
+through Ubuntu's signed repositories, so record the actual package and
+kernel versions with each trial.
+
+The lab uses its own Lima home at `~/.lima-canaveral`. Override it with
+an absolute `CANAVERAL_LAB_HOME` if needed. Keep that path short for
+macOS's Unix socket limit. The harness requires an instance name beginning
+with `cnv-lab-` and compares its stored ownership copy of the configuration
+before operating on it. Use a dedicated Lima home and let the harness own
+its instance definitions. Lima caches the downloaded image in its usual
+download cache. Each guest has 4 vCPUs, 6 GiB of RAM and a 30 GiB sparse disk.
+The harness checks host memory pressure and disk availability and allows at
+most two active lab guests in that Lima home. Creation requires 80 GiB free
+to allow the new disk to grow while leaving 50 GiB free.
+
+Guests share Lima's unprivileged `user-v2` network. Use
+`ip -br -4 addr show` in each guest to confirm its address before a
+multi-node trial. Only Lima's loopback SSH listener is forwarded to the Mac.
+Use `run` to reach endpoints bound to guest loopback.
+Run namespace, routing, service and account operations inside the guest.
+The template has no host mounts, SSH agent forwarding or host bridge.
+[Lima user-mode networking](https://lima-vm.io/docs/config/network/user-v2/).
+
+Use only trusted source trees. For worktree snapshots, review unignored files
+before syncing. Ignored build output, Git metadata and submodule contents
+are omitted. Each sync replaces the guest source directory and preserves
+`/opt/canaveral-lab/target`; finish commands using the current source
+before syncing another tree. Build as the Lima user and elevate the
+privileged test or helper, so the build cache stays writable by the user.
+
+`run` passes the command and its arguments through, streams stdout and
+stderr and returns the guest exit status. Use an explicit `bash -c` for
+a guest pipeline or shell expression. To record a trial, redirect both
+streams to a private file outside the repository. Include the commit SHA,
+UTC start and end times, command line, guest OS, kernel and tool versions,
+and exit status. Keep setup credentials, passwords, session files and key
+material inside the guest and out of logs. Stop all guests when finished and
+retain them if another author will reuse them. Local host tests can exercise
+the harness without Lima via `node --test script/lab/lab.test.mjs`, also
+run by the required `core/lab` job on Linux and macOS.
+
+## Reproduce the Linux suites
+
+Sync the exact ref under test. For Linux mesh, use the commands from the
+`Linux mesh wire` job on that ref after guest provisioning.
+
+```sh
+script/lab/lab run cnv-lab-a -- npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+script/lab/lab run cnv-lab-a -- node --test script/core/linux-mesh-fixture.test.mjs
+script/lab/lab run cnv-lab-a -- bash script/test_mesh_linux.sh
+```
+
+For QEMU, follow the verification section in
+`crates/canaveral-vm/README.md` on the driver ref. Build the helper and
+native test as the Lima user. Run the native test with a KVM-capable
+identity, a checksummed raw base, an ARM64 kernel and initramfs with a
+serial readiness marker. A delegated cgroup v2 subtree adds a check on
+the placement of QEMU and its watchdog. The installer uses a fresh
+systemd guest and the commands in `crates/canaveral-install/TRIAL.md`
+on the installer ref. An embedded dashboard build allows the installed
+binary to serve the production bundle through the same guest API listener.
+
+## Rehearsal map
+
+In the two-guest topology, one guest can run several daemons on separate
+addresses with separate state directories. Use distinct Linux namespaces
+for links that need independent faults. Test a clean boot with `stop`
+then `start`. For abrupt loss, forcibly stop only the disposable guest
+playing the lost host, or kill its daemon and guest process to rehearse
+process loss. For a live partition, drop traffic on the selected link
+inside the guest, leaving its supervisor runnable. Freezing processes and
+releasing them after their deadline exercises overdue admission. It does
+not reproduce host suspend, kernel clock behaviour or pre-sleep callbacks.
+
+Branch names below identify implementations or models available to try
+together once their integration exists. **Partly** means the lab can run
+a smaller proof or reproduce only part of the specified fault. The phase
+1 [acceptance list](../architecture.md#what-phase-1-must-prove) defines
+the exact workload and timing requirements.
+
+| Proof | Lab | Branches or components | Topology and remaining gap |
+| --- | --- | --- | --- |
+| 0. Single-node install | Partly | `feat/core-installer`, dashboard bundle from `feat/typescript-sdk-dashboard` | A fresh Linux guest runs both roles under systemd. The guest CLI creates an organisation, project and key and checks them after a cold boot. The macOS half needs a separate Mac or a provisioned macOS guest for rehearsal. |
+| 1.1 Three voters, host power loss | Partly | `feat/control-replication`, `feat/scheduler`, `feat/lease-heartbeats`, `feat/vm-supervised-ownership` | Guest A holds three separate voter processes and a replacement host, guest B the original KVM VM. Stop B abruptly. Voters share a physical failure domain, and the isolated branches need the integrated placement and replacement path. |
+| 1.2 Live partition, then paused and killed daemon | Partly | `feat/mesh-macos`, `feat/lease-heartbeats`, `feat/vm-supervised-ownership` | Guest A holds control and the replacement host, B the original host and its QEMU watchdog. Drop only the link inside B, then repeat with B's daemon stopped by SIGSTOP and SIGKILL. The mesh fixture and VM tests exercise separate boundaries. End-to-end fencing before replacement needs integration. |
+| 1.3 Sleep past deadline and wake | Partly | `feat/host-supervisor`, `feat/vm-supervised-ownership`, `feat/mesh-macos` | Guest A holds control, B the VM. Exercise overdue resume with B's workload frozen and authority withdrawn. Real sleep, pre-sleep pause hooks, elapsed-time semantics and mesh re-admission need native suspend and integrated wiring. |
+| 1.4 Deposed leader still receives heartbeats | Partly | `feat/control-replication`, `feat/lease-heartbeats`, `feat/host-supervisor` | Put the old voter and host in B, two voters in A. Cut old leader quorum traffic while leaving host-to-old-leader traffic. The pieces can be exercised independently. Show both refusal and a real VM stop once the transport, grants and supervisor are wired together. |
+| 1.5 Sequential leader losses and one-way split | Partly | `feat/control-replication`, `feat/lease-loss-model`, `feat/mesh-macos` | Run at least three voter processes across A and B. Drop selected directions at guest namespace boundaries and rotate the isolated voter. The model explores safety, but this arrangement shares failure domains and needs end-to-end VM replacement wiring. |
+| 1.6 Leader and membership change within one lease | Partly | `feat/control-replication`, `feat/store-membership-safety`, `feat/lease-heartbeats` | Use isolated voter processes across A and B. Replace a voter and transfer leadership while a host in B holds a lease. Can exercise membership and lease decisions, with a timed live lost-node proof still requiring their integration. |
+| 1.7 Two-node recovery with approval | Partly | `feat/lease-loss-model`, `feat/control-replication`, `feat/host-supervisor` | One voter and host per guest. Block both directions, power off B, approve recovery in A and boot B. The exact two-node guest layout fits, but operator recovery, return cleanup and duplicate-free workload restart need a complete end-to-end path. |
+| 1.8 Two of four voters lost; concurrent recovery | Partly | `feat/lease-loss-model`, `feat/store-membership-safety`, `feat/control-replication` | Two voter processes per guest. Kill one per guest, exercise concurrent recovery in the survivors and crash an acknowledger. Old epoch, cleanup acknowledgement and incarnation checks can be rehearsed in the model. The lab cannot independently power off four machines, and the full recovery path needs integration. |
+| 1.9 Relay misses a revocation | Partly | `feat/mesh-macos`, `feat/mesh-control`, `feat/lease-heartbeats` | Run relay in a guest namespace in B and peers across A and B. Block the control link delivering revocations to B, leave the data path up and test expiry then re-admission. The wire suite checks the closed relay boundary. A real control-plane revocation replay before forwarding needs integrated roles. |
+| 1.10 Planned and unplanned single-control maintenance | Partly | `feat/lease-loss-model`, `feat/lease-heartbeats`, `feat/host-supervisor` | Control in A, protected VM and supervisor in B. Stop A after acknowledged maintenance, at each pre-acknowledgement point and without warning beyond the lease. The model and supervisor cover slices. Full control maintenance issuance, propagation and restart need integration. |
+| 1.11 Default timing home-network soak | No | Integrated phase 1 branches | Two guests can soak traffic and leases over user-mode networking. Shared CPU, clocks, uplink and power cannot exercise an ordinary home network across independent machines. |
+| 2. Linux sandboxes | Partly | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`, `feat/sandbox-firecracker` driver work | Linux guest can host a nested KVM microVM if the device and Firecracker kernel work. Agent lease, isolated guest access and cleanup need the Firecracker driver and end-to-end queue integration. |
+| 2. Mobile devices | No | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`; Android and iOS drivers pending | iOS needs Xcode and a bootable macOS guest with compatible Simulator. Android needs a compatible emulator and acceleration. Neither is provisioned or integrated by this Linux lab. |
+| 2. Full desktops | Partly | `feat/vm-supervised-ownership`, `feat/ephemeral-capabilities` | A Linux guest can boot a nested QEMU desktop image. The lab does not provision a desktop image or the display, lease and guest-agent path. |
+| 2. Browser sessions | Partly | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`; browser driver pending | A Linux guest can run an isolated browser process. The browser driver, leased target and capability integration are needed to rehearse the agent-facing proof. |
+
+A macOS rehearsal would need a separate, provisioned Apple-silicon macOS
+guest booted via Virtualization.framework, a compatible restore image,
+and an operator-approved path for signing and entitling the Apple helper
+and running the system installer and userspace mesh tunnel and route
+operations inside that guest. Confirm separately whether the guest can
+run Apple virtualisation workloads and Simulator. The Linux harness
+does not provision that guest or use Mac host privileges.

@@ -1,6 +1,20 @@
 # Stable capability IDs and exact test names. See docs/core/testing.md.
 coverage:
   - capabilities:
+      - feature:lab_cli_arguments
+      - feature:lab_instance_ownership
+      - feature:lab_instance_lifecycle
+      - feature:lab_source_snapshot
+      - feature:lab_guest_command
+    checks:
+      - job: core/lab
+        tests:
+          - "lab::help and invalid arguments never invoke Lima"
+          - "lab::instance operations reject unsafe names and unowned or edited guests"
+          - "lab::creation bounds capacity and subsequent lifecycle operations use the owned instance"
+          - "lab::run preserves arguments, stdout, stderr and the guest exit status"
+          - "lab::sync archives source edits without Git metadata or ignored build products"
+  - capabilities:
       - api:getInstallation
       - api:editInstallation
       - api:getInstallationDiagnostics
