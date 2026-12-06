@@ -748,6 +748,7 @@ pub(super) fn prepare(
             let mut ledger = node_ledger(reader, node.node_id)?;
             expect_version(ledger.revision, Some(*expected_revision))?;
             request.validate()?;
+            let hold = ephemeral::assignment_hold(reader, node.node_id, at, &command.mutation)?;
             let key = RecordKey::AssignmentNode(*workload_id);
             match reader.get(&key)? {
                 Some(Record::AssignmentNode(_)) => {
@@ -781,6 +782,9 @@ pub(super) fn prepare(
             )?;
             let mut plan = write_ledger(value, ledger, at)?;
             plan.put(key, Record::AssignmentNode(node.node_id));
+            if let Some(hold) = hold {
+                ephemeral::consume_hold(&mut plan, reader, node.node_id, hold)?;
+            }
             Ok(plan)
         }
         Mutation::SetPlacementHold {

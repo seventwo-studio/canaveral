@@ -3,19 +3,136 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 const PAGE: usize = 512;
+const HOLD_SECONDS: u64 = 60;
+const REFUSALS_PER_MINUTE: u16 = 128;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Hold {
+    trigger: EphemeralPreemption,
+    expires_at: Timestamp,
+    deadline_key: Object,
+    victims: Vec<Object>,
+}
+
+fn recorded_hold(reader: &impl Reader, node: Uuid) -> StorageResult<Option<Hold>> {
+    match reader.get(&RecordKey::EphemeralHold(node))? {
+        None => Ok(None),
+        Some(Record::EphemeralHold(hold)) => Ok(Some(hold)),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn withdraw_hold(plan: &mut Plan, reader: &impl Reader, node: Uuid, hold: Hold) -> Decision<()> {
+    for &object in &hold.victims {
+        let Some(Resource::Ephemeral(mut value)) = object_resource(reader, object)? else {
+            continue;
+        };
+        if value.state == EphemeralState::PreemptionNotice {
+            let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
+            value.state = lease.notice_from.take().ok_or(StoreError::Corrupt)?;
+            lease.notice_deadline = None;
+            put_request(plan, *value)?;
+        }
+    }
+    clear_hold(plan, node, &hold);
+    Ok(())
+}
+
+fn clear_hold(plan: &mut Plan, node: Uuid, hold: &Hold) {
+    plan.put(
+        RecordKey::Subject(Subject::Object(hold.deadline_key)),
+        Record::Pruned,
+    );
+    let trigger = &hold.trigger;
+    plan.put(RecordKey::EphemeralHold(node), Record::Pruned);
+    if let EphemeralPreemption::HigherPriority {
+        project,
+        request_id,
+    } = trigger
+    {
+        plan.put(
+            RecordKey::EphemeralTrigger(request_object(*project, *request_id)),
+            Record::Pruned,
+        );
+    }
+}
+
+pub(super) fn placement_allowed(
+    reader: &impl Reader,
+    node: Uuid,
+    at: Timestamp,
+    workload: Uuid,
+    request: &PlacementRequest,
+) -> StorageResult<bool> {
+    Ok(recorded_hold(reader, node)?.is_none_or(|hold| {
+        at >= hold.expires_at || matches!(hold.trigger, EphemeralPreemption::Failover { workload_id, request: placement, .. } if workload_id == workload && placement == *request)
+    }))
+}
+
+pub(super) fn assignment_hold(
+    reader: &impl Reader,
+    node: Uuid,
+    at: Timestamp,
+    command: &Mutation,
+) -> Decision<Option<Hold>> {
+    let Some(hold) = recorded_hold(reader, node)?.filter(|hold| at < hold.expires_at) else {
+        return Ok(None);
+    };
+    let allowed = match (&hold.trigger, command) {
+        (
+            EphemeralPreemption::HigherPriority {
+                project,
+                request_id,
+            },
+            Mutation::AdmitEphemeral { expected, .. },
+        ) => expected.project == *project && expected.request_id == *request_id,
+        (
+            EphemeralPreemption::Failover {
+                workload_id,
+                request,
+                ..
+            },
+            Mutation::Assign {
+                workload_id: assigned,
+                request: shape,
+                ..
+            },
+        ) => workload_id == assigned && request == shape,
+        _ => false,
+    };
+    if allowed {
+        Ok(Some(hold))
+    } else {
+        Err(ErrorCode::Unavailable.into())
+    }
+}
+
+pub(super) fn consume_hold(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    node: Uuid,
+    hold: Hold,
+) -> Decision<()> {
+    let outcome = plan.outcome.clone();
+    withdraw_hold(plan, reader, node, hold)?;
+    plan.outcome = outcome;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Queue {
     pub(super) sequence: u64,
     pub(super) waiting: u64,
     pub(super) floor: u64,
+    pub(super) sweep_after: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Service {
-    work: u64,
-    turns: u64,
-    floor: u64,
+    pub(super) active: Option<u64>,
+    pub(super) work: u64,
+    pub(super) turns: u64,
+    pub(super) floor: u64,
 }
 
 pub(super) fn queue(reader: &impl Reader) -> StorageResult<Queue> {
@@ -34,7 +151,19 @@ fn service(reader: &impl Reader, scope: EphemeralScope) -> StorageResult<Option<
     }
 }
 
-fn policy(reader: &impl Reader, scope: EphemeralScope) -> StorageResult<EphemeralPolicy> {
+pub(super) fn ceiling(reader: &impl Reader, organisation: Uuid) -> Decision<EphemeralPolicy> {
+    required(reader, obj(Collection::Organisations, organisation))?;
+    match reader.get(&RecordKey::EphemeralCeiling(organisation))? {
+        None => Ok(EphemeralPolicy::default()),
+        Some(Record::EphemeralPolicy(value)) => Ok(value),
+        _ => Err(StoreError::Corrupt.into()),
+    }
+}
+
+fn configured_policy(
+    reader: &impl Reader,
+    scope: EphemeralScope,
+) -> StorageResult<EphemeralPolicy> {
     match reader.get(&RecordKey::EphemeralPolicy(scope))? {
         None => Ok(EphemeralPolicy::default()),
         Some(Record::EphemeralPolicy(value)) => Ok(value),
@@ -44,6 +173,21 @@ fn policy(reader: &impl Reader, scope: EphemeralScope) -> StorageResult<Ephemera
 
 pub(super) fn usage(reader: &impl Reader, scope: EphemeralScope) -> StorageResult<EphemeralUsage> {
     usage_row(reader.get(&RecordKey::EphemeralUsage(scope))?)
+}
+
+fn policy(reader: &impl Reader, scope: EphemeralScope) -> Decision<EphemeralPolicy> {
+    let own = configured_policy(reader, scope)?;
+    Ok(match scope {
+        EphemeralScope::Organisation { organisation_id } => {
+            own.narrowed(&ceiling(reader, organisation_id)?)
+        }
+        EphemeralScope::Project { project } => own.narrowed(&policy(
+            reader,
+            EphemeralScope::Organisation {
+                organisation_id: project.organisation_id,
+            },
+        )?),
+    })
 }
 
 fn usage_row(record: Option<Record>) -> StorageResult<EphemeralUsage> {
@@ -61,6 +205,25 @@ fn request_object(project: ProjectScope, request_id: Uuid) -> Object {
 fn waiting_key(sequence: u64) -> RecordKey {
     RecordKey::Subject(Subject::Object(obj(
         Collection::EphemeralWaiting,
+        Uuid::from_u128(sequence.into()),
+    )))
+}
+
+pub(super) fn rank_key(scope: EphemeralScope, service: Service) -> Option<RecordKey> {
+    let active = service.active?;
+    let organisation_id = match scope {
+        EphemeralScope::Organisation { .. } => None,
+        EphemeralScope::Project { project } => Some(project.organisation_id),
+    };
+    Some(RecordKey::Subject(Subject::Object(obj(
+        Collection::EphemeralRank { organisation_id },
+        Uuid::from_u128((u128::from(service.work) << 64) | u128::from(active)),
+    ))))
+}
+
+pub(super) fn priority_key(project: ProjectScope, priority: u8, sequence: u64) -> RecordKey {
+    RecordKey::Subject(Subject::Object(obj(
+        Collection::EphemeralPriority { project, priority },
         Uuid::from_u128(sequence.into()),
     )))
 }
@@ -86,6 +249,10 @@ fn put_request(plan: &mut Plan, request: EphemeralRequest) -> Decision<()> {
         if value.state == EphemeralState::Waiting {
             plan.put(
                 waiting_key(value.sequence),
+                Record::Resource(resource.clone()),
+            );
+            plan.put(
+                priority_key(value.project, value.spec.priority, value.sequence),
                 Record::Resource(resource.clone()),
             );
         }
@@ -132,8 +299,10 @@ pub(super) fn internal_command(mutation: &Mutation) -> bool {
         mutation,
         Mutation::AdmitEphemeral { .. }
             | Mutation::ReadyEphemeral { .. }
+            | Mutation::FailEphemeral { .. }
             | Mutation::ExpireEphemeral { .. }
             | Mutation::NoticeEphemeralPreemption { .. }
+            | Mutation::CancelEphemeralPreemption { .. }
             | Mutation::FinishEphemeralPreemption { .. }
             | Mutation::DestroyEphemeral { .. }
     )
@@ -147,6 +316,11 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
             lease_id,
         }
         | Mutation::DestroyEphemeral {
+            project,
+            request_id,
+            lease_id,
+        }
+        | Mutation::FailEphemeral {
             project,
             request_id,
             lease_id,
@@ -242,16 +416,10 @@ struct ScopeState {
     service: Service,
 }
 
-fn load_scope(
-    reader: &impl Reader,
-    scope: EphemeralScope,
-    floor: u64,
-) -> StorageResult<ScopeState> {
+fn load_scope(reader: &impl Reader, scope: EphemeralScope, floor: u64) -> Decision<ScopeState> {
     let usage = usage(reader, scope)?;
     let mut service = service(reader, scope)?.unwrap_or_default();
-    if usage.waiting.count == 0 {
-        service.work = service.work.max(floor);
-    }
+    service.work = service.work.max(floor);
     Ok(ScopeState {
         policy: policy(reader, scope)?,
         usage,
@@ -263,7 +431,7 @@ fn load_scopes(
     reader: &impl Reader,
     project: ProjectScope,
     queue: Queue,
-) -> StorageResult<[ScopeState; 2]> {
+) -> Decision<[ScopeState; 2]> {
     let [org, project] = EphemeralScope::for_project(project);
     let organisation = load_scope(reader, org, queue.floor)?;
     let project = load_scope(reader, project, organisation.service.floor)?;
@@ -291,92 +459,150 @@ pub(super) fn choose(reader: &impl Reader, at: Timestamp) -> Decision<Option<Eph
         return Ok(None);
     }
     let nodes = nodes(reader)?;
-    let placements = placements(&nodes);
-    if placements.is_empty() {
+    let mut holds = BTreeMap::new();
+    for (node, _) in &nodes {
+        if let Some(hold) = recorded_hold(reader, node.id)?.filter(|hold| at < hold.expires_at) {
+            holds.insert(node.id, hold.trigger);
+        }
+    }
+    if nodes.is_empty() {
         return Ok(None);
     }
-    let mut scopes = BTreeMap::<EphemeralScope, ScopeState>::new();
-    let mut active = BTreeMap::new();
-    let mut eligible = Vec::new();
-    objects(reader, Collection::EphemeralWaiting, |_, row| {
-        let Record::Resource(Resource::Ephemeral(value)) = row else {
+    let mut chosen = None;
+    rank_rows(reader, None, |scope| {
+        let EphemeralScope::Organisation { organisation_id } = scope else {
             return Err(StoreError::Corrupt.into());
         };
-        if at >= value.spec.queue_deadline {
-            return Ok(false);
-        }
-        let project = value.project;
-        let org_id = project.organisation_id;
-        let enabled = match active.entry(org_id) {
-            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(
-                organisation(reader, org_id)?
-                    .is_some_and(|org| org.state == OrganisationState::Active),
-            ),
-        };
-        if !enabled {
-            return Ok(false);
-        }
-        let [org_key, project_key] = EphemeralScope::for_project(project);
-        if let std::collections::btree_map::Entry::Vacant(entry) = scopes.entry(org_key) {
-            entry.insert(load_scope(reader, org_key, queue.floor)?);
-        }
-        let org = &scopes[&org_key];
-        if !held_fits(org, &value.spec) {
-            return Ok(false);
-        }
-        let org_service = org.service;
-        if let std::collections::btree_map::Entry::Vacant(entry) = scopes.entry(project_key) {
-            entry.insert(load_scope(reader, project_key, org_service.floor)?);
-        }
-        let child = &scopes[&project_key];
-        if held_fits(child, &value.spec) {
-            let order = (
-                org_service.work,
-                org_service.turns,
-                org_id,
-                child.service.work,
-                child.service.turns,
-                project.project_id,
-                Reverse(effective_priority(
-                    child.service.turns,
-                    value.submitted_turn,
-                    value.spec.priority,
-                )),
-                value.sequence,
-            );
-            eligible.push((order, value));
-        }
-        Ok(false)
-    })?;
-    eligible.sort_unstable_by_key(|(order, _)| *order);
-    // Compare each distinct placement shape at most once against this snapshot.
-    let mut decisions = BTreeMap::new();
-    for (_, value) in eligible {
-        let placement = value.spec.placement(value.project);
-        let key = serde_json::to_vec(&placement).map_err(|_| StoreError::Corrupt)?;
-        let decision = decisions.entry(key).or_insert_with(|| {
-            place(PlacementSnapshot {
-                request: &placement,
-                nodes: &placements,
-                assignment_reserved: false,
-            })
-        });
-        if let PlacementDecision::Place {
-            node,
-            expected_revision,
-            ..
-        } = *decision
+        if !organisation(reader, organisation_id)?
+            .is_some_and(|org| org.state == OrganisationState::Active)
         {
-            return Ok(Some(EphemeralAdmission {
-                project: value.project,
-                request_id: value.id,
-                node,
-                expected_revision,
-            }));
+            return Ok(false);
+        }
+        let org = load_scope(reader, scope, queue.floor)?;
+        if org.usage.held.count >= org.policy.held.count {
+            return Ok(false);
+        }
+        rank_rows(reader, Some(organisation_id), |scope| {
+            let EphemeralScope::Project { project } = scope else {
+                return Err(StoreError::Corrupt.into());
+            };
+            let child = load_scope(reader, scope, org.service.floor)?;
+            if child.usage.held.count >= child.policy.held.count {
+                return Ok(false);
+            }
+            let mut heads = (0..=7)
+                .map(|priority| priority_head(reader, project, priority, None))
+                .collect::<StorageResult<Vec<_>>>()?;
+            while let Some((priority, value)) = heads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, value)| value.as_ref().map(|value| (i, value)))
+                .min_by_key(|(_, value)| {
+                    (
+                        Reverse(effective_priority(
+                            child.service.turns,
+                            value.submitted_turn,
+                            value.spec.priority,
+                        )),
+                        value.sequence,
+                    )
+                })
+            {
+                if at < value.spec.queue_deadline
+                    && held_fits(&org, &value.spec)
+                    && held_fits(&child, &value.spec)
+                {
+                    let reserved = holds.iter().find_map(|(&node, trigger)| {
+                        matches!(trigger, EphemeralPreemption::HigherPriority { project, request_id } if *project == value.project && *request_id == value.id).then_some(node)
+                    });
+                    let placements = nodes
+                        .iter()
+                        .filter(|(node, _)| {
+                            reserved.map_or_else(
+                                || !holds.contains_key(&node.id),
+                                |held| node.id == held,
+                            )
+                        })
+                        .map(|(node, ledger)| PlacementNode { node, ledger })
+                        .collect::<Vec<_>>();
+                    if let PlacementDecision::Place {
+                        node,
+                        expected_revision,
+                        ..
+                    } = place(PlacementSnapshot {
+                        request: &value.spec.placement(project),
+                        nodes: &placements,
+                        assignment_reserved: false,
+                    }) {
+                        chosen = Some(EphemeralAdmission {
+                            project,
+                            request_id: value.id,
+                            node,
+                            expected_revision,
+                        });
+                        return Ok(true);
+                    }
+                }
+                heads[priority] = priority_head(
+                    reader,
+                    project,
+                    priority as u8,
+                    Some(Uuid::from_u128(value.sequence.into())),
+                )?;
+            }
+            Ok(false)
+        })
+    })?;
+    Ok(chosen)
+}
+
+fn rank_rows(
+    reader: &impl Reader,
+    organisation_id: Option<Uuid>,
+    mut visit: impl FnMut(EphemeralScope) -> Decision<bool>,
+) -> Decision<bool> {
+    const RANK_PAGE: usize = 8;
+    let mut after = None;
+    loop {
+        let rows = reader.objects(
+            Collection::EphemeralRank { organisation_id },
+            after,
+            RANK_PAGE,
+        )?;
+        let done = rows.len() < RANK_PAGE;
+        for (object, row) in rows {
+            let Record::EphemeralRank(scope) = row else {
+                return Err(StoreError::Corrupt.into());
+            };
+            if visit(scope)? {
+                return Ok(true);
+            }
+            after = Some(object.id);
+        }
+        if done {
+            return Ok(false);
         }
     }
-    Ok(None)
+}
+
+fn priority_head(
+    reader: &impl Reader,
+    project: ProjectScope,
+    priority: u8,
+    after: Option<Uuid>,
+) -> StorageResult<Option<Box<EphemeralRequest>>> {
+    match reader
+        .objects(
+            Collection::EphemeralPriority { project, priority },
+            after,
+            1,
+        )?
+        .pop()
+    {
+        Some((_, Record::Resource(Resource::Ephemeral(value)))) => Ok(Some(value)),
+        Some(_) => Err(StoreError::Corrupt),
+        None => Ok(None),
+    }
 }
 
 pub(super) fn explain(
@@ -401,9 +627,18 @@ pub(super) fn explain(
     {
         Some(ErrorCode::EphemeralQuota)
     } else {
+        let mut available = Vec::new();
+        for (node, ledger) in nodes(reader)? {
+            let allowed = recorded_hold(reader, node.id)?.is_none_or(|hold| {
+                at >= hold.expires_at || matches!(hold.trigger, EphemeralPreemption::HigherPriority { project: scope, request_id } if scope == project && request_id == id)
+            });
+            if allowed {
+                available.push((node, ledger));
+            }
+        }
         match place(PlacementSnapshot {
             request: &value.spec.placement(project),
-            nodes: &placements(&nodes(reader)?),
+            nodes: &placements(&available),
             assignment_reserved: false,
         }) {
             PlacementDecision::Place { .. } => None,
@@ -435,23 +670,30 @@ fn remove_waiting(
             .waiting
             .remove(value.spec.resources)
             .ok_or(StoreError::Corrupt)?;
+        let mut service = scope.service;
+        if let Some(key) = self::service(reader, key)?.and_then(|previous| rank_key(key, previous))
+        {
+            plan.put(key, Record::Pruned);
+        }
         if admit {
             usage.held = usage.held.add(value.spec.resources);
-            let mut service = scope.service;
             if i == 0 {
                 queue.floor = queue.floor.max(service.work);
                 service.floor = service.floor.max(project_work);
             }
-            service.work = service
-                .work
-                .checked_add(charge(value.spec.resources))
-                .ok_or(StoreError::Corrupt)?;
-            service.turns = service.turns.checked_add(1).ok_or(StoreError::Corrupt)?;
-            plan.put(
-                RecordKey::EphemeralService(key),
-                Record::EphemeralService(service),
-            );
+            service.work = service.work.saturating_add(charge(value.spec.resources));
+            service.turns = service.turns.saturating_add(1);
         }
+        if usage.waiting.count == 0 {
+            service.active = None;
+        }
+        if let Some(rank) = rank_key(key, service) {
+            plan.put(rank, Record::EphemeralRank(key));
+        }
+        plan.put(
+            RecordKey::EphemeralService(key),
+            Record::EphemeralService(service),
+        );
         plan.put(
             RecordKey::EphemeralUsage(key),
             Record::EphemeralUsage(usage),
@@ -459,6 +701,10 @@ fn remove_waiting(
     }
     plan.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue));
     plan.put(waiting_key(value.sequence), Record::Pruned);
+    plan.put(
+        priority_key(value.project, value.spec.priority, value.sequence),
+        Record::Pruned,
+    );
     Ok(())
 }
 
@@ -518,6 +764,18 @@ pub(super) fn fence_lease(
     Ok(())
 }
 
+fn ensure_usage(
+    reader: &impl Reader,
+    scope: EphemeralScope,
+    policy: &EphemeralPolicy,
+) -> Decision<()> {
+    let usage = usage(reader, scope)?;
+    if !usage.waiting.fits(policy.waiting) || !usage.held.fits(policy.held) {
+        return Err(ErrorCode::EphemeralQuota.into());
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(
     reader: &impl Reader,
     identity: Identity,
@@ -526,15 +784,47 @@ pub(super) fn prepare(
     let at = command.at;
     let mut plan = Plan::new(Applied::Empty);
     match &command.mutation {
-        Mutation::SetEphemeralPolicy { scope, policy } => {
+        Mutation::SetEphemeralCeiling {
+            organisation_id,
+            policy,
+        } => {
+            ceiling(reader, *organisation_id)?;
+            if !policy.valid() {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            let scope = EphemeralScope::Organisation {
+                organisation_id: *organisation_id,
+            };
+            ensure_usage(reader, scope, policy)?;
+            plan.put(
+                RecordKey::EphemeralCeiling(*organisation_id),
+                Record::EphemeralPolicy(policy.clone()),
+            );
+        }
+        Mutation::SetEphemeralPolicy {
+            scope,
+            policy: replacement,
+        } => {
+            let policy = replacement;
             existing_scope(reader, *scope)?;
             if !policy.valid() {
                 return Err(ErrorCode::InvalidRequest.into());
             }
-            let usage = usage(reader, *scope)?;
-            if !usage.waiting.fits(policy.waiting) || !usage.held.fits(policy.held) {
-                return Err(ErrorCode::EphemeralQuota.into());
+            let parent = match *scope {
+                EphemeralScope::Organisation { organisation_id } => {
+                    ceiling(reader, organisation_id)?
+                }
+                EphemeralScope::Project { project } => self::policy(
+                    reader,
+                    EphemeralScope::Organisation {
+                        organisation_id: project.organisation_id,
+                    },
+                )?,
+            };
+            if policy.narrowed(&parent) != *policy {
+                return Err(ErrorCode::EphemeralPolicyDenied.into());
             }
+            ensure_usage(reader, *scope, policy)?;
             plan.put(
                 RecordKey::EphemeralPolicy(*scope),
                 Record::EphemeralPolicy(policy.clone()),
@@ -556,7 +846,11 @@ pub(super) fn prepare(
             spec.validate(*project)?;
             let mut queue = queue(reader)?;
             let scopes = load_scopes(reader, *project, queue)?;
-            let refusal = if scopes.iter().any(|scope| !scope.policy.permits(spec)) {
+            let refusal = if scopes.iter().any(|scope| {
+                !scope.policy.permits(spec)
+                    || spec.queue_deadline.saturating_sub(at)
+                        > u64::from(scope.policy.max_queue_seconds)
+            }) {
                 Some(ErrorCode::EphemeralPolicyDenied)
             } else if scopes.iter().any(|scope| {
                 !scope
@@ -575,6 +869,7 @@ pub(super) fn prepare(
                 None
             };
             let state = if refusal.is_some() {
+                charge_refusal(&mut plan, reader, *project, at)?;
                 EphemeralState::Refused
             } else if at >= spec.queue_deadline {
                 EphemeralState::DeadlinePassed
@@ -593,10 +888,9 @@ pub(super) fn prepare(
                 sequence: queue.sequence,
                 submitted_turn: scopes[1].service.turns,
             };
+            queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
             if state == EphemeralState::Waiting {
-                queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
                 queue.waiting = queue.waiting.checked_add(1).ok_or(StoreError::Corrupt)?;
-                plan.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue));
                 for (key, scope) in EphemeralScope::for_project(*project)
                     .into_iter()
                     .zip(scopes)
@@ -608,13 +902,19 @@ pub(super) fn prepare(
                         Record::EphemeralUsage(usage),
                     );
                     if usage.waiting.count == 1 {
+                        let mut service = scope.service;
+                        service.active = Some(value.sequence);
+                        if let Some(rank) = rank_key(key, service) {
+                            plan.put(rank, Record::EphemeralRank(key));
+                        }
                         plan.put(
                             RecordKey::EphemeralService(key),
-                            Record::EphemeralService(scope.service),
+                            Record::EphemeralService(service),
                         );
                     }
                 }
             }
+            plan.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue));
             put_request(&mut plan, value)?;
         }
         Mutation::AdmitEphemeral { expected, lease_id } => {
@@ -639,6 +939,7 @@ pub(super) fn prepare(
                     .checked_add(max_lifetime.into())
                     .ok_or(ErrorCode::InvalidRequest)?,
                 notice_deadline: None,
+                notice_from: None,
                 ended_as: None,
                 fenced: false,
             };
@@ -672,6 +973,7 @@ pub(super) fn prepare(
             if value.state == EphemeralState::Waiting && (cancel || at >= value.spec.queue_deadline)
             {
                 remove_waiting(&mut plan, reader, &value, queue(reader)?, false)?;
+                withdraw_request_hold(&mut plan, reader, *project, *request_id)?;
                 value.state = if cancel {
                     EphemeralState::Cancelled
                 } else {
@@ -743,6 +1045,17 @@ pub(super) fn prepare(
             end(&mut value, EphemeralState::Released)?;
             put_request(&mut plan, value)?;
         }
+        Mutation::CancelEphemeralPreemption { node, workload_id } => {
+            mutation::current_node(reader, *node)?;
+            if let Some(hold) = recorded_hold(reader, node.node_id)? {
+                if !matches!(hold.trigger, EphemeralPreemption::Failover { workload_id: pending, .. } if pending == *workload_id)
+                {
+                    return Err(ErrorCode::NotFound.into());
+                }
+                withdraw_hold(&mut plan, reader, node.node_id, hold)?;
+                plan.outcome = Applied::Empty;
+            }
+        }
         Mutation::FinishEphemeralPreemption {
             project,
             request_id,
@@ -764,9 +1077,16 @@ pub(super) fn prepare(
             project,
             request_id,
             lease_id,
+        }
+        | Mutation::FailEphemeral {
+            project,
+            request_id,
+            lease_id,
         } => {
             let mut value = request(reader, *project, *request_id)?;
-            if !matches!(
+            if matches!(command.mutation, Mutation::FailEphemeral { .. }) && value.state.running() {
+                end(&mut value, EphemeralState::Failed)?;
+            } else if !matches!(
                 value.state,
                 EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted
             ) {
@@ -779,20 +1099,100 @@ pub(super) fn prepare(
             put_request(&mut plan, value)?;
         }
         Mutation::NoticeEphemeralPreemption { trigger } => {
-            for mut value in victims(reader, at, trigger)? {
-                value.state = EphemeralState::PreemptionNotice;
-                let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
-                lease.notice_deadline = Some(
-                    at.saturating_add(PREEMPTION_NOTICE_SECONDS)
-                        .min(lease.deadline),
+            let Some((node, selected)) = victims(reader, at, trigger)? else {
+                return Ok(Plan::new(Applied::EphemeralNotices(Vec::new())));
+            };
+            let mut leases = Vec::new();
+            {
+                let mut expires_at = at.saturating_add(HOLD_SECONDS);
+                if let EphemeralPreemption::HigherPriority {
+                    project,
+                    request_id,
+                } = trigger
+                {
+                    let object = request_object(*project, *request_id);
+                    expires_at =
+                        expires_at.min(request(reader, *project, *request_id)?.spec.queue_deadline);
+                    plan.put(
+                        RecordKey::EphemeralTrigger(object),
+                        Record::EphemeralHoldNode(node),
+                    );
+                }
+                let mut queue = queue(reader)?;
+                let position = (u128::from(expires_at) << 64) | u128::from(queue.sequence);
+                queue.sequence = queue.sequence.checked_add(1).ok_or(StoreError::Corrupt)?;
+                plan.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(queue));
+                let deadline_key =
+                    obj(Collection::EphemeralHoldDeadline, Uuid::from_u128(position));
+                plan.put(
+                    RecordKey::Subject(Subject::Object(deadline_key)),
+                    Record::EphemeralHoldNode(node),
                 );
+                plan.put(
+                    RecordKey::EphemeralHold(node),
+                    Record::EphemeralHold(Hold {
+                        trigger: trigger.clone(),
+                        expires_at,
+                        deadline_key,
+                        victims: selected
+                            .iter()
+                            .map(|value| request_object(value.project, value.id))
+                            .collect(),
+                    }),
+                );
+            }
+            for mut value in selected {
+                let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
+                lease.notice_from = Some(value.state);
+                value.state = EphemeralState::PreemptionNotice;
+                let deadline = at
+                    .saturating_add(PREEMPTION_NOTICE_SECONDS)
+                    .min(lease.deadline);
+                lease.notice_deadline = Some(deadline);
+                leases.push(EphemeralNotice {
+                    project: value.project,
+                    request_id: value.id,
+                    lease_id: lease.id,
+                    node: lease.node,
+                    deadline,
+                });
                 put_request(&mut plan, value)?;
             }
-            plan.outcome = Applied::Empty;
+            plan.outcome = Applied::EphemeralNotices(leases);
         }
         _ => return Err(StoreError::Corrupt.into()),
     }
     Ok(plan)
+}
+
+fn charge_refusal(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    at: Timestamp,
+) -> Decision<()> {
+    let key = RecordKey::EphemeralRefusals(project);
+    let minute = at / 60;
+    let count = match reader.get(&key)? {
+        None => 0,
+        Some(Record::EphemeralRefusals {
+            minute: previous,
+            count,
+        }) if previous == minute => count,
+        Some(Record::EphemeralRefusals { .. }) => 0,
+        _ => return Err(StoreError::Corrupt.into()),
+    };
+    if count >= REFUSALS_PER_MINUTE {
+        return Err(ErrorCode::RateLimited.into());
+    }
+    plan.put(
+        key,
+        Record::EphemeralRefusals {
+            minute,
+            count: count + 1,
+        },
+    );
+    Ok(())
 }
 
 fn end(value: &mut EphemeralRequest, state: EphemeralState) -> Decision<()> {
@@ -801,11 +1201,17 @@ fn end(value: &mut EphemeralRequest, state: EphemeralState) -> Decision<()> {
     Ok(())
 }
 
+fn permits_priority_preemption(priority: Option<(Uuid, u8)>, victim: &EphemeralRequest) -> bool {
+    priority.is_none_or(|(organisation, base)| {
+        victim.project.organisation_id == organisation && victim.spec.priority < base
+    })
+}
+
 fn victims(
     reader: &impl Reader,
     at: Timestamp,
     trigger: &EphemeralPreemption,
-) -> Decision<Vec<EphemeralRequest>> {
+) -> Decision<Option<(Uuid, Vec<EphemeralRequest>)>> {
     let (placement, priority, target) = match trigger {
         EphemeralPreemption::HigherPriority {
             project,
@@ -824,12 +1230,27 @@ fn victims(
             }
             (
                 value.spec.placement(*project),
-                Some(value.spec.priority),
+                Some((project.organisation_id, value.spec.priority)),
                 None,
             )
         }
-        EphemeralPreemption::Failover { node, request } => {
+        EphemeralPreemption::Failover {
+            node,
+            request,
+            workload_id,
+            expected_revision,
+        } => {
             mutation::current_node(reader, *node)?;
+            if reader
+                .get(&RecordKey::AssignmentNode(*workload_id))?
+                .is_some()
+            {
+                return Err(ErrorCode::AssignmentAlreadyReserved.into());
+            }
+            mutation::expect_version(
+                mutation::node_ledger(reader, node.node_id)?.revision,
+                Some(*expected_revision),
+            )?;
             request.validate()?;
             if !request.failover || request.bucket != Bucket::Permanent {
                 return Err(ErrorCode::InvalidRequest.into());
@@ -847,15 +1268,26 @@ fn victims(
             PlacementDecision::Place { .. }
         )
     };
-    let nodes = nodes(reader)?;
+    let mut available = Vec::new();
+    for (node, ledger) in nodes(reader)? {
+        if let Some(hold) = recorded_hold(reader, node.id)? {
+            if at < hold.expires_at && hold.trigger == *trigger {
+                return Ok(None);
+            }
+            continue;
+        }
+        available.push((node, ledger));
+    }
+    let nodes = available;
     if nodes
         .iter()
         .filter(|(node, _)| target.is_none_or(|id| id == node.id))
         .any(|(node, ledger)| fits(node, ledger))
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut best: Option<(Uuid, Vec<EphemeralRequest>)> = None;
+    let mut trials = 0;
     for (node, mut ledger) in nodes
         .into_iter()
         .filter(|(node, _)| target.is_none_or(|id| id == node.id))
@@ -872,57 +1304,332 @@ fn victims(
                 return Err(StoreError::Corrupt.into());
             };
             let lease = value.lease.ok_or(StoreError::Corrupt)?;
-            if matches!(
-                value.state,
-                EphemeralState::PreemptionNotice
-                    | EphemeralState::Preempted
-                    | EphemeralState::Released
-                    | EphemeralState::Expired
-            ) {
+            if lease.deadline <= at
+                || matches!(
+                    value.state,
+                    EphemeralState::PreemptionNotice
+                        | EphemeralState::Preempted
+                        | EphemeralState::Released
+                        | EphemeralState::Expired
+                )
+            {
                 ledger.reservations.remove(&id);
             } else if value.state.running()
                 && lease.deadline > at
                 && value.spec.preemptible
-                && priority.is_none_or(|limit| limit > value.spec.priority)
+                && permits_priority_preemption(priority, &value)
             {
                 candidates.push((value.spec.priority, id, *value));
             }
         }
         if fits(&node, &ledger) {
-            return Ok(Vec::new());
+            return Ok(Some((node.id, Vec::new())));
         }
-        candidates.sort_unstable_by_key(|(priority, id, _)| (*priority, *id));
-        let mut selected = Vec::new();
-        for (_, id, value) in candidates {
-            let entry = ledger.reservations.remove(&id).ok_or(StoreError::Corrupt)?;
-            selected.push((id, entry, value));
-            if fits(&node, &ledger) {
+        // Placement is monotone as reservations are removed. Check whether
+        // any subset can fit before enumerating subsets of this node.
+        let mut empty = ledger.clone();
+        for (_, id, _) in &candidates {
+            empty.reservations.remove(id);
+        }
+        if !fits(&node, &empty) {
+            continue;
+        }
+        let max_count = best
+            .as_ref()
+            .map_or(candidates.len(), |(_, set)| set.len().min(candidates.len()));
+        for count in 1..=max_count {
+            let mut indices = (0..count).collect::<Vec<_>>();
+            let mut found = false;
+            loop {
+                trials += 1;
+                // Exact subset selection is combinatorial. Refuse the whole
+                // command if we cannot establish the minimum within budget.
+                if trials > 16_384 {
+                    return Err(ErrorCode::Unavailable.into());
+                }
+                let mut trial = ledger.clone();
+                for &index in &indices {
+                    trial.reservations.remove(&candidates[index].1);
+                }
+                if fits(&node, &trial) {
+                    let mut set = indices
+                        .iter()
+                        .map(|&index| candidates[index].2.clone())
+                        .collect::<Vec<_>>();
+                    set.sort_unstable_by_key(|value| {
+                        (
+                            value.spec.priority,
+                            value.lease.expect("candidate lease").id,
+                        )
+                    });
+                    if best.as_ref().is_none_or(|(old_node, old)| {
+                        victim_rank(node.id, &set) < victim_rank(*old_node, old)
+                    }) {
+                        best = Some((node.id, set));
+                    }
+                    found = true;
+                }
+                let Some(i) = (0..count)
+                    .rev()
+                    .find(|&i| indices[i] < candidates.len() - count + i)
+                else {
+                    break;
+                };
+                indices[i] += 1;
+                for j in i + 1..count {
+                    indices[j] = indices[j - 1] + 1;
+                }
+            }
+            if found {
                 break;
             }
         }
-        if !fits(&node, &ledger) {
-            continue;
+    }
+    Ok(best)
+}
+
+type VictimRank = (usize, [u64; 4], Vec<(u8, Uuid)>, Uuid);
+
+fn victim_rank(node: Uuid, set: &[EphemeralRequest]) -> VictimRank {
+    let resources = set.iter().fold(Resources::default(), |total, value| {
+        total.add(value.spec.resources)
+    });
+    (
+        set.len(),
+        [
+            resources.cpu_millicores,
+            resources.memory_bytes,
+            resources.disk_bytes,
+            resources.gpu_memory_bytes,
+        ],
+        set.iter()
+            .map(|value| {
+                (
+                    value.spec.priority,
+                    value.lease.expect("candidate lease").id,
+                )
+            })
+            .collect(),
+        node,
+    )
+}
+
+const HISTORY_COUNT: usize = 1_024;
+const HISTORY_SECONDS: u64 = 86_400;
+const SWEEP_BATCH: usize = 32;
+
+fn history(
+    tx: &impl Reader,
+    project: ProjectScope,
+) -> StorageResult<std::collections::VecDeque<(u128, Object)>> {
+    match tx.get(&RecordKey::EphemeralHistory(project))? {
+        None => Ok(Default::default()),
+        Some(Record::EphemeralHistory(history)) => Ok(history),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn terminal_key(position: u128) -> RecordKey {
+    RecordKey::Subject(Subject::Object(obj(
+        Collection::EphemeralTerminal,
+        Uuid::from_u128(position),
+    )))
+}
+
+fn forget(tx: &mut impl Transaction, position: u128, object: Object) -> StorageResult<()> {
+    tx.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned)?;
+    tx.put(terminal_key(position), Record::Pruned)
+}
+
+pub(super) fn record_terminal(
+    tx: &mut impl Transaction,
+    subject: Subject,
+    change: &Change,
+    at: Timestamp,
+) -> StorageResult<()> {
+    let (
+        Subject::Object(object),
+        Change::Upsert {
+            resource: Resource::Ephemeral(value),
+        },
+    ) = (subject, change)
+    else {
+        return Ok(());
+    };
+    if !matches!(
+        value.state,
+        EphemeralState::Refused
+            | EphemeralState::Cancelled
+            | EphemeralState::DeadlinePassed
+            | EphemeralState::Destroyed
+    ) {
+        return Ok(());
+    }
+    let position = (u128::from(at) << 64) | u128::from(value.sequence);
+    let mut history = history(tx, value.project)?;
+    let index = history.partition_point(|(old, _)| *old < position);
+    history.insert(index, (position, object));
+    if history.len() > HISTORY_COUNT {
+        let (old, object) = history.pop_front().ok_or(StoreError::Corrupt)?;
+        forget(tx, old, object)?;
+    }
+    if !history.iter().any(|(entry, _)| *entry == position) {
+        return Ok(());
+    }
+    tx.put(
+        RecordKey::EphemeralHistory(value.project),
+        Record::EphemeralHistory(history),
+    )?;
+    tx.put(terminal_key(position), Record::EphemeralObject(object))
+}
+
+pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
+    for (entry, row) in tx.objects(Collection::EphemeralHoldDeadline, None, SWEEP_BATCH)? {
+        if at < (entry.id.as_u128() >> 64) as u64 {
+            break;
         }
-        // Remove redundant victims. Fit is monotone as reservations are removed.
-        for index in (0..selected.len()).rev() {
-            let (id, reservation, _) = &selected[index];
-            ledger.reservations.insert(*id, reservation.clone());
-            if fits(&node, &ledger) {
-                selected.remove(index);
+        let Record::EphemeralHoldNode(node) = row else {
+            return Err(StoreError::Corrupt);
+        };
+        let Some(hold) = recorded_hold(tx, node)? else {
+            return Err(StoreError::Corrupt);
+        };
+        if hold.deadline_key != entry {
+            return Err(StoreError::Corrupt);
+        }
+        let mut plan = Plan::new(Applied::Empty);
+        withdraw_hold(&mut plan, tx, node, hold).map_err(projection_failure)?;
+        commit_maintenance(tx, plan, at)?;
+    }
+    for (entry, row) in tx.objects(Collection::EphemeralTerminal, None, SWEEP_BATCH)? {
+        let position = entry.id.as_u128();
+        if at.saturating_sub((position >> 64) as u64) < HISTORY_SECONDS {
+            break;
+        }
+        let Record::EphemeralObject(object) = row else {
+            return Err(StoreError::Corrupt);
+        };
+        let Collection::Ephemeral { project } = object.collection else {
+            return Err(StoreError::Corrupt);
+        };
+        let mut history = history(tx, project)?;
+        if history.pop_front() != Some((position, object)) {
+            return Err(StoreError::Corrupt);
+        }
+        forget(tx, position, object)?;
+        let key = RecordKey::EphemeralHistory(project);
+        tx.put(
+            key,
+            if history.is_empty() {
+                Record::Pruned
             } else {
-                ledger.reservations.remove(id);
+                Record::EphemeralHistory(history)
+            },
+        )?;
+    }
+
+    let mut state = queue(tx)?;
+    if state.waiting == 0 {
+        return Ok(());
+    }
+    let batch = tx.objects(Collection::EphemeralWaiting, state.sweep_after, SWEEP_BATCH)?;
+    let mut after = None;
+    for (object, row) in batch {
+        after = Some(object.id);
+        let Record::Resource(Resource::Ephemeral(mut value)) = row else {
+            return Err(StoreError::Corrupt);
+        };
+        let declined = if at >= value.spec.queue_deadline {
+            Some((EphemeralState::DeadlinePassed, None))
+        } else {
+            let scopes = load_scopes(tx, value.project, state).map_err(projection_failure)?;
+            if scopes.iter().any(|scope| {
+                !scope.policy.permits(&value.spec)
+                    || value.spec.queue_deadline.saturating_sub(value.created_at)
+                        > u64::from(scope.policy.max_queue_seconds)
+                    || !EphemeralCapacity::default()
+                        .add(value.spec.resources)
+                        .fits(scope.policy.held)
+            }) {
+                Some((
+                    EphemeralState::Refused,
+                    Some(ErrorCode::EphemeralPolicyDenied),
+                ))
+            } else if !ever_fits(tx, &value.spec.placement(value.project))
+                .map_err(projection_failure)?
+            {
+                Some((
+                    EphemeralState::Refused,
+                    Some(ErrorCode::EphemeralUnsatisfiable),
+                ))
+            } else {
+                None
             }
-        }
-        let selected = selected
-            .into_iter()
-            .map(|(_, _, value)| value)
-            .collect::<Vec<_>>();
-        if best
-            .as_ref()
-            .is_none_or(|(id, values)| (selected.len(), node.id) < (values.len(), *id))
-        {
-            best = Some((node.id, selected));
+        };
+        if let Some((new_state, refusal)) = declined {
+            let mut plan = Plan::new(Applied::Empty);
+            remove_waiting(&mut plan, tx, &value, queue(tx)?, false).map_err(projection_failure)?;
+            withdraw_request_hold(&mut plan, tx, value.project, value.id)
+                .map_err(projection_failure)?;
+            value.state = new_state;
+            value.refusal = refusal;
+            put_request(&mut plan, *value).map_err(projection_failure)?;
+            commit_maintenance(tx, plan, at)?;
         }
     }
-    Ok(best.map(|(_, values)| values).unwrap_or_default())
+    state = queue(tx)?;
+    state.sweep_after = after;
+    tx.put(RecordKey::EphemeralQueue, Record::EphemeralQueue(state))
+}
+
+fn withdraw_request_hold(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+    request_id: Uuid,
+) -> Decision<()> {
+    let trigger = RecordKey::EphemeralTrigger(request_object(project, request_id));
+    if let Some(Record::EphemeralHoldNode(node)) = reader.get(&trigger)? {
+        if let Some(hold) = recorded_hold(reader, node)? {
+            if matches!(hold.trigger, EphemeralPreemption::HigherPriority { project: scope, request_id: id } if scope == project && id == request_id)
+            {
+                withdraw_hold(plan, reader, node, hold)?;
+            }
+        }
+        plan.put(trigger, Record::Pruned);
+    }
+    Ok(())
+}
+
+fn commit_maintenance(tx: &mut impl Transaction, plan: Plan, at: Timestamp) -> StorageResult<()> {
+    for (key, value) in plan.writes {
+        tx.put(key, value)?;
+    }
+    for (subject, change) in plan.events {
+        record_terminal(tx, subject, &change, at)?;
+        tx.append_change(subject, change)?;
+    }
+    Ok(())
+}
+
+pub(super) fn drop_project(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    project: ProjectScope,
+) -> StorageResult<()> {
+    for (position, object) in history(reader, project)? {
+        plan.put(RecordKey::Subject(Subject::Object(object)), Record::Pruned);
+        plan.put(terminal_key(position), Record::Pruned);
+    }
+    let scope = EphemeralScope::Project { project };
+    for key in [
+        RecordKey::EphemeralHistory(project),
+        RecordKey::EphemeralRefusals(project),
+        RecordKey::EphemeralUsage(scope),
+        RecordKey::EphemeralPolicy(scope),
+        RecordKey::EphemeralService(scope),
+    ] {
+        plan.put(key, Record::Pruned);
+    }
+    Ok(())
 }

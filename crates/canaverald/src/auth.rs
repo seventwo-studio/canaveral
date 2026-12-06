@@ -1,6 +1,6 @@
 use crate::{
     api::{body, State},
-    now, ApiResult,
+    ApiResult,
 };
 use axum::{
     extract::Request,
@@ -372,7 +372,9 @@ pub(crate) async fn sign_in<S: Store + 'static>(
         .ok_or(ErrorCode::InvalidCredentials)?;
     let token = generate(CredentialKind::Session)?;
     let verifier = token_verifier(CredentialKind::Session, &token, ErrorCode::Internal)?;
-    let at = now();
+    let View::Clock(at) = state.read(Actor::Internal, QueryKind::Clock).await?.value else {
+        return Err(ErrorCode::Internal.into());
+    };
     let expires_at = at + MAX_SESSION_LIFETIME;
     let result = state
         .propose(CommandV2 {
@@ -465,7 +467,7 @@ mod tests {
         state
             .propose(CommandV2 {
                 actor: Actor::Setup(verifier),
-                at: now(),
+                at: crate::now(),
                 operation: Some(Operation {
                     id: Uuid::new_v4(),
                     fingerprint: Fingerprint::of(b"test setup"),

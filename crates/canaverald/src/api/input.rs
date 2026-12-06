@@ -227,6 +227,10 @@ pub(super) async fn mutation(
             project: ids.project()?,
             request_id: required(ids.request_id)?,
         },
+        (OrganisationEphemeralCeiling, &Method::PUT) => Mutation::SetEphemeralCeiling {
+            organisation_id: ids.organisation()?,
+            policy: body(request).await?,
+        },
         (OrganisationEphemeralPolicy, &Method::PUT) => Mutation::SetEphemeralPolicy {
             scope: EphemeralScope::Organisation {
                 organisation_id: ids.organisation()?,

@@ -10,6 +10,9 @@ info:
     Origin. A foreign object and a missing object have the same problem body.
     Resource ETags are quoted versions. For lists, nextCursor resumes the same
     collection. watchCursor is the page's change checkpoint where applicable.
+    Deadlines and expiry use the installation clock, anchored at bootstrap
+    and advanced by committed elapsed time. It can lag wall time when control
+    is unavailable.
 servers:
   - url: /api/v1
 paths:
@@ -96,6 +99,7 @@ paths:
       operationId: submitEphemeral
       x-domain-binding: Mutation::SubmitEphemeral
       summary: Submit an ephemeral request
+      description: After 128 refused submissions in one logical minute, a project receives rate_limited with Retry-After for additional refusals. Retry the same intent with the same operation ID.
       x-authorization:
         - action: use_ephemeral
           actors: [project_owner, member, project_key]
@@ -425,6 +429,74 @@ paths:
       parameters:
         - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {in: path, name: projectId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+        - {$ref: '#/components/parameters/OperationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+      responses:
+        "204":
+          description: Policy stored
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+  /organisations/{organisationId}/ephemeral-ceiling:
+    get:
+      operationId: getOrganisationEphemeralCeiling
+      x-domain-binding: QueryKind::EphemeralCeiling
+      summary: Get organisation ephemeral ceiling
+      x-authorization:
+        - action: edit_organisation
+          actors: [operator]
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
+      responses:
+        "200":
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EphemeralPolicy'}
+        "400": {$ref: '#/components/responses/Problem400'}
+        "401": {$ref: '#/components/responses/Problem401'}
+        "403": {$ref: '#/components/responses/Problem403'}
+        "404": {$ref: '#/components/responses/Problem404'}
+        "405": {$ref: '#/components/responses/Problem405'}
+        "408": {$ref: '#/components/responses/Problem408'}
+        "409": {$ref: '#/components/responses/Problem409'}
+        "410": {$ref: '#/components/responses/Problem410'}
+        "413": {$ref: '#/components/responses/Problem413'}
+        "415": {$ref: '#/components/responses/Problem415'}
+        "429": {$ref: '#/components/responses/Problem429'}
+        "500": {$ref: '#/components/responses/Problem500'}
+        "503": {$ref: '#/components/responses/Problem503'}
+    put:
+      operationId: setOrganisationEphemeralCeiling
+      x-domain-binding: Mutation::SetEphemeralCeiling
+      summary: Set organisation ephemeral ceiling
+      x-authorization:
+        - action: edit_organisation
+          actors: [operator]
+          scope: organisation
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {in: path, name: organisationId, required: true, schema: {$ref: '#/components/schemas/Id'}}
         - {$ref: '#/components/parameters/OperationId'}
       requestBody:
         required: true
@@ -2634,12 +2706,13 @@ components:
     EphemeralPolicy:
       type: object
       additionalProperties: false
-      required: [waiting, held, maxSize, maxLifetimeSeconds, imageSources, networkAccess]
+      required: [waiting, held, maxSize, maxLifetimeSeconds, maxQueueSeconds, imageSources, networkAccess]
       properties:
         waiting: {$ref: '#/components/schemas/EphemeralCapacity'}
         held: {$ref: '#/components/schemas/EphemeralCapacity'}
         maxSize: {$ref: '#/components/schemas/ResourceAmounts'}
         maxLifetimeSeconds: {type: integer, minimum: 1, maximum: 86400}
+        maxQueueSeconds: {type: integer, minimum: 1, maximum: 86400}
         imageSources:
           type: array
           uniqueItems: true
@@ -2672,7 +2745,7 @@ components:
         maxDeadline: {$ref: '#/components/schemas/Timestamp'}
         noticeDeadline:
           anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: "null"}]
-        endedAs: {enum: [released, expired, preempted, null]}
+        endedAs: {enum: [released, expired, preempted, failed, null]}
         fenced: {type: boolean}
     EphemeralRenew:
       type: object

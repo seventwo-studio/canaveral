@@ -460,7 +460,25 @@ route!(
     "QueryKind::EphemeralQueue",
     [ReadNode]
 );
+route!(
+    GET_ORG_EPHEMERAL_CEILING,
+    "GET",
+    "/organisations/{organisationId}/ephemeral-ceiling",
+    "getOrganisationEphemeralCeiling",
+    "QueryKind::EphemeralCeiling",
+    [EditOrganisation]
+);
+route!(
+    SET_ORG_EPHEMERAL_CEILING,
+    "PUT",
+    "/organisations/{organisationId}/ephemeral-ceiling",
+    "setOrganisationEphemeralCeiling",
+    "Mutation::SetEphemeralCeiling",
+    [EditOrganisation]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_ORG_EPHEMERAL_CEILING,
+    SET_ORG_EPHEMERAL_CEILING,
     LIST_EPHEMERAL,
     GET_EPHEMERAL,
     SUBMIT_EPHEMERAL,

@@ -768,6 +768,7 @@ impl Fixture {
         auth.insert("revoked_session", revoked.auth);
         let clock = time();
         let expired_setup = seat(&s, owner.actor, org, 7, clock + 1, clock).await;
+        testing::tick_to(&*s, clock + 2).await;
         proposal(
             &s,
             Actor::Node(canaveral_domain::NodeActor {
@@ -1112,9 +1113,9 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         }
         "submitEphemeral" => Some(json!(ephemeral_spec())),
         "renewEphemeral" => Some(json!({"deadline": time() + 4000})),
-        "setOrganisationEphemeralPolicy" | "setProjectEphemeralPolicy" => {
-            Some(json!(EphemeralPolicy::default()))
-        }
+        "setOrganisationEphemeralPolicy"
+        | "setProjectEphemeralPolicy"
+        | "setOrganisationEphemeralCeiling" => Some(json!(EphemeralPolicy::default())),
         "editMe" => Some(json!({"displayName": "New name"})),
         "redeemSetup" => {
             let unknown;
@@ -1333,6 +1334,9 @@ async fn membership_fanout_boundary_rejects_without_partial_rename() {
         // receipt quota fills. No real-time wait is needed for either expiry.
         if count % 200 == 0 {
             at += 2 * RECEIPT_REPLAY_WINDOW;
+            for _ in 0..16 {
+                testing::advance_memory_fixture_clock(&f.s, at);
+            }
             let token = credential(CredentialKind::Session);
             let session = verifier(CredentialKind::Session, &token);
             proposal(

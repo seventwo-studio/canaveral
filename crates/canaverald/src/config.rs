@@ -4,7 +4,9 @@ use crate::{
     local_status::{self, Monitor},
     node_enrolment, private_file,
 };
-use canaveral_domain::ErrorCode;
+use canaveral_domain::{
+    Actor, Command, CommandV2, ErrorCode, Mutation, Query, QueryKind, Store, View,
+};
 use canaveral_store::{OpenOptions, SqliteStore};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
@@ -320,6 +322,7 @@ impl Serve {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
+                    () = drive_clock(&*store, change_signal.as_ref()), if control => Err(local("clock driver stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -335,6 +338,57 @@ impl Serve {
             .await
             .map_err(|_| local("could not close the durable store"));
         result.and(close)
+    }
+}
+
+async fn drive_clock(store: &impl Store, signal: Option<&canaverald::ChangeSignal>) {
+    // The durable store in this branch has one voter. A future multi-voter
+    // driver must start this interval only after acquiring leadership.
+    let mut previous = tokio::time::Instant::now();
+    loop {
+        tokio::time::sleep_until(previous + std::time::Duration::from_secs(1)).await;
+        let observed = tokio::time::Instant::now();
+        let elapsed = observed.duration_since(previous).as_secs();
+        previous += std::time::Duration::from_secs(elapsed);
+        if let Ok(Ok(reply)) = store
+            .read(Query {
+                actor: Actor::Internal,
+                at: 0,
+                kind: QueryKind::Clock,
+            })
+            .await
+        {
+            if let View::Clock(expected_at) = reply.value {
+                let result = store
+                    .propose(Command::V2(CommandV2 {
+                        actor: Actor::Internal,
+                        at: 0,
+                        if_match: None,
+                        operation: None,
+                        mutation: Mutation::AdvanceClock {
+                            expected_at,
+                            elapsed_seconds: elapsed.clamp(1, 5) as u8,
+                        },
+                    }))
+                    .await;
+                if result.is_ok() {
+                    if let Ok(Ok(after)) = store
+                        .read(Query {
+                            actor: Actor::Internal,
+                            at: 0,
+                            kind: QueryKind::Clock,
+                        })
+                        .await
+                    {
+                        if after.cursor != reply.cursor {
+                            if let Some(signal) = signal {
+                                signal.notify();
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

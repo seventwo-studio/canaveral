@@ -141,6 +141,7 @@ pub struct EphemeralPolicy {
     pub held: EphemeralCapacity,
     pub max_size: Resources,
     pub max_lifetime_seconds: u32,
+    pub max_queue_seconds: u32,
     pub image_sources: BTreeSet<ImageSource>,
     pub network_access: BTreeSet<NetworkAccess>,
 }
@@ -164,6 +165,7 @@ impl Default for EphemeralPolicy {
             },
             max_size: r,
             max_lifetime_seconds: MAX_EPHEMERAL_LIFETIME,
+            max_queue_seconds: MAX_EPHEMERAL_LIFETIME,
             image_sources: [ImageSource::Installation, ImageSource::Registry]
                 .into_iter()
                 .collect(),
@@ -181,11 +183,36 @@ impl Default for EphemeralPolicy {
 impl EphemeralPolicy {
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_EPHEMERAL_LIFETIME).contains(&self.max_lifetime_seconds)
+            && (1..=MAX_EPHEMERAL_LIFETIME).contains(&self.max_queue_seconds)
             && self.waiting.count <= 100_000
             && self.held.count <= 100_000
             && [self.waiting.resources, self.held.resources, self.max_size]
                 .into_iter()
                 .all(|r| r == r.min_wire_limit())
+    }
+
+    pub(crate) fn narrowed(&self, parent: &Self) -> Self {
+        let cap = |a: EphemeralCapacity, b: EphemeralCapacity| EphemeralCapacity {
+            count: a.count.min(b.count),
+            resources: a.resources.component_min(b.resources),
+        };
+        Self {
+            waiting: cap(self.waiting, parent.waiting),
+            held: cap(self.held, parent.held),
+            max_size: self.max_size.component_min(parent.max_size),
+            max_lifetime_seconds: self.max_lifetime_seconds.min(parent.max_lifetime_seconds),
+            max_queue_seconds: self.max_queue_seconds.min(parent.max_queue_seconds),
+            image_sources: self
+                .image_sources
+                .intersection(&parent.image_sources)
+                .copied()
+                .collect(),
+            network_access: self
+                .network_access
+                .intersection(&parent.network_access)
+                .copied()
+                .collect(),
+        }
     }
 
     pub(crate) fn permits(&self, spec: &EphemeralSpec) -> bool {
@@ -214,6 +241,8 @@ pub enum EphemeralState {
     PreemptionNotice,
     Preempted,
     Destroyed,
+    /// Terminal reason recorded on destruction after confirmed host failure.
+    Failed,
     Cancelled,
     DeadlinePassed,
     Refused,
@@ -234,6 +263,7 @@ pub struct EphemeralLease {
     pub deadline: Timestamp,
     pub max_deadline: Timestamp,
     pub notice_deadline: Option<Timestamp>,
+    pub notice_from: Option<EphemeralState>,
     pub ended_as: Option<EphemeralState>,
     pub fenced: bool,
 }
@@ -275,8 +305,20 @@ pub enum EphemeralPreemption {
     },
     Failover {
         node: NodeActor,
+        workload_id: Uuid,
+        expected_revision: Version,
         request: PlacementRequest,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralNotice {
+    pub project: ProjectScope,
+    pub request_id: Uuid,
+    pub lease_id: Uuid,
+    pub node: NodeActor,
+    pub deadline: Timestamp,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

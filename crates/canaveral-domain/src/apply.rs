@@ -19,9 +19,14 @@ pub enum RecordKey {
     AssignmentNode(Uuid),
     EphemeralAssignment(Uuid),
     EphemeralPolicy(EphemeralScope),
+    EphemeralCeiling(Uuid),
     EphemeralUsage(EphemeralScope),
     EphemeralService(EphemeralScope),
     EphemeralQueue,
+    EphemeralHistory(ProjectScope),
+    EphemeralRefusals(ProjectScope),
+    EphemeralHold(Uuid),
+    EphemeralTrigger(Object),
     NodeDefaults,
     JoinVerifier(Verifier),
     JoinBinding(Uuid),
@@ -89,6 +94,14 @@ pub enum Record {
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
+    EphemeralHold(ephemeral::Hold),
+    EphemeralHoldNode(Uuid),
+    EphemeralRank(EphemeralScope),
+    EphemeralHistory(std::collections::VecDeque<(u128, Object)>),
+    EphemeralRefusals {
+        minute: u64,
+        count: u16,
+    },
     JoinBinding(Node),
     Resource(Resource),
     Tombstone,
@@ -230,7 +243,14 @@ fn obj(collection: Collection, id: Uuid) -> Object {
 impl Collection {
     pub fn organisation(self) -> Option<Uuid> {
         match self {
-            Self::Nodes | Self::Organisations | Self::JoinTokens | Self::EphemeralWaiting => None,
+            Self::Nodes
+            | Self::Organisations
+            | Self::JoinTokens
+            | Self::EphemeralWaiting
+            | Self::EphemeralHoldDeadline
+            | Self::EphemeralTerminal
+            | Self::EphemeralRank { .. }
+            | Self::EphemeralPriority { .. } => None,
             Self::OrganisationMembers { organisation_id }
             | Self::Projects { organisation_id }
             | Self::SetupCredentials { organisation_id } => Some(organisation_id),
@@ -262,7 +282,11 @@ impl Collection {
     fn read_action(self) -> Action {
         match self {
             Self::Ephemeral { .. } => GET_EPHEMERAL,
-            Self::EphemeralWaiting => return Action::Internal,
+            Self::EphemeralWaiting
+            | Self::EphemeralHoldDeadline
+            | Self::EphemeralTerminal
+            | Self::EphemeralRank { .. }
+            | Self::EphemeralPriority { .. } => return Action::Internal,
             Self::Nodes => GET_NODE,
             Self::JoinTokens => LIST_JOIN_TOKENS,
             Self::Organisations => GET_ORGANISATION,
@@ -278,7 +302,11 @@ impl Collection {
     fn list_action(self) -> Action {
         match self {
             Self::Ephemeral { .. } => LIST_EPHEMERAL,
-            Self::EphemeralWaiting => return Action::Internal,
+            Self::EphemeralWaiting
+            | Self::EphemeralHoldDeadline
+            | Self::EphemeralTerminal
+            | Self::EphemeralRank { .. }
+            | Self::EphemeralPriority { .. } => return Action::Internal,
             Self::Nodes => LIST_NODES,
             Self::JoinTokens => LIST_JOIN_TOKENS,
             Self::Organisations => LIST_ORGANISATIONS,
@@ -593,7 +621,11 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 Collection::Ephemeral { .. } => project_role.is_some(),
                                 Collection::Nodes
                                 | Collection::JoinTokens
-                                | Collection::EphemeralWaiting => false,
+                                | Collection::EphemeralWaiting
+                                | Collection::EphemeralHoldDeadline
+                                | Collection::EphemeralTerminal
+                                | Collection::EphemeralRank { .. }
+                                | Collection::EphemeralPriority { .. } => false,
                             },
                             _ => false,
                         };
@@ -628,11 +660,50 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
     Ok(())
 }
 
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn advance_fixture_clock(tx: &mut impl Transaction, at: Timestamp) -> StorageResult<()> {
+    let at = at.max(maintenance::clock(tx)?.at);
+    maintenance::advance(tx, at)?;
+    ephemeral::maintain(tx, at)
+}
+
 pub fn apply(
     tx: &mut impl Transaction,
     Command::V2(mut command): Command,
 ) -> StorageResult<Outcome> {
-    command.at = maintenance::advance(tx, command.at)?;
+    let at = maintenance::clock(tx)?.at;
+    if let Mutation::AdvanceClock {
+        expected_at,
+        elapsed_seconds,
+    } = command.mutation
+    {
+        let result = if command.actor != Actor::Internal {
+            Applied::Rejected(ErrorCode::Forbidden)
+        } else if !(1..=5).contains(&elapsed_seconds) {
+            Applied::Rejected(ErrorCode::InvalidRequest)
+        } else {
+            if at == expected_at
+                && tx
+                    .get(&RecordKey::Subject(Subject::Installation))?
+                    .is_some()
+            {
+                let next = at.saturating_add(u64::from(elapsed_seconds));
+                maintenance::advance(tx, next)?;
+                ephemeral::maintain(tx, next)?;
+            }
+            Applied::Empty
+        };
+        return Ok(result.into());
+    }
+    let initialising = matches!(
+        (command.actor, &command.mutation),
+        (Actor::Internal, Mutation::Initialise { .. })
+    ) && tx
+        .get(&RecordKey::Subject(Subject::Installation))?
+        .is_none();
+    if !initialising {
+        command.at = at;
+    }
     let decision = apply_command(tx, &command);
     match decision {
         Ok(outcome) => Ok(outcome),
@@ -765,6 +836,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         Some(Outcome::V1(applied)) => Plan::new(applied),
         None => match prepare(tx, identity, command) {
             Ok(plan) => plan,
+            Err(error @ Failure::Rejected(ErrorCode::RateLimited)) => return Err(error),
             Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
             Err(error) => return Err(error),
         },
@@ -813,6 +885,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     }
     let outcome = applied.into();
     for (subject, mut change) in plan.events {
+        ephemeral::record_terminal(tx, subject, &change, command.at)?;
         if let Change::Upsert { resource } = &mut change {
             project_member_name(tx, resource).map_err(projection_failure)?;
         }
@@ -849,7 +922,7 @@ pub fn read_view(reader: &impl Reader, query: Query) -> ReadResult<Versioned<Vie
 }
 
 fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>> {
-    let at = query.at.max(maintenance::clock(reader)?.at);
+    let at = maintenance::clock(reader)?.at;
     let identity = identify(reader, query.actor, at)?;
     let value = match query.kind {
         QueryKind::Get(Subject::Installation) => {
@@ -895,7 +968,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Target::Installation,
             )?;
             request.validate()?;
-            View::Placement(placement_explanation(reader, &request)?)
+            View::Placement(placement_explanation(reader, &request, at, None)?)
         }
         QueryKind::PlanPlacement {
             workload_id,
@@ -907,7 +980,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 Some(Record::AssignmentNode(_)) => {
                     PlacementDecision::blocked(ErrorCode::AssignmentAlreadyReserved)
                 }
-                None => placement_explanation(reader, &request)?.decision,
+                None => placement_explanation(reader, &request, at, Some(workload_id))?.decision,
                 _ => return Err(StoreError::Corrupt.into()),
             };
             View::PlacementDecision(decision)
@@ -956,6 +1029,21 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 installation_id: installation.id,
                 nodes,
             }
+        }
+        QueryKind::Clock => {
+            if !matches!(identity, Identity::Internal) {
+                return Err(ErrorCode::Forbidden.into());
+            }
+            View::Clock(at)
+        }
+        QueryKind::EphemeralCeiling { organisation_id } => {
+            check(
+                reader,
+                identity,
+                GET_ORG_EPHEMERAL_CEILING.action(),
+                Target::Organisation(organisation_id),
+            )?;
+            View::EphemeralPolicy(ephemeral::ceiling(reader, organisation_id)?)
         }
         QueryKind::EphemeralPolicy(scope) => ephemeral::read_policy(reader, identity, scope)?,
         QueryKind::EphemeralQueue => {
@@ -1085,6 +1173,8 @@ fn scheduler_control(reader: &impl Reader, identity: Identity) -> Decision<()> {
 fn placement_explanation(
     reader: &impl Reader,
     request: &PlacementRequest,
+    at: Timestamp,
+    workload: Option<Uuid>,
 ) -> Decision<PlacementExplanation> {
     let mut nodes = Vec::new();
     let mut after = None;
@@ -1101,6 +1191,11 @@ fn placement_explanation(
                 }
                 return Err(StoreError::Corrupt.into());
             };
+            if let Some(workload) = workload {
+                if !ephemeral::placement_allowed(reader, node.id, at, workload, request)? {
+                    continue;
+                }
+            }
             let ledger = mutation::node_ledger(reader, node.id)?;
             nodes.push(scheduler::explain_node(
                 request,
@@ -1140,9 +1235,13 @@ fn list(
 
     let watch = match collection {
         Collection::Nodes => Some(WatchScope::Installation),
-        Collection::JoinTokens | Collection::EphemeralWaiting | Collection::Ephemeral { .. } => {
-            None
-        }
+        Collection::JoinTokens
+        | Collection::EphemeralWaiting
+        | Collection::EphemeralHoldDeadline
+        | Collection::EphemeralTerminal
+        | Collection::Ephemeral { .. }
+        | Collection::EphemeralRank { .. }
+        | Collection::EphemeralPriority { .. } => None,
         Collection::Organisations
             if matches!(identity, Identity::Person { operator: true, .. }) =>
         {
@@ -1324,11 +1423,7 @@ pub fn scan_changes(reader: &impl Reader, scope: Scope, cursor: Cursor) -> ReadR
 }
 
 fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> Decision<Batch> {
-    let identity = identify(
-        reader,
-        scope.actor,
-        scope.at.max(maintenance::clock(reader)?.at),
-    )?;
+    let identity = identify(reader, scope.actor, maintenance::clock(reader)?.at)?;
     if check_watch(reader, identity, scope.watch)? != scope.grant {
         return Err(ErrorCode::Forbidden.into());
     }

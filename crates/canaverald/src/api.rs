@@ -115,6 +115,7 @@ enum Endpoint {
     ReleaseEphemeral,
     ExplainEphemeral,
     OrganisationEphemeralPolicy,
+    OrganisationEphemeralCeiling,
     ProjectEphemeralPolicy,
     EphemeralQueue,
     Node,
@@ -183,6 +184,8 @@ routes! {
     PUT "/organisations/{organisationId}/ephemeral-policy" => OrganisationEphemeralPolicy,
     GET "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy" => ProjectEphemeralPolicy,
     PUT "/organisations/{organisationId}/projects/{projectId}/ephemeral-policy" => ProjectEphemeralPolicy,
+    GET "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
+    PUT "/organisations/{organisationId}/ephemeral-ceiling" => OrganisationEphemeralCeiling,
     GET "/ephemeral-queue" => EphemeralQueue,
     GET "/nodes/{nodeId}" => Node,
     PATCH "/nodes/{nodeId}" => Node,
@@ -610,6 +613,9 @@ async fn get<S: Store>(
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
+        Endpoint::OrganisationEphemeralCeiling => QueryKind::EphemeralCeiling {
+            organisation_id: ids.organisation()?,
+        },
         Endpoint::EphemeralQueue => QueryKind::EphemeralQueue,
         Endpoint::ExplainEphemeral => QueryKind::ExplainEphemeral {
             project: ids.project()?,

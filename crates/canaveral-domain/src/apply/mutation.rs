@@ -109,6 +109,14 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
             Target::Object(obj(Collection::Nodes, node_id)),
             &[node_id],
         ),
+        AdvanceClock { .. } => return Err(StoreError::Corrupt.into()),
+        SetEphemeralCeiling {
+            organisation_id, ..
+        } => (
+            SET_ORG_EPHEMERAL_CEILING,
+            Target::Organisation(organisation_id),
+            &[organisation_id],
+        ),
         SetEphemeralPolicy { scope, .. } => match scope {
             EphemeralScope::Organisation { organisation_id } => (
                 SET_ORG_EPHEMERAL_POLICY,
@@ -159,7 +167,9 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         | ReadyEphemeral { .. }
         | ExpireEphemeral { .. }
         | NoticeEphemeralPreemption { .. }
+        | CancelEphemeralPreemption { .. }
         | FinishEphemeralPreemption { .. }
+        | FailEphemeral { .. }
         | DestroyEphemeral { .. } => return Ok(cluster::internal_access("ephemeral", Uuid::nil())),
         CreateOrganisation {
             organisation_id, ..
@@ -298,6 +308,7 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::AdvanceClock { .. } => Err(StoreError::Corrupt.into()),
         Mutation::Initialise {
             installation_id,
             node_id,
@@ -313,6 +324,13 @@ pub(super) fn prepare(
             name(node_name)?;
             expiry(at, operator_setup.expires_at, MAX_SETUP_LIFETIME)?;
             let mut plan = Plan::new(Applied::Empty);
+            plan.put(
+                RecordKey::Maintenance,
+                Record::Maintenance(Maintenance {
+                    at,
+                    ..maintenance::clock(reader)?
+                }),
+            );
             plan.upsert(
                 Subject::Installation,
                 Resource::Installation(Installation {
@@ -826,7 +844,8 @@ pub(super) fn prepare(
             if ephemeral::internal_command(mutation)
                 || matches!(
                     mutation,
-                    Mutation::SetEphemeralPolicy { .. }
+                    Mutation::SetEphemeralCeiling { .. }
+                        | Mutation::SetEphemeralPolicy { .. }
                         | Mutation::SubmitEphemeral { .. }
                         | Mutation::CancelEphemeral { .. }
                         | Mutation::RenewEphemeral { .. }
@@ -870,7 +889,7 @@ fn person(identity: Identity) -> Decision<Uuid> {
     }
 }
 
-fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
+pub(super) fn expect_version(actual: Version, given: Option<Version>) -> Decision<()> {
     match given {
         None => Err(ErrorCode::PreconditionRequired.into()),
         Some(expected) if expected != actual => Err(ErrorCode::VersionConflict.into()),
@@ -1376,6 +1395,7 @@ fn delete(reader: &impl Reader, object: Object, version: Option<Version>) -> Dec
                 touch_project_member(reader, &mut plan, scope, organisation_member_id)?;
                 plan.delete(owner, version)?;
             }
+            ephemeral::drop_project(&mut plan, reader, scope)?;
             change_org_count(
                 &mut plan,
                 live_organisation(reader, scope.organisation_id)?,

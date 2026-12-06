@@ -276,13 +276,13 @@ hashing, randomness or asynchronous I/O. It orders all changes deterministically
 Store vote and log data durably before acknowledging. The memory backend uses
 the same apply, read and change functions under one lock.
 
-Maintenance runs inside apply, using a committed time watermark that cannot
-move backwards. Reads also respect that watermark. Each command removes at
-most 32 eligible entries from a FIFO ordered by insertion time. Receipts,
-sessions with their ID index, and setup verifier records become eligible 24
-hours after insertion. A session or setup credential stops authenticating at
-its own expiry, revocation or redemption even while its row awaits cleanup.
-This works on a quiet node as soon as the next command arrives. The permanent
+Maintenance runs on committed clock ticks. Bootstrap anchors the clock once.
+Later writes and reads use committed time and ignore caller timestamps. Each
+tick can prune up to 32 entries in each queue. Ordinary receipts, sessions
+with their ID index, and setup verifier records become eligible 24 hours
+after insertion. Scheduler receipts become eligible after five minutes. A
+session or setup credential stops authenticating at its expiry, revocation
+or redemption even while its row awaits cleanup. The permanent
 setup audit and resource tombstones are retained. The transaction's put
 operation removes keys physically when passed Record::Pruned, and persists
 Record::Tombstone as a reservation. The first implementation of the SQLite

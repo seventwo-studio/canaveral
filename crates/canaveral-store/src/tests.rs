@@ -1,9 +1,9 @@
 use super::*;
 use canaveral_domain::{
-    testing::store_conformance_at, Actor, CredentialKind, Fingerprint, HostPlatform, Installation,
-    KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind, Reader, ReceiptKey,
-    ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject, Verifier, RECEIPT_QUOTA,
-    RECEIPT_REPLAY_WINDOW,
+    testing::store_conformance_at_with_clock, Actor, CredentialKind, Fingerprint, HostPlatform,
+    Installation, KeyAction, NodeInventory, Operation, PasswordHash, ProjectScope, QueryKind,
+    Reader, ReceiptKey, ReceiptPrincipal, Record, RecordKey, Resource, SetupGrant, Subject,
+    Verifier, RECEIPT_QUOTA, RECEIPT_REPLAY_WINDOW,
 };
 use futures_util::{stream, StreamExt};
 use records::Rows;
@@ -85,6 +85,22 @@ fn initialise(identity: Identity) -> Command {
             },
         },
     )
+}
+
+async fn seed_clock(store: &SqliteStore, at: u64) {
+    store
+        .database
+        .run(move |handle| {
+            let transaction = handle
+                .connection
+                .unchecked_transaction()
+                .map_err(database::sql_error)?;
+            let mut rows = Rows::new(&transaction, None);
+            canaveral_domain::testing::advance_fixture_clock(&mut rows, at)?;
+            transaction.commit().map_err(database::sql_error)
+        })
+        .await
+        .unwrap();
 }
 
 async fn bootstrap(store: &SqliteStore) {
@@ -195,7 +211,7 @@ async fn domain_conformance() {
     )
     .await
     .unwrap();
-    store_conformance_at(&store, AT).await;
+    store_conformance_at_with_clock(&store, AT, seed_clock).await;
     store.shutdown().await.unwrap();
 }
 
@@ -742,12 +758,7 @@ async fn no_plaintext_credentials() {
         .iter()
         .all(|encoded| contains_bytes(&bytes, encoded)));
 
-    let Command::V2(mut advance) = initialise(store.identity());
-    advance.at += RECEIPT_REPLAY_WINDOW;
-    assert_eq!(
-        store.propose(Command::V2(advance)).await,
-        Ok(Applied::Empty.into())
-    );
+    seed_clock(&store, AT + RECEIPT_REPLAY_WINDOW).await;
     store
         .database
         .run(move |handle| {

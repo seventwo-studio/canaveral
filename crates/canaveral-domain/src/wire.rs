@@ -31,6 +31,7 @@ impl Resource {
                 object.remove("submittedTurn");
                 if let Some(lease) = object.get_mut("lease").and_then(Value::as_object_mut) {
                     lease.remove("node");
+                    lease.remove("noticeFrom");
                 }
                 Ok(body)
             }
@@ -182,7 +183,13 @@ impl From<Object> for WireSubject {
             Collection::Nodes => "node",
             Collection::JoinTokens => "join_token",
             Collection::Ephemeral { .. } => "ephemeral",
-            Collection::EphemeralWaiting => unreachable!("internal queue row has no watch subject"),
+            Collection::EphemeralWaiting
+            | Collection::EphemeralHoldDeadline
+            | Collection::EphemeralTerminal
+            | Collection::EphemeralRank { .. }
+            | Collection::EphemeralPriority { .. } => {
+                unreachable!("internal queue row has no watch subject")
+            }
             Collection::Organisations => "organisation",
             Collection::OrganisationMembers { .. } => "organisation_member",
             Collection::Projects { .. } => "project",

@@ -18,13 +18,14 @@ image or device before starting it. The domain validates the syntax of the
 reference and the requested access. It does not resolve images or configure
 networks.
 
-Organisation owners set their organisation's policy. Project owners set
-their project's policy within the organisation's limits. Each policy sets
+Under the lead's reading of the architecture, the operator sets each
+organisation's ceiling. Organisation owners set policy within that ceiling.
+Project owners set policy within the organisation's effective limits. Each policy sets
 separate waiting and held quotas for count, CPU, memory, disk and GPU memory.
 Both policies must allow size, lifetime, image source and network access.
 The default count limits are 100,000 waiting and 1,024 held per scope, with
-each resource dimension bounded by the largest exact JSON integer. The
-maximum lifetime is 24 hours. An edit that would reduce a quota below current
+each resource dimension bounded by the largest exact JSON integer. The maximum lifetime and the maximum queue horizon each default to 24 hours
+and may be set lower. An edit that would reduce a quota below current
 usage fails. Changes to image, access and size rules apply to new requests
 and admission of queued requests. Changes to lifetime also constrain
 renewal. Existing lease deadlines remain valid.
@@ -41,7 +42,7 @@ renewal. Existing lease deadlines remain valid.
 | `released` | The client releases an admitted, ready or notified lease | Holds quota and capacity |
 | `expired` | Control expires an admitted, ready or notified lease at or after its lease deadline | Holds quota and capacity |
 | `preempted` | Control completes the notice at or after its deadline | Holds quota and capacity |
-| `destroyed` | The assigned node confirms a terminal lease is gone, or control confirms fencing | Returns quota and capacity once |
+| `destroyed` | The assigned node confirms a terminal lease is gone, reports a failed environment is already gone, or control confirms fencing | Returns quota and capacity once |
 
 Refusal reasons are `ephemeral_quota`, `ephemeral_policy_denied` and
 `ephemeral_unsatisfiable`. Submission checks current waiting usage and
@@ -52,14 +53,46 @@ destruction or fencing. Fencing clears reservations, assignment indexes and
 held quota in the same commit, recording the terminal reason or `expired`
 for a live lease. It also marks the lease as fenced.
 
-The daemon or trusted controller stamps commands with server time in seconds.
-Apply takes the maximum of that value and the replicated clock. The admission
-commit sets the lease deadline from its duration. Renewal needs a strictly
-later deadline, a still-live lease, and room under both the original and
-current lifetime bounds measured from admission. Ready and renewal have no
-grace period. Expiry compares the committed time with the current recorded
-deadline. The domain has no timer. A later host supervisor must enforce
-deadlines and reconcile destruction even when control is unavailable.
+The clock follows the lead's proposed design. Bootstrap establishes its
+epoch once. The single-voter daemon measures elapsed seconds with a monotonic
+timer and proposes `AdvanceClock` on behalf of control. A tick compares the
+expected clock and adds between one and five seconds exactly once. Other
+commands and reads use committed time and ignore caller timestamps. Leases,
+sessions, setup and join credentials, and receipt retention share that time.
+Tick activation after replication must follow each term's actual leader
+and reset its monotonic baseline when leadership changes.
+
+Each handoff discards less than one second of uncommitted fractional time,
+plus downtime and time spent without successful ticks. A tick delayed by more
+than five seconds discards the excess. These delays extend the observed wall
+time to expiry, with no finite bound during an unbounded outage. A bad wall
+clock after bootstrap cannot change elapsed lifetime. Absolute timestamps
+are anchored to bootstrap time and can drift from UTC. Lease deadline and
+renewal checks use logical time, with zero grace and no timeout reads inside
+apply. A later host supervisor must enforce its own deadline while control is
+unavailable.
+
+A host may report a failed, already-gone environment as destroyed with
+`lease.endedAs = failed`. The same command releases the ledger and quota.
+Admitted leases can end before readiness. Fencing can go straight to
+destroyed. A premature destruction rejection is receipted. Once the lease
+has ended, the host uses a new operation ID and should reuse that ID if it
+retries the same successful report.
+
+The queue compares an unsatisfiable request against the configured nodes at
+submission. A refusal keeps that ID refused while the record is retained.
+A clock sweep visits at most 32 waiting entries per tick and ends stranded
+requests after a policy or node change. It also clears expired terminal
+records, up to 32 per tick. The newest 1,024 terminal records per project are
+retained for up to 24 logical hours plus bounded-batch sweep lag. This count
+also caps stored refusals. Each project can create up to 128 refused requests
+per logical minute. Additional refusals return `rate_limited` with
+`Retry-After: 60` and leave the operation ID available for retry. A retained
+operation receipt still replays its recorded outcome. Once the resource record
+is forgotten, a different operation ID starts a new request with fresh placement
+and quota checks even if the earlier receipt still exists. Reusing the original
+operation ID starts a new request only after its receipt has also expired. A
+forgotten request has already returned any reservation.
 
 ## Fair admission
 
@@ -69,47 +102,60 @@ the candidate again and invokes the scheduler's assignment checks in the
 same transaction as the quota changes. A different candidate or revision
 returns `ephemeral_admission_changed`.
 
-Among requests that are within policy and quota, admit the first one that
-fits. Order by organisation work, organisation admissions and organisation
-ID, then by project work, project admissions and project ID. Within that
-project, higher effective priority is first, then the original submission
-sequence. A request gains one priority level every eight admissions in its
-project, up to 7. A priority-0 request reaches level 7 after 56 such
-admissions and then precedes all newer submissions in its project. Skip
-requests that cannot currently fit so a large request does not idle capacity.
+Sorted indexes hold the active organisations, the active projects within
+each organisation, and a FIFO for each of the project's eight base priorities.
+The scheduler walks the ranked scope indexes and compares only the current
+heads of each priority. It gives requests one level of priority per eight
+project admissions, up to 7, with the original sequence as a tie-breaker.
+Cancelling and resubmitting resets the request age and preserves service debt.
 
-Charge both the project and its organisation the sum of CPU rounded up to
-100 millicores, memory and GPU memory each rounded up to 64 MiB, and disk
-rounded up to 1 GiB. Every admitted request costs at least one unit. Splitting
-the same resources cannot reduce the total charge. Organisation service is
-charged once per admission regardless of how many projects it has. An empty
-scope joining the queue starts at least at the parent's last recorded service
-floor. For continuously eligible organisations of equal cost starting with
-equal service, each gets a turn within N admissions for N organisations. If
-its P projects likewise stay eligible and equal, each gets a turn within
-N × P admissions. With unequal charges, equal starting service stays within
-one maximum request charge among continuously eligible peers. Requests
-that cannot fit, or continually lose eligibility, have no admission bound.
+Both scopes pay the sum of CPU rounded up to 100 millicores, memory and GPU
+memory rounded up to 64 MiB each, and disk rounded up to 1 GiB. Work counters
+saturate. Each admission charges at least one unit, and splitting cannot
+reduce the charge. When selected, every scope accounts from at least its
+parent's service floor, even if it kept an unplaceable request waiting.
+It can catch up at the next turn, without collecting credit for every
+admission it missed. Equal-charge continuously fitting peers starting at
+equal service get a turn within N and N × P admissions respectively. With
+unequal sizes, the comparison is work: a maximum one-request charge separates
+continuously eligible peers starting at equal service. The equal-charge
+turn bound does not apply to unequal charges or temporarily blocked requests.
 
-The waiting index is scanned in pages of 512, using one placement snapshot.
-The regression fixture checks 100,000 requests across 1,000 projects against
-an eight-second bound in the in-memory apply implementation.
+The fitting head path costs logarithmic index operations in the length of the
+queue, plus a bounded number of priority lookups and placement against the
+node set. It may read additional entries when earlier requests do not fit.
+There is no full-queue sort. The scale test measures one admission and the
+first 10,000 admissions from 100,000 waiting requests across 1,000 projects.
+
+A full-node request can still wait behind small requests when no node
+drains. Automatically holding shared nodes for old requests would change the
+capacity and isolation policy. The tenant can reduce the requested footprint
+or ask the operator to provide dedicated capacity for that workload. A later
+drain policy would need rules for contention between tenants.
 
 ## Preemption
 
-Control can request notice for a higher-priority waiting request or for
-permanent failover on a named node. A waiting request must still be within
-policy and held quota before control starts notice. If the incoming workload
-already fits or would fit after work already ending leaves, no new notice is
-needed. For each eligible host, try live preemptible leases from lowest
-priority to highest, then by lease ID. Higher-priority admission can only
-take leases with strictly lower base priority. Restore each redundant
-candidate and retain a set where restoring any chosen victim blocks
-placement. Choose the fewest victims among these per-node sets, then the
-lowest node ID. This is inclusion-minimal with deterministic priority
-precedence. Notice lasts 15 seconds or until the lease deadline, whichever
-comes first. Notice and completion leave the reservation in place. A later
-admission still has to win the fair order and pass the placement checks.
+Under the lead's conservative reading of D11, priority preemption can select
+victims only in the requesting organisation. Permanent failover stays
+cluster-wide. Preemption compares base priority. Queue aging affects admission
+order only. Work already ending or past its deadline counts toward projected
+capacity and can eliminate the need for another notice.
+
+The search chooses the fewest live victims, then the least total CPU, memory,
+disk and GPU memory in that order, then lower victim priorities and IDs, then
+the node ID. Multidimensional subset selection can be combinatorial. If it
+cannot prove the minimum in 16,384 trials, the command refuses with
+`unavailable` and issues no notice. A successful command returns the selected
+leases with project, request and node identities and notice deadlines. It
+holds the node for at most 60 logical seconds, bounded by the
+request's queue deadline. Failover identifies the workload, placement shape
+and ledger revision. During the hold, only that trigger may reserve on the
+node. Confirmed destruction still precedes capacity reuse.
+
+Cancelling a waiting trigger or withdrawing a named failover restores notices
+that have yet to finish. Hold expiry does the same. Notices last 15 seconds
+or until the original lease deadline, whichever comes first. The assignment
+must still pass revision, quota and capacity checks.
 
 The existing single scheduler function still owns the failover reserve
 rule. Non-preemptible ephemeral workloads can use the reserve today.
@@ -127,13 +173,16 @@ A project key can independently carry `ephemeral:use` for these operations.
 The existing watch grant is separate. Foreign projects and missing requests
 are indistinguishable to a caller without access. Placement explanations
 show fit or a coarse blockage. Tenant responses omit host identity, queue
-position and other tenants' names, IDs, counts and policy. Operators can read
+position and other tenants' names, IDs, counts and policy. A fit result reveals whether
+the cluster can place that shape at the instant of the read. An organisation
+quota refusal can reveal that the caller's own organisation lacks capacity
+under its policy. Neither observation includes another organisation's usage. Operators can read
 only the aggregate committed waiting count through `GET /ephemeral-queue`.
 Organisation and project owners read and write their respective
 `ephemeral-policy` resource.
 
 A lease key remains deferred. It needs a distinct credential bound to the
-lease ID with its own verifier and target-capability grants, checked against
+lease ID with a non-reusable lease identity, its own verifier and target-capability grants, checked against
 the live lease on every use. The key must become invalid at the lease
 deadline or terminal transition, including fencing. The capability service
 must settle one-time secret delivery and recovery before issuing it.
@@ -141,5 +190,6 @@ A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
 This package uses SQLite schema and state format 10 and Raft format 7.
+The formats will move above the integration formats in the replication merge.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

@@ -28,6 +28,10 @@ pub enum Collection {
     JoinTokens,
     Ephemeral { project: ProjectScope },
     EphemeralWaiting,
+    EphemeralTerminal,
+    EphemeralHoldDeadline,
+    EphemeralRank { organisation_id: Option<Uuid> },
+    EphemeralPriority { project: ProjectScope, priority: u8 },
     Organisations,
     OrganisationMembers { organisation_id: Uuid },
     Projects { organisation_id: Uuid },
@@ -414,6 +418,10 @@ pub struct SetupGrant {
     rename_all_fields = "camelCase"
 )]
 pub enum Mutation {
+    AdvanceClock {
+        expected_at: Timestamp,
+        elapsed_seconds: u8,
+    },
     Initialise {
         installation_id: Uuid,
         node_id: Uuid,
@@ -591,6 +599,10 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
+    SetEphemeralCeiling {
+        organisation_id: Uuid,
+        policy: EphemeralPolicy,
+    },
     SetEphemeralPolicy {
         scope: EphemeralScope,
         policy: EphemeralPolicy,
@@ -629,7 +641,16 @@ pub enum Mutation {
     NoticeEphemeralPreemption {
         trigger: EphemeralPreemption,
     },
+    CancelEphemeralPreemption {
+        node: NodeActor,
+        workload_id: Uuid,
+    },
     FinishEphemeralPreemption {
+        project: ProjectScope,
+        request_id: Uuid,
+        lease_id: Uuid,
+    },
+    FailEphemeral {
         project: ProjectScope,
         request_id: Uuid,
         lease_id: Uuid,
@@ -670,6 +691,7 @@ pub enum Command {
 pub enum Applied {
     Resource(Resource),
     Session(Session),
+    EphemeralNotices(Vec<crate::EphemeralNotice>),
     Empty,
     Rejected(ErrorCode),
 }

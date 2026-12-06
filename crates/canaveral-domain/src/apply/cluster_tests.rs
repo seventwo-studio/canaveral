@@ -196,6 +196,8 @@ fn command(actor: Actor, seq: u64, version: Option<u64>, mutation: Mutation) -> 
 }
 
 fn run(tx: &mut MemoryTransaction, command: CommandV2) -> Applied {
+    let at = maintenance::clock(tx).unwrap().at.max(command.at);
+    maintenance::advance(tx, at).unwrap();
     let Outcome::V1(applied) = apply(tx, Command::V2(command)).unwrap();
     applied
 }
@@ -1148,6 +1150,8 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::AcceptSetup { .. }
         | Mutation::SignIn { .. }
         | Mutation::SignOut
+        | Mutation::AdvanceClock { .. }
+        | Mutation::SetEphemeralCeiling { .. }
         | Mutation::SetEphemeralPolicy { .. }
         | Mutation::SubmitEphemeral { .. }
         | Mutation::CancelEphemeral { .. }
@@ -1157,7 +1161,9 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::ReleaseEphemeral { .. }
         | Mutation::ExpireEphemeral { .. }
         | Mutation::NoticeEphemeralPreemption { .. }
+        | Mutation::CancelEphemeralPreemption { .. }
         | Mutation::FinishEphemeralPreemption { .. }
+        | Mutation::FailEphemeral { .. }
         | Mutation::DestroyEphemeral { .. } => return None,
     })
 }

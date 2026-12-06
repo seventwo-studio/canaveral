@@ -947,3 +947,46 @@ coverage:
         tests:
           - canaveral_store::tests::foreign_or_newer_store_refused
           - canaveral_store::tests::ephemeral_queue_and_lease_survive_sqlite_restart
+
+  - capabilities:
+      - command:AdvanceClock
+      - query:Clock
+      - feature:lease-clock-skew
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_clock_ignores_actor_and_leader_wall_skew
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - api:getOrganisationEphemeralCeiling
+      - api:setOrganisationEphemeralCeiling
+      - command:SetEphemeralCeiling
+      - query:EphemeralCeiling
+      - command:FailEphemeral
+      - feature:ephemeral-stranded-requests
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - command_roundtrip::command_roundtrip
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_ceiling_stranded_wait_and_host_failure
+  - capabilities:
+      - command:CancelEphemeralPreemption
+      - feature:ephemeral-preemption-hold
+      - feature:ephemeral-minimal-preemption
+    checks:
+      - job: core/foundation
+        tests:
+          - command_roundtrip::command_roundtrip
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_is_scoped_minimal_and_cancellable
+  - capabilities:
+      - feature:ephemeral-banked-credit
+      - feature:ephemeral-terminal-retention
+      - feature:ephemeral-refusal-rate
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_parked_scope_cannot_bank_service_credit
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_equal_charge_bounds_hold_for_generated_arrivals
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_terminal_history_has_a_count_and_time_limit
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_refusal_limit_resets_by_logical_minute

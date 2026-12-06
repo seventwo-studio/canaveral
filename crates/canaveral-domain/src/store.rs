@@ -117,7 +117,11 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    Clock,
     EphemeralPolicy(crate::EphemeralScope),
+    EphemeralCeiling {
+        organisation_id: Uuid,
+    },
     EphemeralQueue,
     ExplainEphemeral {
         project: crate::ProjectScope,
@@ -172,6 +176,7 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    Clock(Timestamp),
     LocalCluster {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,
@@ -313,6 +318,20 @@ impl crate::Transaction for MemoryTransaction {
         if self.changes.len() > PHASE_ZERO_CHANGE_RETENTION {
             self.floor = self.changes.pop_front().expect("retention exceeded").cursor;
         }
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl MemoryStore {
+    pub(crate) fn advance_fixture_clock(&self, at: Timestamp) -> StorageResult<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::StoreError::Unavailable)?;
+        let mut tx = state.clone();
+        crate::apply::advance_fixture_clock(&mut tx, at)?;
+        *state = tx;
         Ok(())
     }
 }
