@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP06";
+const MAGIC: &[u8; 8] = b"CNVSNP07";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -210,6 +210,7 @@ pub(crate) struct Header {
     latest: u64,
     records: u64,
     control: crate::replication::ControlState,
+    leader_command: Option<crate::replication::PendingLeaderCommand>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -380,6 +381,13 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot members"));
     }
+    if header
+        .leader_command
+        .as_ref()
+        .is_some_and(|pending| !pending.valid(identity, id, membership))
+    {
+        return Err(invalid("invalid snapshot leader command"));
+    }
     if !header.control.valid_snapshot(identity, id, membership) {
         return Err(invalid("invalid snapshot control state"));
     }
@@ -410,6 +418,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 .map_err(sql)?;
             let header = Header {
                 control: crate::replication::control_state(&tx).map_err(io_error)?,
+                leader_command: crate::replication::pending(&tx).map_err(io_error)?,
                 raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
@@ -673,6 +682,7 @@ pub(crate) async fn install(
                 handle.fault.as_ref(),
             )?;
             crate::replication::save_control_state(&tx, &header.control).map_err(io_error)?;
+            crate::replication::save_pending(&tx, &header.leader_command).map_err(io_error)?;
             save_raft_state(&tx, APPLIED, &header.meta.last_log_id.unwrap()).map_err(io_error)?;
             save_raft_state(&tx, MEMBERSHIP, &header.meta.last_membership).map_err(io_error)?;
             tx.execute(
@@ -820,16 +830,18 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    let mut legacy = tempfile::tempfile().unwrap();
-    legacy.write_all(b"CNVSNP03").unwrap();
-    finish(&mut legacy, || Ok(())).unwrap();
-    assert_eq!(
-        validate(&mut legacy, identity, crate::SnapshotLimits::default())
-            .err()
-            .unwrap()
-            .to_string(),
-        "unsupported snapshot format"
-    );
+    for magic in [b"CNVSNP03", b"CNVSNP06"] {
+        let mut legacy = tempfile::tempfile().unwrap();
+        legacy.write_all(magic).unwrap();
+        finish(&mut legacy, || Ok(())).unwrap();
+        assert_eq!(
+            validate(&mut legacy, identity, crate::SnapshotLimits::default())
+                .err()
+                .unwrap()
+                .to_string(),
+            "unsupported snapshot format"
+        );
+    }
 }
 
 #[test]
@@ -891,6 +903,7 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         raft_format: crate::database::RAFT_FORMAT - 1,
         meta: header.meta.clone(),
         control: header.control.clone(),
+        leader_command: header.leader_command.clone(),
         ..header
     };
     write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();

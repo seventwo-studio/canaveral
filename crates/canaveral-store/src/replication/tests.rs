@@ -1,7 +1,7 @@
 use super::*;
 mod tls_processes;
 use crate::{
-    tests::{bootstrap, edit, read_installation},
+    tests::{bootstrap, edit, leader_test_command, read_installation},
     CompactionOptions, OpenOptions, SqliteStore, StartupOptions,
 };
 use canaveral_domain::Store;
@@ -153,6 +153,33 @@ struct TestGate {
 }
 
 impl ConsensusGate for TestGate {
+    fn requires_leader_proof(&self, command: &Command) -> bool {
+        matches!(&command,
+            Command::V2(command) if matches!(command.mutation,
+                canaveral_domain::Mutation::SignIn { session_id, .. } if session_id == Uuid::from_u128(6_200)
+            )
+        )
+    }
+
+    fn apply_leader_command(
+        &self,
+        _authority: LeaderCommandAuthority,
+        position: LogPosition,
+        _command: &Command,
+        outcome: &Outcome,
+        state: &mut GateState<'_>,
+    ) -> io::Result<()> {
+        assert!(matches!(
+            outcome,
+            Outcome::V1(canaveral_domain::Applied::Session(_))
+        ));
+        state.put("leader-command-cutoff", &position.index.to_be_bytes())?;
+        if state.get("leader-command-fault")?.is_some() {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     fn check(&self, request: GateRequest<'_>) -> GateDecision {
         if matches!(request, GateRequest::Campaign { .. })
             && self.postpone_campaign.load(Ordering::Acquire)
@@ -3909,5 +3936,264 @@ async fn seeded_managed_membership_round(seed: u64) {
             }
         }
     }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn inherited_intent_cannot_authorize_a_leader_command() {
+    use canaveral_domain::{Reader, RecordKey};
+    let seed = 257;
+    let group = Group::start_group(seed, 3, GateMode::Test, false).await;
+    let source = group.node(0);
+    let command = leader_test_command();
+    let Command::V2(body) = &command;
+    let canaveral_domain::Mutation::SignIn { verifier, .. } = body.mutation else {
+        unreachable!();
+    };
+    assert_eq!(
+        group.node(2).propose(command.clone()).await.unwrap(),
+        rejected_leader_command()
+    );
+    let authority = source.leader_command_authority().await.unwrap();
+    let baseline = source.health().await.unwrap().last_applied.unwrap();
+    let mut follower_flushed = group.node(1).database.flushed_appends();
+    for index in 1..3 {
+        group.gates[index]
+            .postpone_campaign
+            .store(true, Ordering::Release);
+        group.network.cut(group.id(index), group.id(0), true);
+    }
+    group.network.cut(group.id(0), group.id(2), true);
+    let (result, inherited) = tokio::join!(
+        source.propose_leader_command(authority, command.clone()),
+        async {
+            let inherited = tokio::time::timeout(
+                TEST_TIMEOUT,
+                follower_flushed.wait_for(|id| id.is_some_and(|id| id.index > baseline)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed}: successor never stored the old intent"))
+            .unwrap()
+            .unwrap();
+            assert_eq!(source.health().await.unwrap().last_applied, Some(baseline));
+            group.network.cut(group.id(0), group.id(1), true);
+            group.gates[1]
+                .postpone_campaign
+                .store(false, Ordering::Release);
+            assert_eq!(
+                group.leader(0).await,
+                1,
+                "seed {seed}: the successor must own the intent"
+            );
+            inherited
+        },
+    );
+    assert_eq!(result.unwrap_err(), StoreError::Unavailable);
+    let successor = group.node(1);
+    let next = successor.leader_command_authority().await.unwrap();
+    assert!(next.term > authority.term);
+    assert_eq!(
+        successor
+            .propose_leader_command(authority, command.clone())
+            .await
+            .unwrap_err(),
+        StoreError::Unavailable
+    );
+
+    // Inject an old-term confirmation through the test-only raw Raft seam.
+    // The effect must also be refused by apply, independently of admission.
+    let lane = successor.replication.as_ref().unwrap();
+    let intent = LogPosition::from_log_id(&inherited);
+    let payload = Prepared::LeaderConfirmation {
+        intent,
+        request: Box::new(LeaderCommand {
+            authority,
+            command: command.clone(),
+        }),
+    };
+    let (mut responses, first) = lane.submit_batch(vec![payload]).await.unwrap();
+    let result = match first {
+        Some(first) => first,
+        None => futures_util::StreamExt::next(&mut responses).await,
+    }
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.response, Some(rejected_leader_command()));
+
+    for index in 1..3 {
+        group.network.cut(group.id(index), group.id(0), false);
+        group.network.cut(group.id(0), group.id(index), false);
+    }
+    for index in 0..3 {
+        group.applied(index, result.log_id.index).await;
+        assert!(
+            group
+                .node(index)
+                .database
+                .snapshot(move |rows| rows.get(&RecordKey::Session(verifier)))
+                .await
+                .unwrap()
+                .is_none(),
+            "seed {seed}: node {index} applied the command without same-term proof",
+        );
+        assert_eq!(
+            group
+                .node(index)
+                .update_gate_state(|state| state.get("leader-command-cutoff"))
+                .await
+                .unwrap(),
+            None,
+            "seed {seed}: node {index} applied inherited authority"
+        );
+    }
+
+    let receipt = successor
+        .propose_leader_command(next, command)
+        .await
+        .unwrap();
+    assert_eq!(receipt.authority, next);
+    assert_eq!(receipt.intent.term, receipt.applied.term);
+    assert!(matches!(
+        receipt.outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+    for index in 0..3 {
+        group.applied(index, receipt.applied.index).await;
+        assert_eq!(
+            group
+                .node(index)
+                .update_gate_state(|state| state.get("leader-command-cutoff"))
+                .await
+                .unwrap(),
+            Some(receipt.applied.index.to_be_bytes().to_vec())
+        );
+    }
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_command_apply_rolls_back_local_cutoff() {
+    use canaveral_domain::{Reader, RecordKey};
+    let group = Group::start_group(258, 1, GateMode::Test, false).await;
+    let store = group.node(0);
+    let command = leader_test_command();
+    let Command::V2(body) = &command;
+    let canaveral_domain::Mutation::SignIn { verifier, .. } = body.mutation else {
+        unreachable!();
+    };
+    let authority = store.leader_command_authority().await.unwrap();
+    let before = store.health().await.unwrap().last_applied.unwrap();
+    store
+        .update_gate_state(|state| state.put("leader-command-fault", b"yes"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .propose_leader_command(authority, command)
+            .await
+            .unwrap_err(),
+        StoreError::Unavailable
+    );
+    assert_eq!(store.health().await.unwrap().last_applied, Some(before + 1));
+    assert_eq!(
+        store
+            .update_gate_state(|state| state.get("leader-command-cutoff"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store
+        .database
+        .snapshot(move |rows| rows.get(&RecordKey::Session(verifier)))
+        .await
+        .unwrap()
+        .is_none());
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_command_can_confirm_after_an_intent_snapshot() {
+    let group = Group::start_group(259, 1, GateMode::Test, false).await;
+    let store = group.node(0);
+    let command = leader_test_command();
+    let authority = store.leader_command_authority().await.unwrap();
+    let request = Box::new(LeaderCommand { authority, command });
+    let staged = store
+        .raft
+        .client_write(Prepared::LeaderIntent(request.clone()))
+        .await
+        .unwrap();
+    assert!(staged.data.is_none());
+    let intent = LogPosition::from_log_id(&staged.log_id);
+
+    store.raft.trigger().snapshot().await.unwrap();
+    store
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.snapshot.is_some_and(|id| id.index >= intent.index),
+            "snapshot covers staged command",
+        )
+        .await
+        .unwrap();
+    store.raft.trigger().purge_log(intent.index).await.unwrap();
+    store
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.purged.is_some_and(|id| id.index >= intent.index),
+            "purge covers staged command",
+        )
+        .await
+        .unwrap();
+
+    let image = snapshot::current(&store.database).await.unwrap().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let marker = StoreMarker {
+        node_id: Uuid::from_u128(300),
+        ..store.marker()
+    };
+    let restored = SqliteStore::create_empty_member(directory.path().join("store.db"), marker)
+        .await
+        .unwrap();
+    snapshot::install(&restored.database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    restored
+        .database
+        .run(move |handle| {
+            let pending = super::pending(&handle.connection)?.unwrap();
+            assert!(pending.valid(
+                marker,
+                crate::raft::last_applied(&handle.connection)?.unwrap(),
+                &crate::database::raft_state(&handle.connection, crate::raft::MEMBERSHIP)?.unwrap(),
+            ));
+            assert_eq!(
+                crate::raft::last_applied(&handle.connection)?.unwrap(),
+                staged.log_id
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    restored.shutdown().await.unwrap();
+
+    let proof = store
+        .raft
+        .client_write(Prepared::LeaderConfirmation { intent, request })
+        .await
+        .unwrap();
+    assert!(matches!(
+        proof.data,
+        Some(Outcome::V1(canaveral_domain::Applied::Session(_)))
+    ));
+    assert_eq!(
+        store
+            .update_gate_state(|state| state.get("leader-command-cutoff"))
+            .await
+            .unwrap(),
+        Some(proof.log_id.index.to_be_bytes().to_vec())
+    );
     group.close().await;
 }

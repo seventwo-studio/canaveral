@@ -20,7 +20,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-const ALPN: &[u8] = b"canaveral-store/4";
+const ALPN: &[u8] = b"canaveral-store/5";
 const IDENTITY_PREFIX: &str = "urn:canaveral:store:";
 
 /// Mutual TLS 1.3. In addition to trust chains and key possession, the lane

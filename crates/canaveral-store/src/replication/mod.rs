@@ -5,6 +5,12 @@ pub(crate) use archive::apply_trust_archive;
 pub use archive::TrustCheckpointArchive;
 mod control;
 mod diagnostics;
+mod leader_command;
+pub(crate) use leader_command::{
+    confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
+    LeaderCommand, PendingLeaderCommand,
+};
+pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
 mod membership;
 pub(crate) use control::{
     applied_trust, apply_control_membership, commit_control_intent, withdraw_control_intent,
@@ -132,6 +138,7 @@ pub struct GateEntry<'a> {
     pub position: Option<LogPosition>,
     pub command: Option<&'a Command>,
     pub voter_sets: Option<&'a [std::collections::BTreeSet<Uuid>]>,
+    pub leader_command: Option<LeaderCommandPhase>,
 }
 
 pub enum GateRequest<'a> {
@@ -178,6 +185,25 @@ pub trait ConsensusGate: Send + Sync {
         _state: &mut GateState<'_>,
     ) -> io::Result<GateDecision> {
         Ok(GateDecision::Allow)
+    }
+
+    /// Select proof-only command kinds. Every voter and learner must use the
+    /// same classification, including during replay. Enable durable admission.
+    fn requires_leader_proof(&self, _command: &Command) -> bool {
+        false
+    }
+
+    /// Observe a newly applied, proven command in the FULL apply transaction.
+    /// Persist local cutoff and clock origin here. Run no network operations.
+    fn apply_leader_command(
+        &self,
+        _authority: LeaderCommandAuthority,
+        _position: LogPosition,
+        _command: &Command,
+        _outcome: &Outcome,
+        _state: &mut GateState<'_>,
+    ) -> io::Result<()> {
+        Ok(())
     }
 
     /// Observe one committed change under the writer lock.
@@ -247,6 +273,7 @@ pub(crate) struct Replication {
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
     membership_operation: Arc<Mutex<()>>,
+    leader_command_operation: Mutex<()>,
     last_contact: StateLock<Instant>,
     contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
     has_history: AtomicBool,
@@ -306,6 +333,7 @@ impl Replication {
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
             membership_operation: Arc::new(Mutex::new(())),
+            leader_command_operation: Mutex::new(()),
             last_contact: StateLock::new(started),
             contacts: StateLock::default(),
             has_history: AtomicBool::new(false),
@@ -595,12 +623,20 @@ impl Replication {
         Ok(())
     }
 
+    pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
+        self.options.gate.requires_leader_proof(command)
+    }
+
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
+        if self.requires_leader_proof(&command) {
+            return Err(refused());
+        }
         self.allow_local(&[GateEntry {
             index: None,
             position: None,
             command: Some(&command),
             voter_sets: None,
+            leader_command: None,
         }])
         .await?;
         let (reply, result) = oneshot::channel();
@@ -648,20 +684,44 @@ impl Replication {
         &self,
         commands: Vec<Prepared>,
     ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
+        self.submit_batch_bound(commands, None).await
+    }
+
+    async fn submit_batch_bound(
+        &self,
+        commands: Vec<Prepared>,
+        stamped: Option<LeaderCommandAuthority>,
+    ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
         use futures_util::StreamExt;
         use openraft::raft::WriteOption;
         let node = self.node()?;
-        let guard = if self.database.gate().is_some() {
+        let guard = if self.database.gate().is_some() || stamped.is_some() {
             Some(self.authority.lock().await)
         } else {
             None
         };
         let (expected, mut flushed, options) = if guard.is_some() {
-            let vote = node
-                .with_raft_state(|state| *state.vote_ref())
+            let (vote, membership) = node
+                .with_raft_state(move |state| {
+                    (
+                        *state.vote_ref(),
+                        state
+                            .membership_state
+                            .effective()
+                            .log_id()
+                            .map(Revision::from_log_id),
+                    )
+                })
                 .await
                 .map_err(|_| unavailable())?;
-            if !vote.is_committed() || *vote.leader_id().node_id() != self.local.node_id {
+            if !vote.is_committed()
+                || *vote.leader_id().node_id() != self.local.node_id
+                || stamped.is_some_and(|authority| {
+                    authority.leader != self.local
+                        || authority.term != vote.leader_id().term()
+                        || Some(authority.membership) != membership
+                })
+            {
                 return Err(unavailable());
             }
             let mut flushed = self.database.flushed_appends();

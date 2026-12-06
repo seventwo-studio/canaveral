@@ -803,7 +803,7 @@ async fn refuse_foreign_certificates(fixture: &Fixture, target: &Peer) {
                 .with_root_certificates(roots(fixture.issuer.der().clone()))
                 .with_client_auth_cert(vec![leaf], key)
                 .unwrap();
-        config.alpn_protocols = vec![b"canaveral-store/4".to_vec()];
+        config.alpn_protocols = vec![b"canaveral-store/5".to_vec()];
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let result = tokio::time::timeout(TEST_TIMEOUT, async {
             let socket = TcpStream::connect(target.addresses[0]).await.unwrap();
@@ -956,40 +956,42 @@ async fn obsolete_alpn_is_refused_as_a_version_mismatch() {
     let listener = TlsTransport::bind("127.0.0.1:0".parse().unwrap(), ca.clone(), vec![leaf], key)
         .await
         .unwrap();
-    let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
-    let mut old =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(ca)
-            .with_client_auth_cert(vec![leaf], key)
-            .unwrap();
-    old.alpn_protocols = vec![b"canaveral-store/1".to_vec()];
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(old));
-    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
-        let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let name = ServerName::try_from(own.certificate_dns_name()).unwrap();
-        tokio::join!(listener.accept(), connector.connect(name, socket))
-    })
-    .await
-    .unwrap();
-    let refusal = inbound.err().unwrap();
-    assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
-    assert_eq!(
-        refusal.to_string(),
-        "incompatible replication protocol version"
-    );
-    let refusal = outbound.err().unwrap();
-    assert!(matches!(
-        refusal
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<rustls::Error>()),
-        Some(rustls::Error::AlertReceived(
-            rustls::AlertDescription::NoApplicationProtocol
-        ))
-    ));
+    for alpn in [b"canaveral-store/1", b"canaveral-store/4"] {
+        let (leaf, key) = certificate(&fixture.issuer, fixture.identities[1]);
+        let mut old =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(ca.clone())
+                .with_client_auth_cert(vec![leaf], key)
+                .unwrap();
+        old.alpn_protocols = vec![alpn.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(old));
+        let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+            let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let name = ServerName::try_from(own.certificate_dns_name()).unwrap();
+            tokio::join!(listener.accept(), connector.connect(name, socket))
+        })
+        .await
+        .unwrap();
+        let refusal = inbound.err().unwrap();
+        assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            refusal.to_string(),
+            "incompatible replication protocol version"
+        );
+        let refusal = outbound.err().unwrap();
+        assert!(matches!(
+            refusal
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::NoApplicationProtocol
+            ))
+        ));
+    }
 }
 
 #[tokio::test]

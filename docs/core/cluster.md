@@ -226,8 +226,9 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 14. Raft format 11 adds membership withdrawal, versioned domain effects,
-endpoint and overlapping SPKI updates, and durable checkpoint proof archives.
+version 1. SQLite schema and state format are both 15. Raft format 12 adds
+same-term intent confirmations alongside membership withdrawal, versioned
+domain effects, endpoint and overlapping SPKI updates, and checkpoint archives.
 Managed snapshots need a 32 MiB frame limit for the control header.
 The membership policy screens local proposals and first-voter bootstrap.
 Inbound appends, snapshot install and empty learner startup follow the
@@ -266,6 +267,7 @@ at the decision index, atomic pin retirement with domain apply, and assigned
 index admission for membership changes before a lease integration can
 enable those decisions.
 
-Replicated clock commands need evidence that the originating term committed
-the entry. The applied log ID alone cannot distinguish an entry committed
-in its term from one inherited by a successor.
+Replicated clock commands use the store’s leader-proven command path. A
+confirmation in the intent’s originating term establishes that the leader
+observed that intent committed and applied. Queue integration must register
+clock commands and reset the clock baseline when leadership changes.

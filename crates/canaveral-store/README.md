@@ -25,10 +25,10 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 SQLite's application ID identifies Canaveral. The combined store uses SQLite
-schema 14, state format 14 and Raft format 11. Open checks the database and
+schema 15, state format 15 and Raft format 12. Open checks the database and
 refuses newer schemas or incompatible formats before Raft starts. Scheduler,
 enrolment, integration schemas 9 and 10, the schema 11 queue prototype,
-schemas 12 and 13, and replication-only stores require a fresh
+schemas 12 through 14, and replication-only stores require a fresh
 state directory. Open inspects checkpointed formats before SQLite can
 recover their journals. A store with recovery sidecars and a missing
 ownership lock is refused. Creating a fresh directory initializes the epoch and snapshot
@@ -60,7 +60,7 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-New snapshots start with `CNVSNP06`. Each JSON frame has an eight-byte
+New snapshots start with `CNVSNP07`. Each JSON frame has an eight-byte
 big-endian length. The header holds the Raft format, installation ID, epoch,
 last applied log ID, committed membership with its log ID, retained change
 floor, latest cursor, record count and committed control state. Records
@@ -148,7 +148,7 @@ After an interruption, supply the committed joint revision and the same final
 set to resume. Removed voters are removed from the peer list.
 
 Each TLS connection uses TLS 1.3, client and server certificate validation,
-and ALPN `canaveral-store/4`. Its single leaf needs the URI SAN
+and ALPN `canaveral-store/5`. Its single leaf needs the URI SAN
 `urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
 server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
 expected full identity. The receiver checks the peer's identity, the frame's
@@ -164,7 +164,7 @@ allows 16 concurrent incoming handshakes and caps them at two per source IP.
 listener runs. A replacement closes existing channels and authenticates
 reconnects against the new anchors.
 
-On TLS, a four-byte network-order length prefixes each `CNV4` frame. The
+On TLS, a four-byte network-order length prefixes each `CNV5` frame. The
 frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
 64-bit correlation ID and the sender and destination identities. Control
 bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
@@ -414,8 +414,41 @@ of 60–960 ms plus up to 79 ms of seeded jitter. The normal call deadline is
 5 seconds, further limited by Openraft for vote and append calls. A partial frame
 has a 15-second deadline. Idle sessions send a keepalive every five seconds.
 Snapshots have a 180-second deadline.
-Apply receives the log ID of a command. It cannot prove the originating
-term committed that entry. A successor can commit an inherited suffix.
+
+### Leader-proven internal commands
+
+Enable durable admission and implement `ConsensusGate::requires_leader_proof`
+with the same classification on every replica. Classified commands are
+refused through ordinary local proposals and follower forwarding. Submit an
+internal command only through `propose_leader_command`. Sample the expected
+local identity, term and membership revision through `leader_command_authority`.
+A queue driver must reset its monotonic baseline when this authority changes.
+The sample alone conveys no quorum authority.
+
+The adapter commits and applies an inert intent before submitting a
+confirmation. OpenRaft compares the expected leader and exact durable log
+tail at each append. The durable gate can inspect both phases. Every replica
+matches confirmation to the exact pending intent, command bytes by decoded
+equality, originating leader and term, and applied roster. Applying an intent
+inherited from a deposed leader has no domain effect. A valid same-term
+confirmation can itself be inherited. It witnesses that its originating leader
+already observed the intent committed and applied. It gives the successor
+no signing authority for the old term. The store serializes these operations
+on the local leader. A timeout may leave an intent or a committed result, so
+retry with the consumer's original operation identity. A committed roster
+change or a new-term entry discards an outstanding intent. One bounded
+pending intent survives compaction and snapshot transfer.
+
+`ConsensusGate::apply_leader_command` runs on every replica applying a valid
+confirmation. Its local gate writes share the FULL SQLite transaction with
+the domain outcome and applied index. An error rolls back apply and stops
+local Raft. The hook sees the domain outcome,
+including a rejection or an exact replay, and the precise confirmation position.
+A renewal implementation uses that outcome and position to record any new
+cutoff and suspend-counting clock origin once. Gate data is replica-local.
+Snapshot install does not replay the hook. Renewal must establish a
+conservative fresh cutoff on restore and independently verify current
+leadership, exact rosters and durable epoch refusal before signing.
 
 The lane clock drives these timings and compaction retries. Openraft's
 leader lease, last-quorum-acknowledged time and metrics use Tokio's monotonic

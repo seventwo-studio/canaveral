@@ -135,6 +135,27 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
+pub(super) fn leader_test_command() -> Command {
+    let seq = 6_200;
+    command(
+        Actor::Internal,
+        seq,
+        None,
+        Mutation::SignIn {
+            account_id: operator_id(),
+            checked_version: 1,
+            session_id: Uuid::from_u128(seq.into()),
+            verifier: CredentialKind::Session
+                .verifier(&format!(
+                    "{}{TENANT_TOKEN_BODY}",
+                    CredentialKind::Session.prefix()
+                ))
+                .unwrap(),
+            expires_at: AT + 100,
+        },
+    )
+}
+
 pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
@@ -405,6 +426,7 @@ async fn foreign_or_newer_store_refused() {
         (11, 8),
         (12, 9),
         (13, 10),
+        (14, 11),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -1895,7 +1917,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 14 is newer than supported schema 2"
+        "store schema 15 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();

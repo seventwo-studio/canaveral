@@ -685,20 +685,55 @@ impl RaftStateMachine<Types> for Backend {
                 let result = (|| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut previous = last_applied(&tx)?;
+                let mut pending = crate::replication::pending(&tx)?;
+                let mut changed_pending = false;
                 let mut responses = Vec::with_capacity(entries.len());
                 for (entry, responder) in entries {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
                         return Err(StoreError::Corrupt);
                     }
+                    if pending.as_ref().is_some_and(|pending| {
+                        matches!(entry.payload, Payload::Membership(_) | Payload::Control(..))
+                            || !crate::replication::pending_survives(pending, entry.log_id)
+                    }) {
+                        pending = None;
+                        changed_pending = true;
+                    }
                     let outcome = match entry.payload {
-                        Payload::Normal(Prepared::Command(command)) => Some(apply(
-                            &mut Rows::new(
-                                &tx,
-                                #[cfg(test)]
-                                handle.fault.as_ref(),
-                            ),
-                            *command,
-                        )?),
+                        Payload::Normal(Prepared::Command(command)) => {
+                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command)) {
+                                Some(crate::replication::rejected_leader_command())
+                            } else {
+                                Some(apply(&mut Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
+                            }
+                        }
+                        Payload::Normal(Prepared::LeaderIntent(request)) => {
+                            pending = crate::replication::stage(&tx, entry.log_id, marker, *request)?;
+                            changed_pending = true;
+                            None
+                        }
+                        Payload::Normal(Prepared::LeaderConfirmation { intent, request }) => {
+                            let matches = crate::replication::confirmed(&tx, entry.log_id, marker, intent, &request, pending.as_ref())?;
+                            if !matches {
+                                Some(crate::replication::rejected_leader_command())
+                            } else {
+                                let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
+                                if !gate.requires_leader_proof(&request.command) {
+                                    return Err(StoreError::Unavailable);
+                                }
+                                let outcome = apply(&mut Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
+                                gate.apply_leader_command(
+                                    request.authority,
+                                    crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                    &request.command,
+                                    &outcome,
+                                    &mut crate::replication::GateState::new(&tx),
+                                ).map_err(|_| StoreError::Unavailable)?;
+                                pending = None;
+                                changed_pending = true;
+                                Some(outcome)
+                            }
+                        }
                         Payload::Normal(Prepared::ArchiveTrust(archive)) => {
                             crate::replication::apply_trust_archive(&tx, *archive)?;
                             None
@@ -750,6 +785,9 @@ impl RaftStateMachine<Types> for Backend {
                     };
                     previous = Some(entry.log_id);
                     responses.push((outcome, responder));
+                }
+                if changed_pending {
+                    crate::replication::save_pending(&tx, &pending)?;
                 }
                 save_raft_state(&tx, APPLIED, &previous.ok_or(StoreError::Corrupt)?)?;
                 #[cfg(test)]
@@ -852,6 +890,11 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Prepared {
     Command(Box<Command>),
+    LeaderIntent(Box<crate::replication::LeaderCommand>),
+    LeaderConfirmation {
+        intent: crate::replication::LogPosition,
+        request: Box<crate::replication::LeaderCommand>,
+    },
     MembershipIntent(Box<crate::replication::MembershipIntent>),
     ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
     WithdrawMembership {

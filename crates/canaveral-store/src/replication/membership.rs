@@ -221,6 +221,7 @@ impl Replication {
             position: None,
             command: None,
             voter_sets: Some(proposed.get_joint_config()),
+            leader_command: None,
         }];
         let last_membership_log_id = *old.log_id();
         self.allow_local(&entries)

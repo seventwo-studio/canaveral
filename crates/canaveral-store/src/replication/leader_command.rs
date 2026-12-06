@@ -1,0 +1,275 @@
+use super::{
+    bounded_command, refused, timeout, unavailable, GateEntry, LogPosition, PeerIdentity,
+    Replication, Revision,
+};
+use crate::{
+    database::{raft_state, save_raft_state},
+    raft::{LogId, Membership, Prepared, MEMBERSHIP},
+    SqliteStore,
+};
+use canaveral_domain::{Actor, Applied, Command, ErrorCode, Outcome, StorageResult, StoreError};
+use futures_util::StreamExt;
+use openraft::vote::RaftLeaderId;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::io;
+
+const PENDING: &str = "leader_command_pending";
+
+/// The local control identity, term and Raft roster that must accept the command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LeaderCommandAuthority {
+    pub leader: PeerIdentity,
+    pub term: u64,
+    pub membership: Revision,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderCommandPhase {
+    Intent,
+    Confirmation { intent: LogPosition },
+}
+
+#[derive(Debug)]
+pub struct LeaderCommandReceipt {
+    pub authority: LeaderCommandAuthority,
+    pub intent: LogPosition,
+    pub applied: LogPosition,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LeaderCommand {
+    pub(crate) authority: LeaderCommandAuthority,
+    pub(crate) command: Command,
+}
+
+impl LeaderCommand {
+    pub(super) fn command(&self) -> &Command {
+        &self.command
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PendingLeaderCommand {
+    position: LogPosition,
+    request: LeaderCommand,
+}
+
+impl PendingLeaderCommand {
+    pub(crate) fn valid(
+        &self,
+        marker: crate::StoreMarker,
+        applied: LogId,
+        membership: &Membership,
+    ) -> bool {
+        let leader = self.request.authority.leader;
+        let applied = LogPosition::from_log_id(&applied);
+        self.position.index > self.request.authority.membership.index
+            && self.position.index <= applied.index
+            && self.position.term == applied.term
+            && self.position.leader == applied.leader
+            && leader.installation_id == marker.installation_id
+            && leader.epoch == marker.epoch
+            && self.request.matches(self.position, membership)
+            && bounded_command(&self.request.command)
+    }
+}
+
+impl LeaderCommand {
+    fn matches(&self, position: LogPosition, membership: &Membership) -> bool {
+        let leader = self.authority.leader;
+        let Command::V2(command) = &self.command;
+        command.actor == Actor::Internal
+            && self.authority.term == position.term
+            && leader.node_id == position.leader
+            && membership.log_id().map(Revision::from_log_id) == Some(self.authority.membership)
+            && membership.voter_ids().any(|id| id == leader.node_id)
+            && membership
+                .get_node(&leader.node_id)
+                .is_some_and(|member| member.incarnation() == leader.incarnation)
+    }
+}
+
+pub(crate) fn pending(connection: &Connection) -> StorageResult<Option<PendingLeaderCommand>> {
+    Ok(raft_state(connection, PENDING)?.flatten())
+}
+
+pub(crate) fn save_pending(
+    connection: &Connection,
+    pending: &Option<PendingLeaderCommand>,
+) -> StorageResult<()> {
+    save_raft_state(connection, PENDING, pending)
+}
+
+pub(crate) fn pending_survives(pending: &PendingLeaderCommand, id: LogId) -> bool {
+    let through = LogPosition::from_log_id(&id);
+    pending.position.term == through.term && pending.position.leader == through.leader
+}
+
+pub(crate) fn stage(
+    tx: &Connection,
+    id: LogId,
+    marker: crate::StoreMarker,
+    request: LeaderCommand,
+) -> StorageResult<Option<PendingLeaderCommand>> {
+    let next = PendingLeaderCommand {
+        position: LogPosition::from_log_id(&id),
+        request,
+    };
+    let membership = raft_state(tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
+    Ok(next.valid(marker, id, &membership).then_some(next))
+}
+
+pub(crate) fn confirmed(
+    tx: &Connection,
+    id: LogId,
+    marker: crate::StoreMarker,
+    intent: LogPosition,
+    request: &LeaderCommand,
+    pending: Option<&PendingLeaderCommand>,
+) -> StorageResult<bool> {
+    let Some(pending) = pending else {
+        return Ok(false);
+    };
+    let membership = raft_state(tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
+    Ok(pending.position == intent
+        && pending.position.index < id.index
+        && pending.valid(marker, id, &membership)
+        && pending.request.authority == request.authority
+        && pending.request.command == request.command)
+}
+
+pub(crate) fn rejected() -> Outcome {
+    Applied::Rejected(ErrorCode::InvalidRequest).into()
+}
+
+impl SqliteStore {
+    /// Sample a token for the local term and effective roster. The submit
+    /// path revalidates the token. This observation alone confers no authority.
+    pub async fn leader_command_authority(&self) -> StorageResult<LeaderCommandAuthority> {
+        let lane = self.replication.as_ref().ok_or(StoreError::Unavailable)?;
+        timeout(lane, lane.command_authority()).await
+    }
+
+    /// Submit an internal command registered by the durable gate. This call
+    /// never forwards. It consumes a separate commit and apply for the intent
+    /// before it can append the confirmation with the same leader condition.
+    pub async fn propose_leader_command(
+        &self,
+        authority: LeaderCommandAuthority,
+        command: Command,
+    ) -> StorageResult<LeaderCommandReceipt> {
+        let lane = self.replication.as_ref().ok_or(StoreError::Unavailable)?;
+        let writer = lane.clone();
+        let task =
+            tokio::spawn(async move { writer.write_leader_command(authority, command).await });
+        timeout(lane, async { task.await.map_err(io::Error::other)? }).await
+    }
+}
+
+impl Replication {
+    async fn command_authority(&self) -> io::Result<LeaderCommandAuthority> {
+        let local = self.local;
+        self.node()?
+            .with_raft_state(move |state| {
+                let vote = state.vote_ref();
+                let membership = state.membership_state.effective();
+                if !state.server_state.is_leader()
+                    || !super::local_voter(local, state)
+                    || !vote.is_committed()
+                    || *vote.leader_id().node_id() != local.node_id
+                {
+                    return None;
+                }
+                Some(LeaderCommandAuthority {
+                    leader: local,
+                    term: vote.leader_id().term(),
+                    membership: Revision::from_log_id((*membership.log_id())?),
+                })
+            })
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)
+    }
+
+    async fn write_leader_command(
+        &self,
+        authority: LeaderCommandAuthority,
+        command: Command,
+    ) -> io::Result<LeaderCommandReceipt> {
+        let Command::V2(body) = &command;
+        if self.database.gate().is_none()
+            || body.actor != Actor::Internal
+            || !bounded_command(&command)
+            || !crate::matches_identity(
+                &command,
+                crate::Identity {
+                    installation_id: self.local.installation_id,
+                    node_id: self.local.node_id,
+                },
+            )
+            || !self.requires_leader_proof(&command)
+        {
+            return Err(refused());
+        }
+        let _operation = self
+            .leader_command_operation
+            .try_lock()
+            .map_err(|_| unavailable())?;
+        let request = Box::new(LeaderCommand { authority, command });
+        let result = self
+            .submit_leader_command(
+                &request,
+                Prepared::LeaderIntent(request.clone()),
+                LeaderCommandPhase::Intent,
+            )
+            .await?;
+        let intent = LogPosition::from_log_id(&result.log_id);
+        let proof = self
+            .submit_leader_command(
+                &request,
+                Prepared::LeaderConfirmation {
+                    intent,
+                    request: request.clone(),
+                },
+                LeaderCommandPhase::Confirmation { intent },
+            )
+            .await?;
+        Ok(LeaderCommandReceipt {
+            authority,
+            intent,
+            applied: LogPosition::from_log_id(&proof.log_id),
+            outcome: proof.response.ok_or_else(unavailable)?,
+        })
+    }
+
+    async fn submit_leader_command(
+        &self,
+        request: &LeaderCommand,
+        prepared: Prepared,
+        phase: LeaderCommandPhase,
+    ) -> io::Result<openraft::raft::WriteResponse<crate::raft::Types>> {
+        self.allow_local(&[GateEntry {
+            index: None,
+            position: None,
+            command: Some(&request.command),
+            voter_sets: None,
+            leader_command: Some(phase),
+        }])
+        .await?;
+        let (mut responses, first) = self
+            .submit_batch_bound(vec![prepared], Some(request.authority))
+            .await?;
+        super::transport::deadline(self.clock(), super::RPC_TIMEOUT, async {
+            match first {
+                Some(first) => first,
+                None => responses.next().await,
+            }
+            .and_then(Result::ok)
+            .and_then(Result::ok)
+            .ok_or_else(unavailable)
+        })
+        .await
+    }
+}

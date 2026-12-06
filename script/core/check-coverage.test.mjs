@@ -56,6 +56,9 @@ test('snapshot, compaction and enrolment settings are derived from Rust', () => 
 test('replication traits, limits, membership and gate changes are derived from Rust', () => {
   const names = replicationCapabilities();
   assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ConsensusGate.requires_leader_proof'));
+  assert.ok(names.trait.includes('ConsensusGate.apply_leader_command'));
+  assert.ok(names['leader-command-op'].includes('propose_leader_command'));
   assert.ok(names.trait.includes('MembershipPolicy.allow'));
   assert.ok(names.trait.includes('MembershipDomainEffect.remove_control_authority'));
   assert.ok(names.trait.includes('Transport.apply_trust'));
