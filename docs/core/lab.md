@@ -132,6 +132,43 @@ launcher gone. Successful live reattachment within grace, EFI, host sleep,
 bridged networking, timing guarantees under load and independent-machine
 acceptance require other trials.
 
+### macOS restore guests
+
+Get the IPSW URL from Apple’s `VZMacOSRestoreImage.latestSupported` for the
+host. Before downloading, check the HTTPS content length against the disk
+budget. Use a private, read-only local copy and record its SHA-256. The
+driver and rehearsal consume that pinned local copy.
+
+```sh
+script/lab/apple macos-plan FREE_KIB IPSW_BYTES
+script/lab/apple /path/to/worktree REF /path/to/private-evidence macos RESTORE_IPSW SHA256
+```
+
+The plan reserves a 64 GiB guest disk, 1 GiB for working files, the IPSW and
+a 35 GiB free-space floor. The launch check also reserves enough free space
+for one IPSW copy if the helper cannot clone the existing image. The
+command requires at least 60% free memory before admission and runs without
+Lima guests. Each guest gets 8 GiB. Keep builds, runtime and retained disk
+on the same filesystem.
+
+The command installs, waits for `Paused` and resumes the guest. The
+install wait is bounded to 90 minutes and invokes driver stop on failure.
+It then kills the launcher before expiry, checks the generation-matched
+stop proof and restarts the same instance with a fresh generation, disk,
+auxiliary storage and machine identifier checked for continuity. Admission
+uses the installed instance and a second configured guest in a separate
+root. The third request must return the typed limit refusal. This ref binds
+installed platform material to its owning instance, so the second slot uses
+an uninstalled configuration. With proved stops, the command retains one
+installed disk at `macos/installed.raw` in the evidence directory and
+leaves the caller’s IPSW in place. The retained disk is an artifact.
+This driver ref has no import path for starting it as another instance.
+
+The headless driver reports hypervisor lifecycle state. Setup Assistant or
+login needs a guest-side readiness signal or a passive display endpoint.
+Guest vsock needs an unattended listener on port 1024, which a fresh macOS
+install lacks. This mode exercises the lifecycle without vsock.
+
 ## Rehearsal map
 
 In the two-guest topology, one guest can run several daemons on separate

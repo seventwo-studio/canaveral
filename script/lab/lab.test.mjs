@@ -218,3 +218,13 @@ test('Apple readiness requires root mount followed by guest userspace', () => {
   assert.equal(check(mounted + systemd), 0);
   assert.equal(check(mounted + 'CANAVERAL_LAB_GUEST_READY\n'), 0);
 });
+
+test('macOS rehearsal budgets the restore, guest disk and free-space floor', () => {
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  const plan = (free, restore) => spawnSync(apple, ['macos-plan', free, restore], { encoding: 'utf8' });
+  assert.equal(plan('104857600', '1').status, 1);
+  assert.equal(plan('104857601', '1').status, 0);
+  assert.equal(plan('104857601', '1025').status, 1);
+  assert.equal(plan('104857602', '1025').status, 0);
+  assert.match(plan('104857600', '3G').stderr, /plan expects free KiB and IPSW bytes/);
+});

@@ -1,0 +1,459 @@
+// Built against the caller's private export of the macOS-capable Apple driver.
+use canaveral_vm::{
+    apple::{AppleDriver, NativeBackend},
+    Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle,
+    MacOsRestoreImage, Network, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    env, fs, io,
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::ExitStatusExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
+
+struct Trial {
+    work: PathBuf,
+    root: PathBuf,
+    helper: PathBuf,
+    logs: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Owner {
+    installation: Uuid,
+    workload: Uuid,
+    token: SupervisorToken,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Ready {
+    run: RunRef,
+    deadline_ms: u64,
+}
+
+fn wait<T>(limit: Duration, mut poll: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(value) = poll()? {
+            return Ok(value);
+        }
+        if Instant::now() >= end {
+            return Err("timed out waiting for macOS guest evidence".into());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn hash(path: PathBuf) -> Result<[u8; 32]> {
+    let text = fs::read_to_string(path)?;
+    let hex = text.get(..64).ok_or("missing SHA-256")?;
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)?;
+    }
+    Ok(digest)
+}
+
+fn capacity() -> Result<()> {
+    let output = Command::new("/usr/bin/memory_pressure")
+        .arg("-Q")
+        .output()?;
+    let text = std::str::from_utf8(&output.stdout)?;
+    let free = text.lines().find_map(|line| {
+        line.strip_prefix("System-wide memory free percentage: ")
+            .and_then(|value| value.strip_suffix('%'))
+            .and_then(|value| value.parse::<u32>().ok())
+    });
+    if !output.status.success() || !free.is_some_and(|percentage| percentage >= 60) {
+        return Err("macOS guest admission requires 60% free memory".into());
+    }
+    Ok(())
+}
+
+fn observed(driver: &dyn Driver, instance: &InstanceHandle, expected: VmState) -> Result<()> {
+    let actual = driver.observe(instance)?.state;
+    println!("Driver observation: {actual:?}");
+    if actual != expected {
+        return Err(format!("expected {expected:?}, observed {actual:?}").into());
+    }
+    Ok(())
+}
+
+fn stop(driver: &dyn Driver, run: &RunRef) -> Result<()> {
+    let proof = driver.force_stop(run)?;
+    println!("Driver stop outcome: {proof:?}");
+    if proof != StopOutcome::Stopped {
+        return Err("driver did not prove stop".into());
+    }
+    observed(driver, &run.instance, VmState::Stopped)
+}
+
+impl Trial {
+    fn open(&self, root: &Path, installation: Uuid) -> Result<AppleDriver<NativeBackend>> {
+        let backend = NativeBackend::new(self.helper.clone())?
+            .with_reconnect_grace(Duration::from_secs(5))?;
+        Ok(AppleDriver::new(root.to_owned(), installation, backend)?)
+    }
+
+    fn spec(&self) -> Result<VmSpec> {
+        Ok(VmSpec {
+            architecture: Architecture::Aarch64,
+            vcpus: 4,
+            memory_mib: 8192,
+            disk: BootDisk {
+                base: self.work.join("base.raw"),
+                sha256: hash(self.work.join("raw.sha256"))?,
+            },
+            boot: Boot::MacOsRestore {
+                restore: MacOsRestoreImage {
+                    path: fs::read_to_string(self.work.join("restore-path"))?
+                        .trim()
+                        .into(),
+                    sha256: hash(self.work.join("restore.sha256"))?,
+                },
+            },
+            network: Network::None,
+            serial_log: false,
+            agent_channel: false,
+            additional_devices: Vec::new(),
+        })
+    }
+
+    fn record_pid(&self, instance: &Path) -> Result<()> {
+        use io::Write;
+        let record: (Uuid, Value) =
+            serde_json::from_slice(&fs::read(instance.join("helper-process.json"))?)?;
+        let pid = record.1["pid"].as_u64().ok_or("helper record has no PID")?;
+        writeln!(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.logs.join("helper.pid"))?,
+            "{pid}"
+        )?;
+        println!("Helper PID: {pid}");
+        Ok(())
+    }
+
+    fn launcher(&self) -> Result<()> {
+        let owner: Owner = serde_json::from_reader(io::stdin().lock())?;
+        let apple = self.open(&self.root, owner.installation)?;
+        let driver = apple.for_supervisor(&owner.token);
+        capacity()?;
+        let guest = driver.prepare(owner.workload, &self.spec()?)?;
+        let run = driver.start_paused(&guest.instance)?;
+        let directory = self.root.join(owner.workload.to_string());
+        self.record_pid(&directory)?;
+        let start = driver.continuous_now()?;
+        driver.arm_deadline(
+            &run,
+            start
+                .checked_add(INSTALL_LIMIT + Duration::from_secs(10))
+                .ok_or("install deadline overflow")?,
+            1,
+        )?;
+        apple.install_macos(&run, &owner.token)?;
+        println!(
+            "Install started at {} continuous ms.",
+            start.elapsed().as_millis()
+        );
+        let mut installing = false;
+        let installed = wait(INSTALL_LIMIT, || {
+            let state = driver.observe(&run.instance)?.state;
+            if state == VmState::Installing {
+                if !installing {
+                    println!("Driver observation: Installing");
+                    installing = true;
+                }
+                return Ok(None);
+            }
+            if state != VmState::Paused {
+                return Err(format!("unexpected install state {state:?}").into());
+            }
+            let platform: Value =
+                serde_json::from_slice(&fs::read(directory.join("mac-platform.json"))?)?;
+            if !platform["installed"].is_object() {
+                // Replaying the install surfaces a latched asynchronous error.
+                apple.install_macos(&run, &owner.token)?;
+                return Err("Paused without a durable macOS install receipt".into());
+            }
+            println!("Driver observation: Paused with a durable install receipt");
+            Ok(Some(()))
+        });
+        if let Err(error) = installed {
+            stop(&*driver, &run)?;
+            return Err(error);
+        }
+        let completed = driver.continuous_now()?;
+        println!(
+            "Install completed at {} continuous ms, duration {} ms.",
+            completed.elapsed().as_millis(),
+            (completed.elapsed() - start.elapsed()).as_millis()
+        );
+        driver.resume(&run)?;
+        observed(&*driver, &run.instance, VmState::Running)?;
+        println!("The driver has no unattended setup or login milestone signal.");
+        let deadline = driver
+            .continuous_now()?
+            .checked_add(Duration::from_secs(15))
+            .ok_or("boot deadline overflow")?;
+        driver.arm_deadline(&run, deadline, 1)?;
+        let notice = Ready {
+            run,
+            deadline_ms: deadline.elapsed().as_millis().try_into()?,
+        };
+        let stage = self.root.join("ready.tmp");
+        fs::write(&stage, serde_json::to_vec(&notice)?)?;
+        fs::rename(stage, self.root.join("ready.json"))?;
+        loop {
+            thread::park();
+        }
+    }
+
+    fn admission(
+        &self,
+        installed: &dyn Driver,
+        first: &InstanceHandle,
+        installation: Uuid,
+    ) -> Result<()> {
+        let mut roots = vec![];
+        for name in ["second", "third"] {
+            let root = self.root.join(name);
+            fs::create_dir(&root)?;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            roots.push(root);
+        }
+        let second = self.open(&roots[0], installation)?;
+        let third = self.open(&roots[1], installation)?;
+        let token = SupervisorToken::issue();
+        let second = second.for_supervisor(&token);
+        let third = third.for_supervisor(&token);
+        let mut spec = self.spec()?;
+        // These two requests only test configuration and slot accounting.
+        // A small blank disk bounds allocation if the helper has to copy it.
+        spec.disk = BootDisk {
+            base: self.work.join("slot.raw"),
+            sha256: hash(self.work.join("slot.sha256"))?,
+        };
+        let restore = fs::read_to_string(self.work.join("restore-path"))?;
+        let fallback = fs::metadata(restore.trim())?.len();
+        let disk = Command::new("/bin/df").args(["-Pk", "/"]).output()?;
+        let available: u64 = std::str::from_utf8(&disk.stdout)?
+            .lines()
+            .nth(1)
+            .and_then(|line| line.split_whitespace().nth(3))
+            .ok_or("cannot read free disk space")?
+            .parse()?;
+        if !disk.status.success()
+            || available < (35_u64 << 20) + 2 * (fallback.div_ceil(1024) + (64 << 10))
+        {
+            return Err("slot check does not fit the free-space floor with fallback copies".into());
+        }
+        let second_guest = second.prepare(Uuid::new_v4(), &spec)?;
+        let third_guest = third.prepare(Uuid::new_v4(), &spec)?;
+        capacity()?;
+        let first = installed.start_paused(first)?;
+        let mut second_run = None;
+        let result: Result<()> = (|| {
+            self.record_pid(&self.root.join(first.instance.id.to_string()))?;
+            capacity()?;
+            let next = second.start_paused(&second_guest.instance)?;
+            second_run = Some(next.clone());
+            self.record_pid(&roots[0].join(next.instance.id.to_string()))?;
+            observed(installed, &first.instance, VmState::Paused)?;
+            observed(&*second, &next.instance, VmState::Paused)?;
+            println!("Two configured guests hold admission across distinct roots.");
+            match third.start_paused(&third_guest.instance) {
+                Err(DriverError::Refused(ErrorCode::MacOsGuestLimitReached)) => {
+                    let third_directory = roots[1].join(third_guest.instance.id.to_string());
+                    if third_directory.join("helper-process.json").is_file() {
+                        self.record_pid(&third_directory)?;
+                    }
+                    println!("Third guest received typed MacOsGuestLimitReached.");
+                }
+                Ok(run) => {
+                    stop(&*third, &run)?;
+                    return Err("third guest was unexpectedly admitted".into());
+                }
+                Err(error) => return Err(error.into()),
+            }
+            Ok(())
+        })();
+        let first_stop = stop(installed, &first);
+        if let Some(run) = second_run {
+            stop(&*second, &run)?;
+        }
+        first_stop?;
+        second.destroy(&second_guest.instance)?;
+        third.destroy(&third_guest.instance)?;
+        if !second.list()?.is_empty() || !third.list()?.is_empty() {
+            return Err("slot-test inventory is not empty".into());
+        }
+        result
+    }
+
+    fn supervise(&self) -> Result<()> {
+        let owner = Owner {
+            installation: Uuid::new_v4(),
+            workload: Uuid::new_v4(),
+            token: SupervisorToken::issue(),
+        };
+        let log = fs::File::create(self.logs.join("launcher.log"))?;
+        let mut child = Launcher(
+            Command::new(env::current_exe()?)
+                .args(env::args_os().skip(1))
+                .arg("--launcher")
+                .stdin(Stdio::piped())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()?,
+        );
+        serde_json::to_writer(
+            child.0.stdin.take().ok_or("launcher stdin unavailable")?,
+            &owner,
+        )?;
+        let directory = self.root.join(owner.workload.to_string());
+        let successor = self.open(&self.root, owner.installation)?;
+        let driver = successor.for_supervisor(&owner.token);
+        let now =
+            || -> Result<u64> { Ok(driver.continuous_now()?.elapsed().as_millis().try_into()?) };
+        let ready: Ready = wait(INSTALL_LIMIT + Duration::from_secs(145), || {
+            if let Some(status) = child.0.try_wait()? {
+                return Err(
+                    format!("launcher exited before installation and boot: {status}").into(),
+                );
+            }
+            match fs::read(self.root.join("ready.json")) {
+                Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })?;
+        let proof = directory.join("framework-stopped.json");
+        wait(Duration::from_secs(15), || {
+            Ok((now()? >= ready.deadline_ms - 2000).then_some(()))
+        })?;
+        let killed = now()?;
+        if killed >= ready.deadline_ms || proof.exists() {
+            return Err("could not induce launcher loss before expiry".into());
+        }
+        child.0.kill()?;
+        if child.0.wait()?.signal() != Some(9) {
+            return Err("launcher did not die from SIGKILL".into());
+        }
+        println!(
+            "Launcher killed at {killed} continuous ms. Deadline {} ms.",
+            ready.deadline_ms
+        );
+        let stopped = wait(Duration::from_secs(7), || {
+            if !proof.exists() {
+                return Ok(None);
+            }
+            let generation: Uuid = serde_json::from_slice(&fs::read(&proof)?)?;
+            if generation != ready.run.generation {
+                return Err("stop proof generation mismatch".into());
+            }
+            Ok(Some(now()?))
+        })?;
+        println!(
+            "Matching generation {} stopped at {stopped} continuous ms.",
+            ready.run.generation
+        );
+        if stopped < ready.deadline_ms || stopped >= killed + 5000 {
+            return Err("stop proof was outside the deadline-before-grace window".into());
+        }
+        observed(&*driver, &ready.run.instance, VmState::Stopped)?;
+        let material = || -> Result<_> {
+            let files =
+                ["disk.raw", "mac-auxiliary.bin"].map(|name| fs::metadata(directory.join(name)));
+            let [disk, aux] = files;
+            let (disk, aux) = (disk?, aux?);
+            let platform: Value =
+                serde_json::from_slice(&fs::read(directory.join("mac-platform.json"))?)?;
+            let identity = platform
+                .get("identifier")
+                .ok_or("machine identifier absent")?
+                .clone();
+            Ok((disk.dev(), disk.ino(), aux.dev(), aux.ino(), identity))
+        };
+        let before = material()?;
+        capacity()?;
+        let restart = driver.start_paused(&ready.run.instance)?;
+        let result: Result<()> = (|| {
+            self.record_pid(&directory)?;
+            if restart.generation == ready.run.generation || material()? != before {
+                return Err(
+                    "restart did not retain the same material under a fresh generation".into(),
+                );
+            }
+            let due = driver
+                .continuous_now()?
+                .checked_add(Duration::from_secs(60))
+                .ok_or("restart deadline overflow")?;
+            driver.arm_deadline(&restart, due, 1)?;
+            driver.resume(&restart)?;
+            observed(&*driver, &restart.instance, VmState::Running)?;
+            println!(
+                "Restarted generation {} with the same disk, auxiliary storage and identifier.",
+                restart.generation
+            );
+            Ok(())
+        })();
+        stop(&*driver, &restart)?;
+        result?;
+        let admission = self.admission(&*driver, &restart.instance, owner.installation);
+        observed(&*driver, &restart.instance, VmState::Stopped)?;
+        println!("Inventory before destroy: {}", driver.list()?.len());
+        fs::rename(directory.join("disk.raw"), self.logs.join("installed.raw"))?;
+        driver.destroy(&restart.instance)?;
+        let remaining = driver.list()?.len();
+        println!("Inventory after destroy: {remaining}");
+        if remaining != 0 {
+            return Err("runtime inventory remains".into());
+        }
+        admission
+    }
+}
+
+struct Launcher(Child);
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mut path = || {
+        args.next()
+            .map(PathBuf::from)
+            .ok_or("missing rehearsal argument")
+    };
+    let trial = Trial {
+        work: path()?,
+        root: path()?,
+        helper: path()?,
+        logs: path()?,
+    };
+    let _readiness = path()?;
+    let _mode = path()?;
+    if args.next().is_some_and(|argument| argument == "--launcher") {
+        trial.launcher()
+    } else {
+        trial.supervise()
+    }
+}

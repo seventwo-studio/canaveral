@@ -9,6 +9,7 @@ coverage:
       - feature:lab_apple_signing_preflight
       - feature:lab_apple_guest_readiness
       - feature:lab_apple_relay_modes
+      - feature:lab_macos_disk_budget
     checks:
       - job: core/lab
         tests:
@@ -20,6 +21,7 @@ coverage:
           - "lab::Apple rehearsal requires caller-provided signing before host operations"
           - "lab::Apple readiness requires root mount followed by guest userspace"
           - "lab::Apple rehearsal validates relay modes before signing"
+          - "lab::macOS rehearsal budgets the restore, guest disk and free-space floor"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

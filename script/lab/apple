@@ -5,16 +5,40 @@ set -euo pipefail
 
 usage() {
   printf '%s\n' 'Usage: script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY [exchange|half-close|late-close|control|all]' \
+    '       script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY macos RESTORE_IPSW SHA256' \
+    '       script/lab/apple macos-plan FREE_KIB IPSW_BYTES' \
     'Runs an unprivileged Apple VM rehearsal. Set CNV_APPLE_SIGN_IDENTITY in the calling session.' \
     'Optionally set CNV_APPLE_SIGN_KEYCHAIN to the operator-selected keychain.'
 }
 fail() { printf 'apple lab: %s\n' "$*" >&2; exit 1; }
 
+macos_disk_gib=64
+macos_work_gib=1
+macos_floor_gib=35
+macos_required_kib() {
+  local restore_bytes=$1
+  printf '%s\n' "$(( (macos_floor_gib + macos_disk_gib + macos_work_gib) * 1024 * 1024 + (restore_bytes + 1023) / 1024 ))"
+}
+
+if [[ $# == 3 && $1 == macos-plan ]]; then
+  [[ $2 =~ ^[0-9]{1,14}$ && $3 =~ ^[0-9]{1,14}$ ]] || fail 'plan expects free KiB and IPSW bytes'
+  required=$(macos_required_kib "$((10#$3))")
+  printf 'Available KiB: %s; required KiB: %s (%s GiB disk, IPSW and %s GiB free floor plus %s GiB working files).\n' \
+    "$2" "$required" "$macos_disk_gib" "$macos_floor_gib" "$macos_work_gib"
+  [[ $((10#$2)) -ge $required ]] || fail 'macOS rehearsal does not fit the disk budget'
+  exit 0
+fi
+
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-if [[ $# -lt 3 || $# -gt 4 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+if [[ $# -lt 3 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+if [[ ${4:-exchange} == macos ]]; then
+  if [[ $# != 6 || ! $6 =~ ^[a-fA-F0-9]{64}$ ]]; then usage >&2; exit 2; fi
+else
+  if [[ $# -gt 4 ]]; then usage >&2; exit 2; fi
+fi
 case "${4:-exchange}" in
   all) modes=(exchange half-close late-close control) ;;
-  exchange|half-close|late-close|control) modes=("${4:-exchange}") ;;
+  exchange|half-close|late-close|control|macos) modes=("${4:-exchange}") ;;
   *) usage >&2; exit 2 ;;
 esac
 identity=${CNV_APPLE_SIGN_IDENTITY:-}
@@ -37,18 +61,41 @@ fi
 umask 077
 ulimit -c 0
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+restore=''
+if [[ ${modes[0]} == macos ]]; then
+  [[ -f $5 && ! -L $5 ]] || fail 'supply a regular local IPSW'
+  restore="$(cd "$(dirname "$5")" && pwd -P)/$(basename "$5")"
+  restore_bytes=$(stat -f %z "$restore")
+  # Source IPSW already occupies space. Reserve room for a full fallback
+  # copy if the helper cannot APFS-clone it into the runtime directory.
+  minimum_kib=$(macos_required_kib "$restore_bytes")
+fi
 preflight() {
   date -u '+%FT%TZ'
   memory_pressure -Q
   uptime
   df -h /
-  printf '%s\n' 'Budget: 6 GiB build, about 640 MiB downloads, up to 7 GiB for raw image and clone.'
+  if [[ -n $restore ]]; then
+    printf 'macOS budget: %s KiB free required with the restore image already on disk.\n' "$minimum_kib"
+  else
+    printf '%s\n' 'Budget: 6 GiB build, about 640 MiB downloads, up to 7 GiB for raw image and clone.'
+  fi
   printf 'Source commit: %s\n' "$ref"
 }
 check_capacity() {
   local available pressure
   available=$(df -Pk / | awk 'NR == 2 { print $4 }')
-  [[ $available =~ ^[0-9]+$ && $available -ge $((40 * 1024 * 1024)) ]] || fail 'need 40 GiB free'
+  if [[ -n $restore ]]; then
+    [[ $available =~ ^[0-9]+$ && $available -ge $minimum_kib ]] || fail 'macOS rehearsal does not fit the disk budget with a fallback IPSW copy'
+    local memory
+    memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
+    [[ $memory =~ ^[0-9]+$ && $memory -ge 60 ]] || fail 'macOS rehearsal requires at least 60% free memory'
+    if pgrep -x limactl >/dev/null || pgrep -x qemu-system-aarch64 >/dev/null || pgrep -x qemu-system-x86_64 >/dev/null; then
+      fail 'stop Lima before the macOS rehearsal'
+    fi
+  else
+    [[ $available =~ ^[0-9]+$ && $available -ge $((40 * 1024 * 1024)) ]] || fail 'need 40 GiB free'
+  fi
   pressure=$(sysctl -n kern.memorystatus_vm_pressure_level)
   [[ $pressure == 1 ]] || fail 'macOS memory pressure is not normal'
 }
@@ -77,6 +124,24 @@ work=$(cd "$work" && pwd -P)
 mkdir "$work/source"
 git -C "$source_tree" archive "$ref" | tar -xf - -C "$work/source"
 
+if [[ -n $restore ]]; then
+  runtime_device=$(stat -f %d /private/tmp)
+  [[ $(stat -f %d "$work") == "$runtime_device" && $(stat -f %d "$evidence") == "$runtime_device" ]] ||
+    fail 'macOS build, runtime, and evidence must use the same filesystem'
+  flags=$(stat -f %Lp "$restore")
+  (( (8#$flags & 0222) == 0 )) || fail 'restore IPSW must be read-only'
+  recorded=$(shasum -a 256 "$restore")
+  [[ ${recorded%% *} == "$(printf '%s' "$6" | tr '[:upper:]' '[:lower:]')" ]] || fail 'restore SHA-256 mismatch'
+  printf '%s\n' "$restore" > "$work/restore-path"
+  printf '%s\n' "${recorded%% *}" > "$work/restore.sha256"
+  truncate -s "${macos_disk_gib}G" "$work/base.raw"
+  chmod 0444 "$work/base.raw"
+  shasum -a 256 "$work/base.raw" > "$work/raw.sha256"
+  truncate -s 64M "$work/slot.raw"
+  chmod 0444 "$work/slot.raw"
+  shasum -a 256 "$work/slot.raw" > "$work/slot.sha256"
+  printf 'Verified read-only IPSW of %s bytes, SHA-256 %s.\n' "$restore_bytes" "${recorded%% *}" > "$evidence/image.log"
+else
 base=https://cloud-images.ubuntu.com/releases/noble/release-20261017
 fetch() { curl -fsSL --retry 2 --connect-timeout 15 --max-time 600 -o "$1" "$base/$2"; }
 (
@@ -99,6 +164,8 @@ CHECKSUM
   date -u '+end %FT%TZ'
 ) > "$evidence/image.log" 2>&1
 
+fi
+
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=2
 export CLANG_MODULE_CACHE_PATH="$work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE="$work/clang-cache"
 (
@@ -113,7 +180,11 @@ export CLANG_MODULE_CACHE_PATH="$work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE=
   swift build --package-path VirtualMachines --scratch-path "$work/swift-build" \
     --cache-path "$work/swift-cache" --config-path "$work/swift-config" \
     --security-path "$work/swift-security" --disable-sandbox --show-bin-path > "$work/swift-bin"
-  cp "$script_dir/apple-rehearsal.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
+  if [[ -n $restore ]]; then
+    cp "$script_dir/apple-macos.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
+  else
+    cp "$script_dir/apple-rehearsal.rs" crates/canaveral-vm/examples/lab_apple_rehearsal.rs
+  fi
   cargo build --locked -p canaveral-vm --example lab_apple_rehearsal
   date -u '+end %FT%TZ'
 ) > "$evidence/build.log" 2>&1
@@ -137,7 +208,7 @@ unset signature
   || fail 'helper is missing the virtualization entitlement'
 printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
 
-if [[ ${modes[0]} != control ]]; then
+if [[ ${modes[0]} != control && -z $restore ]]; then
 # Add a tiny throwaway guest-side echo server after the root mount. Keep the
 # verified upstream initrd as the first member and record the result digest.
 (
@@ -184,7 +255,7 @@ capture_fence() {
 }
 
 capture_crash() {
-  local pid=$1 marker=$2 report
+  local pid=$1 marker=$2 target=$3 report
   for report in "$HOME"/Library/Logs/DiagnosticReports/CanaveralVMHelper-*.ips; do
     [[ -f $report && $report -nt $marker ]] || continue
     # Crash reports can contain machine IDs, home paths and other local metadata.
@@ -194,10 +265,10 @@ capture_crash() {
          exception: (.exception | {type, signal, codes}),
          termination: (.termination | {namespace, code}),
          frames: [.threads[(.faultingThread // 0)].frames[]? | {symbol, symbolLocation, imageOffset}]}
-    ' > "$case_evidence/helper-crash.ips"; then
+    ' > "$target"; then
       return 0
     fi
-    rm -f -- "$case_evidence/helper-crash.ips"
+    rm -f -- "$target"
   done
 }
 
@@ -222,17 +293,21 @@ for mode in "${modes[@]}"; do
   cat "$case_evidence/run.log"
   shasum -a 256 -c "$work/raw.sha256" >> "$case_evidence/cleanup.log"
   if [[ -s $case_evidence/helper.pid ]]; then
-    pid=$(cat "$case_evidence/helper.pid")
-    if ! capture_fence "$pid" "$start" "$end" > "$case_evidence/fence.ndjson" ||
-      [[ ! -s $case_evidence/fence.ndjson ]]; then
-      printf '%s\n' 'No fence events captured for this helper in its run window.' >&2
-      case_result=1
-    fi
-    if [[ $case_result == 0 ]] && ! grep -Fq 'framework stop proof persisted' "$case_evidence/fence.ndjson"; then
-      printf '%s\n' 'The successful VM run is missing its Unified Log proof event.' >&2
-      case_result=1
-    fi
-    capture_crash "$pid" "$case_evidence/window-start"
+    while IFS= read -r pid; do
+      suffix=''
+      if [[ $mode == macos ]]; then suffix="-$pid"; fi
+      fence_file="$case_evidence/fence$suffix.ndjson"
+      if ! capture_fence "$pid" "$start" "$end" > "$fence_file" ||
+        [[ ! -s $fence_file ]]; then
+        printf '%s\n' 'No fence events captured for this helper in its run window.' >&2
+        case_result=1
+      fi
+      if [[ $case_result == 0 && $mode != macos ]] && ! grep -Fq 'framework stop proof persisted' "$fence_file"; then
+        printf '%s\n' 'The successful VM run is missing its Unified Log proof event.' >&2
+        case_result=1
+      fi
+      capture_crash "$pid" "$case_evidence/window-start" "$case_evidence/helper-crash$suffix.ips"
+    done < "$case_evidence/helper.pid"
   fi
   if [[ $case_result != 0 ]]; then result=$case_result; fi
   if pgrep -f "^($helper|$runner)([[:space:]]|$)" >/dev/null; then fail 'trial process still live'; fi
