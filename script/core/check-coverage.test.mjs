@@ -73,6 +73,7 @@ test('replication traits, limits, membership and gate changes are derived from R
     'oldest_historical_loss_pin',
     'loss_commit_evidence',
     'lookup_loss_outcome',
+    'oldest_retained_loss_slot',
   ]);
   assert.ok(names.trait.includes('ConsensusGate.authorize_timed_loss'));
   assert.ok(names.trait.includes('ConsensusGate.validate_loss_target'));

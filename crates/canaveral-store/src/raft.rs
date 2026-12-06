@@ -673,7 +673,10 @@ impl RaftLogStorage<Types> for Backend {
                 // Openraft's startup hole cleanup can ask to purge beyond the
                 // snapshot if applied is ahead of durable log. Replication
                 // must never acknowledge a flush or apply before commit.
-                if through.index > covered.index || through > covered {
+                if through.index > covered.index
+                    || through > covered
+                    || crate::replication::loss_retention::blocks_compaction(&tx, through.index)?
+                {
                     return Err(StoreError::Corrupt);
                 }
                 if through != covered {
@@ -804,7 +807,10 @@ impl RaftStateMachine<Types> for Backend {
                 let last = entries.last().expect("nonempty apply").0.log_id.index;
                 let resolve_pins = database.gate().is_some()
                     && crate::replication::loss_history::pins_in(&handle.connection, first, last)?;
-                let replayable = replayable && !resolve_pins;
+                // Even a conflicting ordinary command can resolve a possible
+                // loss slot. Every voter's reported apply through that slot
+                // must survive power loss, including on voters with no pin.
+                let replayable = replayable && !resolve_pins && !database.has_loss_prefix_hold();
                 if replayable {
                     let through = entries.last().expect("nonempty apply").0.log_id;
                     if durable_tail(&handle.connection)?.is_none_or(|tail| tail.index < through.index || tail < through) {
@@ -817,6 +823,7 @@ impl RaftStateMachine<Types> for Backend {
                 let mut previous = last_applied(&tx)?;
                 let mut pending = crate::replication::pending(&tx)?;
                 let mut changed_pending = false;
+                let mut retention_changed = false;
                 let mut responses = Vec::with_capacity(entries.len());
                 for (entry, responder) in entries {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
@@ -846,6 +853,10 @@ impl RaftStateMachine<Types> for Backend {
                             }
                         }
                         Payload::Normal(Prepared::LeaderIntent(request)) => {
+                            if database.gate().is_some_and(|(_, gate)| gate.loss_subject(&request.command).is_some()) {
+                                crate::replication::loss_retention::retain(&tx, entry.log_id.index)?;
+                                retention_changed = true;
+                            }
                             pending = crate::replication::stage(&tx, entry.log_id, marker, *request)?;
                             changed_pending = true;
                             None
@@ -924,6 +935,11 @@ impl RaftStateMachine<Types> for Backend {
                                 Some(outcome)
                             }
                         }
+                        Payload::Normal(Prepared::ReleaseLossRetention(release)) => {
+                            crate::replication::loss_retention::apply_release(&tx, entry.log_id, *release)?;
+                            retention_changed = true;
+                            None
+                        }
                         Payload::Normal(Prepared::ArchiveTrust(archive)) => {
                             crate::replication::apply_trust_archive(&tx, *archive)?;
                             None
@@ -995,7 +1011,13 @@ impl RaftStateMachine<Types> for Backend {
                 if let Some(fault) = handle.fault.as_ref().filter(|_| resolve_pins) {
                     fault.reach(crate::tests::Point::BeforeLossResolutionCommit);
                 }
+                let held = retention_changed.then(|| {
+                    crate::replication::loss_retention::blocks_compaction(&tx, u64::MAX)
+                }).transpose()?;
                 tx.commit().map_err(sql_error)?;
+                if let Some(held) = held {
+                    database.set_loss_prefix_held(held);
+                }
                 #[cfg(test)]
                 if let Some(fault) = handle.fault.as_ref().filter(|_| resolve_pins) {
                     fault.reach(crate::tests::Point::AfterLossResolutionCommit);
@@ -1100,6 +1122,7 @@ pub(crate) enum Prepared {
     },
     MembershipIntent(Box<crate::replication::MembershipIntent>),
     ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
+    ReleaseLossRetention(Box<crate::replication::loss_retention::Release>),
     WithdrawMembership {
         operation_id: Uuid,
         intent_position: crate::replication::LogPosition,

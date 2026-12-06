@@ -435,6 +435,7 @@ async fn foreign_or_newer_store_refused() {
         (20, 17),
         (21, 18),
         (22, 19),
+        (23, 20),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -464,7 +465,7 @@ async fn foreign_or_newer_store_refused() {
             }),
             "schema {schema}, Raft format {found}"
         );
-        if schema == 22 && found == 19 {
+        if [(22, 19), (23, 20)].contains(&(schema, found)) {
             use crate::replication::{MemoryNetwork, PeerIdentity, ReplicationOptions, TokioClock};
             let marker = StoreMarker {
                 installation_id: identity.installation_id,
@@ -479,7 +480,7 @@ async fn foreign_or_newer_store_refused() {
                     .await
                     .err(),
                 Some(OpenError::UnsupportedRaftFormat {
-                    found: 19,
+                    found,
                     supported: database::RAFT_FORMAT,
                 })
             );
@@ -1950,7 +1951,14 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 23 is newer than supported schema 2"
+        "store schema 24 is newer than supported schema 2"
+    );
+    assert_eq!(
+        database::require_supported_schema(version, 23).unwrap_err(),
+        OpenError::NewerSchema {
+            found: 24,
+            supported: 23
+        }
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
