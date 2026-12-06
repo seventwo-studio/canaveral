@@ -633,6 +633,32 @@ coverage:
           - lease-model::witnesses/MaintenanceRaftTiming/none/NoPlannedShutdown/NoPlannedShutdown
   # Bounded model evidence. The lease acceptance table records the remaining gates.
   - capabilities:
+      - feature:committed-clock-multivoter-safety
+    checks:
+      - job: core/lease-proofs
+        tests:
+          - lease-model::proofs/CommittedClockTwo/none/pass
+          - lease-model::proofs/CommittedClockThree/none/pass
+  - capabilities:
+      - feature:committed-clock-timing-and-admission-mutations
+    checks:
+      - job: core/lease-mutations
+        tests:
+          - lease-model::mutations/CommittedClockTwo/reuse-baseline/NeverAhead
+          - lease-model::mutations/CommittedClockTwo/early-baseline/NeverAhead
+          - lease-model::mutations/CommittedClockTwo/undiscounted/NeverAhead
+          - lease-model::mutations/CommittedClockTwo/bare-applies/NeverAhead
+          - lease-model::mutations/CommittedClockTwo/charge-wake/NeverAhead
+          - lease-model::mutations/CommittedClockTwo/skip-expected/AtMostOnce
+  - capabilities:
+      - feature:committed-clock-inheritance-reply-loss-and-cap
+    checks:
+      - job: core/lease-witnesses
+        tests:
+          - lease-model::witnesses/CommittedClockThree/none/NoInheritedThenFresh/NoInheritedThenFresh
+          - lease-model::witnesses/CommittedClockTwo/none/NoLostThenFresh/NoLostThenFresh
+          - lease-model::witnesses/CommittedClockThree/none/NoCap/NoCap
+  - capabilities:
       - feature:lease-model-proof-mixed-authority
     checks:
       - job: core/lease-proofs

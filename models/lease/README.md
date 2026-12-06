@@ -818,6 +818,59 @@ counts can vary with search order.
 | `MaintenanceRaftTiming` | `replay-ack → ExactInstallation` | 57,032 | 1.21 s | 12 |
 | `MaintenanceRaftTiming` | `NoInheritedActivation` | 156,470 | 2.95 s | 15 |
 
+## Committed logical clock
+
+`CommittedClock` checks committed time against real elapsed time since
+initialization, monotonicity on every transition, and at most one
+increment for an `expected_at` value. The two-voter configuration has
+four real ticks and up to three terms. The three-voter configuration
+has six real ticks and up to two terms. Each voter can advance at rate
+1 or 2 on each tick. The model retains only the current leader's
+elapsed counter because another voter's absolute clock reading
+cancels against its new baseline. A forward jump of two clock units
+represents a detected uncertain discontinuity. A tick consumes the
+sample before submission and charges at most five units.
+Initialization starts at the first applied barrier with zero elapsed
+time. Later terms must apply a fresh barrier before sampling.
+
+The inherited confirmation witness copies the term-1 confirmation to
+voter 2 before its election. Voter 2 gathers its term-2 majority and
+commits and applies that confirmation, taking the clock from 0 to 1.
+It then applies the new-term barrier, samples a disjoint interval, and
+commits a tick from 1 to 2. Replicas can apply the inherited
+confirmation. Safety needs a fresh applied barrier and disjoint
+samples, plus exact `expected_at`, rather than the committing term at
+each application. The early-baseline mutation instead carries a
+standby interval that began before the new term. It can count time
+the predecessor already charged.
+
+The model assumes exact durable Raft matches, election safety and
+prefix inheritance. It checks fixed rosters and leaves joint quorum
+integration and native clock calibration to the
+[implementation contract](refinement.md#committed-clock). It does not
+check liveness or a finite lag bound. Leaderless and unconfirmed
+intervals, application delay, rate discount, rounding, the per-step
+cap and discarded discontinuities can all contribute to lag.
+
+The required proof, mutation and witness jobs run these eleven checks.
+They added 5.70 s locally with two workers and a 1 GiB heap.
+For example, replay the inheritance witness with
+`models/lease/check.sh one CommittedClockThree CommittedClock none NoInheritedThenFresh NoInheritedThenFresh`.
+
+| Configuration | Mutation or target | Distinct states | Wall time | Trace states |
+| --- | --- | ---: | ---: | ---: |
+| `CommittedClockThree` | `pass` | 141,884 | 1.00 s | — |
+| `CommittedClockTwo` | `pass` | 12,594 | 0.37 s | — |
+| `CommittedClockTwo` | `reuse-baseline → NeverAhead` | 7,068 | 0.44 s | 21 |
+| `CommittedClockTwo` | `early-baseline → NeverAhead` | 9,929 | 0.80 s | 22 |
+| `CommittedClockTwo` | `undiscounted → NeverAhead` | 1,695 | 0.47 s | 11 |
+| `CommittedClockTwo` | `bare-applies → NeverAhead` | 24 | 0.30 s | 2 |
+| `CommittedClockTwo` | `charge-wake → NeverAhead` | 5,713 | 0.52 s | 11 |
+| `CommittedClockTwo` | `skip-expected → AtMostOnce` | 1,490 | 0.40 s | 12 |
+| `CommittedClockThree` | `NoInheritedThenFresh` | 36,399 | 0.62 s | 25 |
+| `CommittedClockTwo` | `NoLostThenFresh` | 5,765 | 0.36 s | 22 |
+| `CommittedClockThree` | `NoCap` | 12,569 | 0.42 s | 16 |
+
 ## Acceptance table
 
 The package rows govern permission to build. Each lists the evidence for
@@ -834,6 +887,7 @@ distinct TLC states unless the entry is marked native or contract-only.
 | Criterion | Module / configuration and bounds | Result and measured evidence | Broader work still gated |
 | --- | --- | --- | --- |
 | Phase 1 gate | Layer checks below | **Open.** Whole-wire refinement and native criteria remain open. | failover, recovery, return |
+| Committed logical clock | CommittedClockTwo, CommittedClockThree | Never ahead, monotonicity, exact expected-time deduplication and inherited confirmation checked for fixed rosters. Real clock rates, replicated store integration, joint quorums and availability still need the required implementation tests. | Enabling multivoter ephemeral expiry |
 | P1. Three controllers, powered-off host, time to replacement | RaftLease / ThreeBlocking; three voters, eight ticks, exact clocks | Safety schedule 23 distinct / 00s. **Open** for native power-off and measured time to replacement. | failover |
 | P2. Cut-off host, delayed stop, stalled or killed daemon | HostTiming / TimingWide4Induction; five ticks, two rate endpoints | Induction 247,824 distinct / 08s. **Open** for native cut-off and physical stop with killed daemon. | failover execution (g) |
 | P3. Expired sleep, overdue wake, mesh closed | HostTiming / TimingWide4; one grant, five ticks | Timing 95,040 distinct / 03s. **Open** for driver wake and mesh native tests. | failover execution and return (g, h) |

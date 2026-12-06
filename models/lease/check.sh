@@ -115,6 +115,15 @@ check() (
 )
 
 proofs() {
+    check CommittedClockTwo CommittedClock none pass
+    check CommittedClockThree CommittedClock none pass
+    for mutation in reuse-baseline early-baseline undiscounted bare-applies charge-wake; do
+        check CommittedClockTwo CommittedClock "$mutation" NeverAhead
+    done
+    check CommittedClockTwo CommittedClock skip-expected AtMostOnce
+    check CommittedClockThree CommittedClock none NoInheritedThenFresh NoInheritedThenFresh
+    check CommittedClockTwo CommittedClock none NoLostThenFresh NoLostThenFresh
+    check CommittedClockThree CommittedClock none NoCap NoCap
     for mutation in send-undurable stale-store; do
         check PrefixMatchRun PrefixMatch "$mutation" Inv
     done

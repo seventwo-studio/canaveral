@@ -7,6 +7,8 @@ AdjacentApplyThreeInduction invariant:Inv
 AdjacentApplyThreeRun invariant:Inv
 BoundRealistic invariant:SafeRelease
 BoundWide invariant:SafeRelease
+CommittedClockThree invariant:NeverAhead invariant:AtMostOnce property:Monotonic
+CommittedClockTwo invariant:NeverAhead invariant:AtMostOnce property:Monotonic
 DecisionRefinement invariant:Inv invariant:Guarantee property:Simulation property:Persistence
 DelayedGrant invariant:Guarantee
 DelayedSurrender invariant:Guarantee
