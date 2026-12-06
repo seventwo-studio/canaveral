@@ -1,56 +1,49 @@
 # Canaveral store
 
-The phase 0 daemon calls `SqliteStore::create(path, options)` to provision a
-database and `SqliteStore::open(path, options)` to reopen one. Creation refuses
-an existing database or leftover SQLite sidecars. Creation generates absent
-IDs. On open, supplied IDs must match the persisted ones. Use `identity()` to
-populate the domain's
-`Initialise` command with the installer-supplied setup verifier and initial
-host inventory.
+The daemon calls `SqliteStore::create(path, options)` to bootstrap the first
+voter in epoch 1, `SqliteStore::open(path, marker)` to reopen any store, and
+`SqliteStore::create_empty_member(path, marker)` to stage a joined node.
+Creation needs a private, empty directory. An empty member holds its marker
+until it receives replication. Reopen never initializes Raft. Reopen waits
+for leadership only when the local node is the sole voter. The daemon uses the single-node startup path.
 
-The daemon can persist an identity marker atomically and durably after
-successful creation and before serving. Once that marker or other established
-identity exists, call `open` with those IDs. A missing or empty database is an
-error. If creation was
-interrupted before writing the marker and a database already exists, recover
-the marker from a successful open. Use `create` only during first-time
-provisioning with no existing database or recorded identity.
+Persist the `StoreMarker` returned by `marker()` atomically and durably before serving.
+It contains installation ID, node ID and epoch. Phase 0 markers without
+an epoch decode as epoch 1. Phase 0 callers can still pass `OpenOptions`
+to `open`, which expects epoch 1. An existing database with a missing marker
+can recover its marker after a successful open. `open` returns
+`BootstrapPending` if first-voter creation stopped after the identity commit
+and before membership applied. Retry `create` with the original options to
+resume the bootstrap and reuse the stored IDs. An empty database file left
+before the identity commit still requires explicit recovery.
 
-One voter owns the database. The store holds an OS lock on the empty
-`-lock` sidecar until both SQLite connections close. Keep the database and
-sidecars together on a local filesystem without hard-link aliases. Drain
-callers before invoking `shutdown()`. The file is created with mode 0600 on
-Unix. The parent directory must be private to the service.
+The store holds an OS lock on the empty `-lock` sidecar until its SQLite
+connections close. Keep the database and sidecars on a local filesystem.
+Drain callers before invoking `shutdown()`. The file is created with mode
+0600 on Unix.
 
 ## Disk format
 
-SQLite's application ID identifies Canaveral and `user_version` selects the
-schema. A newer schema is refused with its own error. On open, SQLite
-`quick_check` checks the database before Raft starts. Schema migration runs
-inside an exclusive SQLite transaction.
+SQLite's application ID identifies Canaveral. The combined store uses SQLite
+schema 10, state format 10 and Raft format 7. Open checks the database and
+refuses newer schemas or incompatible formats before Raft starts. Scheduler,
+enrolment, integration schema 9 and replication-only stores require a fresh
+state directory. Creating that directory initializes the epoch and snapshot
+tables in schema step 3 and the bootstrap flag in step 4, then stamps the
+combined format. These steps do not migrate prototype data.
 
-The cluster integration uses SQLite schema 9, state format 9 and Raft format 6.
-It rejects earlier prototype stores at open. Use a fresh state directory.
+The log and vote use the pinned Openraft serialization. A format change
+requires a checked migration or an explicit refusal of earlier state.
+Voter data carries the node ID, incarnation and optional addresses.
 
 | Table | Contents |
 | --- | --- |
-| `identity` | Installation and node UUIDs as 16-byte blobs, plus the separate `raft_format` version |
-| `raft_log` | Openraft entries encoded as JSON, indexed by log position |
-| `raft_state` | JSON vote, last applied log ID and applied voter configuration |
-| `records` | JSON-encoded domain keys and rows, including receipts and tombstones. Scoped object rows have an index on encoded collection and UUID bytes |
-| `changes` | JSON change records indexed by contiguous cursor |
-| `change_bounds` | Exclusive retention floor and latest cursor |
-
-The log and vote use Openraft's serialization under the exact version pin.
-Changing that pin requires a checked migration of the persisted values and a
-bump to `raft_format`. Schema 2 introduced that field. The foundation and
-cluster prototypes both used Raft format 2 with different persisted values.
-Raft format 3 combined first-owner setup and cluster node state. Raft format 4
-adds placement holds, assignment commands and the scheduler receipt queue.
-Raft format 5 adds node tenancy and workload metadata to assignment records.
-Raft format 6 combines scheduler state and enrolment identity and recovery.
-Stores from either parent branch are refused at open.
-Voter data carries the node ID and an optional address list.
+| `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
+| `raft_log` | Encoded Raft entries by log position |
+| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, and purge boundary |
+| `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
+| `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
+| `changes`, `change_bounds` | Retained change records, floor and latest cursor |
 
 Exact record lookups and pruning use the complete encoded key. Collection
 queries match the complete encoded scope and page over UUID bytes. Retained
@@ -58,37 +51,261 @@ changes page over integer cursors.
 
 Pruning deletes the row inside the apply transaction. SQLite
 `secure_delete=ON` scrubs deleted content from ordinary table pages.
-Tombstones continue to reserve resource IDs. Older WAL frames may contain prior
-page images until checkpoint and WAL reuse. The retained Raft log still
-contains original prepared commands, including any verifiers they carried.
+Older WAL frames may retain prior page images until checkpoint and reuse.
 
-## Durability
+## Snapshots and compaction
 
-The writer uses WAL with `synchronous=FULL`, `fullfsync=ON` and
-`checkpoint_fullfsync=ON`. Vote and log writes commit before reporting durable
-completion. The state machine commits one transaction per Raft apply batch.
-The transaction covers domain rows, receipts, retained changes and the last
-applied log ID. Client acknowledgements follow that commit. The separate
-read-only connection opens snapshots after the Raft ReadIndex barrier.
+New snapshots start with `CNVSNP03`. Each JSON frame has an eight-byte
+big-endian length. The header holds the Raft format, installation ID, epoch,
+last applied log ID, committed membership with its log ID, retained change
+floor, latest cursor and number of record frames. Records follow in encoded-key order and
+changes in cursor order. The footer holds the total file length and the
+CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
+The store checks the snapshot encoding and its Raft format before install.
+Files are staged privately and copied in chunks of at most 64 KiB.
 
-The test suite checks the effective pragmas and verifies process-crash
-recovery with SIGKILL. Power-loss durability rests on SQLite's sync settings
-and the underlying filesystem, and is outside the process-crash tests.
+Local builds stream to disk without the receiver's size limits. Receivers
+default to 512 MiB per file and 32 MiB per frame. `health()` reports the
+latest published size, configured total install limit and whether the
+published size has reached 80% of that limit. Before growing past either
+ceiling, raise it with `set_snapshot_limits` on every receiving store and
+provision the disk and memory needed to receive and decode the image.
+Limits are held in memory. The daemon applies its configured
+`snapshot_total_bytes` and `snapshot_frame_bytes` on every start.
 
-Phase 0 bootstraps one voter and retains the complete log. Snapshot creation,
-snapshot installation and log compaction are disabled. Phase 1 must add peer
-transport, snapshot build and install, log compaction and membership changes.
+A dedicated SQLite read transaction fixes the snapshot view while writes
+continue. Publication stores the file and Raft metadata in the same writer
+transaction. Install validates the header, checksum and whole body before
+opening its write transaction. It then replaces domain state, its applied
+position and the published snapshot atomically. The receiver's node ID,
+epoch, vote and local files stay intact.
+Restoring across epochs is a separate recovery operation.
 
-A review experiment measured about 253 serial proposals/s with WAL apply
-transactions at NORMAL and vote and log writes at FULL. This is a phase 1
-option. If power loss discards a state-machine transaction, the domain changes
-and last-applied position roll back together. The retained committed log can
-replay them before reads resume. Before adopting it, prove recovery from power
-loss and exact receipt replay with an older applied checkpoint. Compaction
-must never remove the log needed to replay from the last durable state or
-snapshot.
+The stored snapshot can roughly double the database size because it copies
+the domain state. Each `get_current_snapshot` call reconstructs a private
+file from SQLite chunks and rechecks its checksum. Reusing an open file
+descriptor would share its seek position across transfers. Serving without
+the copy would need a way to give each transfer an independent reader and
+keep the corresponding published image alive.
 
-The ignored release-mode tests `measure_durable_proposals` and
-`measure_quick_check` reproduce the concurrency and integrity-check timings.
-The throughput run acknowledges 192 independent organisation creations on
-a fresh database at each of 1, 8 and 32 concurrent proposals.
+The log backend checks the durable snapshot covers the requested purge
+position. Its transaction records the purge boundary and deletes the covered
+prefix. Openraft selects the prefix and
+can keep covered entries for catch-up. `StartupOptions` configures the
+triggers and retention. Defaults are 16,384 applied entries or 64 MiB of
+applied log since the last snapshot, retaining up to 1,024 covered entries.
+As usual, SQLite can reuse freed pages without shrinking the database file.
+The byte monitor uses a read connection and retries after a failed probe.
+Optional snapshot builds run outside Openraft's worker. After an I/O failure
+they retry with exponential backoff from 5 seconds to 2 minutes. Store health
+reports consecutive build failures and the last durable snapshot index. Both
+are available via the daemon's local status. Shutdown signals the builder to
+stop at frame or copy-chunk boundaries. Openraft's forced startup builder
+still reports I/O errors to Raft.
+
+SQLite uses WAL and keeps votes, appends, membership apply, snapshots and
+purges at `synchronous=FULL` with full fsync enabled. Replicated batches of
+domain commands use `NORMAL` after the writer checks that the durable log
+covers the batch. The writer lock covers the mode change and restoration to
+`FULL`. Before apply commits, none of the effects can be acknowledged. If
+power loss drops a completed apply transaction, records, changes, receipts
+and the applied position roll back together. The next leader commits an
+entry in its term and replays the missing prefix from the fully durable log.
+A receipt that survived its transaction already has the matching applied
+position. An older applied position cannot outlive purging its replay log
+because snapshot publication and purge use `FULL`. A replica with lost
+history is excluded from voting under its old incarnation. Linearizable
+reads require ReadIndex and a local applied boundary. The single-node
+path keeps `FULL` for apply.
+
+Concurrent local and forwarded proposals enter a bounded 64-slot queue.
+A one-millisecond interval collects up to 32 proposals for one Raft log
+append. Replies remain per command and depend on that command being
+committed and applied. A lost reply can be retried with its original
+operation ID.
+
+## Replication
+
+Use `create_replicated` to bootstrap the first voter, `create_replicated_learner`
+for a provisioned member with an empty database, and `open_replicated` to
+reopen. An empty learner needs an explicit seed peer list and can neither
+campaign nor grant a vote. The leader sends initial log or snapshot state to
+an empty peer only while that incarnation is a configured learner. A peer
+without durable history refuses voter replication with
+`replication peer lost durable history`. Openraft's log-reversion
+allowance remains disabled. Remove a wiped voter, issue a new incarnation,
+add it as a learner and promote it after catch-up. Promotion requires the
+learner to have applied the enrollment revision and to be within 64 entries
+of the leader's log. Otherwise it returns `LearnerBehind`. Membership
+changes use the effective membership log ID as their compare-and-set revision.
+A voter change commits the joint voter sets before appending the final set.
+After an interruption, supply the committed joint revision and the same final
+set to resume. Removed voters are removed from the peer list.
+
+Each TLS connection uses TLS 1.3, client and server certificate validation,
+and ALPN `canaveral-store/1`. Its single leaf needs the URI SAN
+`urn:canaveral:store:<installation>:<node>:<incarnation>:<epoch>` and the
+server DNS SAN `node-<uuid>.canaveral.invalid`. The client checks the
+expected full identity. The receiver checks the peer's identity, the frame's
+destination, and the peer's current membership before Raft dispatch.
+Only current voters can send election and replication requests, with an
+explicit seed serving as the authority for an empty learner.
+Either side can open the shared channel. When both dial concurrently, the
+connection initiated by the lower node ID takes precedence. An empty learner
+dials its seeds, and a follower dials its known leader. A peer can therefore
+join with no advertised address if it can reach the other voters. Each node
+allows 16 concurrent incoming handshakes and caps them at two per source IP.
+`TlsTransport::replace_trust_roots` replaces the whole trust bundle while the
+listener runs. A replacement closes existing channels and authenticates
+reconnects against the new anchors.
+
+On TLS, a four-byte network-order length prefixes each `CNV1` frame. The
+frame header contains a request, reply, snapshot-chunk or keepalive discriminator, a
+64-bit correlation ID and the sender and destination identities. Control
+bodies use JSON. Snapshot chunks carry the byte offset and raw file bytes.
+Each connection has up to eight in-flight calls in each direction and bounded
+queues. Up to eight incoming requests run concurrently. Snapshot payloads
+remain ordered within their transfer. Frames are capped at 8 MiB, appends at 64 entries and 4 MiB, and
+proposals at 1 MiB. A store supports up to 32 members with up to four addresses
+each. A receive stream holds one private file per connection and enforces the
+configured snapshot size before and during transfer. The private file lives beside the SQLite store. Startup removes stale
+receive files under the store lock. If the connection breaks, the receiver
+discards the incomplete file and the next transfer starts at zero.
+
+The receiver calls the crate-private `snapshot::validate` before
+`install_full_snapshot`, compares the header with the RPC metadata, and checks
+the current vote and committed position again before dispatch. The
+validated file carries its checked header into storage. The sender
+reauthorizes the responder after receiving the install reply. Successful
+install acknowledges the SQLite commit containing the replacement state,
+membership, applied position and snapshot. An append reply follows SQLite's
+durable vote and log flush. A granted vote follows durable persistence of that
+vote. Pre-vote probes do not write a vote. Client replies follow committed,
+durably applied commands and receipts. A follower forwards writes with the
+original operation ID and forwards read authorization to the leader. It waits
+for the leader's ReadIndex boundary to apply locally before reading SQLite.
+Transport failures and missing leaders surface as retryable unavailability.
+
+The gate has four synchronous methods.
+
+- `requires_durable_admission(&self) -> bool` defaults to true. A gate
+  that returns false must have no durable policy, writes, or observations.
+  The built-in allow-all gate returns false. The store skips the SQLite
+  admission transaction and all persistence hooks for that gate. A lease
+  gate must return true.
+- `check(&self, GateRequest<'_>) -> GateDecision` screens campaigns,
+  local writes, and authenticated inbound requests. Local proposals and
+  campaigns use this screen before Raft assigns an index or term.
+- `authorize(&self, &DurableChange<'_>, &mut GateState<'_>) -> io::Result<GateDecision>`
+  checks the exact vote, append suffix, truncation, purge, snapshot or
+  append acknowledgement. A vote includes the candidate's last position
+  when known. An append supplies assigned entry positions and the durable
+  predecessor. Before inbound dispatch or local command submission, the adapter evaluates this policy
+  under the SQLite writer in a rollback transaction. This also covers
+  duplicate votes, already-covered snapshots and matching-prefix replies.
+  At persistence it re-evaluates the policy in the write transaction. Local
+  command admission is conditional on the same leader term and exact log
+  predecessor at append time. A refused batch returns retryable store
+  unavailability. No command in the batch reaches the engine.
+- `persisted(&self, &DurableChange<'_>)` runs once after each guarded commit
+  and before the writer is released. Rollback checks and repeats without
+  a commit emit no observation. A process crash can skip an observation
+  after commit, so recovery reads the durable ledger.
+
+Put durable holds in `GateState` during an admitted change or through
+`SqliteStore::update_gate_state`. The latter shares the admission guard.
+Inbound admission holds that guard through the Raft reply and commit checks
+even if the session times out. Local command admission holds it through
+the durable append or engine rejection.
+
+For a fixed change and explicit holds, advancing the applied index, purging
+an admitted prefix, or persisting an autonomous vote or leader blank entry
+must preserve an earlier `Allow`. Applied progress may release a hold.
+It may never create or extend one. Autonomous votes, blank entries and
+purges must leave the set of permitted changes unchanged. Use the campaign
+screen to defer an election. Derive durable eligibility from the supplied
+change and the transactional ledger. Wall time, callback counts, metrics
+and transient process state cannot affect that decision. Keep authoritative
+effects inside the transaction. `persisted` is an observation hook.
+
+A persistence-time refusal aborts the transaction and stops local Raft.
+`SqliteStore::gate_faulted()` distinguishes this result from an I/O failure.
+It is a process-local diagnostic. Correct the gate before restarting. The
+durable ledger and acknowledged prefix survive the restart.
+
+Keep loss-decision commits disabled until the lease integration satisfies
+these three requirements.
+
+- Expose the effective Raft configuration at the decision index. Today,
+  `GateEntry.voter_sets` is populated only for membership entries, and
+  neither `DurableChange` nor `GateState` supplies the configuration in
+  effect at a given index.
+- Demonstrate atomic pin retirement with domain apply. The applied index
+  commits in the same transaction as domain apply, so a pin whose release
+  is derived from that index can retire at the same commit. Apply currently
+  invokes no gate hook and no test proves atomic pin retirement.
+- Admit membership proposals with assigned indexes. Local membership
+  proposals use the fast `check` before dispatch and the durable storage
+  check at persistence. They lack the indexed pre-dispatch admission
+  provided by `admit_local` for local command batches.
+
+Lease failover integration remains unverified.
+
+A routine inbound refusal produces a retryable deferral before Raft sees the
+request. When the gate holds an authenticated stale candidate's request,
+the node returns its higher durable vote as a denial, with no grant or log
+position and no change to the local term. Other vote deferrals supply no
+grant.
+A suffix deferral supplies no match or conflict. Each call sends at most
+one suffix. The peer's cooldown survives calls and grows through 20, 40,
+80 and 160 ms. An append reply without a deferral clears the cooldown. Empty
+matching-prefix heartbeats run independently and still need authorization for
+the position they acknowledge. Snapshot transfers check admission before
+upload and again after validating the received image. A deferred finish
+discards the staged file. The sender waits 160 ms before asking Raft to retry.
+
+### Enrolment contract
+
+- Issue one key per node and incarnation. Never reissue an old incarnation.
+- Assign a new incarnation on every wipe and enroll it as a learner.
+- Issue short-lived, directly signed leaf certificates with both required
+  identities. Membership and trust-bundle removal replace a revocation list.
+- Keep each control node's CA private key on that node. Replicate the public
+  CA certificates as a trust bundle.
+- Remove a departed control node's CA in the same membership commit.
+  Enrolment must install the committed bundle on each transport. The
+  transport exposes replacement independently of certificate issuance.
+
+The lane uses a 100 ms heartbeat and checks for election after 500–849 ms
+without contact. Dial attempts have a 750 ms timeout and reconnect backoff
+of 60–960 ms plus up to 79 ms of seeded jitter. The normal call deadline is
+5 seconds, further limited by Openraft for vote and append calls. A partial frame
+has a 15-second deadline. Idle sessions send a keepalive every five seconds.
+Snapshots have a 180-second deadline.
+The lane clock drives these timings and compaction retries. Openraft's
+leader lease, last-quorum-acknowledged time and metrics use Tokio's monotonic
+clock, which stops during suspend on the target platforms. They carry no
+authority. Lease reads are forbidden. Leadership and membership decisions
+use Raft state and reads use ReadIndex. The clock can be paused in tests. Raft startup and transfers never
+acknowledge a log flush or apply before commit because startup log-hole
+recovery can otherwise ask to purge beyond the durable snapshot.
+
+The ignored release-mode test `measure_snapshot_storage` reproduces the
+snapshot size, timings, concurrent write latency and compaction measurements.
+
+
+## Hosted regression tests
+
+The required Foundation job in `core.yaml` runs the store suite on
+Ubuntu and macOS. It covers bounded seeded faults, history-loss recovery,
+gates, membership, TLS processes, trust replacement, crash tests and the
+authority lint. The same job runs the single-node daemon tests. The
+scheduled `core-soak.yaml` workflow runs the long seeded schedule on Ubuntu
+and macOS. The memory schedule counts only noise-driven faults and also
+restarts seeded nodes. Two seeds in the required TLS suite kill a voter
+at a parked append boundary and verify the receipt after recovery.
+Windows is outside the Foundation
+platform set and lacks the Unix process fixtures. Hosted tests cover SIGKILL
+and simulated loss of an apply checkpoint. Physical power cuts, hardware
+fsync verification and stable disk-throughput measurements require a
+controlled machine.
