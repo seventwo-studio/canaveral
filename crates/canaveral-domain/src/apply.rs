@@ -141,6 +141,22 @@ impl From<StoreError> for Failure {
 
 type Decision<T> = Result<T, Failure>;
 
+/// Validate before proposal so a pasted Canaveral token never enters the log.
+pub fn validate_setup_note(note: &str) -> Result<(), ErrorCode> {
+    if mutation::name(note).is_err()
+        || [
+            CredentialKind::Setup,
+            CredentialKind::Session,
+            CredentialKind::ProjectKey,
+        ]
+        .iter()
+        .any(|kind| note.contains(kind.prefix()))
+    {
+        return Err(ErrorCode::InvalidRequest);
+    }
+    Ok(())
+}
+
 fn read_result<T>(result: Decision<T>) -> ReadResult<T> {
     match result {
         Ok(value) => Ok(Ok(value)),
@@ -374,6 +390,49 @@ fn membership_objects(reader: &impl Reader, account: Uuid) -> StorageResult<Vec<
     }
 }
 
+fn account_name(reader: &impl Reader, id: Uuid) -> StorageResult<String> {
+    match resource(reader, Subject::Account(id))? {
+        Some(Resource::Account(account)) => Ok(account.display_name),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn project_member_account(
+    reader: &impl Reader,
+    member: &ProjectMember,
+) -> StorageResult<Option<Uuid>> {
+    let object = obj(
+        Collection::OrganisationMembers {
+            organisation_id: member.project.organisation_id,
+        },
+        member.organisation_member_id,
+    );
+    match object_resource(reader, object)? {
+        Some(Resource::OrganisationMember(member)) => {
+            member.account_id.map(Some).ok_or(StoreError::Corrupt)
+        }
+        None => Ok(None),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn project_member_name(reader: &impl Reader, value: &mut Resource) -> Decision<()> {
+    match value {
+        Resource::OrganisationMember(member) if member.display_name.is_none() => {
+            member.display_name = member
+                .account_id
+                .map(|id| account_name(reader, id))
+                .transpose()?;
+        }
+        Resource::ProjectMember(member) if member.display_name.is_none() => {
+            let account = project_member_account(reader, member)?.ok_or(ErrorCode::NotFound)?;
+            member.display_name = Some(account_name(reader, account)?);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn me(reader: &impl Reader, account_id: Uuid) -> Decision<Me> {
     let Some(Resource::Account(account)) = resource(reader, Subject::Account(account_id))? else {
         return Err(StoreError::Corrupt.into());
@@ -381,7 +440,10 @@ fn me(reader: &impl Reader, account_id: Uuid) -> Decision<Me> {
     let memberships = membership_objects(reader, account_id)?
         .into_iter()
         .map(|object| match object_resource(reader, object)? {
-            Some(Resource::OrganisationMember(member)) if member.account_id == Some(account_id) => {
+            Some(Resource::OrganisationMember(mut member))
+                if member.account_id == Some(account_id) =>
+            {
+                member.display_name = Some(account.display_name.clone());
                 Ok(member)
             }
             _ => Err(StoreError::Corrupt),
@@ -588,13 +650,17 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
                 fingerprint,
-                outcome,
+                mut outcome,
                 ..
             } = record
             else {
                 return Err(StoreError::Corrupt.into());
             };
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
+                if let Outcome::V1(Applied::Resource(value)) = &mut outcome {
+                    // Older receipts did not capture member names.
+                    project_member_name(tx, value)?;
+                }
                 return Ok(outcome);
             }
             return Err(ErrorCode::OperationConflict.into());
@@ -609,7 +675,7 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
         Err(Failure::Rejected(code)) => Plan::new(Applied::Rejected(code)),
         Err(error) => return Err(error),
     };
-    let outcome = plan.outcome.into();
+    let mut applied = plan.outcome;
     if !plan.events.is_empty() {
         let (_, Cursor(latest)) = tx.change_bounds()?;
         latest
@@ -646,7 +712,16 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
         }
         tx.put(key, row)?;
     }
-    for (subject, change) in plan.events {
+    // Capture names after the command's writes, including a new or renamed account.
+    // Only the outcome and change log carry the projection.
+    if let Applied::Resource(value) = &mut applied {
+        project_member_name(tx, value).map_err(projection_failure)?;
+    }
+    let outcome = applied.into();
+    for (subject, mut change) in plan.events {
+        if let Change::Upsert { resource } = &mut change {
+            project_member_name(tx, resource).map_err(projection_failure)?;
+        }
         tx.append_change(subject, change)?;
     }
     if let (Some(key), Some(operation)) = (receipt_key, operation) {
@@ -666,6 +741,13 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
     }
     maintenance::schedule(tx, prune_targets, command.at)?;
     Ok(outcome)
+}
+
+fn projection_failure(error: Failure) -> StoreError {
+    match error {
+        Failure::Store(error) => error,
+        Failure::Rejected(_) => StoreError::Corrupt,
+    }
 }
 
 pub fn read_view(reader: &impl Reader, query: Query) -> ReadResult<Versioned<View>> {
@@ -692,7 +774,9 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 object.collection.read_action(),
                 Target::Object(object),
             )?;
-            View::Resource(required(reader, object)?)
+            let mut value = required(reader, object)?;
+            project_member_name(reader, &mut value).map_err(projection_failure)?;
+            View::Resource(value)
         }
         QueryKind::Get(Subject::Account(_)) => return Err(ErrorCode::NotFound.into()),
         QueryKind::List {
@@ -843,7 +927,7 @@ fn list(
         let done = rows.len() < MAX_PAGE_SIZE.into();
         for (object, row) in rows {
             scan_after = Some(object.id);
-            let Record::Resource(value) = row else {
+            let Record::Resource(mut value) = row else {
                 continue;
             };
             if matches!(
@@ -869,6 +953,7 @@ fn list(
                 });
             }
             last = Some(object.id);
+            project_member_name(reader, &mut value).map_err(projection_failure)?;
             items.push(value);
         }
         if done {
@@ -918,13 +1003,9 @@ fn grant_candidates(
                     items,
                 });
             }
-            let Some(Resource::Account(account)) = resource(reader, Subject::Account(account_id))?
-            else {
-                return Err(StoreError::Corrupt.into());
-            };
             items.push(GrantCandidate {
                 membership_id: object.id,
-                display_name: account.display_name,
+                display_name: account_name(reader, account_id)?,
             });
         }
         if done {
@@ -1021,7 +1102,7 @@ fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> De
         if rows.is_empty() {
             return Err(StoreError::Corrupt.into());
         }
-        for record in rows {
+        for mut record in rows {
             if let Some((action, target)) = watch_target(scope.watch, record.subject) {
                 match check(reader, identity, action, target) {
                     Ok(()) if records.len() == limit => {
@@ -1032,6 +1113,9 @@ fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> De
                         })
                     }
                     Ok(()) => {
+                        if let Change::Upsert { resource } = &mut record.change {
+                            project_member_name(reader, resource).map_err(projection_failure)?;
+                        }
                         cursor = record.cursor;
                         records.push(record);
                         continue;

@@ -21,7 +21,11 @@ impl Resource {
             Self::Organisation(value) => {
                 serde_json::to_value(OrganisationProjection::from(value.clone()))
             }
-            Self::OrganisationMember(value) => serde_json::to_value(value),
+            Self::OrganisationMember(value) => {
+                let mut body = serde_json::to_value(value)?;
+                body["displayName"] = serde_json::to_value(&value.display_name)?;
+                Ok(body)
+            }
             Self::Project(value) => serde_json::to_value(value),
             Self::ProjectMember(value) => serde_json::to_value(value),
             Self::ProjectKey(value) => serde_json::to_value(value),
