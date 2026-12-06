@@ -26,17 +26,23 @@ deletion. Allocation compares the volume version and the proposed node's
 ledger revision in one apply transaction. A node contributes logical bytes
 through `NodeBudgets.volumeBytes` and must have the Volume role. Zero disables
 contribution. The ledger also checks physical disk capacity with compute
-reservations and headroom. There is no compute architecture check for a
-volume copy. A node can reserve 1,024 copies. Grow reserves the additional
-logical bytes before the engine runs. Each copy retains its full charge
+reservations and headroom. A compute shortage identifies the failing budget.
+A node can reserve 1,024 copies. Grow reserves the additional logical bytes
+before the engine runs and returns `volume_writer_busy` while a copy is
+attached or any dispatch is in flight. Each copy retains its full charge
 through drain, fencing and removal of compute assignments. A node with a
-copy keeps its Volume role and tenancy. Forced node removal retains the
-charge and ownership. A durable delete
-report returns the charge and keeps the volume and copy IDs retired.
+copy keeps its Volume role and tenancy. Force removal marks the copy
+`stale_copy` and retains its charge and writer claim. Re-enrolment is
+refused until the operator discards the stale copies. Verified resync
+is deferred. A durable delete report returns the copy's charge and retires
+the volume and copy IDs. Re-enrolment does not recover the old disk. A
+returned host whose root still contains a discarded copy fails the engine
+floor check until that root is repaired or a clean root is provisioned.
 
 A workload can receive placement only where all its local copies are ready.
 The reconciler commits attachments for the whole replica before allowing a
-compute start. All containers in a service replica share its placement. The
+compute start. Apply checks attachment readiness when committing the
+compute dispatch marker. All containers in a service replica share its placement. The
 first attachment claim excludes other executions. An attempted second writer
 sets the affected replica's `volume_writer_busy` condition. Other blocking
 conditions are `volume_not_ready` and `volume_detach_held`. Existing workload
@@ -44,13 +50,16 @@ health and traffic policy follows D36 and D37.
 
 ## Host contract
 
-Control uses `PlanVolume` and `AllocateVolume`. The latter supplies the
-planned volume version, target node incarnation, ledger revision and a new
-copy UUID. The assigned node reads `VolumeCopy` and requests
+Volumes stay `allocation_pending` until the storage host wiring drives
+allocation. That wiring will call `PlanVolume` for deterministic placement
+and commit `AllocateVolume` with the planned volume version, target node
+incarnation, ledger revision and a new copy UUID. The assigned node reads
+`VolumeCopy` and requests
 `BeginVolumeOperation { object, copyId, generation, epoch, operation }`.
 The committed result carries a nonzero operation ID, desired generation and
 attachment epoch, an optional full workload execution, and the engine
-generation and consumer UUID. The engine generation is fixed for the copy.
+generation and consumer UUID. Provision and grow dispatches include their
+committed `sizeBytes`. The engine generation is fixed for the copy.
 It is distinct from the desired generation used to refuse stale reports.
 Engine epochs start at one. Use the copy UUID for the initial non-workload
 consumer and `volume_consumer_id(work)` for a writer. Preserve the most recent
@@ -73,12 +82,28 @@ generation, attachment epoch, strictly increasing sample sequence, optional
 full consumer execution, and one event. Reports must come from the assigned
 node incarnation. The events are `provisioned(sizeBytes)`,
 `grown(sizeBytes)`, `attached`, `detached(proofId?)`, `detach_unknown`,
-`deleted` and `observed(state, sizeBytes?)`. Observation classifications
+`deleted`, `refused(reason)` and `observed(state, sizeBytes?)`. A final
+refusal ends the matching dispatch and exposes `engine_refused`. The engine
+can report `missing`, `unowned`, `ownership_mismatch`, `rejected` or `never_attached`.
+Use `never_attached` only for a durable final Attach refusal that proves
+the engine never recorded a holder for that attempt. That claim can close
+after committed stop evidence for its exact execution and a fresh owned
+`Ready` observation at the reserved size. There is no engine holder to
+detach in this case. Ownership
+doubt keeps the byte charge and any writer claim. For a first provision,
+definite absence permits a new provision dispatch. An owned, detached
+observation can recover known size after a failed grow. Delete may proceed
+through the ordinary engine proof after refusal. A confirmed delete is
+required before a charge for potentially existing bytes returns. Observation classifications
 match the engine's Ready, AttachedLive, AttachedUncertain, Missing,
 OwnershipMismatch, Unowned and Deleted results.
 
-An uncertain detach keeps the writer claim and the bytes. A recorded
-operator clear removes the hold display and preserves writer ownership.
+An uncertain detach keeps the writer claim and the bytes. While an
+attachment is still recorded as live, a definite `AttachedLive` observation
+at the reserved size restores readiness. The host checks that the engine's
+holder identity matches the dispatch's copy, engine generation,
+attachment epoch and consumer. An in-flight or unresolved detach still
+requires detach proof.
 Detach requires committed stop evidence for the exact consumer execution.
 For path exposure, the dispatch also carries a proof ID bound to that
 execution, the engine volume ID, the copy ID, the fixed engine generation
@@ -94,18 +119,40 @@ provisioning and preserves its reservation while the engine resolves
 ownership. The public view exposes no engine paths or handles.
 
 Before opening the engine, read every page of `VolumeEngineFloors` as the
-assigned active node. Pages contain that node's fixed engine generation
-and minimum attachment epoch for each copy, plus tombstones for its deleted
-volume IDs. Use one floor revision across all pages and restart the scan
-if the revision changes. Before each engine call, read `VolumeEngineFloor`
-by engine volume ID and pass the current floor. Refuse the call if the floor
-is missing. A recorded dispatch or
-receipt supplies the operation identity. A current floor supplies the
-generation, epoch and deletion constraints. Deleted IDs remain retired
+assigned active node. Use one floor revision across all pages and restart
+the scan if it changes. Pass the fixed engine generation and
+`answeredEpoch` for copies with an engine-confirmed epoch. A newly granted
+epoch may be ahead of the engine, so pass it as part of the call authority
+after the next dispatch commits. Pass all deleted volume IDs at open.
+Before each engine call, read `VolumeEngineFloor` by engine volume ID.
+The call requires a current floor and a matching committed dispatch.
+It must satisfy the floor's generation, epoch and deletion constraints.
+Attach requires `attachAuthorized`. Confirmed detach clears that flag for
+the same epoch and invalidates earlier Attach replay, while detached
+metadata operations continue using that epoch. Deleted IDs remain retired
 across inventory changes, node incarnation changes and snapshots.
 
 Volume attachment exposure, dispatch proofs and engine floor records first used
 SQLite schema and state format 20 and Raft format 17.
+
+## Operator recovery
+
+The operator can read `GET …/volumes/{resourceId}/recovery` or
+`volume recovery` for the copy ID, epoch, stale flag and hold flag.
+`PUT …/clear-hold` (`volume clear-hold`) and `PUT …/discard-copy`
+(`volume discard-copy`) take the copy ID and epoch. Both record the
+operator account, operation ID, target, node incarnation, action and
+logical time in the replicated audit. Clear removes the hold while preserving writer
+ownership and stop-proof requirements. Clearing a current copy with no
+hold is an audited no-op. Discard requires a stale copy, retires its engine
+and copy IDs and returns its node charge. The project keeps its logical
+quota charge until a tenant finishes deleting the volume. A stale copy
+cannot receive reports from the former or replacement incarnation.
+
+Recovery audit records, terminal report reasons, dispatch sizes and
+the updated engine floor records use SQLite schema and state format 21
+and Raft format 18. The combined service and storage store uses
+schema and state format 22 and Raft format 19.
 
 This package defines the domain and host exchange. The local adapter owns
 actual provision, I/O and attach. The local engine's raw sparse binding and

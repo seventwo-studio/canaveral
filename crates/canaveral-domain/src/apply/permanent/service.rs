@@ -255,7 +255,10 @@ pub(in crate::apply) fn endpoints(
         return Err(ErrorCode::Forbidden.into());
     }
     if !node.cluster.roles.control {
-        let work = consumer.filter(|work| work.node() == actor && work.object.collection.project() == Some(project))
+        let work = consumer
+            .filter(|work| {
+                work.node() == actor && work.object.collection.project() == Some(project)
+            })
             .ok_or(ErrorCode::NotFound)?;
         let view = execution(reader, identity, work.object, work.replica)?;
         if view.permit != Some(work.permit) || !view.runnable {

@@ -101,6 +101,9 @@ pub enum QueryKind {
     PlanVolume {
         object: Object,
     },
+    VolumeRecovery {
+        object: Object,
+    },
     VolumeCopy {
         object: Object,
     },
@@ -208,6 +211,7 @@ pub struct GrantCandidatePage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
     VolumeAllocation(Option<crate::VolumeAllocation>),
+    VolumeRecovery(crate::VolumeRecovery),
     VolumeEngineFloor(Option<crate::VolumeEngineFloor>),
     VolumeEngineFloors(crate::VolumeEngineFloorPage),
     VolumeCopy {

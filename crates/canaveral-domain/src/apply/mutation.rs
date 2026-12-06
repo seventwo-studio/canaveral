@@ -65,7 +65,10 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         AllocateVolume { object, .. } => return storage::internal_access(object, "allocate"),
         ReportVolume { object, .. } => return storage::internal_access(object, "report"),
         BeginVolumeOperation { object, .. } => return storage::internal_access(object, "dispatch"),
-        ClearVolumeHold { object, .. } => return storage::internal_access(object, "clear"),
+        ClearVolumeHold { object, .. } => return storage::access(object, CLEAR_VOLUME_HOLD, false),
+        DiscardVolumeCopy { object, .. } => {
+            return storage::access(object, DISCARD_VOLUME_COPY, false)
+        }
         GrantVolumeAttachments { work } => {
             return permanent::internal_path(work.object, "grant-volumes")
         }
@@ -378,6 +381,7 @@ pub(super) fn prepare(
         | Mutation::BeginVolumeOperation { .. }
         | Mutation::ReportVolume { .. }
         | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
         | Mutation::GrantVolumeAttachments { .. }
         | Mutation::RefreshPermanentVolumes { .. } => storage::prepare(reader, identity, command),
         Mutation::CreatePermanent { .. }

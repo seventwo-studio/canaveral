@@ -141,7 +141,7 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 21 and Raft format 18. Open refuses
+The store uses schema and state format 22 and Raft format 19. Open refuses
 earlier stores before replay. Snapshots include intent, observations, report
 permits, execution runs and restart deadlines, quota totals, live-list indexes
 and final tombstones.

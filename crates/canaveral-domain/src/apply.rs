@@ -30,6 +30,13 @@ pub enum RecordKey {
     PermanentRuns(Object),
     VolumeCopy(Object),
     VolumeCopyIdentity(Uuid),
+    VolumeRecoveryAudit {
+        actor: Uuid,
+        operation_id: Uuid,
+        object: Object,
+        action: VolumeRecoveryAction,
+        at: Timestamp,
+    },
     VolumeFloorRevision(Uuid),
     ExecutionVolumes(Version),
     VolumeConsumerStopped(Version),
@@ -48,7 +55,10 @@ pub enum RecordKey {
     EphemeralQueue,
     EphemeralHistory(ProjectScope),
     EphemeralShapeCount(ProjectScope),
-    EphemeralShapeId { project: ProjectScope, fit: String },
+    EphemeralShapeId {
+        project: ProjectScope,
+        fit: String,
+    },
     EphemeralRefusals(ProjectScope),
     EphemeralHold(Uuid),
     EphemeralTrigger(Object),
@@ -175,6 +185,8 @@ pub enum Record {
     PermanentPermit(ReportPermit),
     PermanentRuns(Vec<PermanentRun>),
     VolumeCopy(Box<VolumeCopy>),
+    VolumeCopyOwner(Object),
+    VolumeRecoveryAudit(VolumeRecoveryAudit),
     VolumeEngineFloor(VolumeEngineFloor),
     VolumeBytes(u64),
     VolumeObjects(Vec<Object>),
@@ -1392,6 +1404,7 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
             }
         }
         QueryKind::PlanVolume { object } => storage::plan_volume(reader, identity, object)?,
+        QueryKind::VolumeRecovery { object } => storage::recovery(reader, identity, object)?,
         QueryKind::VolumeCopy { object } => storage::copy_view(reader, identity, object)?,
         QueryKind::VolumeEngineFloor { volume_id } => {
             storage::engine_floor(reader, identity, volume_id)?

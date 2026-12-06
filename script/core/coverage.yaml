@@ -1762,6 +1762,7 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::storage_tests::volume_parent_and_references_are_project_scoped
           - http::reconcile_cases::volume_first_create_waits_for_the_whole_replica_attachment
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_attachment_requires_exact_committed_dispatch_and_detach_proof
   - capabilities:
       - feature:local-reconcile-first-create-replay
       - trait:WorkloadDriver.seal_create
@@ -1803,3 +1804,48 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::storage_tests::engine_floors_are_scoped_paginated_and_keep_deleted_ids
           - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+
+  - capabilities:
+      - api:getVolumeRecovery
+      - api:clearVolumeHold
+      - api:discardVolumeCopy
+      - query:VolumeRecovery
+      - command:DiscardVolumeCopy
+      - cli:volume recovery
+      - cli:volume clear-hold
+      - cli:volume discard-copy
+      - state:VolumeCondition.StaleCopy
+      - state:VolumeRecoveryAction.ClearHold
+      - state:VolumeRecoveryAction.Discard
+      - feature:volume-operator-recovery
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - http::volume_operator_cli_recovers_and_discards_an_exact_copy
+          - canaveral_domain::apply::cluster_tests::storage_tests::removed_copies_hold_their_bytes_until_audited_discard
+          - canaveral_store::snapshot::volume_dispatch_and_ledger_survive_restart_and_snapshot
+  - capabilities:
+      - state:VolumeCondition.EngineRefused
+      - state:VolumeEvent.Refused
+      - state:VolumeRefusal.Missing
+      - state:VolumeRefusal.Unowned
+      - state:VolumeRefusal.OwnershipMismatch
+      - state:VolumeRefusal.Rejected
+      - state:VolumeRefusal.NeverAttached
+      - feature:volume-final-engine-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::final_engine_refusals_end_dispatch_without_releasing_ownership
+          - canaveral_domain::apply::cluster_tests::storage_tests::final_attachment_refusals_require_proof_before_releasing_the_writer
+          - canaveral_domain::apply::cluster_tests::storage_tests::undelivered_attach_recovers_with_stop_and_owned_detached_evidence
+  - capabilities:
+      - feature:volume-grow-and-copy-limits
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::storage_tests::volume_reservations_enforce_copy_count_growth_and_compute_limits
+          - canaveral_domain::apply::cluster_tests::storage_tests::growing_a_volume_checks_project_quota_before_reserving
+          - canaveral_domain::testing::tests::memory_store_conforms
+          - canaveral_store::tests::domain_conformance

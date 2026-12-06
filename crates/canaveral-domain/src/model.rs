@@ -515,6 +515,11 @@ pub enum Mutation {
         object: Object,
         report: crate::VolumeReport,
     },
+    DiscardVolumeCopy {
+        object: Object,
+        copy_id: Uuid,
+        epoch: Version,
+    },
     ClearVolumeHold {
         object: Object,
         copy_id: Uuid,

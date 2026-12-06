@@ -1161,6 +1161,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         | Mutation::BeginVolumeOperation { .. }
         | Mutation::ReportVolume { .. }
         | Mutation::ClearVolumeHold { .. }
+        | Mutation::DiscardVolumeCopy { .. }
         | Mutation::CreatePermanent { .. }
         | Mutation::EditPermanent { .. }
         | Mutation::DeletePermanent { .. }
