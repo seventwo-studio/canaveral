@@ -116,9 +116,18 @@ reprovisioning to become protected.
 Only the placement path can initialize a record through `FileStore::provision`
 with a `FirstPlacement` marker asserting verified first placement. Provisioning
 durably claims a separate one-shot receipt before creating the authority file.
-Both writes refuse replacement. A missing authority file with a receipt requires
-operator-level reconciliation of the previous authority and an advanced floor,
-including if the process crashed during initial provisioning.
+Each update syncs the receipt with the SHA-256 digest of the complete next
+record before writing it. The receipt contains only the digest. Normal saves
+preserve the original token. A restored older record, missing receipt, or
+interruption between those writes fences the workload and requires operator
+reconciliation. Keep the receipt current when restoring data.
+Restoring both files from the same
+old snapshot would remove the local rollback protection.
+
+Removing both files is a deliberate operator reset. Before doing so, prove the
+previous placement is stopped, quiesce or contain every supervisor and driver
+worker, and reconcile the placement with the control plane. Reprovision only
+with a fresh verified placement at a current epoch and incarnation.
 
 Reports carry the identities, latest authority and armed deadline separately,
 including the armed epoch. They include inventory and its sample time, pause
@@ -147,8 +156,12 @@ another binding's call. A lock inside a shared driver can still time out
 multiple instances, so the platform watchdog remains necessary. Each
 synchronous driver call has a bounded wait. Expiry of that wait disables further admission on the binding
 and starts a separate escalation attempt. Rust cannot cancel a blocked driver
-call. The driver must reject late mutations to stopped or superseded
-generations. Include scheduling, driver calls and worker timeouts
+call. Each binding can retain one timed-out driver worker and one escalation worker.
+An in-process lease blocks replacement for the same ownership handle while
+either worker remains active. A halt result obtained while a mutation is
+pending leaves inventory unknown. Once the mutation returns, the binding reads
+fresh inventory and stops any late generation before reporting a definitive
+stop. The driver must reject late mutations to stopped or superseded generations. Include scheduling, driver calls and worker timeouts
 when qualifying the `L` and `S` budgets. Use a dedicated privileged boundary
 or service identity and prevent daemon or hypervisor auto-start. Daemon crash
 leaves this process, its durable floor, and the independently armed timer in place.
@@ -174,7 +187,9 @@ binding. A service entry point, IPC, independent interlocks, and the native
 timing and physical-containment trials are integration work. Hosted histories
 use a script-derived authority ledger and check each physical generation and its execution horizon with simulated interlocks. A separate mode
 removes both interlocks and the fixture watchdog and audits the supervisor's
-execution and stop commands. A real blocked call test runs two bindings against
+execution and stop commands. The oracle derives request identity and execution
+permission from the script, tries supervisor and machine restarts at each event
+boundary, and rejects a mutation that omits stop after admission denial. A real blocked call test runs two bindings against
 the same in-memory driver. Native timing and containment require hardware trials.
 
 Promise carrying, membership activation, recovery and maintenance grants

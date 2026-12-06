@@ -225,8 +225,18 @@ pub trait Driver: Send + Sync {
 
 /// Secret capability issued and durably held by the supervisor. Serialize
 /// only into the supervisor's private record or its private helper channel.
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, Serialize)]
 pub struct SupervisorToken([Uuid; 2]);
+
+impl PartialEq for SupervisorToken {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        bool::from(
+            self.0[0].as_bytes().ct_eq(other.0[0].as_bytes())
+                & self.0[1].as_bytes().ct_eq(other.0[1].as_bytes()),
+        )
+    }
+}
 
 impl SupervisorToken {
     pub fn issue() -> Self {

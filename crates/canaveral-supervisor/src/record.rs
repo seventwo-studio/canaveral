@@ -38,6 +38,7 @@ pub enum RecordError {
     Malformed,
     UnsupportedVersion(u8),
     Checksum,
+    ReceiptMismatch,
 }
 
 impl From<io::Error> for RecordError {
@@ -141,23 +142,16 @@ impl FileStore {
 
     /// Atomically create the first record without replacing an existing one.
     pub fn provision(&mut self, placement: FirstPlacement) -> Result<(), RecordError> {
-        let directory = self.directory()?;
         match std::fs::symlink_metadata(&self.path) {
             Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        // Keep a separate one-shot receipt so deleting the authority record
-        // cannot make an earlier first-placement request usable a second time.
-        let mut marker = self.path.as_os_str().to_os_string();
-        marker.push(".placed");
-        let staged = tempfile::NamedTempFile::new_in(directory)?;
-        staged.as_file().sync_all()?;
-        staged
-            .persist_noclobber(marker)
-            .map_err(|error| error.error)?;
-        File::open(directory)?.sync_all()?;
-        self.write(&placement.initial_record(), false)
+        let bytes = placement.initial_record().encode()?;
+        // The receipt commits the exact current record before that record
+        // can become authority. A crash between writes requires reconciliation.
+        self.write(&self.receipt(), &Sha256::digest(&bytes), false)?;
+        self.write(&self.path, &bytes, false)
     }
 
     fn directory(&self) -> Result<&std::path::Path, RecordError> {
@@ -167,16 +161,22 @@ impl FileStore {
             .ok_or(RecordError::Malformed)
     }
 
-    fn write(&mut self, record: &Record, replace: bool) -> Result<(), RecordError> {
+    fn receipt(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_os_string();
+        path.push(".placed");
+        path.into()
+    }
+
+    fn write(&self, path: &std::path::Path, data: &[u8], replace: bool) -> Result<(), RecordError> {
         let directory = self.directory()?;
         let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-        staged.write_all(&record.encode()?)?;
+        staged.write_all(data)?;
         staged.as_file().sync_all()?;
         if replace {
-            staged.persist(&self.path).map_err(|error| error.error)?;
+            staged.persist(path).map_err(|error| error.error)?;
         } else {
             staged
-                .persist_noclobber(&self.path)
+                .persist_noclobber(path)
                 .map_err(|error| error.error)?;
         }
         File::open(directory)?.sync_all()?;
@@ -190,11 +190,30 @@ impl Store for FileStore {
         File::open(&self.path)?
             .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
-        Record::decode(&bytes)
+        let record = Record::decode(&bytes)?;
+        let mut receipt = Vec::new();
+        File::open(self.receipt())?
+            .take(33)
+            .read_to_end(&mut receipt)?;
+        if receipt != Sha256::digest(&bytes)[..] {
+            return Err(RecordError::ReceiptMismatch);
+        }
+        Ok(record)
     }
 
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
-        File::open(&self.path)?;
-        self.write(record, true)
+        let previous = self.load()?;
+        if record.target != previous.target
+            || record.supervisor_token != previous.supervisor_token
+            || record.placement.epoch < previous.placement.epoch
+            || record.placement.incarnation < previous.placement.incarnation
+            || record.placement.generation < previous.placement.generation
+            || record.process_counter < previous.process_counter
+        {
+            return Err(RecordError::ReceiptMismatch);
+        }
+        let bytes = record.encode()?;
+        self.write(&self.receipt(), &Sha256::digest(&bytes), true)?;
+        self.write(&self.path, &bytes, true)
     }
 }
