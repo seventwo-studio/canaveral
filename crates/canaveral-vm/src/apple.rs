@@ -1,0 +1,580 @@
+//! Apple VM lifecycle adapter. Native process plumbing is available on macOS.
+//! The lifecycle and wire layer can be exercised with a portable backend.
+
+use crate::{
+    apple_protocol::{Frame, Reply, Request, VERSION},
+    Boot, ContinuousInstant, Driver, DriverError, ErrorCode, InstanceHandle, Observation, Prepared,
+    Probe, Result, RunRef, StopOutcome, VmSpec, VmState,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
+use uuid::Uuid;
+
+const RPC_BOUND: Duration = Duration::from_secs(2);
+const STOP_BOUND: Duration = Duration::from_secs(3);
+
+pub trait Channel: Send {
+    fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>>;
+    /// True only when the owned helper has exited and has been reaped.
+    fn reaped(&mut self) -> io::Result<bool>;
+    /// Terminate and reap exactly the owned helper within the supplied budget.
+    fn terminate(&mut self, limit: Duration) -> io::Result<bool>;
+}
+
+pub enum Recovery {
+    Connected(Box<dyn Channel>),
+    Reaped,
+    Unknown,
+}
+
+pub trait Backend: Send + Sync + 'static {
+    fn probe(&self) -> Result<Probe>;
+    fn now(&self) -> Result<ContinuousInstant>;
+    fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
+    fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery>;
+    fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    instance: InstanceHandle,
+    spec: VmSpec,
+}
+
+impl Record {
+    fn prepared(&self, directory: &Path) -> Prepared {
+        Prepared {
+            instance: self.instance.clone(),
+            serial_log: self.spec.serial_log.then(|| directory.join("serial.log")),
+            agent_socket: self
+                .spec
+                .agent_channel
+                .then(|| directory.join("agent.sock")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Run {
+    reference: RunRef,
+    supervised: bool,
+    state: VmState,
+}
+
+struct Session {
+    channel: Box<dyn Channel>,
+    sequence: u64,
+}
+
+impl Session {
+    fn open(channel: Box<dyn Channel>) -> Result<Self> {
+        let mut session = Self {
+            channel,
+            sequence: Uuid::new_v4().as_u64_pair().0 >> 1,
+        };
+        match session.call(Request::Hello {
+            versions: vec![VERSION],
+        })? {
+            Reply::Hello { version: VERSION } => Ok(session),
+            _ => Err(unknown()),
+        }
+    }
+
+    fn call(&mut self, message: Request) -> Result<Reply> {
+        self.call_with_bound(message, RPC_BOUND)
+    }
+
+    fn call_with_bound(&mut self, message: Request, bound: Duration) -> Result<Reply> {
+        self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
+        let frame = self
+            .channel
+            .exchange(
+                Frame {
+                    id: self.sequence,
+                    message,
+                },
+                bound,
+            )
+            .map_err(|_| unknown())?;
+        if frame.id != self.sequence {
+            return Err(unknown());
+        }
+        match frame.message {
+            Reply::Error(error) => Err(error),
+            Reply::Unknown => Err(unknown()),
+            reply => Ok(reply),
+        }
+    }
+}
+
+pub struct AppleDriver<B> {
+    root: PathBuf,
+    installation: Uuid,
+    backend: Arc<B>,
+    sessions: Arc<Mutex<HashMap<Uuid, Session>>>,
+}
+
+impl<B> Clone for AppleDriver<B> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            installation: self.installation,
+            backend: self.backend.clone(),
+            sessions: self.sessions.clone(),
+        }
+    }
+}
+
+fn unknown() -> DriverError {
+    DriverError::OutcomeUnknown(ErrorCode::CannotObserveHypervisorState)
+}
+
+fn load<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match File::open(path) {
+        Ok(file) => serde_json::from_reader(file)
+            .map(Some)
+            .map_err(|_| unknown()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(unknown()),
+    }
+}
+
+fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let dir = path.parent().ok_or_else(unknown)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(|_| unknown())?;
+    serde_json::to_writer(&mut temporary, value).map_err(|_| unknown())?;
+    temporary.as_file().sync_all().map_err(|_| unknown())?;
+    temporary.persist(path).map_err(|_| unknown())?;
+    sync_directory(dir)
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| unknown())?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+impl<B: Backend> AppleDriver<B> {
+    pub fn new(root: PathBuf, installation: Uuid, backend: B) -> Result<Self> {
+        if !root.is_absolute() || !root.is_dir() {
+            return Err(DriverError::Refused(ErrorCode::InvalidHostPath));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let info = fs::symlink_metadata(&root).map_err(|_| unknown())?;
+            if !info.is_dir() || info.permissions().mode() & 0o077 != 0 {
+                return Err(DriverError::Refused(
+                    ErrorCode::StateDirectoryMustBeOwnerOnly,
+                ));
+            }
+        }
+        Ok(Self {
+            root,
+            installation,
+            backend: Arc::new(backend),
+            sessions: Arc::default(),
+        })
+    }
+
+    fn try_lock(&self) -> Result<File> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(".driver.lock"))
+            .map_err(|_| unknown())?;
+        lock.try_lock()
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable))?;
+        Ok(lock)
+    }
+
+    fn directory(&self, id: Uuid) -> PathBuf {
+        self.root.join(id.to_string())
+    }
+
+    fn owned(&self, instance: &InstanceHandle) -> Result<(PathBuf, Record)> {
+        let directory = self.directory(instance.id);
+        let record = load::<Record>(&directory.join("owner.json"))?
+            .filter(|record| {
+                record.instance == *instance && instance.installation == self.installation
+            })
+            .ok_or(DriverError::Refused(ErrorCode::InstanceNotOwned))?;
+        Ok((directory, record))
+    }
+
+    fn matching(&self, reference: &RunRef) -> Result<(PathBuf, Run)> {
+        let (directory, _) = self.owned(&reference.instance)?;
+        let run = load::<Run>(&directory.join("run.json"))?
+            .filter(|run| run.reference == *reference)
+            .ok_or(DriverError::Refused(ErrorCode::StaleRun))?;
+        Ok((directory, run))
+    }
+
+    fn session<'a>(
+        &self,
+        sessions: &'a mut HashMap<Uuid, Session>,
+        directory: &Path,
+        run: &Run,
+    ) -> Result<Option<&'a mut Session>> {
+        use std::collections::hash_map::Entry;
+        let entry = match sessions.entry(run.reference.generation) {
+            Entry::Occupied(entry) => return Ok(Some(entry.into_mut())),
+            Entry::Vacant(entry) => entry,
+        };
+        match self.backend.recover(&run.reference, directory)? {
+            Recovery::Connected(channel) => Ok(Some(entry.insert(Session::open(channel)?))),
+            Recovery::Reaped => Ok(None),
+            Recovery::Unknown => Err(unknown()),
+        }
+    }
+
+    fn observe_run(
+        &self,
+        sessions: &mut HashMap<Uuid, Session>,
+        directory: &Path,
+        run: &Run,
+    ) -> Result<VmState> {
+        if self.backend.stopped_proof(&run.reference, directory)? {
+            return Ok(VmState::Stopped);
+        }
+        if matches!(run.state, VmState::Stopped | VmState::ExitedUnverified) {
+            return Ok(run.state);
+        }
+        let Some(session) = self.session(sessions, directory, run)? else {
+            return Ok(VmState::ExitedUnverified);
+        };
+        if session.channel.reaped().map_err(|_| unknown())? {
+            return Ok(VmState::ExitedUnverified);
+        }
+        match session.call(Request::Observe {
+            run: run.reference.clone(),
+        })? {
+            Reply::Observed(state)
+                if state.generation == Some(run.reference.generation)
+                    && state.state != VmState::Unknown =>
+            {
+                Ok(state.state)
+            }
+            _ => Err(unknown()),
+        }
+    }
+
+    fn start_inner(&self, instance: &InstanceHandle, supervised: bool) -> Result<RunRef> {
+        let _lock = self.try_lock()?;
+        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
+        let (directory, owner) = self.owned(instance)?;
+        if let Some(run) = load::<Run>(&directory.join("run.json"))? {
+            match self.observe_run(&mut sessions, &directory, &run)? {
+                VmState::Stopped => (),
+                VmState::ExitedUnverified => {
+                    return Err(DriverError::Refused(
+                        ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
+                    ))
+                }
+                VmState::Running | VmState::Paused if run.supervised != supervised => {
+                    return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                }
+                VmState::Paused if !supervised => {
+                    let session = self
+                        .session(&mut sessions, &directory, &run)?
+                        .ok_or_else(unknown)?;
+                    if session.call(Request::Start {
+                        run: run.reference.clone(),
+                    })? != Reply::Ack
+                    {
+                        return Err(unknown());
+                    }
+                    return Ok(run.reference);
+                }
+                VmState::Running | VmState::Paused => return Ok(run.reference),
+                _ => return Err(unknown()),
+            }
+        }
+        let reference = RunRef {
+            instance: instance.clone(),
+            generation: Uuid::new_v4(),
+        };
+        let mut run = Run {
+            reference: reference.clone(),
+            supervised,
+            state: VmState::LaunchUnknown,
+        };
+        save(&directory.join("run.json"), &run)?;
+        let channel = match self.backend.launch(&reference, &directory) {
+            Err(error @ DriverError::Failed(_)) => {
+                run.state = VmState::Stopped;
+                save(&directory.join("run.json"), &run)?;
+                return Err(error);
+            }
+            result => result?,
+        };
+        let mut session = Session::open(channel)?;
+        let configured = session.call_with_bound(
+            Request::Configure {
+                run: reference.clone(),
+                spec: owner.spec,
+                supervised,
+            },
+            Duration::from_secs(120),
+        );
+        let result = configured.and_then(|reply| {
+            if reply != Reply::Ack {
+                return Err(unknown());
+            }
+            if !supervised
+                && session.call(Request::Start {
+                    run: reference.clone(),
+                })? != Reply::Ack
+            {
+                return Err(unknown());
+            }
+            Ok(reference.clone())
+        });
+        sessions.insert(reference.generation, session);
+        result
+    }
+
+    fn stop_inner(&self, reference: &RunRef) -> Result<StopOutcome> {
+        let _lock = self.try_lock()?;
+        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
+        let (directory, mut run) = self.matching(reference)?;
+        if run.state == VmState::Stopped || self.backend.stopped_proof(reference, &directory)? {
+            return Ok(StopOutcome::Stopped);
+        }
+        if run.state == VmState::ExitedUnverified {
+            return Ok(StopOutcome::ExitedUnverified);
+        }
+        let result = if let Some(session) = self.session(&mut sessions, &directory, &run)? {
+            if session.channel.reaped().map_err(|_| unknown())? {
+                StopOutcome::ExitedUnverified
+            } else {
+                match session.call(Request::Stop {
+                    run: reference.clone(),
+                }) {
+                    Ok(Reply::Stopped {
+                        generation,
+                        outcome: StopOutcome::Stopped,
+                    }) if generation == reference.generation => StopOutcome::Stopped,
+                    _ if session
+                        .channel
+                        .terminate(STOP_BOUND - RPC_BOUND)
+                        .map_err(|_| unknown())? =>
+                    {
+                        StopOutcome::ExitedUnverified
+                    }
+                    _ => {
+                        return Err(DriverError::OutcomeUnknown(
+                            ErrorCode::CannotVerifyWorkloadStop,
+                        ))
+                    }
+                }
+            }
+        } else {
+            StopOutcome::ExitedUnverified
+        };
+        run.state = if result == StopOutcome::Stopped {
+            VmState::Stopped
+        } else {
+            VmState::ExitedUnverified
+        };
+        save(&directory.join("run.json"), &run)?;
+        sessions.remove(&reference.generation);
+        Ok(result)
+    }
+    fn mutate(&self, reference: &RunRef, command: Request) -> Result<()> {
+        let _lock = self.try_lock()?;
+        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
+        let (directory, run) = self.matching(reference)?;
+        let session = self
+            .session(&mut sessions, &directory, &run)?
+            .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
+        match session.call(command)? {
+            Reply::Ack => Ok(()),
+            _ => Err(unknown()),
+        }
+    }
+}
+
+impl<B: Backend> Driver for AppleDriver<B> {
+    fn probe(&self) -> Result<Probe> {
+        self.backend.probe()
+    }
+    fn list(&self) -> Result<Vec<Prepared>> {
+        let _lock = self.try_lock()?;
+        let mut owned = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(|_| unknown())? {
+            let path = entry.map_err(|_| unknown())?.path();
+            if !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.parse::<Uuid>().is_ok())
+            {
+                continue;
+            }
+            if let Some(record) = load::<Record>(&path.join("owner.json"))? {
+                if record.instance.installation == self.installation {
+                    owned.push(record.prepared(&path));
+                }
+            }
+        }
+        owned.sort_by_key(|item| item.instance.id);
+        Ok(owned)
+    }
+    fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
+        let _guard = self.sessions.lock().map_err(|_| unknown())?;
+        let directory = self.directory(id);
+        if let Some(record) = load::<Record>(&directory.join("owner.json"))? {
+            if record.instance.installation == self.installation && record.spec == *spec {
+                return Ok(record.prepared(&directory));
+            }
+            return Err(DriverError::Refused(
+                ErrorCode::InstanceOwnershipOrSpecDiffers,
+            ));
+        }
+        if spec.boot == Boot::MacOs {
+            return Err(DriverError::Refused(ErrorCode::UnsupportedBoot));
+        }
+        let probe = self.probe()?;
+        if !probe.architectures.contains(&spec.architecture)
+            || spec.vcpus == 0
+            || spec.vcpus > probe.limits.vcpus
+            || spec.memory_mib == 0
+            || spec.memory_mib > probe.limits.memory_mib
+        {
+            return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".stage-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let stage = builder.tempdir_in(&self.root).map_err(|_| unknown())?;
+        let record = Record {
+            instance: InstanceHandle::issue(self.installation, id),
+            spec: spec.clone(),
+        };
+        save(&stage.path().join("owner.json"), &record)?;
+        // A competing preparer cannot replace an already populated directory.
+        fs::rename(stage.path(), &directory).map_err(|_| unknown())?;
+        sync_directory(&self.root)?;
+        Ok(record.prepared(&directory))
+    }
+    fn start(&self, instance: &InstanceHandle) -> Result<RunRef> {
+        self.start_inner(instance, false)
+    }
+    fn start_paused(&self, instance: &InstanceHandle) -> Result<RunRef> {
+        self.start_inner(instance, true)
+    }
+    fn continuous_now(&self) -> Result<ContinuousInstant> {
+        self.backend.now()
+    }
+    fn arm_deadline(&self, run: &RunRef, instant: ContinuousInstant, epoch: u64) -> Result<()> {
+        self.mutate(
+            run,
+            Request::Arm {
+                run: run.clone(),
+                instant,
+                epoch,
+            },
+        )
+    }
+    fn pause(&self, run: &RunRef) -> Result<()> {
+        self.mutate(run, Request::Pause { run: run.clone() })
+    }
+    fn resume(&self, run: &RunRef) -> Result<()> {
+        self.mutate(run, Request::Resume { run: run.clone() })
+    }
+    fn force_stop(&self, reference: &RunRef) -> Result<StopOutcome> {
+        let start = std::time::Instant::now();
+        let driver = self.clone();
+        let reference = reference.clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(driver.stop_inner(&reference));
+            })
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))?;
+        receive
+            .recv_timeout(STOP_BOUND.saturating_sub(start.elapsed()))
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))?
+    }
+
+    fn observe(&self, instance: &InstanceHandle) -> Result<Observation> {
+        let _lock = self.try_lock()?;
+        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
+        let (directory, _) = match self.owned(instance) {
+            Ok(owned) => owned,
+            Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
+                return Ok(Observation::new(VmState::NotOwned, None))
+            }
+            Err(error) => return Err(error),
+        };
+        match load::<Run>(&directory.join("run.json"))? {
+            Some(run) => Ok(Observation::new(
+                self.observe_run(&mut sessions, &directory, &run)?,
+                Some(run.reference.generation),
+            )),
+            None => Ok(Observation::new(VmState::Stopped, None)),
+        }
+    }
+    fn acknowledge_exit(&self, reference: &RunRef) -> Result<()> {
+        let _lock = self.try_lock()?;
+        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
+        let (directory, mut run) = self.matching(reference)?;
+        match self.observe_run(&mut sessions, &directory, &run)? {
+            VmState::Stopped => Ok(()),
+            VmState::ExitedUnverified => {
+                run.state = VmState::Stopped;
+                save(&directory.join("run.json"), &run)
+            }
+            _ => Err(DriverError::Refused(ErrorCode::ExitNotAcknowledgeable)),
+        }
+    }
+    fn destroy(&self, instance: &InstanceHandle) -> Result<()> {
+        let _lock = self.try_lock()?;
+        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
+        let (directory, _) = self.owned(instance)?;
+        if let Some(run) = load::<Run>(&directory.join("run.json"))? {
+            if !matches!(
+                self.observe_run(&mut sessions, &directory, &run)?,
+                VmState::Stopped | VmState::ExitedUnverified
+            ) {
+                return Err(DriverError::Refused(
+                    ErrorCode::InstanceStillHasALiveProcess,
+                ));
+            }
+            sessions.remove(&run.reference.generation);
+        }
+        let scratch = tempfile::tempdir_in(&self.root).map_err(|_| unknown())?;
+        fs::rename(directory, scratch.path().join("instance")).map_err(|_| unknown())?;
+        sync_directory(&self.root)?;
+        scratch
+            .close()
+            .map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))
+    }
+    fn stop_bound(&self) -> Duration {
+        STOP_BOUND
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod native;
+#[cfg(target_os = "macos")]
+pub use native::NativeBackend;

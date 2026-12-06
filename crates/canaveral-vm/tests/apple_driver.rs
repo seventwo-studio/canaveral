@@ -1,0 +1,362 @@
+#![cfg(feature = "testing")]
+
+use canaveral_vm::{
+    apple::{AppleDriver, Backend, Channel, Recovery},
+    apple_protocol::{self, Frame, Reply, Request},
+    testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut, StopCut},
+    Architecture, Boot, BootDisk, ContinuousInstant, Driver, DriverError, ErrorCode,
+    InstanceHandle, Limits, Network, Observation, Probe, Result, RunRef, StopOutcome, VmSpec,
+    VmState,
+};
+use std::{
+    collections::HashMap,
+    fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Hang,
+    IgnoreStop,
+    StaleGeneration,
+    Garble,
+}
+
+struct Guest {
+    run: RunRef,
+    state: VmState,
+    exited: bool,
+    launch_cut: Option<LaunchCut>,
+    stop_cut: Option<StopCut>,
+    fault: Option<Fault>,
+    supervised: bool,
+    started: bool,
+    epoch: Option<u64>,
+}
+
+#[derive(Clone)]
+struct FakeChannel(Arc<Mutex<Guest>>);
+
+impl Channel for FakeChannel {
+    fn exchange(&mut self, frame: Frame<Request>, _: Duration) -> io::Result<Frame<Reply>> {
+        let mut bytes = Vec::new();
+        apple_protocol::write(&mut bytes, &frame)?;
+        let frame = apple_protocol::read::<_, Request>(&bytes[..])?;
+        let guest = &mut *self.0.lock().unwrap();
+        let reply = match frame.message {
+            Request::Hello { versions } if versions.contains(&1) => Reply::Hello { version: 1 },
+            Request::Configure {
+                run, supervised, ..
+            } if run == guest.run => {
+                guest.supervised = supervised;
+                guest.state = VmState::Paused;
+                Reply::Ack
+            }
+            Request::Start { run } if run == guest.run && guest.started => Reply::Ack,
+            Request::Start { run } | Request::Resume { run } if run == guest.run => {
+                if guest.supervised && guest.epoch.is_none() {
+                    Reply::Error(DriverError::Refused(ErrorCode::DeadlineRequired))
+                } else {
+                    guest.state = VmState::Running;
+                    guest.started = true;
+                    if guest.launch_cut.take() == Some(LaunchCut::AfterExecutionBeforeAck) {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    Reply::Ack
+                }
+            }
+            Request::Pause { run } if run == guest.run => {
+                guest.state = VmState::Paused;
+                Reply::Ack
+            }
+            Request::Arm { run, epoch, .. } if run == guest.run => {
+                if guest.epoch.is_some_and(|highest| epoch < highest) {
+                    Reply::Error(DriverError::Refused(ErrorCode::DeadlineEpochStale))
+                } else {
+                    guest.epoch = Some(epoch);
+                    Reply::Ack
+                }
+            }
+            Request::Stop { run } if run == guest.run => {
+                if guest.fault == Some(Fault::IgnoreStop) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                guest.exited = true;
+                guest.state = VmState::Stopped;
+                let outcome = match guest.stop_cut {
+                    None => StopOutcome::Stopped,
+                    Some(StopCut::LoseHaltProof) => StopOutcome::ExitedUnverified,
+                    Some(StopCut::ObscureExit) => StopOutcome::Unknown,
+                };
+                Reply::Stopped {
+                    generation: run.generation,
+                    outcome,
+                }
+            }
+            Request::Observe { run } if run == guest.run => {
+                if matches!(guest.fault, Some(Fault::Hang))
+                    || guest.stop_cut == Some(StopCut::ObscureExit)
+                {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if guest.fault == Some(Fault::Garble) {
+                    return apple_protocol::read(&b"bad!"[..]);
+                }
+                let generation = if guest.fault == Some(Fault::StaleGeneration) {
+                    Uuid::nil()
+                } else {
+                    run.generation
+                };
+                Reply::Observed(Observation::new(guest.state, Some(generation)))
+            }
+            _ => Reply::Error(DriverError::Refused(ErrorCode::StaleRun)),
+        };
+        let mut bytes = Vec::new();
+        apple_protocol::write(
+            &mut bytes,
+            &Frame {
+                id: frame.id,
+                message: reply,
+            },
+        )?;
+        apple_protocol::read(&bytes[..])
+    }
+
+    fn reaped(&mut self) -> io::Result<bool> {
+        let guest = self.0.lock().unwrap();
+        Ok(guest.exited && guest.stop_cut != Some(StopCut::ObscureExit))
+    }
+
+    fn terminate(&mut self, _: Duration) -> io::Result<bool> {
+        let mut guest = self.0.lock().unwrap();
+        if guest.stop_cut == Some(StopCut::ObscureExit) {
+            return Ok(false);
+        }
+        guest.exited = true;
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeBackend {
+    live: Arc<Mutex<HashMap<Uuid, FakeChannel>>>,
+    cut: Arc<Mutex<Option<LaunchCut>>>,
+}
+
+impl Backend for FakeBackend {
+    fn probe(&self) -> Result<Probe> {
+        Ok(Probe {
+            architectures: vec![Architecture::Aarch64],
+            accelerator_present: true,
+            limits: Limits {
+                vcpus: 8,
+                memory_mib: 2048,
+            },
+            supervised_deadlines: true,
+            driver_version: "fixture".into(),
+        })
+    }
+
+    fn now(&self) -> Result<ContinuousInstant> {
+        Ok(ContinuousInstant::from_elapsed(Duration::from_secs(5)))
+    }
+
+    fn launch(&self, run: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
+        let cut = self.cut.lock().unwrap().take();
+        let guest = Guest {
+            run: run.clone(),
+            state: VmState::LaunchUnknown,
+            exited: cut == Some(LaunchCut::AfterIdentityBeforeExec),
+            launch_cut: cut,
+            stop_cut: None,
+            fault: None,
+            supervised: false,
+            started: false,
+            epoch: None,
+        };
+        let channel = FakeChannel(Arc::new(Mutex::new(guest)));
+        self.live
+            .lock()
+            .unwrap()
+            .insert(run.generation, channel.clone());
+        match cut {
+            Some(
+                LaunchCut::AfterIntent
+                | LaunchCut::AfterSpawnBeforeProcessRecord
+                | LaunchCut::AfterIdentityBeforeExec,
+            ) => Err(DriverError::OutcomeUnknown(ErrorCode::InterruptedLaunch)),
+            _ => Ok(Box::new(channel)),
+        }
+    }
+
+    fn recover(&self, run: &RunRef, _: &Path) -> Result<Recovery> {
+        let live = self.live.lock().unwrap();
+        Ok(match live.get(&run.generation).cloned() {
+            Some(channel) => Recovery::Connected(Box::new(channel)),
+            None => Recovery::Unknown,
+        })
+    }
+}
+
+struct TestFixture {
+    root: tempfile::TempDir,
+    installation: Uuid,
+    backend: FakeBackend,
+}
+
+impl TestFixture {
+    fn new() -> Self {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("apple-fixture-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        Self {
+            root: builder.tempdir().unwrap(),
+            installation: Uuid::new_v4(),
+            backend: FakeBackend::default(),
+        }
+    }
+
+    fn channel(&self, run: &RunRef) -> FakeChannel {
+        self.backend.live.lock().unwrap()[&run.generation].clone()
+    }
+}
+
+impl Fixture for TestFixture {
+    type Driver = AppleDriver<FakeBackend>;
+    fn reopen(&self) -> Self::Driver {
+        AppleDriver::new(
+            self.root.path().to_owned(),
+            self.installation,
+            self.backend.clone(),
+        )
+        .unwrap()
+    }
+    fn foreign(&self) -> Self::Driver {
+        AppleDriver::new(
+            self.root.path().to_owned(),
+            Uuid::new_v4(),
+            self.backend.clone(),
+        )
+        .unwrap()
+    }
+    fn spec(&self, _: Uuid) -> VmSpec {
+        VmSpec {
+            architecture: Architecture::Aarch64,
+            vcpus: 1,
+            memory_mib: 128,
+            disk: BootDisk {
+                base: self.root.path().join("base.raw"),
+                sha256: [0; 32],
+            },
+            boot: Boot::Efi,
+            network: Network::None,
+            serial_log: true,
+            agent_channel: true,
+        }
+    }
+    fn interrupt_launch(&self, cut: LaunchCut) {
+        *self.backend.cut.lock().unwrap() = Some(cut);
+    }
+
+    fn interrupt_recovery(&self, instance: &InstanceHandle, cut: RecoveryCut) {
+        let run_file = self
+            .root
+            .path()
+            .join(instance.id.to_string())
+            .join("run.json");
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(run_file).unwrap()).unwrap();
+        let run: RunRef = serde_json::from_value(value["reference"].clone()).unwrap();
+        let channel = self.channel(&run);
+        let mut guest = channel.0.lock().unwrap();
+        match cut {
+            RecoveryCut::GuestExit => guest.exited = true,
+            _ => guest.state = VmState::Stopped,
+        }
+    }
+
+    fn set_stop_cut(&self, run: &RunRef, cut: Option<StopCut>) {
+        self.channel(run).0.lock().unwrap().stop_cut = cut;
+    }
+    fn process_has_exited(&self, run: &RunRef) -> bool {
+        self.channel(run).0.lock().unwrap().exited
+    }
+}
+
+#[test]
+fn apple_driver_conforms() {
+    driver_conformance(&TestFixture::new());
+}
+
+#[test]
+fn faults_cannot_confirm_a_running_or_stale_guest_stopped() {
+    for fault in [
+        Fault::Hang,
+        Fault::Garble,
+        Fault::StaleGeneration,
+        Fault::IgnoreStop,
+    ] {
+        let fixture = TestFixture::new();
+        let id = Uuid::new_v4();
+        let driver = fixture.reopen();
+        let prepared = driver.prepare(id, &fixture.spec(id)).unwrap();
+        let run = driver.start(&prepared.instance).unwrap();
+        fixture.channel(&run).0.lock().unwrap().fault = Some(fault);
+        if fault == Fault::IgnoreStop {
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::ExitedUnverified));
+            assert!(fixture.process_has_exited(&run));
+        } else {
+            assert!(matches!(
+                fixture.reopen().observe(&prepared.instance),
+                Err(DriverError::OutcomeUnknown(_))
+            ));
+            assert!(!fixture.process_has_exited(&run));
+        }
+    }
+}
+
+#[test]
+fn parent_loss_recovery_follows_the_helpers_proof() {
+    for survived in [false, true] {
+        let fixture = TestFixture::new();
+        let id = Uuid::new_v4();
+        let parent = fixture.reopen();
+        let prepared = parent.prepare(id, &fixture.spec(id)).unwrap();
+        let run = parent.start(&prepared.instance).unwrap();
+        let channel = fixture.channel(&run);
+        {
+            let mut guest = channel.0.lock().unwrap();
+            guest.exited = !survived;
+            guest.state = if survived {
+                VmState::Paused
+            } else {
+                VmState::Stopped
+            };
+        }
+        drop(parent);
+        let successor = fixture.reopen();
+        let expected = if survived {
+            VmState::Paused
+        } else {
+            VmState::ExitedUnverified
+        };
+        assert_eq!(
+            successor.observe(&prepared.instance).unwrap().state,
+            expected
+        );
+        if survived {
+            successor.resume(&run).unwrap();
+            assert_eq!(
+                successor.observe(&prepared.instance).unwrap().state,
+                VmState::Running
+            );
+        }
+    }
+}

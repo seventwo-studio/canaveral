@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
+#[cfg(any(target_os = "macos", feature = "testing"))]
+pub mod apple;
+pub mod apple_protocol;
 #[cfg(target_os = "linux")]
 pub mod qemu;
 #[cfg(any(test, feature = "testing"))]

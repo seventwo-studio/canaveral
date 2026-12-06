@@ -97,3 +97,47 @@ cargo build --locked -p canaveral-vm --example qemu-helper
 CNV_QEMU_HELPER="$PWD/target/debug/examples/qemu-helper" \
   cargo test --locked -p canaveral-vm --test native real_qemu_kvm_boot -- --ignored
 ```
+
+## Apple helper protocol
+
+The initial control channel uses inherited stdin and stdout. Each direction
+sends a four-byte unsigned big-endian JSON byte count followed by exactly
+that many UTF-8 bytes. The cap is 1 MiB. A frame is `{id, message}`, and
+messages use `{kind, body}` with the body omitted for unit variants. Responses
+echo the request ID. Exchange `hello {versions}` and `hello {version}` to
+negotiate version 1. Unknown messages, malformed frames, wrong generations,
+and unsupported versions cannot establish stop. See the protocol fixture
+for wire examples.
+
+| Request | Body | Reply |
+| --- | --- | --- |
+| `hello` | `versions` | `hello` with `version` |
+| `attach` | `run`, `ticket`, `parent_pid` | `ack` |
+| `configure` | `run`, `spec`, `supervised` | `ack` |
+| `arm` | `run`, `instant`, `epoch` | `ack` |
+| `start`, `pause`, `resume` | `run` | `ack` |
+| `observe` | `run` | `observed` carrying `Observation` |
+| `stop` | `run` | `stopped` with generation and `StopOutcome` |
+
+Any request can receive `error` carrying `DriverError`. The control channel
+has no listening socket. An optional parent-loss grace of up to five seconds
+allows a successor to attach over two 0600 named pipes in the 0700 instance
+directory. The helper pauses before accepting the generation-bound ticket.
+It watches the successor for exit and does not resume automatically. The
+existing deadline remains effective throughout. Grace defaults to zero.
+The service UID and root are trusted. Another process with the service UID
+can read the ticket and tamper with the private state. Use a dedicated
+service identity for isolation from unrelated local processes.
+
+The helper uses a continuous clock and IOKit sleep notifications. It waits
+for pause or stop proof before acknowledging sleep and leaves a guest
+paused after wake. A deadline expiring asleep is enforced on wake. The
+native trial must establish platform behavior and latency before this
+adapter is used for failover.
+
+The helper hashes an APFS clone of the base descriptor, or hashes the bytes
+it copies from that descriptor when cloning is unavailable. It never uses the
+original base pathname as the framework's disk. The framework's regular-file
+attachment accepts a URL. The helper holds the writable image descriptor and
+checks the named image's inode at attachment and before first start. The
+private directory and trusted UID protect that pathname between checks.

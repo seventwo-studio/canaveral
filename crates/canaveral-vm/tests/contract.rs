@@ -44,3 +44,39 @@ fn future_wire_values_stay_unknown() {
         StopOutcome::Unknown
     );
 }
+
+#[test]
+fn apple_protocol_v1_frames() {
+    use canaveral_vm::apple_protocol::{self, Frame, Message, Reply, Request, MAX_FRAME};
+    let cases: Value = serde_json::from_str(include_str!("apple-protocol-v1.json")).unwrap();
+    fn verify<T: Message + Serialize>(cases: &Value) {
+        for case in cases.as_array().unwrap() {
+            let frame: Frame<T> = serde_json::from_value(case.clone()).unwrap();
+            let mut wire = Vec::new();
+            apple_protocol::write(&mut wire, &frame).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize,
+                wire.len() - 4
+            );
+            let restored = apple_protocol::read::<_, T>(&wire[..]).unwrap();
+            assert_eq!(serde_json::to_value(restored).unwrap(), *case);
+        }
+    }
+    verify::<Request>(&cases["requests"]);
+    verify::<Reply>(&cases["replies"]);
+    let unknown = json!({"id":22,"message":{"kind":"future","body":{"proof":"stopped"}}});
+    assert_eq!(
+        serde_json::from_value::<Frame<Request>>(unknown.clone())
+            .unwrap()
+            .message,
+        Request::Unknown
+    );
+    assert_eq!(
+        serde_json::from_value::<Frame<Reply>>(unknown)
+            .unwrap()
+            .message,
+        Reply::Unknown
+    );
+    let oversize = ((MAX_FRAME + 1) as u32).to_be_bytes();
+    assert!(apple_protocol::read::<_, Request>(&oversize[..]).is_err());
+}
