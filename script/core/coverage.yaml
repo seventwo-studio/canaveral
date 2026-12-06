@@ -10,6 +10,9 @@ coverage:
       - feature:lab_apple_guest_readiness
       - feature:lab_apple_relay_modes
       - feature:lab_macos_disk_budget
+      - feature:lab_macos_disk_guard
+      - feature:lab_macos_restore_fetch
+      - feature:lab_macos_restore_clone
     checks:
       - job: core/lab
         tests:
@@ -22,6 +25,9 @@ coverage:
           - "lab::Apple readiness requires root mount followed by guest userspace"
           - "lab::Apple rehearsal validates relay modes before signing"
           - "lab::macOS rehearsal budgets the restore, guest disk and free-space floor"
+          - "lab::macOS disk guard refuses low or unreadable space and records samples"
+          - "lab::macOS restore fetch requires caller-provided signing before host operations"
+          - "lab::macOS restore staging requires Mac and refuses to replace a destination"
   - capabilities:
       - api:getInstallation
       - api:editInstallation

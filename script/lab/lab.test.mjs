@@ -222,9 +222,87 @@ test('Apple readiness requires root mount followed by guest userspace', () => {
 test('macOS rehearsal budgets the restore, guest disk and free-space floor', () => {
   const apple = fileURLToPath(new URL('./apple', import.meta.url));
   const plan = (free, restore) => spawnSync(apple, ['macos-plan', free, restore], { encoding: 'utf8' });
-  assert.equal(plan('104857600', '1').status, 1);
-  assert.equal(plan('104857601', '1').status, 0);
-  assert.equal(plan('104857601', '1025').status, 1);
-  assert.equal(plan('104857602', '1025').status, 0);
-  assert.match(plan('104857600', '3G').stderr, /plan expects free KiB and IPSW bytes/);
+  assert.equal(plan('69206016', '0').status, 0);
+  assert.equal(plan('69206016', '1').status, 1);
+  assert.equal(plan('69206017', '1').status, 0);
+  assert.equal(plan('69206017', '1025').status, 1);
+  assert.equal(plan('69206018', '1025').status, 0);
+  assert.match(plan('69206016', '3G').stderr, /plan expects free KiB and IPSW bytes/);
+});
+
+test('macOS disk guard refuses low or unreadable space and records samples', (t) => {
+  const root = mkdtempSync('/tmp/cnv-disk-test.');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const disk = fileURLToPath(new URL('./apple-disk', import.meta.url));
+  const free = join(root, 'free');
+  const marker = join(root, 'started');
+  const log = join(root, 'disk.log');
+  writeFileSync(join(root, 'df'), '#!/bin/sh\nprintf "header\\nvolume size used %s capacity mount\\n" "$(cat "$FREE")"\n', { mode: 0o755 });
+  const env = { ...process.env, FREE: free, PATH: `${root}:${process.env.PATH}` };
+  const watch = () => spawnSync(disk, [
+    'watch', root, log, process.execPath, '-e', `
+      const { writeFileSync } = require('node:fs');
+      process.on('SIGTERM', () => {
+        writeFileSync(process.argv[1], 'stopped');
+        process.exit(0);
+      });
+      writeFileSync(process.argv[1], 'started');
+      writeFileSync(process.env.FREE, '15728639');
+      setInterval(() => {}, 1000);
+    `, marker,
+  ], { env, encoding: 'utf8', timeout: 29000 });
+  writeFileSync(free, 'invalid');
+  const malformed = spawnSync(disk, ['sample', root], { env, encoding: 'utf8' });
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /Cannot read available disk space/);
+  writeFileSync(free, '15728639');
+  assert.equal(watch().status, 1);
+  assert.equal(existsSync(marker), false);
+  writeFileSync(free, '15728640');
+  const stopped = watch();
+  assert.ifError(stopped.error);
+  assert.equal(stopped.status, 1);
+  assert.equal(readFileSync(marker, 'utf8'), 'stopped');
+  assert.match(readFileSync(log, 'utf8'), /15728640[\s\S]+15728639[\s\S]+below the 15 GiB/);
+});
+
+test('macOS restore fetch requires caller-provided signing before host operations', () => {
+  const apple = fileURLToPath(new URL('./apple', import.meta.url));
+  const env = { ...process.env };
+  delete env.CNV_APPLE_SIGN_IDENTITY;
+  const run = spawnSync(apple, ['macos-fetch', '/absent'], { env, encoding: 'utf8' });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /CNV_APPLE_SIGN_IDENTITY is required/);
+});
+
+test('macOS restore staging requires Mac and refuses to replace a destination', (t) => {
+  if (process.platform !== 'darwin') {
+    const apple = fileURLToPath(new URL('./apple', import.meta.url));
+    const run = spawnSync(apple, ['source', 'ref', 'evidence', 'macos', 'image', 'a'.repeat(64)], {
+      env: { ...process.env, CNV_APPLE_SIGN_IDENTITY: 'fixture' }, encoding: 'utf8',
+    });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /non-root user on an Apple silicon Mac/);
+    return;
+  }
+  const root = mkdtempSync('/tmp/cnv-clone-test.');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const swift = fileURLToPath(new URL('./apple-restore.swift', import.meta.url));
+  const tool = join(root, 'apple-restore');
+  const build = spawnSync('swiftc', ['-parse-as-library', '-module-cache-path', join(root, 'cache'), swift, '-o', tool], { encoding: 'utf8' });
+  assert.equal(build.status, 0, build.stderr);
+  const source = join(root, 'source');
+  const destination = join(root, 'destination');
+  writeFileSync(source, 'source data');
+  const clone = () => spawnSync(tool, ['clone', source, destination], { encoding: 'utf8' });
+  const staged = clone();
+  assert.equal(staged.status, 0, staged.stderr);
+  assert.match(staged.stdout, /same volume and clonefile succeeded/);
+  assert.equal(readFileSync(destination, 'utf8'), 'source data');
+  writeFileSync(destination, 'existing data');
+  const refused = clone();
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /clonefile failed/);
+  assert.equal(readFileSync(destination, 'utf8'), 'existing data');
+  assert.equal(readFileSync(source, 'utf8'), 'source data');
 });

@@ -134,40 +134,52 @@ acceptance require other trials.
 
 ### macOS restore guests
 
-Get the IPSW URL from Apple’s `VZMacOSRestoreImage.latestSupported` for the
-host. Before downloading, check the HTTPS content length against the disk
-budget. Use a private, read-only local copy and record its SHA-256. The
-driver and rehearsal consume that pinned local copy.
+Fetch the IPSW to an empty private evidence directory. The fetch command
+uses the host framework’s `VZMacOSRestoreImage.latestSupported` HTTPS URL
+on Apple’s servers. It checks the advertised byte count against the disk
+budget before downloading. It then verifies the downloaded size and reads
+the image with the framework to check its build, version and hardware
+requirements. It records the SHA-256 and retains a read-only IPSW. Use
+a separate empty evidence directory for the install rehearsal.
 
 ```sh
 script/lab/apple macos-plan FREE_KIB IPSW_BYTES
-script/lab/apple /path/to/worktree REF /path/to/private-evidence macos RESTORE_IPSW SHA256
+script/lab/apple macos-fetch /path/to/private-fetch-evidence
+script/lab/apple /path/to/worktree REF /path/to/private-run-evidence macos RESTORE_IPSW SHA256
 ```
 
-The plan reserves a 64 GiB guest disk, 1 GiB for working files, the IPSW and
-a 35 GiB free-space floor. The launch check also reserves enough free space
-for one IPSW copy if the helper cannot clone the existing image. The
-command requires at least 60% free memory before admission and runs without
-Lima guests. Each guest gets 8 GiB. Keep builds, runtime and retained disk
-on the same filesystem.
+The download plan reserves a 40 GiB sparse guest disk at its full size,
+1 GiB for working files, the IPSW and a 25 GiB free-space floor. The
+launch plan accounts for the IPSW already on disk. Keep the IPSW, builds,
+runtime and retained disk on the same APFS volume. The harness requires
+a successful same-volume `clonefile` for the staging copy. Use a driver
+whose signed helper reports `clone-only` from `--restore-staging-policy`
+and requires a successful clone in its own restore staging paths.
+Clone refusal stops the rehearsal. Each guest is capped at 8 GiB, with
+60% free memory required before admission. Run one Mac-native rehearsal
+at a time with the Lima guests stopped.
 
-The command installs, waits for `Paused` and resumes the guest. The
-install wait is bounded to 90 minutes and invokes driver stop on failure.
-It then kills the launcher before expiry, checks the generation-matched
-stop proof and restarts the same instance with a fresh generation, disk,
-auxiliary storage and machine identifier checked for continuity. Admission
-uses the installed instance and a second configured guest in a separate
-root. The third request must return the typed limit refusal. This ref binds
-installed platform material to its owning instance, so the second slot uses
-an uninstalled configuration. With proved stops, the command retains one
-installed disk at `macos/installed.raw` in the evidence directory and
-leaves the caller’s IPSW in place. The retained disk is an artifact.
-This driver ref has no import path for starting it as another instance.
+The download and installer record free disk space about every 20 seconds.
+Below 15 GiB, the fetch stops the transfer and removes the partial file.
+During installation the harness stops the guest through the driver and
+keeps the evidence. It also stops the guest if the install exceeds 90
+minutes. If the framework refuses the 40 GiB disk, report the requested
+minimum if available and leave the disk size unchanged.
 
-The headless driver reports hypervisor lifecycle state. Setup Assistant or
-login needs a guest-side readiness signal or a passive display endpoint.
-Guest vsock needs an unattended listener on port 1024, which a fresh macOS
-install lacks. This mode exercises the lifecycle without vsock.
+The install milestone is the framework installer’s completion reported
+by the driver. The harness then starts the guest, observes `Running` for
+60 seconds, pauses it and resumes it. It kills the launcher before expiry,
+checks the generation-matched stop proof, and restarts the same instance
+with a fresh generation while checking continuity of the disk, auxiliary
+storage and machine identifier. Admission uses that instance and a second,
+configured but uninstalled guest in a separate root. The third request
+must return the typed limit refusal. With proved stops, the harness retains
+one installed disk at `macos/installed.raw` in the evidence directory.
+The retained disk is an artifact of that instance.
+
+This rehearsal exercises framework lifecycle observations on one Mac.
+Guest-side readiness, vsock listener provisioning and unattended
+first-boot setup are out of scope.
 
 ## Rehearsal map
 
@@ -203,7 +215,7 @@ the exact workload and timing requirements.
 | 1.11 Default timing home-network soak | No | Integrated phase 1 branches | Two guests can soak traffic and leases over user-mode networking. Shared CPU, clocks, uplink and power cannot exercise an ordinary home network across independent machines. |
 | 2. Linux sandboxes | Partly | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`, `feat/sandbox-firecracker` driver work | Linux guest can host a nested KVM microVM if the device and Firecracker kernel work. Agent lease, isolated guest access and cleanup need the Firecracker driver and end-to-end queue integration. |
 | 2. Mobile devices | No | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`; Android and iOS drivers pending | iOS needs Xcode and a bootable macOS guest with compatible Simulator. Android needs a compatible emulator and acceleration. Neither is provisioned or integrated by this Linux lab. |
-| 2. Full desktops | Partly | `feat/vm-supervised-ownership`, `feat/ephemeral-capabilities` | Nested QEMU and the signed Apple helper can boot Linux. The Mac rehearsal can probe the helper's vsock relay separately. Desktop images, display, leases and the guest-agent path need integration. |
+| 2. Full desktops | Partly | `feat/vm-supervised-ownership`, `feat/vm-macos-guests`, `feat/ephemeral-capabilities` | Nested QEMU and the signed Apple helper can boot Linux. The macOS restore rehearsal targets framework installation, lifecycle and admission. Desktop setup, display and guest-agent wiring still need integration. |
 | 2. Browser sessions | Partly | `feat/ephemeral-queue`, `feat/ephemeral-capabilities`; browser driver pending | A Linux guest can run an isolated browser process. The browser driver, leased target and capability integration are needed to rehearse the agent-facing proof. |
 
 A macOS rehearsal would need a separate, provisioned Apple-silicon macOS

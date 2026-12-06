@@ -6,15 +6,16 @@ set -euo pipefail
 usage() {
   printf '%s\n' 'Usage: script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY [exchange|half-close|late-close|control|all]' \
     '       script/lab/apple WORKTREE REF EVIDENCE_DIRECTORY macos RESTORE_IPSW SHA256' \
+    '       script/lab/apple macos-fetch EVIDENCE_DIRECTORY' \
     '       script/lab/apple macos-plan FREE_KIB IPSW_BYTES' \
     'Runs an unprivileged Apple VM rehearsal. Set CNV_APPLE_SIGN_IDENTITY in the calling session.' \
     'Optionally set CNV_APPLE_SIGN_KEYCHAIN to the operator-selected keychain.'
 }
 fail() { printf 'apple lab: %s\n' "$*" >&2; exit 1; }
 
-macos_disk_gib=64
+macos_disk_gib=40
 macos_work_gib=1
-macos_floor_gib=35
+macos_floor_gib=25
 macos_required_kib() {
   local restore_bytes=$1
   printf '%s\n' "$(( (macos_floor_gib + macos_disk_gib + macos_work_gib) * 1024 * 1024 + (restore_bytes + 1023) / 1024 ))"
@@ -30,31 +31,47 @@ if [[ $# == 3 && $1 == macos-plan ]]; then
 fi
 
 if [[ $# == 1 && $1 == --help ]]; then usage; exit 0; fi
-if [[ $# -lt 3 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
-if [[ ${4:-exchange} == macos ]]; then
-  if [[ $# != 6 || ! $6 =~ ^[a-fA-F0-9]{64}$ ]]; then usage >&2; exit 2; fi
+fetch_restore=false
+if [[ $# == 2 && $1 == macos-fetch ]]; then
+  fetch_restore=true
+  modes=(macos)
+  evidence_arg=$2
 else
-  if [[ $# -gt 4 ]]; then usage >&2; exit 2; fi
+  if [[ $# -lt 3 || -z $1 || -z $2 || -z $3 ]]; then usage >&2; exit 2; fi
+  if [[ ${4:-exchange} == macos ]]; then
+    if [[ $# != 6 || ! $6 =~ ^[a-fA-F0-9]{64}$ ]]; then usage >&2; exit 2; fi
+  else
+    if [[ $# -gt 4 ]]; then usage >&2; exit 2; fi
+  fi
+  case "${4:-exchange}" in
+    all) modes=(exchange half-close late-close control) ;;
+    exchange|half-close|late-close|control|macos) modes=("${4:-exchange}") ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  evidence_arg=$3
 fi
-case "${4:-exchange}" in
-  all) modes=(exchange half-close late-close control) ;;
-  exchange|half-close|late-close|control|macos) modes=("${4:-exchange}") ;;
-  *) usage >&2; exit 2 ;;
-esac
 identity=${CNV_APPLE_SIGN_IDENTITY:-}
 unset CNV_APPLE_SIGN_IDENTITY
 [[ -n $identity ]] || fail 'CNV_APPLE_SIGN_IDENTITY is required for development signing'
 [[ $identity != - && $identity != adhoc ]] || fail 'a development signing identity is required'
 [[ $(uname -s) == Darwin && $(uname -m) == arm64 && $(id -u) != 0 ]] \
   || fail 'run as a non-root user on an Apple silicon Mac'
-command -v jq >/dev/null || fail 'jq is required to capture sanitized fence events'
-
-source_tree=$(cd "$1" && pwd -P)
-ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
-[[ -d $3 && ! -L $3 ]] || fail 'create a private evidence directory outside the repository'
-evidence=$(cd "$3" && pwd -P)
+ref=''
+if ! $fetch_restore; then
+  command -v jq >/dev/null || fail 'jq is required to capture sanitized fence events'
+  source_tree=$(cd "$1" && pwd -P)
+  ref=$(git -C "$source_tree" rev-parse --verify --end-of-options "$2^{commit}")
+fi
+[[ -d $evidence_arg && ! -L $evidence_arg ]] || fail 'create a private evidence directory outside the repository'
+evidence=$(cd "$evidence_arg" && pwd -P)
 if git -C "$evidence" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fail 'evidence directory must be outside any Git worktree'
+fi
+if $fetch_restore; then
+  evidence_mode=$(stat -f %Lp "$evidence")
+  if [[ ! -O $evidence ]] || (( (8#$evidence_mode & 0077) != 0 )); then
+    fail 'restore evidence directory must be owner-only'
+  fi
 fi
 [[ -z $(find "$evidence" -mindepth 1 -maxdepth 1 -print -quit) ]] || fail 'evidence directory must be empty'
 
@@ -62,31 +79,31 @@ umask 077
 ulimit -c 0
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 restore=''
-if [[ ${modes[0]} == macos ]]; then
+if [[ ${modes[0]} == macos ]] && ! $fetch_restore; then
   [[ -f $5 && ! -L $5 ]] || fail 'supply a regular local IPSW'
   restore="$(cd "$(dirname "$5")" && pwd -P)/$(basename "$5")"
   restore_bytes=$(stat -f %z "$restore")
-  # Source IPSW already occupies space. Reserve room for a full fallback
-  # copy if the helper cannot APFS-clone it into the runtime directory.
-  minimum_kib=$(macos_required_kib "$restore_bytes")
 fi
+minimum_kib=$(macos_required_kib 0)
 preflight() {
   date -u '+%FT%TZ'
   memory_pressure -Q
   uptime
-  df -h /
-  if [[ -n $restore ]]; then
-    printf 'macOS budget: %s KiB free required with the restore image already on disk.\n' "$minimum_kib"
+  if [[ ${modes[0]} == macos ]]; then LC_ALL=C df -Pk "$evidence"; else df -h /; fi
+  if $fetch_restore; then
+    printf 'macOS download budget: %s KiB plus the restore image.\n' "$minimum_kib"
+  elif [[ -n $restore ]]; then
+    printf 'macOS launch budget: %s KiB free required with the restore image already on disk.\n' "$minimum_kib"
   else
     printf '%s\n' 'Budget: 6 GiB build, about 640 MiB downloads, up to 7 GiB for raw image and clone.'
   fi
-  printf 'Source commit: %s\n' "$ref"
+  if [[ -n $ref ]]; then printf 'Source commit: %s\n' "$ref"; fi
 }
 check_capacity() {
   local available pressure
-  available=$(df -Pk / | awk 'NR == 2 { print $4 }')
-  if [[ -n $restore ]]; then
-    [[ $available =~ ^[0-9]+$ && $available -ge $minimum_kib ]] || fail 'macOS rehearsal does not fit the disk budget with a fallback IPSW copy'
+  if [[ ${modes[0]} == macos ]]; then
+    available=$(LC_ALL=C df -Pk "$evidence" | awk 'NR == 2 { print $4 }')
+    [[ $available =~ ^[0-9]+$ && $available -ge $minimum_kib ]] || fail 'macOS rehearsal does not fit the disk budget'
     local memory
     memory=$(memory_pressure -Q | awk '/System-wide memory free percentage:/ { sub(/%$/, "", $NF); print $NF }')
     [[ $memory =~ ^[0-9]+$ && $memory -ge 60 ]] || fail 'macOS rehearsal requires at least 60% free memory'
@@ -94,6 +111,7 @@ check_capacity() {
       fail 'stop Lima before the macOS rehearsal'
     fi
   else
+    available=$(df -Pk / | awk 'NR == 2 { print $4 }')
     [[ $available =~ ^[0-9]+$ && $available -ge $((40 * 1024 * 1024)) ]] || fail 'need 40 GiB free'
   fi
   pressure=$(sysctl -n kern.memorystatus_vm_pressure_level)
@@ -104,8 +122,15 @@ check_capacity
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/cnv-apple-build.XXXXXXXX")
 state=''
+partial=''
+download=''
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
+  if [[ -n $download ]]; then
+    kill "$download" 2>/dev/null || true
+    wait "$download" 2>/dev/null || true
+  fi
+  if [[ -n $partial ]]; then rm -f -- "$partial"; fi
   if [[ -n $state ]]; then
     if [[ -n $(find "$state" \( -type s -o -type p -o -name disk.raw \) -print -quit) ]]; then
       printf 'Runtime cleanup could not be confirmed. Runtime state retained in %s\n' "$state" | tee -a "$evidence/cleanup.log" >&2
@@ -121,6 +146,71 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 work=$(cd "$work" && pwd -P)
+export CLANG_MODULE_CACHE_PATH="$work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE="$work/clang-cache"
+
+sign_development() {
+  local binary=$1 entitlements=$2 signature
+  local keychain=()
+  if [[ -n ${CNV_APPLE_SIGN_KEYCHAIN:-} ]]; then keychain=(--keychain "$CNV_APPLE_SIGN_KEYCHAIN"); fi
+  # Discard codesign output, which can include identity data.
+  if ! /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
+    /usr/bin/codesign --force --sign "$identity" ${keychain[@]+"${keychain[@]}"} \
+    --entitlements "$entitlements" "$binary" >/dev/null 2>&1; then
+    fail 'development signing failed or timed out. Check the operator session for a prompt'
+  fi
+  unset identity
+  /usr/bin/codesign --verify --strict "$binary" >/dev/null 2>&1 || fail 'signature verification failed'
+  signature=$(/usr/bin/codesign -dvv "$binary" 2>&1)
+  [[ $signature == *'Authority=Apple Development:'* ]] || fail 'helper lacks a development signature'
+  /usr/bin/codesign -dv --xml --entitlements - "$binary" > "$work/entitlements.plist" 2>/dev/null
+  [[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.virtualization' "$work/entitlements.plist") == true ]] \
+    || fail 'helper is missing the virtualization entitlement'
+}
+
+build_restore_tool() {
+  swiftc -parse-as-library -module-cache-path "$work/clang-cache" \
+    "$script_dir/apple-restore.swift" -o "$work/apple-restore" > "$evidence/restore-build.log" 2>&1
+}
+
+if $fetch_restore; then
+  build_restore_tool
+  sign_development "$work/apple-restore" "$script_dir/../../VirtualMachines/Virtualization.entitlements"
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 60 \
+    "$work/apple-restore" latest > "$work/latest"
+  IFS= read -r url < "$work/latest"
+  sed '1d' "$work/latest" > "$evidence/framework.log"
+  # Follow only the framework-selected HTTPS URL. Discard curl diagnostics
+  # because they can include the URL.
+  curl_apple() { /usr/bin/curl -q --proto '=https' --fail --silent --connect-timeout 15 "$@" "$url" 2>/dev/null; }
+  if ! status=$(curl_apple --head --max-time 60 --output "$work/headers" --write-out '%{http_code}') ||
+    [[ $status != 200 ]]; then
+    fail 'Apple restore length lookup failed'
+  fi
+  restore_bytes=$(awk 'tolower($1) == "content-length:" { sub(/\r$/, "", $2); length_bytes = $2 } END { print length_bytes }' "$work/headers")
+  [[ $restore_bytes =~ ^[1-9][0-9]{0,13}$ ]] || fail 'Apple restore content length is missing'
+  minimum_kib=$(macos_required_kib "$restore_bytes")
+  printf 'Apple restore bytes: %s\nRequired available KiB: %s\n' "$restore_bytes" "$minimum_kib" >> "$evidence/preflight.log"
+  LC_ALL=C df -Pk "$evidence" | tee -a "$evidence/preflight.log"
+  check_capacity
+  partial="$evidence/restore.partial.ipsw"
+  "$script_dir/apple-disk" watch "$evidence" "$evidence/download-disk.log" \
+    /usr/bin/curl -q --proto '=https' --fail --silent --connect-timeout 15 \
+    --speed-limit 1024 --speed-time 60 --max-filesize "$restore_bytes" --output "$partial" "$url" 2>/dev/null &
+  download=$!
+  wait "$download" || fail 'Apple restore transfer failed or the disk guard stopped it'
+  download=''
+  [[ $(stat -f %z "$partial") == "$restore_bytes" ]] || fail 'downloaded restore size differs from Apple content length'
+  /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 60 \
+    "$work/apple-restore" local "$partial" > "$work/local"
+  cmp -s "$work/local" "$evidence/framework.log" || fail 'downloaded restore metadata differs from Apple framework metadata'
+  recorded=$(shasum -a 256 "$partial")
+  chmod 0444 "$partial"
+  mv "$partial" "$evidence/restore.ipsw"
+  partial=''
+  printf 'Verified read-only IPSW of %s bytes, SHA-256 %s.\n' "$restore_bytes" "${recorded%% *}" | tee "$evidence/image.log"
+  exit 0
+fi
+
 mkdir "$work/source"
 git -C "$source_tree" archive "$ref" | tar -xf - -C "$work/source"
 
@@ -132,7 +222,9 @@ if [[ -n $restore ]]; then
   (( (8#$flags & 0222) == 0 )) || fail 'restore IPSW must be read-only'
   recorded=$(shasum -a 256 "$restore")
   [[ ${recorded%% *} == "$(printf '%s' "$6" | tr '[:upper:]' '[:lower:]')" ]] || fail 'restore SHA-256 mismatch'
-  printf '%s\n' "$restore" > "$work/restore-path"
+  build_restore_tool
+  "$work/apple-restore" clone "$restore" "$work/staged.ipsw" | tee "$evidence/restore-clone.log"
+  printf '%s\n' "$work/staged.ipsw" > "$work/restore-path"
   printf '%s\n' "${recorded%% *}" > "$work/restore.sha256"
   truncate -s "${macos_disk_gib}G" "$work/base.raw"
   chmod 0444 "$work/base.raw"
@@ -167,7 +259,6 @@ CHECKSUM
 fi
 
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_JOBS=2
-export CLANG_MODULE_CACHE_PATH="$work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE="$work/clang-cache"
 (
   set -e
   cd "$work/source"
@@ -190,22 +281,15 @@ export CLANG_MODULE_CACHE_PATH="$work/clang-cache" SWIFTPM_MODULECACHE_OVERRIDE=
 ) > "$evidence/build.log" 2>&1
 
 helper="$(cat "$work/swift-bin")/CanaveralVMHelper"
-keychain=()
-if [[ -n ${CNV_APPLE_SIGN_KEYCHAIN:-} ]]; then keychain=(--keychain "$CNV_APPLE_SIGN_KEYCHAIN"); fi
-# Use a bounded signing attempt. Discard codesign output, which can include identity data.
-if ! /usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
-  /usr/bin/codesign --force --sign "$identity" ${keychain[@]+"${keychain[@]}"} \
-  --entitlements "$work/source/VirtualMachines/Virtualization.entitlements" "$helper" >/dev/null 2>&1; then
-  fail 'development signing failed or timed out. Check the operator session for a prompt'
+sign_development "$helper" "$work/source/VirtualMachines/Virtualization.entitlements"
+if [[ -n $restore ]]; then
+  # The helper stages again during preflight and setup. Require its guarantee
+  # before starting it on either path with an IPSW.
+  policy=$(/usr/bin/perl -e 'alarm shift; exec @ARGV or die "exec failed"' 20 \
+    "$helper" --restore-staging-policy 2>/dev/null) || fail 'driver must report clone-only restore staging'
+  [[ $policy == clone-only ]] || fail 'driver must report clone-only restore staging'
+  printf '%s\n' 'Driver reported clone-only restore staging.' >> "$evidence/restore-clone.log"
 fi
-unset identity
-/usr/bin/codesign --verify --strict "$helper" >/dev/null 2>&1 || fail 'signature verification failed'
-signature=$(/usr/bin/codesign -dvv "$helper" 2>&1)
-[[ $signature == *'Authority=Apple Development:'* ]] || fail 'helper lacks a development signature'
-unset signature
-/usr/bin/codesign -dv --xml --entitlements - "$helper" > "$work/entitlements.plist" 2>/dev/null
-[[ $(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.virtualization' "$work/entitlements.plist") == true ]] \
-  || fail 'helper is missing the virtualization entitlement'
 printf '%s\n' 'Verified development signature and virtualization entitlement.' > "$evidence/signing.log"
 
 if [[ ${modes[0]} != control && -z $restore ]]; then
@@ -274,6 +358,8 @@ capture_crash() {
 
 result=0
 for mode in "${modes[@]}"; do
+  probe="$script_dir/apple-ready.awk"
+  if [[ $mode == macos ]]; then probe="$script_dir/apple-disk"; fi
   case_evidence="$evidence/$mode"
   mkdir "$case_evidence"
   preflight > "$case_evidence/launch-preflight.log"
@@ -285,7 +371,7 @@ for mode in "${modes[@]}"; do
   touch "$case_evidence/window-start"
   {
     printf 'Case %s, UTC start %s\n' "$mode" "$start"
-    "$runner" "$work" "$state" "$helper" "$case_evidence" "$script_dir/apple-ready.awk" "$mode" || case_result=$?
+    "$runner" "$work" "$state" "$helper" "$case_evidence" "$probe" "$mode" || case_result=$?
     printf 'Rehearsal exit %d\n' "$case_result"
     date -u '+end %FT%TZ'
   } > "$case_evidence/run.log" 2>&1

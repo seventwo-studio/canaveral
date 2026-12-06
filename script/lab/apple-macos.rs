@@ -21,12 +21,14 @@ use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const INSTALL_LIMIT: Duration = Duration::from_secs(90 * 60);
+const DISK_SAMPLE_INTERVAL: Duration = Duration::from_secs(20);
 
 struct Trial {
     work: PathBuf,
     root: PathBuf,
     helper: PathBuf,
     logs: PathBuf,
+    disk_probe: PathBuf,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -99,7 +101,32 @@ fn stop(driver: &dyn Driver, run: &RunRef) -> Result<()> {
     observed(driver, &run.instance, VmState::Stopped)
 }
 
+fn stop_failed_run(driver: &dyn Driver, run: &RunRef) -> Result<()> {
+    stop(driver, run)?;
+    driver.destroy(&run.instance)?;
+    let remaining = driver.list()?.len();
+    println!("Inventory after aborted run: {remaining}");
+    if remaining != 0 {
+        return Err("runtime inventory remains after abort".into());
+    }
+    Ok(())
+}
+
 impl Trial {
+    fn sample_disk(&self) -> Result<()> {
+        let output = Command::new(&self.disk_probe)
+            .arg("sample")
+            .arg(&self.root)
+            .output()?;
+        use io::Write;
+        io::stdout().write_all(&output.stdout)?;
+        io::stderr().write_all(&output.stderr)?;
+        if !output.status.success() {
+            return Err("install disk guard failed".into());
+        }
+        Ok(())
+    }
+
     fn open(&self, root: &Path, installation: Uuid) -> Result<AppleDriver<NativeBackend>> {
         let backend = NativeBackend::new(self.helper.clone())?
             .with_reconnect_grace(Duration::from_secs(5))?;
@@ -155,55 +182,99 @@ impl Trial {
         let run = driver.start_paused(&guest.instance)?;
         let directory = self.root.join(owner.workload.to_string());
         self.record_pid(&directory)?;
-        let start = driver.continuous_now()?;
         driver.arm_deadline(
             &run,
-            start
+            driver
+                .continuous_now()?
                 .checked_add(INSTALL_LIMIT + Duration::from_secs(10))
                 .ok_or("install deadline overflow")?,
             1,
         )?;
-        apple.install_macos(&run, &owner.token)?;
-        println!(
-            "Install started at {} continuous ms.",
-            start.elapsed().as_millis()
-        );
-        let mut installing = false;
-        let installed = wait(INSTALL_LIMIT, || {
-            let state = driver.observe(&run.instance)?.state;
-            if state == VmState::Installing {
-                if !installing {
-                    println!("Driver observation: Installing");
-                    installing = true;
+        let installed = (|| {
+            self.sample_disk()?;
+            let start = driver.continuous_now()?;
+            let wall_start = Instant::now();
+            let mut last_sample = wall_start;
+            apple.install_macos(&run, &owner.token)?;
+            println!(
+                "Install started at {} continuous ms.",
+                start.elapsed().as_millis()
+            );
+            let mut installing = false;
+            wait(INSTALL_LIMIT.saturating_sub(wall_start.elapsed()), || {
+                if last_sample.elapsed() >= DISK_SAMPLE_INTERVAL {
+                    self.sample_disk()?;
+                    last_sample = Instant::now();
                 }
-                return Ok(None);
+                let state = driver.observe(&run.instance)?.state;
+                if wall_start.elapsed() >= INSTALL_LIMIT {
+                    return Err("macOS install exceeded 90 minutes".into());
+                }
+                if state == VmState::Installing {
+                    if !installing {
+                        println!("Driver observation: Installing");
+                        installing = true;
+                    }
+                    return Ok(None);
+                }
+                if state != VmState::Paused {
+                    return Err(format!("unexpected install state {state:?}").into());
+                }
+                let platform: Value =
+                    serde_json::from_slice(&fs::read(directory.join("mac-platform.json"))?)?;
+                if !platform["installed"].is_object() {
+                    // Replaying the install surfaces a latched asynchronous error.
+                    apple.install_macos(&run, &owner.token)?;
+                    return Err("Paused without a durable macOS install receipt".into());
+                }
+                println!("Driver observation: Paused with a durable install receipt");
+                self.sample_disk()?;
+                Ok(Some(start))
+            })
+        })();
+        let start = match installed {
+            Ok(start) => start,
+            Err(error) => {
+                eprintln!("Install aborted: {error}");
+                stop_failed_run(&*driver, &run)?;
+                return Err(error);
             }
-            if state != VmState::Paused {
-                return Err(format!("unexpected install state {state:?}").into());
-            }
-            let platform: Value =
-                serde_json::from_slice(&fs::read(directory.join("mac-platform.json"))?)?;
-            if !platform["installed"].is_object() {
-                // Replaying the install surfaces a latched asynchronous error.
-                apple.install_macos(&run, &owner.token)?;
-                return Err("Paused without a durable macOS install receipt".into());
-            }
-            println!("Driver observation: Paused with a durable install receipt");
-            Ok(Some(()))
-        });
-        if let Err(error) = installed {
-            stop(&*driver, &run)?;
-            return Err(error);
-        }
+        };
         let completed = driver.continuous_now()?;
         println!(
             "Install completed at {} continuous ms, duration {} ms.",
             completed.elapsed().as_millis(),
             (completed.elapsed() - start.elapsed()).as_millis()
         );
-        driver.resume(&run)?;
-        observed(&*driver, &run.instance, VmState::Running)?;
-        println!("The driver has no unattended setup or login milestone signal.");
+        let boot = (|| -> Result<()> {
+            let boot_limit = driver
+                .continuous_now()?
+                .checked_add(Duration::from_secs(90))
+                .ok_or("boot hold deadline overflow")?;
+            driver.arm_deadline(&run, boot_limit, 1)?;
+            driver.resume(&run)?;
+            observed(&*driver, &run.instance, VmState::Running)?;
+            let running = Instant::now();
+            while running.elapsed() < Duration::from_secs(60) {
+                thread::sleep(Duration::from_secs(1));
+                let state = driver.observe(&run.instance)?.state;
+                if state != VmState::Running {
+                    return Err(
+                        format!("expected Running during the hold, observed {state:?}").into(),
+                    );
+                }
+            }
+            println!("Observed Running throughout the 60-second hold.");
+            driver.pause(&run)?;
+            observed(&*driver, &run.instance, VmState::Paused)?;
+            driver.resume(&run)?;
+            observed(&*driver, &run.instance, VmState::Running)
+        })();
+        if let Err(error) = boot {
+            eprintln!("Boot milestone failed: {error}");
+            stop_failed_run(&*driver, &run)?;
+            return Err(error);
+        }
         let deadline = driver
             .continuous_now()?
             .checked_add(Duration::from_secs(15))
@@ -246,19 +317,19 @@ impl Trial {
             base: self.work.join("slot.raw"),
             sha256: hash(self.work.join("slot.sha256"))?,
         };
-        let restore = fs::read_to_string(self.work.join("restore-path"))?;
-        let fallback = fs::metadata(restore.trim())?.len();
-        let disk = Command::new("/bin/df").args(["-Pk", "/"]).output()?;
+        let disk = Command::new("/bin/df")
+            .arg("-Pk")
+            .arg(&self.root)
+            .env("LC_ALL", "C")
+            .output()?;
         let available: u64 = std::str::from_utf8(&disk.stdout)?
             .lines()
             .nth(1)
             .and_then(|line| line.split_whitespace().nth(3))
             .ok_or("cannot read free disk space")?
             .parse()?;
-        if !disk.status.success()
-            || available < (35_u64 << 20) + 2 * (fallback.div_ceil(1024) + (64 << 10))
-        {
-            return Err("slot check does not fit the free-space floor with fallback copies".into());
+        if !disk.status.success() || available < (25_u64 << 20) + 2 * (64 << 10) {
+            return Err("slot check does not fit the free-space floor".into());
         }
         let second_guest = second.prepare(Uuid::new_v4(), &spec)?;
         let third_guest = third.prepare(Uuid::new_v4(), &spec)?;
@@ -448,8 +519,8 @@ fn main() -> Result<()> {
         root: path()?,
         helper: path()?,
         logs: path()?,
+        disk_probe: path()?,
     };
-    let _readiness = path()?;
     let _mode = path()?;
     if args.next().is_some_and(|argument| argument == "--launcher") {
         trial.launcher()
