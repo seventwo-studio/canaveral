@@ -81,6 +81,26 @@ jobs:
 
   # Add package-group jobs here. The reusable workflow's caller is required
   # by ci-required, so new mandatory jobs need no change to validate.yaml.
+  mcp:
+    name: MCP stdio (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mcp-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo test -p canaverald --locked --bin canaverald --test http mcp_
   capability-agent:
     name: Capability agent (${{ matrix.os }})
     strategy:

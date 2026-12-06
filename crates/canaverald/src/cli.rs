@@ -15,6 +15,8 @@ use std::{
 use uuid::Uuid;
 
 mod cluster;
+#[path = "mcp/mod.rs"]
+mod mcp;
 mod resources;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -74,6 +76,8 @@ impl Args {
 #[derive(Subcommand)]
 enum Operation {
     Serve(Box<Serve>),
+    #[command(about = "Serve project-scoped MCP tools over stdio")]
+    Mcp(mcp::Options),
     Join(crate::node_enrolment::Join),
     Node {
         #[command(subcommand)]
@@ -402,13 +406,21 @@ pub async fn run(args: Args) -> Result<Option<Value>, Failure> {
         let token = config::setup_credential(state_dir, system)?;
         return Ok(Some(json!({"setupCredential": token})));
     }
+    if let Operation::Mcp(options) = command {
+        let api = Api::open(args.api, PathBuf::new(), None, args.ca_cert.as_deref())?;
+        mcp::run(api, options).await?;
+        return Ok(None);
+    }
     let file = match args.session_file {
         Some(file) => file,
         None => config::session_path()?,
     };
     let api = Api::open(args.api, file, args.operation_id, args.ca_cert.as_deref())?;
     let result = match command {
-        Operation::Serve(_) | Operation::Join(_) | Operation::SetupCredential { .. } => {
+        Operation::Serve(_)
+        | Operation::Join(_)
+        | Operation::Mcp(_)
+        | Operation::SetupCredential { .. } => {
             unreachable!()
         }
         Operation::Node { command } => command.run(&api).await?,

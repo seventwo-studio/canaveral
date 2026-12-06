@@ -1,0 +1,1115 @@
+[
+  {
+    "description": "Submit an ephemeral environment request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "access": {
+          "items": {
+            "enum": [
+              "internet",
+              "project_services",
+              "tunnel"
+            ],
+            "type": "string"
+          },
+          "maxItems": 3,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "architecture": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "durationSeconds": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "image": {
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        },
+        "imageSource": {
+          "enum": [
+            "installation",
+            "registry"
+          ],
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "linux_sandbox",
+            "desktop",
+            "mobile_device",
+            "browser_session"
+          ],
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "preemptible": {
+          "type": "boolean"
+        },
+        "priority": {
+          "maximum": 7,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queueTtlSeconds": {
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "resources": {
+          "additionalProperties": false,
+          "properties": {
+            "cpuMillicores": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "diskBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "gpuMemoryBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "memoryBytes": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cpuMillicores",
+            "memoryBytes",
+            "diskBytes",
+            "gpuMemoryBytes"
+          ],
+          "type": "object"
+        },
+        "workloadKind": {
+          "enum": [
+            "general",
+            "macos_guest",
+            "ios_simulator"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "operationId",
+        "kind",
+        "image",
+        "imageSource",
+        "architecture",
+        "workloadKind",
+        "resources",
+        "durationSeconds",
+        "access",
+        "priority",
+        "preemptible"
+      ],
+      "type": "object"
+    },
+    "name": "environment_request"
+  },
+  {
+    "description": "Read an environment request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId"
+      ],
+      "type": "object"
+    },
+    "name": "environment_status"
+  },
+  {
+    "description": "Wait for ready or a terminal state, up to 30 seconds.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "timeoutMs": {
+          "maximum": 30000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requestId",
+        "timeoutMs"
+      ],
+      "type": "object"
+    },
+    "name": "environment_wait"
+  },
+  {
+    "description": "Extend an environment lease.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "ttlSeconds": {
+          "maximum": 86400,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requestId",
+        "operationId",
+        "ttlSeconds"
+      ],
+      "type": "object"
+    },
+    "name": "environment_renew"
+  },
+  {
+    "description": "Release an environment lease.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "environment_release"
+  },
+  {
+    "description": "Cancel a waiting request.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "environment_cancel"
+  },
+  {
+    "description": "List requests visible in the configured project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 50,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "environment_list"
+  },
+  {
+    "description": "Discover the lease channel, advertised operations and limits.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId"
+      ],
+      "type": "object"
+    },
+    "name": "capabilities_list"
+  },
+  {
+    "description": "List files at a target path.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "cursor": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "path",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "name": "files_list"
+  },
+  {
+    "description": "Read target file metadata.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "files_stat"
+  },
+  {
+    "description": "Read up to 8192 bytes at an offset. Binary data is base64.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "limit": {
+          "maximum": 8192,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "path",
+        "offset",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "name": "files_read"
+  },
+  {
+    "description": "Write up to 8192 decoded bytes to a target file.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "data": {
+          "maxLength": 10924,
+          "minLength": 0,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mode": {
+          "maximum": 511,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "replace": {
+          "type": "boolean"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "path",
+        "data",
+        "replace",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "name": "files_write"
+  },
+  {
+    "description": "Delete a target file.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "files_delete"
+  },
+  {
+    "description": "Run a program on the lease and return its command ID. Optionally wait for a result.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "items": {
+            "maxLength": 4096,
+            "minLength": 0,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "cwd": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "env": {
+          "additionalProperties": {
+            "maxLength": 4096,
+            "minLength": 0,
+            "type": "string"
+          },
+          "maxProperties": 32,
+          "propertyNames": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "program": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "stdin": {
+          "maxLength": 10924,
+          "minLength": 0,
+          "type": "string"
+        },
+        "timeout_ms": {
+          "maximum": 300000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "waitMs": {
+          "maximum": 30000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "program",
+        "args",
+        "env",
+        "cwd",
+        "stdin",
+        "timeout_ms"
+      ],
+      "type": "object"
+    },
+    "name": "commands_run"
+  },
+  {
+    "description": "Read a command result from byte offsets.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "command": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "stderr": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stdout": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "command",
+        "stdout",
+        "stderr"
+      ],
+      "type": "object"
+    },
+    "name": "commands_inspect"
+  },
+  {
+    "description": "Cancel a target command.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "command": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "command"
+      ],
+      "type": "object"
+    },
+    "name": "commands_cancel"
+  },
+  {
+    "description": "Open one view, capture a PNG, then close it. Reserves this mutation and the next.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation"
+      ],
+      "type": "object"
+    },
+    "name": "display_screenshot"
+  },
+  {
+    "description": "Send pointer coordinates and buttons.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "buttons": {
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "x": {
+          "maximum": 1280,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "y": {
+          "maximum": 1024,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "x",
+        "y",
+        "buttons"
+      ],
+      "type": "object"
+    },
+    "name": "input_pointer"
+  },
+  {
+    "description": "Press or release named keys.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "codes": {
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "pressed": {
+          "type": "boolean"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "codes",
+        "pressed"
+      ],
+      "type": "object"
+    },
+    "name": "input_keys"
+  },
+  {
+    "description": "Send text to the target.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "mutation": {
+          "maximum": 9007199254740990,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId",
+        "mutation",
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "input_text"
+  },
+  {
+    "description": "Start the target.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "lifecycle_start"
+  },
+  {
+    "description": "Stop the target.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "lifecycle_stop"
+  },
+  {
+    "description": "Restart the target.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "leaseId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "operationId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        },
+        "requestId": {
+          "format": "uuid",
+          "maxLength": 36,
+          "minLength": 36,
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "leaseId",
+        "channel",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "name": "lifecycle_restart"
+  }
+]

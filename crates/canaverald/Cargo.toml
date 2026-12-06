@@ -11,6 +11,8 @@ embedded-dashboard = ["dep:flate2", "dep:sha2"]
 installer = []
 
 [dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 canaveral-agent-protocol = { path = "../canaveral-agent-protocol" }
@@ -48,8 +50,6 @@ sha2 = { version = "0.10", optional = true }
 [dev-dependencies]
 canaveral-domain = { path = "../canaveral-domain", features = ["testing"] }
 canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-crash"] }
-futures-util = "0.3"
 jsonschema = { version = "0.46", default-features = false }
 serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["io-util", "process", "test-util"] }
-tokio-tungstenite = "0.29"

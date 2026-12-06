@@ -850,3 +850,6 @@ async fn display_qemu_software_smoke() {
     d.server.stop().await;
     timeout(WAIT, qemu.kill()).await.unwrap().unwrap();
 }
+
+#[path = "mcp.rs"]
+mod mcp;

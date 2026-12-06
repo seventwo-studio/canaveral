@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames } from './check-coverage.mjs';
 
+import { mcpTools } from './mcp.coverage.mjs';
+
+test('MCP tool inventory derives both plain and scoped tool definitions', () => {
+  const sources = ['        tool("environment_status",', '        target_tool(', '            "files_read",'].join('\n');
+  assert.deepEqual(mcpTools(() => sources), ['environment_status', 'files_read']);
+});
+
 function fixture() {
   const command = 'cargo test --locked';
   return {
