@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits } from './check-coverage.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -24,6 +24,15 @@ test('missing derived capability fails', () => {
   const data = fixture();
   data.map.coverage.pop();
   assert.throws(() => checkRegistry(data), /Missing capability api:list/);
+});
+
+test('snapshot receiver and compaction limits are derived from Rust', () => {
+  const limits = configLimits();
+  assert.ok(limits.includes('snapshot_total_bytes'));
+  assert.ok(limits.includes('snapshot_frame_bytes'));
+  assert.ok(limits.includes('compaction.entries'));
+  assert.ok(limits.includes('compaction.bytes'));
+  assert.ok(limits.includes('compaction.retained_entries'));
 });
 
 test('missing or ignored test fails', () => {
