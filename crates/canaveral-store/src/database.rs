@@ -409,7 +409,9 @@ impl Database {
         &self.connections.size_probe_failures
     }
 
-    pub(crate) async fn health(&self) -> StorageResult<(Option<u64>, u32, u64, Option<u64>)> {
+    pub(crate) async fn health(
+        &self,
+    ) -> StorageResult<(Option<u64>, u32, u64, Option<u64>, Option<u64>)> {
         self.run(|handle| {
             let connection = &handle.connection;
             let position = crate::raft::last_applied(connection)?;
@@ -428,11 +430,14 @@ impl Database {
                 }
             }
             let snapshot_size = raft_state(connection, snapshot::SNAPSHOT_SIZE)?;
+            let snapshot_index = raft_state::<snapshot::Meta>(connection, snapshot::SNAPSHOT_META)?
+                .and_then(|meta| meta.last_log_id.map(|id| id.index));
             Ok((
                 position.map(|pos| pos.index),
                 schema_version,
                 size_bytes,
                 snapshot_size,
+                snapshot_index,
             ))
         })
         .await

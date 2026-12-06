@@ -56,9 +56,8 @@ log ID, committed membership with its log ID, retained change floor, latest
 cursor and number of record frames. Records follow in encoded-key order and
 changes in cursor order. The footer holds the total file length and the
 CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
-Readers also accept `CNVSNP01`, which uses four-byte frame lengths and has
-no record count. Files are staged privately and copied in chunks of at most
-64 KiB.
+The store requires format 2 and its record count. Files are staged privately
+and copied in chunks of at most 64 KiB.
 
 Local builds stream to disk without the receiver's size limits. Receivers
 default to 512 MiB per file and 32 MiB per frame. `health()` reports the
@@ -66,7 +65,8 @@ latest published size, configured total install limit and whether the
 published size has reached 80% of that limit. Before growing past either
 ceiling, raise it with `set_snapshot_limits` on every receiving store and
 provision the disk and memory needed to receive and decode the image.
-Apply the limits again on each startup because the setting is in memory.
+Limits are held in memory. The daemon applies its configured
+`snapshot_total_bytes` and `snapshot_frame_bytes` on every start.
 
 A dedicated SQLite read transaction fixes the snapshot view while writes
 continue. Publication stores the file and Raft metadata in the same writer
@@ -91,9 +91,12 @@ triggers and retention. Defaults are 16,384 applied entries or 64 MiB of
 applied log since the last snapshot, retaining up to 1,024 covered entries.
 As usual, SQLite can reuse freed pages without shrinking the database file.
 The byte monitor uses a read connection and retries after a failed probe.
-Optional snapshot builds run outside Openraft's worker so I/O failures can
-back off and retry. Openraft's forced startup builder still reports I/O
-errors to Raft.
+Optional snapshot builds run outside Openraft's worker. After an I/O failure
+they retry with exponential backoff from 5 seconds to 2 minutes. Store health
+reports consecutive build failures and the last durable snapshot index. Both
+are available via the daemon's local status. Shutdown signals the builder to
+stop at frame or copy-chunk boundaries. Openraft's forced startup builder
+still reports I/O errors to Raft.
 
 The writer uses WAL with `synchronous=FULL`, `fullfsync=ON`, and
 `checkpoint_fullfsync=ON`. Apply batches commit before client replies.
@@ -113,7 +116,8 @@ and pre-votes. Append uses `AppendEntriesRequest<Types>` and
 projected to the serializable `StreamAppendResult<Types>`. Stream snapshot
 bytes separately from `VoteOf<Types>` and `SnapshotMetaOf<Types>` into a
 private file. The storage and `NetSnapshot` data type is `std::fs::File`.
-Pass a receive file with no live writers. Validate the completed file with
+The replication code lives inside `canaveral-store`; its validator is
+crate-private. Pass a receive file with no live writers. Validate the completed file with
 `snapshot::validate(file, marker, limits)` before calling
 `install_full_snapshot`. Use the receiver's configured limits and screen the
 total byte count during the transfer. Compare outer metadata with the

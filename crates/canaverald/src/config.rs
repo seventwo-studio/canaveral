@@ -5,12 +5,12 @@ use crate::{
     private_file,
 };
 use canaveral_domain::ErrorCode;
-use canaveral_store::{OpenOptions, SqliteStore};
+use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
     initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
 };
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     env, fs,
     net::SocketAddr,
@@ -58,6 +58,10 @@ pub struct Settings {
     pub watch_ping_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_WATCH_MISSED_PONGS")]
     pub watch_missed_pongs: Option<u32>,
+    #[arg(long, env = "CANAVERAL_CORE_SNAPSHOT_TOTAL_BYTES")]
+    pub snapshot_total_bytes: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_SNAPSHOT_FRAME_BYTES")]
+    pub snapshot_frame_bytes: Option<u64>,
 }
 
 #[derive(Args)]
@@ -214,7 +218,19 @@ impl Serve {
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let store = Arc::new(open_store(&state).await?);
+        let defaults = SnapshotLimits::default();
+        let store = open_store(&state).await?;
+        store.set_snapshot_limits(SnapshotLimits {
+            total_bytes: flags
+                .snapshot_total_bytes
+                .or(file.snapshot_total_bytes)
+                .unwrap_or(defaults.total_bytes),
+            frame_bytes: flags
+                .snapshot_frame_bytes
+                .or(file.snapshot_frame_bytes)
+                .unwrap_or(defaults.frame_bytes),
+        });
+        let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
             let bootstrap = initialise_durable(
@@ -335,29 +351,27 @@ pub fn inspect_local(
     local_status::inspect(&state, &runtime)
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct StoreIdentity {
-    installation_id: uuid::Uuid,
-    node_id: uuid::Uuid,
-}
-
 async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
     let path = local_status::store_path(state)?;
     let marker = state.join("identity.json");
     let startup_error = |error: canaveral_store::OpenError| Failure::Startup(error.to_string());
     match private_file::read(&marker) {
         Ok(contents) => {
-            let identity: StoreIdentity = serde_json::from_str(&contents)
+            let identity: StoreMarker = serde_json::from_str(&contents)
                 .map_err(|_| local("invalid store identity marker"))?;
-            return SqliteStore::open(
-                path,
-                OpenOptions {
-                    installation_id: Some(identity.installation_id),
-                    node_id: Some(identity.node_id),
-                },
-            )
-            .await
+            return match SqliteStore::open(&path, identity).await {
+                Err(OpenError::BootstrapPending) if identity.epoch == 1 => {
+                    SqliteStore::create(
+                        &path,
+                        OpenOptions {
+                            installation_id: Some(identity.installation_id),
+                            node_id: Some(identity.node_id),
+                        },
+                    )
+                    .await
+                }
+                result => result,
+            }
             .map_err(startup_error);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -367,7 +381,12 @@ async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
     // Without a marker, an existing database can mean the previous process
     // stopped after create but before publishing its identity.
     let store = match fs::symlink_metadata(&path) {
-        Ok(_) => SqliteStore::open(&path, OpenOptions::default()).await,
+        Ok(_) => match SqliteStore::open(&path, OpenOptions::default()).await {
+            Err(OpenError::BootstrapPending) => {
+                SqliteStore::create(&path, OpenOptions::default()).await
+            }
+            result => result,
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let directory = path.parent().expect("store directory");
             private_file::private_dir(directory)
@@ -377,12 +396,7 @@ async fn open_store(state: &Path) -> Result<SqliteStore, Failure> {
         Err(_) => return Err(local("could not inspect the store database path")),
     }
     .map_err(startup_error)?;
-    let id = store.identity();
-    let identity = StoreIdentity {
-        installation_id: id.installation_id,
-        node_id: id.node_id,
-    };
-    let bytes = serde_json::to_vec(&identity).expect("serializable store identity");
+    let bytes = serde_json::to_vec(&store.marker()).expect("serializable store identity");
     if private_file::write_durable(&marker, &bytes, false).is_err() {
         let _ = store.shutdown().await;
         return Err(local("could not persist the store identity marker"));

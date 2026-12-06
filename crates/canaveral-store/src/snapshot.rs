@@ -13,13 +13,15 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    sync::{Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Mutex, PoisonError,
+    },
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const MAGIC: &[u8; 8] = b"CNVSNP02";
-const LEGACY_MAGIC: &[u8; 8] = b"CNVSNP01";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -32,7 +34,11 @@ pub(crate) type Snapshot = SnapshotOf<Types, File>;
 /// Openraft 0.10.2 treats a builder error as fatal. Prepare optional builds
 /// outside its worker, then hand it only a completed or required snapshot.
 #[derive(Default)]
-pub(crate) struct BuildQueue(Mutex<Pending>);
+pub(crate) struct BuildQueue {
+    pending: Mutex<Pending>,
+    consecutive_failures: AtomicU32,
+    cancelled: AtomicBool,
+}
 
 #[derive(Default)]
 enum Pending {
@@ -46,12 +52,23 @@ enum Pending {
 impl BuildQueue {
     #[cfg(test)]
     pub(crate) fn in_backoff(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), Pending::Retry(_))
+        matches!(*self.pending.lock().unwrap(), Pending::Retry(_))
+    }
+
+    pub(crate) fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures.load(Ordering::Acquire)
+    }
+
+    fn check_cancelled(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(())
     }
 
     pub(crate) async fn take_or_start(&self, db: &Database) -> Option<Snapshot> {
         let finished = {
-            let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             match &*pending {
                 Pending::Stopped => return None,
                 Pending::Building(task) if !task.is_finished() => return None,
@@ -70,13 +87,18 @@ impl BuildQueue {
             }
         };
         match finished.await {
-            Ok(Ok(snapshot)) => Some(snapshot),
+            Ok(Ok(snapshot)) => {
+                self.consecutive_failures.store(0, Ordering::Release);
+                Some(snapshot)
+            }
             error => {
                 let kind = error.ok().and_then(Result::err).map(|error| error.kind());
                 eprintln!("optional Raft snapshot build failed ({kind:?}); retrying after backoff");
-                let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
                 if matches!(*pending, Pending::Idle) {
-                    *pending = Pending::Retry(Instant::now() + Duration::from_secs(5));
+                    let failures = self.consecutive_failures().saturating_add(1);
+                    self.consecutive_failures.store(failures, Ordering::Release);
+                    *pending = Pending::Retry(Instant::now() + retry_delay(failures));
                 }
                 None
             }
@@ -84,7 +106,7 @@ impl BuildQueue {
     }
 
     pub(crate) fn ready_for_trigger(&self) -> bool {
-        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+        match &*self.pending.lock().unwrap_or_else(PoisonError::into_inner) {
             Pending::Building(task) => task.is_finished(),
             Pending::Retry(at) => Instant::now() >= *at,
             _ => false,
@@ -92,11 +114,16 @@ impl BuildQueue {
     }
 
     pub(crate) fn stop(&self) {
-        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cancelled.store(true, Ordering::Release);
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if let Pending::Building(task) = std::mem::replace(&mut *pending, Pending::Stopped) {
             task.abort();
         }
     }
+}
+
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((5 << failures.saturating_sub(1).min(6)).min(120))
 }
 
 pub(crate) enum Builder {
@@ -112,8 +139,7 @@ pub(crate) struct Header {
     pub(crate) meta: Meta,
     floor: u64,
     latest: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    records: Option<u64>,
+    records: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,11 +173,10 @@ fn write_frame(out: &mut impl Write, parts: &[&[u8]]) -> io::Result<()> {
 
 fn read_frame<T: DeserializeOwned>(
     input: &mut io::Take<BufReader<&mut File>>,
-    legacy: bool,
     limit: u64,
 ) -> io::Result<T> {
     let mut size = [0; 8];
-    input.read_exact(if legacy { &mut size[4..] } else { &mut size })?;
+    input.read_exact(&mut size)?;
     let size = u64::from_be_bytes(size);
     if size == 0 || size > limit || size > input.limit() {
         return Err(invalid("invalid snapshot frame length"));
@@ -192,12 +217,13 @@ const CRC_TABLE: [u64; 256] = {
     table
 };
 
-fn checksum(file: &mut File, size: u64) -> io::Result<u64> {
+fn checksum(file: &mut File, size: u64, check: impl Fn() -> io::Result<()>) -> io::Result<u64> {
     file.rewind()?;
     let mut crc = 0;
     let mut remaining = size;
     let mut chunk = [0; CHUNK];
     while remaining > 0 {
+        check()?;
         let count = remaining.min(CHUNK as u64) as usize;
         file.read_exact(&mut chunk[..count])?;
         for byte in &chunk[..count] {
@@ -208,21 +234,13 @@ fn checksum(file: &mut File, size: u64) -> io::Result<u64> {
     Ok(crc)
 }
 
-fn scan_header(
-    input: &mut io::Take<BufReader<&mut File>>,
-    limit: u64,
-) -> io::Result<(Header, bool)> {
+fn scan_header(input: &mut io::Take<BufReader<&mut File>>, limit: u64) -> io::Result<Header> {
     let mut magic = [0; MAGIC.len()];
     input.read_exact(&mut magic)?;
-    let legacy = &magic == LEGACY_MAGIC;
-    if !legacy && &magic != MAGIC {
+    if &magic != MAGIC {
         return Err(invalid("unsupported snapshot format"));
     }
-    let header: Header = read_frame(input, legacy, limit)?;
-    if !legacy && header.records.is_none() {
-        return Err(invalid("missing snapshot record count"));
-    }
-    Ok((header, legacy))
+    read_frame(input, limit)
 }
 
 pub(crate) fn validate(
@@ -248,11 +266,13 @@ fn envelope(
     let mut footer = [0; FOOTER as usize];
     file.seek(SeekFrom::Start(body))?;
     file.read_exact(&mut footer)?;
-    if footer[..8] != size.to_be_bytes() || footer[8..] != checksum(file, body)?.to_be_bytes() {
+    if footer[..8] != size.to_be_bytes()
+        || footer[8..] != checksum(file, body, || Ok(()))?.to_be_bytes()
+    {
         return Err(invalid("snapshot length or checksum mismatch"));
     }
     file.rewind()?;
-    let (header, _) = scan_header(&mut BufReader::new(file).take(body), limits.frame_bytes)?;
+    let header = scan_header(&mut BufReader::new(file).take(body), limits.frame_bytes)?;
     if header.installation != identity.installation_id || header.epoch != identity.epoch {
         return Err(invalid("snapshot belongs to another installation or epoch"));
     }
@@ -291,6 +311,7 @@ fn envelope(
 
 pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
     let identity = db.marker();
+    let build_db = db.clone();
     #[cfg(test)]
     let fault = db
         .run(|handle| Ok(handle.fault.clone()))
@@ -298,6 +319,8 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
         .map_err(io_error)?;
     let mut snapshot = db
         .snapshot_io(move |reader, directory| {
+            let queue = build_db.snapshot_build();
+            queue.check_cancelled()?;
             let tx = reader.transaction().map_err(sql)?;
             let last = last_applied(&tx).map_err(io_error)?;
             let membership = raft_state(&tx, MEMBERSHIP).map_err(io_error)?;
@@ -318,12 +341,11 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 },
                 floor: u64::try_from(floor).map_err(|_| invalid("invalid change floor"))?,
                 latest: u64::try_from(latest).map_err(|_| invalid("invalid change cursor"))?,
-                records: Some(
-                    tx.query_row("SELECT count(*) FROM records", [], |row| {
+                records: tx
+                    .query_row("SELECT count(*) FROM records", [], |row| {
                         row.get::<_, i64>(0)
                     })
                     .map_err(sql)? as u64,
-                ),
             };
             let mut file = tempfile::tempfile_in(directory)?;
             {
@@ -335,6 +357,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                     .map_err(sql)?;
                 let mut rows = statement.query([]).map_err(sql)?;
                 while let Some(row) = rows.next().map_err(sql)? {
+                    queue.check_cancelled()?;
                     let key = row
                         .get_ref(0)
                         .map_err(sql)?
@@ -365,6 +388,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                     .map_err(sql)?;
                 let mut rows = statement.query([]).map_err(sql)?;
                 while let Some(row) = rows.next().map_err(sql)? {
+                    queue.check_cancelled()?;
                     let value = row
                         .get_ref(0)
                         .map_err(sql)?
@@ -374,27 +398,33 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 }
                 out.flush()?;
             }
-            finish(&mut file)?;
+            finish(&mut file, || queue.check_cancelled())?;
             Ok(Snapshot {
                 meta: header.meta,
                 snapshot: file,
             })
         })
         .await?;
+    let publish_db = db.clone();
     db.run(move |handle| {
         Ok((|| {
+            let queue = publish_db.snapshot_build();
+            queue.check_cancelled()?;
             let tx = handle.connection.transaction().map_err(sql)?;
             let current: Option<Meta> = raft_state(&tx, SNAPSHOT_META).map_err(io_error)?;
             if current
                 .as_ref()
                 .is_none_or(|current| current.last_log_id < snapshot.meta.last_log_id)
             {
-                publish(&tx, &mut snapshot.snapshot, &snapshot.meta)?;
+                publish(&tx, &mut snapshot.snapshot, &snapshot.meta, || {
+                    queue.check_cancelled()
+                })?;
                 #[cfg(test)]
                 if let Some(fault) = &handle.fault {
                     fault.snapshot(crate::tests::Point::SnapshotPublish)?;
                 }
             }
+            queue.check_cancelled()?;
             tx.commit().map_err(sql)?;
             snapshot.snapshot.rewind()?;
             Ok(snapshot)
@@ -404,17 +434,22 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
     .map_err(io_error)?
 }
 
-fn finish(file: &mut File) -> io::Result<()> {
+fn finish(file: &mut File, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
     let body = file.stream_position()?;
     let size = body
         .checked_add(FOOTER)
         .ok_or_else(|| invalid("snapshot file length overflow"))?;
-    let crc = checksum(file, body)?;
+    let crc = checksum(file, body, check)?;
     file.write_all(&size.to_be_bytes())?;
     file.write_all(&crc.to_be_bytes())
 }
 
-fn publish(tx: &Connection, file: &mut File, meta: &Meta) -> io::Result<()> {
+fn publish(
+    tx: &Connection,
+    file: &mut File,
+    meta: &Meta,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
     file.rewind()?;
     tx.execute("DELETE FROM snapshot_chunks", []).map_err(sql)?;
     let mut statement = tx
@@ -424,6 +459,7 @@ fn publish(tx: &Connection, file: &mut File, meta: &Meta) -> io::Result<()> {
     let mut bytes = [0; CHUNK];
     let mut position = 0;
     loop {
+        check()?;
         let count = input.read(&mut bytes)?;
         if count == 0 {
             break;
@@ -542,7 +578,7 @@ pub(crate) async fn install(db: &Database, meta: Meta, mut file: File) -> io::Re
                 ],
             )
             .map_err(sql)?;
-            publish(&tx, &mut file, &header.meta)?;
+            publish(&tx, &mut file, &header.meta, || Ok(()))?;
             #[cfg(test)]
             if let Some(fault) = &handle.fault {
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
@@ -606,13 +642,13 @@ fn visit(
 ) -> io::Result<()> {
     file.rewind()?;
     let mut input = BufReader::with_capacity(CHUNK, file).take(body);
-    let (_, legacy) = scan_header(&mut input, frame_limit)?;
+    scan_header(&mut input, frame_limit)?;
     let mut previous_key = Vec::new();
     let mut cursor = header.floor;
     let mut changes = false;
     let mut records = 0;
     while input.limit() != 0 {
-        let row: Row = read_frame(&mut input, legacy, frame_limit)?;
+        let row: Row = read_frame(&mut input, frame_limit)?;
         match &row {
             Row::Record { key, value } => {
                 let encoded = encode(key).map_err(io_error)?;
@@ -637,7 +673,7 @@ fn visit(
         }
         accept(row)?;
     }
-    if header.records.is_some_and(|expected| records != expected) {
+    if records != header.records {
         return Err(invalid("snapshot record count does not match header"));
     }
     if cursor != header.latest {
@@ -658,7 +694,7 @@ fn format_version_is_checked_independently_of_checksum() {
     let mut image = tempfile::tempfile().unwrap();
     let body = b"CNVSNP99";
     image.write_all(body).unwrap();
-    let crc = checksum(&mut image, body.len() as u64).unwrap();
+    let crc = checksum(&mut image, body.len() as u64, || Ok(())).unwrap();
     image
         .write_all(&(body.len() as u64 + FOOTER).to_be_bytes())
         .unwrap();
@@ -670,7 +706,30 @@ fn format_version_is_checked_independently_of_checksum() {
 
     image.rewind().unwrap();
     image.write_all(b"123456789").unwrap();
-    assert_eq!(checksum(&mut image, 9).unwrap(), 0x6C40_DF5F_0B49_7347);
+    assert_eq!(
+        checksum(&mut image, 9, || Ok(())).unwrap(),
+        0x6C40_DF5F_0B49_7347
+    );
+
+    let mut legacy = tempfile::tempfile().unwrap();
+    legacy.write_all(b"CNVSNP01").unwrap();
+    finish(&mut legacy, || Ok(())).unwrap();
+    assert_eq!(
+        validate(&mut legacy, identity, crate::SnapshotLimits::default())
+            .err()
+            .unwrap()
+            .to_string(),
+        "unsupported snapshot format"
+    );
+}
+
+#[test]
+fn snapshot_retry_delay_grows_and_caps() {
+    let seconds = (1..=7)
+        .map(|failures| retry_delay(failures).as_secs())
+        .collect::<Vec<_>>();
+    assert_eq!(seconds, [5, 10, 20, 40, 80, 120, 120]);
+    assert_eq!(retry_delay(u32::MAX), Duration::from_secs(120));
 }
 
 #[tokio::test]
@@ -685,7 +744,7 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
     let before = store.health().await.unwrap().last_applied;
     let mut image = build(&store.database).await.unwrap();
     let limits = SnapshotLimits::default();
-    let (mut header, size) = envelope(&mut image.snapshot, store.marker(), limits).unwrap();
+    let (header, size) = envelope(&mut image.snapshot, store.marker(), limits).unwrap();
     let mut records = Vec::new();
     let mut changes = Vec::new();
     visit(
@@ -750,7 +809,7 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         for row in record_rows.iter().chain(change_rows) {
             write_frame(&mut malformed, &[row]).unwrap();
         }
-        finish(&mut malformed).unwrap();
+        finish(&mut malformed, || Ok(())).unwrap();
         envelope(&mut malformed, store.marker(), limits).unwrap();
         assert_eq!(
             validate(&mut malformed, store.marker(), limits)
@@ -769,21 +828,6 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         assert_eq!(store.health().await.unwrap().last_applied, before);
     }
 
-    let mut legacy = tempfile::tempfile().unwrap();
-    legacy.write_all(LEGACY_MAGIC).unwrap();
-    header.records = None;
-    for frame in [&encode(&header).unwrap()]
-        .into_iter()
-        .chain(records.iter())
-        .chain(&changes)
-    {
-        legacy
-            .write_all(&(frame.len() as u32).to_be_bytes())
-            .unwrap();
-        legacy.write_all(frame).unwrap();
-    }
-    finish(&mut legacy).unwrap();
-    validate(&mut legacy, store.marker(), limits).unwrap();
     store.shutdown().await.unwrap();
 }
 

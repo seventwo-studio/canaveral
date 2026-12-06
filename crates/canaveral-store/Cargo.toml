@@ -5,6 +5,10 @@ edition.workspace = true
 license = "MIT"
 publish = false
 
+[features]
+# Activated by the daemon's test build to park an actual subprocess at bootstrap.
+test-bootstrap-crash = []
+
 [dependencies]
 canaveral-domain = { path = "../canaveral-domain" }
 futures-util = { version = "0.3", default-features = false }

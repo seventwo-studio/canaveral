@@ -474,6 +474,10 @@ pub(crate) enum Point {
 pub(crate) enum Fault {
     Park(Point),
     SnapshotError(Point, Arc<std::sync::atomic::AtomicUsize>),
+    PauseSnapshot {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<std::sync::Barrier>,
+    },
     ScanWal {
         directory: PathBuf,
         needles: Vec<String>,
@@ -509,6 +513,10 @@ impl Fault {
             }
             Self::ScanWal { directory, needles } if point == Point::MidApply => {
                 scan_credentials(directory, needles, true);
+            }
+            Self::PauseSnapshot { entered, release } if point == Point::SnapshotBuild => {
+                entered.notify_one();
+                release.wait();
             }
             _ => {}
         }
@@ -1995,6 +2003,14 @@ async fn create_resumes_only_pending_bootstrap() {
         SqliteStore::create(&path, wrong).await.err(),
         Some(OpenError::ForeignNode { .. })
     ));
+    let wrong = OpenOptions {
+        installation_id: Some(Uuid::new_v4()),
+        ..options
+    };
+    assert!(matches!(
+        SqliteStore::create(&path, wrong).await.err(),
+        Some(OpenError::ForeignInstallation { .. })
+    ));
     let resumed = SqliteStore::create(&path, OpenOptions::default())
         .await
         .unwrap();
@@ -2067,14 +2083,17 @@ async fn optional_snapshot_build_error_retries_without_stopping_raft() {
         .await
         .unwrap();
     store.raft.trigger().snapshot().await.unwrap();
-    tokio::time::timeout(STARTUP_TIMEOUT, async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !store.database.snapshot_build().in_backoff() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert!(store.health().await.unwrap().raft_running);
+    let health = store.health().await.unwrap();
+    assert!(health.raft_running);
+    assert_eq!(health.snapshot_build_failures, 1);
+    assert_eq!(health.snapshot_last_index, None);
     assert!(snapshot::current(&store.database).await.unwrap().is_none());
     store.propose(edit(1)).await.unwrap();
     store
@@ -2085,8 +2104,12 @@ async fn optional_snapshot_build_error_retries_without_stopping_raft() {
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while snapshot::current(&store.database).await.unwrap().is_none() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let health = store.health().await.unwrap();
+            if health.snapshot_last_index.is_some() && health.snapshot_build_failures == 0 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2114,13 +2137,72 @@ async fn log_byte_probe_does_not_take_writer() {
     });
     entered.await.unwrap();
     let bytes = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         store.database.unsnapshotted_log_bytes(),
     )
     .await;
     release.send(()).unwrap();
     writer.await.unwrap();
     assert!(bytes.unwrap().unwrap() > 0);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopping_builder_interrupts_blocking_scan_before_publication() {
+    let dir = tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let fault = Fault::PauseSnapshot {
+        entered: entered.clone(),
+        release: release.clone(),
+    };
+    store
+        .database
+        .run(move |handle| {
+            handle.fault = Some(fault);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let db = store.database.clone();
+    let builder = tokio::spawn(async move { snapshot::build(&db).await });
+    tokio::time::timeout(STARTUP_TIMEOUT, entered.notified())
+        .await
+        .unwrap();
+    store.database.snapshot_build().stop();
+    release.wait();
+    let result = tokio::time::timeout(STARTUP_TIMEOUT, builder)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.err().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert!(snapshot::current(&store.database).await.unwrap().is_none());
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn purge_beyond_durable_snapshot_preserves_log_and_boundary() {
+    use openraft::{storage::RaftLogStorage, RaftLogReader};
+    let dir = tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    let image = snapshot::build(&store.database).await.unwrap();
+    store.propose(edit(1)).await.unwrap();
+    let mut backend = crate::raft::Backend(store.database.clone());
+    let tail = backend.get_log_state().await.unwrap().last_log_id.unwrap();
+    let tail_range = tail.index..=tail.index;
+    assert!(tail > image.meta.last_log_id.unwrap());
+    assert!(backend.purge(tail).await.is_err());
+    assert_eq!(purged(&store).await, None);
+    assert_eq!(
+        backend.try_get_log_entries(tail_range).await.unwrap()[0].log_id,
+        tail
+    );
     store.shutdown().await.unwrap();
 }
 

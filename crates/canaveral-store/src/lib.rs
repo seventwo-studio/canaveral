@@ -129,6 +129,10 @@ pub struct StoreHealth {
     pub snapshot_size_bytes: Option<u64>,
     pub snapshot_install_limit_bytes: u64,
     pub snapshot_approaching_limit: bool,
+    /// Consecutive failures of the optional local builder in this process.
+    pub snapshot_build_failures: u32,
+    /// Last log index covered by the latest durable snapshot.
+    pub snapshot_last_index: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,6 +277,13 @@ impl SqliteStore {
         let database = tokio::task::spawn_blocking(move || Database::open(path, mode))
             .await
             .map_err(|_| OpenError::Storage(StoreError::Unavailable))??;
+        #[cfg(feature = "test-bootstrap-crash")]
+        if matches!(mode, OpenMode::Bootstrap(_))
+            && std::env::var_os("CANAVERAL_TEST_PARK_BOOTSTRAP").is_some()
+        {
+            eprintln!("test fixture parked after durable store identity");
+            std::future::pending::<()>().await;
+        }
         let marker = database.marker();
         let backend = raft::Backend(database.clone());
         let raft = raft::Node::new(
@@ -352,7 +363,7 @@ impl SqliteStore {
 
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
     pub async fn health(&self) -> StorageResult<StoreHealth> {
-        let (last_applied, schema_version, size_bytes, snapshot_size_bytes) =
+        let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
         Ok(StoreHealth {
@@ -361,6 +372,8 @@ impl SqliteStore {
             raft_running: raft::running(&self.raft),
             size_bytes,
             snapshot_size_bytes,
+            snapshot_last_index,
+            snapshot_build_failures: self.database.snapshot_build().consecutive_failures(),
             snapshot_install_limit_bytes,
             snapshot_approaching_limit: snapshot_size_bytes.is_some_and(|size| {
                 size >= snapshot_install_limit_bytes - snapshot_install_limit_bytes / 5
