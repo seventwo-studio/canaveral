@@ -9,7 +9,7 @@ and resume only behind an armed driver deadline. A stop with missing physical
 proof leaves the workload ineligible.
 
 Hosted Linux and macOS run the deterministic driver and recovery tests through
-the required `host-supervisor` matrix job in `validate.yaml`. The process
-entry point, driver interlocks and native timing trials remain integration
+the `core/host-supervisor` matrix job in the required core workflow. The
+process entry point, driver interlocks and native timing trials remain integration
 requirements. The supervisor handles only the host's self-stop layer of
 [cluster fencing](../architecture.md#fencing).

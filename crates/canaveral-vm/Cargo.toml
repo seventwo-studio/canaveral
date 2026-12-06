@@ -30,3 +30,7 @@ canaveral-vm = { path = ".", features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "0.31", features = ["signal"] }
+
+[[test]]
+name = "apple_native"
+harness = false

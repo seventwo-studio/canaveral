@@ -6,5 +6,5 @@
 typedef void (*CanaveralPowerCallback)(void *context, bool sleeping, intptr_t acknowledgement);
 typedef struct CanaveralPowerWatch CanaveralPowerWatch;
 CanaveralPowerWatch *canaveral_power_watch(void *context, CanaveralPowerCallback callback);
-void canaveral_power_acknowledge(CanaveralPowerWatch *watch, intptr_t acknowledgement);
+bool canaveral_power_acknowledge(CanaveralPowerWatch *watch, intptr_t acknowledgement);
 #endif

@@ -681,7 +681,12 @@ fn authenticated_grant_does_not_replace_applied_placement_evidence() {
         Some(Outcome::StartRefused)
     );
     assert_eq!(vm.physical().state, VmState::Stopped);
-    assert_eq!(store.record.unwrap().request, None);
+    let record = store.record.unwrap();
+    assert_eq!(record.request, None);
+    assert_eq!(
+        record.last_report.unwrap().condition,
+        Some(Condition::UnexpectedExecution)
+    );
 }
 
 #[test]
@@ -765,6 +770,10 @@ fn failed_durable_write_and_unreadable_clock_force_fencing() {
     assert_eq!(
         supervisor.record_request(),
         Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        supervisor.report().condition,
+        Some(Condition::DurableStateUnavailable)
     );
     assert_eq!(
         supervisor.dispatch(Event::Start).outcome,
@@ -942,6 +951,8 @@ fn file_recovery_fences_on_every_load_failure() {
     }
     assert!(matches!(store.provision(first_placement(TARGET)),
         Err(RecordError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists));
+    assert!(matches!(store.load(), Err(RecordError::Io(error))
+        if error.kind() == std::io::ErrorKind::NotFound));
     assert!(!path.exists());
 }
 
@@ -1106,4 +1117,171 @@ fn equal_due_reuses_only_the_current_run_and_epoch() {
         supervisor.dispatch(Event::Start).report.inventory.state,
         VmState::Stopped
     );
+}
+
+#[test]
+fn rejects_foreign_and_unusable_grants_and_stops_on_a_shorter_renewal() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut supervisor = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Provision,
+    );
+    let request = supervisor.record_request().unwrap();
+    let foreign = Target {
+        host: origin(55, 0).boot,
+        ..TARGET
+    };
+    let grant = VerifiedEnvelope::from_verified(
+        Grant {
+            target: foreign,
+            placement: PLACEMENT,
+            request,
+            duration_ns: SECOND,
+        },
+        AppliedPlacement {
+            target: foreign,
+            placement: PLACEMENT,
+        },
+        Admission {
+            target: foreign,
+            placement: PLACEMENT,
+            admitted: true,
+            applied_revocation: 4,
+            required_revocation: 4,
+        },
+    );
+    assert_eq!(
+        supervisor.dispatch(Event::Authority(&grant)).outcome,
+        Some(Outcome::WrongTarget)
+    );
+    let invalid = envelope(request, PLACEMENT, limits().max_duration_ns + 1, 4, 4, true);
+    assert_eq!(
+        supervisor.dispatch(Event::Authority(&invalid)).outcome,
+        Some(Outcome::InvalidDeadline)
+    );
+    assert_eq!(vm.physical().state, VmState::Stopped);
+
+    launch(&mut supervisor, 8 * SECOND);
+    vm.advance(SECOND);
+    let shorter = mint(&mut supervisor, PLACEMENT, 3 * SECOND);
+    let report = supervisor.dispatch(Event::Authority(&shorter));
+    assert_eq!(report.outcome, Some(Outcome::NonForwardDeadline));
+    assert_eq!(report.report.armed, None);
+    assert_eq!(vm.physical().state, VmState::Stopped);
+}
+
+#[test]
+fn reports_unannounced_wake_unknown_inventory_and_late_halt_proof() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut supervisor = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Provision,
+    );
+    launch(&mut supervisor, 8 * SECOND);
+    let wake = supervisor.dispatch(Event::Wake).report;
+    assert_eq!(wake.condition, Some(Condition::UnannouncedWake));
+    assert_eq!(wake.inventory.state, VmState::Stopped);
+
+    launch(&mut supervisor, 8 * SECOND);
+    vm.observe_busy.store(true, Relaxed);
+    let uncertain = supervisor.dispatch(Event::Tick).report;
+    assert_eq!(uncertain.condition, Some(Condition::InventoryUnknown));
+    assert_eq!(uncertain.inventory.state, VmState::Stopped);
+
+    vm.timer_blocked.store(true, Relaxed);
+    launch(&mut supervisor, SECOND);
+    let deadline = supervisor.report().armed.unwrap();
+    vm.advance(deadline.complete_by.0 - vm.now().0 + 1);
+    assert_eq!(vm.physical().state, VmState::Running);
+    let late = supervisor.dispatch(Event::Tick).report;
+    assert_eq!(late.condition, Some(Condition::StopBoundUnproven));
+    assert_eq!(late.stop_completed, Some(vm.now()));
+}
+
+#[test]
+fn emergency_reports_driver_error_unknown_generation_and_timeout() {
+    use std::{sync::mpsc, time::Duration};
+
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let mut runner = binding(
+        &vm,
+        &mut store,
+        origin(8, 1),
+        true,
+        true,
+        Recovery::Provision,
+    );
+    launch(&mut runner, 8 * SECOND);
+    let error = DriverError::OutcomeUnknown(ErrorCode::ScriptedFailure);
+    vm.memory
+        .inject(Operation::ContinuousNow, Injection::Before, error);
+    vm.memory
+        .inject(Operation::ForceStop, Injection::Before, error);
+    let report = runner.dispatch(Event::Tick).report;
+    assert_eq!(report.condition, Some(Condition::ClockUncertain));
+    assert_eq!(report.inventory.state, VmState::Unknown);
+    assert_eq!(
+        report.emergency_stop,
+        Some(EmergencyStopResult::DriverError(error))
+    );
+    assert_eq!(vm.physical().state, VmState::Running);
+    assert_eq!(
+        runner.dispatch(Event::Tick).report.inventory.state,
+        VmState::Stopped
+    );
+
+    let vm = TestVm::new();
+    let mut store = MemoryStore {
+        record: Some(initial_record(TARGET, PLACEMENT)),
+        ..MemoryStore::default()
+    };
+    let mut runner = open(
+        &vm,
+        &mut store,
+        origin(8, 1).boot,
+        limits(),
+        true,
+        true,
+        Duration::from_millis(300),
+    );
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    *vm.block_observe.lock().unwrap() = Some((entered, blocked));
+    vm.memory
+        .inject(Operation::ContinuousNow, Injection::Before, error);
+    let timed_out = runner.dispatch(Event::Tick).report;
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        timed_out.emergency_stop,
+        Some(EmergencyStopResult::TimedOut)
+    );
+    assert_eq!(timed_out.inventory.state, VmState::Unknown);
+    release.send(()).unwrap();
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    let unresolved = loop {
+        let report = runner.dispatch(Event::Tick).report;
+        if report.emergency_stop != Some(EmergencyStopResult::TimedOut) {
+            break report;
+        }
+        assert!(
+            std::time::Instant::now() < limit,
+            "released worker did not report"
+        );
+    };
+    assert_eq!(
+        unresolved.emergency_stop,
+        Some(EmergencyStopResult::GenerationUnknown)
+    );
+    assert_eq!(unresolved.stop_completed, None);
 }

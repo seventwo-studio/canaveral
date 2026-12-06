@@ -43,3 +43,71 @@ impl Limits {
             && self.request_timeout >= self.body_timeout
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_reject_zero_and_inconsistent_budgets() {
+        let defaults = Limits::default();
+        assert!(defaults.valid());
+        for invalid in [
+            Limits {
+                connections: 0,
+                ..defaults
+            },
+            Limits {
+                connections: tokio::sync::Semaphore::MAX_PERMITS + 1,
+                ..defaults
+            },
+            Limits {
+                connections_per_prefix: 0,
+                ..defaults
+            },
+            Limits {
+                watch_streams: defaults.connections + 1,
+                ..defaults
+            },
+            Limits {
+                watch_streams: 0,
+                ..defaults
+            },
+            Limits {
+                watches_per_principal: defaults.watch_streams + 1,
+                ..defaults
+            },
+            Limits {
+                watches_per_principal: 0,
+                ..defaults
+            },
+            Limits {
+                watch_ping_interval: Duration::ZERO,
+                ..defaults
+            },
+            Limits {
+                watch_missed_pongs: 0,
+                ..defaults
+            },
+            Limits {
+                header_timeout: Duration::ZERO,
+                ..defaults
+            },
+            Limits {
+                body_timeout: Duration::ZERO,
+                ..defaults
+            },
+            Limits {
+                request_timeout: defaults.body_timeout - Duration::from_secs(1),
+                ..defaults
+            },
+        ] {
+            assert!(!invalid.valid(), "{invalid:?}");
+        }
+        assert!(Limits {
+            request_timeout: defaults.body_timeout,
+            ..defaults
+        }
+        .valid());
+    }
+}

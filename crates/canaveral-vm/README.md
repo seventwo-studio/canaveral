@@ -123,21 +123,47 @@ Any request can receive `error` carrying `DriverError`. The control channel
 has no listening socket. An optional parent-loss grace of up to five seconds
 allows a successor to attach over two 0600 named pipes in the 0700 instance
 directory. The helper pauses before accepting the generation-bound ticket.
-It watches the successor for exit and does not resume automatically. The
-existing deadline remains effective throughout. Grace defaults to zero.
-The service UID and root are trusted. Another process with the service UID
-can read the ticket and tamper with the private state. Use a dedicated
-service identity for isolation from unrelated local processes.
+It rotates the ticket before acknowledging each attachment, checks both
+FIFO device and inode identities when opening and using them, and detaches
+after a malformed frame. A successor can retry within the grace period.
+The helper watches the successor for exit. Resuming requires an explicit
+request and the existing deadline remains effective throughout. Grace
+defaults to zero.
 
-The helper uses a continuous clock and IOKit sleep notifications. It waits
-for pause or stop proof before acknowledging sleep and leaves a guest
-paused after wake. A deadline expiring asleep is enforced on wake. The
-native trial must establish platform behavior and latency before this
-adapter is used for failover.
+The service UID and root are trusted. A same-UID process can read the fresh
+ticket, write or interleave frames, pass another process's PID, and tamper
+with private state. A multi-tenant Mac requires a socket that authenticates
+the peer's audit token and code signature or a dedicated service UID.
 
-The helper hashes an APFS clone of the base descriptor, or hashes the bytes
+The helper polls the continuous clock off the VM actor every 5 ms. It requests
+a framework stop at expiry and calls `_exit` if still alive one second after
+the deadline. The poll and one-second margin depend on host scheduling.
+The native trial measures the resulting latency. It watches parent exit off
+the actor, with a one-second fallback for stop or a verified pause before
+reconnect grace. The helper acknowledges IOKit sleep after a verified pause or stop. On wake it fences
+an expired guest or one whose sleep was never acknowledged. Resuming a
+guest after an acknowledged sleep requires an explicit request.
+
+The Virtualization framework's XPC service runs outside the helper
+process. Even a reaped helper leaves the guest and its disk writer
+indeterminate. The driver reports `OutcomeUnknown` in that case, and the
+supervisor must withhold failover and storage reuse. Recovery checks the
+helper PID and process start time again immediately before signalling a
+reattached helper. Darwin's PID-based signal leaves a scheduling window
+between the identity check and the signal. Positive stop evidence is
+a generation-matched framework stop or a recorded prior host boot. A
+missing rendezvous record provides no boot evidence. A legacy stopped
+state without corroboration may have come from acknowledging helper exit.
+Native qualification must establish service lifetime and stop latency before
+failover.
+
+Off the VM actor, the helper hashes an APFS clone of the base descriptor or the bytes
 it copies from that descriptor when cloning is unavailable. It never uses the
 original base pathname as the framework's disk. The framework's regular-file
-attachment accepts a URL. The helper holds the writable image descriptor and
-checks the named image's inode at attachment and before first start. The
-private directory and trusted UID protect that pathname between checks.
+attachment accepts a URL. The helper holds the writable image descriptor,
+checks the named image's inode at attachment and before first start, and
+requires an existing overlay to match the recorded device, inode, size
+and base digest. Guest writes change the overlay contents. The same UID
+or root could swap a pathname to a different file for the framework's URL
+open and swap it back before the next check. That race is inside the
+trusted UID boundary.

@@ -139,9 +139,8 @@ another binding's call. A lock inside a shared driver can still time out
 multiple instances, so the platform watchdog remains necessary. Each
 synchronous driver call has a bounded wait. Expiry of that wait disables further admission on the binding
 and starts a separate escalation attempt. Rust cannot cancel a blocked driver
-call. The service must quiesce or contain lingering workers before replacing
-the binding, and the driver must reject late mutations to stopped or
-superseded generations. Include scheduling, driver calls and worker timeouts
+call. The driver must reject late mutations to stopped or superseded
+generations. Include scheduling, driver calls and worker timeouts
 when qualifying the `L` and `S` budgets. Use a dedicated privileged boundary
 or service identity and prevent daemon or hypervisor auto-start. Daemon crash
 leaves this process, its durable floor, and the independently armed timer in place.
@@ -157,6 +156,10 @@ unresponsive.
 | Protected mutation handles | Restrict them to the supervisor process. | A second holder can call ordinary `Driver::start` on a prepared instance before supervised start, and can call `arm_deadline` with a later instant in the same epoch. The driver needs durable supervised configuration and caller-bound renewal authority to reject those bypasses. |
 | Linux QEMU | The supervisor owns the paused start, arm and resume sequence. The QEMU watchdog uses a boot-time timer and the VM must run outside any auto-restart unit. | Qualify the generation-bound stop and timer checks at arm and resume, supervise helper and VM containment, and provide pre-wake and supervisor-loss interlocks. A userspace timerfd can react only after an unannounced wake. Test dedicated identity and common-cgroup freeze behavior. |
 | Apple Virtualization | The supervisor configures a supervised, unstarted VM, arms it and then resumes it through the helper. Sleep notifications leave it paused until checked. A successor must never resume on attach alone. | A dead helper does not prove its separate VM service stopped. Qualify an independently runnable timer and physical power-off path even if the helper's main actor blocks. Lost helper and cross-instance contention can leave driver calls uncertain. |
+
+The daemon wiring package must quiesce or contain every outstanding driver
+worker before replacing its binding. A timeout alone does not establish that
+an old driver mutation has finished.
 
 The library and hosted fixtures supply the host state machine and driver
 binding. A service entry point, IPC, independent interlocks, and the native

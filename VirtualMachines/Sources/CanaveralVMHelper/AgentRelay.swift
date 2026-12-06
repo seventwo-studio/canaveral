@@ -1,3 +1,4 @@
+import CanaveralVMHelperCore
 import Darwin
 import Foundation
 import Virtualization
@@ -61,6 +62,9 @@ import Virtualization
                     }
                 }
                 guard peer >= 0 else { close(local); continue }
+                guard makeBlockingRelayDescriptor(local), makeBlockingRelayDescriptor(peer) else {
+                    close(local); close(peer); self?.connection?.close(); self?.connection = nil; continue
+                }
                 await withCheckedContinuation { (complete: CheckedContinuation<Void, Never>) in
                     let workers = DispatchGroup()
                     for (input, output) in [(local, peer), (peer, local)] {

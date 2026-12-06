@@ -22,9 +22,14 @@ const STOP_BOUND: Duration = Duration::from_secs(3);
 
 pub trait Channel: Send {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>>;
-    /// True only when the owned helper has exited and has been reaped.
+    fn broken(&self) -> bool {
+        false
+    }
+    /// True when the identified helper has exited. This says nothing about
+    /// the Virtualization service or the guest.
     fn reaped(&mut self) -> io::Result<bool>;
-    /// Terminate and reap exactly the owned helper within the supplied budget.
+    /// Request termination of the identified helper and check for exit within
+    /// the supplied budget.
     fn terminate(&mut self, limit: Duration) -> io::Result<bool>;
 }
 
@@ -35,6 +40,13 @@ pub enum Recovery {
 }
 
 pub trait Backend: Send + Sync + 'static {
+    /// Only backends with a process-lifetime guarantee for the workload may
+    /// use helper exit as containment evidence. Virtualization has no such proof.
+    fn helper_exit_proves_containment(&self) -> bool {
+        false
+    }
+    /// Drop resources once the caller has confirmed a stop or helper exit.
+    fn release(&self, _run: &RunRef) {}
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
@@ -68,6 +80,8 @@ struct Run {
     reference: RunRef,
     supervised: bool,
     state: VmState,
+    #[serde(default)]
+    framework_stop_confirmed: bool,
 }
 
 struct Session {
@@ -116,11 +130,13 @@ impl Session {
     }
 }
 
+type Sessions = Arc<Mutex<HashMap<Uuid, Session>>>;
+
 pub struct AppleDriver<B> {
     root: PathBuf,
     installation: Uuid,
     backend: Arc<B>,
-    sessions: Arc<Mutex<HashMap<Uuid, Session>>>,
+    sessions: Arc<Mutex<HashMap<Uuid, Sessions>>>,
 }
 
 impl<B> Clone for AppleDriver<B> {
@@ -190,17 +206,52 @@ impl<B: Backend> AppleDriver<B> {
         })
     }
 
-    fn try_lock(&self) -> Result<File> {
+    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
+        let (directory, _) = self.owned(instance)?;
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.root.join(".driver.lock"))
+            .open(directory.join("instance.lock"))
             .map_err(|_| unknown())?;
-        lock.try_lock()
-            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable))?;
-        Ok(lock)
+        let limit = std::time::Instant::now() + Duration::from_millis(250);
+        while lock.try_lock().is_err() {
+            if std::time::Instant::now() >= limit {
+                return Err(DriverError::OutcomeUnknown(
+                    ErrorCode::InstanceLockUnavailable,
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The directory may have been destroyed and recreated while we waited.
+        let (directory, owner) = self.owned(instance)?;
+        Ok((lock, directory, owner))
+    }
+
+    fn instance_sessions(&self, id: Uuid) -> Result<Sessions> {
+        let mut instances = self.sessions.lock().map_err(|_| unknown())?;
+        Ok(instances.entry(id).or_default().clone())
+    }
+
+    fn helper_exit(&self) -> Result<StopOutcome> {
+        if self.backend.helper_exit_proves_containment() {
+            Ok(StopOutcome::ExitedUnverified)
+        } else {
+            Err(DriverError::OutcomeUnknown(
+                ErrorCode::RunContainmentUnverified,
+            ))
+        }
+    }
+
+    fn has_stop_proof(&self, directory: &Path, run: &Run) -> Result<bool> {
+        // Legacy records used Stopped for both confirmed and acknowledged exits.
+        if run.state == VmState::Stopped
+            && (run.framework_stop_confirmed || self.backend.helper_exit_proves_containment())
+        {
+            return Ok(true);
+        }
+        self.backend.stopped_proof(&run.reference, directory)
     }
 
     fn directory(&self, id: Uuid) -> PathBuf {
@@ -217,12 +268,12 @@ impl<B: Backend> AppleDriver<B> {
         Ok((directory, record))
     }
 
-    fn matching(&self, reference: &RunRef) -> Result<(PathBuf, Run)> {
-        let (directory, _) = self.owned(&reference.instance)?;
+    fn lock_matching(&self, reference: &RunRef) -> Result<(File, PathBuf, Run)> {
+        let (lock, directory, _) = self.lock_owned(&reference.instance)?;
         let run = load::<Run>(&directory.join("run.json"))?
             .filter(|run| run.reference == *reference)
             .ok_or(DriverError::Refused(ErrorCode::StaleRun))?;
-        Ok((directory, run))
+        Ok((lock, directory, run))
     }
 
     fn session<'a>(
@@ -232,6 +283,12 @@ impl<B: Backend> AppleDriver<B> {
         run: &Run,
     ) -> Result<Option<&'a mut Session>> {
         use std::collections::hash_map::Entry;
+        if sessions
+            .get(&run.reference.generation)
+            .is_some_and(|session| session.channel.broken())
+        {
+            sessions.remove(&run.reference.generation);
+        }
         let entry = match sessions.entry(run.reference.generation) {
             Entry::Occupied(entry) => return Ok(Some(entry.into_mut())),
             Entry::Vacant(entry) => entry,
@@ -249,17 +306,22 @@ impl<B: Backend> AppleDriver<B> {
         directory: &Path,
         run: &Run,
     ) -> Result<VmState> {
-        if self.backend.stopped_proof(&run.reference, directory)? {
+        if self.has_stop_proof(directory, run)? {
+            sessions.remove(&run.reference.generation);
+            self.backend.release(&run.reference);
             return Ok(VmState::Stopped);
         }
-        if matches!(run.state, VmState::Stopped | VmState::ExitedUnverified) {
-            return Ok(run.state);
+        if run.state == VmState::ExitedUnverified {
+            return self.helper_exit().map(|_| VmState::ExitedUnverified);
         }
         let Some(session) = self.session(sessions, directory, run)? else {
-            return Ok(VmState::ExitedUnverified);
+            self.backend.release(&run.reference);
+            return self.helper_exit().map(|_| VmState::ExitedUnverified);
         };
         if session.channel.reaped().map_err(|_| unknown())? {
-            return Ok(VmState::ExitedUnverified);
+            sessions.remove(&run.reference.generation);
+            self.backend.release(&run.reference);
+            return self.helper_exit().map(|_| VmState::ExitedUnverified);
         }
         match session.call(Request::Observe {
             run: run.reference.clone(),
@@ -268,6 +330,9 @@ impl<B: Backend> AppleDriver<B> {
                 if state.generation == Some(run.reference.generation)
                     && state.state != VmState::Unknown =>
             {
+                if state.state == VmState::ExitedUnverified {
+                    self.helper_exit()?;
+                }
                 Ok(state.state)
             }
             _ => Err(unknown()),
@@ -275,12 +340,15 @@ impl<B: Backend> AppleDriver<B> {
     }
 
     fn start_inner(&self, instance: &InstanceHandle, supervised: bool) -> Result<RunRef> {
-        let _lock = self.try_lock()?;
-        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
-        let (directory, owner) = self.owned(instance)?;
+        let (_lock, directory, owner) = self.lock_owned(instance)?;
+        let cache = self.instance_sessions(instance.id)?;
+        let mut sessions = cache.lock().map_err(|_| unknown())?;
         if let Some(run) = load::<Run>(&directory.join("run.json"))? {
             match self.observe_run(&mut sessions, &directory, &run)? {
-                VmState::Stopped => (),
+                VmState::Stopped => {
+                    sessions.remove(&run.reference.generation);
+                    self.backend.release(&run.reference);
+                }
                 VmState::ExitedUnverified => {
                     return Err(DriverError::Refused(
                         ErrorCode::ProcessExitedWithoutConfirmedVcpuHalt,
@@ -313,6 +381,7 @@ impl<B: Backend> AppleDriver<B> {
             reference: reference.clone(),
             supervised,
             state: VmState::LaunchUnknown,
+            framework_stop_confirmed: false,
         };
         save(&directory.join("run.json"), &run)?;
         let channel = match self.backend.launch(&reference, &directory) {
@@ -350,18 +419,20 @@ impl<B: Backend> AppleDriver<B> {
     }
 
     fn stop_inner(&self, reference: &RunRef) -> Result<StopOutcome> {
-        let _lock = self.try_lock()?;
-        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
-        let (directory, mut run) = self.matching(reference)?;
-        if run.state == VmState::Stopped || self.backend.stopped_proof(reference, &directory)? {
+        let (_lock, directory, mut run) = self.lock_matching(reference)?;
+        let cache = self.instance_sessions(reference.instance.id)?;
+        let mut sessions = cache.lock().map_err(|_| unknown())?;
+        if self.has_stop_proof(&directory, &run)? {
+            sessions.remove(&reference.generation);
+            self.backend.release(reference);
             return Ok(StopOutcome::Stopped);
         }
         if run.state == VmState::ExitedUnverified {
-            return Ok(StopOutcome::ExitedUnverified);
+            return self.helper_exit();
         }
         let result = if let Some(session) = self.session(&mut sessions, &directory, &run)? {
             if session.channel.reaped().map_err(|_| unknown())? {
-                StopOutcome::ExitedUnverified
+                self.helper_exit()
             } else {
                 match session.call(Request::Stop {
                     run: reference.clone(),
@@ -369,13 +440,13 @@ impl<B: Backend> AppleDriver<B> {
                     Ok(Reply::Stopped {
                         generation,
                         outcome: StopOutcome::Stopped,
-                    }) if generation == reference.generation => StopOutcome::Stopped,
+                    }) if generation == reference.generation => Ok(StopOutcome::Stopped),
                     _ if session
                         .channel
                         .terminate(STOP_BOUND - RPC_BOUND)
                         .map_err(|_| unknown())? =>
                     {
-                        StopOutcome::ExitedUnverified
+                        self.helper_exit()
                     }
                     _ => {
                         return Err(DriverError::OutcomeUnknown(
@@ -385,21 +456,24 @@ impl<B: Backend> AppleDriver<B> {
                 }
             }
         } else {
-            StopOutcome::ExitedUnverified
+            self.helper_exit()
         };
+        sessions.remove(&reference.generation);
+        self.backend.release(reference);
+        let result = result?;
+        run.framework_stop_confirmed = result == StopOutcome::Stopped;
         run.state = if result == StopOutcome::Stopped {
             VmState::Stopped
         } else {
             VmState::ExitedUnverified
         };
         save(&directory.join("run.json"), &run)?;
-        sessions.remove(&reference.generation);
         Ok(result)
     }
     fn mutate(&self, reference: &RunRef, command: Request) -> Result<()> {
-        let _lock = self.try_lock()?;
-        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
-        let (directory, run) = self.matching(reference)?;
+        let (_lock, directory, run) = self.lock_matching(reference)?;
+        let cache = self.instance_sessions(reference.instance.id)?;
+        let mut sessions = cache.lock().map_err(|_| unknown())?;
         let session = self
             .session(&mut sessions, &directory, &run)?
             .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
@@ -415,7 +489,6 @@ impl<B: Backend> Driver for AppleDriver<B> {
         self.backend.probe()
     }
     fn list(&self) -> Result<Vec<Prepared>> {
-        let _lock = self.try_lock()?;
         let mut owned = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(|_| unknown())? {
             let path = entry.map_err(|_| unknown())?.path();
@@ -436,10 +509,10 @@ impl<B: Backend> Driver for AppleDriver<B> {
         Ok(owned)
     }
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
-        let _guard = self.sessions.lock().map_err(|_| unknown())?;
         let directory = self.directory(id);
         if let Some(record) = load::<Record>(&directory.join("owner.json"))? {
             if record.instance.installation == self.installation && record.spec == *spec {
+                sync_directory(&self.root)?;
                 return Ok(record.prepared(&directory));
             }
             return Err(DriverError::Refused(
@@ -472,7 +545,18 @@ impl<B: Backend> Driver for AppleDriver<B> {
         };
         save(&stage.path().join("owner.json"), &record)?;
         // A competing preparer cannot replace an already populated directory.
-        fs::rename(stage.path(), &directory).map_err(|_| unknown())?;
+        if fs::rename(stage.path(), &directory).is_err() {
+            if let Some(existing) = load::<Record>(&directory.join("owner.json"))? {
+                if existing.instance.installation == self.installation && existing.spec == *spec {
+                    sync_directory(&self.root)?;
+                    return Ok(existing.prepared(&directory));
+                }
+                return Err(DriverError::Refused(
+                    ErrorCode::InstanceOwnershipOrSpecDiffers,
+                ));
+            }
+            return Err(unknown());
+        }
         sync_directory(&self.root)?;
         Ok(record.prepared(&directory))
     }
@@ -517,15 +601,15 @@ impl<B: Backend> Driver for AppleDriver<B> {
     }
 
     fn observe(&self, instance: &InstanceHandle) -> Result<Observation> {
-        let _lock = self.try_lock()?;
-        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
-        let (directory, _) = match self.owned(instance) {
+        let (_lock, directory, _) = match self.lock_owned(instance) {
             Ok(owned) => owned,
             Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
                 return Ok(Observation::new(VmState::NotOwned, None))
             }
             Err(error) => return Err(error),
         };
+        let cache = self.instance_sessions(instance.id)?;
+        let mut sessions = cache.lock().map_err(|_| unknown())?;
         match load::<Run>(&directory.join("run.json"))? {
             Some(run) => Ok(Observation::new(
                 self.observe_run(&mut sessions, &directory, &run)?,
@@ -535,9 +619,9 @@ impl<B: Backend> Driver for AppleDriver<B> {
         }
     }
     fn acknowledge_exit(&self, reference: &RunRef) -> Result<()> {
-        let _lock = self.try_lock()?;
-        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
-        let (directory, mut run) = self.matching(reference)?;
+        let (_lock, directory, mut run) = self.lock_matching(reference)?;
+        let cache = self.instance_sessions(reference.instance.id)?;
+        let mut sessions = cache.lock().map_err(|_| unknown())?;
         match self.observe_run(&mut sessions, &directory, &run)? {
             VmState::Stopped => Ok(()),
             VmState::ExitedUnverified => {
@@ -548,9 +632,9 @@ impl<B: Backend> Driver for AppleDriver<B> {
         }
     }
     fn destroy(&self, instance: &InstanceHandle) -> Result<()> {
-        let _lock = self.try_lock()?;
-        let mut sessions = self.sessions.try_lock().map_err(|_| unknown())?;
-        let (directory, _) = self.owned(instance)?;
+        let (lock, directory, _) = self.lock_owned(instance)?;
+        let cache = self.instance_sessions(instance.id)?;
+        let mut sessions = cache.lock().map_err(|_| unknown())?;
         if let Some(run) = load::<Run>(&directory.join("run.json"))? {
             if !matches!(
                 self.observe_run(&mut sessions, &directory, &run)?,
@@ -561,10 +645,16 @@ impl<B: Backend> Driver for AppleDriver<B> {
                 ));
             }
             sessions.remove(&run.reference.generation);
+            self.backend.release(&run.reference);
         }
+        self.sessions
+            .lock()
+            .map_err(|_| unknown())?
+            .remove(&instance.id);
         let scratch = tempfile::tempdir_in(&self.root).map_err(|_| unknown())?;
         fs::rename(directory, scratch.path().join("instance")).map_err(|_| unknown())?;
         sync_directory(&self.root)?;
+        drop(lock);
         scratch
             .close()
             .map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))
@@ -578,3 +668,49 @@ impl<B: Backend> Driver for AppleDriver<B> {
 mod native;
 #[cfg(target_os = "macos")]
 pub use native::NativeBackend;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoHelper;
+
+    impl Backend for NoHelper {
+        fn probe(&self) -> Result<Probe> {
+            unreachable!()
+        }
+        fn now(&self) -> Result<ContinuousInstant> {
+            unreachable!()
+        }
+        fn launch(&self, _: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
+            unreachable!()
+        }
+        fn recover(&self, _: &RunRef, _: &Path) -> Result<Recovery> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn unknown_handles_do_not_allocate_locks_or_session_entries() {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("apple-lock-test-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir().unwrap();
+        let installation = Uuid::new_v4();
+        let driver = AppleDriver::new(root.path().to_owned(), installation, NoHelper).unwrap();
+        for id in 0..32 {
+            let handle = InstanceHandle::issue(installation, Uuid::from_u128(id));
+            assert_eq!(driver.observe(&handle).unwrap().state, VmState::NotOwned);
+            assert_eq!(
+                driver.start(&handle),
+                Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            );
+        }
+        assert!(driver.sessions.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}
