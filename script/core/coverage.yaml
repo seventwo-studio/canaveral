@@ -2797,7 +2797,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::heartbeat_listener_authenticates_the_sender_and_refuses_missing_committed_admission
-          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss
           - canaverald-bin::node_enrolment::control::renewal_replication_tests::follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp
   - capabilities:
       - feature:lease-control-committed-issuer-key
@@ -2808,6 +2808,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::applied_confirmation_produces_a_grant_from_the_committed_voter_key
+          - canaverald-bin::node_enrolment::control::renewal_tests::same_boot_clock_regression_does_not_rebase_the_durable_cutoff
           - canaverald::control_proof::tests::renewal_projection_pins_only_the_verified_stable_voters
   - capabilities:
       - feature:lease-control-fixed-epoch-gate
@@ -2823,7 +2824,9 @@ coverage:
     checks:
       - job: core/foundation
         tests:
+          - canaverald-bin::node_enrolment::renewal::omitted_or_oversized_wait_uses_the_cadence_limit
           - canaverald-bin::node_enrolment::control::renewal_tests::fifty_enrolled_hosts_renew_within_one_cadence
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer
   - capabilities:
       - feature:lease-daemon-supervisor-mailbox
       - feature:lease-daemon-host-heartbeat-interval
@@ -2837,11 +2840,14 @@ coverage:
           - canaverald-bin::node_enrolment::member::tests::heartbeat_rejects_a_valid_signature_from_the_wrong_term
   # Not covered: native controller clock jumps or reboots during an in-flight sign.
   - capabilities:
+      - renewal-op:sign_renewal_with_check
       - feature:lease-control-clock-progress-at-signing
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::renewal_tests::stale_term_and_stalled_signer_never_get_a_grant
+          - canaverald-bin::node_enrolment::control::renewal_tests::signing_requires_clock_progress_after_quorum
+          - canaverald-bin::node_enrolment::renewal::signing_clock_tolerates_equal_samples_until_it_advances
   - capabilities:
       - feature:lease-control-boot-origin-clock
     checks:

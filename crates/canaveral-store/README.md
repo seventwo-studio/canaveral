@@ -551,11 +551,16 @@ history. Signing requires a confirmation committed in the current term.
 Supply a suspend-counting `renewal_clock` with a local origin identity.
 The successful apply transaction persists the grant, its position and its
 local cutoff together. Snapshot install conservatively charges a fresh
-wait from the receiver's clock. A new or uncertain origin invalidates the old
-elapsed reading.
-`renewal_cutoff` returns the rebased sample only after the writer commits
-it. The caller must enforce the model's full wait from the returned
-cutoff and keep loss disabled while the clock is unavailable.
+wait from the receiver's clock. A new boot origin needs a durably written
+cutoff and a full wait in that origin. An absent sample or a same-boot sample
+below the durable cutoff makes `renewal_cutoff` unavailable. A restart
+preserves that cutoff until the clock catches up. The caller must enforce
+the model's full wait from the returned cutoff.
+
+`sign_renewal_with_check` gives the daemon a bounded local check after the
+quorum read and confirmation validation. The store rechecks leadership,
+membership, the committed frontier and clock continuity before calling the
+synchronous signer.
 
 The lane clock drives these timings and compaction retries. Openraft's
 leader lease, last-quorum-acknowledged time and metrics use Tokio's monotonic

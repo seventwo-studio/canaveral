@@ -1,13 +1,15 @@
 use super::{
-    renewal_tests::{admit_heartbeat, heartbeat_for, verified_grant},
+    renewal_tests::{
+        admit_heartbeat, enrol_renewal_hosts, heartbeat_for, serve_renewal_listener, verified_grant,
+    },
     *,
 };
 use crate::node_enrolment::member::connect;
 use canaveral_store::{
     replication::{
-        ConsensusGate, ControlEndpoints, DurableChange, MembershipChange, MembershipError,
-        MembershipIntent, MemoryNetwork, Peer, ReplicationOptions, TokioClock,
-        TrustCheckpointArchive,
+        Clock, ConsensusGate, ControlEndpoints, DurableChange, FaultAction, MembershipChange,
+        MembershipError, MembershipIntent, MemoryNetwork, Peer, ReplicationOptions, Task,
+        TokioClock, TrustCheckpointArchive,
     },
     CompactionOptions, OpenOptions, StartupOptions, StoreMarker,
 };
@@ -16,6 +18,30 @@ use canaverald::{control_renewal::ControlRenewalGate, ControlDomainEffect};
 use std::collections::BTreeSet;
 
 const SEED: u64 = 9077;
+const HELD_FRAME: Duration = Duration::from_secs(31);
+
+#[derive(Default)]
+struct FollowerDelay {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Clock for FollowerDelay {
+    fn now(&self) -> std::time::Instant {
+        TokioClock.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> Task<'_, ()> {
+        if duration == HELD_FRAME {
+            Box::pin(async {
+                self.entered.notify_one();
+                self.release.notified().await;
+            })
+        } else {
+            TokioClock.sleep(duration)
+        }
+    }
+}
 
 struct BootstrapPurge(tokio::sync::watch::Sender<u64>);
 
@@ -289,13 +315,27 @@ async fn three_fixed_voters() -> (
     MemoryNetwork,
     Heartbeat,
 ) {
+    let (voters, stores, network, heartbeat, _) =
+        three_fixed_voters_with_clock(Arc::new(TokioClock)).await;
+    (voters, stores, network, heartbeat)
+}
+
+async fn three_fixed_voters_with_clock(
+    clock: Arc<dyn Clock>,
+) -> (
+    Vec<TestVoter>,
+    Vec<Arc<SqliteStore>>,
+    MemoryNetwork,
+    Heartbeat,
+    Actor,
+) {
     let voters = vec![
         TestVoter::new(78).await,
         TestVoter::new(79).await,
         TestVoter::new(80).await,
     ];
     eprintln!("renewal Raft transport seed {SEED}");
-    let network = MemoryNetwork::new(SEED, Arc::new(TokioClock));
+    let network = MemoryNetwork::new(SEED, clock);
     let first = &voters[0];
     let disabled = OrdinaryRenewal::Disabled;
     let (purged, mut purged_through) = tokio::sync::watch::channel(0);
@@ -468,7 +508,7 @@ async fn three_fixed_voters() -> (
         ),
     );
     wait_applied(std::slice::from_ref(&*fixed[lagging]), through).await;
-    (voters, fixed, network, heartbeat)
+    (voters, fixed, network, heartbeat, operator)
 }
 
 async fn wait_snapshot(store: &SqliteStore, index: u64) {
@@ -610,10 +650,7 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         .is_err());
     let former = &voters[old].ca;
     let request = STANDARD.encode(Message::Request(heartbeat).encode().unwrap());
-    let previous = Some(renewal::Attempt {
-        term: before.renewal.term,
-        retry: true,
-    });
+    let previous = Some(renewal::Attempt::new(before.renewal.term, true));
     // The isolated leader cannot emit a grant even to an already connected host.
     if write_frame(
         &mut stream,
@@ -668,10 +705,7 @@ async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
         &voters[new].ca.certificate,
         &voters[0],
         heartbeat,
-        Some(renewal::Attempt {
-            term: old_authority.term,
-            retry: false,
-        }),
+        Some(renewal::Attempt::new(old_authority.term, false)),
     )
     .await;
     assert!(matches!(
@@ -752,13 +786,7 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
             .index,
         grant.renewal.index
     );
-    for attempt in [
-        None,
-        Some(renewal::Attempt {
-            term: grant.renewal.term,
-            retry: true,
-        }),
-    ] {
+    for attempt in [None, Some(renewal::Attempt::new(grant.renewal.term, true))] {
         assert!(matches!(
             heartbeat_exchange(
                 endpoints[disabled],
@@ -778,6 +806,164 @@ async fn disabled_voter_applies_renewal_and_refuses_heartbeat_authority() {
     stop_leader.send(()).unwrap();
     disabled_server.await.unwrap();
     leader_server.await.unwrap();
+    for store in stores {
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn delayed_quorum_does_not_drop_mtls_renewals_or_release_the_active_writer() {
+    const HOST_BUDGET: Duration = Duration::from_millis(1583);
+    let delay = Arc::new(FollowerDelay::default());
+    let (mut voters, stores, network, _, operator) =
+        three_fixed_voters_with_clock(delay.clone()).await;
+    let leader = elected(&voters, &stores, None).await;
+    let leader_id = voters[leader].subject.node_id;
+    let follower = voters[(leader + 1) % voters.len()].subject.node_id;
+    let offline = voters[(leader + 2) % voters.len()].subject.node_id;
+    let store = &stores[leader];
+    let checkpoint = Arc::new(control_proof::current(store).await.unwrap());
+    let authority = &voters[0].ca;
+    let mut hosts = enrol_renewal_hosts(
+        store,
+        operator,
+        authority,
+        voters[leader].directory.path(),
+        &checkpoint,
+        18,
+    )
+    .await;
+    let mut lane = renewal::Lane::new(OrdinaryRenewal::FixedEpoch);
+    let fault = network.clone();
+    let first = std::sync::atomic::AtomicBool::new(true);
+    lane.before_write = Some(Arc::new(move || {
+        if first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            fault
+                .fault_next(follower, leader_id, FaultAction::Delay(HELD_FRAME))
+                .unwrap();
+        }
+    }));
+    let lane = Arc::new(lane);
+    let listener = voters[leader].listener.take().unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let (stop, server) = serve_renewal_listener(
+        listener,
+        store.clone(),
+        voters[leader].directory.path().to_owned(),
+        lane.clone(),
+    );
+    let certificate = &voters[leader].ca.certificate;
+    let (first_key, first_issued, first_request) = hosts.pop().unwrap();
+    let (next_key, next_issued, next_request) = hosts.pop().unwrap();
+    let mut first = connect_heartbeat(endpoint, certificate, (&first_key, &first_issued)).await;
+    let mut streams = Vec::new();
+    for (key, issued, heartbeat) in &hosts {
+        let stream = connect_heartbeat(endpoint, certificate, (key, issued)).await;
+        streams.push((stream, *heartbeat));
+    }
+    for node in [leader_id, follower] {
+        network.cut(node, offline, true);
+        network.cut(offline, node, true);
+    }
+    let term = store.leader_command_authority().await.unwrap().term;
+    send_heartbeat(
+        &mut first,
+        first_request,
+        Some(renewal::Attempt::with_budget(
+            term,
+            false,
+            HOST_BUDGET - Duration::from_millis(75),
+        )),
+    )
+    .await;
+    tokio::time::timeout(HOST_BUDGET, delay.entered.notified())
+        .await
+        .expect("seed 9077: renewal did not reach the follower needed for quorum");
+    first.shutdown().await.unwrap();
+    let closed = tokio::time::timeout(HOST_BUDGET, first.read(&mut [0]))
+        .await
+        .expect("seed 9077: disconnected client still owns the request");
+    assert!(
+        matches!(closed, Ok(0))
+            || closed.is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    drop(first);
+    assert!(
+        lane.writer_active(),
+        "the quorum write still owns the renewal lane"
+    );
+    assert_eq!(lane.available(), 63);
+
+    let mut requests = JoinSet::new();
+    for (index, (mut stream, heartbeat)) in streams.into_iter().enumerate() {
+        let checkpoint = checkpoint.clone();
+        requests.spawn(async move {
+            let budget = if index == 0 {
+                Duration::from_millis(75)
+            } else {
+                HOST_BUDGET - Duration::from_millis(75)
+            };
+            let reply = tokio::time::timeout(HOST_BUDGET, async {
+                send_heartbeat(
+                    &mut stream,
+                    heartbeat,
+                    Some(renewal::Attempt::with_budget(term, false, budget)),
+                )
+                .await;
+                read_frame::<Reply>(&mut stream, REPLY_LIMIT).await.unwrap()
+            })
+            .await
+            .expect("seed 9077: host got neither grant nor refusal inside its budget");
+            let granted = match reply {
+                Reply::Renewal { .. } => {
+                    assert_eq!(verified_grant(reply, &checkpoint).heartbeat, heartbeat);
+                    true
+                }
+                Reply::RenewalRefused {
+                    reason: renewal::Refused::Unavailable | renewal::Refused::Busy,
+                    ..
+                } => false,
+                _ => panic!("seed 9077: host got a non-retryable response"),
+            };
+            (index, granted)
+        });
+    }
+    // Keep the delayed frame held until one short-budget caller is explicitly
+    // refused. The other callers may then be served or refused by their deadline.
+    let mut answered = 0;
+    while let Some(answer) = requests.join_next().await {
+        let (index, granted) = answer.unwrap();
+        if index == 0 {
+            assert!(!granted);
+            delay.release.notify_one();
+        }
+        answered += 1;
+    }
+    assert_eq!(answered, 16);
+    let mut next = connect_heartbeat(endpoint, certificate, (&next_key, &next_issued)).await;
+    let granted = tokio::time::timeout(HOST_BUDGET, async {
+        send_heartbeat(
+            &mut next,
+            next_request,
+            Some(renewal::Attempt::with_budget(
+                term,
+                true,
+                HOST_BUDGET - Duration::from_millis(75),
+            )),
+        )
+        .await;
+        read_frame::<Reply>(&mut next, REPLY_LIMIT).await.unwrap()
+    })
+    .await
+    .expect("seed 9077: renewal did not resume after the delayed writer");
+    assert_eq!(verified_grant(granted, &checkpoint).heartbeat, next_request);
+    stop.send(()).unwrap();
+    server.await.unwrap();
     for store in stores {
         Arc::try_unwrap(store)
             .ok()
@@ -808,7 +994,7 @@ async fn propose_over_mtls(
         ca,
         client,
         heartbeat,
-        Some(renewal::Attempt { term, retry: false }),
+        Some(renewal::Attempt::new(term, false)),
     )
     .await
 }
@@ -821,8 +1007,20 @@ async fn heartbeat_exchange(
     attempt: Option<renewal::Attempt>,
 ) -> Reply {
     let mut stream = heartbeat_connection(endpoint, ca, client).await;
+    send_heartbeat(&mut stream, heartbeat, attempt).await;
+    tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn send_heartbeat(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    heartbeat: Heartbeat,
+    attempt: Option<renewal::Attempt>,
+) {
     write_frame(
-        &mut stream,
+        stream,
         &Request::Heartbeat {
             envelope: STANDARD.encode(Message::Request(heartbeat).encode().unwrap()),
             attempt,
@@ -831,10 +1029,6 @@ async fn heartbeat_exchange(
     )
     .await
     .unwrap();
-    tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT))
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 async fn heartbeat_connection(
@@ -842,14 +1036,18 @@ async fn heartbeat_connection(
     root: &PublicControlCa,
     client: &TestVoter,
 ) -> tokio_rustls::client::TlsStream<TcpStream> {
+    connect_heartbeat(endpoint, root, (&client.leaf_key, &client.issued)).await
+}
+
+async fn connect_heartbeat(
+    endpoint: SocketAddr,
+    root: &PublicControlCa,
+    identity: (&KeyPair, &Issued),
+) -> tokio_rustls::client::TlsStream<TcpStream> {
     tokio::time::timeout(DEADLINE, async {
         loop {
-            if let Ok(stream) = connect(
-                &[endpoint],
-                std::slice::from_ref(root),
-                Some((&client.leaf_key, &client.issued)),
-            )
-            .await
+            if let Ok(stream) =
+                connect(&[endpoint], std::slice::from_ref(root), Some(identity)).await
             {
                 return stream;
             }

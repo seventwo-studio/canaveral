@@ -455,6 +455,8 @@ pub(crate) struct Listener {
     #[cfg(test)]
     test_handshake_pool: Option<tokio::sync::oneshot::Sender<Arc<Semaphore>>>,
     #[cfg(test)]
+    test_renewal_lane: Option<Arc<renewal::Lane>>,
+    #[cfg(test)]
     freeze_reanchors: bool,
 }
 
@@ -475,6 +477,8 @@ impl Listener {
             test_peers: TestPeers::default(),
             #[cfg(test)]
             test_handshake_pool: None,
+            #[cfg(test)]
+            test_renewal_lane: None,
             #[cfg(test)]
             freeze_reanchors: false,
         }
@@ -580,6 +584,8 @@ pub(crate) async fn listen(
     let visitors = Arc::new(Semaphore::new(16));
     let issuance = Arc::new(Mutex::new(()));
     let renewal_lane = Arc::new(renewal::Lane::new(listener.renewal));
+    #[cfg(test)]
+    let renewal_lane = listener.test_renewal_lane.take().unwrap_or(renewal_lane);
     let mut connections = JoinSet::new();
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     let mut changes = signal.as_ref().map(ChangeSignal::subscribe);
@@ -588,6 +594,7 @@ pub(crate) async fn listen(
             biased;
             _ = stop.changed() => {
                 connections.shutdown().await;
+                renewal_lane.drain().await;
                 return;
             }
             _ = async {
@@ -955,7 +962,7 @@ impl Window {
 
 #[derive(Clone, Copy)]
 struct Services<'a> {
-    store: &'a SqliteStore,
+    store: &'a Arc<SqliteStore>,
     ca: &'a Authority,
     issuance: &'a Mutex<()>,
     lifetime: u64,
@@ -1005,13 +1012,22 @@ async fn connection(
     }
     if let Request::Heartbeat { envelope, attempt } = request {
         let reply = match peer {
-            Some(chain) => match renewal_reply(services, &chain, &envelope, attempt).await {
-                Ok(reply) => reply,
-                Err(Failure::Api(code)) => Reply::Rejected { code },
-                Err(_) => Reply::Rejected {
-                    code: ErrorCode::Unavailable,
-                },
-            },
+            Some(chain) => {
+                let mut unexpected = [0];
+                let budget = attempt.map_or(DEADLINE - HANDSHAKE_TIMEOUT, renewal::Attempt::budget);
+                tokio::select! {
+                    biased;
+                    // This protocol carries a single request per connection.
+                    // EOF or extra bytes cancel a waiter before it takes its turn.
+                    _ = stream.read(&mut unexpected) => return Ok(()),
+                    _ = tokio::time::sleep(budget) => renewal::Refused::Unavailable.reply(),
+                    result = renewal_reply(services, &chain, &envelope, attempt) => match result {
+                        Ok(reply) => reply,
+                        Err(Failure::Api(code)) if code != ErrorCode::Unavailable => Reply::Rejected { code },
+                        Err(_) => renewal::Refused::Unavailable.reply(),
+                    },
+                }
+            }
             None => Reply::Rejected {
                 code: ErrorCode::InvalidCredentials,
             },
@@ -1128,9 +1144,10 @@ async fn checkpoint_reply(
     if proof.signatures.is_empty() {
         let key = key_from_base64(&services.ca.private_key)?;
         let signer = services.ca.node.node_id;
-        let signature = control_proof::attest(services.store, &proof.checkpoint, signer, &key)
-            .await
-            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
+        let signature =
+            control_proof::attest(services.store.as_ref(), &proof.checkpoint, signer, &key)
+                .await
+                .map_err(|_| Failure::Api(ErrorCode::Unavailable))?;
         proof.signatures.insert(signer, signature);
     }
     Ok(Some(proof))
@@ -1326,7 +1343,7 @@ async fn report(
                     && node.cluster.control_set_confirmation.as_ref() == Some(&confirmation)
             }) {
                 propose(
-                    store,
+                    store.as_ref(),
                     signal,
                     Actor::Node(subject.actor()),
                     Mutation::ConfirmControlSet {
@@ -1340,7 +1357,7 @@ async fn report(
         }
     }
     propose(
-        store,
+        store.as_ref(),
         signal,
         Actor::Node(subject.actor()),
         Mutation::ReportInventory {

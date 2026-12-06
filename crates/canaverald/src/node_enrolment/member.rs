@@ -1,7 +1,7 @@
 use super::*;
 use canaveral_supervisor::{
     renewal::{Heartbeat, Message, VerifiedEnvelope, HEARTBEAT_INTERVAL},
-    Outcome as SupervisorOutcome,
+    BootClock, Outcome as SupervisorOutcome,
 };
 use canaverald::control_renewal::{roster_from_verified_checkpoint, HostHeartbeats};
 use clap::Args;
@@ -580,12 +580,13 @@ async fn drive_heartbeats(
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut worker = HeartbeatWorker::default();
+    let clock = BootClock::open();
     loop {
         heartbeat.tick().await;
         let state = latest.borrow().clone();
         if tokio::time::timeout(
             HEARTBEAT_INTERVAL,
-            renewal_tick(&execution, &state, key, &mut worker),
+            renewal_tick(&execution, &state, key, clock.as_ref(), &mut worker),
         )
         .await
         .is_err()
@@ -613,6 +614,7 @@ struct HeartbeatWorker {
 enum ContactFailure {
     NoVerifiedControl,
     SupervisorUnavailable,
+    ClockUnavailable,
     Timeout,
     Tls,
     Transport,
@@ -639,6 +641,7 @@ async fn renewal_tick(
     execution: &HostHeartbeats,
     state: &MemberState,
     key: &KeyPair,
+    clock: Option<&BootClock>,
     worker: &mut HeartbeatWorker,
 ) {
     let request = match execution.record_request(worker.pending.challenge).await {
@@ -659,7 +662,7 @@ async fn renewal_tick(
         }
     };
     worker.pending.challenge = Some(request.request.challenge);
-    if let Some(reply) = submit_heartbeat(state, key, request, worker).await {
+    if let Some(reply) = submit_heartbeat(state, key, request, clock, worker).await {
         execution.deliver(reply).await;
         worker.pending = PendingHeartbeat::default();
     }
@@ -678,6 +681,7 @@ async fn submit_heartbeat(
     state: &MemberState,
     key: &KeyPair,
     heartbeat: Heartbeat,
+    clock: Option<&BootClock>,
     worker: &mut HeartbeatWorker,
 ) -> Option<VerifiedEnvelope> {
     let setup = || {
@@ -718,11 +722,30 @@ async fn submit_heartbeat(
     {
         endpoints[..=index].rotate_right(1);
     }
-    let budget = (HEARTBEAT_INTERVAL - Duration::from_millis(250)) / count as u32;
+    let budget = renewal::contact_budget() / count as u32;
     for endpoint in endpoints {
-        let result = tokio::time::timeout(
-            budget,
-            contact.attempt(endpoint, &mut worker.pending, &mut worker.preferred),
+        let Some((origin, now)) = clock.and_then(BootClock::sample_non_decreasing) else {
+            worker.condition(ContactFailure::ClockUnavailable);
+            return None;
+        };
+        let remaining = now
+            .0
+            .checked_sub(heartbeat.request.sent.0)
+            .filter(|_| origin == heartbeat.request.origin.boot)
+            .and_then(|age| heartbeat.policy.duration.0.checked_sub(age));
+        let Some(remaining) = remaining else {
+            worker.condition(ContactFailure::ClockUnavailable);
+            return None;
+        };
+        let deadline = tokio::time::Instant::now() + budget.min(Duration::from_nanos(remaining));
+        let result = tokio::time::timeout_at(
+            deadline,
+            contact.attempt(
+                endpoint,
+                deadline,
+                &mut worker.pending,
+                &mut worker.preferred,
+            ),
         )
         .await;
         match result {
@@ -756,6 +779,7 @@ impl HeartbeatContact<'_> {
     async fn attempt(
         &self,
         mut endpoint: SocketAddr,
+        deadline: tokio::time::Instant,
         pending: &mut PendingHeartbeat,
         preferred: &mut Option<SocketAddr>,
     ) -> Result<VerifiedEnvelope, ContactFailure> {
@@ -791,10 +815,15 @@ impl HeartbeatContact<'_> {
             .await
             .map_err(|_| ContactFailure::Tls)?;
         let previous = pending.submitted_term;
-        let attempt = renewal::Attempt {
-            term,
-            retry: previous == Some(term),
-        };
+        // Reserve time for the response and carry only a relative work budget.
+        // The sender's boot clock is not comparable across nodes.
+        let budget = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_millis(50));
+        if budget.as_millis() == 0 {
+            return Err(ContactFailure::Timeout);
+        }
+        let attempt = renewal::Attempt::with_budget(term, previous == Some(term), budget);
         // A cancelled or failed write can still reach the leader.
         pending.submitted_term = Some(term);
         let reply = exchange_heartbeat(
@@ -1049,9 +1078,12 @@ mod tests {
             checkpoint,
             key,
             issued,
-            heartbeat,
+            mut heartbeat,
             signer,
         } = heartbeat_tls().await;
+        let (origin, now) = BootClock::open().unwrap().sample().unwrap();
+        heartbeat.request.origin.boot = origin;
+        heartbeat.request.sent = now;
         let endpoint = listener.local_addr().unwrap();
         let stalled_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stalled_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1101,6 +1133,8 @@ mod tests {
                     let attempt = attempt.unwrap();
                     assert_eq!(attempt.term, term);
                     assert_eq!(attempt.retry, round > 0);
+                    assert!(!attempt.budget().is_zero());
+                    assert!(attempt.budget() < Duration::from_millis(1584));
                     if round == 0 {
                         continue; // Lose the first reply.
                     }

@@ -1,7 +1,10 @@
 use super::*;
 use crate::node_enrolment::member::connect;
 use canaveral_store::{
-    replication::{EnrolledPeers, ReplicationOptions, TlsTransport},
+    replication::{
+        ConsensusGate, EnrolledPeers, GateDecision, GateRequest, RenewalInstant,
+        ReplicationOptions, TlsTransport,
+    },
     CompactionOptions, OpenOptions, StartupOptions,
 };
 use canaveral_supervisor::{
@@ -13,6 +16,53 @@ use canaverald::{
     control_renewal::{roster_from_verified_checkpoint, ControlRenewalGate},
     ControlDomainEffect,
 };
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+struct TestSigningClock {
+    policy: ControlRenewalGate,
+    elapsed: AtomicU64,
+    post_quorum: AtomicBool,
+}
+
+impl TestSigningClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            policy: ControlRenewalGate::new(OrdinaryRenewal::FixedEpoch),
+            elapsed: AtomicU64::new(120_000_000_000),
+            post_quorum: AtomicBool::new(false),
+        })
+    }
+}
+
+impl ConsensusGate for TestSigningClock {
+    fn check(&self, request: GateRequest<'_>) -> GateDecision {
+        self.policy.check(request)
+    }
+
+    fn is_renewal(&self, command: &Command) -> bool {
+        self.policy.is_renewal(command)
+    }
+
+    fn requires_leader_proof(&self, command: &Command) -> bool {
+        self.policy.requires_leader_proof(command)
+    }
+
+    fn renewal_clock(&self) -> Option<RenewalInstant> {
+        Some(RenewalInstant {
+            origin: Uuid::from_u128(99),
+            elapsed_nanos: self.elapsed.load(Ordering::Acquire),
+        })
+    }
+
+    fn validate_renewal_signing(
+        &self,
+        command: &Command,
+        reader: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        self.post_quorum.store(true, Ordering::Release);
+        self.policy.validate_renewal_signing(command, reader)
+    }
+}
 
 struct RenewalFixture {
     directory: tempfile::TempDir,
@@ -66,6 +116,13 @@ impl RenewalFixture {
     }
 
     async fn start_with_compaction(compaction: CompactionOptions) -> Self {
+        Self::start_with_gate(compaction, None).await
+    }
+
+    async fn start_with_gate(
+        compaction: CompactionOptions,
+        fixed_gate: Option<Arc<dyn ConsensusGate>>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let listener = TcpListener::bind(address).await.unwrap();
@@ -89,14 +146,18 @@ impl RenewalFixture {
             .await
             .unwrap(),
         );
-        let options = |feature| {
+        let options = |feature: OrdinaryRenewal| {
             let mut options = ReplicationOptions::new(transport.clone());
             options.bootstrap_ca = Some(authority.certificate.clone());
             options.bootstrap_leaf_spki = Some(key.subject_public_key_info());
             options.bootstrap_control_endpoints = vec![endpoint];
             options.bootstrap_api_address = Some(endpoint);
             options.membership_domain_effect = Some(Arc::new(ControlDomainEffect));
-            options.gate = Arc::new(ControlRenewalGate::new(feature));
+            if let Some(gate) = fixed_gate.as_ref().filter(|_| feature.enabled()) {
+                options.gate = gate.clone();
+            } else {
+                options.gate = Arc::new(ControlRenewalGate::new(feature));
+            }
             options
         };
         let path = directory.path().join("store.sqlite3");
@@ -472,8 +533,12 @@ async fn heartbeat_listener_authenticates_the_sender_and_refuses_missing_committ
         ..
     } = fixture;
     let endpoint = listener.local_addr().unwrap();
-    let (stop, server) =
-        serve_renewal_listener(listener, store.clone(), directory.path().to_owned());
+    let (stop, server) = serve_renewal_listener(
+        listener,
+        store.clone(),
+        directory.path().to_owned(),
+        Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch)),
+    );
     let attempt = first_attempt(&store).await;
     let send = async |message: Heartbeat, authenticated: bool| {
         let mut stream = tokio::time::timeout(DEADLINE, async {
@@ -568,16 +633,14 @@ async fn heartbeat_listener_authenticates_the_sender_and_refuses_missing_committ
 }
 
 async fn first_attempt(store: &SqliteStore) -> renewal::Attempt {
-    renewal::Attempt {
-        term: store.leader_command_authority().await.unwrap().term,
-        retry: false,
-    }
+    renewal::Attempt::new(store.leader_command_authority().await.unwrap().term, false)
 }
 
-fn serve_renewal_listener(
+pub(super) fn serve_renewal_listener(
     listener: TcpListener,
     store: Arc<SqliteStore>,
     directory: std::path::PathBuf,
+    lane: Arc<renewal::Lane>,
 ) -> (tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>) {
     let (stop, receiver) = tokio::sync::watch::channel(());
     let server = {
@@ -587,6 +650,7 @@ fn serve_renewal_listener(
                     socket: Some(listener),
                     replicated: true,
                     renewal: OrdinaryRenewal::FixedEpoch,
+                    test_renewal_lane: Some(lane),
                     ..Listener::new(None)
                 },
                 store,
@@ -603,7 +667,7 @@ fn serve_renewal_listener(
 }
 
 #[tokio::test]
-async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
+async fn same_term_retry_over_mtls_survives_queue_cancellation_and_reply_loss() {
     let fixture = RenewalFixture::start_with_compaction(CompactionOptions {
         entries: None,
         bytes: Some(1),
@@ -624,8 +688,13 @@ async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
         ..
     } = fixture;
     let endpoint = listener.local_addr().unwrap();
-    let (stop, server) =
-        serve_renewal_listener(listener, store.clone(), directory.path().to_owned());
+    let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
+    let (stop, server) = serve_renewal_listener(
+        listener,
+        store.clone(),
+        directory.path().to_owned(),
+        lane.clone(),
+    );
     let write = async |message: Heartbeat, attempt| {
         let mut stream = tokio::time::timeout(DEADLINE, async {
             let mut poll = tokio::time::interval(Duration::from_millis(20));
@@ -665,18 +734,36 @@ async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
     let Reply::RenewalReady { term } = receive(write(heartbeat, None).await).await else {
         panic!("missing local leader term");
     };
-    let retry = Some(renewal::Attempt { term, retry: true });
+    let retry = Some(renewal::Attempt::new(term, true));
+    let first = renewal::Attempt::new(term, false);
+    let blocked = lane.pause().await;
+    let queued = write(heartbeat, Some(first)).await;
+    wait_for_renewal_slots(&lane, 63).await;
+    drop(queued);
+    wait_for_renewal_slots(&lane, 64).await;
     assert!(matches!(
-        receive(write(heartbeat, retry).await).await,
+        receive(
+            write(
+                heartbeat,
+                Some(renewal::Attempt::with_budget(
+                    term,
+                    false,
+                    Duration::from_millis(100)
+                )),
+            )
+            .await
+        )
+        .await,
         Reply::RenewalRefused {
-            reason: renewal::Refused::RequestExpired,
+            reason: renewal::Refused::Unavailable,
             leader: None
         }
     ));
     assert_eq!(store.renewal_cutoff().await.unwrap(), None);
-    let first = renewal::Attempt { term, retry: false };
-    // Deliver the request, then drop the socket without consuming the reply.
-    drop(write(heartbeat, Some(first)).await);
+    drop(blocked);
+    // The host marked this term as submitted before the original write, even
+    // though neither abandoned connection made it to the writer.
+    let lost = write(heartbeat, retry).await;
     let committed = tokio::time::timeout(DEADLINE, async {
         let mut poll = tokio::time::interval(Duration::from_millis(20));
         loop {
@@ -688,6 +775,7 @@ async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
     })
     .await
     .unwrap();
+    drop(lost);
     let mut later = heartbeat;
     later.request.challenge += 1;
     later.request.sent.0 += 1;
@@ -721,7 +809,6 @@ async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
     let mut other = heartbeat;
     other.execution.generation = Uuid::from_u128(95);
     admit_with_permit(&store, issued.subject, other, 9).await;
-    let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
     for _ in 0..64 {
         let fresh = renewal::grant(
             &store,
@@ -781,10 +868,11 @@ async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
     let mut options = ReplicationOptions::new(transport);
     options.gate = Arc::new(ControlRenewalGate::new(OrdinaryRenewal::FixedEpoch));
     options.membership_domain_effect = Some(Arc::new(ControlDomainEffect));
-    let reopened =
+    let reopened = Arc::new(
         SqliteStore::open_replicated(directory.path().join("store.sqlite3"), marker, options)
             .await
-            .unwrap();
+            .unwrap(),
+    );
     let new_attempt = first_attempt(&reopened).await;
     assert!(new_attempt.term > term);
     assert!(matches!(
@@ -812,27 +900,53 @@ async fn same_term_retry_over_mtls_recovers_a_lost_reply_and_refuses_a_miss() {
         .unwrap(),
         &checkpoint,
     );
-    reopened.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn fifty_enrolled_hosts_renew_within_one_cadence() {
-    let fixture = RenewalFixture::start().await;
-    let inventory = canaverald::inventory(fixture.directory.path(), false)
+    Arc::try_unwrap(reopened)
+        .ok()
+        .unwrap()
+        .shutdown()
         .await
         .unwrap();
+}
+
+async fn wait_for_renewal_slots(lane: &renewal::Lane, expected: usize) {
+    // The queue deadline is 4.75 s. Returning a disconnected caller's slot
+    // must not depend on that deadline, even when the writer is blocked.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(5));
+        while lane.available() != expected {
+            poll.tick().await;
+        }
+    })
+    .await
+    .expect("renewal queue did not release its abandoned slot");
+}
+
+pub(super) async fn enrol_renewal_hosts(
+    store: &SqliteStore,
+    operator: Actor,
+    issuer: &Authority,
+    directory: &Path,
+    checkpoint: &Checkpoint,
+    count: u128,
+) -> Vec<(KeyPair, Issued, Heartbeat)> {
+    let issuer_subject = SubjectId {
+        installation_id: issuer.installation,
+        node_id: issuer.node.node_id,
+        incarnation: issuer.node.incarnation,
+    };
+    let inventory = canaverald::inventory(directory, false).await.unwrap();
     let mut hosts = Vec::new();
-    for index in 0..50_u128 {
+    for index in 0..count {
         let subject = SubjectId {
             node_id: Uuid::from_u128(10_000 + index),
-            ..fixture.subject
+            ..issuer_subject
         };
         let codec = CredentialKind::Join;
         let verifier = codec.verifier(&codec.generate().unwrap()).unwrap();
         let client_key = key().unwrap();
         for (sequence, (actor, mutation)) in [
             (
-                fixture.operator,
+                operator,
                 Mutation::CreateJoinToken {
                     id: Uuid::from_u128(20_000 + index),
                     verifier,
@@ -857,13 +971,13 @@ async fn fifty_enrolled_hosts_renew_within_one_cadence() {
                 },
             ),
             (
-                Actor::Node(fixture.subject.actor()),
+                Actor::Node(issuer_subject.actor()),
                 Mutation::ActivateNode {
                     node: subject.actor(),
                     certificate_fingerprint: format!("host-fingerprint-{index}"),
                     certificate_issuer: ControlCaIssuer {
-                        node_id: fixture.subject.node_id,
-                        ca_fingerprint: fixture.authority.certificate.fingerprint().into(),
+                        node_id: issuer_subject.node_id,
+                        ca_fingerprint: issuer.certificate.fingerprint().into(),
                     },
                     control_ca: None,
                 },
@@ -874,7 +988,7 @@ async fn fifty_enrolled_hosts_renew_within_one_cadence() {
         {
             let id = Uuid::from_u128(40_000 + index * 3 + sequence as u128);
             propose(
-                &*fixture.store,
+                store,
                 None,
                 actor,
                 mutation,
@@ -886,15 +1000,31 @@ async fn fifty_enrolled_hosts_renew_within_one_cadence() {
             .await
             .unwrap();
         }
-        let mut heartbeat = heartbeat_for(subject, &fixture.checkpoint);
+        let mut heartbeat = heartbeat_for(subject, checkpoint);
         heartbeat.execution.generation = Uuid::from_u128(30_000 + index);
-        admit_with_permit(&fixture.store, subject, heartbeat, 100 + index as u64).await;
-        hosts.push((subject, heartbeat));
+        admit_with_permit(store, subject, heartbeat, 100 + index as u64).await;
+        let issued = issuer.issue(subject, &client_key, 600).unwrap();
+        hosts.push((client_key, issued, heartbeat));
     }
+    hosts
+}
+
+#[tokio::test]
+async fn fifty_enrolled_hosts_renew_within_one_cadence() {
+    let fixture = RenewalFixture::start().await;
+    let hosts = enrol_renewal_hosts(
+        &fixture.store,
+        fixture.operator,
+        &fixture.authority,
+        fixture.directory.path(),
+        &fixture.checkpoint,
+        50,
+    )
+    .await;
     let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
     let attempt = Some(first_attempt(&fixture.store).await);
     let mut calls = JoinSet::new();
-    for (subject, heartbeat) in hosts {
+    for (_, issued, heartbeat) in hosts {
         let store = fixture.store.clone();
         let checkpoint = fixture.checkpoint.clone();
         let certificate = fixture.authority.certificate.clone();
@@ -906,7 +1036,7 @@ async fn fifty_enrolled_hosts_renew_within_one_cadence() {
                 &store,
                 (OrdinaryRenewal::FixedEpoch, &lane),
                 Some(&checkpoint),
-                subject,
+                issued.subject,
                 (&certificate, &private_key),
                 &envelope,
                 attempt,
@@ -948,7 +1078,7 @@ async fn stale_term_and_stalled_signer_never_get_a_grant() {
         fixture.authority.private_key.as_str(),
     );
     let mut lane = renewal::Lane::new(OrdinaryRenewal::FixedEpoch);
-    lane.test_clock = Some(|| (Uuid::from_u128(99), LeaseInstant(100)));
+    lane.test_clock = Some(Arc::new(|| (Uuid::from_u128(99), LeaseInstant(100))));
     let stalled = Arc::new(lane);
     assert!(matches!(
         renewal::grant(
@@ -956,10 +1086,7 @@ async fn stale_term_and_stalled_signer_never_get_a_grant() {
             &fixture.checkpoint,
             heartbeat,
             ca,
-            renewal::Attempt {
-                term: attempt.term - 1,
-                ..attempt
-            },
+            renewal::Attempt::new(attempt.term - 1, false),
             &stalled
         )
         .await,
@@ -986,10 +1113,7 @@ async fn stale_term_and_stalled_signer_never_get_a_grant() {
         &fixture.checkpoint,
         heartbeat,
         ca,
-        renewal::Attempt {
-            retry: true,
-            ..attempt
-        },
+        renewal::Attempt::new(attempt.term, true),
         &lane
     )
     .await
@@ -1001,6 +1125,110 @@ async fn stale_term_and_stalled_signer_never_get_a_grant() {
         .shutdown()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn signing_requires_clock_progress_after_quorum() {
+    let clock = TestSigningClock::new();
+    let fixture = RenewalFixture::start_with_gate(Default::default(), Some(clock.clone())).await;
+    let request = heartbeat_for(fixture.subject, &fixture.checkpoint);
+    admit_heartbeat(&fixture.store, fixture.subject, request).await;
+    let attempt = first_attempt(&fixture.store).await;
+    let signer = (
+        &fixture.authority.certificate,
+        fixture.authority.private_key.as_str(),
+    );
+
+    let mut lane = renewal::Lane::new(OrdinaryRenewal::FixedEpoch);
+    let test_clock = clock.clone();
+    let before_quorum = Arc::new(AtomicU64::new(0));
+    let early_samples = before_quorum.clone();
+    lane.test_clock = Some(Arc::new(move || {
+        let elapsed = if test_clock.post_quorum.load(Ordering::Acquire) {
+            101
+        } else {
+            100 + early_samples.fetch_add(1, Ordering::AcqRel).min(1)
+        };
+        (Uuid::from_u128(99), LeaseInstant(elapsed))
+    }));
+    let refused = renewal::grant(
+        &fixture.store,
+        &fixture.checkpoint,
+        request,
+        signer,
+        attempt,
+        &Arc::new(lane),
+    )
+    .await;
+    assert!(matches!(refused, Err(renewal::Refused::ClockUnavailable)));
+    assert!(clock.post_quorum.load(Ordering::Acquire));
+    assert_eq!(before_quorum.load(Ordering::Acquire), 0);
+
+    Arc::try_unwrap(fixture.store)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn same_boot_clock_regression_does_not_rebase_the_durable_cutoff() {
+    let clock = TestSigningClock::new();
+    let fixture = RenewalFixture::start_with_gate(Default::default(), Some(clock.clone())).await;
+    let request = heartbeat_for(fixture.subject, &fixture.checkpoint);
+    admit_heartbeat(&fixture.store, fixture.subject, request).await;
+    let attempt = first_attempt(&fixture.store).await;
+    let signer = (
+        &fixture.authority.certificate,
+        fixture.authority.private_key.as_str(),
+    );
+    let lane = Arc::new(renewal::Lane::new(OrdinaryRenewal::FixedEpoch));
+    verified_grant(
+        renewal::grant(
+            &fixture.store,
+            &fixture.checkpoint,
+            request,
+            signer,
+            attempt,
+            &lane,
+        )
+        .await
+        .unwrap(),
+        &fixture.checkpoint,
+    );
+    let cutoff = fixture.store.renewal_cutoff().await.unwrap().unwrap();
+    assert_eq!(cutoff.at.elapsed_nanos, 120_000_000_000);
+    let marker = fixture.store.marker();
+    let database = fixture.directory.path().join("store.sqlite3");
+    Arc::try_unwrap(fixture.store)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+
+    clock.elapsed.store(80_000_000_000, Ordering::Release);
+    for _ in 0..2 {
+        let mut options = ReplicationOptions::new(fixture.transport.clone());
+        options.gate = clock.clone();
+        options.membership_domain_effect = Some(Arc::new(ControlDomainEffect));
+        let reopened = SqliteStore::open_replicated(&database, marker, options)
+            .await
+            .unwrap();
+        assert_eq!(reopened.renewal_cutoff().await.unwrap(), None);
+        reopened.shutdown().await.unwrap();
+    }
+
+    clock.elapsed.store(120_000_000_000, Ordering::Release);
+    let mut options = ReplicationOptions::new(fixture.transport);
+    options.gate = clock;
+    options.membership_domain_effect = Some(Arc::new(ControlDomainEffect));
+    let reopened = SqliteStore::open_replicated(database, marker, options)
+        .await
+        .unwrap();
+    assert_eq!(reopened.renewal_cutoff().await.unwrap(), Some(cutoff));
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1109,10 +1337,7 @@ async fn signing_rechecks_retired_admission_after_confirmation() {
                 &fixture.authority.certificate,
                 &fixture.authority.private_key
             ),
-            renewal::Attempt {
-                term: authority.term,
-                retry: true
-            },
+            renewal::Attempt::new(authority.term, true),
             &lane
         )
         .await,
