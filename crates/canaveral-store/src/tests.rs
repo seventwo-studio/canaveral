@@ -55,7 +55,7 @@ fn command(actor: Actor, seq: u64, if_match: Option<u64>, mutation: Mutation) ->
     })
 }
 
-fn initialise(identity: Identity) -> Command {
+pub(super) fn initialise(identity: Identity) -> Command {
     command(
         Actor::Internal,
         0,
@@ -430,6 +430,7 @@ async fn foreign_or_newer_store_refused() {
         (15, 12),
         (16, 13),
         (17, 14),
+        (18, 15),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -621,6 +622,7 @@ pub(crate) enum Point {
     AfterAppend,
     MidApply,
     AfterApply,
+    AfterRenewalCommit,
     BeforeMembershipAppend,
     AfterJointFlush,
     AfterJointCommit,
@@ -1920,7 +1922,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 18 is newer than supported schema 2"
+        "store schema 19 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();

@@ -175,6 +175,8 @@ pub trait ConsensusGate: Send + Sync {
     }
 
     /// Fast policy screen for campaigns, local proposals and inbound requests.
+    /// Inbound append entries are the writable suffix. Probes and matching
+    /// prefix replays pass an empty slice.
     fn check(&self, _request: GateRequest<'_>) -> GateDecision {
         GateDecision::Allow
     }
@@ -1004,33 +1006,44 @@ impl Replication {
                 }) {
                     return Err(invalid());
                 }
-                let entries = persistence::gate_entries(&request.entries);
-                if (entries.iter().any(|entry| entry.voter_sets.is_some())
-                    && renewal::membership_fenced(&self.database).await?)
-                    || self.options.gate.check(GateRequest::Append {
-                        leader: from,
-                        term,
-                        committed_index: request.leader_commit.map(|id| id.index),
-                        entries: &entries,
-                    }) == GateDecision::Refuse
-                {
-                    return Ok(Response::Deferred);
-                }
-                if self.database.gate().is_some() {
-                    let committed = node
-                        .with_raft_state(|state| state.local_committed().copied())
-                        .await
-                        .map_err(|_| unavailable())?;
-                    let planned = request.clone();
-                    let local = self.local;
-                    if !persistence::admit(&self.database, move |tx, gate| {
-                        persistence::admits_append(tx, gate, local, from, &planned, committed)
-                    })
-                    .await?
+                let mut previous = request.prev_log_id.map(|id| id.index);
+                for entry in &request.entries {
+                    if previous.map_or(Some(0), |index| index.checked_add(1))
+                        != Some(entry.log_id.index)
                     {
-                        return Ok(Response::Deferred);
+                        return Err(invalid());
                     }
+                    previous = Some(entry.log_id.index);
                 }
+                let committed = node
+                    .with_raft_state(|state| state.local_committed().copied())
+                    .await
+                    .map_err(|_| unavailable())?;
+                let request = match persistence::admit_append(
+                    &self.database,
+                    self.options.gate.clone(),
+                    self.local,
+                    from,
+                    request,
+                    committed,
+                )
+                .await?
+                {
+                    Ok(request) => request,
+                    Err(persistence::AppendRefusal::Deferred) => return Ok(Response::Deferred),
+                    Err(persistence::AppendRefusal::Compacted { through, anchor }) => {
+                        return Ok(Response::Append(
+                            Err(openraft::raft::StreamAppendError::Conflict(through)),
+                            Some(anchor),
+                        ));
+                    }
+                    Err(persistence::AppendRefusal::Conflict(id)) => {
+                        return Ok(Response::Append(
+                            Err(openraft::raft::StreamAppendError::Conflict(id)),
+                            None,
+                        ));
+                    }
+                };
                 let lane = self.clone();
                 let node = node.clone();
                 finish_admitted(guard, async move {
@@ -1478,6 +1491,35 @@ impl RaftNetworkV2<Types> for Client {
             Response::Deferred => Err(deferred()),
             Response::MissingHistory => {
                 Err(Unreachable::from_string("replication peer lost durable history").into())
+            }
+            Response::Append(
+                Err(openraft::raft::StreamAppendError::Conflict(through)),
+                Some(anchor),
+            ) if through.index < anchor.index => {
+                // Heartbeat replies have no replication plan to redirect.
+                if !suffix {
+                    return Err(deferred());
+                }
+                // Use the receiver's durable anchor only as a hint. A
+                // separate Raft probe must confirm it before match advances.
+                let next = lane
+                    .node()
+                    .map_err(|_| deferred())?
+                    .with_raft_state(move |state| {
+                        if state.log_ids.get(anchor.index) != Some(anchor) {
+                            return None;
+                        }
+                        state.log_ids.get(anchor.index.checked_add(1)?)
+                    })
+                    .await
+                    .map_err(|_| deferred())?;
+                match next {
+                    Some(next) => Ok(Err(openraft::raft::AppendError::Conflict {
+                        log_id: next,
+                        hint: Some(openraft::raft::ConflictHint::new(vec![anchor])),
+                    })),
+                    None => Err(deferred()),
+                }
             }
             Response::Append(result, _) => Ok(result.map_err(Into::into)),
             _ => Err(Unreachable::from_string("invalid append response").into()),

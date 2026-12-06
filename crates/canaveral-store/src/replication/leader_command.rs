@@ -217,6 +217,26 @@ impl Replication {
             .leader_command_operation
             .try_lock()
             .map_err(|_| unavailable())?;
+        let renewal = self.options.gate.is_renewal(&command);
+        if renewal {
+            if self.command_authority().await? != authority {
+                return Err(unavailable());
+            }
+            self.signing_roster().await.map_err(|_| refused())?;
+            if let Some(receipt) = super::renewal::retained_confirmation(
+                &self.database,
+                authority.term,
+                command.clone(),
+            )
+            .await
+            .map_err(crate::raft::io_error)?
+            {
+                if self.command_authority().await? != authority {
+                    return Err(unavailable());
+                }
+                return Ok(receipt);
+            }
+        }
         let request = Box::new(LeaderCommand { authority, command });
         let result = self
             .submit_leader_command(
@@ -238,15 +258,28 @@ impl Replication {
                 LeaderCommandPhase::Confirmation { intent },
             )
             .await?;
+        let receipt =
+            if renewal && !matches!(&proof.response, Some(Outcome::V1(Applied::Rejected(_)))) {
+                super::renewal::retained_confirmation(
+                    &self.database,
+                    authority.term,
+                    request.command.clone(),
+                )
+                .await
+                .map_err(crate::raft::io_error)?
+                .ok_or_else(unavailable)?
+            } else {
+                LeaderCommandReceipt {
+                    authority,
+                    intent,
+                    applied: LogPosition::from_log_id(&proof.log_id),
+                    outcome: proof.response.ok_or_else(unavailable)?,
+                }
+            };
         if self.command_authority().await? != authority {
             return Err(unavailable());
         }
-        Ok(LeaderCommandReceipt {
-            authority,
-            intent,
-            applied: LogPosition::from_log_id(&proof.log_id),
-            outcome: proof.response.ok_or_else(unavailable)?,
-        })
+        Ok(receipt)
     }
 
     async fn submit_leader_command(

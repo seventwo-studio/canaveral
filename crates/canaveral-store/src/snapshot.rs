@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP10";
+const MAGIC: &[u8; 8] = b"CNVSNP11";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -211,6 +211,7 @@ pub(crate) struct Header {
     records: u64,
     control: crate::replication::ControlState,
     leader_command: Option<crate::replication::PendingLeaderCommand>,
+    renewals: crate::replication::renewal::History,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -388,6 +389,9 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot leader command"));
     }
+    if !header.renewals.valid(identity, id) {
+        return Err(invalid("invalid snapshot renewal history"));
+    }
     if !header.control.valid_snapshot(identity, id, membership) {
         return Err(invalid("invalid snapshot control state"));
     }
@@ -419,6 +423,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
             let header = Header {
                 control: crate::replication::control_state(&tx).map_err(io_error)?,
                 leader_command: crate::replication::pending(&tx).map_err(io_error)?,
+                renewals: crate::replication::renewal::history(&tx).map_err(io_error)?,
                 raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
@@ -690,6 +695,7 @@ pub(crate) async fn install(
                 &gated_db,
                 header.meta.last_log_id.unwrap(),
                 &header.meta.last_membership,
+                &header.renewals,
             )
             .map_err(io_error)?;
             tx.execute(
@@ -843,6 +849,7 @@ fn format_version_is_checked_independently_of_checksum() {
         b"CNVSNP07",
         b"CNVSNP08",
         b"CNVSNP09",
+        b"CNVSNP10",
     ] {
         let mut legacy = tempfile::tempfile().unwrap();
         legacy.write_all(magic).unwrap();
@@ -917,6 +924,7 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
         meta: header.meta.clone(),
         control: header.control.clone(),
         leader_command: header.leader_command.clone(),
+        renewals: header.renewals.clone(),
         ..header
     };
     write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();

@@ -5,17 +5,21 @@ use super::{
 };
 use crate::{
     database::{raft_state, save_raft_state, sql_error},
-    raft::{LogId, Membership, Types, MEMBERSHIP},
+    raft::{Entry, LogId, Membership, Payload, Prepared, Types, Vote, MEMBERSHIP, VOTE},
     records::Rows,
     Database, SqliteStore,
 };
-use canaveral_domain::{Command, StorageResult};
+use canaveral_domain::{Actor, Applied, Command, Outcome, StorageResult};
 use openraft::{vote::RaftLeaderId, RaftState, ReadPolicy};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
 use uuid::Uuid;
 
 const STATE: &str = "renewal";
+const HISTORY: &str = "renewal_history";
+const RETAINED_CONFIRMATIONS: usize = 64;
+const MAX_CONFIRMATION_BYTES: usize = 16 * 1024;
 
 /// A local suspend-counting clock sample. Replace the origin after reboot or
 /// whenever continuity of the elapsed clock cannot be established.
@@ -55,12 +59,83 @@ struct Roster {
     control: Configuration,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Grant {
     authority: LeaderCommandAuthority,
     intent: LogPosition,
     confirmation: LogPosition,
     command: Command,
+    outcome: Outcome,
+}
+
+impl Grant {
+    fn receipt(&self) -> LeaderCommandReceipt {
+        LeaderCommandReceipt {
+            authority: self.authority,
+            intent: self.intent,
+            applied: self.confirmation,
+            outcome: self.outcome.clone(),
+        }
+    }
+
+    fn bounded(&self) -> bool {
+        super::wire::encode(self, MAX_CONFIRMATION_BYTES).is_ok()
+    }
+}
+
+/// Replicated confirmation history. Local clock samples and local quorum
+/// attribution stay outside snapshots.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct History(VecDeque<Grant>);
+
+impl History {
+    pub(crate) fn valid(&self, marker: crate::StoreMarker, through: LogId) -> bool {
+        if self.0.len() > RETAINED_CONFIRMATIONS {
+            return false;
+        }
+        let mut previous = None;
+        self.0.iter().enumerate().all(|(offset, grant)| {
+            let Command::V2(body) = &grant.command;
+            let position = grant.confirmation;
+            let ordered = previous
+                .replace(position.index)
+                .is_none_or(|index| index < position.index);
+            ordered
+                && position.index <= through.index
+                && position.term <= through.committed_leader_id().term
+                && !self.0.iter().take(offset).any(|prior| {
+                    prior.authority.term == grant.authority.term && prior.command == grant.command
+                })
+                && grant.intent.index < position.index
+                && grant.authority.membership.index < grant.intent.index
+                && position.leader == grant.authority.leader.node_id
+                && grant.intent.leader == position.leader
+                && position.term == grant.authority.term
+                && grant.intent.term == position.term
+                && grant.authority.leader.installation_id == marker.installation_id
+                && grant.authority.leader.epoch == marker.epoch
+                && grant.authority.leader.valid()
+                && body.actor == Actor::Internal
+                && !matches!(grant.outcome, Outcome::V1(Applied::Rejected(_)))
+                && grant.bounded()
+        })
+    }
+
+    fn by_identity(&self, term: u64, command: &Command) -> Option<&Grant> {
+        self.0
+            .iter()
+            .find(|grant| grant.authority.term == term && grant.command == *command)
+    }
+
+    fn by_position(&self, confirmation: LogPosition) -> Option<&Grant> {
+        self.0
+            .iter()
+            .find(|grant| grant.confirmation == confirmation)
+    }
+}
+
+pub(crate) fn history(tx: &Connection) -> StorageResult<History> {
+    Ok(raft_state(tx, HISTORY)?.unwrap_or_default())
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -70,8 +145,9 @@ struct State {
     membership_changed: bool,
     floor: Option<LogPosition>,
     cutoff: Option<RenewalInstant>,
-    grant: Option<Grant>,
-    evidence: Option<RenewalCommitEvidence>,
+    candidates: BTreeMap<u64, LeaderCommandAuthority>,
+    evidence: BTreeMap<u64, RenewalCommitEvidence>,
+    recover_committed: Option<LogId>,
 }
 
 fn read(tx: &Connection) -> StorageResult<State> {
@@ -128,6 +204,7 @@ pub(crate) async fn startup(db: &Database) -> StorageResult<()> {
             }
             observe(&mut state, applied_roster(&tx, &database)?.as_ref());
             recover(&mut state, clock(&database));
+            database.set_renewal_commit_pending(!state.candidates.is_empty());
             save_raft_state(&tx, STATE, &state)?;
         }
         tx.commit().map_err(sql_error)
@@ -135,28 +212,121 @@ pub(crate) async fn startup(db: &Database) -> StorageResult<()> {
     .await
 }
 
+pub(super) fn roster_pinned(tx: &Connection) -> StorageResult<bool> {
+    Ok(read(tx)?.pinned.is_some())
+}
+
 pub(super) async fn membership_fenced(db: &Database) -> std::io::Result<bool> {
-    db.run(|handle| Ok(read(&handle.connection)?.pinned.is_some()))
+    db.run(|handle| roster_pinned(&handle.connection))
         .await
         .map_err(crate::raft::io_error)
 }
 
 /// This also covers a suffix introduced outside the normal dispatch path.
 /// Truncation does not clear a persisted refusal.
-pub(crate) fn appended(tx: &Connection, entries: &[crate::raft::Entry]) -> StorageResult<()> {
-    use crate::raft::Payload;
-    if entries
+pub(crate) fn appended(tx: &Connection, db: &Database, entries: &[Entry]) -> StorageResult<bool> {
+    let membership_changed = entries
         .iter()
-        .any(|entry| matches!(entry.payload, Payload::Membership(_) | Payload::Control(..)))
-    {
-        if let Some(mut state) = raft_state::<State>(tx, STATE)? {
-            if state.pinned.is_some() && !state.membership_changed {
-                state.membership_changed = true;
-                save_raft_state(tx, STATE, &state)?;
-            }
+        .any(|entry| matches!(entry.payload, Payload::Membership(_) | Payload::Control(..)));
+    let candidates: Vec<_> = db
+        .gate()
+        .into_iter()
+        .flat_map(|(local, gate)| {
+            entries.iter().filter_map(|entry| {
+                let Payload::Normal(Prepared::LeaderConfirmation { request, .. }) = &entry.payload
+                else {
+                    return None;
+                };
+                let at = LogPosition::from_log_id(&entry.log_id);
+                (request.authority.leader == *local
+                    && request.authority.term == at.term
+                    && at.leader == local.node_id
+                    && gate.is_renewal(&request.command))
+                .then_some((at.index, request.authority))
+            })
+        })
+        .collect();
+    if candidates.is_empty() && !membership_changed {
+        return Ok(false);
+    }
+    let mut state = read(tx)?;
+    let fence = state.pinned.is_some() && membership_changed && !state.membership_changed;
+    if candidates.is_empty() && !fence {
+        return Ok(false);
+    }
+    state.membership_changed |= fence;
+    if let Some((_, authority)) = candidates.first() {
+        state
+            .candidates
+            .retain(|_, candidate| candidate.term == authority.term);
+    }
+    let staged = !candidates.is_empty();
+    state.candidates.extend(candidates);
+    save_raft_state(tx, STATE, &state)?;
+    Ok(staged)
+}
+
+pub(crate) fn truncate(tx: &Connection, keep: Option<u64>) -> StorageResult<()> {
+    if let Some(mut state) = raft_state::<State>(tx, STATE)? {
+        let before = state.candidates.len();
+        state.candidates.retain(|index, _| Some(*index) <= keep);
+        if state.candidates.len() != before {
+            save_raft_state(tx, STATE, &state)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn recover_committed(tx: &Connection) -> StorageResult<Option<LogId>> {
+    Ok(read(tx)?.recover_committed)
+}
+
+/// OpenRaft calls this with its committed apply frontier before submitting
+/// apply. Attribute only an exact local confirmation covered by a frontier
+/// of the same durable, committed self vote.
+pub(crate) fn committed(tx: &Connection, upto: LogId) -> StorageResult<bool> {
+    let mut state = read(tx)?;
+    if state.candidates.is_empty() {
+        return Ok(false);
+    }
+    if let Some(applied) = crate::raft::last_applied(tx)? {
+        trim_evidence(&mut state, &history(tx)?, applied.index);
+    }
+    let through = LogPosition::from_log_id(&upto);
+    let vote: Option<Vote> = raft_state(tx, VOTE)?;
+    let own_frontier = vote.is_some_and(|vote| {
+        vote.is_committed()
+            && vote.leader_id().term() == through.term
+            && *vote.leader_id().node_id() == through.leader
+    });
+    state.candidates.retain(|index, authority| {
+        if *index > through.index {
+            return true;
+        }
+        if own_frontier
+            && authority.term == through.term
+            && authority.leader.node_id == through.leader
+        {
+            let confirmation = LogPosition {
+                index: *index,
+                ..through
+            };
+            state.evidence.insert(
+                *index,
+                RenewalCommitEvidence {
+                    issuer: authority.leader,
+                    committing_term: through.term,
+                    membership: authority.membership,
+                    confirmation,
+                    committed_through: through,
+                },
+            );
+            state.recover_committed = Some(upto);
+        }
+        false
+    });
+    save_raft_state(tx, STATE, &state)?;
+    Ok(!state.candidates.is_empty())
 }
 
 pub(crate) fn observe_applied(tx: &Connection, db: &Database) -> StorageResult<()> {
@@ -170,23 +340,37 @@ pub(crate) fn observe_applied(tx: &Connection, db: &Database) -> StorageResult<(
     Ok(())
 }
 
+fn trim_evidence(state: &mut State, history: &History, applied: u64) {
+    state.evidence.retain(|index, proof| {
+        *index > applied || history.by_position(proof.confirmation).is_some()
+    });
+}
+
 pub(crate) fn installed(
     tx: &Connection,
     db: &Database,
     through: LogId,
     membership: &Membership,
+    history: &History,
 ) -> StorageResult<()> {
     let mut state = read(tx)?;
-    // A snapshot can cover grants this replica never applied. Charge the
-    // receiver a full wait from installation, using only its elapsed clock.
     let image = roster(tx, db, membership.clone())?;
     observe(&mut state, Some(&image));
     state.installed = Some(image);
+    // A snapshot can cover grants this replica never applied. Charge the
+    // receiver a full wait from installation using its own elapsed clock.
     state.floor = Some(LogPosition::from_log_id(&through));
     state.cutoff = clock(db);
-    state.grant = None;
-    state.evidence = None;
+    state.candidates.retain(|index, _| *index > through.index);
+    trim_evidence(&mut state, history, through.index);
+    save_raft_state(tx, HISTORY, history)?;
     save_raft_state(tx, STATE, &state)
+}
+
+pub(crate) fn replay(tx: &Connection, request: &LeaderCommand) -> StorageResult<Option<Outcome>> {
+    Ok(history(tx)?
+        .by_identity(request.authority.term, &request.command)
+        .map(|grant| grant.outcome.clone()))
 }
 
 pub(crate) fn applied(
@@ -195,17 +379,27 @@ pub(crate) fn applied(
     intent: LogPosition,
     confirmation: LogPosition,
     request: &LeaderCommand,
+    outcome: &Outcome,
 ) -> StorageResult<()> {
     let mut state = read(tx)?;
+    let mut history = history(tx)?;
     state.floor = Some(confirmation);
     state.cutoff = clock(db);
-    state.grant = Some(Grant {
+    let grant = Grant {
         authority: request.authority,
         intent,
         confirmation,
         command: request.command.clone(),
-    });
-    state.evidence = None;
+        outcome: outcome.clone(),
+    };
+    if grant.bounded() {
+        history.0.push_back(grant);
+        if history.0.len() > RETAINED_CONFIRMATIONS {
+            history.0.pop_front();
+        }
+    }
+    trim_evidence(&mut state, &history, confirmation.index);
+    save_raft_state(tx, HISTORY, &history)?;
     save_raft_state(tx, STATE, &state)
 }
 
@@ -311,7 +505,21 @@ impl SqliteStore {
             .map_err(unavailable)
     }
 
-    /// Return local durable attribution for the latest verified confirmation.
+    /// Look up the exact applied renewal in its originating term. A miss
+    /// (including an evicted confirmation) is a refusal. Use this for
+    /// same-term retries; a new term needs a fresh proposal.
+    pub async fn lookup_renewal_confirmation(
+        &self,
+        term: u64,
+        command: &Command,
+    ) -> Result<LeaderCommandReceipt, RenewalError> {
+        retained_confirmation(&self.database, term, command.clone())
+            .await
+            .map_err(unavailable)?
+            .ok_or(RenewalError::ConfirmationUnavailable)
+    }
+
+    /// Return local durable attribution for a retained applied confirmation.
     /// This read carries no authority to sign.
     pub async fn renewal_commit_evidence(
         &self,
@@ -319,9 +527,15 @@ impl SqliteStore {
     ) -> Result<Option<RenewalCommitEvidence>, RenewalError> {
         self.database
             .run(move |handle| {
-                Ok(read(&handle.connection)?
+                let proof = read(&handle.connection)?
                     .evidence
-                    .filter(|proof| proof.confirmation == confirmation))
+                    .get(&confirmation.index)
+                    .copied()
+                    .filter(|proof| proof.confirmation == confirmation);
+                let retained = history(&handle.connection)?
+                    .by_position(confirmation)
+                    .is_some();
+                Ok(proof.filter(|_| retained))
             })
             .await
             .map_err(unavailable)
@@ -354,7 +568,7 @@ impl SqliteStore {
             lane.refuse_renewal().await?;
             return Err(RenewalError::RenewalMembershipChanged);
         }
-        let through = through.ok_or(RenewalError::ConfirmationUnavailable)?;
+        through.ok_or(RenewalError::ConfirmationUnavailable)?;
         super::timeout(lane, async {
             let (boundary, _) = node
                 .get_read_log_id(ReadPolicy::ReadIndex)
@@ -368,25 +582,20 @@ impl SqliteStore {
         })
         .await
         .map_err(unavailable)?;
-        let evidence = RenewalCommitEvidence {
-            issuer: local,
-            committing_term: through.term,
-            membership: authority.membership,
-            confirmation,
-            committed_through: through,
-        };
         let db = self.database.clone();
-        let (command, applied, cutoff) = self
+        let Signing {
+            command,
+            applied,
+            cutoff,
+            evidence,
+        } = self
             .database
             .run(move |handle| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut state = read(&tx)?;
                 observe(&mut state, applied_roster(&tx, &db)?.as_ref());
                 recover(&mut state, clock(&db));
-                let result = prepare_signing(&tx, &db, &state, authority, intent, evidence)?;
-                if result.is_ok() {
-                    state.evidence = Some(evidence);
-                }
+                let result = prepare_signing(&tx, &db, &state, authority, intent, confirmation)?;
                 save_raft_state(&tx, STATE, &state)?;
                 tx.commit().map_err(sql_error)?;
                 Ok(result)
@@ -433,26 +642,52 @@ impl SqliteStore {
     }
 }
 
+pub(super) async fn retained_confirmation(
+    database: &Database,
+    term: u64,
+    command: Command,
+) -> StorageResult<Option<LeaderCommandReceipt>> {
+    database
+        .run(move |handle| {
+            Ok(history(&handle.connection)?
+                .by_identity(term, &command)
+                .map(Grant::receipt))
+        })
+        .await
+}
+
+struct Signing {
+    command: Command,
+    applied: LogId,
+    cutoff: RenewalInstant,
+    evidence: RenewalCommitEvidence,
+}
+
 fn prepare_signing(
     tx: &Connection,
     db: &Database,
     state: &State,
     authority: LeaderCommandAuthority,
     intent: LogPosition,
-    evidence: RenewalCommitEvidence,
-) -> StorageResult<Result<(Command, LogId, RenewalInstant), RenewalError>> {
+    confirmation: LogPosition,
+) -> StorageResult<Result<Signing, RenewalError>> {
     if state.membership_changed {
         return Ok(Err(RenewalError::RenewalMembershipChanged));
     }
-    let (Some(grant), Some(roster), Some(applied)) =
-        (&state.grant, &state.pinned, crate::raft::last_applied(tx)?)
-    else {
+    let history = history(tx)?;
+    let (Some(grant), Some(roster), Some(applied), Some(evidence)) = (
+        history.by_position(confirmation),
+        &state.pinned,
+        crate::raft::last_applied(tx)?,
+        state.evidence.get(&confirmation.index).copied(),
+    ) else {
         return Ok(Err(RenewalError::ConfirmationUnavailable));
     };
     if grant.authority != authority
         || grant.intent != intent
         || grant.confirmation != evidence.confirmation
-        || authority.leader != evidence.issuer
+        || evidence.issuer != authority.leader
+        || evidence.membership != authority.membership
         || authority.term != evidence.committing_term
         || roster.control.revision != Some(authority.membership)
         || applied.index < evidence.committed_through.index
@@ -473,7 +708,12 @@ fn prepare_signing(
     {
         return Ok(Err(RenewalError::ConfirmationUnavailable));
     }
-    Ok(Ok((grant.command.clone(), applied, cutoff)))
+    Ok(Ok(Signing {
+        command: grant.command.clone(),
+        applied,
+        cutoff,
+        evidence,
+    }))
 }
 
 impl Replication {
