@@ -208,6 +208,8 @@ test('storage registration requires proofs for its operations and recovery state
   assert.ok(sources['volume-state'].includes('volume-state:AttachedUncertain'));
   assert.ok(sources['volume-operation'].includes('volume-operation:resolve_detach'));
   assert.ok(sources['volume-refusal'].includes('volume-refusal:Ownership'));
+  assert.ok(sources['volume-exposure'].includes('volume-exposure:Path'));
+  assert.ok(sources['volume-floor'].includes('volume-floor:deleted_volumes'));
   const data = fixture();
   data.sources = { ...data.sources, ...sources };
   assert.throws(() => checkRegistry(data), /Missing capability volume-state:Ready/);

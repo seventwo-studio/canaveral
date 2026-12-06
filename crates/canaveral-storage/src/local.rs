@@ -1,4 +1,6 @@
-use crate::disk::{full_sync, owned_attachment, try_exclusive, usage, Binding, FileId, Root};
+use crate::disk::{
+    exclusive, owned_attachment, try_exclusive, usage, Binding, FileId, FsEvent, Root, RootLock,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,10 +9,11 @@ use std::io;
 use std::num::NonZeroU64;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
 const BLOCK: u64 = 4096;
-const JOURNAL_MAGIC: &[u8] = b"CNVOL01\0";
+const JOURNAL_MAGIC: &[u8] = b"CNVOL02\0";
 const CHECKSUM_LENGTH: usize = 32;
 
 macro_rules! id {
@@ -80,7 +83,7 @@ impl Identity {
         format!("volume-{}-{}-", self.volume.0, self.copy.0)
     }
 
-    fn name(self) -> String {
+    pub(super) fn name(self) -> String {
         format!("{}{}", self.prefix(), self.generation)
     }
 }
@@ -89,6 +92,83 @@ impl Identity {
 pub struct Request {
     pub operation: OperationId,
     pub identity: Identity,
+}
+
+/// The identity of the last outcome for one copy that the cluster has
+/// committed. A floor never names an operation the engine has not answered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CopyFloor {
+    pub generation: NonZeroU64,
+    pub epoch: NonZeroU64,
+    /// The cluster committed this generation's delete outcome.
+    pub deleted: bool,
+}
+
+impl CopyFloor {
+    fn rank(self) -> (NonZeroU64, bool, NonZeroU64) {
+        (self.generation, self.deleted, self.epoch)
+    }
+}
+
+/// Committed cluster state for the copies placed on this root. The engine
+/// cannot detect a consistent restore of the whole root from local state;
+/// these floors are the authority that refuses one. The engine keeps the
+/// highest floors it has been given for the life of the value.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Floors {
+    pub copies: BTreeMap<(VolumeId, CopyId), CopyFloor>,
+    /// Volumes whose deletion is committed. No copy of them may live.
+    pub deleted_volumes: BTreeSet<VolumeId>,
+}
+
+impl Floors {
+    /// No committed state. Use only for a root the cluster has never placed.
+    pub const NONE: Self = Self {
+        copies: BTreeMap::new(),
+        deleted_volumes: BTreeSet::new(),
+    };
+
+    fn merge(&mut self, other: &Self) {
+        for (key, floor) in &other.copies {
+            self.copies
+                .entry(*key)
+                .and_modify(|current| {
+                    if floor.rank() > current.rank() {
+                        *current = *floor;
+                    }
+                })
+                .or_insert(*floor);
+        }
+        self.deleted_volumes
+            .extend(other.deleted_volumes.iter().copied());
+    }
+
+    fn admits(&self, id: Identity) -> bool {
+        !self.deleted_volumes.contains(&id.volume)
+            && self.copies.get(&id.key()).is_none_or(|floor| {
+                id.generation > floor.generation
+                    || (id.generation == floor.generation
+                        && !floor.deleted
+                        && id.epoch >= floor.epoch)
+            })
+    }
+
+    /// True when the journal is older than committed state.
+    fn behind(&self, journal: &Journal) -> bool {
+        journal
+            .entries
+            .iter()
+            .any(|entry| self.deleted_volumes.contains(&entry.identity.volume) && !entry.deleted)
+            || self.copies.iter().any(|(key, floor)| {
+                let Some(entry) = journal.entries.iter().find(|e| e.identity.key() == *key) else {
+                    return true;
+                };
+                entry.identity.generation < floor.generation
+                    || (entry.identity.generation == floor.generation
+                        && !entry.deleted
+                        && (floor.deleted || entry.current().epoch < floor.epoch))
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,11 +206,16 @@ pub struct Usage {
     pub allocated: u64,
 }
 
+/// Local classification of one copy. The engine fences writers on this
+/// host only. Two copies of one volume accepting writers on different
+/// hosts is placement's responsibility; no state here rules it out.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum VolumeState {
     Ready,
     AttachedLive,
     AttachedUncertain,
+    /// The data file's fencing record disagrees with the journal. Held.
+    JournalBehind,
     Missing,
     Unowned,
     OwnershipMismatch,
@@ -156,6 +241,7 @@ pub enum Refusal {
     Stale,
     NotDetached,
     Ownership,
+    JournalBehind,
     Busy,
     AttachmentRequired,
     InvalidProof,
@@ -184,6 +270,9 @@ pub enum Error {
     InvalidId,
     InvalidLimits,
     PrivateRoot,
+    UnsupportedFilesystem,
+    /// The root's record is older than its watermark or committed floors.
+    JournalBehind,
     Busy,
     DirectoryLimit,
     ReceiptLimit,
@@ -223,12 +312,29 @@ pub struct StopAttestation {
     pub stopped: Identity,
 }
 
+/// How the consumer reaches the disk. A path lets writers open the file
+/// without the engine's lock, so releasing a path exposure needs a stop
+/// attestation for the consumer execution.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Exposure {
+    DescriptorOnly,
+    Path,
+}
+
+/// The fencing record kept on the data file itself.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct MarkerState {
+    identity: Identity,
+    last_holder: Option<Identity>,
+    attached: Option<Exposure>,
+}
+
 /// Owns the advisory lock on the disk's open file description.
 #[derive(Debug)]
 pub struct Attachment {
     identity: Identity,
     root: FileId,
-    path: PathBuf,
+    path: Option<PathBuf>,
     file: Option<File>,
 }
 
@@ -238,12 +344,15 @@ impl Attachment {
     }
 
     /// Keep a duplicate of this open file description in the writing process.
-    /// The path is for integration that independently verifies file identity
-    /// and keeps this lease alive until all path-opened writers are closed.
-    pub fn disk(&self) -> Option<(BorrowedFd<'_>, &Path)> {
-        self.file
-            .as_ref()
-            .map(|file| (file.as_fd(), self.path.as_path()))
+    pub fn disk(&self) -> Option<BorrowedFd<'_>> {
+        self.file.as_ref().map(AsFd::as_fd)
+    }
+
+    /// The canonical path of a live path-exposed attachment. Absent for a
+    /// descriptor-only attachment and after detach.
+    pub fn path(&self) -> Option<&Path> {
+        self.file.as_ref()?;
+        self.path.as_deref()
     }
 }
 
@@ -257,8 +366,8 @@ pub struct AttachReply {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 enum Action {
     Provision(u64),
-    Attach,
-    Detach,
+    Attach(Exposure),
+    Detach(Option<StopAttestation>),
     Grow(u64),
     Delete,
     Observe,
@@ -286,14 +395,24 @@ struct Entry {
     binding: Binding,
     logical: u64,
     last_holder: Option<Identity>,
+    /// The latest attestation only. Earlier ones live in their receipts
+    /// until compaction and in the caller's committed record.
     last_resolution: Option<StopAttestation>,
-    attached: bool,
+    attached: Option<Exposure>,
     deleted: bool,
 }
 
 impl Entry {
     fn current(self) -> Identity {
         self.last_holder.unwrap_or(self.identity)
+    }
+
+    fn marker(self) -> MarkerState {
+        MarkerState {
+            identity: self.identity,
+            last_holder: self.last_holder,
+            attached: self.attached,
+        }
     }
 
     fn accepts(self, id: Identity) -> bool {
@@ -342,7 +461,7 @@ impl Journal {
             || journal.entries.iter().any(|entry| {
                 !keys.insert(entry.identity.key())
                     || !limits.size(entry.logical)
-                    || (entry.attached && (entry.last_holder.is_none() || entry.deleted))
+                    || (entry.attached.is_some() && (entry.last_holder.is_none() || entry.deleted))
                     || entry.last_holder.is_some_and(|last| {
                         last.key() != entry.identity.key()
                             || last.generation != entry.identity.generation
@@ -372,6 +491,7 @@ impl Journal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Boundary {
     JournalStaged,
+    JournalPinned,
     JournalRenamed,
     JournalDurable,
     Created,
@@ -381,6 +501,7 @@ pub(super) enum Boundary {
 pub struct LocalVolumes {
     root: Root,
     limits: Limits,
+    floors: Mutex<Floors>,
     #[cfg(test)]
     cut: std::cell::Cell<Option<usize>>,
     #[cfg(test)]
@@ -389,72 +510,103 @@ pub struct LocalVolumes {
 
 impl LocalVolumes {
     /// Open an existing 0700 directory by absolute path, without symlink
-    /// components. Recovery runs under the same cross-process lock as writes.
-    pub fn open(path: &Path, limits: Limits) -> Result<Self, Error> {
+    /// components, on a supported local filesystem. Recovery runs under the
+    /// same cross-process lock as writes and refuses a root behind `floors`.
+    pub fn open(path: &Path, limits: Limits, floors: &Floors) -> Result<Self, Error> {
         if !limits.valid() {
             return Err(Error::InvalidLimits);
         }
         let engine = Self {
             root: Root::open(path)?,
             limits,
+            floors: Mutex::new(Floors::NONE),
             #[cfg(test)]
             cut: std::cell::Cell::new(None),
             #[cfg(test)]
             trace: std::cell::RefCell::new(Vec::new()),
         };
-        engine.recover()?;
+        engine.recover(floors)?;
         Ok(engine)
     }
 
-    pub fn provision(&self, request: Request, logical_bytes: u64) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Provision(logical_bytes))
+    pub fn provision(
+        &self,
+        request: Request,
+        logical_bytes: u64,
+        floors: &Floors,
+    ) -> Result<Outcome, Error> {
+        self.mutate(request, Action::Provision(logical_bytes), floors)
     }
 
-    pub fn attach(&self, request: Request) -> Result<AttachReply, Error> {
-        self.run(request, Action::Attach, None)
+    /// The exposure is part of the request: a replay must repeat it.
+    pub fn attach(
+        &self,
+        request: Request,
+        exposure: Exposure,
+        floors: &Floors,
+    ) -> Result<AttachReply, Error> {
+        self.run(request, Action::Attach(exposure), None, floors)
     }
 
     /// A fresh detach requires the capability. Pass None when retrying after
-    /// the original attachment handle has already been consumed.
+    /// the original attachment handle has already been consumed. A path
+    /// exposure also requires the stop attestation for the exact holder,
+    /// which the engine records.
     pub fn detach(
         &self,
         request: Request,
         attachment: Option<&mut Attachment>,
+        proof: Option<StopAttestation>,
+        floors: &Floors,
     ) -> Result<Outcome, Error> {
-        Ok(self.run(request, Action::Detach, attachment)?.outcome)
+        Ok(self
+            .run(request, Action::Detach(proof), attachment, floors)?
+            .outcome)
     }
 
     /// Logical grow is supported on detached volumes. Running consumers need
     /// a later driver-specific resize handshake.
-    pub fn grow(&self, request: Request, logical_bytes: u64) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Grow(logical_bytes))
+    pub fn grow(
+        &self,
+        request: Request,
+        logical_bytes: u64,
+        floors: &Floors,
+    ) -> Result<Outcome, Error> {
+        self.mutate(request, Action::Grow(logical_bytes), floors)
     }
 
-    pub fn delete(&self, request: Request) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Delete)
+    pub fn delete(&self, request: Request, floors: &Floors) -> Result<Outcome, Error> {
+        self.mutate(request, Action::Delete, floors)
     }
 
-    pub fn observe(&self, request: Request) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Observe)
+    pub fn observe(&self, request: Request, floors: &Floors) -> Result<Outcome, Error> {
+        self.mutate(request, Action::Observe, floors)
     }
 
     pub fn resolve_detach(
         &self,
         request: Request,
         proof: StopAttestation,
+        floors: &Floors,
     ) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Resolve(proof))
+        self.mutate(request, Action::Resolve(proof), floors)
     }
 
     /// Retire the acknowledged prefix forever. A retired operation may never
     /// execute again. Allocate future IDs above the acknowledged watermark.
-    pub fn compact(&self, request: Request, through: OperationId) -> Result<Outcome, Error> {
-        self.mutate(request, Action::Compact(through))
+    pub fn compact(
+        &self,
+        request: Request,
+        through: OperationId,
+        floors: &Floors,
+    ) -> Result<Outcome, Error> {
+        self.mutate(request, Action::Compact(through), floors)
     }
 
-    pub fn recover(&self) -> Result<Vec<Observation>, Error> {
-        let _lock = self.root.lock()?;
-        let journal = self.read_recovered()?;
+    pub fn recover(&self, floors: &Floors) -> Result<Vec<Observation>, Error> {
+        let lock = self.root.lock()?;
+        let floors = self.raise(floors);
+        let journal = self.read_recovered(&lock, &floors)?;
         let mut observations = Vec::new();
         let mut owned_names = BTreeSet::new();
         for entry in journal.entries {
@@ -476,8 +628,14 @@ impl LocalVolumes {
         Ok(observations)
     }
 
-    fn mutate(&self, request: Request, action: Action) -> Result<Outcome, Error> {
-        Ok(self.run(request, action, None)?.outcome)
+    fn raise(&self, floors: &Floors) -> Floors {
+        let mut known = self.floors.lock().unwrap_or_else(PoisonError::into_inner);
+        known.merge(floors);
+        known.clone()
+    }
+
+    fn mutate(&self, request: Request, action: Action, floors: &Floors) -> Result<Outcome, Error> {
+        Ok(self.run(request, action, None, floors)?.outcome)
     }
 
     fn boundary(&self, boundary: Boundary) -> Result<(), Error> {
@@ -505,31 +663,71 @@ impl LocalVolumes {
             .publish(&bytes, |boundary| self.boundary(boundary))
     }
 
-    fn read_recovered(&self) -> Result<Journal, Error> {
-        // Bound journal staging debris even when every checkpoint attempt
-        // fails before publishing its new name.
-        self.root.scan(self.limits.directory_entries())?;
-        let mut journal = match self.root.read_journal(self.limits.journal_bytes())? {
-            Some(bytes) => {
-                self.root.directory.sync_all()?;
-                Journal::decode(&bytes, self.limits)?
-            }
-            None => Journal::default(),
-        };
+    fn read_recovered(&self, lock: &RootLock, floors: &Floors) -> Result<Journal, Error> {
+        let bytes = self.root.read_journal(
+            lock,
+            self.limits.journal_bytes(),
+            self.limits.directory_entries(),
+            &Journal::default().encode()?,
+        )?;
+        let mut journal = Journal::decode(&bytes, self.limits)?;
+        // Floors only name answered operations, so a pending intent cannot
+        // explain a gap. Refuse before recovery repeats any disk effect.
+        if floors.behind(&journal) {
+            return Err(Error::JournalBehind);
+        }
         if let Some(intent) = journal.pending {
             let outcome = match intent.action {
-                Action::Attach => {
+                Action::Attach(exposure) => {
                     let slot = journal
                         .slot(intent.request.identity)
                         .ok_or(Error::Journal)?;
                     let entry = &mut journal.entries[slot];
-                    entry.attached = true;
+                    let before = entry.marker();
+                    entry.attached = Some(exposure);
                     entry.last_holder = Some(intent.request.identity);
+                    // The descriptor may have been handed out. Make the data
+                    // file record the hold if the crash came before it did.
+                    if let Ok((file, marker)) =
+                        self.root.data(&entry.identity.name(), entry.binding)?
+                    {
+                        if marker == before {
+                            self.root.set_marker(
+                                &file,
+                                entry.binding,
+                                entry.marker(),
+                                FsEvent::Hold,
+                            )?;
+                        }
+                    }
                     Outcome::Refused(Refusal::Interrupted)
                 }
-                Action::Detach | Action::Resolve(_) | Action::Provision(_)
-                    if intent.binding.is_none() =>
-                {
+                Action::Detach(_) | Action::Resolve(_) => {
+                    let slot = journal
+                        .slot(intent.request.identity)
+                        .ok_or(Error::Journal)?;
+                    let entry = journal.entries[slot];
+                    // The release may be on disk without its receipt. The
+                    // journal still says held, so the marker holds again.
+                    if let Ok((file, marker)) =
+                        self.root.data(&entry.identity.name(), entry.binding)?
+                    {
+                        let released = MarkerState {
+                            attached: None,
+                            ..entry.marker()
+                        };
+                        if entry.attached.is_some() && marker == released {
+                            self.root.set_marker(
+                                &file,
+                                entry.binding,
+                                entry.marker(),
+                                FsEvent::Hold,
+                            )?;
+                        }
+                    }
+                    Outcome::Refused(Refusal::Interrupted)
+                }
+                Action::Provision(_) if intent.binding.is_none() => {
                     Outcome::Refused(Refusal::Interrupted)
                 }
                 Action::Provision(_) | Action::Grow(_) | Action::Delete => {
@@ -565,9 +763,11 @@ impl LocalVolumes {
         request: Request,
         action: Action,
         attachment: Option<&mut Attachment>,
+        floors: &Floors,
     ) -> Result<AttachReply, Error> {
-        let _lock = self.root.lock()?;
-        let mut journal = self.read_recovered()?;
+        let lock = self.root.lock()?;
+        let floors = self.raise(floors);
+        let mut journal = self.read_recovered(&lock, &floors)?;
         let response = |outcome| AttachReply {
             outcome,
             attachment: None,
@@ -615,7 +815,9 @@ impl LocalVolumes {
         }
 
         let slot = journal.slot(request.identity);
-        if let Some(outcome) = self.preflight(&journal, &intent, slot, attachment.as_deref())? {
+        if let Some(outcome) =
+            self.preflight(&journal, &intent, slot, attachment.as_deref(), &floors)?
+        {
             self.record_outcome(&mut journal, intent, outcome.clone())?;
             return Ok(response(outcome));
         }
@@ -623,15 +825,21 @@ impl LocalVolumes {
         self.save(&journal)?;
         let reply = match action {
             Action::Provision(logical) => {
-                intent.binding = Some(self.root.create_volume(&request.identity.name())?);
+                let marker = MarkerState {
+                    identity: request.identity,
+                    last_holder: None,
+                    attached: None,
+                };
+                let binding = self.root.create_volume(&request.identity.name(), marker)?;
+                intent.binding = Some(binding);
                 self.boundary(Boundary::Created)?;
                 let entry = Entry {
                     identity: request.identity,
-                    binding: intent.binding.ok_or(Error::Journal)?,
+                    binding,
                     logical,
                     last_holder: None,
                     last_resolution: None,
-                    attached: false,
+                    attached: None,
                     deleted: false,
                 };
                 if let Some(slot) = slot {
@@ -646,23 +854,31 @@ impl LocalVolumes {
             Action::Grow(_) | Action::Delete => {
                 response(self.finish_disk_effect(&mut journal, intent, false)?)
             }
-            Action::Attach => self.attach_intent(
+            Action::Attach(exposure) => self.attach_intent(
                 &mut journal.entries[slot.ok_or(Error::Journal)?],
                 request.identity,
+                exposure,
             )?,
-            Action::Detach | Action::Resolve(_) => {
-                let entry = &mut journal.entries[slot.ok_or(Error::Journal)?];
-                let proof = match action {
-                    Action::Resolve(proof) => Some(proof),
-                    _ => None,
-                };
-                response(self.detach_intent(entry, attachment, proof)?)
-            }
+            Action::Detach(proof) => response(self.detach_intent(
+                &mut journal.entries[slot.ok_or(Error::Journal)?],
+                attachment,
+                proof,
+                Outcome::Detached,
+            )?),
+            Action::Resolve(proof) => response(self.detach_intent(
+                &mut journal.entries[slot.ok_or(Error::Journal)?],
+                None,
+                Some(proof),
+                Outcome::Resolved,
+            )?),
             Action::Observe | Action::Compact(_) => return Err(Error::Journal),
         };
         self.boundary(Boundary::Effect)?;
         // A failed commit drops the local reply and thereby its writer handle.
         self.record_outcome(&mut journal, intent, reply.outcome.clone())?;
+        if reply.attachment.is_some() {
+            self.root.record(FsEvent::Export);
+        }
         Ok(reply)
     }
 
@@ -672,10 +888,14 @@ impl LocalVolumes {
         intent: &Intent,
         slot: Option<usize>,
         attachment: Option<&Attachment>,
+        floors: &Floors,
     ) -> Result<Option<Outcome>, Error> {
         let id = intent.request.identity;
         let old = slot.map(|slot| journal.entries[slot]);
         let refused = |why| Ok(Some(Outcome::Refused(why)));
+        if intent.action != Action::Observe && !floors.admits(id) {
+            return refused(Refusal::Stale);
+        }
         if let Action::Provision(size) = intent.action {
             if !self.limits.size(size) {
                 return refused(Refusal::InvalidSize);
@@ -692,13 +912,13 @@ impl LocalVolumes {
             }
             // An unowned older generation is still an unresolved copy.
             let prefix = id.prefix();
-            if self
-                .root
-                .scan(self.limits.directory_entries())?
-                .iter()
-                .any(|name| name.starts_with(prefix.as_bytes()))
-            {
+            let names = self.root.scan(self.limits.directory_entries())?;
+            if names.iter().any(|name| name.starts_with(prefix.as_bytes())) {
                 return refused(Refusal::Ownership);
+            }
+            // Reserve the new entry: the root must still scan afterwards.
+            if names.len() >= self.limits.directory_entries() {
+                return refused(Refusal::Capacity);
             }
             return Ok(None);
         }
@@ -715,14 +935,14 @@ impl LocalVolumes {
             return refused(Refusal::Missing);
         }
         match intent.action {
-            Action::Attach | Action::Grow(_) | Action::Delete if entry.attached => {
+            Action::Attach(_) | Action::Grow(_) | Action::Delete if entry.attached.is_some() => {
                 return refused(Refusal::NotDetached)
             }
-            Action::Attach if entry.last_holder.is_some_and(|last| id.epoch <= last.epoch) => {
+            Action::Attach(_) if entry.last_holder.is_some_and(|last| id.epoch <= last.epoch) => {
                 return refused(Refusal::Stale)
             }
-            Action::Detach
-                if !entry.attached
+            Action::Detach(_)
+                if entry.attached.is_none()
                     || entry.last_holder != Some(id)
                     || attachment.is_none_or(|handle| {
                         handle.identity != id
@@ -732,8 +952,16 @@ impl LocalVolumes {
             {
                 return refused(Refusal::AttachmentRequired)
             }
+            Action::Detach(proof)
+                if proof.is_some_and(|proof| proof.stopped != id)
+                    || (entry.attached == Some(Exposure::Path) && proof.is_none()) =>
+            {
+                return refused(Refusal::InvalidProof)
+            }
             Action::Resolve(proof)
-                if !entry.attached || entry.last_holder != Some(id) || proof.stopped != id =>
+                if entry.attached.is_none()
+                    || entry.last_holder != Some(id)
+                    || proof.stopped != id =>
             {
                 return refused(Refusal::InvalidProof)
             }
@@ -741,41 +969,57 @@ impl LocalVolumes {
             Action::Grow(size) if size < entry.logical => return refused(Refusal::Shrink),
             _ => {}
         }
-        let file = match self.root.data(&entry.identity.name(), entry.binding)? {
-            Ok(file) => file,
+        let (file, marker) = match self.root.data(&entry.identity.name(), entry.binding)? {
+            Ok(data) => data,
             Err(error) => return refused(error),
         };
+        if marker != entry.marker() {
+            return refused(Refusal::JournalBehind);
+        }
         if usage(&file)?.logical != entry.logical {
             return refused(Refusal::Ownership);
         }
         Ok(None)
     }
 
-    fn attach_intent(&self, entry: &mut Entry, identity: Identity) -> Result<AttachReply, Error> {
+    fn attach_intent(
+        &self,
+        entry: &mut Entry,
+        identity: Identity,
+        exposure: Exposure,
+    ) -> Result<AttachReply, Error> {
         let denied = |why| {
             Ok(AttachReply {
                 outcome: Outcome::Refused(why),
                 attachment: None,
             })
         };
-        let file = match self.root.data(&identity.name(), entry.binding)? {
-            Ok(file) => file,
+        let (file, marker) = match self.root.data(&identity.name(), entry.binding)? {
+            Ok(data) => data,
             Err(error) => return denied(error),
         };
+        if marker != entry.marker() {
+            return denied(Refusal::JournalBehind);
+        }
         if usage(&file)?.logical != entry.logical {
             return denied(Refusal::Ownership);
         }
+        // This lock belongs to the attachment and lasts until its
+        // descriptor and every duplicate of it are closed.
         if !try_exclusive(&file)? {
             return denied(Refusal::Busy);
         }
-        entry.attached = true;
+        entry.attached = Some(exposure);
         entry.last_holder = Some(identity);
+        // Fence on the data file before the descriptor leaves the engine.
+        self.root
+            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Hold)?;
         Ok(AttachReply {
             outcome: Outcome::Attached,
             attachment: Some(Attachment {
                 identity,
                 root: self.root.id,
-                path: self.root.path.join(identity.name()),
+                path: (exposure == Exposure::Path).then(|| self.root.path.join(identity.name())),
                 file: Some(file),
             }),
         })
@@ -786,30 +1030,35 @@ impl LocalVolumes {
         entry: &mut Entry,
         attachment: Option<&mut Attachment>,
         proof: Option<StopAttestation>,
+        outcome: Outcome,
     ) -> Result<Outcome, Error> {
         if let Some(attachment) = attachment {
             let file = attachment.file.as_ref().ok_or(Error::Journal)?;
             if !owned_attachment(file, entry.binding)? {
                 return Ok(Outcome::Refused(Refusal::Ownership));
             }
-            full_sync(file)?;
+            self.root.sync_data(file)?;
             // Closing, rather than LOCK_UN, keeps inherited duplicate handles fenced.
             drop(attachment.file.take());
         }
-        let file = match self.root.data(&entry.identity.name(), entry.binding)? {
-            Ok(file) => file,
+        let (file, marker) = match self.root.data(&entry.identity.name(), entry.binding)? {
+            Ok(data) => data,
             Err(error) => return Ok(Outcome::Refused(error)),
         };
-        if !try_exclusive(&file)? {
+        if marker != entry.marker() {
+            return Ok(Outcome::Refused(Refusal::JournalBehind));
+        }
+        let Some(_held) = exclusive(&file)? else {
             return Ok(Outcome::Refused(Refusal::Busy));
+        };
+        entry.attached = None;
+        if proof.is_some() {
+            entry.last_resolution = proof;
         }
-        full_sync(&file)?;
-        entry.attached = false;
-        if let Some(proof) = proof {
-            entry.last_resolution = Some(proof);
-            return Ok(Outcome::Resolved);
-        }
-        Ok(Outcome::Detached)
+        // The flush after the release covers the data and the marker.
+        self.root
+            .set_marker(&file, entry.binding, entry.marker(), FsEvent::Release)?;
+        Ok(outcome)
     }
 
     fn finish_disk_effect(
@@ -828,39 +1077,41 @@ impl LocalVolumes {
             .ok_or(Error::Journal)?;
         let data = self.root.data(&name, binding)?;
         if recovering && intent.action == Action::Delete && matches!(data, Err(Refusal::Missing)) {
-            self.root.directory.sync_all()?;
+            // Make the interrupted unlink durable before recording it.
+            self.root.sync_names()?;
             journal.entries[slot.ok_or(Error::Journal)?].deleted = true;
             return Ok(Outcome::Deleted);
         }
-        let file = match data {
-            Ok(file) => file,
+        let (file, marker) = match data {
+            Ok(data) => data,
             Err(error) => return Ok(Outcome::Refused(error)),
         };
-        if !try_exclusive(&file)? {
+        let Some(_held) = exclusive(&file)? else {
             return Ok(Outcome::Refused(Refusal::Busy));
+        };
+        let Some(entry) = entry else {
+            return Err(Error::Journal);
+        };
+        if entry.marker() != marker || entry.attached.is_some() {
+            return Ok(Outcome::Refused(Refusal::JournalBehind));
         }
         let current = usage(&file)?.logical;
         match intent.action {
             Action::Provision(size) if current == 0 || current == size => {
-                file.set_len(size)?;
-                full_sync(&file)?;
+                self.root.set_len(&file, size)?;
                 Ok(Outcome::Provisioned(usage(&file)?))
             }
-            Action::Grow(size)
-                if entry.is_some_and(|entry| {
-                    current == entry.logical || (recovering && current == size)
-                }) =>
-            {
-                file.set_len(size)?;
-                full_sync(&file)?;
+            Action::Grow(size) if current == entry.logical || (recovering && current == size) => {
+                self.root.set_len(&file, size)?;
                 journal.entries[slot.ok_or(Error::Journal)?].logical = size;
                 Ok(Outcome::Grown(usage(&file)?))
             }
-            Action::Delete
-                if entry.is_some_and(|entry| !entry.attached && current == entry.logical) =>
-            {
-                self.root.remove(&name)?;
-                self.root.directory.sync_all()?;
+            Action::Delete if current == entry.logical => {
+                if !self.root.remove(&name, &file)? {
+                    // The name was swapped after verification. The bound
+                    // inode keeps its link elsewhere; nothing is recorded.
+                    return Ok(Outcome::Refused(Refusal::Ownership));
+                }
                 journal.entries[slot.ok_or(Error::Journal)?].deleted = true;
                 Ok(Outcome::Deleted)
             }
@@ -879,14 +1130,16 @@ impl LocalVolumes {
             return Ok(observation);
         }
         observation.state = match self.root.data(&entry.identity.name(), entry.binding)? {
-            Ok(file) => {
+            Ok((file, marker)) => {
                 let current = usage(&file)?;
                 observation.usage = Some(current);
-                if current.logical != entry.logical {
+                if marker != entry.marker() {
+                    VolumeState::JournalBehind
+                } else if current.logical != entry.logical {
                     VolumeState::OwnershipMismatch
-                } else if !try_exclusive(&file)? {
+                } else if exclusive(&file)?.is_none() {
                     VolumeState::AttachedLive
-                } else if entry.attached {
+                } else if entry.attached.is_some() {
                     VolumeState::AttachedUncertain
                 } else {
                     VolumeState::Ready

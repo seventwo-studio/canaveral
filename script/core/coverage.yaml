@@ -1351,6 +1351,7 @@ coverage:
       - volume-operation:detach
       - volume-operation:resolve_detach
       - volume-attachment:disk
+      - volume-exposure:DescriptorOnly
       - volume-outcome:Attached
       - volume-outcome:Detached
       - volume-outcome:Resolved
@@ -1362,6 +1363,13 @@ coverage:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::writer_handoff_preserves_data_and_requires_stop_proof]
   - capabilities:
+      - volume-exposure:Path
+      - volume-attachment:path
+      - feature:local-volume-path-exposure-requires-stop-proof
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::path_exposure_detach_requires_a_stop_proof]
+  - capabilities:
       - volume-operation:open
       - volume-operation:recover
       - volume-state:AttachedLive
@@ -1369,7 +1377,7 @@ coverage:
       - feature:local-volume-cross-process-lock
     checks:
       - job: core/storage-local
-        tests: [canaveral_storage::local::tests::recovery_observes_another_process_and_holds_after_exit]
+        tests: [local_volume_processes::recovery_observes_another_process_and_holds_after_exit]
   - capabilities:
       - volume-operation:grow
       - volume-outcome:Grown
@@ -1387,12 +1395,52 @@ coverage:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::crash_at_each_publication_boundary]
   - capabilities:
+      - feature:local-volume-flush-before-effect
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::every_operation_flushes_before_its_effect]
+  - capabilities:
+      - volume-error:JournalBehind
+      - feature:local-volume-journal-watermark
+    checks:
+      - job: core/storage-local
+        tests:
+          - canaveral_storage::local::tests::older_checkpoint_is_refused
+          - canaveral_storage::local::tests::missing_journal_on_an_initialised_root_refuses
+  - capabilities:
+      - volume-state:JournalBehind
+      - volume-refusal:JournalBehind
+      - feature:local-volume-data-file-fence
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::volume_marker_holds_when_journal_and_watermark_roll_back]
+  - capabilities:
+      - volume-floor:copies
+      - volume-floor:deleted_volumes
+      - feature:local-volume-committed-floors
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::committed_floors_refuse_a_consistent_restore]
+  - capabilities:
+      - volume-error:UnsupportedFilesystem
+      - feature:local-volume-filesystem-check
+    checks:
+      - job: core/storage-local
+        tests:
+          - canaveral_storage::local::tests::unsupported_filesystems_are_refused
+          - canaveral_storage::local::tests::filesystem_classifier_uses_recorded_values
+  - capabilities:
       - volume-state:OwnershipMismatch
       - volume-refusal:Ownership
       - feature:local-volume-marker
     checks:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::ownership_substitutions_are_refused]
+  - capabilities:
+      - feature:local-volume-no-follow
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::volume_open_never_follows_a_swapped_symlink]
   - capabilities:
       - volume-state:Unowned
       - volume-state:Missing
@@ -1425,10 +1473,30 @@ coverage:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::directory_scan_is_bounded]
   - capabilities:
+      - feature:local-volume-directory-reservation
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::provision_keeps_the_root_recoverable_at_the_directory_limit]
+  - capabilities:
+      - feature:local-volume-staging-cleanup
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::recovery_removes_only_staging_files_it_can_prove]
+  - capabilities:
       - volume-error:Busy
     checks:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::transaction_contention_refuses_without_changing_the_journal]
+  - capabilities:
+      - feature:local-volume-explicit-lock-release
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::released_locks_do_not_wait_for_inherited_descriptors]
+  - capabilities:
+      - feature:local-volume-pinned-root-lock
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::replaced_lock_file_cannot_split_the_root]
   - capabilities:
       - volume-refusal:Existing
     checks:
@@ -1441,6 +1509,7 @@ coverage:
         tests:
           - canaveral_storage::local::tests::published_delete_rechecks_marker_and_identity_after_a_crash
           - canaveral_storage::local::tests::delete_requires_the_owner_marker
+          - canaveral_storage::local::tests::delete_detects_a_name_swapped_before_unlink
   - capabilities:
       - volume-refusal:AttachmentRequired
       - volume-attachment:identity

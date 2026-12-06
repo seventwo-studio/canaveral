@@ -1,16 +1,28 @@
+use crate::local::{Boundary, MarkerState};
 use crate::{Error, Refusal, Usage};
 use rustix::fs::{self, FileType, FlockOperation, Mode, OFlags, XattrFlags};
 use rustix::io::Errno;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub(super) const JOURNAL: &str = ".volumes";
-const LOCK: &str = ".volumes.lock";
-pub(super) const MARKER: &str = "user.canaveral.volume-v1";
+pub(super) const LOCK: &str = ".volumes.lock";
+/// Ownership and fencing record on each data file.
+pub(super) const MARKER: &str = "user.canaveral.volume-v2";
+/// Journal watermark on the private root directory.
+pub(super) const ROOT_MARKER: &str = "user.canaveral.root-v2";
+/// Proof that a staging file belongs to this root's publication.
+pub(super) const STAGE_MARKER: &str = "user.canaveral.stage-v2";
+pub(super) const STAGE_PREFIX: &str = ".pending-";
+const ATTRIBUTE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct FileId {
@@ -27,10 +39,110 @@ impl From<&Metadata> for FileId {
     }
 }
 
+impl FileId {
+    #[allow(clippy::unnecessary_cast)] // The field widths differ by platform.
+    fn of(stat: &fs::Stat) -> Self {
+        Self {
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Binding {
     pub(super) file: FileId,
     nonce: Uuid,
+}
+
+/// The root's durable record of the newest checkpoint, kept outside the
+/// journal file so an older valid journal cannot be selected again.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Watermark {
+    root: Uuid,
+    lock: FileId,
+    checkpoint: [u8; 32],
+    stage: Uuid,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct StageOwner {
+    root: Uuid,
+    file: FileId,
+}
+
+#[derive(Deserialize, Serialize)]
+struct VolumeMarker {
+    nonce: Uuid,
+    state: MarkerState,
+}
+
+/// Filesystem effects in the order the engine performs them. Tests use the
+/// record to prove that each flush precedes the effect it protects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FsEvent {
+    RecoverySync,
+    StageRemove,
+    StageCleanupSync,
+    JournalSync,
+    StageDirectorySync,
+    WatermarkSync,
+    JournalRename,
+    JournalDirectorySync,
+    VolumeCreate,
+    DataSync,
+    DataDirectorySync,
+    Size,
+    Hold,
+    Release,
+    Unlink,
+    Export,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Hook {
+    BeforeDataOpen,
+    AfterRootFlock,
+    BeforeUnlink,
+}
+
+/// Linux filesystems with local `flock` on open file descriptions, durable
+/// renames and user extended attributes. Everything else is refused,
+/// including network, FUSE, 9p, FAT, exFAT, tmpfs and overlay mounts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn linux_filesystem(magic: u64) -> bool {
+    const EXT: u64 = 0xef53; // ext2, ext3 and ext4 share the magic.
+    const XFS: u64 = 0x5846_5342;
+    const BTRFS: u64 = 0x9123_683e;
+    matches!(magic, EXT | XFS | BTRFS)
+}
+
+/// Darwin requires a local APFS or HFS+ mount that enforces ownership.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn darwin_filesystem(name: &[u8], flags: u64) -> bool {
+    const MNT_LOCAL: u64 = 0x0000_1000;
+    const MNT_IGNORE_OWNERSHIP: u64 = 0x0020_0000;
+    matches!(name, b"apfs" | b"hfs") && flags & MNT_LOCAL != 0 && flags & MNT_IGNORE_OWNERSHIP == 0
+}
+
+fn supported_filesystem(directory: &File) -> bool {
+    let Ok(stat) = fs::fstatfs(directory) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unnecessary_cast)] // f_type is signed on some targets.
+    return linux_filesystem(stat.f_type as u64);
+    #[cfg(target_os = "macos")]
+    {
+        let name: Vec<u8> = stat
+            .f_fstypename
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .map(|byte| *byte as u8)
+            .collect();
+        darwin_filesystem(&name, u64::from(stat.f_flags))
+    }
 }
 
 fn private(metadata: &Metadata, mode: u32) -> bool {
@@ -79,10 +191,84 @@ fn extended_acl(file: &File) -> Result<bool, Error> {
     }
 }
 
+fn missing_attribute(error: Errno) -> bool {
+    #[cfg(target_os = "macos")]
+    return error == Errno::NOATTR;
+    #[cfg(target_os = "linux")]
+    return error == Errno::NODATA;
+}
+
+/// Ok(None) when the attribute is absent, Err(Journal) when it is malformed.
+fn read_attribute<T: DeserializeOwned>(file: &File, name: &str) -> Result<Option<T>, Error> {
+    let mut buffer = [0; ATTRIBUTE_BYTES];
+    match fs::fgetxattr(file, name, &mut buffer[..]) {
+        Ok(length) => serde_json::from_slice(&buffer[..length])
+            .map(Some)
+            .map_err(|_| Error::Journal),
+        Err(Errno::RANGE) => Err(Error::Journal),
+        Err(error) if missing_attribute(error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_attribute(
+    file: &File,
+    name: &str,
+    value: &impl Serialize,
+    flags: XattrFlags,
+) -> Result<(), Error> {
+    let bytes = serde_json::to_vec(value).map_err(|_| Error::Journal)?;
+    if bytes.len() > ATTRIBUTE_BYTES {
+        return Err(Error::Journal);
+    }
+    fs::fsetxattr(file, name, &bytes, flags)?;
+    Ok(())
+}
+
+/// The root transaction lock. Dropping it unlocks the open file description
+/// explicitly, so a descriptor that a concurrent fork inherited before its
+/// exec cannot keep the next transaction out.
+pub(super) struct RootLock {
+    file: File,
+    id: FileId,
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let _ = fs::flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
+#[cfg(test)]
+impl RootLock {
+    pub(super) fn descriptor(&self) -> &File {
+        &self.file
+    }
+}
+
+/// A probe or effect lock on a data file the engine opened for itself.
+/// Attachments keep their lock until the descriptor closes instead.
+pub(super) struct Exclusive<'a>(&'a File);
+
+impl Drop for Exclusive<'_> {
+    fn drop(&mut self) {
+        let _ = fs::flock(self.0, FlockOperation::Unlock);
+    }
+}
+
+pub(super) fn exclusive(file: &File) -> Result<Option<Exclusive<'_>>, Error> {
+    Ok(try_exclusive(file)?.then_some(Exclusive(file)))
+}
+
 pub(super) struct Root {
     pub(super) directory: File,
     pub(super) path: PathBuf,
     pub(super) id: FileId,
+    #[cfg(test)]
+    pub(super) events: std::cell::RefCell<Vec<FsEvent>>,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(super) hooks: std::cell::RefCell<Vec<(Hook, Box<dyn FnOnce()>)>>,
 }
 
 impl Root {
@@ -108,6 +294,9 @@ impl Root {
             path.push(name);
         }
         let directory = File::from(directory);
+        if !supported_filesystem(&directory) {
+            return Err(Error::UnsupportedFilesystem);
+        }
         let attributes = directory.metadata()?;
         if path == Path::new("/") || !private(&attributes, 0o700) || extended_acl(&directory)? {
             return Err(Error::PrivateRoot);
@@ -116,28 +305,98 @@ impl Root {
             directory,
             path,
             id: FileId::from(&attributes),
+            #[cfg(test)]
+            events: Default::default(),
+            #[cfg(test)]
+            hooks: Default::default(),
         })
     }
 
-    pub(super) fn lock(&self) -> Result<File, Error> {
+    #[cfg(test)]
+    pub(super) fn hook(&self, point: Hook) {
+        let mut hooks = self.hooks.borrow_mut();
+        if let Some(index) = hooks.iter().position(|(at, _)| *at == point) {
+            let (_, hook) = hooks.remove(index);
+            drop(hooks);
+            hook();
+        }
+    }
+
+    pub(super) fn record(&self, event: FsEvent) {
+        #[cfg(test)]
+        self.events.borrow_mut().push(event);
+        let _ = event;
+    }
+
+    /// Take the root transaction lock. The lock file must be the one this
+    /// root pinned when it was initialised, under its name, with one link.
+    pub(super) fn lock(&self) -> Result<RootLock, Error> {
         if Self::open(&self.path)?.id != self.id {
             return Err(Error::PrivateRoot);
         }
-        let lock = match self.open_file(LOCK, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL) {
-            Ok(lock) => {
-                fs::fchmod(&lock, Mode::RUSR | Mode::WUSR)?;
-                lock
+        let file = match self.open_file(LOCK, OFlags::RDWR) {
+            Ok(file) => file,
+            // Only a root that has never published may create its lock.
+            Err(Errno::NOENT) if self.watermark()?.is_none() => {
+                match self.open_file(LOCK, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL) {
+                    Ok(file) => {
+                        fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+                        file
+                    }
+                    Err(Errno::EXIST) => self.open_file(LOCK, OFlags::RDWR)?,
+                    Err(error) => return Err(error.into()),
+                }
             }
-            Err(Errno::EXIST) => self.open_file(LOCK, OFlags::RDWR)?,
+            Err(Errno::NOENT | Errno::LOOP) => return Err(Error::PrivateRoot),
             Err(error) => return Err(error.into()),
         };
-        if !valid_file(&lock, &lock.metadata()?)? {
+        let metadata = file.metadata()?;
+        if !valid_file(&file, &metadata)? {
             return Err(Error::PrivateRoot);
         }
-        if !try_exclusive(&lock)? {
+        if !try_exclusive(&file)? {
             return Err(Error::Busy);
         }
+        let lock = RootLock {
+            file,
+            id: FileId::from(&metadata),
+        };
+        #[cfg(test)]
+        self.hook(Hook::AfterRootFlock);
+        // The name may have been replaced between open and flock.
+        let named = fs::statat(&self.directory, LOCK, fs::AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| Error::PrivateRoot)?;
+        #[allow(clippy::unnecessary_cast)] // st_nlink differs by platform.
+        let links = named.st_nlink as u64;
+        if FileId::of(&named) != lock.id
+            || links != 1
+            || self
+                .watermark()?
+                .is_some_and(|watermark| watermark.lock != lock.id)
+        {
+            return Err(Error::PrivateRoot);
+        }
         Ok(lock)
+    }
+
+    fn sync_file(&self, file: &File, event: FsEvent) -> Result<(), Error> {
+        full_sync(file)?;
+        self.record(event);
+        Ok(())
+    }
+
+    fn sync_directory(&self, event: FsEvent) -> Result<(), Error> {
+        full_sync(&self.directory)?;
+        self.record(event);
+        Ok(())
+    }
+
+    pub(super) fn sync_data(&self, file: &File) -> Result<(), Error> {
+        self.sync_file(file, FsEvent::DataSync)
+    }
+
+    pub(super) fn sync_names(&self) -> Result<(), Error> {
+        self.sync_directory(FsEvent::DataDirectorySync)
     }
 
     fn open_file(&self, name: &str, flags: OFlags) -> Result<File, Errno> {
@@ -150,11 +409,12 @@ impl Root {
         .map(File::from)
     }
 
+    /// Open a bound data file and return its fencing record.
     pub(super) fn data(
         &self,
         name: &str,
         binding: Binding,
-    ) -> Result<Result<File, Refusal>, Error> {
+    ) -> Result<Result<(File, MarkerState), Refusal>, Error> {
         // Inspect the directory entry without opening devices or FIFOs. The
         // subsequent descriptor checks also cover replacement after this read.
         match fs::statat(&self.directory, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
@@ -163,6 +423,8 @@ impl Root {
             Err(Errno::NOENT) => return Ok(Err(Refusal::Missing)),
             Err(error) => return Err(error.into()),
         }
+        #[cfg(test)]
+        self.hook(Hook::BeforeDataOpen);
         let file = match self.open_file(name, OFlags::RDWR) {
             Ok(file) => file,
             Err(Errno::NOENT) => return Ok(Err(Refusal::Missing)),
@@ -173,39 +435,70 @@ impl Root {
         if !valid_file(&file, &metadata)? || FileId::from(&metadata) != binding.file {
             return Ok(Err(Refusal::Ownership));
         }
-        let mut marker = [0; 16];
-        match fs::fgetxattr(&file, MARKER, &mut marker[..]) {
-            Ok(16) if &marker == binding.nonce.as_bytes() => Ok(Ok(file)),
-            Ok(_) | Err(Errno::RANGE) => Ok(Err(Refusal::Ownership)),
-            #[cfg(target_os = "macos")]
-            Err(Errno::NOATTR) => Ok(Err(Refusal::Ownership)),
-            #[cfg(target_os = "linux")]
-            Err(Errno::NODATA) => Ok(Err(Refusal::Ownership)),
-            Err(error) => Err(error.into()),
+        match read_attribute::<VolumeMarker>(&file, MARKER) {
+            Ok(Some(marker)) if marker.nonce == binding.nonce => Ok(Ok((file, marker.state))),
+            Ok(_) | Err(Error::Journal) => Ok(Err(Refusal::Ownership)),
+            Err(error) => Err(error),
         }
     }
 
-    pub(super) fn create_volume(&self, name: &str) -> Result<Binding, Error> {
+    /// Durably replace a data file's fencing record.
+    pub(super) fn set_marker(
+        &self,
+        file: &File,
+        binding: Binding,
+        state: MarkerState,
+        event: FsEvent,
+    ) -> Result<(), Error> {
+        let marker = VolumeMarker {
+            nonce: binding.nonce,
+            state,
+        };
+        write_attribute(file, MARKER, &marker, XattrFlags::REPLACE)?;
+        self.record(event);
+        self.sync_data(file)
+    }
+
+    pub(super) fn create_volume(&self, name: &str, state: MarkerState) -> Result<Binding, Error> {
         let file = self.open_file(name, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
         fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
         let metadata = file.metadata()?;
         let nonce = Uuid::new_v4();
-        fs::fsetxattr(&file, MARKER, nonce.as_bytes(), XattrFlags::CREATE)?;
-        full_sync(&file)?;
-        self.directory.sync_all()?;
+        write_attribute(
+            &file,
+            MARKER,
+            &VolumeMarker { nonce, state },
+            XattrFlags::CREATE,
+        )?;
+        self.record(FsEvent::VolumeCreate);
+        self.sync_data(&file)?;
+        self.sync_directory(FsEvent::DataDirectorySync)?;
         Ok(Binding {
             file: FileId::from(&metadata),
             nonce,
         })
     }
 
-    pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
-        fs::unlinkat(&self.directory, name, fs::AtFlags::empty())?;
-        Ok(())
+    pub(super) fn set_len(&self, file: &File, size: u64) -> Result<(), Error> {
+        file.set_len(size)?;
+        self.record(FsEvent::Size);
+        self.sync_data(file)
     }
 
-    pub(super) fn read_journal(&self, cap: usize) -> Result<Option<Vec<u8>>, Error> {
-        let file = match self.open_file(JOURNAL, OFlags::RDONLY) {
+    /// Unlink a verified data file by name. Returns false when the name no
+    /// longer led to the verified inode, which then keeps its link.
+    pub(super) fn remove(&self, name: &str, verified: &File) -> Result<bool, Error> {
+        #[cfg(test)]
+        self.hook(Hook::BeforeUnlink);
+        fs::unlinkat(&self.directory, name, fs::AtFlags::empty())?;
+        self.record(FsEvent::Unlink);
+        let unlinked = verified.metadata()?.nlink() == 0;
+        self.sync_directory(FsEvent::DataDirectorySync)?;
+        Ok(unlinked)
+    }
+
+    fn read_checkpoint(&self, name: &str, cap: usize) -> Result<Option<Vec<u8>>, Error> {
+        let file = match self.open_file(name, OFlags::RDONLY) {
             Ok(file) => file,
             Err(Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -221,22 +514,167 @@ impl Root {
         Ok(Some(bytes))
     }
 
+    fn watermark(&self) -> Result<Option<Watermark>, Error> {
+        read_attribute(&self.directory, ROOT_MARKER)
+    }
+
+    /// Return the newest committed checkpoint. A new root is initialised
+    /// with `empty`. A root that has published never starts empty again: a
+    /// missing or older journal is refused unless the pinned staging file
+    /// that the watermark names can complete its publication.
+    pub(super) fn read_journal(
+        &self,
+        lock: &RootLock,
+        cap: usize,
+        max_entries: usize,
+        empty: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let current = self.read_checkpoint(JOURNAL, cap)?;
+        let Some(watermark) = self.watermark()? else {
+            if current.is_some() {
+                return Err(Error::Journal);
+            }
+            // A new root has no authority to adopt or clean existing names.
+            self.scan(max_entries)?;
+            self.publish_checkpoint(empty, lock.id, None, |_| Ok(()))?;
+            return Ok(empty.to_vec());
+        };
+        let bytes = match current {
+            Some(bytes) if digest(&bytes) == watermark.checkpoint => bytes,
+            _ => {
+                let name = staging_name(watermark.stage);
+                if !self.owns_stage(name.as_bytes(), watermark.root)? {
+                    return Err(Error::JournalBehind);
+                }
+                let bytes = self
+                    .read_checkpoint(&name, cap)?
+                    .ok_or(Error::JournalBehind)?;
+                if digest(&bytes) != watermark.checkpoint {
+                    return Err(Error::JournalBehind);
+                }
+                self.rename_checkpoint(&name)?;
+                bytes
+            }
+        };
+        // Make the selected checkpoint durable before acting on it.
+        self.sync_directory(FsEvent::RecoverySync)?;
+        self.clean_stages(max_entries, watermark.root)?;
+        Ok(bytes)
+    }
+
     pub(super) fn publish(
         &self,
         bytes: &[u8],
-        mut boundary: impl FnMut(super::local::Boundary) -> Result<(), Error>,
+        boundary: impl FnMut(Boundary) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        use super::local::Boundary;
-        let staging = format!(".pending-{}", Uuid::new_v4());
+        let watermark = self.watermark()?.ok_or(Error::JournalBehind)?;
+        self.publish_checkpoint(bytes, watermark.lock, Some(watermark.root), boundary)
+    }
+
+    fn publish_checkpoint(
+        &self,
+        bytes: &[u8],
+        lock: FileId,
+        root: Option<Uuid>,
+        mut boundary: impl FnMut(Boundary) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let root = root.unwrap_or_else(Uuid::new_v4);
+        let stage = Uuid::new_v4();
+        let staging = staging_name(stage);
         let mut file = self.open_file(&staging, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
         fs::fchmod(&file, Mode::RUSR | Mode::WUSR)?;
+        let owner = StageOwner {
+            root,
+            file: FileId::from(&file.metadata()?),
+        };
+        write_attribute(&file, STAGE_MARKER, &owner, XattrFlags::CREATE)?;
         file.write_all(bytes)?;
-        full_sync(&file)?;
+        self.sync_file(&file, FsEvent::JournalSync)?;
+        self.sync_directory(FsEvent::StageDirectorySync)?;
         boundary(Boundary::JournalStaged)?;
-        fs::renameat(&self.directory, &staging, &self.directory, JOURNAL)?;
+        // Pin the successor before renaming it. From here recovery can only
+        // complete this publication; it can never select the former journal.
+        let watermark = Watermark {
+            root,
+            lock,
+            checkpoint: digest(bytes),
+            stage,
+        };
+        write_attribute(
+            &self.directory,
+            ROOT_MARKER,
+            &watermark,
+            XattrFlags::empty(),
+        )?;
+        self.sync_directory(FsEvent::WatermarkSync)?;
+        boundary(Boundary::JournalPinned)?;
+        self.rename_checkpoint(&staging)?;
         boundary(Boundary::JournalRenamed)?;
-        self.directory.sync_all()?;
+        self.sync_directory(FsEvent::JournalDirectorySync)?;
         boundary(Boundary::JournalDurable)
+    }
+
+    fn rename_checkpoint(&self, name: &str) -> Result<(), Error> {
+        fs::renameat(&self.directory, name, &self.directory, JOURNAL)?;
+        self.record(FsEvent::JournalRename);
+        Ok(())
+    }
+
+    /// A staging file is ours only when it is a private regular file whose
+    /// marker names this root and its own inode.
+    fn owns_stage(&self, name: &[u8], root: Uuid) -> Result<bool, Error> {
+        let name = OsStr::from_bytes(name);
+        match fs::statat(&self.directory, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {}
+            Ok(_) | Err(Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let file = match fs::openat(
+            &self.directory,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT | Errno::LOOP | Errno::ACCESS) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata()?;
+        if !valid_file(&file, &metadata)? {
+            return Ok(false);
+        }
+        let expected = StageOwner {
+            root,
+            file: FileId::from(&metadata),
+        };
+        match read_attribute::<StageOwner>(&file, STAGE_MARKER) {
+            Ok(owner) => Ok(owner == Some(expected)),
+            Err(Error::Journal) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Remove interrupted publications that this root provably staged.
+    /// Anything else stays and is reported as unowned.
+    fn clean_stages(&self, max_entries: usize, root: Uuid) -> Result<(), Error> {
+        // One interrupted publication may exceed the entry budget by one.
+        let mut removed = false;
+        for name in self.scan(max_entries + 1)? {
+            if name.starts_with(STAGE_PREFIX.as_bytes()) && self.owns_stage(&name, root)? {
+                fs::unlinkat(
+                    &self.directory,
+                    OsStr::from_bytes(&name),
+                    fs::AtFlags::empty(),
+                )?;
+                self.record(FsEvent::StageRemove);
+                removed = true;
+            }
+        }
+        if removed {
+            self.sync_directory(FsEvent::StageCleanupSync)?;
+        }
+        self.scan(max_entries)?;
+        Ok(())
     }
 
     pub(super) fn scan(&self, max_entries: usize) -> Result<Vec<Vec<u8>>, Error> {
@@ -261,7 +699,17 @@ impl Root {
     }
 }
 
-pub(super) fn full_sync(file: &File) -> Result<(), Error> {
+fn staging_name(stage: Uuid) -> String {
+    format!("{STAGE_PREFIX}{stage}")
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// The platform's full-durability flush. Every caller goes through the
+/// recording wrappers on `Root`.
+fn full_sync(file: &File) -> Result<(), Error> {
     #[cfg(target_os = "macos")]
     fs::fcntl_fullfsync(file)?;
     #[cfg(target_os = "linux")]
