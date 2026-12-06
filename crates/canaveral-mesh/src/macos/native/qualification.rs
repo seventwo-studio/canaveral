@@ -1,5 +1,6 @@
 use super::tests::private_runtime;
 use super::*;
+use crate::macos::filter::{self, block_rules, BLOCK_ANCHOR};
 use crate::{AppliedRevision, EnforcedPeer, PrivateKey};
 use gotatun::x25519;
 use std::io::{BufRead, BufReader};
@@ -52,24 +53,6 @@ fn node_id(node: u8) -> NodeId {
 fn fail(label: &str, detail: impl std::fmt::Display) -> ! {
     println!("WIRE_ASSERT_FAIL {label}");
     panic!("{label}: {detail}");
-}
-
-/// Assertions that failed but let the fixture go on, so the checks after
-/// them still run. Each prints its label when it fails; the fixture fails at
-/// its end if any did.
-#[derive(Default)]
-struct Deferred(Vec<String>);
-
-impl Deferred {
-    fn fail(&mut self, label: &str, detail: impl std::fmt::Display) {
-        println!("WIRE_ASSERT_FAIL {label}");
-        eprintln!("{label}: {detail}");
-        self.0.push(format!("{label}: {detail}"));
-    }
-
-    fn finish(self) {
-        assert!(self.0.is_empty(), "failed assertions: {:?}", self.0);
-    }
 }
 
 /// A negative window observed egress: the lo0 capture recorded `captured`
@@ -448,21 +431,187 @@ impl Drop for ScopedRoute {
 /// Whether an IPv4 packet to `destination` comes out of `tunnel` within two
 /// seconds. Other packets on the interface are skipped.
 fn carried(tunnel: &mut Tunnel, destination: IpAddr) -> bool {
+    carried_count(tunnel, destination, 1) > 0
+}
+
+/// How many IPv4 packets to `destination` come out of `tunnel` within two
+/// seconds, stopping early at `expected`. Other packets are skipped.
+fn carried_count(tunnel: &mut Tunnel, destination: IpAddr, expected: usize) -> usize {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut buffer = [0; 2048];
-    while Instant::now() < deadline {
+    let mut count = 0;
+    while Instant::now() < deadline && count < expected {
         match nonblocking(tunnel.read(&mut buffer)).unwrap() {
             Some(size) if size >= 24 && buffer[4] >> 4 == 4 => {
                 let to: [u8; 4] = buffer[20..24].try_into().unwrap();
                 if IpAddr::from(to) == destination {
-                    return true;
+                    count += 1;
                 }
             }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    false
+    count
+}
+
+/// Send one datagram to `destination` from each socket, all routed out of
+/// `tunnel`, an interface the adapter does not own, and require that the
+/// packet filter dropped every one. Only the count read from `tunnel`
+/// qualifies a mutation run.
+fn dropped(tunnel: &mut Tunnel, senders: &[&UdpSocket], destination: IpAddr, label: &str) {
+    for sender in senders {
+        // The send may report the drop as an error; what leaves is counted.
+        let sent = sender.send_to(b"overlay datagram", SocketAddr::new(destination, 9));
+        println!(
+            "STEP {label} send from {} to {destination}: {}",
+            sender.local_addr().unwrap(),
+            sent.map_or_else(|error| error.to_string(), |size| format!("ok({size})"))
+        );
+    }
+    let left = carried_count(tunnel, destination, senders.len());
+    println!(
+        "EVIDENCE {label}: {left} of {} overlay datagrams left {}",
+        senders.len(),
+        tunnel.name().to_string_lossy()
+    );
+    if left > 0 {
+        println!("WIRE_ASSERT_FAIL {label} captured={left}");
+        panic!("{label}: {left} overlay datagrams left an interface the adapter does not own");
+    }
+}
+
+/// One pfctl run from the fixture, printed in full for pinning the parser:
+/// `PFCTL_RECORD` lines carry the arguments, the outcome and each line of
+/// both streams.
+fn pfctl(arguments: &[&str], input: Option<&str>) -> filter::Run {
+    let run = filter::bounded(filter::PFCTL, arguments, input, filter::PFCTL_LIMIT)
+        .unwrap_or_else(|error| panic!("run pfctl {arguments:?}: {error}"));
+    println!(
+        "PFCTL_RECORD run pfctl {} success={}",
+        arguments.join(" "),
+        run.success
+    );
+    for line in run.stdout.lines() {
+        println!("PFCTL_RECORD stdout {line}");
+    }
+    for line in run.stderr.lines() {
+        println!("PFCTL_RECORD stderr {line}");
+    }
+    run
+}
+
+fn rules_text(rules: &[String]) -> String {
+    rules.iter().map(|rule| format!("{rule}\n")).collect()
+}
+
+fn pass_anchor(node: u8) -> String {
+    format!("com.apple/000.canaveral.{}", node_id(node).simple())
+}
+
+/// What installation provisioning lays down before the daemon starts: a pf
+/// enable reference and the block anchor for `prefixes`. On drop it leaves
+/// the runner's packet filter as it was found and says so.
+struct Provisioned {
+    token: Option<u64>,
+    enabled_before: bool,
+    main_before: String,
+    prefixes: Vec<OverlayPrefix>,
+}
+
+impl Provisioned {
+    fn new(prefixes: &[OverlayPrefix]) -> Self {
+        let version = Command::new("/usr/bin/sw_vers").output().unwrap();
+        for line in String::from_utf8_lossy(&version.stdout).lines() {
+            println!("PFCTL_RECORD sw_vers {line}");
+        }
+        let enabled_before = filter::parse_enabled(&pfctl(&["-s", "info"], None))
+            .expect("parse pfctl -s info on the runner");
+        let main = pfctl(&["-s", "rules"], None);
+        filter::check_main(&main)
+            .expect("the runner's main ruleset evaluates anchor \"com.apple/*\" first");
+        pfctl(&["-s", "nat"], None);
+        filter::check_siblings(&pfctl(&["-a", "com.apple", "-s", "Anchors"], None))
+            .expect("no anchor under com.apple sorts before the block anchor");
+        assert_eq!(
+            filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
+            Ok(Vec::new()),
+            "the block anchor is absent before provisioning"
+        );
+        let token = filter::parse_token(&pfctl(&["-E"], None))
+            .expect("take the provisioning pf enable reference");
+        let provisioned = Self {
+            token: Some(token),
+            enabled_before,
+            main_before: main.stdout,
+            prefixes: prefixes.to_vec(),
+        };
+        provisioned.load_block(&block_rules(prefixes));
+        assert_eq!(
+            filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
+            Ok(block_rules(prefixes)),
+            "pf prints the block rules exactly as the adapter expects them"
+        );
+        println!("PROVISIONED packet filter enabled_before={enabled_before}");
+        provisioned
+    }
+
+    fn load_block(&self, rules: &[String]) {
+        let run = pfctl(&["-a", BLOCK_ANCHOR, "-f", "-"], Some(&rules_text(rules)));
+        assert!(run.success, "load the block anchor");
+    }
+
+    fn reprovision(&mut self) {
+        if self.token.is_none() {
+            self.token =
+                Some(filter::parse_token(&pfctl(&["-E"], None)).expect("take the reference again"));
+        }
+        self.load_block(&block_rules(&self.prefixes));
+    }
+
+    fn release(&mut self) {
+        if let Some(token) = self.token.take() {
+            filter::parse_release(&pfctl(&["-X", &token.to_string()], None))
+                .expect("release the provisioning reference");
+        }
+    }
+}
+
+impl Drop for Provisioned {
+    fn drop(&mut self) {
+        let mut anchors = vec![BLOCK_ANCHOR.to_owned()];
+        anchors.extend((1..=3).map(pass_anchor));
+        for anchor in &anchors {
+            if filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None))
+                .is_ok_and(|rules| !rules.is_empty())
+            {
+                pfctl(&["-a", anchor, "-F", "rules"], None);
+            }
+        }
+        if let Some(token) = self.token.take() {
+            pfctl(&["-X", &token.to_string()], None);
+        }
+        let mut enabled = filter::parse_enabled(&pfctl(&["-s", "info"], None));
+        if enabled == Ok(true) && !self.enabled_before {
+            // pf held no reference when the fixture started; any left now
+            // is the fixture's own.
+            println!(
+                "EVIDENCE pf references outlived the fixture's processes; disabling pf as found"
+            );
+            pfctl(&["-d"], None);
+            enabled = filter::parse_enabled(&pfctl(&["-s", "info"], None));
+        }
+        let main = pfctl(&["-s", "rules"], None).stdout;
+        let restored = enabled == Ok(self.enabled_before) && main == self.main_before;
+        println!(
+            "PF_RESTORED enabled={enabled:?} enabled_before={} main_ruleset_unchanged={}",
+            self.enabled_before,
+            main == self.main_before
+        );
+        if !restored && !thread::panicking() {
+            panic!("the runner's packet filter was not left as it was found");
+        }
+    }
 }
 
 /// An unscoped host route inside the prefix: one that bypasses the guard,
@@ -1027,6 +1176,14 @@ impl Process {
         self.until(&format!("OK {command}"));
     }
 
+    /// The pf enable reference token the child holds.
+    fn reference(&mut self) -> u64 {
+        writeln!(self.commands, "reference").unwrap();
+        let token = self.until("REFERENCE ");
+        self.until("OK reference");
+        token.trim_start_matches("REFERENCE ").parse().unwrap()
+    }
+
     /// Send a capture control datagram from the child's own UDP socket.
     fn control(&mut self) -> impl FnMut(SocketAddr) + '_ {
         |to| self.command(&format!("control {to}"))
@@ -1120,6 +1277,12 @@ fn macos_wire_child() {
                 udp.send_to(b"capture control", to.parse::<SocketAddr>().unwrap())
                     .unwrap();
             }
+            // The pf reference this node took, so the parent can show it
+            // outlives a SIGKILL and release it.
+            ["reference"] => println!(
+                "REFERENCE {}",
+                adapter.shared.filter.token_for_fixture().unwrap()
+            ),
             ["tolerate", index] => adapter
                 .routing
                 .get_mut()
@@ -1155,6 +1318,8 @@ fn macos_wire_child() {
 fn macos_wire_fixture() {
     privileged_runner();
     let _guard = RejectRoute::ipv4();
+    // Declared before every adapter, so it restores pf after they are gone.
+    let _pf = Provisioned::new(&[prefix()]);
     let mut foreign = Tunnel::open().expect("macOS runner cannot allocate utun via kernel control");
     let foreign_index = system::interface_index(foreign.name()).unwrap();
     let mut routing = RoutingSocket::open().expect("macOS runner cannot open PF_ROUTE");
@@ -1289,6 +1454,7 @@ fn macos_wire_fixture() {
     delivery(&source, &destination, "renewed-after-continue");
 
     println!("ASSERT SIGKILL removes the owned utun and restart starts fenced, captured on lo0");
+    let killed_reference = a.reference();
     a.signal("-KILL");
     assert!(!a.child.wait().unwrap().success());
     until(
@@ -1302,6 +1468,35 @@ fn macos_wire_fixture() {
     routing
         .verify_guard(SPARE, prefix())
         .expect("reject route survived daemon death");
+
+    println!(
+        "ASSERT after SIGKILL pf stays enabled and the block anchor still drops overlay traffic"
+    );
+    assert_eq!(
+        filter::parse_enabled(&pfctl(&["-s", "info"], None)),
+        Ok(true)
+    );
+    assert_eq!(
+        filter::anchor_rules(&pfctl(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)),
+        Ok(block_rules(&[prefix()]))
+    );
+    {
+        let interface = foreign.name().to_str().unwrap().to_owned();
+        let outsider = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
+            .expect("bind a UDP socket to the foreign utun");
+        let scoped_default = ScopedRoute::add(&interface, &["default"]);
+        dropped(&mut foreign, &[&outsider], ip(1), "killed-node-dropped");
+        scoped_default.delete();
+    }
+    // The reference was taken by a pfctl process that exited at once, so
+    // it never depended on the daemon: it outlives the SIGKILL, and only
+    // its token releases it.
+    filter::parse_release(&pfctl(&["-X", &killed_reference.to_string()], None))
+        .expect("release the killed node's pf reference by its token");
+    println!(
+        "EVIDENCE the killed node's pf enable reference outlived it and was released by token"
+    );
+
     drop(source);
     let mut a = Process::start(runtime.path(), first, second, tunnel_index(&b));
     b.routing
@@ -1316,58 +1511,63 @@ fn macos_wire_fixture() {
     a.command("gate 4 60000");
     delivery(&source, &destination, "restart-delivery");
 
-    println!("ASSERT a scoped default elsewhere cannot carry overlay traffic; a scoped overlap is refused");
-    // A failure here is evidence about the route guard, not a broken
-    // fixture: it is recorded and the checks after it still run.
-    let mut deferred = Deferred::default();
+    println!("ASSERT the packet filter drops overlay traffic routed out of another interface: a scoped default and a scoped /16");
+    assert!(
+        b.packet_filter().utun_pass,
+        "node 2 holds an open grant here"
+    );
+    let interface = foreign.name().to_str().unwrap().to_owned();
+    let outsider = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
+        .expect("bind a UDP socket to the foreign utun");
+    // From node 2's own overlay address: a pass rule that reached beyond
+    // node 2's utun would let this one out.
+    let insider = system::bind_udp(SocketAddr::new(ip(2), 0), foreign_index)
+        .expect("bind node 2's overlay address on the foreign utun");
     {
-        // Every Mac has per-interface scoped default routes. This checks
-        // whether the guard still wins for a socket bound to such an
-        // interface.
-        let interface = foreign.name().to_str().unwrap().to_owned();
-        let bound = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
-            .expect("bind a UDP socket to the foreign utun");
+        // Every Mac has per-interface scoped default routes, and one does
+        // carry a send bound to its interface past the guard.
         let scoped_default = ScopedRoute::add(&interface, &["default"]);
         let outside: IpAddr = [192, 0, 2, 1].into();
-        bound
+        outsider
             .send_to(b"scoped default control", SocketAddr::new(outside, 9))
             .expect("the scoped default carries traffic outside the prefix");
         assert!(
             carried(&mut foreign, outside),
             "fixture failure: the scoped default did not carry the control datagram"
         );
-        let sent = bound.send_to(b"overlay datagram", SocketAddr::new(ip(78), 9));
-        let carried_out = carried(&mut foreign, ip(78));
-        println!(
-            "EVIDENCE scoped-default bound send to the overlay: send={}, left the foreign utun={carried_out}",
-            match &sent {
-                Ok(size) => format!("ok({size})"),
-                Err(error) => format!("{error}"),
-            }
+        dropped(
+            &mut foreign,
+            &[&outsider, &insider],
+            ip(78),
+            "scoped-default-dropped",
         );
-        if sent.is_ok() || carried_out {
-            deferred.fail(
-                "scoped-default-yields-guard",
-                "a socket bound to another interface sent overlay traffic past the guard",
-            );
-        }
+        // The dropped sends leave a kernel clone of the scoped default
+        // inside the prefix. The scan leaves it to the filter.
         if let Err(error) = b.read_back() {
-            deferred.fail("scoped-default-tolerated", error);
+            fail("scoped-default-tolerated", error);
         }
         scoped_default.delete();
-
-        // A scoped route that covers the prefix wins over the guard for a
-        // bound socket, so read-back must refuse it.
+    }
+    {
+        // A scoped route that covers the prefix: read-back refuses it, and
+        // the filter drops what it carries.
         let covering = ScopedRoute::add(&interface, &["-net", "198.18.0.0/16"]);
-        bound
-            .send_to(b"overlay datagram", SocketAddr::new(ip(78), 9))
-            .expect("the covering scoped route carries overlay traffic");
+        let wide: IpAddr = [198, 18, 5, 1].into();
+        outsider
+            .send_to(b"covering control", SocketAddr::new(wide, 9))
+            .expect("the covering scoped route carries traffic outside the prefix");
         assert!(
-            carried(&mut foreign, ip(78)),
-            "fixture failure: the covering scoped route did not carry the datagram"
+            carried(&mut foreign, wide),
+            "fixture failure: the covering scoped route did not carry the control datagram"
+        );
+        dropped(
+            &mut foreign,
+            &[&outsider, &insider],
+            ip(78),
+            "scoped-overlap-dropped",
         );
         if b.read_back().is_ok() {
-            deferred.fail(
+            fail(
                 "scoped-overlap-refused",
                 "a scoped route covering the prefix passed read-back",
             );
@@ -1377,15 +1577,35 @@ fn macos_wire_fixture() {
             .expect("read-back passes once the scoped route is gone");
     }
 
-    println!("ASSERT a foreign route inside the prefix fails read-back");
+    println!("ASSERT a planted host route inside the prefix fails read-back, and the filter drops what it carries");
+    let unbound = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let control: IpAddr = [192, 0, 2, 2].into();
+    routing
+        .add(&foreign, control)
+        .expect("plant a control host route on the foreign utun");
+    unbound
+        .send_to(b"planted control", SocketAddr::new(control, 9))
+        .unwrap();
+    assert!(
+        carried(&mut foreign, control),
+        "fixture failure: the planted control route did not carry the datagram"
+    );
+    routing.delete(&foreign, control).unwrap();
     let foreign_host = ip(78);
     routing
         .add(&foreign, foreign_host)
         .expect("macOS runner cannot add an unscoped utun host route");
     routing.verify_host(&foreign, foreign_host).unwrap();
     assert!(routing.verify_guard(foreign_host, prefix()).is_err());
+    let local_source = UdpSocket::bind(SocketAddr::new(ip(2), 0)).unwrap();
+    dropped(
+        &mut foreign,
+        &[&unbound, &local_source],
+        foreign_host,
+        "planted-route-dropped",
+    );
     if b.read_back().is_ok() {
-        deferred.fail(
+        fail(
             "foreign-route-read-back",
             "a shadowing route passed read-back",
         );
@@ -1408,7 +1628,128 @@ fn macos_wire_fixture() {
             .extension()
             .is_some_and(|ext| ext == "utun"))
     );
-    deferred.finish();
+}
+
+/// Apply `drift` to pf while a grant is open and require the watcher to
+/// close the gate within its bound, printing how long it took.
+fn drift_closes(a: &MacosAdapter, label: &str, drift: impl FnOnce()) {
+    println!("ASSERT packet filter drift closes the gate: {label}");
+    assert!(
+        a.shared.open_for().is_some(),
+        "fixture: the grant is open before the drift"
+    );
+    let started = Instant::now();
+    drift();
+    until(
+        &format!("drift {label} to close the gate"),
+        Duration::from_secs(5),
+        || a.shared.open_for().is_none(),
+    );
+    println!(
+        "EVIDENCE drift {label} closed the gate after {} ms: {:?}",
+        started.elapsed().as_millis(),
+        a.packet_filter().last
+    );
+}
+
+/// Drift in every part of pf a grant rests on closes the gate, and a utun
+/// name the adapter released carries no pass rule to its next owner.
+#[test]
+#[ignore = "requires privileged macOS utun, routing socket and packet filter fixture"]
+fn macos_packet_filter_fixture() {
+    privileged_runner();
+    let _guard = RejectRoute::ipv4();
+    let mut pf = Provisioned::new(&[prefix()]);
+    let runtime = private_runtime();
+    let clock = MacosClock::open().unwrap();
+    let mut a = configure(runtime.path().into(), clock, 2, 22, free_loopback(), None);
+    assert!(a.packet_filter().reference);
+    apply(&mut a, 1, 1, 11, free_loopback());
+    grant(&mut a, 1, 60_000);
+    let pass = pass_anchor(2);
+    let current =
+        |anchor: &str| filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None)).unwrap();
+    assert_eq!(current(&pass).len(), 4, "lo0 and utun passes while granted");
+
+    drift_closes(&a, "extra-pass-rule", || {
+        let mut rules = current(&pass);
+        rules.push("pass quick inet from any to 198.18.221.0/24 no state".into());
+        assert!(pfctl(&["-a", &pass, "-f", "-"], Some(&rules_text(&rules))).success);
+    });
+    // The pass anchor is the adapter's own: the next grant reloads it.
+    grant(&mut a, 1, 60_000);
+
+    drift_closes(&a, "removed-block-rule", || {
+        pf.load_block(&block_rules(&[prefix()])[1..]);
+    });
+    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
+    pf.load_block(&block_rules(&[prefix()]));
+    grant(&mut a, 1, 60_000);
+
+    drift_closes(&a, "earlier-anchor", || {
+        let rule = "block drop quick inet from any to 192.0.2.99\n";
+        assert!(pfctl(&["-a", "com.apple/000.early", "-f", "-"], Some(rule)).success);
+    });
+    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
+    assert!(pfctl(&["-a", "com.apple/000.early", "-F", "rules"], None).success);
+    grant(&mut a, 1, 60_000);
+
+    drift_closes(&a, "anchor-detached", || {
+        let detached: String = pf
+            .main_before
+            .lines()
+            .filter(|line| *line != "anchor \"com.apple/*\" all")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(pfctl(&["-R", "-f", "-"], Some(&detached)).success);
+    });
+    assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
+    assert!(pfctl(&["-R", "-f", "-"], Some(&pf.main_before)).success);
+    assert_eq!(pfctl(&["-s", "rules"], None).stdout, pf.main_before);
+    grant(&mut a, 1, 60_000);
+
+    if pf.enabled_before {
+        println!("SKIP drift pf-disabled: another holder had pf enabled when the fixture started, and nothing here disables a filter someone else enabled");
+    } else {
+        let reference = a.shared.filter.token_for_fixture().unwrap();
+        drift_closes(&a, "pf-disabled", || {
+            pf.release();
+            filter::parse_release(&pfctl(&["-X", &reference.to_string()], None))
+                .expect("release the adapter's reference");
+            assert_eq!(
+                filter::parse_enabled(&pfctl(&["-s", "info"], None)),
+                Ok(false)
+            );
+        });
+        assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
+        // Disabling pf invalidated the adapter's reference: it is forgotten,
+        // never released by a value the kernel may have handed on.
+        assert!(!a.packet_filter().reference);
+        pf.reprovision();
+        grant(&mut a, 1, 60_000);
+    }
+
+    println!("ASSERT a released utun name carries no pass rule to its next owner");
+    grant(&mut a, 1, 60_000);
+    let name = CString::new(a.interface_name().unwrap()).unwrap();
+    a.uninstall().unwrap();
+    // The wire check comes before the read-back of the anchor, so the
+    // pf-keep-pass mutation fails at stale-pass-dropped with the packets
+    // the kept rule let through.
+    let mut reused = Tunnel::reopen_for_fixture(&name).expect("take the released utun name again");
+    reused
+        .add_address(ip(2))
+        .expect("give the new owner the old node address");
+    reused.up().expect("bring the reused utun up");
+    let mut routing = RoutingSocket::open().unwrap();
+    routing
+        .add(&reused, ip(78))
+        .expect("route an overlay address out of the reused utun");
+    let sender = UdpSocket::bind(SocketAddr::new(ip(2), 0)).unwrap();
+    dropped(&mut reused, &[&sender], ip(78), "stale-pass-dropped");
+    assert_eq!(current(&pass), Vec::<String>::new());
+    routing.delete(&reused, ip(78)).unwrap();
+    drop(a);
 }
 
 /// The designated errnos that mean the runner does not permit IPv6 here,
@@ -1452,6 +1793,7 @@ fn macos_production_route_fixture() {
     if guard6.is_some() {
         prefixes.push(prefix6());
     }
+    let _pf = Provisioned::new(&prefixes);
     let mut a = MacosAdapter::open(
         MacosConfig {
             scope: scope(),

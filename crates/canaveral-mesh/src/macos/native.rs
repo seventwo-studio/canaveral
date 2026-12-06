@@ -1,4 +1,5 @@
 use super::{
+    filter::{PacketFilter, PacketFilterStatus, Pfctl, SystemPfctl},
     invalid, read_back, routes,
     system::{self, Owned, RouteMonitor, RoutingSocket, RuntimeDirectory, Tunnel},
     wire::{Output, Wire, MTU, TIMER_PERIOD, WIRE_LIMIT},
@@ -18,7 +19,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -71,6 +72,11 @@ const BACKOFF_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
 const BACKOFF_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Reads that a fresh admission's fence may discard before the grant fails.
 const FENCE_BUDGET: usize = 4096;
+
+/// How often the packet filter is verified while a grant is open, and the
+/// longest a lapsed grant keeps its utun pass rules. Each verification runs
+/// pfctl five times, each bounded by `filter::PFCTL_LIMIT`.
+const WATCH_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The state of one output direction: to the network (UDP) or to the
 /// utun. An operator reads it through `MacosAdapter::output_health`.
@@ -181,9 +187,19 @@ struct Shared {
     /// The admission generation (`Adapter::admission`): bumped on every
     /// revoke and every fresh admission, never on an in-place renewal.
     admissions: AtomicU64,
+    /// The pf anchors. A grant admits only at the filter epoch it was
+    /// verified at; a withdrawal or a failed verification moves it. pfctl
+    /// never runs with the devices lock held.
+    filter: PacketFilter,
+    /// Wakes the packet filter watcher before its period ends: set on every
+    /// revoke, so a closed grant's utun passes go promptly, and on drop.
+    watch: (Mutex<bool>, Condvar),
+    /// A grant is between loading its utun passes and admission; the
+    /// watcher leaves them in place.
+    granting: AtomicBool,
     /// Nonblocking pipe: the read end, then the write end.
     wake: (File, File),
-    /// The adapter has been dropped; every driver ends.
+    /// The adapter has been dropped; every driver and the watcher end.
     closed: AtomicBool,
     driving: AtomicBool,
     failed: AtomicBool,
@@ -245,7 +261,11 @@ impl TestHooks {
 }
 
 impl Shared {
-    fn new(clock: MacosClock, prefixes: Vec<OverlayPrefix>) -> io::Result<Self> {
+    fn new(
+        clock: MacosClock,
+        prefixes: Vec<OverlayPrefix>,
+        filter: PacketFilter,
+    ) -> io::Result<Self> {
         let monitor = RouteMonitor::open()?;
         Ok(Self {
             clock,
@@ -258,6 +278,9 @@ impl Shared {
             owned_tunnel: std::sync::atomic::AtomicU32::new(0),
             routes: AtomicU64::new(0),
             admissions: AtomicU64::new(0),
+            filter,
+            watch: (Mutex::new(false), Condvar::new()),
+            granting: AtomicBool::new(false),
             wake: system::pipe().map(|(read, write)| (read.into(), write.into()))?,
             closed: AtomicBool::new(false),
             driving: AtomicBool::new(false),
@@ -287,9 +310,11 @@ impl Shared {
                 .is_ok_and(|admission| self.current(&admission) && admission.admits(self.now()))
     }
 
-    /// The grant was decided under the current route generation.
+    /// The grant was decided under the current route generation and
+    /// packet filter epoch.
     fn current(&self, admission: &Admission) -> bool {
         admission.routes == self.routes.load(Ordering::SeqCst)
+            && admission.filter == self.filter.epoch()
     }
 
     /// Read every pending route message. A change bumps the route
@@ -374,6 +399,15 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner);
         admission.grant = None;
         self.admissions.fetch_add(1, Ordering::SeqCst);
+        drop(admission);
+        self.notify_watcher();
+    }
+
+    /// Run the packet filter watcher now rather than at its next period.
+    fn notify_watcher(&self) {
+        let (pending, wake) = &self.watch;
+        *pending.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_one();
     }
 
     /// Close admission after any release that is in flight on the driver.
@@ -448,8 +482,18 @@ fn lock_owner(runtime: &RuntimeDirectory, name: &str, underlay: &str) -> io::Res
 }
 
 impl MacosAdapter {
-    /// Acquire ownership until drop, without enabling the gate or touching any tunnel.
+    /// Acquire ownership until drop, without enabling the gate or touching
+    /// any tunnel. Refuses unless installation provisioning has left pf
+    /// enabled with the block anchor in place (see `PacketFilterStatus`).
     pub fn open(config: MacosConfig, clock: MacosClock) -> io::Result<Self> {
+        Self::open_with(config, clock, Arc::new(SystemPfctl))
+    }
+
+    fn open_with(
+        config: MacosConfig,
+        clock: MacosClock,
+        pfctl: Arc<dyn Pfctl>,
+    ) -> io::Result<Self> {
         if config.overlay_prefixes.is_empty()
             || config.overlay_prefixes.len() > 2
             || (config.overlay_prefixes.len() == 2
@@ -480,8 +524,30 @@ impl MacosAdapter {
             "-",
             RoutingSocket::open,
         )?);
-        let shared = Arc::new(Shared::new(clock, config.overlay_prefixes.clone())?);
+        // With the owner lock held: this node's pass anchor is ours alone.
+        let filter = PacketFilter::new(pfctl, config.overlay_prefixes.clone(), config.node);
+        system::network_step(
+            "verify provisioned packet filter",
+            &config.underlay,
+            "-",
+            || filter.start().map_err(io::Error::from),
+        )?;
+        let shared = Arc::new(Shared::new(clock, config.overlay_prefixes.clone(), filter)?);
         let stoppers = Arc::new(Mutex::new(Some(Arc::downgrade(&shared))));
+        let watcher = Arc::clone(&shared);
+        let (done, finished) = mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name("canaveral-mesh-pf".into())
+            .spawn(move || {
+                let watched =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch(&watcher)));
+                if watched.is_err() {
+                    // Nothing watches the filter any more: stay closed.
+                    watcher.fail();
+                }
+                drop(watcher);
+                drop(done);
+            })?;
         Ok(Self {
             config,
             clock,
@@ -489,11 +555,17 @@ impl MacosAdapter {
             runtime,
             record: format!("{owner}.utun"),
             shared,
-            workers: Vec::new(),
+            workers: vec![finished],
             stoppers,
             routing,
             _lock: lock,
         })
+    }
+
+    /// The packet filter anchors: what is loaded, whether this adapter
+    /// holds a pf enable reference, and the last verification's outcome.
+    pub fn packet_filter(&self) -> PacketFilterStatus {
+        self.shared.filter.status()
     }
 
     pub fn interface_name(&self) -> Option<String> {
@@ -523,6 +595,10 @@ impl MacosAdapter {
 
     pub fn uninstall(&mut self) -> io::Result<()> {
         self.shared.close();
+        // Before the utun can go to anyone else: once released, its name may
+        // be the next allocation's, and a pass rule naming it would apply to
+        // that owner. If pf cannot be changed, the utun stays ours.
+        self.shared.filter.clear()?;
         // Closing the last fd tears down the utun and interface-scoped routes.
         // Explicit deletion occurs while this instance still owns its fd.
         let devices = self
@@ -542,7 +618,9 @@ impl MacosAdapter {
             Ok(())
         };
         self.runtime.remove(&self.record)?;
-        result
+        // pf stays enabled while provisioning or anyone else holds a
+        // reference; the block anchor stays loaded either way.
+        result.and(self.shared.filter.release().map_err(io::Error::from))
     }
 
     /// Move one batch of frames in each direction and run due timers,
@@ -653,6 +731,8 @@ impl Drop for MacosAdapter {
         *self.stoppers.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.close();
+        // As at uninstall, before the utun goes. Each pfctl run is bounded.
+        let _ = self.shared.filter.clear();
         // Close the utun, the UDP socket and the relay listeners now rather
         // than when the driver thread lets go of the shared state.
         drop(
@@ -675,6 +755,7 @@ impl Drop for MacosAdapter {
         for worker in self.workers.drain(..) {
             let _ = worker.recv();
         }
+        let _ = self.shared.filter.release();
     }
 }
 
@@ -694,6 +775,7 @@ fn admit(
     admission: &mut Admission,
     gate: Gate,
     routes: u64,
+    filter: u64,
 ) -> io::Result<Admitted> {
     let previous = admission.grant;
     let now = shared.now();
@@ -705,9 +787,10 @@ fn admit(
         admission.grant = None;
         return Err(invalid("no macOS WireGuard revision is installed"));
     }
-    // A grant from before a route change admits nothing, so nothing
-    // continues from it.
+    // A grant from before a route change or a packet filter change admits
+    // nothing, so nothing continues from it.
     if admission.routes == routes
+        && admission.filter == filter
         && crate::continuous_grant(now, admission.stamp, previous, Some(gate))
     {
         #[cfg(test)]
@@ -720,8 +803,12 @@ fn admit(
             stamp: admission.stamp,
             grant: previous,
             routes,
+            filter,
         };
-        if lapsed.admits(shared.now()) && shared.routes.load(Ordering::SeqCst) == routes {
+        if lapsed.admits(shared.now())
+            && shared.routes.load(Ordering::SeqCst) == routes
+            && shared.filter.epoch() == filter
+        {
             return Ok(Admitted::Renewed);
         }
     }
@@ -732,6 +819,7 @@ fn admit(
     // Open first, then discard everything queued: whatever is still queued
     // after the drain arrived after the gate opened.
     admission.routes = routes;
+    admission.filter = filter;
     admission.grant = Some(gate);
     if let Err(error) = fence(shared, devices, relay) {
         admission.grant = None;
@@ -778,6 +866,61 @@ fn discard(
             .ok_or_else(|| io::Error::other("macOS input queue remained busy while fencing"))?;
     }
     Ok(count)
+}
+
+/// The packet filter watcher's loop: one pass per `WATCH_PERIOD`, and one
+/// as soon as admission is revoked, until the adapter is dropped.
+fn watch(shared: &Shared) {
+    loop {
+        {
+            let (pending, wake) = &shared.watch;
+            let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*pending && !shared.closed.load(Ordering::SeqCst) {
+                pending = wake
+                    .wait_timeout(pending, WATCH_PERIOD)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            *pending = false;
+        }
+        if shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        watch_pass(shared);
+    }
+}
+
+/// While a grant is open, verify the packet filter in full and close on any
+/// drift; pfctl exposes no ruleset ticket, so this poll is the detection.
+/// Once no grant is open, withdraw the utun passes.
+fn watch_pass(shared: &Shared) {
+    if shared.open_for().is_some() && shared.filter.verify().is_err() {
+        // The epoch has moved, so nothing is admitted from here on.
+        shared.revoke();
+    }
+    let _ = shared
+        .filter
+        .withdraw_if(|| shared.open_for().is_none() && !shared.granting.load(Ordering::SeqCst));
+}
+
+/// Marks a grant in progress until dropped, then lets the watcher withdraw
+/// what a refused grant left loaded.
+struct Granting<'a>(&'a Shared);
+
+impl<'a> Granting<'a> {
+    fn start(shared: &'a Shared) -> Self {
+        shared.granting.store(true, Ordering::SeqCst);
+        Self(shared)
+    }
+}
+
+impl Drop for Granting<'_> {
+    fn drop(&mut self) {
+        self.0.granting.store(false, Ordering::SeqCst);
+        if self.0.open_for().is_none() {
+            self.0.notify_watcher();
+        }
+    }
 }
 
 /// The packet driver's loop: wait for a frame, a datagram, a route
@@ -1043,6 +1186,10 @@ impl Adapter for MacosAdapter {
             routing.verify_guard(prefix.network, prefix)?;
             routing.verify_no_shadow(prefix, None)?;
         }
+        // The block anchor holds before the utun exists: this adapter's
+        // enable reference, the lo0 passes for its own addresses and no
+        // utun pass until a grant.
+        self.shared.filter.prepare(&config.overlay_addresses)?;
         let udp = system::bind_udp(config.listen, self.underlay)?;
         let mut tunnel = Tunnel::open()?;
         for &address in &config.overlay_addresses {
@@ -1091,15 +1238,36 @@ impl Adapter for MacosAdapter {
         // Closing always succeeds, also with poisoned packet state.
         let Some(gate) = gate.filter(|gate| self.shared.now() < gate.deadline) else {
             self.shared.close();
+            // Closed first, in process and without waiting on pfctl; then
+            // the utun passes go, each pfctl run bounded. A failure here is
+            // in the status and the watcher retries.
+            let _ = self.shared.filter.withdraw();
             return Ok(());
         };
         let shared = Arc::clone(&self.shared);
+        let _granting = Granting::start(&shared);
+        let failed = || {
+            shared.revoke();
+            io::Error::other("macOS packet driver failed; uninstall and configure again")
+        };
+        if shared.failed.load(Ordering::SeqCst) {
+            return Err(failed());
+        }
+        // The packet filter part of the admission runs before the devices
+        // lock is taken, so the driver never waits on pfctl: the utun
+        // passes are loaded and everything is read back.
+        let utun = shared
+            .devices()?
+            .as_ref()
+            .map(|devices| devices.tunnel.name().to_string_lossy().into_owned())
+            .ok_or_else(|| invalid("no macOS utun is configured"))?;
+        let filter = shared.filter.grant(&utun).map_err(|refusal| {
+            shared.close();
+            io::Error::from(refusal)
+        })?;
         let mut devices = shared.devices()?;
         if shared.failed.load(Ordering::SeqCst) {
-            shared.revoke();
-            return Err(io::Error::other(
-                "macOS packet driver failed; uninstall and configure again",
-            ));
+            return Err(failed());
         }
         // Route messages so far are covered by the full scan below; the
         // driver reacts to any later one.
@@ -1114,6 +1282,13 @@ impl Adapter for MacosAdapter {
             admission.grant = None;
             return Err(error);
         }
+        // A withdrawal or drift since the read-back: admit nothing.
+        if shared.filter.epoch() != filter {
+            admission.grant = None;
+            return Err(io::Error::other(
+                "the macOS packet filter changed during the grant",
+            ));
+        }
         admit(
             &shared,
             devices.as_mut().unwrap(),
@@ -1121,6 +1296,7 @@ impl Adapter for MacosAdapter {
             &mut admission,
             gate,
             routes,
+            filter,
         )
         .map(drop)
     }
@@ -1179,6 +1355,9 @@ impl Adapter for MacosAdapter {
     }
 
     fn read_back(&self) -> io::Result<Option<Enforcement>> {
+        // Before the devices lock, so the driver never waits on pfctl. A
+        // failure moves the filter epoch and so closes admission.
+        self.shared.filter.verify()?;
         let devices = self.shared.devices()?;
         let Some(stamp) = self.shared.admission()?.stamp else {
             return Ok(None);
@@ -1348,6 +1527,16 @@ mod qualification;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::filter::tests::{Model, ModelPf};
+    use crate::macos::filter::{pass_rules, FilterRefusal, BLOCK_ANCHOR};
+
+    fn modelled_filter(model: &Arc<Model>) -> PacketFilter {
+        PacketFilter::new(
+            Arc::clone(model) as Arc<dyn Pfctl>,
+            vec![prefix()],
+            Uuid::from_u128(1),
+        )
+    }
 
     #[test]
     fn owner_lock_excludes_a_second_open_until_drop() {
@@ -1359,7 +1548,11 @@ mod tests {
         assert!(held.to_string().contains("acquire mesh owner lock"));
 
         drop(owner);
-        let _replacement = lock_owner(&directory, "node.lock", "lo0").unwrap();
+        let mut replacement = None;
+        released("the owner lock after drop", || {
+            replacement = lock_owner(&directory, "node.lock", "lo0").ok();
+            replacement.is_some()
+        });
     }
 
     pub(super) fn private_runtime() -> tempfile::TempDir {
@@ -1369,16 +1562,22 @@ mod tests {
         runtime
     }
 
+    /// An adapter on a Mac as provisioning leaves it, with pf modelled.
     fn unprivileged(runtime: &std::path::Path) -> MacosAdapter {
-        MacosAdapter::open(
+        unprivileged_with(runtime, Model::provisioned(&[prefix()]))
+    }
+
+    fn unprivileged_with(runtime: &std::path::Path, pf: Arc<Model>) -> MacosAdapter {
+        MacosAdapter::open_with(
             MacosConfig {
                 scope: scope(),
                 node: Uuid::from_u128(2),
-                overlay_prefixes: vec![OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap()],
+                overlay_prefixes: vec![prefix()],
                 underlay: "lo0".into(),
                 runtime: runtime.into(),
             },
             MacosClock::open().unwrap(),
+            pf,
         )
         .unwrap()
     }
@@ -1395,6 +1594,18 @@ mod tests {
         while !done() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Wait at most 100 ms for a descriptor the adapter closed to be gone.
+    /// A process another test spawns at that moment briefly holds a copy of
+    /// every descriptor of this one until its exec closes them, which is
+    /// microseconds; a descriptor the adapter really kept stays held.
+    fn released(what: &str, mut gone: impl FnMut() -> bool) {
+        let deadline = Instant::now() + std::time::Duration::from_millis(100);
+        while !gone() {
+            assert!(Instant::now() < deadline, "{what} is still held");
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -1588,8 +1799,19 @@ mod tests {
 
     impl Plane {
         fn new() -> Self {
-            let shared =
-                Arc::new(Shared::new(MacosClock::open().unwrap(), vec![prefix()]).unwrap());
+            Self::with_filter(&Model::provisioned(&[prefix()]))
+        }
+
+        /// A plane whose packet filter is node 1's pass anchor on `model`.
+        fn with_filter(model: &Arc<Model>) -> Self {
+            let shared = Arc::new(
+                Shared::new(
+                    MacosClock::open().unwrap(),
+                    vec![prefix()],
+                    modelled_filter(model),
+                )
+                .unwrap(),
+            );
             let (ours, utun) = UnixDatagram::pair().unwrap();
             ours.set_nonblocking(true).unwrap();
             utun.set_nonblocking(true).unwrap();
@@ -1647,6 +1869,7 @@ mod tests {
         fn open(&self, millis: u64) {
             let mut admission = self.shared.admission.lock().unwrap();
             admission.routes = self.shared.routes.load(Ordering::SeqCst);
+            admission.filter = self.shared.filter.epoch();
             admission.stamp = Some(self.stamp);
             admission.grant = Some(self.gate(millis));
         }
@@ -1689,6 +1912,7 @@ mod tests {
                 &mut admission,
                 gate,
                 routes,
+                self.shared.filter.epoch(),
             )
         }
 
@@ -1861,6 +2085,7 @@ mod tests {
         let mut adapter = unprivileged(runtime.path());
         {
             let mut admission = adapter.shared.admission.lock().unwrap();
+            admission.filter = adapter.shared.filter.epoch();
             admission.stamp = Some(crate::AppliedRevision {
                 epoch: 1,
                 revision: 1,
@@ -2299,16 +2524,15 @@ mod tests {
         });
 
         // When drop returns, the driver has ended and released everything:
-        // no wait is needed.
+        // no wait is needed beyond the spawn window `released` allows.
         drop(adapter);
         assert!(shared.upgrade().is_none(), "the shared state outlived drop");
         assert!(driver.is_finished());
-        assert!(
-            UdpSocket::bind(listen).is_ok(),
-            "the UDP port outlived drop"
-        );
-        assert!(UdpSocket::bind(relay).is_ok(), "the relay outlived drop");
-        assert!(utun.send(b"x").is_err(), "the utun outlived drop");
+        released("the UDP port after drop", || {
+            UdpSocket::bind(listen).is_ok()
+        });
+        released("the relay after drop", || UdpSocket::bind(relay).is_ok());
+        released("the utun after drop", || utun.send(b"x").is_err());
         driver.stop().unwrap();
     }
 
@@ -2441,25 +2665,261 @@ mod tests {
         until("the failed driver to end", || old.is_finished());
 
         adapter.uninstall().unwrap();
-        let rebound = UdpSocket::bind(listen);
-        assert!(
-            rebound.is_ok(),
-            "the UDP port is still bound after uninstall: {rebound:?}"
-        );
-        assert!(
-            utun.send(b"x").is_err(),
-            "the utun descriptor outlived uninstall"
-        );
-        drop(rebound);
+        released("the UDP port after uninstall", || {
+            UdpSocket::bind(listen).is_ok()
+        });
+        released("the utun descriptor after uninstall", || {
+            utun.send(b"x").is_err()
+        });
 
         // Dropping the adapter releases the relay listener, the route monitor
         // and the wake pipe, though the old handle is still alive.
         drop(adapter);
         assert!(shared.upgrade().is_none(), "the shared state outlived drop");
-        assert!(
-            UdpSocket::bind(relay).is_ok(),
-            "the relay listener outlived the adapter"
-        );
+        released("the relay listener after drop", || {
+            UdpSocket::bind(relay).is_ok()
+        });
         assert!(old.stop().is_err());
+    }
+
+    /// The pass anchors of the plane's node and of `unprivileged`'s node.
+    const PASS1: &str = "com.apple/000.canaveral.00000000000000000000000000000001";
+    const PASS2: &str = "com.apple/000.canaveral.00000000000000000000000000000002";
+
+    fn config(runtime: &std::path::Path) -> MacosConfig {
+        MacosConfig {
+            scope: scope(),
+            node: Uuid::from_u128(2),
+            overlay_prefixes: vec![prefix()],
+            underlay: "lo0".into(),
+            runtime: runtime.into(),
+        }
+    }
+
+    #[test]
+    fn open_requires_the_provisioned_packet_filter_and_clears_a_stale_pass() {
+        type Unprovision = fn(&mut ModelPf);
+        let cases: [(Unprovision, FilterRefusal); 3] = [
+            (
+                |pf| {
+                    pf.anchors.remove(BLOCK_ANCHOR);
+                },
+                FilterRefusal::NotProvisioned,
+            ),
+            (
+                |pf| {
+                    pf.tokens.clear();
+                    pf.enabled = false;
+                },
+                FilterRefusal::Disabled,
+            ),
+            (|pf| pf.main.clear(), FilterRefusal::NotReached),
+        ];
+        for (unprovision, refusal) in cases {
+            let runtime = private_runtime();
+            let model = Model::provisioned(&[prefix()]);
+            unprovision(&mut model.pf());
+            let error =
+                MacosAdapter::open_with(config(runtime.path()), MacosClock::open().unwrap(), model)
+                    .err()
+                    .expect("an unprovisioned packet filter is refused");
+            assert!(error.to_string().contains(&refusal.to_string()), "{error}");
+        }
+
+        // What a killed run left in this node's pass anchor goes at open.
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        model
+            .pf()
+            .anchors
+            .insert(PASS2.into(), vec!["pass all".into()]);
+        let adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        assert!(!model.pf().anchors.contains_key(PASS2));
+        let status = adapter.packet_filter();
+        assert_eq!(status.pass_anchor, PASS2);
+        assert_eq!(status.last, Some(Ok(())));
+        assert!(!status.utun_pass && !status.reference);
+    }
+
+    #[test]
+    fn read_back_refuses_a_drifted_packet_filter() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        assert!(adapter.read_back().unwrap().is_none());
+        model.pf().anchors.get_mut(BLOCK_ANCHOR).unwrap().pop();
+        let error = adapter.read_back().unwrap_err();
+        assert!(
+            error.to_string().contains("differs from provisioning"),
+            "{error}"
+        );
+        assert!(matches!(
+            adapter.packet_filter().last,
+            Some(Err(FilterRefusal::BlockDrift(_)))
+        ));
+    }
+
+    #[test]
+    fn uninstall_withdraws_before_the_utun_goes_and_releases_only_its_reference() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        let local = [ip(1)].into();
+        adapter.shared.filter.prepare(&local).unwrap();
+        adapter.shared.filter.grant("utun99").unwrap();
+        assert!(adapter.packet_filter().reference);
+        assert_eq!(model.pf().tokens.len(), 2);
+        model.pf().log.clear();
+        adapter.uninstall().unwrap();
+        let log = model.pf().log.clone();
+        let cleared = log
+            .iter()
+            .position(|run| *run == format!("-a {PASS2} -F rules"));
+        let released = log.iter().position(|run| run.starts_with("-X "));
+        assert!(cleared.unwrap() < released.unwrap(), "{log:?}");
+        assert!(!model.pf().anchors.contains_key(PASS2));
+        // Provisioning's reference is untouched and keeps pf enabled.
+        assert_eq!(model.pf().tokens, [7]);
+        assert!(model.pf().enabled);
+
+        // Drop does the same for an adapter that never uninstalled.
+        adapter.shared.filter.prepare(&local).unwrap();
+        adapter.shared.filter.grant("utun99").unwrap();
+        drop(adapter);
+        assert!(!model.pf().anchors.contains_key(PASS2));
+        assert_eq!(model.pf().tokens, [7]);
+    }
+
+    #[test]
+    fn uninstall_keeps_the_utun_while_the_pass_anchor_cannot_be_withdrawn() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let mut adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        let Plane { mut devices, .. } = Plane::new();
+        // No host routes: deleting one needs privilege.
+        devices.hosts.clear();
+        adapter.shared.reset(Some(devices));
+        adapter.shared.filter.prepare(&[ip(1)].into()).unwrap();
+        adapter.shared.filter.grant("lo0").unwrap();
+        model.pf().hang = true;
+        assert!(adapter.uninstall().is_err());
+        assert!(adapter.shared.devices.lock().unwrap().is_some());
+        model.pf().hang = false;
+        adapter.uninstall().unwrap();
+        assert!(adapter.shared.devices.lock().unwrap().is_none());
+        assert!(!model.pf().anchors.contains_key(PASS2));
+    }
+
+    /// Open a grant on the plane at the filter's current epoch.
+    fn granted(plane: &Plane) {
+        plane.shared.filter.prepare(&plane.devices.local).unwrap();
+        plane.shared.filter.grant("lo0").unwrap();
+        plane.open(60_000);
+        assert!(plane.shared.admits());
+    }
+
+    #[test]
+    fn the_watcher_closes_the_gate_on_any_packet_filter_drift() {
+        type Drift = fn(&mut ModelPf);
+        let drifts: [Drift; 5] = [
+            |pf| pf.anchors.get_mut(PASS1).unwrap().push("pass all".into()),
+            |pf| {
+                pf.anchors.get_mut(BLOCK_ANCHOR).unwrap().pop();
+            },
+            |pf| {
+                pf.tokens.clear();
+                pf.enabled = false;
+            },
+            |pf| pf.main.clear(),
+            |pf| pf.siblings.push("000.early".into()),
+        ];
+        for drift in drifts {
+            let model = Model::provisioned(&[prefix()]);
+            let plane = Plane::with_filter(&model);
+            granted(&plane);
+            let admissions = plane.shared.admissions.load(Ordering::SeqCst);
+            watch_pass(&plane.shared);
+            assert!(plane.shared.admits(), "no drift, no close");
+            drift(&mut model.pf());
+            watch_pass(&plane.shared);
+            assert!(!plane.shared.admits());
+            assert!(plane.shared.admissions.load(Ordering::SeqCst) > admissions);
+            // The utun passes go with the grant.
+            assert!(!plane.shared.filter.granted());
+        }
+    }
+
+    #[test]
+    fn the_watcher_withdraws_a_lapsed_grant_but_not_one_in_progress() {
+        let model = Model::provisioned(&[prefix()]);
+        let plane = Plane::with_filter(&model);
+        granted(&plane);
+        watch_pass(&plane.shared);
+        assert!(plane.shared.filter.granted());
+        plane.shared.test.skew(Duration::from_secs(120));
+        assert!(!plane.shared.admits());
+        {
+            let _granting = Granting::start(&plane.shared);
+            watch_pass(&plane.shared);
+            assert!(plane.shared.filter.granted());
+        }
+        watch_pass(&plane.shared);
+        assert!(!plane.shared.filter.granted());
+        assert_eq!(
+            model.pf().anchors[PASS1],
+            pass_rules(&[prefix()], &[ip(1)].into(), None)
+        );
+    }
+
+    #[test]
+    fn a_revoke_wakes_the_watcher_thread_to_withdraw() {
+        let runtime = private_runtime();
+        let model = Model::provisioned(&[prefix()]);
+        let adapter = unprivileged_with(runtime.path(), Arc::clone(&model));
+        adapter.shared.filter.prepare(&[ip(1)].into()).unwrap();
+        adapter.shared.filter.grant("utun99").unwrap();
+        // No grant is open: the revoke's wakeup is the watcher's cue.
+        adapter.shared.revoke();
+        until("the watcher to withdraw", || {
+            !adapter.packet_filter().utun_pass
+        });
+        assert_eq!(
+            model.pf().anchors[PASS2],
+            pass_rules(&[prefix()], &[ip(1)].into(), None)
+        );
+    }
+
+    #[test]
+    fn a_grant_admits_only_at_the_filter_epoch_it_was_verified_at() {
+        let model = Model::provisioned(&[prefix()]);
+        let mut plane = Plane::with_filter(&model);
+        granted(&plane);
+        let epoch = plane.shared.filter.epoch();
+        assert_eq!(plane.admit(plane.gate(60_000)), Admitted::Renewed);
+        // A withdrawal moves the epoch: what was open closes, and the next
+        // grant is a fresh admission.
+        plane.shared.filter.withdraw().unwrap();
+        assert!(plane.shared.filter.epoch() > epoch);
+        assert!(!plane.shared.admits());
+        plane.shared.filter.grant("lo0").unwrap();
+        assert_eq!(plane.admit(plane.gate(60_000)), Admitted::Fresh);
+        assert!(plane.shared.admits());
+        // A grant decided at an older epoch admits nothing.
+        let stale = plane.shared.filter.epoch() - 1;
+        let routes = plane.shared.sync_routes();
+        let gate = plane.gate(60_000);
+        let mut admission = plane.shared.admission.lock().unwrap();
+        admit(
+            &plane.shared,
+            &mut plane.devices,
+            &BTreeMap::new(),
+            &mut admission,
+            gate,
+            routes,
+            stale,
+        )
+        .unwrap();
+        drop(admission);
+        assert!(!plane.shared.admits());
     }
 }

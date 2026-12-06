@@ -74,6 +74,9 @@ run_fixture() {
 }
 
 run_fixture macos_wire_fixture
+run_fixture macos_wire_fixture pf-widen-pass scoped-default-dropped
+run_fixture macos_packet_filter_fixture
+run_fixture macos_packet_filter_fixture pf-keep-pass stale-pass-dropped
 run_fixture macos_production_route_fixture
 run_fixture macos_production_route_fixture deadline deadline-egress
 run_fixture macos_production_route_fixture revision required-revision-egress
@@ -81,6 +84,9 @@ run_fixture macos_production_route_fixture revision required-revision-egress
 # Every run must have left its line; a skipped or silently passing run fails.
 expected=(
   "FIXTURE_RUN fixture=macos_wire_fixture result=passed"
+  "MUTATION_RUN mutation=pf-widen-pass fixture=macos_wire_fixture failed_at=scoped-default-dropped captured=[1-9][0-9]* required_failure=yes"
+  "FIXTURE_RUN fixture=macos_packet_filter_fixture result=passed"
+  "MUTATION_RUN mutation=pf-keep-pass fixture=macos_packet_filter_fixture failed_at=stale-pass-dropped captured=[1-9][0-9]* required_failure=yes"
   "FIXTURE_RUN fixture=macos_production_route_fixture result=passed"
   "MUTATION_RUN mutation=deadline fixture=macos_production_route_fixture failed_at=deadline-egress captured=[1-9][0-9]* required_failure=yes"
   "MUTATION_RUN mutation=revision fixture=macos_production_route_fixture failed_at=required-revision-egress captured=[1-9][0-9]* required_failure=yes"

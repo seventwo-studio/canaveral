@@ -1,0 +1,1285 @@
+//! Kernel egress enforcement: packet filter (pf) anchors that the adapter
+//! drives through `/sbin/pfctl`.
+//!
+//! The stock main ruleset ends with `anchor "com.apple/*"`, which evaluates
+//! every anchor directly under `com.apple` in name order. Two of them are
+//! Canaveral's, so no change to the main ruleset is needed:
+//!
+//! - `com.apple/001.canaveral`, laid down by installation provisioning:
+//!   `block drop quick` in both directions, on every interface, for packets
+//!   to or from each overlay prefix.
+//! - `com.apple/000.canaveral.<node>`, owned by one adapter and evaluated
+//!   first: `pass quick` on lo0 to and from the node's own overlay
+//!   addresses, and while a grant is open, on the owned utun from them into
+//!   the prefix and from the prefix to them.
+//!
+//! A `quick` match ends evaluation, so a packet to or from a prefix that no
+//! pass rule takes is dropped before any later anchor or rule sees it. Pass
+//! rules keep no state, so withdrawing one takes effect on the next packet.
+//!
+//! pfctl's output is parsed strictly: anything unrecognised refuses, and a
+//! refusal closes the gate.
+
+use super::system;
+use super::OverlayPrefix;
+use crate::NodeId;
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(super) const PFCTL: &str = "/sbin/pfctl";
+/// The provisioned block anchor.
+pub const BLOCK_ANCHOR: &str = "com.apple/001.canaveral";
+const BLOCK_NAME: &str = "001.canaveral";
+const PASS_NAME: &str = "000.canaveral.";
+const APPLE: &str = "com.apple";
+/// How the stock main ruleset prints its `com.apple` anchor point.
+const HOOK: &str = "anchor \"com.apple/*\" all";
+/// One pfctl run is killed after this long and counts as a refusal.
+pub(super) const PFCTL_LIMIT: Duration = Duration::from_secs(2);
+/// Output beyond this size from one run is a refusal.
+const OUTPUT_LIMIT: usize = 64 * 1024;
+/// The notice every macOS pfctl prints on its diagnostic stream.
+const ALTQ: [&str; 2] = [
+    "No ALTQ support in kernel",
+    "ALTQ related functions disabled",
+];
+/// What pfctl prints on its diagnostic stream when it enables, releases
+/// and flushes.
+const ENABLED: &str = "pf enabled";
+const RELEASED: [&str; 2] = ["pf disabled", "disable request successful"];
+const CLEARED: &str = "rules cleared";
+/// What pfctl prints for an anchor that does not exist.
+const NO_ANCHOR: &str = "pfctl: DIOCGETRULES: Invalid argument";
+
+/// Why the packet filter does not hold. Each one closes the gate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FilterRefusal {
+    /// pfctl failed, ran past its bound or printed something unrecognised.
+    Unavailable(String),
+    /// pf is not enabled.
+    Disabled,
+    /// The main ruleset does not evaluate `anchor "com.apple/*"`.
+    NotReached,
+    /// A main-ruleset rule before that anchor point could pass overlay
+    /// traffic: a `pass quick`, another anchor or a rule not recognised.
+    EarlierRule(String),
+    /// An anchor under `com.apple` that is not a Canaveral pass anchor is
+    /// evaluated before the block anchor.
+    EarlierAnchor(String),
+    /// The provisioned block anchor is missing or empty.
+    NotProvisioned,
+    /// The block anchor holds other rules than the provisioned set.
+    BlockDrift(Vec<String>),
+    /// The adapter's pass anchor holds other rules than it loaded.
+    PassDrift(Vec<String>),
+}
+
+impl fmt::Display for FilterRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(detail) => write!(formatter, "pfctl unavailable: {detail}"),
+            Self::Disabled => write!(formatter, "pf is not enabled"),
+            Self::NotReached => write!(
+                formatter,
+                "the main ruleset does not evaluate anchor \"com.apple/*\""
+            ),
+            Self::EarlierRule(rule) => write!(
+                formatter,
+                "a main-ruleset rule before the com.apple anchor point can pass overlay traffic: {rule}"
+            ),
+            Self::EarlierAnchor(name) => write!(
+                formatter,
+                "anchor com.apple/{name} is evaluated before {BLOCK_ANCHOR}"
+            ),
+            Self::NotProvisioned => write!(
+                formatter,
+                "the provisioned block anchor {BLOCK_ANCHOR} is missing"
+            ),
+            Self::BlockDrift(rules) => {
+                write!(formatter, "{BLOCK_ANCHOR} differs from provisioning: {rules:?}")
+            }
+            Self::PassDrift(rules) => write!(formatter, "the pass anchor drifted: {rules:?}"),
+        }
+    }
+}
+
+impl std::error::Error for FilterRefusal {}
+
+impl From<FilterRefusal> for io::Error {
+    fn from(refusal: FilterRefusal) -> Self {
+        io::Error::other(refusal)
+    }
+}
+
+/// The packet filter as the operator sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PacketFilterStatus {
+    pub block_anchor: &'static str,
+    pub pass_anchor: String,
+    /// The pass rules for the owned utun are loaded. They are only while a
+    /// grant is open, and for at most one watch period after it lapses.
+    pub utun_pass: bool,
+    /// This adapter holds a pf enable reference.
+    pub reference: bool,
+    /// Full verifications run so far.
+    pub checks: u64,
+    /// The outcome of the last verification.
+    pub last: Option<Result<(), FilterRefusal>>,
+}
+
+/// One finished pfctl run.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Run {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// How the adapter reaches pfctl. Tests substitute a model of pf.
+pub(super) trait Pfctl: Send + Sync {
+    fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run>;
+}
+
+pub(super) struct SystemPfctl;
+
+impl Pfctl for SystemPfctl {
+    fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run> {
+        bounded(PFCTL, arguments, input, PFCTL_LIMIT)
+    }
+}
+
+/// Run `program` by absolute path with an explicit argument vector, no
+/// shell and a fixed environment, feed it `input`, and kill it once it has
+/// run for `limit`. The child inherits its three pipes and no other
+/// descriptor of the adapter (see [`system::spawn`]).
+pub(super) fn bounded(
+    program: &str,
+    arguments: &[&str],
+    input: Option<&str>,
+    limit: Duration,
+) -> io::Result<Run> {
+    let deadline = Instant::now() + limit;
+    let c = |text: &str| {
+        CString::new(text).map_err(|_| io::Error::other("a pfctl argument contains NUL"))
+    };
+    let path = c(program)?;
+    let arguments = arguments
+        .iter()
+        .map(|argument| c(argument))
+        .collect::<io::Result<Vec<_>>>()?;
+    let environment = [c("PATH=/usr/bin:/bin:/usr/sbin:/sbin")?, c("LC_ALL=C")?];
+    let mut child = system::spawn(&path, &arguments, &environment, input.is_some())?;
+    let stdout = child.stdout.take().map(collect);
+    let stderr = child.stderr.take().map(collect);
+    // The rules are a few hundred bytes: they fit the pipe buffer, so this
+    // write does not wait on the child. Closing stdin ends the input.
+    let written = match (input, child.stdin.take()) {
+        (Some(input), Some(mut stdin)) => stdin.write_all(input.as_bytes()),
+        _ => Ok(()),
+    };
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    // The pipes close with the child, so the readers end.
+    let stdout = stdout.map(|reader| reader.join()).transpose();
+    let stderr = stderr.map(|reader| reader.join()).transpose();
+    let Some(status) = status else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{program} ran past {limit:?} and was killed"),
+        ));
+    };
+    written?;
+    let text = |bytes: Option<io::Result<Vec<u8>>>| -> io::Result<String> {
+        String::from_utf8(bytes.unwrap_or(Ok(Vec::new()))?)
+            .map_err(|_| io::Error::other(format!("{program} printed bytes that are not UTF-8")))
+    };
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Ok(stdout), Ok(stderr)) => (text(stdout)?, text(stderr)?),
+        _ => {
+            return Err(io::Error::other(format!(
+                "{program} output reader panicked"
+            )))
+        }
+    };
+    Ok(Run {
+        success: status,
+        stdout,
+        stderr,
+    })
+}
+
+fn collect(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        (&mut pipe)
+            .take(OUTPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > OUTPUT_LIMIT {
+            // Keep reading so the child is not blocked on a full pipe.
+            io::copy(&mut pipe, &mut io::sink())?;
+            return Err(io::Error::other("pfctl output exceeds the limit"));
+        }
+        Ok(bytes)
+    })
+}
+
+fn unrecognised(what: &str, line: &str) -> FilterRefusal {
+    FilterRefusal::Unavailable(format!("unrecognised pfctl {what} output: {line:?}"))
+}
+
+/// Diagnostic lines other than the ALTQ notice.
+fn notices(run: &Run) -> impl Iterator<Item = &str> {
+    run.stderr
+        .lines()
+        .filter(|line| !line.is_empty() && !ALTQ.contains(line))
+}
+
+fn failed(what: &str, run: &Run) -> FilterRefusal {
+    FilterRefusal::Unavailable(format!(
+        "pfctl {what} failed: {}",
+        notices(run).collect::<Vec<_>>().join("; ")
+    ))
+}
+
+/// The run succeeded and printed nothing on its diagnostic stream beyond
+/// the ALTQ notice and `allowed`.
+fn quiet(what: &str, run: &Run, allowed: &[&str]) -> Result<(), FilterRefusal> {
+    if !run.success {
+        return Err(failed(what, run));
+    }
+    match notices(run).find(|line| !allowed.contains(line)) {
+        Some(line) => Err(unrecognised(what, line)),
+        None => Ok(()),
+    }
+}
+
+/// `pfctl -E`: the reference token. The token line may be on either stream.
+pub(super) fn parse_token(run: &Run) -> Result<u64, FilterRefusal> {
+    if !run.success {
+        return Err(failed("-E", run));
+    }
+    let mut token = None;
+    for line in run.stdout.lines().chain(run.stderr.lines()) {
+        if line.is_empty() || ALTQ.contains(&line) || line == ENABLED {
+            continue;
+        }
+        match line
+            .strip_prefix("Token : ")
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        {
+            Some(value) if token.is_none() && value != 0 => token = Some(value),
+            _ => return Err(unrecognised("-E", line)),
+        }
+    }
+    token.ok_or_else(|| FilterRefusal::Unavailable("pfctl -E printed no reference token".into()))
+}
+
+/// `pfctl -X`: the reference was released.
+pub(super) fn parse_release(run: &Run) -> Result<(), FilterRefusal> {
+    quiet("-X", run, &RELEASED)?;
+    match run.stdout.lines().find(|line| !line.is_empty()) {
+        Some(line) => Err(unrecognised("-X", line)),
+        None => Ok(()),
+    }
+}
+
+/// `pfctl -s info`: whether pf is enabled. The status line is read
+/// exactly; the counters after it only have to have the counter shape.
+pub(super) fn parse_enabled(run: &Run) -> Result<bool, FilterRefusal> {
+    quiet("-s info", run, &[])?;
+    let mut lines = run.stdout.lines();
+    let first = lines.next().unwrap_or_default();
+    let words: Vec<&str> = first.split_whitespace().collect();
+    let enabled = match words.get(..2) {
+        Some(["Status:", "Enabled"]) => true,
+        Some(["Status:", "Disabled"]) => false,
+        _ => return Err(unrecognised("-s info", first)),
+    };
+    let mut rest = &words[2..];
+    if let ["for", days, "days", clock, tail @ ..] = rest {
+        if !(numeric(days) && is_clock(clock)) {
+            return Err(unrecognised("-s info", first));
+        }
+        rest = tail;
+    }
+    if !matches!(rest, [] | ["Debug:", _]) {
+        return Err(unrecognised("-s info", first));
+    }
+    match lines.find(|line| !(line.trim().is_empty() || heading(line) || counter(line))) {
+        Some(line) => Err(unrecognised("-s info", line)),
+        None => Ok(enabled),
+    }
+}
+
+fn numeric(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_clock(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(':').collect();
+    parts.len() == 3 && parts.iter().all(|part| part.len() == 2 && numeric(part))
+}
+
+/// A section heading such as `State Table   Total   Rate`.
+fn heading(line: &str) -> bool {
+    line.starts_with(|first: char| first.is_ascii_uppercase())
+        && line
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+}
+
+/// An indented counter such as `  searches   12   2.4/s`.
+fn counter(line: &str) -> bool {
+    let Some(body) = line.strip_prefix("  ") else {
+        return false;
+    };
+    let words: Vec<&str> = body.split_whitespace().collect();
+    let name = words
+        .iter()
+        .take_while(|word| word.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
+        .count();
+    let values = &words[name..];
+    name > 0
+        && !values.is_empty()
+        && values.iter().all(|value| {
+            numeric(value)
+                || value.strip_suffix("/s").is_some_and(|rate| {
+                    rate.split_once('.')
+                        .is_some_and(|(whole, part)| numeric(whole) && numeric(part))
+                })
+        })
+}
+
+/// `pfctl -s rules` on the main ruleset: the `com.apple` anchor point is
+/// evaluated, and nothing before it can pass a packet with `quick`.
+pub(super) fn check_main(run: &Run) -> Result<(), FilterRefusal> {
+    quiet("-s rules", run, &[])?;
+    for line in run.stdout.lines() {
+        if line == HOOK {
+            return Ok(());
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.first().copied() {
+            // Normalisation and shaping decide nothing; a block never passes;
+            // a pass without quick is overridden by the anchor's quick rules.
+            Some("scrub" | "scrub-anchor" | "dummynet-anchor" | "block") => {}
+            Some("pass") if !words.contains(&"quick") => {}
+            _ => return Err(FilterRefusal::EarlierRule(line.to_owned())),
+        }
+    }
+    Err(FilterRefusal::NotReached)
+}
+
+/// `pfctl -a com.apple -s Anchors`: nothing but Canaveral's pass anchors
+/// sorts before the block anchor.
+pub(super) fn check_siblings(run: &Run) -> Result<(), FilterRefusal> {
+    quiet("-s Anchors", run, &[])?;
+    for line in run.stdout.lines() {
+        let name = line
+            .strip_prefix("  com.apple/")
+            .filter(|name| !name.is_empty() && !name.contains(['/', ' ', '\t']))
+            .ok_or_else(|| unrecognised("-s Anchors", line))?;
+        if name < BLOCK_NAME && !name.starts_with(PASS_NAME) {
+            return Err(FilterRefusal::EarlierAnchor(name.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// `pfctl -a <anchor> -s rules`: the rules, none for a missing anchor.
+pub(super) fn anchor_rules(run: &Run) -> Result<Vec<String>, FilterRefusal> {
+    if !run.success && notices(run).eq([NO_ANCHOR]) {
+        return Ok(Vec::new());
+    }
+    quiet("-a -s rules", run, &[])?;
+    Ok(run.stdout.lines().map(str::to_owned).collect())
+}
+
+fn family(prefix: OverlayPrefix) -> &'static str {
+    if prefix.network.is_ipv4() {
+        "inet"
+    } else {
+        "inet6"
+    }
+}
+
+fn cidr(prefix: OverlayPrefix) -> String {
+    format!("{}/{}", prefix.network, prefix.length)
+}
+
+/// The provisioned block rules, as pfctl prints them.
+pub fn block_rules(prefixes: &[OverlayPrefix]) -> Vec<String> {
+    prefixes
+        .iter()
+        .flat_map(|&prefix| {
+            let (family, network) = (family(prefix), cidr(prefix));
+            [
+                format!("block drop quick {family} from any to {network}"),
+                format!("block drop quick {family} from {network} to any"),
+            ]
+        })
+        .collect()
+}
+
+/// The adapter's pass rules, as pfctl prints them: lo0 to and from each
+/// local overlay address, and with `utun`, that interface from each local
+/// address into its prefix and from the prefix to it.
+pub(super) fn pass_rules(
+    prefixes: &[OverlayPrefix],
+    local: &BTreeSet<IpAddr>,
+    utun: Option<&str>,
+) -> Vec<String> {
+    let mut rules = Vec::new();
+    for &prefix in prefixes {
+        let (family, network) = (family(prefix), cidr(prefix));
+        for &address in local.iter().filter(|&&address| prefix.contains(address)) {
+            rules.push(format!(
+                "pass quick on lo0 {family} from any to {address} no state"
+            ));
+            rules.push(format!(
+                "pass quick on lo0 {family} from {address} to any no state"
+            ));
+            if let Some(utun) = utun {
+                let on = if mutation::active("pf-widen-pass") {
+                    String::new()
+                } else {
+                    format!(" on {utun}")
+                };
+                rules.push(format!(
+                    "pass out quick{on} {family} from {address} to {network} no state"
+                ));
+                rules.push(format!(
+                    "pass in quick{on} {family} from {network} to {address} no state"
+                ));
+            }
+        }
+    }
+    rules
+}
+
+fn text(rules: &[String]) -> String {
+    rules.iter().map(|rule| format!("{rule}\n")).collect()
+}
+
+/// The adapter's view of pf: its own pass anchor, its enable reference and
+/// the outcome of each verification.
+pub(super) struct PacketFilter {
+    pfctl: Arc<dyn Pfctl>,
+    prefixes: Vec<OverlayPrefix>,
+    pass_anchor: String,
+    /// Moves on every change that can leave a granted pass rule out of
+    /// place: a withdrawal, a failed verification, a restart. Admission
+    /// holds only while it stays at the value its grant was verified at.
+    epoch: AtomicU64,
+    /// Held through each whole operation, so a verification never sees a
+    /// load half done.
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    local: BTreeSet<IpAddr>,
+    /// The rules the pass anchor must hold.
+    pass: Vec<String>,
+    utun: bool,
+    token: Option<u64>,
+    checks: u64,
+    last: Option<Result<(), FilterRefusal>>,
+}
+
+impl PacketFilter {
+    pub fn new(pfctl: Arc<dyn Pfctl>, prefixes: Vec<OverlayPrefix>, node: NodeId) -> Self {
+        Self {
+            pfctl,
+            prefixes,
+            pass_anchor: format!("{APPLE}/{PASS_NAME}{}", node.simple()),
+            epoch: AtomicU64::new(0),
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn status(&self) -> PacketFilterStatus {
+        let state = self.state();
+        PacketFilterStatus {
+            block_anchor: BLOCK_ANCHOR,
+            pass_anchor: self.pass_anchor.clone(),
+            utun_pass: state.utun,
+            reference: state.token.is_some(),
+            checks: state.checks,
+            last: state.last.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn granted(&self) -> bool {
+        self.state().utun
+    }
+
+    fn run(&self, arguments: &[&str], input: Option<&str>) -> Result<Run, FilterRefusal> {
+        self.pfctl.run(arguments, input).map_err(|error| {
+            FilterRefusal::Unavailable(format!("pfctl {}: {error}", arguments.join(" ")))
+        })
+    }
+
+    /// Make the pass anchor hold exactly `rules`, then expect them.
+    fn load(&self, state: &mut State, rules: Vec<String>, utun: bool) -> Result<(), FilterRefusal> {
+        // Whatever happens next, a grant verified before it is out of date.
+        if state.utun && !utun {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        state.pass = rules;
+        let anchor = self.pass_anchor.as_str();
+        let loaded = if state.pass.is_empty() {
+            // Flush only what is there: an absent anchor is already empty.
+            anchor_rules(&self.run(&["-a", anchor, "-s", "rules"], None)?).and_then(|rules| {
+                if rules.is_empty() {
+                    return Ok(());
+                }
+                let run = self.run(&["-a", anchor, "-F", "rules"], None)?;
+                quiet("-F rules", &run, &[CLEARED])
+            })
+        } else {
+            self.run(&["-a", anchor, "-f", "-"], Some(&text(&state.pass)))
+                .and_then(|run| quiet("-f", &run, &[]))
+        };
+        // After a failure the anchor may still hold utun passes: keep
+        // treating it so, so the watcher withdraws again.
+        state.utun = utun || (loaded.is_err() && state.utun);
+        loaded
+    }
+
+    fn check(&self, state: &State) -> Result<(), FilterRefusal> {
+        if !parse_enabled(&self.run(&["-s", "info"], None)?)? {
+            return Err(FilterRefusal::Disabled);
+        }
+        check_main(&self.run(&["-s", "rules"], None)?)?;
+        check_siblings(&self.run(&["-a", APPLE, "-s", "Anchors"], None)?)?;
+        let block = anchor_rules(&self.run(&["-a", BLOCK_ANCHOR, "-s", "rules"], None)?)?;
+        if block.is_empty() {
+            return Err(FilterRefusal::NotProvisioned);
+        }
+        if block != block_rules(&self.prefixes) {
+            return Err(FilterRefusal::BlockDrift(block));
+        }
+        let pass = anchor_rules(&self.run(&["-a", &self.pass_anchor, "-s", "rules"], None)?)?;
+        if pass != state.pass {
+            return Err(FilterRefusal::PassDrift(pass));
+        }
+        Ok(())
+    }
+
+    fn verify_locked(&self, state: &mut State) -> Result<(), FilterRefusal> {
+        let result = self.check(state);
+        if result.is_err() {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        if result == Err(FilterRefusal::Disabled) {
+            // Disabling pf invalidates every reference. The kernel may hand
+            // our old token value to someone else, so it is never released.
+            state.token = None;
+        }
+        state.checks += 1;
+        state.last = Some(result.clone());
+        result
+    }
+
+    /// Everything a grant rests on: pf enabled, the anchor point reached,
+    /// nothing earlier that passes, the block anchor as provisioned and the
+    /// pass anchor as loaded.
+    pub fn verify(&self) -> Result<(), FilterRefusal> {
+        self.verify_locked(&mut self.state())
+    }
+
+    /// At open, with the owner lock held: drop whatever an earlier run of
+    /// this node left in its pass anchor (it may name a utun that is now
+    /// someone else's), then require the provisioned state.
+    pub fn start(&self) -> Result<(), FilterRefusal> {
+        let mut state = self.state();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        state.local.clear();
+        self.load(&mut state, Vec::new(), false)?;
+        self.verify_locked(&mut state)
+    }
+
+    /// At configure, before the utun exists: take this adapter's enable
+    /// reference, load the lo0 passes for `local` and verify.
+    pub fn prepare(&self, local: &BTreeSet<IpAddr>) -> Result<(), FilterRefusal> {
+        let mut state = self.state();
+        if state.token.is_none() {
+            state.token = Some(parse_token(&self.run(&["-E"], None)?)?);
+        }
+        state.local = local.clone();
+        let rules = pass_rules(&self.prefixes, local, None);
+        self.load(&mut state, rules, false)?;
+        self.verify_locked(&mut state)
+    }
+
+    /// As part of an admission: load the utun passes and verify. Returns
+    /// the epoch the admission must hold at. On failure the utun passes
+    /// are withdrawn again.
+    pub fn grant(&self, utun: &str) -> Result<u64, FilterRefusal> {
+        let mut state = self.state();
+        let rules = pass_rules(&self.prefixes, &state.local, Some(utun));
+        let result = self
+            .load(&mut state, rules, true)
+            .and_then(|()| self.verify_locked(&mut state));
+        if let Err(refusal) = result {
+            let _ = self.withdraw_locked(&mut state);
+            return Err(refusal);
+        }
+        Ok(self.epoch())
+    }
+
+    fn withdraw_locked(&self, state: &mut State) -> Result<(), FilterRefusal> {
+        if !state.utun || mutation::active("pf-keep-pass") {
+            return Ok(());
+        }
+        let rules = pass_rules(&self.prefixes, &state.local, None);
+        self.load(state, rules, false)
+    }
+
+    /// After a close: back to the lo0 passes. Nothing if no utun pass is
+    /// loaded.
+    pub fn withdraw(&self) -> Result<(), FilterRefusal> {
+        self.withdraw_locked(&mut self.state())
+    }
+
+    /// Withdraw only while `closed` holds, checked under the filter lock.
+    pub fn withdraw_if(&self, closed: impl FnOnce() -> bool) -> Result<(), FilterRefusal> {
+        let mut state = self.state();
+        if !state.utun || !closed() {
+            return Ok(());
+        }
+        self.withdraw_locked(&mut state)
+    }
+
+    /// At uninstall, before the utun is released: empty the pass anchor.
+    pub fn clear(&self) -> Result<(), FilterRefusal> {
+        let mut state = self.state();
+        if mutation::active("pf-keep-pass") {
+            return Ok(());
+        }
+        state.local.clear();
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.load(&mut state, Vec::new(), false)
+    }
+
+    /// Release this adapter's enable reference. pf stays enabled while
+    /// anyone else holds one.
+    pub fn release(&self) -> Result<(), FilterRefusal> {
+        let mut state = self.state();
+        let Some(token) = state.token.take() else {
+            return Ok(());
+        };
+        parse_release(&self.run(&["-X", &token.to_string()], None)?)
+    }
+
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub fn token_for_fixture(&self) -> Option<u64> {
+        self.state().token
+    }
+}
+
+/// Test-only: `MESH_MACOS_MUTATION=pf-widen-pass` drops the interface from
+/// the utun pass rules; `pf-keep-pass` leaves them loaded after close and
+/// uninstall. The hosted fixture shows that each fails at its designated
+/// assertion with egress observed.
+mod mutation {
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub(super) fn active(name: &str) -> bool {
+        static MUTATION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        MUTATION
+            .get_or_init(|| std::env::var("MESH_MACOS_MUTATION").ok())
+            .as_deref()
+            == Some(name)
+    }
+
+    #[cfg(not(all(test, feature = "macos-wire-tests")))]
+    pub(super) fn active(_: &str) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// pfctl output as the parser expects it. The `-E` sample is the shape
+    /// published macOS tools record; the rest follow pfctl's printing.
+    /// The hosted `core / macOS mesh wire` job prints every raw pfctl
+    /// output it sees under `PFCTL_RECORD` with the macOS version, and its
+    /// fixtures parse them with these same functions.
+    pub(in crate::macos) mod recorded {
+        pub const ALTQ: &str = "No ALTQ support in kernel\nALTQ related functions disabled\n";
+        pub const ENABLE: &str = "No ALTQ support in kernel\nALTQ related functions disabled\npf enabled\nToken : 14957632257996401531\n";
+        pub const INFO_ENABLED: &str = "Status: Enabled for 0 days 00:00:12           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                              24            2.0/s\n  inserts                                0            0.0/s\n  removals                               0            0.0/s\nCounters\n  match                                 24            2.0/s\n  bad-offset                             0            0.0/s\n  fragment                               0            0.0/s\n  short                                  0            0.0/s\n  normalize                              0            0.0/s\n  memory                                 0            0.0/s\n  bad-timestamp                          0            0.0/s\n  congestion                             0            0.0/s\n  ip-option                              0            0.0/s\n  proto-cksum                            0            0.0/s\n  state-mismatch                         0            0.0/s\n  state-insert                           0            0.0/s\n  state-limit                            0            0.0/s\n  src-limit                              0            0.0/s\n  synproxy                               0            0.0/s\n  dummynet                               0            0.0/s\n";
+        pub const INFO_DISABLED: &str = "Status: Disabled for 0 days 00:00:00           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n";
+        pub const MAIN: &str =
+            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
+        pub const SIBLINGS: &str = "  com.apple/200.AirDrop\n  com.apple/250.ApplicationFirewall\n";
+    }
+
+    /// A model of pf behind pfctl: the main ruleset, anchors, references.
+    #[derive(Default)]
+    pub(in crate::macos) struct ModelPf {
+        pub enabled: bool,
+        pub main: Vec<String>,
+        pub siblings: Vec<String>,
+        pub anchors: BTreeMap<String, Vec<String>>,
+        pub tokens: Vec<u64>,
+        pub next_token: u64,
+        pub log: Vec<String>,
+        /// Every run from now on fails like a pfctl that hangs past its bound.
+        pub hang: bool,
+    }
+
+    pub(in crate::macos) struct Model(pub Mutex<ModelPf>);
+
+    impl Model {
+        /// A Mac as provisioning leaves it for `prefixes`.
+        pub fn provisioned(prefixes: &[OverlayPrefix]) -> Arc<Self> {
+            let mut pf = ModelPf {
+                enabled: true,
+                main: recorded::MAIN.lines().map(str::to_owned).collect(),
+                siblings: vec!["200.AirDrop".into(), "250.ApplicationFirewall".into()],
+                tokens: vec![7],
+                next_token: 100,
+                ..ModelPf::default()
+            };
+            pf.anchors
+                .insert(BLOCK_ANCHOR.into(), block_rules(prefixes));
+            Arc::new(Self(Mutex::new(pf)))
+        }
+
+        pub fn pf(&self) -> std::sync::MutexGuard<'_, ModelPf> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    fn ok(stdout: String, stderr: &str) -> io::Result<Run> {
+        Ok(Run {
+            success: true,
+            stdout,
+            stderr: format!("{}{stderr}", recorded::ALTQ),
+        })
+    }
+
+    impl Pfctl for Model {
+        fn run(&self, arguments: &[&str], input: Option<&str>) -> io::Result<Run> {
+            let mut pf = self.pf();
+            pf.log.push(arguments.join(" "));
+            if pf.hang {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ran past its bound",
+                ));
+            }
+            let lines = |rules: &[String]| text(rules);
+            match arguments {
+                ["-s", "info"] => ok(
+                    if pf.enabled {
+                        recorded::INFO_ENABLED
+                    } else {
+                        recorded::INFO_DISABLED
+                    }
+                    .into(),
+                    "",
+                ),
+                ["-s", "rules"] => ok(lines(&pf.main), ""),
+                ["-a", "com.apple", "-s", "Anchors"] => {
+                    let mut names: Vec<String> = pf
+                        .anchors
+                        .keys()
+                        .filter_map(|anchor| anchor.strip_prefix("com.apple/"))
+                        .map(str::to_owned)
+                        .chain(pf.siblings.iter().cloned())
+                        .collect();
+                    names.sort();
+                    ok(
+                        names
+                            .iter()
+                            .map(|name| format!("  com.apple/{name}\n"))
+                            .collect(),
+                        "",
+                    )
+                }
+                ["-a", anchor, "-s", "rules"] => match pf.anchors.get(*anchor) {
+                    Some(rules) => ok(lines(rules), ""),
+                    None => Ok(Run {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: format!("{}{NO_ANCHOR}\n", recorded::ALTQ),
+                    }),
+                },
+                ["-a", anchor, "-f", "-"] => {
+                    let rules = input
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    pf.anchors.insert((*anchor).into(), rules);
+                    ok(String::new(), "")
+                }
+                ["-a", anchor, "-F", "rules"] => {
+                    pf.anchors.remove(*anchor);
+                    ok(String::new(), "rules cleared\n")
+                }
+                ["-E"] => {
+                    let token = pf.next_token;
+                    pf.next_token += 1;
+                    pf.tokens.push(token);
+                    pf.enabled = true;
+                    ok(String::new(), &format!("pf enabled\nToken : {token}\n"))
+                }
+                ["-X", token] => {
+                    let token: u64 = token.parse().unwrap();
+                    pf.tokens.retain(|&held| held != token);
+                    pf.enabled = !pf.tokens.is_empty();
+                    ok(String::new(), "pf disabled\n")
+                }
+                other => panic!("unexpected pfctl call {other:?}"),
+            }
+        }
+    }
+
+    pub(in crate::macos) fn prefix() -> OverlayPrefix {
+        OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap()
+    }
+
+    fn prefix6() -> OverlayPrefix {
+        OverlayPrefix::new("fd42:7a3e:221::".parse().unwrap(), 64).unwrap()
+    }
+
+    fn local() -> BTreeSet<IpAddr> {
+        [IpAddr::from([198, 18, 221, 1])].into()
+    }
+
+    fn run(stdout: &str, stderr: &str) -> Run {
+        Run {
+            success: true,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn the_rules_are_block_both_ways_and_pass_only_the_owned_addresses() {
+        let prefixes = [prefix(), prefix6()];
+        assert_eq!(
+            block_rules(&prefixes),
+            [
+                "block drop quick inet from any to 198.18.221.0/24",
+                "block drop quick inet from 198.18.221.0/24 to any",
+                "block drop quick inet6 from any to fd42:7a3e:221::/64",
+                "block drop quick inet6 from fd42:7a3e:221::/64 to any",
+            ]
+        );
+        let local: BTreeSet<IpAddr> = [
+            IpAddr::from([198, 18, 221, 1]),
+            "fd42:7a3e:221::1".parse().unwrap(),
+            // Outside every prefix: never passed.
+            IpAddr::from([10, 0, 0, 1]),
+        ]
+        .into();
+        assert_eq!(
+            pass_rules(&prefixes, &local, None),
+            [
+                "pass quick on lo0 inet from any to 198.18.221.1 no state",
+                "pass quick on lo0 inet from 198.18.221.1 to any no state",
+                "pass quick on lo0 inet6 from any to fd42:7a3e:221::1 no state",
+                "pass quick on lo0 inet6 from fd42:7a3e:221::1 to any no state",
+            ]
+        );
+        assert_eq!(
+            pass_rules(&[prefix()], &local, Some("utun7")),
+            [
+                "pass quick on lo0 inet from any to 198.18.221.1 no state",
+                "pass quick on lo0 inet from 198.18.221.1 to any no state",
+                "pass out quick on utun7 inet from 198.18.221.1 to 198.18.221.0/24 no state",
+                "pass in quick on utun7 inet from 198.18.221.0/24 to 198.18.221.1 no state",
+            ]
+        );
+        // A family without a local address has no pass at all.
+        assert!(pass_rules(
+            &[prefix6()],
+            &[IpAddr::from([198, 18, 221, 1])].into(),
+            Some("utun7")
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn pfctl_output_is_parsed_strictly() {
+        assert_eq!(
+            parse_token(&run("", recorded::ENABLE)),
+            Ok(14957632257996401531)
+        );
+        // The token on standard output is the same token.
+        assert_eq!(parse_token(&run("Token : 5\n", recorded::ALTQ)), Ok(5));
+        for bad in [
+            "pf enabled\n",
+            "pf enabled\nToken : \n",
+            "pf enabled\nToken : +5\n",
+            "pf enabled\nToken : 0\n",
+            "pf enabled\nToken : 5\nToken : 6\n",
+            "pf enabled\nToken : 5\nsomething else\n",
+        ] {
+            assert!(parse_token(&run("", bad)).is_err(), "{bad:?}");
+        }
+        assert!(parse_token(&Run::default()).is_err());
+
+        assert_eq!(parse_release(&run("", "pf disabled\n")), Ok(()));
+        assert_eq!(
+            parse_release(&run("", "disable request successful\n")),
+            Ok(())
+        );
+        assert!(parse_release(&run("", "pfctl: DIOCSTOPREF: Invalid argument\n")).is_err());
+        assert!(parse_release(&run("anything\n", "")).is_err());
+
+        assert_eq!(
+            parse_enabled(&run(recorded::INFO_ENABLED, recorded::ALTQ)),
+            Ok(true)
+        );
+        assert_eq!(parse_enabled(&run(recorded::INFO_DISABLED, "")), Ok(false));
+        assert_eq!(parse_enabled(&run("Status: Enabled\n", "")), Ok(true));
+        for bad in [
+            "Status: enabled for 0 days 00:00:12\n",
+            "Status: Enabled for zero days 00:00:12\n",
+            "Status: Enabled for 0 days 00:00\n",
+            "Status: Enabled for 0 days 00:00:12  Debug:\n",
+            "Status: Enabled\nsomething: else\n",
+            "Status: Enabled\n  match   twelve\n",
+            "",
+        ] {
+            assert!(parse_enabled(&run(bad, "")).is_err(), "{bad:?}");
+        }
+        assert!(parse_enabled(&run(recorded::INFO_ENABLED, "warning\n")).is_err());
+
+        assert_eq!(check_main(&run(recorded::MAIN, recorded::ALTQ)), Ok(()));
+        assert_eq!(
+            check_main(&run(
+                "block drop all\npass in all flags S/SA keep state\nanchor \"com.apple/*\" all\n",
+                ""
+            )),
+            Ok(())
+        );
+        assert_eq!(check_main(&run("", "")), Err(FilterRefusal::NotReached));
+        assert_eq!(
+            check_main(&run(
+                "scrub-anchor \"com.apple/*\" all fragment reassemble\n",
+                ""
+            )),
+            Err(FilterRefusal::NotReached)
+        );
+        for earlier in [
+            "pass quick all",
+            "pass in log quick on en0 all",
+            "anchor \"other\" all",
+            "match out all",
+        ] {
+            assert_eq!(
+                check_main(&run(&format!("{earlier}\n{}", recorded::MAIN), "")),
+                Err(FilterRefusal::EarlierRule(earlier.into()))
+            );
+        }
+        // Rules after the anchor point are never reached by overlay traffic.
+        assert_eq!(
+            check_main(&run(&format!("{}pass quick all\n", recorded::MAIN), "")),
+            Ok(())
+        );
+
+        assert_eq!(check_siblings(&run(recorded::SIBLINGS, "")), Ok(()));
+        assert_eq!(
+            check_siblings(&run(
+                "  com.apple/000.canaveral.1\n  com.apple/001.canaveral\n",
+                ""
+            )),
+            Ok(())
+        );
+        for (earlier, name) in [
+            ("  com.apple/000.aaa\n", "000.aaa"),
+            ("  com.apple/000.canaveral\n", "000.canaveral"),
+            ("  com.apple/001.canavera\n", "001.canavera"),
+        ] {
+            assert_eq!(
+                check_siblings(&run(earlier, "")),
+                Err(FilterRefusal::EarlierAnchor(name.into()))
+            );
+        }
+        for bad in [
+            "com.apple/200.AirDrop\n",
+            "  other/1\n",
+            "  com.apple/a/b\n",
+            "  com.apple/\n",
+        ] {
+            assert!(check_siblings(&run(bad, "")).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(
+            anchor_rules(&run("pass all\n", "")),
+            Ok(vec!["pass all".into()])
+        );
+        let missing = Run {
+            success: false,
+            stdout: String::new(),
+            stderr: format!("{}{NO_ANCHOR}\n", recorded::ALTQ),
+        };
+        assert_eq!(anchor_rules(&missing), Ok(Vec::new()));
+        let failed = Run {
+            stderr: "pfctl: /dev/pf: Permission denied\n".into(),
+            ..missing
+        };
+        assert!(matches!(
+            anchor_rules(&failed),
+            Err(FilterRefusal::Unavailable(_))
+        ));
+    }
+
+    fn filter(model: &Arc<Model>) -> PacketFilter {
+        PacketFilter::new(
+            Arc::clone(model) as Arc<dyn Pfctl>,
+            vec![prefix()],
+            uuid::Uuid::from_u128(1),
+        )
+    }
+
+    const PASS: &str = "com.apple/000.canaveral.00000000000000000000000000000001";
+
+    #[test]
+    fn the_pass_anchor_holds_utun_rules_only_between_grant_and_close() {
+        let model = Model::provisioned(&[prefix()]);
+        // A run that died left a stale utun pass behind.
+        model
+            .pf()
+            .anchors
+            .insert(PASS.into(), vec!["pass all".into()]);
+        let filter = filter(&model);
+        assert_eq!(filter.status().pass_anchor, PASS);
+        filter.start().unwrap();
+        assert!(!model.pf().anchors.contains_key(PASS));
+
+        filter.prepare(&local()).unwrap();
+        let reference = model.pf().tokens.last().copied().unwrap();
+        assert_eq!(
+            model.pf().anchors[PASS],
+            pass_rules(&[prefix()], &local(), None)
+        );
+        assert!(filter.status().reference);
+        // A second configure keeps the one reference.
+        filter.prepare(&local()).unwrap();
+        assert_eq!(model.pf().tokens.len(), 2);
+
+        model.pf().log.clear();
+        let epoch = filter.grant("utun7").unwrap();
+        assert_eq!(
+            model.pf().anchors[PASS],
+            pass_rules(&[prefix()], &local(), Some("utun7"))
+        );
+        // Loaded first, then read back in full before the gate may open.
+        assert_eq!(
+            model.pf().log,
+            [
+                format!("-a {PASS} -f -"),
+                "-s info".into(),
+                "-s rules".into(),
+                "-a com.apple -s Anchors".into(),
+                format!("-a {BLOCK_ANCHOR} -s rules"),
+                format!("-a {PASS} -s rules"),
+            ]
+        );
+        assert!(filter.status().utun_pass);
+        // A renewal keeps the epoch.
+        assert_eq!(filter.grant("utun7").unwrap(), epoch);
+        assert_eq!(filter.verify(), Ok(()));
+
+        // Close: back to the lo0 passes, and the epoch moves.
+        filter.withdraw().unwrap();
+        assert_eq!(
+            model.pf().anchors[PASS],
+            pass_rules(&[prefix()], &local(), None)
+        );
+        assert!(filter.epoch() > epoch);
+        assert!(!filter.status().utun_pass);
+        // Nothing to withdraw: no pfctl run.
+        model.pf().log.clear();
+        filter.withdraw().unwrap();
+        filter.withdraw_if(|| true).unwrap();
+        assert!(model.pf().log.is_empty());
+        // Only while closed.
+        filter.grant("utun7").unwrap();
+        filter.withdraw_if(|| false).unwrap();
+        assert!(filter.status().utun_pass);
+        filter.withdraw_if(|| true).unwrap();
+        assert!(!filter.status().utun_pass);
+
+        // Uninstall empties the anchor; the reference goes last and only ours.
+        filter.grant("utun7").unwrap();
+        filter.clear().unwrap();
+        assert!(!model.pf().anchors.contains_key(PASS));
+        filter.release().unwrap();
+        assert!(!model.pf().tokens.contains(&reference));
+        assert_eq!(model.pf().tokens, [7]);
+        assert!(model.pf().enabled, "provisioning's reference keeps pf on");
+        assert!(!filter.status().reference);
+        filter.release().unwrap();
+    }
+
+    #[test]
+    fn every_drift_refuses_and_moves_the_epoch() {
+        type Drift = fn(&mut ModelPf);
+        type Expected = fn(&FilterRefusal) -> bool;
+        let cases: [(Drift, Expected); 8] = [
+            (|pf| pf.enabled = false, |r| *r == FilterRefusal::Disabled),
+            (|pf| pf.main.clear(), |r| *r == FilterRefusal::NotReached),
+            (
+                |pf| pf.main.insert(0, "pass quick all".into()),
+                |r| matches!(r, FilterRefusal::EarlierRule(_)),
+            ),
+            (
+                |pf| pf.siblings.push("000.early".into()),
+                |r| matches!(r, FilterRefusal::EarlierAnchor(_)),
+            ),
+            (
+                |pf| {
+                    pf.anchors.remove(BLOCK_ANCHOR);
+                },
+                |r| *r == FilterRefusal::NotProvisioned,
+            ),
+            (
+                |pf| {
+                    pf.anchors.get_mut(BLOCK_ANCHOR).unwrap().pop();
+                },
+                |r| matches!(r, FilterRefusal::BlockDrift(_)),
+            ),
+            (
+                |pf| pf.anchors.get_mut(PASS).unwrap().push("pass all".into()),
+                |r| matches!(r, FilterRefusal::PassDrift(_)),
+            ),
+            (
+                |pf| pf.hang = true,
+                |r| matches!(r, FilterRefusal::Unavailable(_)),
+            ),
+        ];
+        for (drift, expected) in cases {
+            let model = Model::provisioned(&[prefix()]);
+            let filter = filter(&model);
+            filter.start().unwrap();
+            filter.prepare(&local()).unwrap();
+            let epoch = filter.grant("utun7").unwrap();
+            drift(&mut model.pf());
+            let refusal = filter.verify().unwrap_err();
+            assert!(expected(&refusal), "{refusal:?}");
+            assert!(filter.epoch() > epoch);
+            assert_eq!(filter.status().last, Some(Err(refusal.clone())));
+            if refusal == FilterRefusal::Disabled {
+                // Every reference is gone: ours is forgotten, not released.
+                assert!(!filter.status().reference);
+            }
+            model.pf().hang = false;
+            let regrant = filter.grant("utun7");
+            match refusal {
+                // The pass anchor is the adapter's own: a grant reloads it.
+                // A pfctl that hung once may answer the next time.
+                FilterRefusal::PassDrift(_) | FilterRefusal::Unavailable(_) => {
+                    assert!(regrant.is_ok(), "{refusal:?}");
+                }
+                // Anything provisioning or someone else owns keeps refusing,
+                // and the refused grant leaves no utun pass behind.
+                _ => {
+                    assert!(regrant.is_err(), "{refusal:?}");
+                    assert!(!filter.status().utun_pass);
+                    assert_eq!(
+                        model.pf().anchors[PASS],
+                        pass_rules(&[prefix()], &local(), None),
+                        "{refusal:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_refuses_a_mac_without_the_provisioned_state() {
+        for unprovision in [
+            (|pf: &mut ModelPf| {
+                pf.anchors.remove(BLOCK_ANCHOR);
+            }) as fn(&mut ModelPf),
+            |pf| {
+                pf.enabled = false;
+                pf.tokens.clear();
+            },
+            |pf| pf.main.clear(),
+        ] {
+            let model = Model::provisioned(&[prefix()]);
+            unprovision(&mut model.pf());
+            assert!(filter(&model).start().is_err());
+        }
+        // Provisioned for another prefix set.
+        let model = Model::provisioned(&[prefix(), prefix6()]);
+        assert!(matches!(
+            filter(&model).start(),
+            Err(FilterRefusal::BlockDrift(_))
+        ));
+    }
+
+    #[test]
+    fn pfctl_runs_are_bounded_and_get_a_fixed_environment() {
+        let run = bounded("/usr/bin/env", &[], None, PFCTL_LIMIT).unwrap();
+        assert!(run.success);
+        let mut environment: Vec<&str> = run.stdout.lines().collect();
+        environment.sort_unstable();
+        assert_eq!(
+            environment,
+            ["LC_ALL=C", "PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+        );
+
+        // Input arrives on standard input, without a shell.
+        let run = bounded("/bin/cat", &[], Some("rule one\nrule; two\n"), PFCTL_LIMIT).unwrap();
+        assert_eq!(run.stdout, "rule one\nrule; two\n");
+        let run = bounded("/bin/echo", &["$HOME", "a;b"], None, PFCTL_LIMIT).unwrap();
+        assert_eq!(run.stdout, "$HOME a;b\n");
+        assert!(
+            !bounded("/usr/bin/false", &[], None, PFCTL_LIMIT)
+                .unwrap()
+                .success
+        );
+
+        let started = Instant::now();
+        let error = bounded("/bin/sleep", &["5"], None, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        // Endless output is cut off; the run is killed at its bound.
+        let started = Instant::now();
+        assert!(bounded("/usr/bin/yes", &[], None, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(bounded("/nonexistent/pfctl", &[], None, PFCTL_LIMIT).is_err());
+        let run = bounded("/bin/pwd", &[], None, PFCTL_LIMIT).unwrap();
+        assert_eq!(run.stdout, "/\n");
+    }
+}

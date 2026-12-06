@@ -338,21 +338,25 @@ local address. A route that outlived the daemon would otherwise carry
 plaintext. A refused check closes the gate.
 
 Scoped default routes are tolerated by the scan, because they are ordinary:
-macOS keeps one per active interface with a router. **This does not keep
-plaintext off the underlay.** The two-node hosted fixture binds a socket to a
-foreign utun that has a scoped default and sends to an overlay address. On
-the hosted kernel the send succeeds past the guard
-(`scoped-default-yields-guard` fails), so a socket scoped to another
-interface reaches overlay addresses whatever the route table holds; XNU keeps
-the unscoped result of a scoped lookup only when it passes the interface
-check. Route changes after a scan cannot all be seen either: a cloned route
-need not emit `RTM_RESOLVE`, and a host entry can lose `RTF_REJECT`. The
-no-plaintext guarantee therefore needs enforcement on the kernel egress path;
-the choice between a packet-filter anchor owned by the daemon and a documented
-limit is open with the owner. The fixture records that failure, runs its
-remaining checks (`scoped-default-tolerated`, and `scoped-overlap-refused`:
-a scoped `/16` covering the prefix carries the overlay datagram and read-back
-refuses it), and then fails.
+macOS keeps one per active interface with a router. So is the host route XNU
+clones from one for a socket bound to that interface: a route with
+`RTF_HOST`, `RTF_IFSCOPE` and `RTF_WASCLONED` and none of `RTF_STATIC`,
+`RTF_DYNAMIC` or `RTF_LLINFO`. The hosted runner showed such a clone
+(flags `0x45020005`: up, host, cloned, scoped, global) inside the prefix after
+a bound send, beside the planted host route (`0x805`) and the scoped `/16`
+(`0x01010801`), which both carry `RTF_STATIC` and are refused. The scoped
+parent of a clone is still judged on its own, and the route monitor ignores a
+clone's messages for the same reason
+(`a_kernel_clone_for_a_bound_send_is_left_to_the_packet_filter`).
+
+**Routes alone do not keep plaintext off the underlay.** On the hosted kernel
+a socket bound to a foreign interface with a scoped default reaches overlay
+addresses whatever the route table holds: XNU keeps the unscoped result of a
+scoped lookup only when it passes the interface check. Route changes after a
+scan cannot all be seen either: a cloned route need not emit `RTM_RESOLVE`,
+and a host entry can lose `RTF_REJECT`. The packet filter below is what stops
+those packets. The scan and the monitor still refuse what they can see, so a
+shadowing route closes the gate and shows in read-back.
 
 Between full scans the adapter listens on a `PF_ROUTE` socket. Every message
 type that can alter forwarding for a prefix counts as a change, whatever the
@@ -382,15 +386,16 @@ before its scan, so its own installs do not close it. The monitor cannot see:
 - changes while no driver runs and no grant or relay send reads it; the next
   grant's full scan covers what was missed;
 - messages XNU drops from a full socket buffer without reporting an error;
-- anything that is not a route message, such as packet filter rules, NECP and
-  content filter policy, or an interface address change except through the
-  routes it creates.
+- anything that is not a route message, such as NECP and content filter
+  policy, or an interface address change except through the routes it
+  creates. Packet filter changes are the filter watcher's (below).
 
 Closing the gate stops the adapter's own traffic within one driver wakeup. It
 cannot stop a plaintext packet that an application sends over a shadowing
 route, because the kernel forwards that packet without the adapter. The
 monitor bounds how long the overlay keeps working over a changed table; the
-guard and the scans are what keep plaintext off the underlay. The guard belongs to the installation and remains
+packet filter is what drops such a packet, and the guard keeps overlay
+destinations off the underlay default route. The guard belongs to the installation and remains
 in the kernel when a daemon exits, crashes or uninstalls its utun. Remove it
 only during clean installation teardown, after withdrawing overlay workloads
 and removing all owned utun routes. Without the guard, an overlay destination
@@ -402,6 +407,136 @@ deadlines in userspace at release. The hosted SIGKILL fixture verifies both
 the persistent prefix and the route selected for a formerly permitted address
 before it restarts the daemon.
 [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+## macOS packet filter
+
+The kernel packet filter (pf) enforces overlay isolation on the egress path.
+The stock main ruleset ends with `anchor "com.apple/*" all`, which evaluates
+every anchor directly under `com.apple` in name order, and a `quick` match
+ends evaluation. Canaveral uses two of those anchors, so the main ruleset is
+not changed:
+
+- `com.apple/001.canaveral`, the block anchor, laid down by installation
+  provisioning and never changed by the adapter. Per prefix it holds:
+
+  ```text
+  block drop quick inet from any to 198.18.221.0/24
+  block drop quick inet from 198.18.221.0/24 to any
+  ```
+
+- `com.apple/000.canaveral.<node id>`, the pass anchor, owned by one adapter
+  and evaluated first. Per local overlay address it holds the two `lo0` rules
+  from configure on, and the two utun rules only while a grant is open:
+
+  ```text
+  pass quick on lo0 inet from any to 198.18.221.1 no state
+  pass quick on lo0 inet from 198.18.221.1 to any no state
+  pass out quick on utun5 inet from 198.18.221.1 to 198.18.221.0/24 no state
+  pass in quick on utun5 inet from 198.18.221.0/24 to 198.18.221.1 no state
+  ```
+
+IPv6 prefixes get the same rules with `inet6`. Every other packet to or from a
+prefix is dropped in both directions on every interface, whatever route it
+took: a socket bound to another interface, a scoped default, a planted host
+route or a scoped `/16`. Pass rules keep no state, so a withdrawn rule stops
+the next packet.
+
+**Ordering.** Open takes the owner lock, empties this node's pass anchor
+(left by a killed run, it may name a utun that is now someone else's) and
+requires the provisioned state. Configure takes a pf enable reference
+(`pfctl -E`), loads the `lo0` rules and reads everything back before it
+creates the utun, so the block is in force before the utun exists. A grant
+loads the utun rules and reads them back before it checks routes, and admits
+only if no withdrawal, failed check or restart happened in between (the
+filter epoch; `a_grant_admits_only_at_the_filter_epoch_it_was_verified_at`).
+Closing the gate withdraws the utun rules right after admission closes.
+Uninstall empties the pass anchor before the utun goes; if that fails, the
+utun is kept, so its name cannot reach another owner while a pass names it.
+It then releases its enable reference (`pfctl -X`). The deadline is still
+enforced in userspace at release: a utun pass that outlives a lapsed deadline
+lets packets reach only the adapter, which drops them, and the watcher
+withdraws it on its next pass.
+
+**Read-back and drift.** Configure, every grant and every read-back check, in
+five pfctl runs: pf is enabled; the main ruleset reaches `anchor
+"com.apple/*" all` with nothing before it but scrub, `scrub-anchor`,
+`dummynet-anchor`, block rules and pass rules without `quick`; no anchor
+under `com.apple` other than Canaveral's pass anchors sorts before the block
+anchor; the block anchor holds exactly the provisioned rules; and the pass
+anchor holds exactly what the adapter loaded. A watcher thread repeats the
+check every second while a grant is open, and at once when the gate is
+revoked. Any refusal closes the gate. Drift is therefore seen within about one
+second plus the check itself, normally a few tens of milliseconds. Each pfctl
+run is bounded at 2 s, so a hung pfctl takes at most about 11 s, and the run
+that hits its bound is itself a refusal. The hosted fixture prints the
+measured delay for each drift. Closing the gate does not repair pf. It stops
+admission and makes the failure visible until pf is put right and a grant
+passes again.
+
+**Running pfctl.** The adapter starts `/sbin/pfctl` by absolute path with
+`posix_spawn`, an explicit argument vector, no shell, the environment
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `LC_ALL=C`, the working directory
+`/`, and rules on standard input. `POSIX_SPAWN_CLOEXEC_DEFAULT` gives the child
+its three pipes and no other descriptor, including one another thread has
+just opened and not yet marked close-on-exec (Darwin has no
+`SOCK_CLOEXEC`). Output is capped at 64 KiB and must be UTF-8. It is parsed
+strictly: any line the parser does not recognise refuses. The expected
+output is pinned by recordings from the hosted runner (macOS 15); the fixtures
+print every pfctl run as `PFCTL_RECORD` lines with the macOS version, so a
+changed format fails the job. No raw `/dev/pf` ioctls are used.
+
+**Enable references.** `pfctl -E` returns a token that keeps pf enabled until
+it is released. XNU drops no token when a process exits, and `pfctl -d`
+invalidates every token at once, after which a value can be handed out
+again. So the adapter releases only the token it took, and forgets it, never
+releasing it, once it has seen pf disabled. A killed adapter leaks its
+reference, which leaves pf enabled.
+
+**Installer requirement.** Not built yet. Installation provisioning must:
+
+- write the block rules for the configured prefixes (`block_rules`, as above)
+  to a root-owned file with mode 0644;
+- run a root launchd daemon at boot (`RunAtLoad`) that runs `/sbin/pfctl -E`
+  and then `/sbin/pfctl -a com.apple/001.canaveral -f <that file>`, next to
+  the route guard provisioning;
+- leave `/etc/pf.conf` alone: the stock `anchor "com.apple/*"` reaches the
+  anchor.
+
+The adapter verifies all of this at open and refuses with a typed reason:
+`Disabled`, `NotReached` (no hook), `EarlierRule`, `EarlierAnchor`,
+`NotProvisioned` (no block anchor), `BlockDrift` or `Unavailable` (pfctl
+failed or printed something unrecognised).
+
+**Operator status.** `MacosAdapter::packet_filter` reports the block and pass
+anchor names, whether a utun pass is loaded, whether the adapter holds an
+enable reference, the number of checks and the last outcome with its refusal.
+
+**Not guaranteed:**
+
+- The window at boot before the provisioning daemon has run, and any time an
+  administrator flushes pf, until the daemon runs again. The gate stays
+  closed meanwhile.
+- Third-party VPNs and network extensions. A content filter, transparent
+  proxy or packet tunnel provider can see or divert packets outside pf's
+  interface hooks; a VPN's own pf rules sorted before the block anchor are
+  refused at check time, but its network extension is not inspected.
+- `nat pass` and `rdr pass` rules in any anchor, which skip filter rules for
+  the packets they translate; the adapter does not check translation rules.
+- A pf.conf managed by MDM or an administrator. An earlier `quick` pass or a
+  missing hook is refused and closes the gate; the adapter does not repair
+  it.
+- Apple changing the stock anchors. A missing hook is refused; a change in how
+  children of `com.apple` are ordered would not be seen, so each macOS image
+  must pass the hosted fixture.
+- pf states created before the block anchor was loaded keep passing their
+  flow until they expire, since pf checks states before rules.
+- The stale pass anchor between a SIGKILL and the restart: if another process
+  takes the killed node's utun name in that window, packets from the node's
+  overlay addresses into the prefix pass on it. The block anchor itself stays
+  (`killed-node-dropped`), and the next open empties the stale anchor.
+- Root can change pf at will. The watcher detects it within the delay above;
+  it does not prevent it. Other nodes' `000.canaveral.*` anchors are trusted
+  (two nodes share a host only in the hosted fixture).
 
 ## macOS adapter
 
@@ -513,13 +648,31 @@ into a `Wire` holding the responder's key, which answers it, and the recorded
 transport packet is decrypted independently with the capture's published keys
 (see `src/macos/fixtures/README.md`).
 
-The required `macOS mesh wire` job runs two privileged fixtures on a disposable
-Apple silicon runner. The two-node fixture puts both adapters on one host and
-therefore uses interface-scoped routes with an IP gateway; it checks
+The required `macOS mesh wire` job runs three privileged fixtures on a
+disposable Apple silicon runner. Each provisions pf as the installer would
+(an enable reference and the block anchor), checks the exact read-back, and
+on exit, pass or fail, flushes what it loaded, releases its reference,
+disables pf only if pf was disabled before it started, and fails unless pf is
+as it found it (`PF_RESTORED`). The two-node fixture puts both adapters on one
+host and therefore uses interface-scoped routes with an IP gateway; it checks
 first-grant and revision fencing, relay release, removal and rotation,
-host-route drift, a stopped and killed daemon, restart, the scoped-default and
-scoped-overlap checks above, and that a foreign route inside the prefix fails
-read-back. Each node's route monitor closes its gate on
+host-route drift, a stopped and killed daemon, restart, and that a foreign
+route inside the prefix fails read-back. After the SIGKILL it checks that pf
+is still enabled with the block anchor intact and that a send to the killed
+node's address is dropped (`killed-node-dropped`). Sockets bound to a foreign
+utun, one with a foreign source and one with the node's own overlay address,
+are dropped over a scoped default (`scoped-default-dropped`, after which
+read-back still passes: `scoped-default-tolerated`), over a scoped `/16`
+(`scoped-overlap-dropped`, and read-back refuses it), and over a planted host
+route (`planted-route-dropped`). A control datagram to a non-overlay address
+over the same route is carried each time, so the capture is shown to see the
+route. The packet filter fixture opens a grant, then drifts pf in five ways
+and requires the watcher to close the gate each time: an extra pass rule, a
+removed block rule, an earlier anchor, a detached hook, and pf disabled (run
+only when pf was disabled before the fixture, since nothing here disables a
+filter someone else enabled). It then uninstalls, takes the released utun name
+again and requires a send from the old node address through it to be dropped
+(`stale-pass-dropped`). Each node's route monitor closes its gate on
 the other node's route changes, so the fixture grants a node again after the
 other one installs routes. Its negative checks are captured on `lo0` from node
 1's UDP socket; node 1 runs in a child process, so their windows are the fixed
@@ -545,18 +698,23 @@ runner permits it, the same fixture provisions an IPv6 reject route and utun
 address and checks both directions over IPv6. It skips IPv6 only when the
 runner refuses it with `EPERM`, `EACCES` or `EOPNOTSUPP`, and prints
 `IPV6_UNAVAILABLE` with that errno; any other error fails. The job then
-reruns the production-route fixture twice with a test-only switch
-(`MESH_MACOS_MUTATION=deadline` and `revision`) that disables one admission
-check; each run must fail its own labelled assertion (`deadline-egress` and
-`required-revision-egress`) with egress the `lo0` capture observed: the
-fixture prints `WIRE_ASSERT_FAIL <label> captured=<count>` only when the
-capture recorded datagrams from the watched socket in that window, and the
-job requires a count above zero. A timeout, such as a driver that never read
+reruns fixtures four times with a test-only switch (`MESH_MACOS_MUTATION`)
+that breaks one check: `deadline` and `revision` disable an admission check
+in the production-route fixture, `pf-widen-pass` drops the interface from the
+utun pass rules in the two-node fixture, and `pf-keep-pass` keeps the pass
+rules after close and uninstall in the packet filter fixture. Each run must
+fail its own labelled assertion (`deadline-egress`,
+`required-revision-egress`, `scoped-default-dropped` and
+`stale-pass-dropped`) with egress that was observed: the fixture prints
+`WIRE_ASSERT_FAIL <label> captured=<count>` only when the `lo0` capture
+recorded datagrams from the watched socket in that window, or, for the packet
+filter checks, when datagrams were read from the foreign utun they were routed
+out of, and the job requires a count above zero. A timeout, such as a driver that never read
 the test datagrams, or a missing precondition prints no label and fails the
 fixture plainly, so it can never qualify a mutation run. Every run must show
 that libtest ran exactly one test, and the job prints one `FIXTURE_RUN` or
 `MUTATION_RUN` line per run (the latter with the captured count) and fails if
-any of the four is missing.
+any of the seven is missing.
 
 Remaining native gaps on macOS:
 
@@ -569,9 +727,10 @@ Remaining native gaps on macOS:
   address; a run that prints `IPV6_UNAVAILABLE` has not exercised it.
 - The release bound above is userspace: one datagram per checked send in
   flight can leave late after a stall.
-- Plaintext isolation does not hold against a socket scoped to another
-  interface, and the route monitor cannot see every forwarding change (see
-  the route guard section); kernel egress enforcement is an open decision.
+- Plaintext isolation rests on the packet filter, with the limits listed in
+  its section. The hosted runner has only virtual interfaces: real Wi-Fi or
+  Ethernet egress, third-party VPNs and network extensions, and boot
+  provisioning by the installer (not built yet) need a real Mac.
 - Two-node negative windows are fixed 300 ms windows, because node 1 runs in
   a child process whose driver counters the fixture cannot read. Downstream kernel and NIC queues, physical suspend,
   and trials 3, 5 and 9 are not covered by the hosted runner.

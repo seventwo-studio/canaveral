@@ -12,6 +12,7 @@ export const rustRuns = [{
   targets: ['canaveral_mesh'],
   explicitIgnored: [
     'macos::native::qualification::macos_wire_fixture',
+    'macos::native::qualification::macos_packet_filter_fixture',
     'macos::native::qualification::macos_production_route_fixture',
   ],
   platformJob: true,

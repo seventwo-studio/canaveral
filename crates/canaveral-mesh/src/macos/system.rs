@@ -28,8 +28,11 @@ const RTF_UP: i32 = 1;
 const RTF_GATEWAY: i32 = 2;
 const RTF_HOST: i32 = 4;
 const RTF_REJECT: i32 = 8;
+const RTF_DYNAMIC: i32 = 0x10;
+const RTF_LLINFO: i32 = 0x400;
 const RTF_STATIC: i32 = 0x800;
 const RTF_BLACKHOLE: i32 = 0x1000;
+const RTF_WASCLONED: i32 = 0x2_0000;
 const RTF_IFSCOPE: i32 = 0x100_0000;
 const RTA_DST: i32 = 1;
 const RTA_GATEWAY: i32 = 2;
@@ -326,6 +329,173 @@ pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(ends)
 }
 
+/// A child process started with `POSIX_SPAWN_CLOEXEC_DEFAULT`: it inherits
+/// its three standard streams and no other descriptor of this process, not
+/// even one another thread opened a moment before and has not yet marked
+/// close-on-exec (Darwin has no `SOCK_CLOEXEC`). Killed and reaped on drop.
+pub(super) struct Spawned {
+    pid: libc::pid_t,
+    reaped: bool,
+    pub stdin: Option<File>,
+    pub stdout: Option<File>,
+    pub stderr: Option<File>,
+}
+
+/// A blocking pipe whose ends are close-on-exec here; the child gets its own
+/// copy of one end through a `dup2` file action.
+fn spawn_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends = [0; 2];
+    // SAFETY: pipe writes two new descriptors into the array.
+    result(unsafe { libc::pipe(ends.as_mut_ptr()) })?;
+    // SAFETY: Both descriptors are new and owned only here.
+    let ends = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    for end in [&ends.0, &ends.1] {
+        // SAFETY: fcntl changes only the flags of an owned descriptor.
+        result(unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    }
+    Ok(ends)
+}
+
+fn spawn_check(code: libc::c_int) -> io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+/// Start `program` (an absolute path) with exactly `arguments` and
+/// `environment`, no shell and no path search, in `/`, with default signal
+/// dispositions for SIGPIPE and an empty signal mask. Standard input is a
+/// pipe when `input` is set, else `/dev/null`.
+pub(super) fn spawn(
+    program: &CStr,
+    arguments: &[CString],
+    environment: &[CString],
+    input: bool,
+) -> io::Result<Spawned> {
+    let stdin = if input { Some(spawn_pipe()?) } else { None };
+    let (stdout, stdout_child) = spawn_pipe()?;
+    let (stderr, stderr_child) = spawn_pipe()?;
+    let mut argv: Vec<*mut libc::c_char> = std::iter::once(program)
+        .chain(arguments.iter().map(CString::as_c_str))
+        .map(|argument| argument.as_ptr().cast_mut())
+        .collect();
+    argv.push(ptr::null_mut());
+    let mut envp: Vec<*mut libc::c_char> = environment
+        .iter()
+        .map(|variable| variable.as_ptr().cast_mut())
+        .collect();
+    envp.push(ptr::null_mut());
+    let mut actions: libc::posix_spawn_file_actions_t = ptr::null_mut();
+    let mut attributes: libc::posix_spawnattr_t = ptr::null_mut();
+    let mut pid = 0;
+    // SAFETY: Both objects are initialised before use and destroyed after;
+    // every pointer handed to posix_spawn outlives the call, and argv and
+    // envp are null-terminated arrays of NUL-terminated strings.
+    let spawned = unsafe {
+        spawn_check(libc::posix_spawn_file_actions_init(&mut actions))?;
+        if let Err(error) = spawn_check(libc::posix_spawnattr_init(&mut attributes)) {
+            libc::posix_spawn_file_actions_destroy(&mut actions);
+            return Err(error);
+        }
+        let mut empty = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut empty);
+        let mut defaults = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut defaults);
+        libc::sigaddset(&mut defaults, libc::SIGPIPE);
+        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+            | libc::POSIX_SPAWN_SETSIGMASK
+            | libc::POSIX_SPAWN_SETSIGDEF;
+        let steps = [
+            match &stdin {
+                Some((read, _)) => {
+                    libc::posix_spawn_file_actions_adddup2(&mut actions, read.as_raw_fd(), 0)
+                }
+                None => libc::posix_spawn_file_actions_addopen(
+                    &mut actions,
+                    0,
+                    c"/dev/null".as_ptr(),
+                    libc::O_RDONLY,
+                    0,
+                ),
+            },
+            libc::posix_spawn_file_actions_adddup2(&mut actions, stdout_child.as_raw_fd(), 1),
+            libc::posix_spawn_file_actions_adddup2(&mut actions, stderr_child.as_raw_fd(), 2),
+            libc::posix_spawn_file_actions_addchdir_np(&mut actions, c"/".as_ptr()),
+            libc::posix_spawnattr_setsigmask(&mut attributes, &empty),
+            libc::posix_spawnattr_setsigdefault(&mut attributes, &defaults),
+            libc::posix_spawnattr_setflags(&mut attributes, flags as libc::c_short),
+        ];
+        let spawned = steps.into_iter().try_for_each(spawn_check).and_then(|()| {
+            spawn_check(libc::posix_spawn(
+                &mut pid,
+                program.as_ptr(),
+                &actions,
+                &attributes,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            ))
+        });
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attributes);
+        spawned
+    };
+    spawned?;
+    // The child holds its own copies; ours close here so end-of-file
+    // arrives when the child exits.
+    drop((stdout_child, stderr_child));
+    Ok(Spawned {
+        pid,
+        reaped: false,
+        stdin: stdin.map(|(_, write)| write.into()),
+        stdout: Some(stdout.into()),
+        stderr: Some(stderr.into()),
+    })
+}
+
+impl Spawned {
+    /// `Some(true)` once the child has exited with status 0, `Some(false)`
+    /// once it ended any other way, `None` while it runs.
+    pub fn try_wait(&mut self) -> io::Result<Option<bool>> {
+        if self.reaped {
+            return Err(invalid("the child was already reaped"));
+        }
+        let mut status = 0;
+        // SAFETY: waitpid writes the status of our own unreaped child.
+        let waited = result(unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) })?;
+        if waited == 0 {
+            return Ok(None);
+        }
+        self.reaped = true;
+        Ok(Some(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        ))
+    }
+
+    /// Kill the child and reap it. Until it is reaped its pid cannot be
+    /// reused, so the signal reaches only this child.
+    pub fn kill(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // SAFETY: The pid is our own unreaped child's.
+        unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        let mut status = 0;
+        // SAFETY: As above; this blocks only until the killed child exits.
+        while unsafe { libc::waitpid(self.pid, &mut status, 0) } < 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+        {}
+        self.reaped = true;
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 pub(super) fn bind_udp(address: SocketAddr, index: u16) -> io::Result<UdpSocket> {
     let interface = format!("ifindex {index}");
     let socket = network_step("UDP bind", &interface, address, || UdpSocket::bind(address))?;
@@ -350,6 +520,24 @@ pub(super) struct Tunnel {
 
 impl Tunnel {
     pub fn open() -> io::Result<Self> {
+        // A zero unit lets the kernel allocate a new device. Never reopen by name.
+        Self::allocate(0)
+    }
+
+    /// Fixture only: take the utun with this name again, to show that what
+    /// a previous owner left in the packet filter does not apply to it.
+    #[cfg(all(test, feature = "macos-wire-tests"))]
+    pub fn reopen_for_fixture(name: &CStr) -> io::Result<Self> {
+        let unit = name
+            .to_str()
+            .ok()
+            .and_then(|name| name.strip_prefix("utun"))
+            .and_then(|number| number.parse::<u32>().ok())
+            .ok_or_else(|| invalid("not a utun name"))?;
+        Self::allocate(unit + 1)
+    }
+
+    fn allocate(unit: u32) -> io::Result<Self> {
         let fd = socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL)?;
         // SAFETY: Zero initializes these C request structs, including reserved fields.
         let mut ctl = unsafe { std::mem::zeroed::<libc::ctl_info>() };
@@ -360,7 +548,7 @@ impl Tunnel {
         address.sc_family = libc::AF_SYSTEM as u8;
         address.ss_sysaddr = libc::AF_SYS_CONTROL as u16;
         address.sc_id = ctl.ctl_id;
-        // A zero unit lets the kernel allocate a new device. Never reopen by name.
+        address.sc_unit = unit;
         result(unsafe {
             libc::connect(
                 fd.as_raw_fd(),
@@ -813,11 +1001,15 @@ impl Route {
     /// less specific than the guard never wins. A scoped lookup (a socket
     /// bound to an interface, or to an address on it) prefers that
     /// interface's scoped route, so a scoped route that overlaps the prefix
-    /// can bypass the guard however wide it is. The one exception is a
-    /// scoped default route: XNU's scoped lookup (`rt_lookup_common`) keeps
-    /// the unscoped result when the scoped one is a default route and the
-    /// unscoped one is not, so the guard wins over every interface's scoped
-    /// default. The hosted fixture checks that rule on the runner.
+    /// can bypass the guard however wide it is.
+    ///
+    /// Two kinds of route are left to the packet filter rather than
+    /// refused, because every Mac has them and the route table cannot say
+    /// more about them: an interface's scoped default route, and the host
+    /// route the kernel clones from one when a socket bound to that
+    /// interface sends into the prefix. The hosted fixture showed that a
+    /// scoped default does carry such a send past the guard; the packet
+    /// filter anchor drops it.
     fn shadows(&self, prefix: OverlayPrefix, loopback: u16, owned: Option<&Owned<'_>>) -> bool {
         let relation = self.relation(prefix);
         if matches!(relation, Relation::Apart | Relation::Default) {
@@ -825,6 +1017,9 @@ impl Route {
         }
         // A reject or blackhole route never carries a packet.
         if self.flags & (RTF_REJECT | RTF_BLACKHOLE) != 0 {
+            return false;
+        }
+        if self.scoped_clone() {
             return false;
         }
         if relation == Relation::Covering {
@@ -988,13 +1183,26 @@ const IFA_HEADER: usize = size_of::<libc::ifa_msghdr>();
 const IFA_ADDRS: usize = offset_of!(libc::ifa_msghdr, ifam_addrs);
 
 impl Route {
+    /// A host route the kernel cloned for one interface-scoped send: scoped,
+    /// so no unscoped lookup uses it, and neither configured (static),
+    /// learned from a redirect (dynamic) nor a link-layer entry. It follows
+    /// its scoped parent, which is judged on its own and takes the clone
+    /// with it when it goes. On the hosted runner a send bound to a utun
+    /// with a scoped default left exactly this: UP|HOST|WASCLONED|IFSCOPE
+    /// plus the kernel's IFREF and GLOBAL bits (0x45020005).
+    fn scoped_clone(&self) -> bool {
+        let clone = RTF_HOST | RTF_IFSCOPE | RTF_WASCLONED;
+        self.flags & clone == clone && self.flags & (RTF_STATIC | RTF_DYNAMIC | RTF_LLINFO) == 0
+    }
+
     /// Whether a change to this route can alter forwarding for `prefix`:
-    /// anything inside it, and a scoped route that covers it. An unscoped
-    /// covering route or a default route cannot while the guard exists, and
-    /// a change to the guard is inside the prefix.
+    /// anything inside it except a scoped clone, and a scoped route that
+    /// covers it. An unscoped covering route or a default route cannot
+    /// while the guard exists, and a change to the guard is inside the
+    /// prefix.
     fn alters(&self, prefix: OverlayPrefix) -> bool {
         match self.relation(prefix) {
-            Relation::Inside => true,
+            Relation::Inside => !self.scoped_clone(),
             Relation::Covering => self.flags & RTF_IFSCOPE != 0,
             Relation::Apart | Relation::Default => false,
         }
@@ -1324,6 +1532,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_spawned_child_inherits_no_descriptor_but_its_three_pipes() {
+        // A descriptor without close-on-exec, as a socket is on Darwin
+        // between its creation and the fcntl that marks it.
+        let (read, _write) = spawn_pipe().unwrap();
+        // SAFETY: F_DUPFD returns a new descriptor without close-on-exec.
+        let open = result(unsafe { libc::fcntl(read.as_raw_fd(), libc::F_DUPFD, 900) }).unwrap();
+        // SAFETY: The duplicate is new and owned only here.
+        let open = unsafe { OwnedFd::from_raw_fd(open) };
+        let number = open.as_raw_fd().to_string();
+        let listed = |stdout: &str| stdout.split_whitespace().any(|name| name == number);
+        // The control: it is open and an ordinary exec would pass it on. (No
+        // ordinary spawn here: it would also pass on whatever a concurrent
+        // test has just opened.)
+        // SAFETY: F_GETFD only reads the flags of an owned descriptor.
+        let flags = result(unsafe { libc::fcntl(open.as_raw_fd(), libc::F_GETFD) }).unwrap();
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        let run = super::super::filter::bounded(
+            "/bin/ls",
+            &["/dev/fd"],
+            Some(""),
+            super::super::filter::PFCTL_LIMIT,
+        )
+        .unwrap();
+        assert!(run.success);
+        assert!(!listed(&run.stdout), "{}", run.stdout);
+        // Exactly the three standard streams, plus the two ls opens itself
+        // to list the directory (it lists 0 to 4 when started with nothing
+        // else open).
+        assert_eq!(
+            run.stdout.split_whitespace().collect::<Vec<_>>(),
+            ["0", "1", "2", "3", "4"]
+        );
+    }
+
+    #[test]
     fn persistent_guard_requires_an_unscoped_loopback_prefix() {
         let network = IpAddr::from([198, 18, 221, 0]);
         let prefix = OverlayPrefix::new(network, 24).unwrap();
@@ -1430,9 +1673,9 @@ mod tests {
         assert!(route(host, tunnel, peer, None).shadows(prefix, loopback, None));
         assert!(!planted[9].shadows(prefix, loopback, None));
 
-        // Less specific routes: only a scoped one that covers the prefix
-        // can win a scoped lookup over the guard, and a scoped default
-        // cannot (XNU keeps the more specific unscoped result).
+        // Less specific routes: a scoped one that covers the prefix is
+        // refused. A scoped default is tolerated: it does carry a bound
+        // send past the guard, and the packet filter drops that send.
         let wide = IpAddr::from([198, 18, 0, 0]);
         let scoped = RTF_UP | RTF_IFSCOPE;
         let tolerated = [
@@ -1458,6 +1701,71 @@ mod tests {
             assert!(route.shadows(prefix, loopback, None), "{route:?}");
         }
         assert!(route(scoped, tunnel, wide, Some(16)).shadows(prefix, loopback, None));
+    }
+
+    #[test]
+    fn a_kernel_clone_for_a_bound_send_is_left_to_the_packet_filter() {
+        let prefix = OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap();
+        let (loopback, tunnel, other) = (1, 9, 12);
+        let hosts = [IpAddr::from([198, 18, 221, 2])].into();
+        let locals = [IpAddr::from([198, 18, 221, 1])].into();
+        let owned = Owned {
+            tunnel,
+            hosts: &hosts,
+            local: &locals,
+        };
+        let target = IpAddr::from([198, 18, 221, 78]);
+        let route = |flags| Route {
+            flags,
+            index: other,
+            destination: target,
+            mask: None,
+            expires: 0,
+        };
+        // Recorded on the hosted runner after a send bound to a foreign
+        // utun with a scoped default, and the two configured routes the
+        // same fixture planted.
+        let hosted_clone = 0x4502_0005;
+        let planted_host = 0x805;
+        let scoped_covering = 0x0101_0801;
+        let clone = RTF_UP | RTF_HOST | RTF_IFSCOPE | RTF_WASCLONED;
+        assert_eq!(hosted_clone & clone, clone);
+        for flags in [hosted_clone, clone, clone | RTF_GATEWAY] {
+            assert!(!route(flags).shadows(prefix, loopback, Some(&owned)));
+            assert!(!route(flags).shadows(prefix, loopback, None));
+            assert!(!route_message_touches(
+                &masked_message(RTM_ADD, target, 32, flags),
+                &[prefix]
+            ));
+        }
+        // Configured, learned or link-layer, or not scoped: refused and
+        // watched as before.
+        for flags in [
+            planted_host,
+            hosted_clone | RTF_STATIC,
+            hosted_clone | RTF_DYNAMIC,
+            hosted_clone | RTF_LLINFO,
+            hosted_clone & !RTF_IFSCOPE,
+            hosted_clone & !RTF_WASCLONED,
+        ] {
+            assert!(
+                route(flags).shadows(prefix, loopback, Some(&owned)),
+                "{flags:#x}"
+            );
+            assert!(route_message_touches(
+                &masked_message(RTM_ADD, target, 32, flags),
+                &[prefix]
+            ));
+        }
+        // The scoped parent that covers the prefix is still refused.
+        let covering = Route {
+            flags: scoped_covering,
+            index: other,
+            destination: [198, 18, 0, 0].into(),
+            mask: Some(16),
+            expires: 0,
+        };
+        assert!(covering.shadows(prefix, loopback, Some(&owned)));
     }
 
     /// A route message with a netmask and flags.

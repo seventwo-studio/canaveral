@@ -1,10 +1,14 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod filter;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod native;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod system;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod wire;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use filter::{block_rules, FilterRefusal, PacketFilterStatus, BLOCK_ANCHOR};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use native::{DataPlaneHealth, MacosAdapter, MacosClock, MacosConfig, OutputHealth};
 
@@ -59,6 +63,13 @@ struct Admission {
         allow(dead_code)
     )]
     routes: u64,
+    /// The packet filter epoch the grant was verified at. The native
+    /// adapter admits only while it is still current.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    filter: u64,
 }
 
 impl Admission {

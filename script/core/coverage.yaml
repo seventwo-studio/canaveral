@@ -1039,12 +1039,13 @@ coverage:
   - capabilities:
       - feature:macos-mesh-guard-shadow-scan
       - feature:macos-mesh-guard-removal-closes-the-gate
-      - feature:macos-mesh-scoped-overlap-refused-and-scoped-defaults-yield-the-guard
+      - feature:macos-mesh-scoped-overlap-refused-and-scoped-clones-left-to-the-filter
     checks:
       - job: core/macos-mesh-wire
         tests:
           - canaveral_mesh::macos::system::tests::shadow_scan_allows_only_the_guard_owned_hosts_and_inert_routes
           - canaveral_mesh::macos::system::tests::routing_table_dump_parses_every_live_entry
+          - canaveral_mesh::macos::system::tests::a_kernel_clone_for_a_bound_send_is_left_to_the_packet_filter
           - canaveral_mesh::macos::native::qualification::macos_wire_fixture
           - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
   - capabilities:
@@ -1134,6 +1135,58 @@ coverage:
     checks:
       - job: core/macos-mesh-wire
         tests: [canaveral_mesh::macos::wire::tests::transport_from_another_pinned_peers_endpoint_is_dropped]
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.packet_filter
+      - feature:macos-mesh-packet-filter-blocks-the-prefix-both-ways
+      - feature:macos-mesh-packet-filter-passes-only-the-owned-utun-while-granted
+      - feature:macos-mesh-packet-filter-strict-pfctl-output-parser
+      - feature:macos-mesh-packet-filter-provisioning-checked-at-open
+      - feature:macos-mesh-packet-filter-reference-never-released-stale
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::the_rules_are_block_both_ways_and_pass_only_the_owned_addresses
+          - canaveral_mesh::macos::filter::tests::pfctl_output_is_parsed_strictly
+          - canaveral_mesh::macos::filter::tests::the_pass_anchor_holds_utun_rules_only_between_grant_and_close
+          - canaveral_mesh::macos::filter::tests::start_refuses_a_mac_without_the_provisioned_state
+          - canaveral_mesh::macos::native::tests::open_requires_the_provisioned_packet_filter_and_clears_a_stale_pass
+          - canaveral_mesh::macos::native::tests::uninstall_withdraws_before_the_utun_goes_and_releases_only_its_reference
+          - canaveral_mesh::macos::native::tests::uninstall_keeps_the_utun_while_the_pass_anchor_cannot_be_withdrawn
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+          - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
+          - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - feature:macos-mesh-packet-filter-drift-closes-the-gate
+      - feature:macos-mesh-packet-filter-grant-admits-only-at-the-verified-epoch
+      - feature:macos-mesh-packet-filter-watcher-withdraws-lapsed-grants
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::every_drift_refuses_and_moves_the_epoch
+          - canaveral_mesh::macos::native::tests::read_back_refuses_a_drifted_packet_filter
+          - canaveral_mesh::macos::native::tests::the_watcher_closes_the_gate_on_any_packet_filter_drift
+          - canaveral_mesh::macos::native::tests::the_watcher_withdraws_a_lapsed_grant_but_not_one_in_progress
+          - canaveral_mesh::macos::native::tests::a_revoke_wakes_the_watcher_thread_to_withdraw
+          - canaveral_mesh::macos::native::tests::a_grant_admits_only_at_the_filter_epoch_it_was_verified_at
+          - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
+  - capabilities:
+      - feature:macos-mesh-packet-filter-drops-scoped-and-host-route-bypasses
+      - feature:macos-mesh-packet-filter-blocks-persist-after-sigkill
+      - feature:macos-mesh-packet-filter-released-utun-keeps-no-pass
+      - feature:macos-mesh-packet-filter-widen-and-keep-pass-mutations
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::qualification::macos_wire_fixture
+          - canaveral_mesh::macos::native::qualification::macos_packet_filter_fixture
+  - capabilities:
+      - feature:macos-mesh-pfctl-bounded-run-with-fixed-argv-and-environment
+      - feature:macos-mesh-pfctl-child-inherits-only-its-pipes
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::filter::tests::pfctl_runs_are_bounded_and_get_a_fixed_environment
+          - canaveral_mesh::macos::system::tests::a_spawned_child_inherits_no_descriptor_but_its_three_pipes
 
 unhosted:
   - capability: linux-mesh-physical-suspend
@@ -1150,3 +1203,7 @@ unhosted:
     reason: Live Linux interoperability and authority-lane and VM supervisor trials require real approved hosts
   - capability: mesh-physical-nat-and-durability
     reason: Physical NAT, firewall and power-loss behavior need approved real machines
+  - capability: macos-mesh-packet-filter-boot-provisioning
+    reason: The installer that loads the block anchor at boot is specified, not built; the hosted fixture provisions pf itself
+  - capability: macos-mesh-packet-filter-real-interfaces-and-third-party-filters
+    reason: Real Wi-Fi or Ethernet egress, third-party VPNs, network extensions and MDM pf configuration need an approved real Mac
