@@ -94,7 +94,7 @@ pub(crate) fn config(options: crate::CompactionOptions) -> Config {
 pub(crate) struct SizeMonitor(tokio::task::JoinHandle<()>);
 
 impl SizeMonitor {
-    pub(crate) fn start(raft: &Node, db: &Database, threshold: u64) -> Self {
+    pub(crate) fn start(raft: &Node, db: &Database, threshold: Option<u64>) -> Self {
         let raft = raft.clone();
         let db = db.clone();
         Self(tokio::spawn(async move {
@@ -104,22 +104,27 @@ impl SizeMonitor {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let sized = db.run(move |handle| {
-                    let connection = &handle.connection;
-                    let Some(applied) = last_applied(connection)? else { return Ok(false); };
-                    let snapshot: Option<snapshot::Meta> = raft_state(connection, SNAPSHOT_META)?;
-                    let covered = snapshot.and_then(|m| m.last_log_id).map_or(-1, |id| id.index as i64);
-                    let bytes: i64 = connection.query_row(
-                        "SELECT coalesce(sum(length(entry)), 0) FROM raft_log WHERE position > ?1 AND position <= ?2",
-                        params![covered, crate::database::sql_index(applied.index)?],
-                        |row| row.get(0),
-                    ).map_err(sql_error)?;
-                    Ok(bytes > 0 && bytes as u64 >= threshold)
-                }).await;
-                match sized {
-                    Ok(false) => {}
-                    Ok(true) if raft.trigger().snapshot().await.is_ok() => {}
-                    _ => return,
+                let ready = db.snapshot_build().ready_for_trigger();
+                let sized = if !ready {
+                    if let Some(threshold) = threshold {
+                        match db.unsnapshotted_log_bytes().await {
+                            Ok(bytes) => bytes > 0 && bytes >= threshold,
+                            Err(_) => {
+                                #[cfg(test)]
+                                db.size_probe_failures()
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                eprintln!("Raft snapshot size probe failed; retrying");
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if (ready || sized) && raft.trigger().snapshot().await.is_err() {
+                    eprintln!("Raft snapshot trigger failed; retrying");
                 }
             }
         }))
@@ -279,6 +284,7 @@ impl RaftLogStorage<Types> for Backend {
                 Ok(())
             })
             .await;
+        // The apply watermark must never get ahead of the durable log.
         callback.io_completed(written.map_err(io_error));
         written.map_err(io_error)
     }
@@ -320,6 +326,9 @@ impl RaftLogStorage<Types> for Backend {
                 let meta: snapshot::Meta =
                     raft_state(&tx, SNAPSHOT_META)?.ok_or(StoreError::Corrupt)?;
                 let covered = meta.last_log_id.ok_or(StoreError::Corrupt)?;
+                // Openraft's startup hole cleanup can ask to purge beyond the
+                // snapshot if applied is ahead of durable log. Replication
+                // must never acknowledge a flush or apply before commit.
                 if through.index > covered.index || through > covered {
                     return Err(StoreError::Corrupt);
                 }
@@ -356,7 +365,7 @@ impl RaftLogStorage<Types> for Backend {
 
 impl RaftStateMachine<Types> for Backend {
     type SnapshotData = File;
-    type SnapshotBuilder = Self;
+    type SnapshotBuilder = snapshot::Builder;
 
     async fn applied_state(&mut self) -> io::Result<(Option<LogId>, Membership)> {
         self.0
@@ -403,6 +412,9 @@ impl RaftStateMachine<Types> for Backend {
                         EntryPayload::Membership(membership) => {
                             let stored = Membership::new(Some(entry.log_id), membership);
                             save_raft_state(&tx, MEMBERSHIP, &stored)?;
+                            if entry.log_id.index == 0 {
+                                tx.execute("UPDATE identity SET bootstrap_pending = 0 WHERE bootstrap_pending = 1", []).map_err(sql_error)?;
+                            }
                             None
                         }
                         EntryPayload::Blank => None,
@@ -432,13 +444,19 @@ impl RaftStateMachine<Types> for Backend {
         Ok(())
     }
 
-    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self> {
-        let _ = force;
-        Some(self.clone())
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<snapshot::Builder> {
+        if force {
+            return Some(snapshot::Builder::Required(self.0.clone()));
+        }
+        self.0
+            .snapshot_build()
+            .take_or_start(&self.0)
+            .await
+            .map(|image| snapshot::Builder::Ready(Some(image)))
     }
 
-    async fn get_snapshot_builder(&mut self) -> Self {
-        self.clone()
+    async fn get_snapshot_builder(&mut self) -> snapshot::Builder {
+        snapshot::Builder::Required(self.0.clone())
     }
 
     async fn install_snapshot(
@@ -454,11 +472,16 @@ impl RaftStateMachine<Types> for Backend {
     }
 }
 
-impl RaftSnapshotBuilder<Types> for Backend {
+impl RaftSnapshotBuilder<Types> for snapshot::Builder {
     type SnapshotData = File;
 
     async fn build_snapshot(&mut self) -> io::Result<snapshot::Snapshot> {
-        snapshot::build(&self.0).await
+        match self {
+            Self::Ready(snapshot) => snapshot
+                .take()
+                .ok_or_else(|| io::Error::other("snapshot builder already consumed")),
+            Self::Required(db) => snapshot::build(db).await,
+        }
     }
 }
 

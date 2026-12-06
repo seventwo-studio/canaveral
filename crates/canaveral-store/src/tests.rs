@@ -86,7 +86,7 @@ fn initialise(identity: Identity) -> Command {
     )
 }
 
-async fn bootstrap(store: &SqliteStore) {
+pub(super) async fn bootstrap(store: &SqliteStore) {
     let Outcome::V1(Applied::Resource(Resource::Node(node))) =
         store.propose(initialise(store.identity())).await.unwrap()
     else {
@@ -174,7 +174,7 @@ async fn open(path: &Path) -> SqliteStore {
         .unwrap()
 }
 
-async fn create(path: &Path) -> SqliteStore {
+pub(super) async fn create(path: &Path) -> SqliteStore {
     SqliteStore::create(path, OpenOptions::default())
         .await
         .unwrap()
@@ -466,6 +466,7 @@ pub(crate) enum Point {
     SnapshotPublish,
     SnapshotInstall,
     SnapshotInstallStart,
+    SnapshotInstalled,
     SnapshotPurge,
 }
 
@@ -1490,9 +1491,20 @@ async fn phase_zero_layout_can_snapshot_and_restore() {
     store.shutdown().await.unwrap();
 
     let old = Connection::open(&path).unwrap();
-    old.execute_batch("ALTER TABLE identity DROP COLUMN epoch; DROP TABLE snapshot_chunks; PRAGMA user_version=2;").unwrap();
+    old.execute_batch("ALTER TABLE identity DROP COLUMN bootstrap_pending; ALTER TABLE identity DROP COLUMN epoch; DROP TABLE snapshot_chunks; PRAGMA user_version=2;").unwrap();
     drop(old);
     let migrated = SqliteStore::open(&path, marker).await.unwrap();
+    let newer = Connection::open(&path).unwrap();
+    let version = newer
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        database::require_supported_schema(version, 2)
+            .unwrap_err()
+            .to_string(),
+        "store schema 4 is newer than supported schema 2"
+    );
+    drop(newer);
     let built = snapshot::build(&migrated.database).await.unwrap();
     let target_dir = tempdir().unwrap();
     let restored = SqliteStore::create_empty_member(
@@ -1694,7 +1706,8 @@ async fn compaction_restarts_and_receipts_survive_restore() {
 }
 
 #[tokio::test]
-async fn byte_trigger_compacts_before_entry_limit() {
+async fn byte_trigger_compacts_after_a_failed_probe() {
+    use std::sync::atomic::Ordering;
     let dir = tempdir().unwrap();
     let store = SqliteStore::create(
         dir.path().join("store.db"),
@@ -1711,6 +1724,36 @@ async fn byte_trigger_compacts_before_entry_limit() {
     .unwrap();
     bootstrap(&store).await;
     store.propose(edit(1)).await.unwrap();
+    store
+        .database
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch("ALTER TABLE raft_log RENAME TO held_log")
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while store.database.size_probe_failures().load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(purged(&store).await.is_none());
+    store
+        .database
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch("ALTER TABLE held_log RENAME TO raft_log")
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
     await_purge(&store, None).await;
     store.shutdown().await.unwrap();
 }
@@ -1737,6 +1780,8 @@ async fn snapshot_crash_child() {
         "snapshot_build" => Point::SnapshotBuild,
         "snapshot_publish" => Point::SnapshotPublish,
         "snapshot_purge" => Point::SnapshotPurge,
+        "snapshot_install_before" => Point::SnapshotPublish,
+        "snapshot_install_after" => Point::SnapshotInstalled,
         _ => panic!("unknown snapshot crash point"),
     };
     store
@@ -1747,7 +1792,20 @@ async fn snapshot_crash_child() {
         })
         .await
         .unwrap();
-    store.raft.trigger().snapshot().await.unwrap();
+    if std::env::var("CANAVERAL_CRASH_POINT")
+        .unwrap()
+        .starts_with("snapshot_install_")
+    {
+        let directory = Path::new(&path).parent().unwrap();
+        let meta =
+            serde_json::from_slice(&fs::read(directory.join("input.meta")).unwrap()).unwrap();
+        let file = fs::File::open(directory.join("input.snapshot")).unwrap();
+        snapshot::install(&store.database, meta, file)
+            .await
+            .unwrap();
+    } else {
+        store.raft.trigger().snapshot().await.unwrap();
+    }
     std::future::pending::<()>().await;
 }
 
@@ -1911,4 +1969,313 @@ async fn measure_snapshot_storage() {
         );
         store.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn create_resumes_only_pending_bootstrap() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let options = OpenOptions {
+        installation_id: Some(Uuid::new_v4()),
+        node_id: Some(Uuid::new_v4()),
+    };
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    let marker = pending.marker();
+    pending.close().await.unwrap();
+
+    assert_eq!(
+        SqliteStore::open(&path, marker).await.err(),
+        Some(OpenError::BootstrapPending)
+    );
+    let wrong = OpenOptions {
+        node_id: Some(Uuid::new_v4()),
+        ..options
+    };
+    assert!(matches!(
+        SqliteStore::create(&path, wrong).await.err(),
+        Some(OpenError::ForeignNode { .. })
+    ));
+    let resumed = SqliteStore::create(&path, OpenOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(resumed.marker(), marker);
+    assert!(resumed.health().await.unwrap().last_applied.is_some());
+    resumed.shutdown().await.unwrap();
+    assert_eq!(
+        SqliteStore::create(&path, options).await.err(),
+        Some(OpenError::DatabaseExists)
+    );
+    SqliteStore::open(&path, marker)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+
+    // Reproduce a second interruption after the first membership was flushed
+    // to the log but before it applied and cleared the flag.
+    let original = Connection::open(&path).unwrap();
+    let membership: Vec<u8> = original
+        .query_row("SELECT entry FROM raft_log WHERE position = 0", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    drop(original);
+    let interrupted = tempdir().unwrap();
+    let path = interrupted.path().join("store.db");
+    let pending = Database::open(path.clone(), OpenMode::Bootstrap(options)).unwrap();
+    pending
+        .run(move |handle| {
+            handle
+                .connection
+                .execute("INSERT INTO raft_log VALUES (0, ?1)", [membership])
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    pending.close().await.unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, marker).await.err(),
+        Some(OpenError::BootstrapPending)
+    );
+    let resumed = SqliteStore::create(&path, options).await.unwrap();
+    assert_eq!(resumed.marker(), marker);
+    resumed.shutdown().await.unwrap();
+    SqliteStore::open(&path, marker)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn optional_snapshot_build_error_retries_without_stopping_raft() {
+    let dir = tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    store
+        .database
+        .run(|handle| {
+            handle.fault = Some(Fault::SnapshotError(
+                Point::SnapshotBuild,
+                Arc::new(0.into()),
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    store.raft.trigger().snapshot().await.unwrap();
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        while !store.database.snapshot_build().in_backoff() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(store.health().await.unwrap().raft_running);
+    assert!(snapshot::current(&store.database).await.unwrap().is_none());
+    store.propose(edit(1)).await.unwrap();
+    store
+        .database
+        .run(|handle| {
+            handle.fault = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while snapshot::current(&store.database).await.unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(store.health().await.unwrap().raft_running);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn log_byte_probe_does_not_take_writer() {
+    let dir = tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    let (held, entered) = tokio::sync::oneshot::channel();
+    let (release, unlocked) = mpsc::channel();
+    let db = store.database.clone();
+    let writer = tokio::spawn(async move {
+        db.run(move |_| {
+            held.send(()).unwrap();
+            unlocked.recv_timeout(STARTUP_TIMEOUT).unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    entered.await.unwrap();
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(1),
+        store.database.unsnapshotted_log_bytes(),
+    )
+    .await;
+    release.send(()).unwrap();
+    writer.await.unwrap();
+    assert!(bytes.unwrap().unwrap() > 0);
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn independently_applied_log_produces_identical_snapshot() {
+    use crate::raft::Types;
+    use openraft::{
+        storage::{RaftLogStorage, RaftStateMachine},
+        type_config::TypeConfigExt,
+        RaftLogReader,
+    };
+    let dir = tempdir().unwrap();
+    let source = create(&dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    source.propose(edit(1)).await.unwrap();
+    let mut image = snapshot::build(&source.database).await.unwrap();
+    let mut writer = crate::raft::Backend(source.database.clone());
+    let entries = writer
+        .try_get_log_entries(..=image.meta.last_log_id.unwrap().index)
+        .await
+        .unwrap();
+    let mirror_dir = tempdir().unwrap();
+    let mirror_path = mirror_dir.path().join("store.db");
+    let marker = StoreMarker {
+        node_id: Uuid::new_v4(),
+        ..source.marker()
+    };
+    let mirror = Database::open(mirror_path.clone(), OpenMode::EmptyMember(marker)).unwrap();
+    mirror.run(|handle| {
+        handle.connection.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE allowed_position (id INTEGER PRIMARY KEY);
+             CREATE TABLE pending_position (id INTEGER REFERENCES allowed_position DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_log_commit AFTER INSERT ON raft_log BEGIN
+                 INSERT INTO pending_position VALUES (new.position);
+             END;"
+        ).unwrap();
+        Ok(())
+    }).await.unwrap();
+    let mut backend = crate::raft::Backend(mirror.clone());
+    let (sent, received) = Types::oneshot();
+    assert!(backend
+        .append(entries.clone(), openraft::storage::IOFlushed::signal(sent))
+        .await
+        .is_err());
+    assert!(received.await.unwrap().is_err());
+    mirror
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch("DROP TRIGGER reject_log_commit")
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (sent, received) = Types::oneshot();
+    let to_append = entries.clone();
+    let append = tokio::spawn(async move {
+        backend
+            .append(to_append, openraft::storage::IOFlushed::signal(sent))
+            .await
+            .unwrap();
+        backend
+    });
+    tokio::time::timeout(STARTUP_TIMEOUT, received)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // Observe the log on an independent connection as soon as the flush
+    // callback completes, before invoking apply.
+    let reader = Connection::open(&mirror_path).unwrap();
+    let count: u32 = reader
+        .query_row("SELECT count(*) FROM raft_log", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count as usize, entries.len());
+    assert_eq!(crate::raft::last_applied(&reader).unwrap(), None);
+    drop(reader);
+    let mut backend = append.await.unwrap();
+    backend
+        .apply(stream::iter(
+            entries.into_iter().map(|entry| Ok((entry, None))),
+        ))
+        .await
+        .unwrap();
+    let mut rebuilt = snapshot::build(&mirror).await.unwrap();
+    assert_same_snapshot(&mut image.snapshot, &mut rebuilt.snapshot);
+    mirror.close().await.unwrap();
+    source.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn kill_on_both_sides_of_snapshot_install_commit() {
+    let dir = tempdir().unwrap();
+    let source = create(&dir.path().join("store.db")).await;
+    bootstrap(&source).await;
+    let mut old = snapshot::build(&source.database).await.unwrap();
+    source.propose(edit(1)).await.unwrap();
+    let mut incoming = snapshot::build(&source.database).await.unwrap();
+
+    for (point, expected) in [
+        ("snapshot_install_before", 0),
+        ("snapshot_install_after", 1),
+    ] {
+        let target = tempdir().unwrap();
+        let path = target.path().join("store.db");
+        let marker = StoreMarker {
+            node_id: Uuid::new_v4(),
+            ..source.marker()
+        };
+        let receiver = SqliteStore::create_empty_member(&path, marker)
+            .await
+            .unwrap();
+        snapshot::install(
+            &receiver.database,
+            old.meta.clone(),
+            copy_snapshot(&mut old.snapshot),
+        )
+        .await
+        .unwrap();
+        receiver.shutdown().await.unwrap();
+        fs::write(
+            target.path().join("input.meta"),
+            serde_json::to_vec(&incoming.meta).unwrap(),
+        )
+        .unwrap();
+        std::io::copy(
+            &mut copy_snapshot(&mut incoming.snapshot),
+            &mut fs::File::create(target.path().join("input.snapshot")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kill_child(&path, point), 0);
+        let reopened = SqliteStore::open(&path, marker).await.unwrap();
+        reopened
+            .database
+            .run(move |handle| {
+                assert_durable_prefix(&handle.connection, expected);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let selected = snapshot::current(&reopened.database)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected.meta,
+            if expected == 0 {
+                old.meta.clone()
+            } else {
+                incoming.meta.clone()
+            }
+        );
+        reopened.shutdown().await.unwrap();
+    }
+    source.shutdown().await.unwrap();
 }

@@ -1,4 +1,6 @@
-use crate::{records::Rows, OpenError, OpenIdentity, OpenOptions, StoreMarker};
+use crate::{
+    records::Rows, snapshot, OpenError, OpenIdentity, OpenOptions, SnapshotLimits, StoreMarker,
+};
 use canaveral_domain::{Reader, Record, RecordKey, Resource, StorageResult, StoreError, Subject};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
@@ -12,12 +14,12 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 4;
 const RAFT_FORMAT: u32 = 1;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
-    Bootstrap(StoreMarker),
+    Bootstrap(OpenOptions),
     EmptyMember(StoreMarker),
     Existing(OpenIdentity),
 }
@@ -34,6 +36,10 @@ struct Connections {
     reader: Mutex<Option<Connection>>,
     snapshot_reader: Mutex<Option<Connection>>,
     writer: Mutex<Option<Handle>>,
+    snapshot_limits: Mutex<SnapshotLimits>,
+    snapshot_build: snapshot::BuildQueue,
+    #[cfg(test)]
+    size_probe_failures: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct Handle {
@@ -127,7 +133,17 @@ impl Database {
         }
         let lock = StoreLock(Some(lock));
 
-        if let OpenMode::Bootstrap(identity) | OpenMode::EmptyMember(identity) = mode {
+        let existing = path.try_exists().map_err(|_| unavailable())?;
+        let fresh = match mode {
+            OpenMode::Bootstrap(options) if !existing => Some(StoreMarker {
+                installation_id: options.installation_id.unwrap_or_else(Uuid::new_v4),
+                node_id: options.node_id.unwrap_or_else(Uuid::new_v4),
+                epoch: 1,
+            }),
+            OpenMode::EmptyMember(identity) => Some(identity),
+            _ => None,
+        };
+        if let Some(identity) = fresh {
             if identity.epoch == 0 || i64::try_from(identity.epoch).is_err() {
                 return Err(OpenError::InvalidSchema);
             }
@@ -167,7 +183,11 @@ impl Database {
             .len()
             == 0
         {
-            return Err(OpenError::EmptyDatabase);
+            return Err(if matches!(mode, OpenMode::Bootstrap(_)) {
+                OpenError::DatabaseExists
+            } else {
+                OpenError::EmptyDatabase
+            });
         }
         let mut connection =
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -178,19 +198,41 @@ impl Database {
                  PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;",
             )
             .map_err(open_sql)?;
-        let (version, identity) = match mode {
-            OpenMode::Existing(expected) => inspect_existing(&connection, expected)?,
-            OpenMode::Bootstrap(identity) | OpenMode::EmptyMember(identity) => (0, identity),
+        let (version, identity) = if let Some(identity) = fresh {
+            (0, identity)
+        } else {
+            match mode {
+                OpenMode::Existing(expected) => {
+                    let found = inspect_existing(&connection, expected)?;
+                    if bootstrap_pending(&connection, found.0)? {
+                        return Err(OpenError::BootstrapPending);
+                    }
+                    found
+                }
+                OpenMode::Bootstrap(options) => {
+                    let version = pragma(&connection, "user_version")?;
+                    if !bootstrap_pending(&connection, version)? {
+                        return Err(OpenError::DatabaseExists);
+                    }
+                    inspect_existing(&connection, OpenIdentity::InitialEpoch(options))?
+                }
+                OpenMode::EmptyMember(_) => unreachable!("checked as fresh"),
+            }
         };
 
-        let mode: String = connection
+        let journal_mode: String = connection
             .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
             .map_err(open_sql)?;
-        if mode != "wal" {
+        if journal_mode != "wal" {
             return Err(OpenError::InvalidSchema);
         }
         if version < SCHEMA_VERSION {
-            migrate(&mut connection, version, identity)?;
+            migrate(
+                &mut connection,
+                version,
+                identity,
+                matches!(mode, OpenMode::Bootstrap(_)),
+            )?;
         }
         let reader = || {
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -212,12 +254,36 @@ impl Database {
                 reader: Mutex::new(Some(reader)),
                 snapshot_reader: Mutex::new(Some(snapshot_reader)),
                 writer: Mutex::new(Some(handle)),
+                snapshot_limits: Mutex::default(),
+                snapshot_build: snapshot::BuildQueue::default(),
+                #[cfg(test)]
+                size_probe_failures: Default::default(),
             }),
         })
     }
 
     pub(crate) fn marker(&self) -> StoreMarker {
         self.identity
+    }
+
+    pub(crate) fn snapshot_limits(&self) -> SnapshotLimits {
+        *self
+            .connections
+            .snapshot_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_snapshot_limits(&self, limits: SnapshotLimits) {
+        *self
+            .connections
+            .snapshot_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = limits;
+    }
+
+    pub(crate) fn snapshot_build(&self) -> &snapshot::BuildQueue {
+        &self.connections.snapshot_build
     }
 
     pub(crate) async fn run<T: Send + 'static>(
@@ -320,7 +386,30 @@ impl Database {
         .map_err(|_| io::Error::other("snapshot reader stopped"))?
     }
 
-    pub(crate) async fn health(&self) -> StorageResult<(Option<u64>, u32, u64)> {
+    pub(crate) async fn unsnapshotted_log_bytes(&self) -> StorageResult<u64> {
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut reader = connections.reader.lock().map_err(|_| StoreError::Unavailable)?;
+            let reader = reader.as_mut().ok_or(StoreError::Unavailable)?;
+            let tx = reader.transaction().map_err(sql_error)?;
+            let Some(applied) = crate::raft::last_applied(&tx)? else { return Ok(0); };
+            let snapshot: Option<snapshot::Meta> = raft_state(&tx, snapshot::SNAPSHOT_META)?;
+            let covered = snapshot.and_then(|m| m.last_log_id).map_or(-1, |id| id.index as i64);
+            let bytes: i64 = tx.query_row(
+                "SELECT coalesce(sum(length(entry)), 0) FROM raft_log WHERE position > ?1 AND position <= ?2",
+                params![covered, sql_index(applied.index)?],
+                |row| row.get(0),
+            ).map_err(sql_error)?;
+            u64::try_from(bytes).map_err(|_| StoreError::Corrupt)
+        }).await.map_err(|_| StoreError::Unavailable)?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn size_probe_failures(&self) -> &std::sync::atomic::AtomicUsize {
+        &self.connections.size_probe_failures
+    }
+
+    pub(crate) async fn health(&self) -> StorageResult<(Option<u64>, u32, u64, Option<u64>)> {
         self.run(|handle| {
             let connection = &handle.connection;
             let position = crate::raft::last_applied(connection)?;
@@ -338,7 +427,13 @@ impl Database {
                     Err(_) => return Err(StoreError::Unavailable),
                 }
             }
-            Ok((position.map(|pos| pos.index), schema_version, size_bytes))
+            let snapshot_size = raft_state(connection, snapshot::SNAPSHOT_SIZE)?;
+            Ok((
+                position.map(|pos| pos.index),
+                schema_version,
+                size_bytes,
+                snapshot_size,
+            ))
         })
         .await
     }
@@ -427,12 +522,7 @@ fn inspect_existing(
         }
         return Err(OpenError::ForeignDatabase);
     }
-    if version > SCHEMA_VERSION {
-        return Err(OpenError::NewerSchema {
-            found: version,
-            supported: SCHEMA_VERSION,
-        });
-    }
+    require_supported_schema(version, SCHEMA_VERSION)?;
     quick_check(db)?;
     let raft_format: u32 = match version {
         0 => return Err(OpenError::InvalidSchema),
@@ -471,6 +561,13 @@ fn inspect_existing(
     }
     check_local_state(db, identity)?;
     Ok((version, identity))
+}
+
+pub(crate) fn require_supported_schema(found: u32, supported: u32) -> Result<(), OpenError> {
+    if found > supported {
+        return Err(OpenError::NewerSchema { found, supported });
+    }
+    Ok(())
 }
 
 fn check_local_state(db: &Connection, identity: StoreMarker) -> Result<(), OpenError> {
@@ -539,7 +636,24 @@ fn check_identity(identity: StoreMarker, options: OpenOptions) -> Result<(), Ope
     Ok(())
 }
 
-fn migrate(db: &mut Connection, version: u32, identity: StoreMarker) -> Result<(), OpenError> {
+fn bootstrap_pending(db: &Connection, version: u32) -> Result<bool, OpenError> {
+    if version < 4 {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT bootstrap_pending FROM identity WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(open_sql)
+}
+
+fn migrate(
+    db: &mut Connection,
+    version: u32,
+    identity: StoreMarker,
+    bootstrap: bool,
+) -> Result<(), OpenError> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Exclusive)
         .map_err(open_sql)?;
@@ -575,6 +689,24 @@ fn migrate(db: &mut Connection, version: u32, identity: StoreMarker) -> Result<(
                     [sql_index(identity.epoch).map_err(OpenError::Storage)?],
                 )
                 .map_err(open_sql)?;
+            }
+            4 => {
+                tx.execute_batch("ALTER TABLE identity ADD COLUMN bootstrap_pending INTEGER NOT NULL DEFAULT 0 CHECK (bootstrap_pending IN (0,1));").map_err(open_sql)?;
+                if bootstrap {
+                    tx.execute("UPDATE identity SET bootstrap_pending = 1", [])
+                        .map_err(open_sql)?;
+                }
+                let old_size: i64 = tx
+                    .query_row(
+                        "SELECT coalesce(sum(length(data)), 0) FROM snapshot_chunks",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(open_sql)?;
+                if old_size > 0 {
+                    save_raft_state(&tx, snapshot::SNAPSHOT_SIZE, &(old_size as u64))
+                        .map_err(OpenError::Storage)?;
+                }
             }
             _ => return Err(OpenError::InvalidSchema),
         }

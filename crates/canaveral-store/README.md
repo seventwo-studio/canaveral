@@ -12,8 +12,11 @@ Persist the `StoreMarker` returned by `marker()` atomically and durably before s
 It contains installation ID, node ID and epoch. Phase 0 markers without
 an epoch decode as epoch 1. Phase 0 callers can still pass `OpenOptions`
 to `open`, which expects epoch 1. An existing database with a missing marker
-can recover its marker after a successful open. An interrupted create with
-no Raft membership stays empty on reopen and needs explicit operator recovery.
+can recover its marker after a successful open. `open` returns
+`BootstrapPending` if first-voter creation stopped after the identity commit
+and before membership applied. Retry `create` with the original options to
+resume the bootstrap and reuse the stored IDs. An empty database file left
+before the identity commit still requires explicit recovery.
 
 The store holds an OS lock on the empty `-lock` sidecar until its SQLite
 connections close. Keep the database and sidecars on a local filesystem.
@@ -23,16 +26,19 @@ Drain callers before invoking `shutdown()`. The file is created with mode
 ## Disk format
 
 The SQLite application ID identifies Canaveral. Corrupt databases, newer
-schemas and unknown Raft formats are refused. Schema 3 upgrades a Phase 0
-schema 2 store in place, keeping epoch 1 and adding snapshot storage. The
-log and vote use Openraft's serialization under the exact version pin.
+schemas and unknown Raft formats are refused. If upgrading a Phase 0 schema 2
+store, **back up first**. The migration is one-way. Schema 3 keeps epoch 1 and
+adds snapshot storage. Schema 4 adds the bootstrap flag and snapshot size.
+A schema 2 binary refuses the upgraded database with `store schema 4 is
+newer than supported schema 2`. The log and vote use Openraft's serialization
+under the exact version pin.
 Changing the pin requires a checked migration and a bump to `raft_format`.
 
 | Table | Contents |
 | --- | --- |
-| `identity` | Installation UUID, node UUID, epoch and Raft format |
+| `identity` | Installation UUID, node UUID, epoch, Raft format and bootstrap flag |
 | `raft_log` | Encoded Raft entries by log position |
-| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and purge boundary |
+| `raft_state` | Vote, applied log ID, applied membership, published snapshot metadata and size, and purge boundary |
 | `snapshot_chunks` | Published logical snapshot file, split into bounded chunks |
 | `records` | Typed domain rows, including receipts, tombstones, maintenance watermark and pruning state |
 | `changes`, `change_bounds` | Retained change records, floor and latest cursor |
@@ -44,29 +50,50 @@ Older WAL frames may retain prior page images until checkpoint and reuse.
 
 ## Snapshots and compaction
 
-Format 1 starts with the ASCII magic `CNVSNP01`. A four-byte big-endian
-length precedes each JSON frame. The first frame holds the installation ID,
-epoch, last applied log ID, committed membership with its log ID, retained
-change floor and latest cursor. Record frames follow in encoded-key order,
-then change frames in cursor order. A footer contains the total file size
-and CRC-64/ECMA-182 over everything preceding the footer as two eight-byte
-big-endian integers. Size is limited to 512 MiB and each frame to 32 MiB.
-Files are staged privately and copied in chunks of at most 64 KiB.
+New snapshots start with `CNVSNP02`. Each JSON frame has an eight-byte
+big-endian length. The header holds the installation ID, epoch, last applied
+log ID, committed membership with its log ID, retained change floor, latest
+cursor and number of record frames. Records follow in encoded-key order and
+changes in cursor order. The footer holds the total file length and the
+CRC-64/ECMA-182 of the preceding bytes as eight-byte big-endian integers.
+Readers also accept `CNVSNP01`, which uses four-byte frame lengths and has
+no record count. Files are staged privately and copied in chunks of at most
+64 KiB.
+
+Local builds stream to disk without the receiver's size limits. Receivers
+default to 512 MiB per file and 32 MiB per frame. `health()` reports the
+latest published size, configured total install limit and whether the
+published size has reached 80% of that limit. Before growing past either
+ceiling, raise it with `set_snapshot_limits` on every receiving store and
+provision the disk and memory needed to receive and decode the image.
+Apply the limits again on each startup because the setting is in memory.
 
 A dedicated SQLite read transaction fixes the snapshot view while writes
 continue. Publication stores the file and Raft metadata in the same writer
-transaction. Install verifies the envelope and membership first, and
-transactionally replaces domain state, its applied position, and the published
-snapshot. The receiver's node ID, epoch, vote and local files stay intact.
+transaction. Install validates the header, checksum and whole body before
+opening its write transaction. It then replaces domain state, its applied
+position and the published snapshot atomically. The receiver's node ID,
+epoch, vote and local files stay intact.
 Restoring across epochs is a separate recovery operation.
 
+The stored snapshot can roughly double the database size because it copies
+the domain state. Each `get_current_snapshot` call reconstructs a private
+file from SQLite chunks and rechecks its checksum. Reusing an open file
+descriptor would share its seek position across transfers. Serving without
+the copy would need a way to give each transfer an independent reader and
+keep the corresponding published image alive.
+
 The log backend checks the durable snapshot covers the requested purge
-position. Its transaction records that publication together with the purge
-boundary and deletes the covered prefix. Openraft selects the prefix and
+position. Its transaction records the purge boundary and deletes the covered
+prefix. Openraft selects the prefix and
 can keep covered entries for catch-up. `StartupOptions` configures the
 triggers and retention. Defaults are 16,384 applied entries or 64 MiB of
 applied log since the last snapshot, retaining up to 1,024 covered entries.
 As usual, SQLite can reuse freed pages without shrinking the database file.
+The byte monitor uses a read connection and retries after a failed probe.
+Optional snapshot builds run outside Openraft's worker so I/O failures can
+back off and retry. Openraft's forced startup builder still reports I/O
+errors to Raft.
 
 The writer uses WAL with `synchronous=FULL`, `fullfsync=ON`, and
 `checkpoint_fullfsync=ON`. Apply batches commit before client replies.
@@ -87,10 +114,15 @@ projected to the serializable `StreamAppendResult<Types>`. Stream snapshot
 bytes separately from `VoteOf<Types>` and `SnapshotMetaOf<Types>` into a
 private file. The storage and `NetSnapshot` data type is `std::fs::File`.
 Pass a receive file with no live writers. Validate the completed file with
-`snapshot::validate` before calling `install_full_snapshot`, compare the
-outer metadata with the validated metadata, and enforce Openraft's
-vote and log-position preconditions. Openraft can change a vote or truncate
-logs before it dispatches the state-machine install.
+`snapshot::validate(file, marker, limits)` before calling
+`install_full_snapshot`. Use the receiver's configured limits and screen the
+total byte count during the transfer. Compare outer metadata with the
+validated header and enforce Openraft's vote and log-position preconditions.
+Openraft can change a vote or truncate logs before it dispatches install.
+Keep append durable before its flush callback so the applied watermark
+cannot get ahead of durable log or snapshot coverage. Openraft's startup
+log-hole recovery can otherwise ask to purge beyond the snapshot, which
+this store refuses.
 
 Guard incoming pre-vote, vote and every append, including heartbeats, before
 dispatch. Guard local election and local quorum acknowledgement as well.

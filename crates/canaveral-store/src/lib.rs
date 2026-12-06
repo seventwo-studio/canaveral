@@ -126,6 +126,24 @@ pub struct StoreHealth {
     pub raft_running: bool,
     /// Length of the database and any WAL and shared-memory sidecars.
     pub size_bytes: u64,
+    pub snapshot_size_bytes: Option<u64>,
+    pub snapshot_install_limit_bytes: u64,
+    pub snapshot_approaching_limit: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SnapshotLimits {
+    pub total_bytes: u64,
+    pub frame_bytes: u64,
+}
+
+impl Default for SnapshotLimits {
+    fn default() -> Self {
+        Self {
+            total_bytes: snapshot::MAX_BYTES,
+            frame_bytes: snapshot::MAX_FRAME,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +153,7 @@ pub enum OpenError {
     NonEmptyDirectory,
     MissingDatabase,
     EmptyDatabase,
+    BootstrapPending,
     ForeignDatabase,
     CorruptDatabase,
     ForeignNode { expected: Uuid, found: Uuid },
@@ -155,6 +174,7 @@ impl fmt::Display for OpenError {
             Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
             Self::MissingDatabase => f.write_str("existing store database is missing"),
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
+            Self::BootstrapPending => f.write_str("store bootstrap is pending; resume with create"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
             Self::CorruptDatabase => f.write_str("Canaveral store database is corrupt"),
             Self::ForeignNode { expected, found } => {
@@ -210,12 +230,7 @@ impl SqliteStore {
             identity: options,
             compaction,
         } = options.into();
-        let identity = StoreMarker {
-            installation_id: options.installation_id.unwrap_or_else(Uuid::new_v4),
-            node_id: options.node_id.unwrap_or_else(Uuid::new_v4),
-            epoch: initial_epoch(),
-        };
-        Self::start(path.as_ref(), OpenMode::Bootstrap(identity), compaction).await
+        Self::start(path.as_ref(), OpenMode::Bootstrap(options), compaction).await
     }
 
     /// Open an existing database. Missing and empty files are refused.
@@ -282,14 +297,22 @@ impl SqliteStore {
             let _ = store.shutdown().await;
             return Err(OpenError::RaftStartup);
         }
-        store.compaction = compaction
-            .bytes
-            .map(|bytes| raft::SizeMonitor::start(&store.raft, &store.database, bytes));
+        store.compaction = Some(raft::SizeMonitor::start(
+            &store.raft,
+            &store.database,
+            compaction.bytes,
+        ));
         Ok(store)
     }
 
     async fn ready(&self, mode: OpenMode) -> Result<(), OpenError> {
-        if matches!(mode, OpenMode::Bootstrap(_)) {
+        if matches!(mode, OpenMode::Bootstrap(_))
+            && !self
+                .raft
+                .is_initialized()
+                .await
+                .map_err(|_| OpenError::RaftStartup)?
+        {
             raft::initialize(&self.raft, self.marker.node_id)
                 .await
                 .map_err(|_| OpenError::RaftStartup)?;
@@ -322,20 +345,33 @@ impl SqliteStore {
         self.marker
     }
 
+    /// Change this node's receive limits. Local snapshot builds are unbounded.
+    pub fn set_snapshot_limits(&self, limits: SnapshotLimits) {
+        self.database.set_snapshot_limits(limits);
+    }
+
     /// Reports local persistence state. This is diagnostic and takes no Raft barrier.
     pub async fn health(&self) -> StorageResult<StoreHealth> {
-        let (last_applied, schema_version, size_bytes) = self.database.health().await?;
+        let (last_applied, schema_version, size_bytes, snapshot_size_bytes) =
+            self.database.health().await?;
+        let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
         Ok(StoreHealth {
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),
             size_bytes,
+            snapshot_size_bytes,
+            snapshot_install_limit_bytes,
+            snapshot_approaching_limit: snapshot_size_bytes.is_some_and(|size| {
+                size >= snapshot_install_limit_bytes - snapshot_install_limit_bytes / 5
+            }),
         })
     }
 
     /// Stop Raft, then close SQLite and release ownership of the file.
     pub async fn shutdown(mut self) -> StorageResult<()> {
         drop(self.compaction.take());
+        self.database.snapshot_build().stop();
         let result = self.raft.try_shutdown().await;
         self.database.close().await?;
         result.map_err(|_| StoreError::Unavailable)

@@ -1,5 +1,5 @@
 use crate::{
-    database::{decode, encode, raft_state, save_raft_state, sql_error, sql_index, Database},
+    database::{encode, raft_state, save_raft_state, sql_error, sql_index, Database},
     raft::{io_error, last_applied, Types, APPLIED, MEMBERSHIP},
     records::Rows,
     StoreMarker,
@@ -13,17 +13,96 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP01";
+const MAGIC: &[u8; 8] = b"CNVSNP02";
+const LEGACY_MAGIC: &[u8; 8] = b"CNVSNP01";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
-const MAX_FRAME: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) const SNAPSHOT_META: &str = "snapshot_meta";
+pub(crate) const SNAPSHOT_SIZE: &str = "snapshot_size";
 pub(crate) type Meta = SnapshotMetaOf<Types>;
 pub(crate) type Snapshot = SnapshotOf<Types, File>;
+
+/// Openraft 0.10.2 treats a builder error as fatal. Prepare optional builds
+/// outside its worker, then hand it only a completed or required snapshot.
+#[derive(Default)]
+pub(crate) struct BuildQueue(Mutex<Pending>);
+
+#[derive(Default)]
+enum Pending {
+    #[default]
+    Idle,
+    Building(tokio::task::JoinHandle<io::Result<Snapshot>>),
+    Retry(Instant),
+    Stopped,
+}
+
+impl BuildQueue {
+    #[cfg(test)]
+    pub(crate) fn in_backoff(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), Pending::Retry(_))
+    }
+
+    pub(crate) async fn take_or_start(&self, db: &Database) -> Option<Snapshot> {
+        let finished = {
+            let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match &*pending {
+                Pending::Stopped => return None,
+                Pending::Building(task) if !task.is_finished() => return None,
+                Pending::Retry(at) if *at > Instant::now() => return None,
+                Pending::Building(_) => {
+                    let Pending::Building(task) = std::mem::take(&mut *pending) else {
+                        unreachable!()
+                    };
+                    task
+                }
+                _ => {
+                    let db = db.clone();
+                    *pending = Pending::Building(tokio::spawn(async move { build(&db).await }));
+                    return None;
+                }
+            }
+        };
+        match finished.await {
+            Ok(Ok(snapshot)) => Some(snapshot),
+            error => {
+                let kind = error.ok().and_then(Result::err).map(|error| error.kind());
+                eprintln!("optional Raft snapshot build failed ({kind:?}); retrying after backoff");
+                let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if matches!(*pending, Pending::Idle) {
+                    *pending = Pending::Retry(Instant::now() + Duration::from_secs(5));
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn ready_for_trigger(&self) -> bool {
+        match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            Pending::Building(task) => task.is_finished(),
+            Pending::Retry(at) => Instant::now() >= *at,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Pending::Building(task) = std::mem::replace(&mut *pending, Pending::Stopped) {
+            task.abort();
+        }
+    }
+}
+
+pub(crate) enum Builder {
+    Ready(Option<Snapshot>),
+    Required(Database),
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +112,8 @@ pub(crate) struct Header {
     pub(crate) meta: Meta,
     floor: u64,
     latest: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    records: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,33 +131,42 @@ fn sql(error: rusqlite::Error) -> io::Error {
     io_error(sql_error(error))
 }
 
-fn write_frame(out: &mut impl Write, budget: &mut u64, value: &impl Serialize) -> io::Result<()> {
-    let bytes = encode(value).map_err(io_error)?;
-    if bytes.len() > MAX_FRAME {
-        return Err(invalid("snapshot frame exceeds limit"));
-    }
-    *budget = budget
-        .checked_sub(bytes.len() as u64 + 4)
-        .ok_or_else(|| invalid("snapshot exceeds size limit"))?;
-    out.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    for chunk in bytes.chunks(CHUNK) {
-        out.write_all(chunk)?;
+fn write_frame(out: &mut impl Write, parts: &[&[u8]]) -> io::Result<()> {
+    let size = parts
+        .iter()
+        .try_fold(0_u64, |size, part| size.checked_add(part.len() as u64))
+        .ok_or_else(|| invalid("snapshot frame length overflow"))?;
+    out.write_all(&size.to_be_bytes())?;
+    for part in parts {
+        for chunk in part.chunks(CHUNK) {
+            out.write_all(chunk)?;
+        }
     }
     Ok(())
 }
 
-fn read_frame<T: DeserializeOwned>(input: &mut io::Take<BufReader<&mut File>>) -> io::Result<T> {
-    let mut size = [0; 4];
-    input.read_exact(&mut size)?;
-    let size = u32::from_be_bytes(size);
-    if size == 0 || size as usize > MAX_FRAME || u64::from(size) > input.limit() {
+fn read_frame<T: DeserializeOwned>(
+    input: &mut io::Take<BufReader<&mut File>>,
+    legacy: bool,
+    limit: u64,
+) -> io::Result<T> {
+    let mut size = [0; 8];
+    input.read_exact(if legacy { &mut size[4..] } else { &mut size })?;
+    let size = u64::from_be_bytes(size);
+    if size == 0 || size > limit || size > input.limit() {
         return Err(invalid("invalid snapshot frame length"));
     }
-    let mut bytes = vec![0; size as usize];
-    for chunk in bytes.chunks_mut(CHUNK) {
-        input.read_exact(chunk)?;
+    let mut frame = input.take(size);
+    let decoder = &mut serde_json::Deserializer::from_reader(&mut frame);
+    let value =
+        T::deserialize(&mut *decoder).map_err(|_| invalid("invalid snapshot frame data"))?;
+    decoder
+        .end()
+        .map_err(|_| invalid("invalid snapshot frame data"))?;
+    if frame.limit() != 0 {
+        return Err(invalid("truncated snapshot frame"));
     }
-    decode(&bytes).map_err(io_error)
+    Ok(value)
 }
 
 // CRC-64/ECMA-182 detects accidental corruption. Peer authentication and
@@ -118,18 +208,40 @@ fn checksum(file: &mut File, size: u64) -> io::Result<u64> {
     Ok(crc)
 }
 
-fn scan_header(input: &mut io::Take<BufReader<&mut File>>) -> io::Result<Header> {
+fn scan_header(
+    input: &mut io::Take<BufReader<&mut File>>,
+    limit: u64,
+) -> io::Result<(Header, bool)> {
     let mut magic = [0; MAGIC.len()];
     input.read_exact(&mut magic)?;
-    if &magic != MAGIC {
+    let legacy = &magic == LEGACY_MAGIC;
+    if !legacy && &magic != MAGIC {
         return Err(invalid("unsupported snapshot format"));
     }
-    read_frame(input)
+    let header: Header = read_frame(input, legacy, limit)?;
+    if !legacy && header.records.is_none() {
+        return Err(invalid("missing snapshot record count"));
+    }
+    Ok((header, legacy))
 }
 
-pub(crate) fn validate(file: &mut File, identity: StoreMarker) -> io::Result<(Header, u64)> {
+pub(crate) fn validate(
+    file: &mut File,
+    identity: StoreMarker,
+    limits: crate::SnapshotLimits,
+) -> io::Result<(Header, u64)> {
+    let (header, body) = envelope(file, identity, limits)?;
+    visit(&header, file, body, limits.frame_bytes, |_| Ok(()))?;
+    Ok((header, body))
+}
+
+fn envelope(
+    file: &mut File,
+    identity: StoreMarker,
+    limits: crate::SnapshotLimits,
+) -> io::Result<(Header, u64)> {
     let size = file.metadata()?.len();
-    if !(MAGIC.len() as u64 + FOOTER..=MAX_BYTES).contains(&size) {
+    if !(MAGIC.len() as u64 + FOOTER..=limits.total_bytes).contains(&size) {
         return Err(invalid("invalid snapshot size"));
     }
     let body = size - FOOTER;
@@ -140,7 +252,7 @@ pub(crate) fn validate(file: &mut File, identity: StoreMarker) -> io::Result<(He
         return Err(invalid("snapshot length or checksum mismatch"));
     }
     file.rewind()?;
-    let header = scan_header(&mut BufReader::new(file).take(body))?;
+    let (header, _) = scan_header(&mut BufReader::new(file).take(body), limits.frame_bytes)?;
     if header.installation != identity.installation_id || header.epoch != identity.epoch {
         return Err(invalid("snapshot belongs to another installation or epoch"));
     }
@@ -206,37 +318,42 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 },
                 floor: u64::try_from(floor).map_err(|_| invalid("invalid change floor"))?,
                 latest: u64::try_from(latest).map_err(|_| invalid("invalid change cursor"))?,
+                records: Some(
+                    tx.query_row("SELECT count(*) FROM records", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(sql)? as u64,
+                ),
             };
             let mut file = tempfile::tempfile_in(directory)?;
             {
                 let mut out = BufWriter::with_capacity(CHUNK, &mut file);
                 out.write_all(MAGIC)?;
-                let mut budget = MAX_BYTES - FOOTER - MAGIC.len() as u64;
-                write_frame(&mut out, &mut budget, &header)?;
+                write_frame(&mut out, &[&encode(&header).map_err(io_error)?])?;
                 let mut statement = tx
                     .prepare("SELECT key, data FROM records ORDER BY key")
                     .map_err(sql)?;
                 let mut rows = statement.query([]).map_err(sql)?;
                 while let Some(row) = rows.next().map_err(sql)? {
+                    let key = row
+                        .get_ref(0)
+                        .map_err(sql)?
+                        .as_blob()
+                        .map_err(|_| invalid("invalid record key"))?;
+                    let value = row
+                        .get_ref(1)
+                        .map_err(sql)?
+                        .as_blob()
+                        .map_err(|_| invalid("invalid record value"))?;
                     write_frame(
                         &mut out,
-                        &mut budget,
-                        &Row::Record {
-                            key: decode(
-                                row.get_ref(0)
-                                    .map_err(sql)?
-                                    .as_blob()
-                                    .map_err(|_| invalid("invalid record key"))?,
-                            )
-                            .map_err(io_error)?,
-                            value: decode(
-                                row.get_ref(1)
-                                    .map_err(sql)?
-                                    .as_blob()
-                                    .map_err(|_| invalid("invalid record value"))?,
-                            )
-                            .map_err(io_error)?,
-                        },
+                        &[
+                            br#"{"type":"record","key":"#,
+                            key,
+                            br#","value":"#,
+                            value,
+                            b"}",
+                        ],
                     )?;
                     #[cfg(test)]
                     if let Some(fault) = &fault {
@@ -248,37 +365,22 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                     .map_err(sql)?;
                 let mut rows = statement.query([]).map_err(sql)?;
                 while let Some(row) = rows.next().map_err(sql)? {
-                    write_frame(
-                        &mut out,
-                        &mut budget,
-                        &Row::Change {
-                            value: decode(
-                                row.get_ref(0)
-                                    .map_err(sql)?
-                                    .as_blob()
-                                    .map_err(|_| invalid("invalid change row"))?,
-                            )
-                            .map_err(io_error)?,
-                        },
-                    )?;
+                    let value = row
+                        .get_ref(0)
+                        .map_err(sql)?
+                        .as_blob()
+                        .map_err(|_| invalid("invalid change row"))?;
+                    write_frame(&mut out, &[br#"{"type":"change","value":"#, value, b"}"])?;
                 }
                 out.flush()?;
             }
-            let body = file.metadata()?.len();
-            let size = body
-                .checked_add(FOOTER)
-                .filter(|size| *size <= MAX_BYTES)
-                .ok_or_else(|| invalid("snapshot exceeds size limit"))?;
-            let crc = checksum(&mut file, body)?;
-            file.write_all(&size.to_be_bytes())?;
-            file.write_all(&crc.to_be_bytes())?;
+            finish(&mut file)?;
             Ok(Snapshot {
                 meta: header.meta,
                 snapshot: file,
             })
         })
         .await?;
-    validate(&mut snapshot.snapshot, identity)?;
     db.run(move |handle| {
         Ok((|| {
             let tx = handle.connection.transaction().map_err(sql)?;
@@ -302,13 +404,23 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
     .map_err(io_error)?
 }
 
+fn finish(file: &mut File) -> io::Result<()> {
+    let body = file.stream_position()?;
+    let size = body
+        .checked_add(FOOTER)
+        .ok_or_else(|| invalid("snapshot file length overflow"))?;
+    let crc = checksum(file, body)?;
+    file.write_all(&size.to_be_bytes())?;
+    file.write_all(&crc.to_be_bytes())
+}
+
 fn publish(tx: &Connection, file: &mut File, meta: &Meta) -> io::Result<()> {
     file.rewind()?;
     tx.execute("DELETE FROM snapshot_chunks", []).map_err(sql)?;
     let mut statement = tx
         .prepare("INSERT INTO snapshot_chunks VALUES (?1, ?2)")
         .map_err(sql)?;
-    let mut input = BufReader::with_capacity(CHUNK, file);
+    let mut input = BufReader::with_capacity(CHUNK, &mut *file);
     let mut bytes = [0; CHUNK];
     let mut position = 0;
     loop {
@@ -321,7 +433,8 @@ fn publish(tx: &Connection, file: &mut File, meta: &Meta) -> io::Result<()> {
             .map_err(sql)?;
         position += 1;
     }
-    save_raft_state(tx, SNAPSHOT_META, meta).map_err(io_error)
+    save_raft_state(tx, SNAPSHOT_META, meta).map_err(io_error)?;
+    save_raft_state(tx, SNAPSHOT_SIZE, &file.metadata()?.len()).map_err(io_error)
 }
 
 pub(crate) async fn current(db: &Database) -> io::Result<Option<Snapshot>> {
@@ -344,12 +457,23 @@ pub(crate) async fn current(db: &Database) -> io::Result<Option<Snapshot>> {
                 .as_blob()
                 .map_err(|_| invalid("invalid snapshot chunk"))?;
             size += data.len() as u64;
-            if data.len() > CHUNK || size > MAX_BYTES {
+            if data.len() > CHUNK {
                 return Err(invalid("invalid stored snapshot size"));
             }
             file.write_all(data)?;
         }
-        let (header, _) = validate(&mut file, identity)?;
+        let expected: Option<u64> = raft_state(&tx, SNAPSHOT_SIZE).map_err(io_error)?;
+        if expected.is_some_and(|expected| size != expected) {
+            return Err(invalid("stored snapshot size mismatch"));
+        }
+        let (header, _) = envelope(
+            &mut file,
+            identity,
+            crate::SnapshotLimits {
+                total_bytes: u64::MAX,
+                frame_bytes: u64::MAX,
+            },
+        )?;
         if header.meta != meta {
             return Err(invalid("stored snapshot metadata mismatch"));
         }
@@ -364,9 +488,10 @@ pub(crate) async fn current(db: &Database) -> io::Result<Option<Snapshot>> {
 
 pub(crate) async fn install(db: &Database, meta: Meta, mut file: File) -> io::Result<()> {
     let identity = db.marker();
+    let limits = db.snapshot_limits();
     // Receive targets must be private and handed over with no live writers.
     let (mut file, header, body) = tokio::task::spawn_blocking(move || {
-        let (header, body) = validate(&mut file, identity)?;
+        let (header, body) = validate(&mut file, identity, limits)?;
         if header.meta != meta {
             return Err(invalid("snapshot metadata mismatch"));
         }
@@ -403,6 +528,7 @@ pub(crate) async fn install(db: &Database, meta: Meta, mut file: File) -> io::Re
                 &header,
                 &mut file,
                 body,
+                limits.frame_bytes,
                 #[cfg(test)]
                 handle.fault.as_ref(),
             )?;
@@ -421,7 +547,12 @@ pub(crate) async fn install(db: &Database, meta: Meta, mut file: File) -> io::Re
             if let Some(fault) = &handle.fault {
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
             }
-            tx.commit().map_err(sql)
+            tx.commit().map_err(sql)?;
+            #[cfg(test)]
+            if let Some(fault) = &handle.fault {
+                fault.snapshot(crate::tests::Point::SnapshotInstalled)?;
+            }
+            Ok(())
         })())
     })
     .await
@@ -433,46 +564,26 @@ fn restore(
     header: &Header,
     file: &mut File,
     body: u64,
+    frame_limit: u64,
     #[cfg(test)] fault: Option<&crate::tests::Fault>,
 ) -> io::Result<()> {
-    file.rewind()?;
-    let mut input = BufReader::with_capacity(CHUNK, file).take(body);
-    scan_header(&mut input)?;
     let mut records = Rows::new(
         tx,
         #[cfg(test)]
         None,
     );
-    let mut previous_key = Vec::new();
-    let mut cursor = header.floor;
-    let mut changes = false;
     let mut insert_change = tx
         .prepare("INSERT INTO changes VALUES (?1, ?2)")
         .map_err(sql)?;
-    while input.limit() != 0 {
-        match read_frame::<Row>(&mut input)? {
+    visit(header, file, body, frame_limit, |row| {
+        match row {
             Row::Record { key, value } => {
-                let encoded = encode(&key).map_err(io_error)?;
-                if changes || encoded <= previous_key || value == Record::Pruned {
-                    return Err(invalid("invalid record ordering or type in snapshot"));
-                }
-                if key == RecordKey::Subject(Subject::Installation)
-                    && !matches!(&value, Record::Resource(Resource::Installation(installation)) if installation.id == header.installation)
-                {
-                    return Err(invalid("snapshot installation row does not match header"));
-                }
-                previous_key = encoded;
                 records.put(key, value).map_err(io_error)?;
             }
             Row::Change { value } => {
-                changes = true;
-                cursor += 1;
-                if value.cursor.0 != cursor || cursor > header.latest {
-                    return Err(invalid("invalid change ordering in snapshot"));
-                }
                 insert_change
                     .execute(params![
-                        sql_index(cursor).map_err(io_error)?,
+                        sql_index(value.cursor.0).map_err(io_error)?,
                         encode(&value).map_err(io_error)?
                     ])
                     .map_err(sql)?;
@@ -482,6 +593,52 @@ fn restore(
         if let Some(fault) = fault {
             fault.snapshot(crate::tests::Point::SnapshotInstall)?;
         }
+        Ok(())
+    })
+}
+
+fn visit(
+    header: &Header,
+    file: &mut File,
+    body: u64,
+    frame_limit: u64,
+    mut accept: impl FnMut(Row) -> io::Result<()>,
+) -> io::Result<()> {
+    file.rewind()?;
+    let mut input = BufReader::with_capacity(CHUNK, file).take(body);
+    let (_, legacy) = scan_header(&mut input, frame_limit)?;
+    let mut previous_key = Vec::new();
+    let mut cursor = header.floor;
+    let mut changes = false;
+    let mut records = 0;
+    while input.limit() != 0 {
+        let row: Row = read_frame(&mut input, legacy, frame_limit)?;
+        match &row {
+            Row::Record { key, value } => {
+                let encoded = encode(key).map_err(io_error)?;
+                if changes || encoded <= previous_key || *value == Record::Pruned {
+                    return Err(invalid("invalid record ordering or type in snapshot"));
+                }
+                if *key == RecordKey::Subject(Subject::Installation)
+                    && !matches!(value, Record::Resource(Resource::Installation(installation)) if installation.id == header.installation)
+                {
+                    return Err(invalid("snapshot installation row does not match header"));
+                }
+                previous_key = encoded;
+                records += 1;
+            }
+            Row::Change { value } => {
+                changes = true;
+                cursor += 1;
+                if value.cursor.0 != cursor || cursor > header.latest {
+                    return Err(invalid("invalid change ordering in snapshot"));
+                }
+            }
+        }
+        accept(row)?;
+    }
+    if header.records.is_some_and(|expected| records != expected) {
+        return Err(invalid("snapshot record count does not match header"));
     }
     if cursor != header.latest {
         return Err(invalid(
@@ -506,10 +663,203 @@ fn format_version_is_checked_independently_of_checksum() {
         .write_all(&(body.len() as u64 + FOOTER).to_be_bytes())
         .unwrap();
     image.write_all(&crc.to_be_bytes()).unwrap();
-    let error = validate(&mut image, identity).err().unwrap();
+    let error = validate(&mut image, identity, crate::SnapshotLimits::default())
+        .err()
+        .unwrap();
     assert_eq!(error.to_string(), "unsupported snapshot format");
 
     image.rewind().unwrap();
     image.write_all(b"123456789").unwrap();
     assert_eq!(checksum(&mut image, 9).unwrap(), 0x6C40_DF5F_0B49_7347);
+}
+
+#[tokio::test]
+async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
+    use crate::{
+        tests::{bootstrap, create},
+        SnapshotLimits,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    let before = store.health().await.unwrap().last_applied;
+    let mut image = build(&store.database).await.unwrap();
+    let limits = SnapshotLimits::default();
+    let (mut header, size) = envelope(&mut image.snapshot, store.marker(), limits).unwrap();
+    let mut records = Vec::new();
+    let mut changes = Vec::new();
+    visit(
+        &header,
+        &mut image.snapshot,
+        size,
+        limits.frame_bytes,
+        |row| {
+            match row {
+                Row::Record { .. } => records.push(encode(&row).unwrap()),
+                Row::Change { .. } => changes.push(encode(&row).unwrap()),
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    store
+        .database
+        .run(|handle| {
+            handle
+                .connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER refuse_snapshot_write BEFORE DELETE ON records
+             BEGIN SELECT RAISE(ABORT, 'snapshot tried to write before validation'); END;",
+                )
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    for (record_rows, change_rows, expected) in [
+        (
+            &[b"broken JSON".to_vec()][..],
+            &changes[..],
+            "invalid snapshot frame data",
+        ),
+        (
+            &[records[0].clone(), records[0].clone()][..],
+            &changes[..],
+            "invalid record ordering or type in snapshot",
+        ),
+        (
+            &records[..1],
+            &changes[..],
+            "snapshot record count does not match header",
+        ),
+        (
+            &records[..],
+            &changes[1..],
+            "invalid change ordering in snapshot",
+        ),
+        (
+            &records[..],
+            &changes[..changes.len() - 1],
+            "snapshot changes do not cover the retained cursor window",
+        ),
+    ] {
+        let mut malformed = tempfile::tempfile().unwrap();
+        malformed.write_all(MAGIC).unwrap();
+        write_frame(&mut malformed, &[&encode(&header).unwrap()]).unwrap();
+        for row in record_rows.iter().chain(change_rows) {
+            write_frame(&mut malformed, &[row]).unwrap();
+        }
+        finish(&mut malformed).unwrap();
+        envelope(&mut malformed, store.marker(), limits).unwrap();
+        assert_eq!(
+            validate(&mut malformed, store.marker(), limits)
+                .err()
+                .unwrap()
+                .to_string(),
+            expected
+        );
+        assert_eq!(
+            install(&store.database, image.meta.clone(), malformed)
+                .await
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+        assert_eq!(store.health().await.unwrap().last_applied, before);
+    }
+
+    let mut legacy = tempfile::tempfile().unwrap();
+    legacy.write_all(LEGACY_MAGIC).unwrap();
+    header.records = None;
+    for frame in [&encode(&header).unwrap()]
+        .into_iter()
+        .chain(records.iter())
+        .chain(&changes)
+    {
+        legacy
+            .write_all(&(frame.len() as u32).to_be_bytes())
+            .unwrap();
+        legacy.write_all(frame).unwrap();
+    }
+    finish(&mut legacy).unwrap();
+    validate(&mut legacy, store.marker(), limits).unwrap();
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "uses several GiB of scratch disk to exercise the former hard caps"]
+async fn builds_above_the_old_snapshot_and_frame_caps() {
+    use crate::{
+        tests::{bootstrap, create},
+        SnapshotLimits,
+    };
+    use canaveral_domain::{Collection, Object, Organisation, OrganisationState};
+    let dir = tempfile::tempdir().unwrap();
+    let store = create(&dir.path().join("store.db")).await;
+    bootstrap(&store).await;
+    store
+        .database
+        .run(|handle| {
+            // Write valid typed rows directly because the public API limits name sizes.
+            let tx = handle.connection.transaction().unwrap();
+            let mut rows = Rows::new(&tx, None);
+            let mut organisation = Organisation {
+                id: Uuid::nil(),
+                name: "L".repeat(MAX_FRAME as usize + 1024 * 1024),
+                state: OrganisationState::Active,
+                created_at: 10,
+                version: 1,
+                member_count: 0,
+                project_count: 0,
+            };
+            for id in 1..=16 {
+                organisation.id = Uuid::from_u128(id);
+                rows.put(
+                    RecordKey::Subject(Subject::Object(Object {
+                        collection: Collection::Organisations,
+                        id: organisation.id,
+                    })),
+                    Record::Resource(Resource::Organisation(organisation.clone())),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut image = build(&store.database).await.unwrap();
+    let size = image.snapshot.metadata().unwrap().len();
+    assert!(size > MAX_BYTES);
+    let health = store.health().await.unwrap();
+    assert_eq!(health.snapshot_size_bytes, Some(size));
+    assert_eq!(health.snapshot_install_limit_bytes, MAX_BYTES);
+    assert!(health.snapshot_approaching_limit);
+    assert_eq!(
+        validate(
+            &mut image.snapshot,
+            store.marker(),
+            SnapshotLimits::default()
+        )
+        .err()
+        .unwrap()
+        .to_string(),
+        "invalid snapshot size"
+    );
+    let limits = SnapshotLimits {
+        total_bytes: 2 * size,
+        frame_bytes: MAX_FRAME,
+    };
+    store.set_snapshot_limits(limits);
+    assert!(!store.health().await.unwrap().snapshot_approaching_limit);
+    assert_eq!(
+        install(&store.database, image.meta, image.snapshot)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid snapshot frame length"
+    );
+    assert!(store.health().await.unwrap().raft_running);
+    store.shutdown().await.unwrap();
 }
