@@ -233,6 +233,6 @@ A project key may manage leases through its grant and cannot serve as the
 credential for an individual environment.
 
 The ephemeral queue first used SQLite schema and state format 11 and Raft
-format 8. The permanent model raises schema and state to 12 and Raft to 9.
+format 8. The permanent model raises schema and state to 13 and Raft to 10.
 Earlier prototype stores are refused before replay. The command envelope
 stays at 2 and the outcome envelope at 1.

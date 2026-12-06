@@ -36,17 +36,17 @@ fn update_quota(
 ) -> Decision<()> {
     for scope in EphemeralScope::for_project(project) {
         let used = usage(reader, scope)?;
-        let before = before.map_or_else(EphemeralCapacity::default, PermanentSpec::charge);
+        let before_charge = before.map_or_else(EphemeralCapacity::default, PermanentSpec::charge);
         let after_charge = after.map_or_else(EphemeralCapacity::default, PermanentSpec::charge);
         let new = combine(
             EphemeralCapacity {
                 count: used
                     .count
-                    .checked_sub(before.count)
+                    .checked_sub(before_charge.count)
                     .ok_or(StoreError::Corrupt)?,
                 resources: used
                     .resources
-                    .subtract(before.resources)
+                    .subtract(before_charge.resources)
                     .map_err(|_| StoreError::Corrupt)?,
             },
             after_charge,
@@ -59,11 +59,13 @@ fn update_quota(
                 count: limits.held.count.max(previous.count),
                 resources: limits.held.resources.component_max(previous.resources),
             };
+            let max_size = before
+                .filter(|old| old.replica_count() >= after.replica_count())
+                .map_or(limits.max_size, |old| {
+                    limits.max_size.component_max(old.replica_resources())
+                });
             if !combine(new, held).fits(ceiling)
-                || after
-                    .replica_resources()
-                    .shortage(limits.max_size)
-                    .is_some()
+                || after.replica_resources().shortage(max_size).is_some()
             {
                 return Err(ErrorCode::PermanentQuota.into());
             }
@@ -170,17 +172,36 @@ fn confirmed_stop(
     };
     if value.observed.iter().any(|report| {
         report.replica == replica
-            && report.generation == permit.generation
+            && report.permit_id == permit.id
             && report.state == ReplicaState::Stopped
     }) {
         return Ok(true);
     }
-    match object_resource(reader, obj(Collection::Nodes, permit.node.node_id))? {
-        Some(Resource::Node(node)) => Ok(node.cluster.placement.fenced
-            || node.cluster.state == NodeState::Removed
-            || node.cluster.incarnation > permit.node.incarnation),
-        _ => Ok(false),
+    Ok(
+        execution_revision(reader, RecordKey::PermanentFence(permit.node))? >= permit.id
+            || reader
+                .get(&RecordKey::PermanentExecutionFence(permit.id))?
+                .is_some(),
+    )
+}
+
+fn execution_revision(reader: &impl Reader, key: RecordKey) -> StorageResult<Version> {
+    match reader.get(&key)? {
+        None => Ok(0),
+        Some(Record::ExecutionRevision(revision)) => Ok(revision),
+        _ => Err(StoreError::Corrupt),
     }
+}
+
+/// A committed fencing hold records positive evidence for permits issued
+/// to this incarnation up to this point. Later resets cannot erase it.
+pub(super) fn fence(plan: &mut Plan, reader: &impl Reader, node: NodeActor) -> StorageResult<()> {
+    let through = execution_revision(reader, RecordKey::PermanentPermitSequence)?;
+    plan.put(
+        RecordKey::PermanentFence(node),
+        Record::ExecutionRevision(through),
+    );
+    Ok(())
 }
 
 fn ensure_unbound(
@@ -188,10 +209,17 @@ fn ensure_unbound(
     reader: &impl Reader,
     object: Object,
     value: &PermanentResource,
+    first: u16,
 ) -> Decision<()> {
-    for replica in 0..value.spec.replica_count() {
+    for replica in first..value.spec.replica_count() {
         if !confirmed(reader, object, value, replica)? {
             return Err(ErrorCode::PermanentBusy.into());
+        }
+        if let Some(permit) = report_permit(reader, object, replica)? {
+            plan.put(
+                RecordKey::PermanentExecutionFence(permit.id),
+                Record::Pruned,
+            );
         }
         plan.put(RecordKey::PermanentPermit(object, replica), Record::Pruned);
     }
@@ -220,13 +248,13 @@ fn active_host(reader: &impl Reader, actor: NodeActor) -> Decision<Node> {
     Ok(node)
 }
 
-fn check_reservation(
+fn reservation_for_permit(
     reader: &impl Reader,
     object: Object,
     value: &PermanentResource,
     replica: u16,
     node: &Node,
-) -> Decision<()> {
+) -> Decision<Option<Version>> {
     if let Some(request) = value.spec.placement_for(value.project, node) {
         let id = permanent_assignment(object, replica);
         if !matches!(reader.get(&RecordKey::AssignmentNode(id))?, Some(Record::AssignmentNode(owner)) if owner == node.id)
@@ -244,6 +272,11 @@ fn check_reservation(
         }) {
             return Err(ErrorCode::PermanentReportAuthority.into());
         }
+        let revision = execution_revision(reader, RecordKey::AssignmentRevision(id))?;
+        if revision == 0 {
+            return Err(ErrorCode::PermanentReportAuthority.into());
+        }
+        return Ok(Some(revision));
     } else if !node.cluster.roles.host.contains(&HostRole::Ingress)
         || !node
             .cluster
@@ -252,11 +285,11 @@ fn check_reservation(
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
-    Ok(())
+    Ok(None)
 }
 
-fn conditions(value: &PermanentResource) -> BTreeSet<PermanentCondition> {
-    use PermanentCondition::*;
+fn conditions(value: &PermanentResource) -> Vec<PermanentCondition> {
+    use PermanentConditionType::*;
     let mut result = BTreeSet::from([ReferenceUnresolved]);
     if matches!(value.spec.workload, PermanentConfig::Route(_)) {
         result.insert(PublicationPending);
@@ -291,6 +324,9 @@ fn conditions(value: &PermanentResource) -> BTreeSet<PermanentCondition> {
         }
     }
     result
+        .into_iter()
+        .map(PermanentConditionType::condition)
+        .collect()
 }
 
 fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
@@ -323,6 +359,7 @@ pub(super) fn prepare(
         | ManagePermanent { object, .. }
         | PermitPermanentReport { object, .. }
         | ReportPermanent { object, .. }
+        | FencePermanentExecution { object, .. }
         | ConfirmPermanentRemoval { object } => object,
         _ => return Err(StoreError::Corrupt.into()),
     };
@@ -377,28 +414,51 @@ pub(super) fn prepare(
                 managed_by: *manager,
                 drift: None,
                 observed: Vec::new(),
-                conditions: BTreeSet::new(),
+                conditions: Vec::new(),
             },
         )?;
+        redact_write(&mut plan, identity);
         return Ok(plan);
     }
     let mut value = row(reader, object)?;
+    if matches!(
+        command.mutation,
+        EditPermanent { .. } | DeletePermanent { .. } | ManagePermanent { .. }
+    ) {
+        let expected = command.if_match.ok_or(ErrorCode::PreconditionRequired)?;
+        if expected != value.version {
+            return Ok(Plan::new(Applied::PermanentVersionConflict {
+                version: value.version,
+            }));
+        }
+    }
     match &command.mutation {
-        EditPermanent { spec, manager, .. } => {
-            mutation::expect_version(value.version, command.if_match)?;
-            validate_spec(kind, spec, *manager)?;
+        EditPermanent { patch, manager, .. } => {
+            if !patch.is_object() {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
+            let mut merged = serde_json::to_value(&value.spec).map_err(|_| StoreError::Corrupt)?;
+            merge_patch(&mut merged, patch);
+            let spec = PermanentSpec::decode_write(merged)?;
+            validate_spec(kind, &spec, *manager)?;
             if value.state == PermanentState::Deleting {
                 return Err(ErrorCode::PermanentBusy.into());
             }
-            if value.drift.is_some() && *manager == value.managed_by {
+            if value.drift.is_some_and(|drifter| *manager != drifter) {
                 return Err(ErrorCode::PermanentManagementConflict.into());
             }
-            if value.spec != **spec {
-                if value.spec.charge() != spec.charge() {
-                    ensure_unbound(&mut plan, reader, object, &value)?;
-                }
-                update_quota(&mut plan, reader, project, Some(&value.spec), Some(spec))?;
-                value.spec = *spec.clone();
+            if value.spec != spec {
+                let first = if value.spec.placement_shape() == spec.placement_shape() {
+                    spec.replica_count()
+                } else {
+                    0
+                };
+                ensure_unbound(&mut plan, reader, object, &value, first)?;
+                value
+                    .observed
+                    .retain(|report| report.replica < spec.replica_count());
+                update_quota(&mut plan, reader, project, Some(&value.spec), Some(&spec))?;
+                value.spec = spec;
                 value.generation = value.generation.checked_add(1).ok_or(StoreError::Corrupt)?;
                 if *manager != value.managed_by {
                     value.drift = Some(*manager);
@@ -406,14 +466,12 @@ pub(super) fn prepare(
             }
         }
         DeletePermanent { .. } => {
-            mutation::expect_version(value.version, command.if_match)?;
             if value.managed_by != PermanentManager::Direct || value.drift.is_some() {
                 return Err(ErrorCode::PermanentManagementConflict.into());
             }
             value.state = PermanentState::Deleting;
         }
         ManagePermanent { manager, .. } => {
-            mutation::expect_version(value.version, command.if_match)?;
             if !manager.enabled() {
                 return Err(ErrorCode::InvalidRequest.into());
             }
@@ -437,56 +495,90 @@ pub(super) fn prepare(
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             let host = active_host(reader, *node)?;
-            check_reservation(reader, object, &value, *replica, &host)?;
+            let reservation_revision =
+                reservation_for_permit(reader, object, &value, *replica, &host)?;
             if let Some(previous) = report_permit(reader, object, *replica)? {
-                if previous.node != *node && !confirmed_stop(reader, object, &value, *replica)? {
+                if !confirmed_stop(reader, object, &value, *replica)? {
                     return Err(ErrorCode::PermanentBusy.into());
                 }
+                plan.put(
+                    RecordKey::PermanentExecutionFence(previous.id),
+                    Record::Pruned,
+                );
             }
+            let id = execution_revision(reader, RecordKey::PermanentPermitSequence)?
+                .checked_add(1)
+                .filter(|id| *id <= MAX_API_INTEGER)
+                .ok_or(StoreError::Corrupt)?;
+            let permit = ReportPermit {
+                id,
+                node: *node,
+                generation: *generation,
+                reservation_revision,
+            };
+            plan.put(
+                RecordKey::PermanentPermitSequence,
+                Record::ExecutionRevision(id),
+            );
             plan.put(
                 RecordKey::PermanentPermit(object, *replica),
-                Record::PermanentPermit(ReportPermit {
-                    node: *node,
-                    generation: *generation,
-                }),
+                Record::PermanentPermit(permit),
             );
+            let before = value.observed.len();
+            value.observed.retain(|report| report.replica != *replica);
+            if before != value.observed.len() {
+                publish(&mut plan, object, value)?;
+            }
+            plan.outcome = Applied::PermanentPermit(permit);
             return Ok(plan);
         }
         ReportPermanent { report, .. } => {
             let Identity::Node(actor) = identity else {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             };
-            let host = active_host(reader, actor)?;
+            let stopped = report.state == ReplicaState::Stopped;
+            if stopped {
+                mutation::current_node(reader, actor).map_err(|error| match error {
+                    Failure::Rejected(_) => Failure::Rejected(ErrorCode::PermanentReportAuthority),
+                    other => other,
+                })?;
+            } else {
+                active_host(reader, actor)?;
+            }
             let Some(permit) = report_permit(reader, object, report.replica)? else {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             };
-            if permit.node != actor {
+            if permit.node != actor || permit.id != report.permit_id {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             }
-            let stopped = report.state == ReplicaState::Stopped;
-            // An older permit can report positive stop evidence for the
-            // current generation while a delete or replacement is pending.
-            if report.generation != value.generation
-                || (!stopped && report.generation != permit.generation)
+            if report.generation != permit.generation
                 || report.replica >= value.spec.replica_count()
-                || report.sequence == 0
-                || (!stopped && value.state == PermanentState::Deleting)
+                || !(1..=MAX_API_INTEGER).contains(&report.sequence)
+                || (!stopped
+                    && (value.state == PermanentState::Deleting
+                        || report.generation != value.generation))
             {
                 return Err(ErrorCode::PermanentReportStale.into());
+            }
+            if !stopped
+                && (execution_revision(reader, RecordKey::PermanentFence(actor))? >= permit.id
+                    || reader
+                        .get(&RecordKey::PermanentExecutionFence(permit.id))?
+                        .is_some())
+            {
+                return Err(ErrorCode::PermanentReportAuthority.into());
             }
             if stopped != report.stop_evidence.is_some() || report.restarts > report.exits {
                 return Err(ErrorCode::InvalidRequest.into());
             }
-            if !stopped {
-                check_reservation(reader, object, &value, report.replica, &host)?;
-            } else if permit.generation != report.generation {
-                plan.put(
-                    RecordKey::PermanentPermit(object, report.replica),
-                    Record::PermanentPermit(ReportPermit {
-                        generation: report.generation,
-                        ..permit
-                    }),
-                );
+            if let Some(revision) = permit.reservation_revision.filter(|_| !stopped) {
+                let id = permanent_assignment(object, report.replica);
+                if execution_revision(reader, RecordKey::AssignmentRevision(id))? != revision
+                    || reader.get(&RecordKey::AssignmentNode(id))?
+                        != Some(Record::AssignmentNode(actor.node_id))
+                {
+                    return Err(ErrorCode::PermanentReportAuthority.into());
+                }
             }
             match value
                 .observed
@@ -494,13 +586,11 @@ pub(super) fn prepare(
             {
                 Ok(index) => {
                     let before = &value.observed[index];
-                    if before.generation == report.generation
+                    if before.permit_id == report.permit_id
                         && (report.sequence <= before.sequence
                             || report.exits < before.exits
                             || report.restarts < before.restarts
-                            || (before.state == ReplicaState::Stopped
-                                && !stopped
-                                && report.restarts == before.restarts))
+                            || (before.state == ReplicaState::Stopped && !stopped))
                     {
                         return Err(ErrorCode::PermanentReportStale.into());
                     }
@@ -509,12 +599,27 @@ pub(super) fn prepare(
                 Err(index) => value.observed.insert(index, report.clone()),
             }
         }
+        FencePermanentExecution {
+            replica, permit_id, ..
+        } => {
+            scheduler_control(reader, identity)?;
+            let permit = report_permit(reader, object, *replica)?
+                .ok_or(ErrorCode::PermanentReportAuthority)?;
+            if permit.id != *permit_id {
+                return Err(ErrorCode::PermanentReportAuthority.into());
+            }
+            plan.put(
+                RecordKey::PermanentExecutionFence(permit.id),
+                Record::ExecutionRevision(permit.id),
+            );
+            return Ok(plan);
+        }
         ConfirmPermanentRemoval { .. } => {
             scheduler_control(reader, identity)?;
             if value.state != PermanentState::Deleting {
                 return Err(ErrorCode::PermanentBusy.into());
             }
-            ensure_unbound(&mut plan, reader, object, &value)?;
+            ensure_unbound(&mut plan, reader, object, &value, 0)?;
             update_quota(&mut plan, reader, project, Some(&value.spec), None)?;
             plan.put(
                 RecordKey::Subject(Subject::Object(obj(
@@ -532,5 +637,34 @@ pub(super) fn prepare(
         _ => return Err(StoreError::Corrupt.into()),
     }
     publish(&mut plan, object, value)?;
+    redact_write(&mut plan, identity);
     Ok(plan)
+}
+
+fn redact_write(plan: &mut Plan, identity: Identity) {
+    if let (Identity::Key { read: false, .. }, Applied::Resource(resource)) =
+        (identity, &plan.outcome)
+    {
+        plan.outcome = Applied::PermanentReceipt {
+            version: resource.version(),
+        };
+    }
+}
+
+fn merge_patch(value: &mut serde_json::Value, patch: &serde_json::Value) {
+    let Some(fields) = patch.as_object() else {
+        *value = patch.clone();
+        return;
+    };
+    if !value.is_object() {
+        *value = serde_json::json!({});
+    }
+    let target = value.as_object_mut().expect("merge target object");
+    for (name, value) in fields {
+        if value.is_null() {
+            target.remove(name);
+        } else {
+            merge_patch(target.entry(name).or_insert(serde_json::Value::Null), value);
+        }
+    }
 }

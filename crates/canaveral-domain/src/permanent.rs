@@ -27,7 +27,7 @@ impl PermanentKind {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PermanentManager {
     #[default]
     Direct,
@@ -49,19 +49,19 @@ impl PermanentManager {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ImageRef {
     pub id: Uuid,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct VolumeRef {
     pub id: Uuid,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SecretRef {
     pub id: Uuid,
 }
@@ -88,7 +88,7 @@ pub enum VmBoot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct VmSpec {
     pub architecture: String,
     pub resources: Resources,
@@ -106,14 +106,14 @@ pub enum RestartPolicy {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServicePort {
     pub name: String,
     pub port: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct HealthCheck {
     pub port: String,
     pub interval_seconds: u16,
@@ -122,7 +122,7 @@ pub struct HealthCheck {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceContainer {
     pub name: String,
     pub image: ImageRef,
@@ -135,7 +135,7 @@ pub struct ServiceContainer {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceSpec {
     pub architecture: String,
     pub containers: Vec<ServiceContainer>,
@@ -143,7 +143,7 @@ pub struct ServiceSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RouteListener {
     Https { hostname: String },
     Tcp { port: u16 },
@@ -170,7 +170,7 @@ pub enum RouteAudience {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RouteSpec {
     pub listener: RouteListener,
     pub backend: RouteBackend,
@@ -191,7 +191,7 @@ pub enum PermanentConfig {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PermanentSpec {
     pub schema_version: u16,
     pub name: String,
@@ -207,7 +207,7 @@ pub enum PermanentState {
 
 #[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PermanentCondition {
+pub enum PermanentConditionType {
     ReferenceUnresolved,
     PublicationPending,
     ReadinessPending,
@@ -215,6 +215,38 @@ pub enum PermanentCondition {
     HostUncertain,
     ManagementDrift,
     DeletionPending,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentCondition {
+    #[serde(rename = "type")]
+    pub kind: PermanentConditionType,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+}
+
+impl PermanentConditionType {
+    pub fn condition(self) -> PermanentCondition {
+        let reason = match self {
+            Self::ReferenceUnresolved => "resolver_pending",
+            Self::PublicationPending => "ingress_pending",
+            Self::ReadinessPending => "observation_pending",
+            Self::NotReady => "replica_unready",
+            Self::HostUncertain => "execution_unconfirmed",
+            Self::ManagementDrift => "manager_changed",
+            Self::DeletionPending => "removal_unconfirmed",
+        };
+        PermanentCondition {
+            kind: self,
+            reason: reason.into(),
+            message: None,
+            choices: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -235,8 +267,9 @@ pub enum StopEvidence {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplicaReport {
+    pub permit_id: Version,
     pub replica: u16,
     pub generation: Version,
     pub sequence: Version,
@@ -258,12 +291,14 @@ pub struct PermanentResource {
     pub managed_by: PermanentManager,
     pub drift: Option<PermanentManager>,
     pub observed: Vec<ReplicaReport>,
-    pub conditions: BTreeSet<PermanentCondition>,
+    pub conditions: Vec<PermanentCondition>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportPermit {
+    pub id: Version,
+    pub reservation_revision: Option<Version>,
     pub node: NodeActor,
     pub generation: Version,
 }
@@ -305,6 +340,55 @@ impl PermanentSpec {
         EphemeralCapacity { count, resources }
     }
 
+    pub(crate) fn placement_shape(&self) -> Option<(&str, HostRole, WorkloadKind, Resources)> {
+        let (architecture, role, kind) = match &self.workload {
+            PermanentConfig::Vm(vm) => (
+                vm.architecture.as_str(),
+                HostRole::Vm,
+                match vm.boot {
+                    VmBoot::Linux { .. } => WorkloadKind::General,
+                    VmBoot::Macos { .. } => WorkloadKind::MacosGuest,
+                    VmBoot::Windows { .. } => WorkloadKind::WindowsGuest,
+                },
+            ),
+            PermanentConfig::Service(service) => (
+                service.architecture.as_str(),
+                HostRole::Container,
+                WorkloadKind::General,
+            ),
+            PermanentConfig::Route(_) => return None,
+        };
+        Some((architecture, role, kind, self.replica_resources()))
+    }
+
+    /// Reject unknown write fields while allowing response readers to ignore
+    /// additive fields. Deserialize validates the types of known fields.
+    pub fn decode_write(value: serde_json::Value) -> Result<Self, ErrorCode> {
+        fn known_fields(input: &serde_json::Value, typed: &serde_json::Value) -> bool {
+            match (input, typed) {
+                (serde_json::Value::Object(input), serde_json::Value::Object(typed)) => {
+                    input.iter().all(|(key, value)| {
+                        typed
+                            .get(key)
+                            .is_some_and(|typed| known_fields(value, typed))
+                    })
+                }
+                (serde_json::Value::Array(input), serde_json::Value::Array(typed)) => input
+                    .iter()
+                    .zip(typed)
+                    .all(|(value, typed)| known_fields(value, typed)),
+                _ => true,
+            }
+        }
+        let spec: Self =
+            serde_json::from_value(value.clone()).map_err(|_| ErrorCode::InvalidRequest)?;
+        let typed = serde_json::to_value(&spec).map_err(|_| ErrorCode::Internal)?;
+        if !known_fields(&value, &typed) {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        Ok(spec)
+    }
+
     /// Build one placement per whole replica for this candidate node.
     /// A Linux runtime VM is needed on Macs and on shared Linux nodes.
     pub fn placement_for(&self, project: ProjectScope, node: &Node) -> Option<PlacementRequest> {
@@ -323,6 +407,7 @@ impl PermanentSpec {
                 if node.inventory.platform == HostPlatform::Macos
                     || node.cluster.tenancy == NodeTenancy::Shared
                 {
+                    // Provisional node-ledger overhead. Tenant quota uses declared resources.
                     resources = resources.add(Resources {
                         cpu_millicores: 100,
                         memory_bytes: 128 << 20,

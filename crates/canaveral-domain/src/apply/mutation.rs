@@ -72,6 +72,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         }
         PermitPermanentReport { object, .. } => return permanent::internal_path(object, "permit"),
         ReportPermanent { object, .. } => return permanent::internal_path(object, "report"),
+        FencePermanentExecution { object, .. } => return permanent::internal_path(object, "fence"),
         ConfirmPermanentRemoval { object } => {
             return permanent::internal_path(object, "confirm-removal")
         }
@@ -348,6 +349,7 @@ pub(super) fn prepare(
         | Mutation::ManagePermanent { .. }
         | Mutation::PermitPermanentReport { .. }
         | Mutation::ReportPermanent { .. }
+        | Mutation::FencePermanentExecution { .. }
         | Mutation::ConfirmPermanentRemoval { .. } => permanent::prepare(reader, identity, command),
         Mutation::RelativeTime { .. } | Mutation::AdvanceClock { .. } => {
             Err(StoreError::Corrupt.into())

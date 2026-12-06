@@ -7,7 +7,12 @@ pub const SCHEDULER_RECEIPT_WINDOW: Timestamp = 5 * 60;
 pub const SCHEDULER_RECEIPT_QUOTA: u16 = 60_000;
 
 pub(super) fn quota(principal: ReceiptPrincipal) -> u16 {
-    if matches!(principal, ReceiptPrincipal::Scheduler(_)) {
+    if matches!(
+        principal,
+        ReceiptPrincipal::Scheduler(_)
+            | ReceiptPrincipal::SchedulerTerminal(_)
+            | ReceiptPrincipal::SchedulerObservation(_)
+    ) {
         SCHEDULER_RECEIPT_QUOTA
     } else {
         RECEIPT_QUOTA
@@ -163,7 +168,7 @@ pub(super) fn schedule(
 ) -> StorageResult<()> {
     for target in targets {
         let scheduler = matches!(&target, PruneTarget::Receipt { key }
-            if matches!(key.principal, ReceiptPrincipal::Scheduler(_)));
+            if matches!(key.principal, ReceiptPrincipal::Scheduler(_) | ReceiptPrincipal::SchedulerTerminal(_) | ReceiptPrincipal::SchedulerObservation(_)));
         let state_key = queue_state_key(scheduler);
         let mut state = queue_state(tx, &state_key)?;
         let next = state.tail.checked_add(1).ok_or(StoreError::Corrupt)?;

@@ -61,11 +61,7 @@ strangers to depend on once they are declared stable.
 5. **Self-healing by default.** Operations are idempotent and the system
    reconciles toward the desired state by itself. It stops and asks only where
    a wrong guess destroys data or runs something twice (D18).
-6. **Declared, then reconciled.** One service replica is a whole copy of its containers placed on one node
-(D36). A failing health check marks that replica unready and stops traffic.
-A container restart follows an exit and its restart policy (D37).
-
-Every permanent resource has a desired state
+6. **Declared, then reconciled.** Every permanent resource has a desired state
    stored in the cluster. Buttons, commands, files in git and Terraform are
    different ways to edit that one state (D12).
 7. **Untrusted by default.** Code inside an ephemeral environment is treated as

@@ -23,6 +23,10 @@ pub enum RecordKey {
     EphemeralCeiling(Uuid),
     PermanentUsage(EphemeralScope),
     PermanentPermit(Object, u16),
+    PermanentPermitSequence,
+    PermanentFence(NodeActor),
+    PermanentExecutionFence(Version),
+    AssignmentRevision(Uuid),
     EphemeralUsage(EphemeralScope),
     EphemeralService(EphemeralScope),
     EphemeralQueue,
@@ -64,6 +68,8 @@ pub enum ReceiptPrincipal {
     Internal,
     Node(NodeActor),
     Scheduler(NodeActor),
+    SchedulerTerminal(NodeActor),
+    SchedulerObservation(NodeActor),
     Join(Verifier),
     Account(Uuid),
     Session(Verifier),
@@ -98,6 +104,7 @@ pub enum Record {
     EphemeralPolicy(EphemeralPolicy),
     PermanentUsage(EphemeralCapacity),
     PermanentPermit(ReportPermit),
+    ExecutionRevision(Version),
     EphemeralUsage(EphemeralUsage),
     EphemeralService(ephemeral::Service),
     EphemeralQueue(ephemeral::Queue),
@@ -802,8 +809,27 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
                 principal: match identity {
                     Identity::Node(node)
                         if matches!(
+                            &command.mutation,
+                            Mutation::ReportPermanent { report, .. } if report.state == ReplicaState::Stopped
+                        ) || matches!(
                             command.mutation,
-                            Mutation::Assign { .. } | Mutation::Unassign { .. }
+                            Mutation::ConfirmPermanentRemoval { .. }
+                                | Mutation::FencePermanentExecution { .. }
+                        ) =>
+                    {
+                        ReceiptPrincipal::SchedulerTerminal(node)
+                    }
+                    Identity::Node(node)
+                        if matches!(command.mutation, Mutation::ReportPermanent { .. }) =>
+                    {
+                        ReceiptPrincipal::SchedulerObservation(node)
+                    }
+                    Identity::Node(node)
+                        if matches!(
+                            command.mutation,
+                            Mutation::Assign { .. }
+                                | Mutation::Unassign { .. }
+                                | Mutation::PermitPermanentReport { .. }
                         ) || ephemeral::internal_command(&command.mutation) =>
                     {
                         ReceiptPrincipal::Scheduler(node)

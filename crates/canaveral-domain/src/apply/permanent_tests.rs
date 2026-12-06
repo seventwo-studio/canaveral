@@ -154,7 +154,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
         assert_eq!(created.generation, 1);
         assert!(created
             .conditions
-            .contains(&PermanentCondition::ReferenceUnresolved));
+            .iter()
+            .any(|condition| condition.kind == PermanentConditionType::ReferenceUnresolved));
         assert_eq!(created.spec, spec);
         assert_eq!(
             read_resource(&tx, operator, object),
@@ -162,7 +163,7 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
         );
         let edit = |spec: PermanentSpec, manager| Mutation::EditPermanent {
             object,
-            spec: Box::new(spec),
+            patch: serde_json::to_value(spec).unwrap(),
             manager,
         };
         spec.name = "edited-directly".into();
@@ -183,7 +184,7 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                     edit(spec.clone(), PermanentManager::Direct)
                 )
             ),
-            Applied::Rejected(ErrorCode::VersionConflict)
+            Applied::PermanentVersionConflict { version: 1 }
         );
         let edited = resource_reply(run(
             &mut tx,
@@ -199,7 +200,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
         assert_eq!(edited.drift, Some(PermanentManager::Direct));
         assert!(edited
             .conditions
-            .contains(&PermanentCondition::ManagementDrift));
+            .iter()
+            .any(|condition| condition.kind == PermanentConditionType::ManagementDrift));
         assert_eq!(
             run(
                 &mut tx,
@@ -242,9 +244,15 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                     }
                 )
             ),
-            Applied::Empty
+            Applied::PermanentPermit(ReportPermit {
+                id: 1,
+                node: HOST,
+                generation: 2,
+                reservation_revision: assignment.map(|_| 2)
+            })
         );
         let report = ReplicaReport {
+            permit_id: 1,
             replica: 0,
             generation: 2,
             sequence: 1,
@@ -304,7 +312,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
         ));
         assert!(starting
             .conditions
-            .contains(&PermanentCondition::ReadinessPending));
+            .iter()
+            .any(|condition| condition.kind == PermanentConditionType::ReadinessPending));
         let report = ReplicaReport {
             sequence: 2,
             ..report
@@ -326,7 +335,10 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                 }),
             ),
         ));
-        assert!(unhealthy.conditions.contains(&PermanentCondition::NotReady));
+        assert!(unhealthy
+            .conditions
+            .iter()
+            .any(|condition| condition.kind == PermanentConditionType::NotReady));
         assert_eq!(unhealthy.observed[0].restarts, 0);
         assert_eq!(mutation::node_ledger(&tx, HOST.node_id).unwrap(), ledger);
         assert_eq!(
@@ -372,7 +384,8 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
         assert_eq!(deleting.state, PermanentState::Deleting);
         assert!(deleting
             .conditions
-            .contains(&PermanentCondition::DeletionPending));
+            .iter()
+            .any(|condition| condition.kind == PermanentConditionType::DeletionPending));
         assert_eq!(
             run(
                 &mut tx,
@@ -392,8 +405,7 @@ fn permanent_lifecycle_matrix_uses_real_apply_and_observation_authority() {
                 19,
                 None,
                 mutation(ReplicaReport {
-                    sequence: 1,
-                    generation: desired.generation,
+                    sequence: 4,
                     state: ReplicaState::Stopped,
                     stop_evidence: Some(StopEvidence::AbsenceConfirmed),
                     ..report
@@ -528,7 +540,7 @@ fn whole_service_replica_charges_one_reservation_and_isolation_overhead() {
 
 #[test]
 fn generated_permanent_intent_preserves_quota_versions_and_project_parents() {
-    for seed in [107, 108, 109, 110] {
+    for seed in permanent_seeds([107, 108, 109, 110]) {
         eprintln!("permanent simulation seed {seed}");
         let mut rng = Rng(seed);
         let (mut tx, operator, owner, first) = fixture_with_project();
@@ -589,12 +601,16 @@ fn generated_permanent_intent_preserves_quota_versions_and_project_parents() {
                     } else {
                         let mut spec = before.spec.clone();
                         spec.name = format!("fixture-{step}");
+                        if let PermanentConfig::Vm(vm) = &mut spec.workload {
+                            vm.resources.cpu_millicores = 1 + rng.next(99);
+                            vm.resources.memory_bytes = rng.next(64);
+                        }
                         (
                             owner,
                             Some(before.version),
                             Mutation::EditPermanent {
                                 object,
-                                spec: Box::new(spec),
+                                patch: serde_json::to_value(spec).unwrap(),
                                 manager: PermanentManager::Direct,
                             },
                             object,
@@ -650,10 +666,15 @@ fn generated_permanent_intent_preserves_quota_versions_and_project_parents() {
                         EphemeralScope::Organisation { .. } => true,
                         EphemeralScope::Project { project } => project == value.project,
                     })
-                    .map(|value| value.spec.charge().count)
-                    .sum::<u32>();
-                assert_eq!(permanent::usage(&tx, scope).unwrap().count, expected);
-                assert!(expected <= 8);
+                    .map(|value| oracle(&value.spec))
+                    .fold(EphemeralCapacity::default(), |total, charge| {
+                        EphemeralCapacity {
+                            count: total.count + charge.count,
+                            resources: total.resources.add(charge.resources),
+                        }
+                    });
+                assert_eq!(permanent::usage(&tx, scope).unwrap(), expected);
+                assert!(expected.count <= 8);
             }
             for value in active.values() {
                 assert!(object_resource(&tx, project_object(value.project))
@@ -989,7 +1010,7 @@ fn independent_permanent_writes_have_the_same_state_when_permuted() {
 
 #[test]
 fn generated_host_report_sequences_reject_stale_versions_without_changes() {
-    for seed in [481, 482, 483] {
+    for seed in permanent_seeds([481, 482, 483]) {
         eprintln!("permanent observation seed {seed}");
         let mut rng = Rng(seed);
         let (mut tx, _, owner, project) = fixture_with_project();
@@ -1025,13 +1046,19 @@ fn generated_host_report_sequences_reject_stale_versions_without_changes() {
                     }
                 )
             ),
-            Applied::Empty
+            Applied::PermanentPermit(ReportPermit {
+                id: 1,
+                node: HOST,
+                generation: 1,
+                reservation_revision: None
+            })
         );
         let mut last_sequence = 0;
         for index in 3..35 {
             let sequence = 1 + rng.next(32);
             let generation = 1 + rng.next(2);
             let report = ReplicaReport {
+                permit_id: 1,
                 replica: 0,
                 generation,
                 sequence,
@@ -1127,4 +1154,888 @@ fn permanent_macos_guest_uses_the_same_mac_only_two_guest_limit() {
             ..
         }
     ));
+}
+
+fn permit(
+    tx: &mut MemoryTransaction,
+    object: Object,
+    node: NodeActor,
+    replica: u16,
+    generation: u64,
+    op: u64,
+) -> ReportPermit {
+    let Applied::PermanentPermit(permit) = run(
+        tx,
+        command(
+            Actor::Node(CONTROL),
+            op,
+            None,
+            Mutation::PermitPermanentReport {
+                object,
+                node,
+                replica,
+                generation,
+            },
+        ),
+    ) else {
+        panic!("permit refused");
+    };
+    permit
+}
+
+fn observe(
+    tx: &mut MemoryTransaction,
+    object: Object,
+    permit: ReportPermit,
+    replica: u16,
+    sequence: u64,
+    state: ReplicaState,
+    op: u64,
+) -> Applied {
+    run(
+        tx,
+        command(
+            Actor::Node(permit.node),
+            op,
+            None,
+            Mutation::ReportPermanent {
+                object,
+                report: ReplicaReport {
+                    permit_id: permit.id,
+                    replica,
+                    sequence,
+                    generation: permit.generation,
+                    state,
+                    exits: 0,
+                    restarts: 0,
+                    stop_evidence: (state == ReplicaState::Stopped)
+                        .then_some(StopEvidence::AbsenceConfirmed),
+                },
+            },
+        ),
+    )
+}
+
+fn route_hosts(tx: &mut MemoryTransaction) {
+    for actor in [HOST, SECOND] {
+        let mut node = fixture_node(tx, actor);
+        node.cluster.roles.host.insert(HostRole::Ingress);
+        put_node(tx, node);
+    }
+}
+
+fn patch_spec(object: Object, patch: serde_json::Value) -> Mutation {
+    Mutation::EditPermanent {
+        object,
+        patch,
+        manager: PermanentManager::Direct,
+    }
+}
+
+#[test]
+fn execution_evidence_does_not_transfer_between_permits() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1000);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    );
+    let first = permit(&mut tx, route, HOST, 0, 1, 2);
+    let copied = ReportPermit {
+        node: SECOND,
+        ..first
+    };
+    assert_eq!(
+        observe(&mut tx, route, copied, 0, 21, ReplicaState::Stopped, 101),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    resource_reply(observe(
+        &mut tx,
+        route,
+        first,
+        0,
+        20,
+        ReplicaState::Stopped,
+        3,
+    ));
+    let second = permit(&mut tx, route, SECOND, 0, 1, 4);
+    assert_ne!(first.id, second.id);
+    let View::Resource(Resource::Permanent(replaced)) = read_resource(&tx, owner, route).unwrap()
+    else {
+        unreachable!()
+    };
+    assert!(replaced.observed.is_empty());
+    let deleting = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            5,
+            Some(replaced.version),
+            Mutation::DeletePermanent { object: route },
+        ),
+    ));
+    assert_eq!(deleting.state, PermanentState::Deleting);
+    let confirm = |tx: &mut MemoryTransaction, op| {
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                op,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route },
+            ),
+        )
+    };
+    assert_eq!(
+        confirm(&mut tx, 6),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    assert_eq!(
+        observe(&mut tx, route, first, 0, 21, ReplicaState::Stopped, 7),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+    resource_reply(observe(
+        &mut tx,
+        route,
+        second,
+        0,
+        1,
+        ReplicaState::Stopped,
+        8,
+    ));
+    assert_eq!(confirm(&mut tx, 9), Applied::Empty);
+}
+
+#[test]
+fn retiring_permit_cannot_observe_a_new_generation() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1001);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    );
+    let grant = permit(&mut tx, route, HOST, 0, 1, 2);
+    run(
+        &mut tx,
+        command(
+            owner,
+            3,
+            Some(1),
+            patch_spec(route, serde_json::json!({"name":"renamed"})),
+        ),
+    );
+    let forged = ReportPermit {
+        generation: 2,
+        ..grant
+    };
+    assert_eq!(
+        observe(&mut tx, route, forged, 0, 1, ReplicaState::Stopped, 4),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    resource_reply(observe(
+        &mut tx,
+        route,
+        grant,
+        0,
+        1,
+        ReplicaState::Stopped,
+        5,
+    ));
+    assert_eq!(
+        observe(&mut tx, route, forged, 0, 2, ReplicaState::Ready, 6),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+    let new = permit(&mut tx, route, HOST, 0, 2, 7);
+    resource_reply(observe(&mut tx, route, new, 0, 1, ReplicaState::Ready, 8));
+}
+
+#[test]
+fn node_removal_and_incarnation_changes_are_not_fence_evidence() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1002);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    );
+    let old = permit(&mut tx, route, HOST, 0, 1, 2);
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                operator,
+                3,
+                Some(1),
+                Mutation::RemoveNode {
+                    node: HOST,
+                    force: false
+                }
+            )
+        ),
+        Applied::Empty
+    );
+    run(
+        &mut tx,
+        command(
+            owner,
+            4,
+            Some(1),
+            Mutation::DeletePermanent { object: route },
+        ),
+    );
+    let confirm = |tx: &mut MemoryTransaction, op| {
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                op,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: route },
+            ),
+        )
+    };
+    assert_eq!(
+        confirm(&mut tx, 5),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.incarnation += 1;
+    host.cluster.state = NodeState::Active;
+    put_node(&mut tx, host);
+    assert_eq!(
+        confirm(&mut tx, 6),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                Actor::Node(CONTROL),
+                7,
+                None,
+                Mutation::FencePermanentExecution {
+                    object: route,
+                    replica: 0,
+                    permit_id: old.id
+                }
+            )
+        ),
+        Applied::Empty
+    );
+    assert_eq!(confirm(&mut tx, 8), Applied::Empty);
+}
+
+#[test]
+fn routine_observations_leave_receipts_for_stop_and_release_needs_unassign() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1003);
+    let spec = spec(PermanentKind::Vm, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, spec.clone(), PermanentManager::Direct),
+        ),
+    );
+    let workload_id = assign(&mut tx, vm, &spec, project, 2);
+    let grant = permit(&mut tx, vm, HOST, 0, 1, 3);
+    for seq in 1..=256 {
+        resource_reply(observe(
+            &mut tx,
+            vm,
+            grant,
+            0,
+            seq,
+            ReplicaState::Ready,
+            seq + 3,
+        ));
+    }
+    // Saturate the observation lane without creating 60,000 fixture rows.
+    tx.put(
+        RecordKey::ReceiptCount(ReceiptPrincipal::SchedulerObservation(HOST)),
+        Record::ReceiptCount(maintenance::SCHEDULER_RECEIPT_QUOTA),
+    )
+    .unwrap();
+    assert_eq!(
+        observe(&mut tx, vm, grant, 0, 257, ReplicaState::Ready, 269),
+        Applied::Rejected(ErrorCode::ReceiptQuotaExceeded)
+    );
+    resource_reply(observe(
+        &mut tx,
+        vm,
+        grant,
+        0,
+        257,
+        ReplicaState::Stopped,
+        260,
+    ));
+    run(
+        &mut tx,
+        command(
+            owner,
+            261,
+            Some(258),
+            Mutation::DeletePermanent { object: vm },
+        ),
+    );
+    let confirm = |tx: &mut MemoryTransaction, op| {
+        run(
+            tx,
+            command(
+                Actor::Node(CONTROL),
+                op,
+                None,
+                Mutation::ConfirmPermanentRemoval { object: vm },
+            ),
+        )
+    };
+    assert_eq!(
+        confirm(&mut tx, 262),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            263,
+            None,
+            Mutation::Unassign {
+                node: HOST,
+                expected_revision: 2,
+                workload_id,
+            },
+        ),
+    );
+    assert_eq!(confirm(&mut tx, 264), Applied::Empty);
+}
+
+#[test]
+fn permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.roles.host.insert(HostRole::Container);
+    host.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: project.organisation_id,
+    };
+    put_node(&mut tx, host.clone());
+    let service = object(project, PermanentKind::Service, 1004);
+    let spec = spec(PermanentKind::Service, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(service, spec.clone(), PermanentManager::Direct),
+        ),
+    );
+    let workload_id = assign(&mut tx, service, &spec, project, 2);
+    let grant = permit(&mut tx, service, HOST, 0, 1, 3);
+    let mut changed = host.clone();
+    changed.cluster.tenancy = NodeTenancy::Shared;
+    put_node(&mut tx, changed);
+    resource_reply(observe(
+        &mut tx,
+        service,
+        grant,
+        0,
+        1,
+        ReplicaState::Ready,
+        4,
+    ));
+    put_node(&mut tx, host);
+    run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            5,
+            None,
+            Mutation::Unassign {
+                node: HOST,
+                expected_revision: 2,
+                workload_id,
+            },
+        ),
+    );
+    assign(&mut tx, service, &spec, project, 6);
+    assert_eq!(
+        observe(&mut tx, service, grant, 0, 2, ReplicaState::Ready, 7),
+        Applied::Rejected(ErrorCode::PermanentReportAuthority)
+    );
+}
+
+#[test]
+fn scale_checks_only_retired_slots_and_placement_changes_check_live_slots() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.roles.host.insert(HostRole::Container);
+    host.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: project.organisation_id,
+    };
+    put_node(&mut tx, host);
+    let service = object(project, PermanentKind::Service, 1005);
+    let spec = spec(PermanentKind::Service, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(service, spec.clone(), PermanentManager::Direct),
+        ),
+    );
+    assign(&mut tx, service, &spec, project, 2);
+    let edit = |tx: &mut MemoryTransaction, op, version, config| {
+        run(
+            tx,
+            command(
+                owner,
+                op,
+                Some(version),
+                patch_spec(service, serde_json::json!({"workload":{"config":config}})),
+            ),
+        )
+    };
+    assert_eq!(
+        resource_reply(edit(&mut tx, 3, 1, serde_json::json!({"replicas":3})))
+            .spec
+            .replica_count(),
+        3
+    );
+    assert_eq!(
+        edit(&mut tx, 4, 2, serde_json::json!({"architecture":"x86_64"})),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    assert_eq!(
+        resource_reply(edit(&mut tx, 5, 2, serde_json::json!({"replicas":1})))
+            .spec
+            .replica_count(),
+        1
+    );
+}
+
+#[test]
+fn overlimit_components_can_drain_and_new_resources_check_max_size() {
+    let (mut tx, operator, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1006);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, spec(PermanentKind::Vm, 100), PermanentManager::Direct),
+        ),
+    );
+    let mut ceiling = EphemeralPolicy::default();
+    ceiling.max_size.cpu_millicores = 50;
+    run(
+        &mut tx,
+        command(
+            operator,
+            2,
+            None,
+            Mutation::SetEphemeralCeiling {
+                organisation_id: project.organisation_id,
+                policy: ceiling,
+            },
+        ),
+    );
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            3,
+            Some(1),
+            patch_spec(vm, serde_json::json!({"name":"renamed"})),
+        ),
+    ));
+    let resize = |cpu| {
+        patch_spec(
+            vm,
+            serde_json::json!({"workload":{"config":{"resources":{"cpuMillicores":cpu}}}}),
+        )
+    };
+    resource_reply(run(&mut tx, command(owner, 4, Some(2), resize(80))));
+    assert_eq!(
+        run(&mut tx, command(owner, 5, Some(3), resize(81))),
+        Applied::Rejected(ErrorCode::PermanentQuota)
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                owner,
+                6,
+                None,
+                create(
+                    object(project, PermanentKind::Vm, 1007),
+                    spec(PermanentKind::Vm, 51),
+                    PermanentManager::Direct
+                )
+            )
+        ),
+        Applied::Rejected(ErrorCode::PermanentQuota)
+    );
+}
+
+#[test]
+fn report_sequence_stays_within_the_wire_limit() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    route_hosts(&mut tx);
+    let route = object(project, PermanentKind::Route, 1008);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(
+                route,
+                spec(PermanentKind::Route, 0),
+                PermanentManager::Direct,
+            ),
+        ),
+    );
+    let grant = permit(&mut tx, route, HOST, 0, 1, 2);
+    resource_reply(observe(
+        &mut tx,
+        route,
+        grant,
+        0,
+        MAX_API_INTEGER,
+        ReplicaState::Ready,
+        3,
+    ));
+    assert_eq!(
+        observe(
+            &mut tx,
+            route,
+            grant,
+            0,
+            MAX_API_INTEGER + 1,
+            ReplicaState::Ready,
+            4
+        ),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
+}
+
+fn permanent_seeds<const N: usize>(fixed: [u64; N]) -> Vec<u64> {
+    match std::env::var("CANAVERAL_TEST_SEED") {
+        Ok(seed) => vec![seed
+            .parse::<u64>()
+            .expect("CANAVERAL_TEST_SEED is a u64")
+            .max(1)],
+        Err(_) => fixed.into(),
+    }
+}
+
+fn oracle(spec: &PermanentSpec) -> EphemeralCapacity {
+    let (copies, groups) = match &spec.workload {
+        PermanentConfig::Vm(vm) => (1, vec![vm.resources]),
+        PermanentConfig::Service(service) => (
+            u32::from(service.replicas),
+            service
+                .containers
+                .iter()
+                .map(|container| container.resources)
+                .collect(),
+        ),
+        PermanentConfig::Route(_) => (1, Vec::new()),
+    };
+    let sum = |get: fn(&Resources) -> u64| groups.iter().map(get).sum::<u64>() * u64::from(copies);
+    EphemeralCapacity {
+        count: copies,
+        resources: Resources {
+            cpu_millicores: sum(|r| r.cpu_millicores),
+            memory_bytes: sum(|r| r.memory_bytes),
+            disk_bytes: sum(|r| r.disk_bytes),
+            gpu_memory_bytes: sum(|r| r.gpu_memory_bytes),
+        },
+    }
+}
+
+#[test]
+fn service_limits_and_duplicate_ports_are_pinned() {
+    let mut value = spec(PermanentKind::Service, 25);
+    for replicas in [17, 32, 33] {
+        let PermanentConfig::Service(service) = &mut value.workload else {
+            unreachable!()
+        };
+        service.replicas = replicas;
+        assert_eq!(value.validate().is_ok(), replicas <= 32);
+    }
+    let PermanentConfig::Service(service) = &mut value.workload else {
+        unreachable!()
+    };
+    service.replicas = 2;
+    service.containers[0].ports = vec![ServicePort {
+        name: "web".into(),
+        port: 8080,
+    }];
+    service.containers[1].ports = vec![ServicePort {
+        name: "worker".into(),
+        port: 8080,
+    }];
+    assert_eq!(value.validate(), Err(ErrorCode::InvalidRequest));
+}
+
+#[test]
+fn mac_hypervisor_capability_is_required_for_isolated_service() {
+    let (tx, _, _, project) = fixture_with_project();
+    let mut host = fixture_node(&tx, HOST);
+    host.inventory.platform = HostPlatform::Macos;
+    host.inventory.memory_bytes = 512 << 20;
+    host.cluster.budgets.permanent.memory_bytes = 256 << 20;
+    host.cluster.roles.host.insert(HostRole::Container);
+    let request = spec(PermanentKind::Service, 25)
+        .placement_for(project, &host)
+        .unwrap();
+    let ledger = CapacityLedger::default();
+    for capability in [None, Some(false), Some(true)] {
+        host.inventory.virtualisation = Some(VirtualisationInventory {
+            kvm: None,
+            apple_virtualization: capability,
+            nested: None,
+            windows_uefi: None,
+            windows_vtpm: None,
+        });
+        let result = place(PlacementSnapshot {
+            request: &request,
+            nodes: &[PlacementNode {
+                node: &host,
+                ledger: &ledger,
+            }],
+            assignment_reserved: false,
+        });
+        assert_eq!(
+            matches!(result, PlacementDecision::Place { .. }),
+            capability == Some(true)
+        );
+    }
+}
+
+#[test]
+fn drift_allows_only_the_recorded_drifter_and_blocks_delete() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let vm = object(project, PermanentKind::Vm, 1009);
+    let stack = PermanentManager::Stack { id: id(91) };
+    let other = PermanentManager::Stack { id: id(92) };
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(vm, spec(PermanentKind::Vm, 10), stack),
+        ),
+    );
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            2,
+            Some(1),
+            patch_spec(vm, serde_json::json!({"name":"drift"})),
+        ),
+    ));
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                owner,
+                3,
+                Some(2),
+                Mutation::EditPermanent {
+                    object: vm,
+                    patch: serde_json::json!({"name":"third"}),
+                    manager: other,
+                }
+            )
+        ),
+        Applied::Rejected(ErrorCode::PermanentManagementConflict)
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(owner, 4, Some(2), Mutation::DeletePermanent { object: vm })
+        ),
+        Applied::Rejected(ErrorCode::PermanentManagementConflict)
+    );
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            5,
+            Some(2),
+            patch_spec(vm, serde_json::json!({"name":"still-drifting"})),
+        ),
+    ));
+    let direct = object(project, PermanentKind::Vm, 1011);
+    resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            6,
+            None,
+            create(
+                direct,
+                spec(PermanentKind::Vm, 10),
+                PermanentManager::Direct,
+            ),
+        ),
+    ));
+    let drifted = resource_reply(run(
+        &mut tx,
+        command(
+            owner,
+            7,
+            Some(1),
+            Mutation::EditPermanent {
+                object: direct,
+                patch: serde_json::json!({"name":"stack-edit"}),
+                manager: stack,
+            },
+        ),
+    ));
+    assert_eq!(drifted.managed_by, PermanentManager::Direct);
+    assert_eq!(
+        run(
+            &mut tx,
+            command(
+                owner,
+                8,
+                Some(2),
+                Mutation::DeletePermanent { object: direct }
+            )
+        ),
+        Applied::Rejected(ErrorCode::PermanentManagementConflict)
+    );
+}
+
+#[test]
+fn fenced_scale_down_clears_the_retired_replica_and_its_uncertainty() {
+    let (mut tx, _, owner, project) = fixture_with_project();
+    let mut host = fixture_node(&tx, HOST);
+    host.cluster.roles.host.insert(HostRole::Container);
+    host.cluster.tenancy = NodeTenancy::Dedicated {
+        organisation_id: project.organisation_id,
+    };
+    put_node(&mut tx, host.clone());
+    let service = object(project, PermanentKind::Service, 1010);
+    let intent = spec(PermanentKind::Service, 10);
+    run(
+        &mut tx,
+        command(
+            owner,
+            1,
+            None,
+            create(service, intent.clone(), PermanentManager::Direct),
+        ),
+    );
+    run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            2,
+            None,
+            Mutation::Assign {
+                node: HOST,
+                expected_revision: 1,
+                workload_id: permanent_assignment(service, 1),
+                request: intent.placement_for(project, &host).unwrap(),
+            },
+        ),
+    );
+    let grant = permit(&mut tx, service, HOST, 1, 1, 3);
+    let uncertain = resource_reply(observe(
+        &mut tx,
+        service,
+        grant,
+        1,
+        1,
+        ReplicaState::Uncertain,
+        4,
+    ));
+    let downscale = patch_spec(
+        service,
+        serde_json::json!({"workload":{"config":{"replicas":1}}}),
+    );
+    assert_eq!(
+        run(
+            &mut tx,
+            command(owner, 5, Some(uncertain.version), downscale.clone())
+        ),
+        Applied::Rejected(ErrorCode::PermanentBusy)
+    );
+    run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            6,
+            None,
+            Mutation::SetPlacementHold {
+                node: HOST,
+                expected_revision: 2,
+                hold: PlacementHold {
+                    fenced: true,
+                    draining: false,
+                },
+            },
+        ),
+    );
+    run(
+        &mut tx,
+        command(
+            Actor::Node(CONTROL),
+            7,
+            None,
+            Mutation::SetPlacementHold {
+                node: HOST,
+                expected_revision: 3,
+                hold: PlacementHold::default(),
+            },
+        ),
+    );
+    let downscaled = resource_reply(run(
+        &mut tx,
+        command(owner, 8, Some(uncertain.version), downscale),
+    ));
+    assert!(downscaled.observed.is_empty());
+    assert!(!downscaled
+        .conditions
+        .iter()
+        .any(|condition| condition.kind == PermanentConditionType::HostUncertain));
 }

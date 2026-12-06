@@ -1445,3 +1445,45 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_project_list_and_watch_are_bounded_at_scale
+
+  - capabilities:
+      - feature:permanent-execution-identity
+      - feature:permanent-retiring-permit
+      - feature:permanent-durable-fence
+      - command:FencePermanentExecution
+      - feature:permanent-terminal-receipt-capacity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::execution_evidence_does_not_transfer_between_permits
+          - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse
+
+  - capabilities:
+      - feature:permanent-safe-scaling
+      - feature:permanent-size-drain
+      - feature:permanent-report-wire-limit
+      - feature:permanent-management-drift-exclusion
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::scale_checks_only_retired_slots_and_placement_changes_check_live_slots
+          - canaveral_domain::apply::cluster_tests::permanent_tests::fenced_scale_down_clears_the_retired_replica_and_its_uncertainty
+          - canaveral_domain::apply::cluster_tests::permanent_tests::overlimit_components_can_drain_and_new_resources_check_max_size
+          - canaveral_domain::apply::cluster_tests::permanent_tests::report_sequence_stays_within_the_wire_limit
+          - canaveral_domain::apply::cluster_tests::permanent_tests::drift_allows_only_the_recorded_drifter_and_blocks_delete
+          - canaveral_domain::apply::cluster_tests::permanent_tests::service_limits_and_duplicate_ports_are_pinned
+          - canaveral_domain::apply::cluster_tests::permanent_tests::mac_hypervisor_capability_is_required_for_isolated_service
+
+  - capabilities:
+      - feature:permanent-merge-patch
+      - feature:permanent-key-receipts
+      - feature:permanent-additive-responses
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
+          - contract_lint::permanent_additive_responses_and_architecture_principle
+          - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types

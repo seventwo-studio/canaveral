@@ -241,7 +241,14 @@ pub(crate) fn allocation(
         }
         WorkloadKind::IsolatedService => {
             node.cluster.roles.host.contains(&HostRole::Vm)
-                && (node.inventory.platform == HostPlatform::Macos || kvm)
+                && match node.inventory.platform {
+                    HostPlatform::Macos => node
+                        .inventory
+                        .virtualisation
+                        .as_ref()
+                        .is_some_and(|caps| caps.apple_virtualization == Some(true)),
+                    HostPlatform::Linux => kvm,
+                }
         }
     };
     if !platform_matches {

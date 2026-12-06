@@ -174,7 +174,8 @@ impl Reply {
                         &value,
                     );
                 } else {
-                    let optional = name == "Set-Cookie"
+                    let optional = (self.status == 412 && name == "ETag")
+                        || name == "Set-Cookie"
                         || (method == Method::PUT
                             && template == "/organisations/{organisationId}"
                             && name.starts_with("Canaveral-"))
@@ -4371,6 +4372,7 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
             &project,
             noun,
         ];
+        let operation = Uuid::new_v4().to_string();
         let call = |tail: &[&str]| {
             base.iter()
                 .copied()
@@ -4378,13 +4380,23 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        let output = call(&["create", "--spec", filename.to_str().unwrap()]);
+        let chosen = Uuid::new_v4().to_string();
+        let mut output = call(&["create", &chosen, "--spec", filename.to_str().unwrap()]);
+        output.splice(0..0, ["--operation-id".into(), operation]);
         let created = cli(
             &server,
             &session,
             &output.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .await;
+        let replay = cli(
+            &server,
+            &session,
+            &output.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(created, replay);
+        assert_eq!(created["id"], chosen);
         let object = created["id"].as_str().unwrap();
         let list = call(&["list"]);
         let list = cli(
@@ -4415,7 +4427,7 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
         .await;
         assert_eq!(managed["managedBy"]["id"], stack);
         spec.name = "edited-fixture".into();
-        std::fs::write(&filename, json!(spec).to_string()).unwrap();
+        std::fs::write(&filename, json!({"name": spec.name}).to_string()).unwrap();
         let edit = call(&[
             "edit",
             object,
@@ -4472,5 +4484,95 @@ async fn permanent_cli_and_project_watch_use_the_same_resource_versions() {
             .await;
         hidden.identical_missing(&absent);
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permanent_partial_writes_require_versions_and_redact_write_only_receipts() {
+    let mut f = Fixture::build().await;
+    seed_permanent_matrix(&mut f, PermanentKind::Service).await;
+    let server = f.serve().await;
+    let path = format!("{}/services/{}", f.project_path(), id(995));
+    let manage = format!("{path}/management");
+    let owner = f.auth("project_owner");
+    let key = f.auth("permanent_key");
+    server
+        .send(Method::GET, &path, key, None, None)
+        .await
+        .code(ErrorCode::NotFound);
+    server
+        .send(Method::DELETE, &path, owner, None, None)
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    server
+        .send(
+            Method::PUT,
+            &manage,
+            owner,
+            Some(json!({"manager":{"kind":"direct"}})),
+            None,
+        )
+        .await
+        .code(ErrorCode::PreconditionRequired);
+    let operation = id(4_000);
+    let patch = Some(json!({"spec":{"workload":{"config":{"replicas":2}}}}));
+    let edited = server
+        .send_id(Method::PATCH, &path, key, patch.clone(), Some(1), operation)
+        .await;
+    edited.assert_status(200);
+    assert_eq!(edited.json(), json!({"version":2}));
+    assert_eq!(edited.headers["etag"], "\"2\"");
+    let replay = server
+        .send_id(Method::PATCH, &path, key, patch, Some(1), operation)
+        .await;
+    assert_eq!(replay.bytes, edited.bytes);
+    let current = server
+        .send(Method::GET, &path, owner, None, None)
+        .await
+        .json();
+    assert_eq!(current["spec"]["name"], "fixture");
+    assert_eq!(current["spec"]["workload"]["config"]["replicas"], 2);
+    assert_eq!(
+        current["spec"]["workload"]["config"]["containers"][0]["name"],
+        "web"
+    );
+    assert_eq!(current["conditions"][0]["type"], "reference_unresolved");
+    let conflict = server.send(Method::DELETE, &path, key, None, Some(1)).await;
+    conflict.code(ErrorCode::VersionConflict);
+    assert_eq!(conflict.headers["etag"], "\"2\"");
+    let removing = server.send(Method::DELETE, &path, key, None, Some(2)).await;
+    assert_eq!(removing.json(), json!({"version":3}));
+
+    let vm_path = format!("{}/vms/{}", f.project_path(), id(496));
+    let vm = permanent_spec(PermanentKind::Vm);
+    let created = server
+        .send(Method::PUT, &vm_path, key, Some(json!({"spec":vm})), None)
+        .await;
+    assert_eq!(created.json(), json!({"version":1}));
+    let win = server.send(Method::PATCH, &vm_path, owner, Some(json!({
+        "spec":{"workload":{"config":{"architecture":"x86_64","boot":{
+            "platform":"windows","image":null,"installMedia":{"id":id(496)},"uefi":true,"vtpm":true
+        }}}}
+    })), Some(1)).await;
+    win.assert_status(200);
+    let intent = win.json();
+    assert!(intent["spec"]["workload"]["config"]["boot"]
+        .get("image")
+        .is_none());
+    assert_eq!(
+        intent["spec"]["workload"]["config"]["resources"]["cpuMillicores"],
+        100
+    );
+    server
+        .send(
+            Method::PATCH,
+            &vm_path,
+            owner,
+            Some(json!({"spec":{"name":null}})),
+            Some(2),
+        )
+        .await
+        .code(ErrorCode::InvalidRequest);
+
     server.stop().await;
 }

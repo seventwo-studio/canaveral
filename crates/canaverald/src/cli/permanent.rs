@@ -33,7 +33,7 @@ impl Kind {
 #[derive(Subcommand)]
 pub(super) enum Command {
     Create {
-        id: Option<Uuid>,
+        id: Uuid,
         #[arg(long)]
         spec: PathBuf,
     },
@@ -72,7 +72,7 @@ pub(super) enum Command {
     },
 }
 
-fn read_spec(path: &Path) -> Result<PermanentSpec, Failure> {
+fn read_spec(path: &Path) -> Result<Value, Failure> {
     use std::io::Read;
     let file =
         std::fs::File::open(path).map_err(|_| crate::local("could not read resource spec"))?;
@@ -95,10 +95,12 @@ impl Command {
         kind: Kind,
     ) -> Result<Value, Failure> {
         let base = format!("/organisations/{org}/projects/{project}/{}s", kind.name());
-        match self {
+        let list = matches!(&self, Self::List(_));
+        let response = match self {
             Self::Create { id, spec } => {
-                let id = id.unwrap_or_else(Uuid::new_v4);
-                api.put(&format!("{base}/{id}"), json!({"spec": read_spec(&spec)?}))
+                let value = read_spec(&spec)?;
+                PermanentSpec::decode_write(value.clone()).map_err(Failure::Api)?;
+                api.put(&format!("{base}/{id}"), json!({"spec": value}))
                     .await
             }
             Self::List(page) => page.get(api, &base).await,
@@ -125,8 +127,12 @@ impl Command {
             Self::Release { id, version } => {
                 manage(api, &base, id, version, PermanentManager::Direct).await
             }
-            Self::Watch { cursor } => watch(api, kind, org, project, cursor.as_deref()).await,
-        }
+            Self::Watch { cursor } => {
+                return watch(api, kind, org, project, cursor.as_deref()).await
+            }
+        }?;
+        validate_response(&response, kind, list)?;
+        Ok(response)
     }
 }
 
@@ -213,6 +219,12 @@ async fn watch(
             if let Message::Text(text) = message.map_err(|_| Failure::Network)? {
                 let value: Value = serde_json::from_str(&text).map_err(|_| Failure::Network)?;
                 if value["type"] == "checkpoint" || value["subject"]["kind"] == kind.name() {
+                    if value["type"] == "upsert" {
+                        validate_resource(&value["resource"], kind)?;
+                    }
+                    if !value["cursor"].is_string() {
+                        return Err(Failure::Network);
+                    }
                     let _ = stream.close(None).await;
                     return Ok(value);
                 }
@@ -222,4 +234,73 @@ async fn watch(
     })
     .await
     .map_err(|_| Failure::Network)?
+}
+
+fn validate_resource(value: &Value, kind: Kind) -> Result<(), Failure> {
+    let resource: canaveral_domain::PermanentResource =
+        serde_json::from_value(value.clone()).map_err(|_| Failure::Network)?;
+    if resource.spec.kind().path().trim_end_matches('s') != kind.name() {
+        return Err(Failure::Network);
+    }
+    Ok(())
+}
+
+fn validate_response(value: &Value, kind: Kind, list: bool) -> Result<(), Failure> {
+    if list {
+        let items = value.get("items").ok_or(Failure::Network)?;
+        for resource in items.as_array().ok_or(Failure::Network)? {
+            validate_resource(resource, kind)?;
+        }
+        for field in ["nextCursor", "watchCursor"] {
+            if !value
+                .get(field)
+                .is_some_and(|cursor| cursor.is_null() || cursor.is_string())
+            {
+                return Err(Failure::Network);
+            }
+        }
+        Ok(())
+    } else {
+        validate_resource(value, kind)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_requires_resource_id_and_validates_known_response_types() {
+        let mut args = vec![
+            "canaverald",
+            "permanent",
+            "--organisation",
+            "00000000-0000-0000-0000-000000000001",
+            "--project",
+            "00000000-0000-0000-0000-000000000002",
+            "route",
+            "create",
+            "--spec",
+            "fixture.json",
+        ];
+        assert!(super::super::Args::try_parse_from(&args).is_err());
+        args.push("00000000-0000-0000-0000-000000000003");
+        assert!(super::super::Args::try_parse_from(args).is_ok());
+        let id = Uuid::from_u128(1);
+        let mut body = json!({
+            "id": id, "project":{"organisationId":id,"projectId":id}, "version":1,"generation":1,
+            "state":"desired","managedBy":{"kind":"direct","future":1},"drift":null,"observed":[],"conditions":[],
+            "spec":{"schemaVersion":1,"name":"fixture","workload":{"kind":"route","config":{
+                "listener":{"kind":"tcp","port":8080,"future":1},
+                "backend":{"kind":"service","serviceId":id,"port":"web"},"audience":"mesh_only"}}},
+            "items":true
+        });
+        assert!(validate_response(&body, Kind::Route, false).is_ok());
+        body["spec"]["workload"]["config"]["listener"]["port"] = json!("8080");
+        assert!(matches!(
+            validate_response(&body, Kind::Route, false),
+            Err(Failure::Network)
+        ));
+    }
 }

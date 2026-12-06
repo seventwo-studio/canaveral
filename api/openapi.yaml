@@ -123,7 +123,10 @@ paths:
           description: Success
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/VmResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VmResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -143,7 +146,7 @@ paths:
     patch:
       operationId: editVm
       x-domain-binding: "Mutation::EditPermanent"
-      summary: Replace desired state for VM resource
+      summary: Edit desired state for VM resource
       description: Writes normally come from the direct manager. A stack assertion requires a project owner.
       x-authorization:
         - action: write_permanent
@@ -160,13 +163,16 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/VmWrite"}
+            schema: {$ref: "#/components/schemas/PermanentPatch"}
       responses:
         "200":
           description: Success
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/VmResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VmResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -178,6 +184,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -204,7 +211,10 @@ paths:
           description: Deletion recorded. The resource remains visible until removal is confirmed.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/VmResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/VmResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -216,6 +226,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -263,6 +274,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -371,7 +383,10 @@ paths:
           description: Success
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/ServiceResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/ServiceResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -391,7 +406,7 @@ paths:
     patch:
       operationId: editService
       x-domain-binding: "Mutation::EditPermanent"
-      summary: Replace desired state for service resource
+      summary: Edit desired state for service resource
       description: Writes normally come from the direct manager. A stack assertion requires a project owner.
       x-authorization:
         - action: write_permanent
@@ -408,13 +423,16 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/ServiceWrite"}
+            schema: {$ref: "#/components/schemas/PermanentPatch"}
       responses:
         "200":
           description: Success
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/ServiceResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/ServiceResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -426,6 +444,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -452,7 +471,10 @@ paths:
           description: Deletion recorded. The resource remains visible until removal is confirmed.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/ServiceResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/ServiceResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -464,6 +486,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -511,6 +534,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -619,7 +643,10 @@ paths:
           description: Success
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/RouteResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/RouteResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -639,7 +666,7 @@ paths:
     patch:
       operationId: editRoute
       x-domain-binding: "Mutation::EditPermanent"
-      summary: Replace desired state for route resource
+      summary: Edit desired state for route resource
       description: Writes normally come from the direct manager. A stack assertion requires a project owner.
       x-authorization:
         - action: write_permanent
@@ -656,13 +683,16 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/RouteWrite"}
+            schema: {$ref: "#/components/schemas/PermanentPatch"}
       responses:
         "200":
           description: Success
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/RouteResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/RouteResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -674,6 +704,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -700,7 +731,10 @@ paths:
           description: Deletion recorded. The resource remains visible until removal is confirmed.
           content:
             application/json:
-              schema: {$ref: "#/components/schemas/RouteResource"}
+              schema:
+                anyOf:
+                  - {$ref: "#/components/schemas/RouteResource"}
+                  - {$ref: "#/components/schemas/PermanentWriteReceipt"}
           headers:
             ETag:
               schema: {type: string, pattern: '^"[1-9][0-9]*"$'}
@@ -712,6 +746,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -759,6 +794,7 @@ paths:
         "408": {$ref: "#/components/responses/Problem408"}
         "409": {$ref: "#/components/responses/Problem409"}
         "410": {$ref: "#/components/responses/Problem410"}
+        "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
         "428": {$ref: "#/components/responses/Problem428"}
@@ -3368,6 +3404,10 @@ components:
                   code:
                     enum: [cursor_expired]
     Problem412:
+      headers:
+        ETag:
+          description: Current resource version on authorized permanent mutations.
+          schema: {type: string}
       description: Resource version changed
       content:
         application/problem+json:
@@ -3484,43 +3524,36 @@ components:
   schemas:
     ImageRef:
       type: object
-      additionalProperties: false
       required: [ id ]
       properties:
         id: { $ref: "#/components/schemas/Id" }
     VolumeRef:
       type: object
-      additionalProperties: false
       required: [ id ]
       properties:
         id: { $ref: "#/components/schemas/Id" }
     SecretRef:
       type: object
-      additionalProperties: false
       required: [ id ]
       properties:
         id: { $ref: "#/components/schemas/Id" }
     PermanentManager:
       oneOf:
         - type: object
-          additionalProperties: false
           required: [ kind ]
           properties:
             kind: { const: direct }
         - type: object
-          additionalProperties: false
           required: [ kind, id ]
           properties:
             kind: { const: stack }
             id: { $ref: "#/components/schemas/Id" }
         - type: object
-          additionalProperties: false
           required: [ kind, id ]
           properties:
             kind: { const: gitops }
             id: { $ref: "#/components/schemas/Id" }
         - type: object
-          additionalProperties: false
           required: [ kind, id ]
           properties:
             kind: { const: terraform }
@@ -3528,12 +3561,10 @@ components:
     PermanentWriteManager:
       oneOf:
         - type: object
-          additionalProperties: false
           required: [ kind ]
           properties:
             kind: { const: direct }
         - type: object
-          additionalProperties: false
           required: [ kind, id ]
           properties:
             kind: { const: stack }
@@ -3541,19 +3572,16 @@ components:
     PermanentVmBoot:
       oneOf:
         - type: object
-          additionalProperties: false
           required: [ platform, image ]
           properties:
             platform: { const: linux }
             image: { $ref: "#/components/schemas/ImageRef" }
         - type: object
-          additionalProperties: false
           required: [ platform, image ]
           properties:
             platform: { const: macos }
             image: { $ref: "#/components/schemas/ImageRef" }
         - type: object
-          additionalProperties: false
           required: [ platform, installMedia, uefi, vtpm ]
           properties:
             platform: { const: windows }
@@ -3562,12 +3590,11 @@ components:
             vtpm: { const: true }
     PermanentVmConfig:
       type: object
-      additionalProperties: false
       required: [ architecture, resources, boot, volumes, secrets ]
       properties:
         architecture:
           enum: [ aarch64, x86_64 ]
-        resources: { $ref: "#/components/schemas/ResourceAmounts" }
+        resources: { $ref: "#/components/schemas/PermanentResourceAmounts" }
         boot: { $ref: "#/components/schemas/PermanentVmBoot" }
         volumes:
           type: array
@@ -3583,7 +3610,6 @@ components:
       enum: [ always, on_failure, never ]
     PermanentHealthCheck:
       type: object
-      additionalProperties: false
       required: [ port, intervalSeconds, timeoutSeconds, failureThreshold ]
       properties:
         port: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
@@ -3592,19 +3618,17 @@ components:
         failureThreshold: { type: integer, minimum: 1, maximum: 20 }
     PermanentServicePort:
       type: object
-      additionalProperties: false
       required: [ name, port ]
       properties:
         name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
         port: { type: integer, minimum: 1, maximum: 65535 }
     PermanentContainer:
       type: object
-      additionalProperties: false
       required: [ name, image, resources, ports, restartPolicy, volumes, secrets ]
       properties:
         name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
         image: { $ref: "#/components/schemas/ImageRef" }
-        resources: { $ref: "#/components/schemas/ResourceAmounts" }
+        resources: { $ref: "#/components/schemas/PermanentResourceAmounts" }
         ports:
           type: array
           items: { $ref: "#/components/schemas/PermanentServicePort" }
@@ -3626,8 +3650,8 @@ components:
           minItems: 0
           maxItems: 8
     PermanentServiceConfig:
+      description: Tenant quota counts declared resources. Isolated placements provisionally add 100 millicores and 128 MiB per replica to the node ledger.
       type: object
-      additionalProperties: false
       required: [ architecture, containers, replicas ]
       properties:
         architecture:
@@ -3640,19 +3664,16 @@ components:
         replicas: { type: integer, minimum: 1, maximum: 32 }
     PermanentRouteConfig:
       type: object
-      additionalProperties: false
       required: [ listener, backend, audience ]
       properties:
         listener:
           oneOf:
             - type: object
-              additionalProperties: false
               required: [ kind, hostname ]
               properties:
                 kind: { const: https }
                 hostname: { type: string, minLength: 3, maxLength: 253 }
             - type: object
-              additionalProperties: false
               required: [ kind, port ]
               properties:
                 kind: { const: tcp }
@@ -3660,14 +3681,12 @@ components:
         backend:
           oneOf:
             - type: object
-              additionalProperties: false
               required: [ kind, serviceId, port ]
               properties:
                 kind: { const: service }
                 serviceId: { $ref: "#/components/schemas/Id" }
                 port: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
             - type: object
-              additionalProperties: false
               required: [ kind, requestId, port ]
               properties:
                 kind: { const: environment }
@@ -3679,7 +3698,7 @@ components:
       enum: [ desired, deleting ]
     PermanentReplicaState:
       enum: [ starting, ready, not_ready, stopped, uncertain ]
-    PermanentCondition:
+    PermanentConditionType:
       enum:
         [
           reference_unresolved,
@@ -3690,11 +3709,34 @@ components:
           management_drift,
           deletion_pending
         ]
-    PermanentReplicaReport:
+    PermanentCondition:
+      type: object
+      required: [type, reason]
+      properties:
+        type: {$ref: '#/components/schemas/PermanentConditionType'}
+        reason: {type: string}
+        message: {type: string}
+        choices: {type: array, items: {type: string}}
+    PermanentWriteReceipt:
       type: object
       additionalProperties: false
-      required: [ replica, generation, sequence, state, exits, restarts, stopEvidence ]
+      required: [version]
       properties:
+        version: {$ref: '#/components/schemas/Version'}
+    PermanentPatch:
+      type: object
+      additionalProperties: false
+      required: [spec]
+      properties:
+        spec:
+          type: object
+          description: RFC 7396 merge patch on the stored spec. Omitted keys are preserved, null removes an optional key and arrays are replaced in full.
+        manager: {$ref: '#/components/schemas/PermanentWriteManager'}
+    PermanentReplicaReport:
+      type: object
+      required: [ permitId, replica, generation, sequence, state, exits, restarts, stopEvidence ]
+      properties:
+        permitId: {$ref: "#/components/schemas/Version"}
         replica: { type: integer, minimum: 0, maximum: 31 }
         generation: { $ref: "#/components/schemas/Version" }
         sequence: { $ref: "#/components/schemas/Version" }
@@ -3707,20 +3749,17 @@ components:
             - { type: "null" }
     PermanentManagement:
       type: object
-      additionalProperties: false
       required: [ manager ]
       properties:
         manager: { $ref: "#/components/schemas/PermanentWriteManager" }
     VmSpec:
       type: object
-      additionalProperties: false
       required: [ schemaVersion, name, workload ]
       properties:
         schemaVersion: { const: 1 }
         name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
         workload:
           type: object
-          additionalProperties: false
           required: [ kind, config ]
           properties:
             kind: { const: vm }
@@ -3734,11 +3773,10 @@ components:
         manager: { $ref: "#/components/schemas/PermanentWriteManager" }
     VmResource:
       type: object
-      additionalProperties: false
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
       properties:
         id: { $ref: "#/components/schemas/Id" }
-        project: { $ref: "#/components/schemas/ProjectScope" }
+        project: { $ref: "#/components/schemas/PermanentProjectScope" }
         spec: { $ref: "#/components/schemas/VmSpec" }
         version: { $ref: "#/components/schemas/Version" }
         generation: { $ref: "#/components/schemas/Version" }
@@ -3761,7 +3799,6 @@ components:
           uniqueItems: true
     VmPage:
       type: object
-      additionalProperties: false
       required: [ items, nextCursor, watchCursor ]
       properties:
         items:
@@ -3776,14 +3813,12 @@ components:
         watchCursor: { $ref: "#/components/schemas/Cursor" }
     ServiceSpec:
       type: object
-      additionalProperties: false
       required: [ schemaVersion, name, workload ]
       properties:
         schemaVersion: { const: 1 }
         name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
         workload:
           type: object
-          additionalProperties: false
           required: [ kind, config ]
           properties:
             kind: { const: service }
@@ -3797,11 +3832,10 @@ components:
         manager: { $ref: "#/components/schemas/PermanentWriteManager" }
     ServiceResource:
       type: object
-      additionalProperties: false
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
       properties:
         id: { $ref: "#/components/schemas/Id" }
-        project: { $ref: "#/components/schemas/ProjectScope" }
+        project: { $ref: "#/components/schemas/PermanentProjectScope" }
         spec: { $ref: "#/components/schemas/ServiceSpec" }
         version: { $ref: "#/components/schemas/Version" }
         generation: { $ref: "#/components/schemas/Version" }
@@ -3824,7 +3858,6 @@ components:
           uniqueItems: true
     ServicePage:
       type: object
-      additionalProperties: false
       required: [ items, nextCursor, watchCursor ]
       properties:
         items:
@@ -3839,14 +3872,12 @@ components:
         watchCursor: { $ref: "#/components/schemas/Cursor" }
     RouteSpec:
       type: object
-      additionalProperties: false
       required: [ schemaVersion, name, workload ]
       properties:
         schemaVersion: { const: 1 }
         name: { type: string, minLength: 1, maxLength: 63, pattern: "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$" }
         workload:
           type: object
-          additionalProperties: false
           required: [ kind, config ]
           properties:
             kind: { const: route }
@@ -3860,11 +3891,10 @@ components:
         manager: { $ref: "#/components/schemas/PermanentWriteManager" }
     RouteResource:
       type: object
-      additionalProperties: false
       required: [ id, project, spec, version, generation, state, managedBy, drift, observed, conditions ]
       properties:
         id: { $ref: "#/components/schemas/Id" }
-        project: { $ref: "#/components/schemas/ProjectScope" }
+        project: { $ref: "#/components/schemas/PermanentProjectScope" }
         spec: { $ref: "#/components/schemas/RouteSpec" }
         version: { $ref: "#/components/schemas/Version" }
         generation: { $ref: "#/components/schemas/Version" }
@@ -3887,7 +3917,6 @@ components:
           uniqueItems: true
     RoutePage:
       type: object
-      additionalProperties: false
       required: [ items, nextCursor, watchCursor ]
       properties:
         items:
@@ -3900,6 +3929,34 @@ components:
             - { $ref: "#/components/schemas/Cursor" }
             - { type: "null" }
         watchCursor: { $ref: "#/components/schemas/Cursor" }
+    PermanentResourceAmounts:
+      type: "object"
+      required: ["cpuMillicores","memoryBytes","diskBytes","gpuMemoryBytes"]
+      properties:
+        cpuMillicores:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+        memoryBytes:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+        diskBytes:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+        gpuMemoryBytes:
+          type: "integer"
+          minimum: 0
+          maximum: 9007199254740991
+    PermanentProjectScope:
+      type: object
+      required:
+        - organisationId
+        - projectId
+      properties:
+        organisationId: {$ref: '#/components/schemas/Id'}
+        projectId: {$ref: '#/components/schemas/Id'}
     EphemeralKind:
       enum: [linux_sandbox, desktop, mobile_device, browser_session]
     EphemeralState:

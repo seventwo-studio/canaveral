@@ -619,6 +619,7 @@ fn samples() -> Golden {
         id,
     };
     let report = ReplicaReport {
+        permit_id: 1,
         replica: 0,
         generation: 1,
         sequence: 2,
@@ -628,6 +629,14 @@ fn samples() -> Golden {
         stop_evidence: Some(StopEvidence::ExitConfirmed),
     };
     let permanent_mutations = [
+        (
+            Actor::Node(node),
+            Mutation::FencePermanentExecution {
+                object: permanent_object,
+                replica: 0,
+                permit_id: 1,
+            },
+        ),
         (
             Actor::Session(verifier),
             Mutation::CreatePermanent {
@@ -640,7 +649,7 @@ fn samples() -> Golden {
             Actor::Session(verifier),
             Mutation::EditPermanent {
                 object: permanent_object,
-                spec: Box::new(vm_spec.clone()),
+                patch: serde_json::json!({"name":"edited"}),
                 manager: PermanentManager::Stack { id },
             },
         ),
@@ -735,8 +744,8 @@ fn samples() -> Golden {
             drift: Some(PermanentManager::Direct),
             observed: vec![report.clone()],
             conditions: [
-                PermanentCondition::ReferenceUnresolved,
-                PermanentCondition::ManagementDrift,
+                PermanentConditionType::ReferenceUnresolved.condition(),
+                PermanentConditionType::ManagementDrift.condition(),
             ]
             .into_iter()
             .collect(),
@@ -866,6 +875,9 @@ fn samples() -> Golden {
                 expires_at,
             }),
             Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: at + 15 }]),
+            Applied::PermanentPermit(ReportPermit { id: 1, reservation_revision: Some(2), node, generation: 1 }),
+            Applied::PermanentReceipt { version: 1 },
+            Applied::PermanentVersionConflict { version: 2 },
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
             Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
             Applied::Empty,

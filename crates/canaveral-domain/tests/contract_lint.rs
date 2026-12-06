@@ -773,3 +773,49 @@ fn resource_event_and_problem_samples_match_the_contract() {
     let body = serde_json::json!({"items": [candidate], "nextCursor": null});
     assert!(conforms(&root, &schemas["GrantCandidatePage"], &body));
 }
+
+#[test]
+fn permanent_additive_responses_and_architecture_principle() {
+    let root: Value = serde_yaml_ng::from_str(CONTRACT).unwrap();
+    let golden: Value = serde_json::from_str(include_str!("command_v2.json")).unwrap();
+    let mut vm = golden["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|value| {
+            let outcome: canaveral_domain::Outcome = serde_json::from_value(value.clone()).ok()?;
+            let canaveral_domain::Outcome::V1(canaveral_domain::Applied::Resource(
+                resource @ canaveral_domain::Resource::Permanent(_),
+            )) = outcome
+            else {
+                return None;
+            };
+            let body = resource.api_body().ok()?;
+            (body["spec"]["workload"]["kind"] == "vm").then_some(body)
+        })
+        .unwrap();
+    for pointer in [
+        "",
+        "/spec",
+        "/spec/workload",
+        "/spec/workload/config",
+        "/spec/workload/config/boot",
+        "/observed/0",
+        "/conditions/0",
+    ] {
+        vm.pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("futureField".into(), Value::Bool(true));
+    }
+    let schema = &root["components"]["schemas"]["VmResource"];
+    assert!(conforms(&root, schema, &vm));
+    vm["spec"]["schemaVersion"] = Value::String("1".into());
+    assert!(!conforms(&root, schema, &vm));
+
+    let architecture = include_str!("../../../docs/architecture.md");
+    assert!(architecture.contains("6. **Declared, then reconciled.** Every permanent resource"));
+    assert!(architecture.contains("| D36 | Service replica"));
+    assert!(architecture.contains("| D37 | Failing health checks"));
+}

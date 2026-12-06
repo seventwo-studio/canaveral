@@ -565,6 +565,21 @@ async fn dispatch<S: Store + 'static>(
             serde_json::json!({ "waitingOverLimit": waiting, "heldOverLimit": held }),
         )
         .into_response()),
+        Applied::PermanentVersionConflict { version } => {
+            let mut response = crate::ApiError(ErrorCode::VersionConflict).into_response();
+            set_etag(&mut response, version);
+            Ok(response)
+        }
+        Applied::PermanentReceipt { version } => {
+            let status = if expected == Method::PUT {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let mut response = (status, Json(json!({ "version": version }))).into_response();
+            set_etag(&mut response, version);
+            Ok(response)
+        }
         Applied::Resource(resource) => {
             let status = if expected == Method::PUT
                 && !matches!(
@@ -696,11 +711,15 @@ fn resource_response(status: StatusCode, resource: Resource) -> ApiResult<Respon
     let version = resource.version();
     let body = resource.api_body().map_err(|_| ErrorCode::Internal)?;
     let mut response = (status, Json(body)).into_response();
+    set_etag(&mut response, version);
+    Ok(response)
+}
+
+fn set_etag(response: &mut Response, version: Version) {
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&format!("\"{version}\"")).expect("numeric version"),
     );
-    Ok(response)
 }
 
 #[derive(Deserialize)]

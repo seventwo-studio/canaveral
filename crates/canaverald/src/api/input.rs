@@ -87,7 +87,7 @@ input!(EphemeralSubmit {
     preemptible: bool,
     queue_ttl_seconds: Option<u32>,
 });
-input!(PermanentWrite { spec: PermanentSpec, manager: Option<PermanentManager> });
+input!(PermanentWrite { spec: serde_json::Value, manager: Option<PermanentManager> });
 input!(PermanentManagementPut {
     manager: PermanentManager
 });
@@ -234,7 +234,7 @@ pub(super) async fn mutation(
             let input: PermanentWrite = body(request).await?;
             Mutation::CreatePermanent {
                 object: endpoint.object(&ids)?,
-                spec: Box::new(input.spec),
+                spec: Box::new(PermanentSpec::decode_write(input.spec)?),
                 manager: input.manager.unwrap_or_default(),
             }
         }
@@ -242,7 +242,7 @@ pub(super) async fn mutation(
             let input: PermanentWrite = body(request).await?;
             Mutation::EditPermanent {
                 object: endpoint.object(&ids)?,
-                spec: Box::new(input.spec),
+                patch: input.spec,
                 manager: input.manager.unwrap_or_default(),
             }
         }

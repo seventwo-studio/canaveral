@@ -25,7 +25,8 @@ project and ID. A final removal emits a delete event. Installation watch
 and operator views omit tenant resources. A project viewer can read and
 watch. A project member can also write. A `project:read` key can read and
 watch, and a `permanent:write` key can create, edit and delete. Keys can carry
-both actions. Project owners can explicitly adopt or release management.
+both actions. A write-only key receives only the version and ETag on success.
+An authorized version conflict carries the current ETag. Project owners can explicitly adopt or release management.
 
 The spec has `schemaVersion: 1`. Its workload tag determines its shape.
 A Linux VM references a project image. A macOS VM requires Apple silicon,
@@ -47,8 +48,10 @@ and sets `reference_unresolved`. It accepts no host paths. Routes also
 report `publication_pending`. Ephemeral route activation must later bind
 the concrete lease and its logical lifetime. This API has no expiry input.
 
-Use `PUT` to create with a client-chosen UUID. Use `PATCH` to replace the
-complete desired spec. `PATCH`, `DELETE` and `PUT …/management` require
+Use `PUT` to create with a client-chosen UUID. Use `PATCH` with an RFC 7396 merge patch in the `spec` field. Omitted keys
+stay intact, null removes an optional key, and arrays are replaced in full.
+Switching a tagged variant requires clearing fields of the old variant.
+Readers ignore additive response fields and validate known fields. `PATCH`, `DELETE` and `PUT …/management` require
 `If-Match` on the current ETag. All writes take an operation ID and replay
 the recorded outcome. The resource version increments on writes and host
 observations. The desired generation changes only when the spec changes.
@@ -57,8 +60,8 @@ Old observations stay visible with their own generation.
 The resource records `direct` or a `stack` manager with an ID. GitOps and
 Terraform tags are reserved. A spec edit by a different manager takes
 effect and records the editor as drift while keeping the original manager.
-The recorded manager receives `permanent_management_conflict` while drift
-is present. A project owner resolves drift through the conditional
+While drift exists, only the recorded drifter may edit. Other managers
+receive `permanent_management_conflict` until the project owner resolves it. A project owner resolves drift through the conditional
 management route. A stack assertion on a spec write also requires project
 ownership. Delete requires direct management without drift. Delete records
 `deleting`, retains capacity and returns the resource with its new ETag.
@@ -69,7 +72,8 @@ permanent intent or pending removals exist.
 
 The CLI uses `permanent --organisation ID --project ID vm|service|route`
 with `create`, `list`, `show`, `edit`, `delete`, `adopt`, `release` and
-`watch`. Create and edit read a JSON spec file. Watch reads one matching
+`watch`. Create requires the client-chosen ID, which is returned, and a JSON
+spec. Edit reads a JSON merge patch. Watch reads one matching
 event or checkpoint and returns its cursor for the next call.
 
 ## Quota and placement
@@ -91,23 +95,33 @@ replica on a candidate node. The resource dimensions sum across containers.
 On shared Linux and all Macs, placement includes a conservative per-replica
 runtime VM charge of 100 millicores and 128 MiB. Dedicated Linux uses direct
 container placement. Shared placement also needs the VM role and platform
-capability. Node ledger overhead is separate from the tenant's declared
+capability. An unknown or unavailable Mac hypervisor makes isolated
+service placement ineligible. Node ledger overhead is separate from the tenant's declared
 compute quota. The replacement for the conservative charge belongs with
 the organisation runtime VM and atomic ledger integration.
 
 ## Observations and next packages
 
-Control grants a generation and replica slot to a current node through
-`PermitPermanentReport`. The placement-backed kinds require the matching
-reservation under `permanent_assignment(object, replica)`. Routes require
-an active ingress role and eligible tenancy. A host report requires the
-current actor, permit and desired generation. Sequences and counters must
-advance monotonically within a generation. Only a host report can write
-observations, including exit counts, restart counts, readiness, uncertainty
-and positive stop evidence. Stop evidence remains reportable during
-deletion. An uncertain observation, missing proof or existing reservation
-blocks confirmation. Capacity-changing edits require previous execution
-to be cleared. The reconciler must couple assignment, permit and
+Control allocates a unique permit ID for one replica, desired generation and
+node incarnation. Compute permits also bind the ledger reservation revision
+at assignment. Routine reports use that permit's generation, ID and sequence.
+A retiring permit remains valid for stop evidence at its own generation.
+A new permit requires proof that its predecessor stopped or was fenced.
+Neither removal nor a higher incarnation supplies that proof. A committed
+fence records an incarnation watermark, or control attests positive proof
+for a specific permit via `FencePermanentExecution`. The latter can record
+proof for an old incarnation after re-enrolment. Clearing a scheduling hold
+does not clear durable fence evidence.
+
+A running reservation prevents quota release even with a stop report. An
+unpermitted slot with no reservation counts as stopped. Reconciliation must
+make the permit a prerequisite to execution, including ingress, and must
+prove stop or fencing before releasing a reservation. Routine observations
+and terminal progress have separate five-minute receipt budgets. Same-shape
+scale-up needs no stop. Scale-down clears the removed slots and their
+observations after evidence. Placement shape edits require the old slots to
+be clear. Above-limit components may stay flat or shrink, and new replicas
+must fit current policy. The reconciler must couple assignment, permit and
 generation to its supervised execution, and release the ledger only after
 verified stop or fencing. It must keep capacity while a run is uncertain.
 
@@ -117,6 +131,23 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 12 and Raft format 9. Open refuses
+The store uses schema and state format 13 and Raft format 10. Open refuses
 earlier stores before replay. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
+
+Conditions are objects with a type, stable reason code, and optional message
+and choices. Reconcilers can supply detail as they learn more.
+
+## Additive extensions
+
+Storage adds volume mount targets and access modes. The secret and container
+packages add injection names and typed command, argument and environment
+fields. Windows integration adds operator media authority while preserving the
+project image reference for other guests. Ingress ties an environment route
+to a concrete lease so request lifetime and garbage collection cannot change
+its target. These extensions add fields under the API compatibility rule.
+
+Stack and Terraform need an address that survives re-creation while deleted
+IDs remain reserved. Stable stack addresses, name uniqueness and unattended
+manager identity require a separate decision. Project owners can assert a
+stack ID today. Project keys default to direct management.

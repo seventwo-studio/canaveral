@@ -467,7 +467,7 @@ pub enum Mutation {
     },
     EditPermanent {
         object: Object,
-        spec: Box<PermanentSpec>,
+        patch: serde_json::Value,
         manager: PermanentManager,
     },
     DeletePermanent {
@@ -486,6 +486,11 @@ pub enum Mutation {
     ReportPermanent {
         object: Object,
         report: ReplicaReport,
+    },
+    FencePermanentExecution {
+        object: Object,
+        replica: u16,
+        permit_id: Version,
     },
     ConfirmPermanentRemoval {
         object: Object,
@@ -768,6 +773,13 @@ pub enum Applied {
     Resource(Resource),
     Session(Session),
     EphemeralNotices(Vec<crate::EphemeralNotice>),
+    PermanentPermit(crate::ReportPermit),
+    PermanentReceipt {
+        version: Version,
+    },
+    PermanentVersionConflict {
+        version: Version,
+    },
     Timed {
         outcome: Box<Applied>,
         expires_at: Timestamp,
