@@ -862,11 +862,13 @@ coverage:
         tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
   - capabilities:
       - feature:linux-mesh-reconnect-after-session-flush
+      - feature:linux-mesh-wire-grant-after-drift-recovery
     checks:
       - job: core/linux-mesh-wire
         tests:
           - canaveral_mesh::linux::native::qualification::linux_wire_fixture
           - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
+          - linux-mesh-fixture::the fixture grants the acknowledged revision after drift recovery
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.set_gate
       - mesh-linux-operation:LinuxClock.open
