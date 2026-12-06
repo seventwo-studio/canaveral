@@ -1189,6 +1189,55 @@ coverage:
         tests:
           - supervision::authority_save_crash_points_recover_without_accepting_older_records
           - supervision::legacy_empty_receipt_blocks_supervisor_admission
+  - capabilities:
+      - feature:firecracker-engine-selection
+      - feature:firecracker-minimal-device-rendering
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::firecracker::tests::selection_and_device_rendering_are_explicit]
+  - capabilities:
+      - feature:firecracker-engine-pins-and-digest-refusal
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::firecracker::tests::release_pins_and_digest_refusal]
+  - capabilities:
+      - error:VmErrorCode.FirecrackerEngineUnverified
+    checks:
+      - job: core/vm-driver
+        tests: [contract::complete_wire_vocabulary_roundtrips]
+      - job: core/vm-firecracker
+        tests: [firecracker_native::engine_refuses_unverified_executable]
+  - capabilities:
+      - feature:firecracker-durable-runtime-ownership
+    checks:
+      - job: core/vm-driver
+        tests: [canaveral_vm::qemu_owner::tests::firecracker_record_preserves_protected_runtime]
+  - capabilities:
+      - feature:firecracker-jailed-kvm-lifecycle
+      - feature:firecracker-isolated-tap-and-private-agent-bytes
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::jailed_lifecycle_and_network]
+  - capabilities:
+      - feature:firecracker-supervised-ownership
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::shared_supervised_driver_conformance]
+  - capabilities:
+      - feature:firecracker-launch-crash-recovery
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::crash_cut_cleanup]
+  - capabilities:
+      - feature:firecracker-preparation-and-destruction-crash-recovery
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::directory_transaction_recovery]
+  - capabilities:
+      - feature:firecracker-daemon-independent-deadline
+    checks:
+      - job: core/vm-firecracker
+        tests: [firecracker_native::deadline_after_launcher_death]
 
 unhosted:
   - capability: vm-native-kvm-boot
@@ -1203,3 +1252,5 @@ unhosted:
     reason: Requires authorized hosts and measured pre-wake inhibition and watchdog stop deadlines under driver or daemon stalls
   - capability: supervisor-native-replacement-worker-containment
     reason: Requires daemon wiring and approved host trials proving lingering workers cannot mutate an instance after binding replacement
+  - capability: firecracker-native-arm-and-host-reboot
+    reason: Requires ARM KVM and an authorized physical host reboot with persistent state

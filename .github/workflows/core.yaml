@@ -117,6 +117,23 @@ jobs:
       - run: cargo test -p canaveral-vm --features testing --lib --test linux_driver --test native --locked
       - run: node script/core/check-coverage.mjs --job core/vm-linux
 
+  vm-firecracker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+      - run: npm --prefix script/core ci --ignore-scripts --no-audit --no-fund
+      - run: bash script/core/build-firecracker-fixture.sh
+      - env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: bash script/core/run-firecracker-fixture.sh
+        run: cargo test -p canaveral-vm --features testing --test firecracker_native --target x86_64-unknown-linux-gnu --locked
+      - run: node script/core/check-coverage.mjs --job core/vm-firecracker
+
   apple-helper:
     runs-on: macos-26
     timeout-minutes: 20

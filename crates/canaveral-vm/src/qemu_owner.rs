@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) firecracker: Option<crate::firecracker::Runtime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) supervisor_verifier: Option<[u8; 32]>,
     pub(crate) handle: InstanceHandle,
     pub(crate) spec: VmSpec,
@@ -26,6 +28,27 @@ pub(crate) struct BaseStamp {
 mod tests {
     use super::*;
     use crate::OwnerFile;
+
+    #[test]
+    fn firecracker_record_preserves_protected_runtime() {
+        let bytes = include_str!("../tests/qemu-owner-protected-v1.json");
+        let mut value: serde_json::Value = serde_json::from_str(bytes).unwrap();
+        let runtime = serde_json::json!({
+            "engine_directory": "/verified-engines/v1.18.0/x86_64",
+            "uid": 47001,
+            "gid": 47001,
+        });
+        value["protected_owner_v1"]["firecracker"] = runtime.clone();
+        let parsed: OwnerFile<Record> = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+        let owner = parsed
+            .into_record(|record| record.supervisor_verifier.is_some())
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(owner.firecracker.unwrap()).unwrap(),
+            runtime
+        );
+    }
 
     #[test]
     fn qemu_owner_record_roundtrips_with_legacy_compatibility() {

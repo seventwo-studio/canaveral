@@ -73,6 +73,7 @@ pub fn run_helper(arguments: &[OsString]) -> Option<io::Result<()>> {
             result
         })()),
         BOOTSTRAP => Some(bootstrap(&arguments[1..])),
+        super::firecracker_adapter::ENTRY => Some(super::firecracker_adapter::run(&arguments[1..])),
         _ => None,
     }
 }
@@ -199,6 +200,8 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         || run.boot != boot
         || run.identity.is_some()
         || (owner.supervisor_verifier.is_some() && !run.supervised)
+        || (owner.firecracker.is_some()
+            && (owner.supervisor_verifier.is_none() || run.cgroup_subtree.is_none()))
         || super::halt_recorded(dir, &run).map_err(io::Error::other)?
         || BootInstant::from_nanos(run.startup_deadline_ns).expired()
     {
@@ -227,13 +230,21 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
             error,
         )
     })?;
-    let arguments = args::build(
-        &owner.spec,
-        dir,
-        run.software,
-        owner.firmware_code.as_deref(),
-        base.as_raw_fd(),
-    )?;
+    let arguments = if owner.firecracker.is_some() {
+        vec![
+            super::firecracker_adapter::ENTRY.to_owned(),
+            generation.to_string(),
+            base.as_raw_fd().to_string(),
+        ]
+    } else {
+        args::build(
+            &owner.spec,
+            dir,
+            run.software,
+            owner.firmware_code.as_deref(),
+            base.as_raw_fd(),
+        )?
+    };
     for path in [
         dir.join(QMP_SOCKET),
         dir.join(WATCH_SOCKET),

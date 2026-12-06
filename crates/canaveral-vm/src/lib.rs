@@ -7,6 +7,8 @@ use uuid::Uuid;
 #[cfg(any(target_os = "macos", feature = "testing"))]
 pub mod apple;
 pub mod apple_protocol;
+mod engine_store;
+pub mod firecracker;
 #[cfg(target_os = "linux")]
 pub mod qemu;
 #[cfg(any(test, target_os = "linux"))]
@@ -343,6 +345,7 @@ pub enum ErrorCode {
     DeadlineUnsupported,
     ProtectedHelperProtocolUnsupported,
     ExitNotAcknowledgeable,
+    FirecrackerEngineUnverified,
     HypervisorDidNotChangeState,
     InstanceAlreadyRunning,
     InstanceDirectoryIsNotPrivate,
