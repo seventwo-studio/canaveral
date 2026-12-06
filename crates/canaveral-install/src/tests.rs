@@ -1,20 +1,34 @@
 use super::*;
+#[cfg(test)]
 use crate::host::scratch_path;
 use crate::layout::{ENABLED, LABEL, LAUNCH_TARGET, UNIT};
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::process::Command;
 use std::{cell::RefCell, collections::BTreeMap, fs, path::Path};
 
 const MARKER: &str = "1e1394fc-1558-478a-939c-457a9c5e0cb9";
 const OLD: &[u8] = b"working daemon image";
+#[cfg(test)]
 const NEW: &[u8] = b"replacement daemon image";
 const FIXTURE_SECRET: &[u8] = b"fixture setup handoff, intentionally fake";
 const INSTALLATION: &str = "Helios";
 
-struct Fake {
+pub struct Fake {
+    #[cfg(feature = "testing")]
+    daemon: Option<Box<dyn FixtureDaemon>>,
     layout: Layout,
     disk: tempfile::TempDir,
     state: RefCell<FakeState>,
+}
+
+#[cfg(feature = "testing")]
+pub trait FixtureDaemon {
+    fn start(&self, host: &Fake) -> Result<()>;
+    fn stop(&self);
+    fn status(&self, program: &Path, args: &[&str]) -> Result<Output>;
+    fn state_format(&self, program: Option<&Path>) -> Option<u32>;
+    fn api_ready(&self, deadline: std::time::Instant) -> bool;
+    fn confirm(&self, name: &str) -> Result<bool>;
 }
 
 #[derive(Default)]
@@ -39,7 +53,7 @@ struct FakeState {
 }
 
 impl Fake {
-    fn new(platform: Platform) -> Self {
+    pub fn new(platform: Platform) -> Self {
         Self {
             layout: platform.layout(),
             disk: tempfile::tempdir().unwrap(),
@@ -48,14 +62,23 @@ impl Fake {
                 candidate_format: Some(1),
                 ..FakeState::default()
             }),
+            #[cfg(feature = "testing")]
+            daemon: None,
         }
     }
 
-    fn installer(&self) -> Installer<'_, Self> {
+    #[cfg(feature = "testing")]
+    pub fn with_daemon(mut self, image: Vec<u8>, daemon: impl FixtureDaemon + 'static) -> Self {
+        self.state.get_mut().image = image;
+        self.daemon = Some(Box::new(daemon));
+        self
+    }
+
+    pub fn installer(&self) -> Installer<'_, Self> {
         Installer::new(self, self.layout.platform)
     }
 
-    fn path(&self, logical: &str) -> PathBuf {
+    pub fn path(&self, logical: &str) -> PathBuf {
         self.disk.path().join(logical.trim_start_matches('/'))
     }
 
@@ -92,7 +115,8 @@ impl Fake {
     fn file(&self, path: &str, data: &[u8], mode: u32, uid: u32, gid: u32) {
         let actual = self.path(path);
         fs::create_dir_all(actual.parent().unwrap()).unwrap();
-        fs::write(actual, data).unwrap();
+        fs::write(&actual, data).unwrap();
+        self.set_fixture_mode(&actual, mode);
         self.state.borrow_mut().entries.insert(
             path.into(),
             Entry {
@@ -105,7 +129,9 @@ impl Fake {
     }
 
     fn directory(&self, path: &str, mode: u32, uid: u32, gid: u32) {
-        fs::create_dir_all(self.path(path)).unwrap();
+        let actual = self.path(path);
+        fs::create_dir_all(&actual).unwrap();
+        self.set_fixture_mode(&actual, mode);
         self.state.borrow_mut().entries.insert(
             path.into(),
             Entry {
@@ -117,6 +143,15 @@ impl Fake {
         );
     }
 
+    fn set_fixture_mode(&self, _path: &Path, _mode: u32) {
+        #[cfg(all(feature = "testing", unix))]
+        if self.daemon.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(_path, fs::Permissions::from_mode(_mode)).unwrap();
+        }
+    }
+
+    #[cfg(test)]
     fn snapshot(&self) -> (BTreeMap<String, Entry>, BTreeMap<String, Vec<u8>>) {
         let entries = self.state.borrow().entries.clone();
         let contents = entries
@@ -127,7 +162,7 @@ impl Fake {
         (entries, contents)
     }
 
-    fn start(&self) {
+    fn start(&self) -> Result<()> {
         let mut state = self.state.borrow_mut();
         assert!(state.account && state.group);
         assert!(state.entries.contains_key(self.layout.binary));
@@ -137,8 +172,14 @@ impl Fake {
         if self.layout.platform == Platform::Linux {
             self.directory(self.layout.runtime, 0o700, self.uid(), self.gid());
         }
-        let path = format!("{}/state.sqlite3", self.layout.state);
+        #[cfg(feature = "testing")]
+        if let Some(daemon) = &self.daemon {
+            return daemon.start(self);
+        }
+        let directory = format!("{}/store", self.layout.state);
+        let path = format!("{directory}/state.sqlite3");
         if self.entry(&path).unwrap().is_none() {
+            self.directory(&directory, 0o700, self.uid(), self.gid());
             self.file(
                 &path,
                 b"durable daemon state",
@@ -149,9 +190,14 @@ impl Fake {
             let token = format!("{}/{}", self.layout.state, SETUP_FILE);
             self.file(&token, FIXTURE_SECRET, 0o600, self.uid(), self.gid());
         }
+        Ok(())
     }
 
     fn stop(&self) {
+        #[cfg(feature = "testing")]
+        if let Some(daemon) = &self.daemon {
+            daemon.stop();
+        }
         self.state.borrow_mut().running = false;
         if self.layout.platform == Platform::MacOs {
             self.state.borrow_mut().loaded = false;
@@ -523,7 +569,7 @@ impl Host for Fake {
             ("/usr/bin/systemctl", ["start", UNIT])
             | ("/bin/launchctl", ["kickstart", LAUNCH_TARGET]) => {
                 drop(state);
-                self.start();
+                self.start()?;
                 self.failed()?;
                 return Ok(output(0, ""));
             }
@@ -531,7 +577,7 @@ impl Host for Fake {
                 if *definition == self.layout.definition =>
             {
                 drop(state);
-                self.start();
+                self.start()?;
                 self.failed()?;
                 return Ok(output(0, ""));
             }
@@ -576,6 +622,10 @@ impl Host for Fake {
         );
         let state = self.state.borrow();
         assert!(state.account && state.group);
+        #[cfg(feature = "testing")]
+        if let Some(daemon) = &self.daemon {
+            return daemon.status(&self.path(program), args);
+        }
         Ok(output(0, serde_json::to_vec(&serde_json::json!({
             "daemonRunning": state.running, "raftRunning": state.running, "installationName": INSTALLATION
         })).unwrap()))
@@ -586,6 +636,10 @@ impl Host for Fake {
     }
 
     fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32> {
+        #[cfg(feature = "testing")]
+        if let Some(daemon) = &self.daemon {
+            return daemon.state_format(installed.map(|(path, _)| self.path(path)).as_deref());
+        }
         if let Some((binary, owner)) = installed {
             assert_eq!(binary, self.layout.binary);
             assert_eq!(owner, self.account().owner());
@@ -603,19 +657,44 @@ impl Host for Fake {
     }
 
     fn api_ready(&self, _deadline: std::time::Instant) -> bool {
+        #[cfg(feature = "testing")]
+        if let Some(daemon) = &self.daemon {
+            return daemon.api_ready(_deadline);
+        }
         fs::read(self.path(self.layout.binary))
             .is_ok_and(|bytes| bytes != self.state.borrow().fail_health)
     }
 
-    fn pause(&self) {}
+    fn pause(&self) {
+        #[cfg(feature = "testing")]
+        if self.daemon.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     fn confirm(&self, name: &str) -> Result<bool> {
+        #[cfg(feature = "testing")]
+        if let Some(daemon) = &self.daemon {
+            return daemon.confirm(name);
+        }
         assert_eq!(name, INSTALLATION);
         Ok(self.state.borrow().consent)
     }
 
     fn setup_file(&self, layout: Layout, owner: (u32, u32)) -> Result<bool> {
         let path = format!("{}/{SETUP_FILE}", layout.state);
+        #[cfg(all(feature = "testing", unix))]
+        if self.daemon.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            return match fs::symlink_metadata(self.path(&path)) {
+                Ok(metadata) => Ok(metadata.is_file()
+                    && metadata.mode() & 0o777 == 0o600
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.nlink() == 1),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            };
+        }
         Ok(self.entry(&path)?
             == Some(Entry {
                 kind: Kind::File,
@@ -626,6 +705,7 @@ impl Host for Fake {
     }
 }
 
+#[cfg(test)]
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::MacOs];
 
 #[test]
@@ -692,7 +772,16 @@ fn fresh_install() {
                 },
             );
         }
-        for filename in ["state.sqlite3", SETUP_FILE] {
+        expected.insert(
+            format!("{}/store", l.state),
+            Entry {
+                kind: Kind::Directory,
+                mode: 0o700,
+                uid: host.uid(),
+                gid: host.gid(),
+            },
+        );
+        for filename in ["store/state.sqlite3", SETUP_FILE] {
             expected.insert(
                 format!("{}/{filename}", l.state),
                 Entry {

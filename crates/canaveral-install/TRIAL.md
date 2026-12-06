@@ -43,16 +43,18 @@ ledger=/var/lib/.canaveral-core-install.json
 Run these commands on either platform.
 
 ```sh
-./canaverald --version
+./canaverald --version --verbose
+./canaverald --state-format-version
 sudo ./canaverald install
 sudo cmp ./canaverald "$installed"
 sudo ls -ld "$installed" "$definition" "$state" "$runtime" "$ledger"
-sudo ls -l "$state/operator-setup.token"
+sudo ls -ld "$state/store"
+sudo ls -l "$state/store/state.sqlite3" "$state/operator-setup.token"
 curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
   http://127.0.0.1:8080/api/v1/installation
 ```
 
-The installer should print the setup file path. Expect a private state directory and a mode-0600 setup file owned by the service account. The installed binary and service definition should be owned by root. The unauthenticated API request should return 401.
+The installer should print the setup file path. Expect a private state directory, a mode-0700 `store/` directory, and a mode-0600 setup file owned by the service account. The installed binary and service definition should be owned by root. The unauthenticated API request should return 401.
 
 Confirm the daemon account cannot write the binary.
 
@@ -149,7 +151,7 @@ Use the external executable for both commands. Ordinary uninstall leaves the dat
 sudo ./canaverald-next uninstall
 sudo test ! -e "$installed"
 sudo test ! -e "$definition"
-sudo test -d "$state"
+sudo test -f "$state/store/state.sqlite3"
 sudo ./canaverald-next install
 ```
 
@@ -162,7 +164,7 @@ sudo ./canaverald-next uninstall --purge
 For unattended cleanup of this disposable trial, or when the name cannot be read from a live service, use the explicit override instead.
 
 ```sh
-sudo ./canaverald-next uninstall --purge --yes-delete-all-state
+sudo ./canaverald-next uninstall --purge-all-state-without-confirmation
 ```
 
 Confirm removal.
@@ -246,6 +248,6 @@ Linux uses `useradd` with a locked password, a non-login shell, no home, and an 
 
 macOS imports a hidden Open Directory user with a preselected unused UID, an ownership UUID, and no login shell or home. Its dedicated primary group has its own ownership UUID. The installer journals both records so it can recover the group if user creation is interrupted. launchd runs the job as that account, applies a private umask and writes its process logs to the dedicated log directory.
 
-These trials establish whether the local account database and service manager accept the definitions, whether a cold boot preserves the setup handoff, and whether the native service actually runs with its intended permissions. If account provisioning fails on a Mac, use foreground `canaverald serve` under a non-root account while investigating the Directory Services failure. The system service requires its dedicated account.
+The automated fixture runs the installed daemon with the generated service arguments against a temporary root and an ephemeral loopback port. These trials establish whether the local account database and service manager accept the definitions, whether a cold boot preserves the setup handoff, and whether the native service actually runs with its intended permissions. If account provisioning fails on a Mac, use foreground `canaverald serve` under a non-root account while investigating the Directory Services failure. The system service requires its dedicated account.
 
 The host role currently reports inventory. Future Linux virtualisation will need access to `/dev/kvm`, which the unit deliberately hides. Apple virtualisation will need an appropriately signed and entitled executable. A separately managed helper can own only those privileges and expose a constrained local interface. The API process can keep its current account and sandbox.

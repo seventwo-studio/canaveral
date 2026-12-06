@@ -96,6 +96,6 @@ pub(crate) fn output_text(output: &Output) -> Result<&str> {
 }
 
 #[cfg(unix)]
-mod native;
+pub(crate) mod native;
 #[cfg(unix)]
 pub use native::NativeHost;

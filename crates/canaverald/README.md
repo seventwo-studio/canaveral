@@ -128,12 +128,42 @@ scripts, fonts, images and connections from its configured origin,
 including the WebSocket. It permits inline style elements for the dashboard's
 dialog scroll locking and disallows inline style attributes.
 
-The integration build with the `installer` feature exposes
-`install [--allow-state-format-change]` and
-`uninstall [--purge | --purge-all-state-without-confirmation]`.
-Uninstall keeps state by default. `--purge` prompts for the installation
-name. Installation reports the location of the protected setup credential
-file when one is pending.
+## Install and remove the system service
+
+The default build includes the installer. On Apple silicon macOS or Linux
+with systemd, run the verified release executable from a directory outside
+the service installation.
+
+```sh
+sudo ./canaverald install
+```
+
+The installer creates the service account, starts the service on
+`127.0.0.1:8080` and reports the protected setup file's path when it is
+pending. Run the same command to verify or repair the installed version.
+To upgrade, run `sudo ./canaverald-next install` with the newer release.
+The installer checks the state-format version and restores the previous
+binary and service definition if activation fails. It keeps existing
+database contents and schema changes. Use `--allow-state-format-change`
+only for a deliberate format change with an independently verified backup.
+
+Choose one removal mode and run it from the external release executable.
+
+```sh
+sudo ./canaverald uninstall
+sudo ./canaverald uninstall --purge
+sudo ./canaverald uninstall --purge-all-state-without-confirmation
+```
+
+Ordinary uninstall keeps state and the service account. Interactive purge
+requires the current installation name from a healthy, installed daemon.
+The last command purges without prompting.
+
+The fixture tests generate both service definitions, run the installed daemon
+on ephemeral loopback ports, and verify health, restart and removal against a
+fake system root. Native account provisioning, launchd and systemd behavior,
+permissions under the dedicated account, and cold-boot recovery require the
+[hardware trial](../canaveral-install/TRIAL.md).
 
 ## Paths
 

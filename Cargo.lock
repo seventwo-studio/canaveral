@@ -502,6 +502,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "canaveral-domain",
+ "canaveral-install",
  "canaveral-store",
  "clap",
  "flate2",

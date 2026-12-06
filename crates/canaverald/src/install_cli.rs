@@ -22,59 +22,71 @@ pub(crate) struct Uninstall {
     purge_all_state_without_confirmation: bool,
 }
 
-#[cfg(feature = "installer")]
-pub(crate) fn install(args: &Install) -> Result<Option<serde_json::Value>, crate::cli::Failure> {
-    use canaveral_install::{install_current_with_options, InstallChange, InstallOptions};
-    let report = install_current_with_options(
-        env!("CARGO_PKG_VERSION"),
-        InstallOptions {
-            allow_state_format_change: args.allow_state_format_change,
-        },
-    )
-    .map_err(|error| crate::cli::Failure::Startup(error.to_string()))?;
-    let change = match report.change {
-        InstallChange::Installed => "installed",
-        InstallChange::Repaired => "repaired",
-        InstallChange::Upgraded => "upgraded",
-        InstallChange::Verified => "verified",
-    };
-    Ok(Some(serde_json::json!({
-        "change": change,
-        "setupCredentialFile": report.setup_credential_file,
-    })))
+#[derive(clap::Subcommand)]
+pub(crate) enum ServiceCommand {
+    Install(Install),
+    Uninstall(Uninstall),
 }
 
 #[cfg(feature = "installer")]
-pub(crate) fn uninstall(
-    args: &Uninstall,
-) -> Result<Option<serde_json::Value>, crate::cli::Failure> {
-    use canaveral_install::{uninstall_current, Removal};
-    let removal = match (args.purge, args.purge_all_state_without_confirmation) {
-        (true, false) => Removal::ConfirmName,
-        (false, true) => Removal::DeleteAllState,
-        _ => Removal::KeepState,
-    };
-    // ConfirmName delegates the terminal check and prompt to the installer,
-    // which verifies the current name again before removing state.
-    uninstall_current(removal).map_err(|error| crate::cli::Failure::Startup(error.to_string()))?;
-    Ok(None)
+impl ServiceCommand {
+    pub(crate) fn run(&self) -> canaveral_install::Result<Option<serde_json::Value>> {
+        self.run_with(
+            canaveral_install::install_current_with_options,
+            canaveral_install::uninstall_current,
+        )
+    }
+
+    pub(crate) fn run_with(
+        &self,
+        install: impl FnOnce(
+            &str,
+            canaveral_install::InstallOptions,
+        ) -> canaveral_install::Result<canaveral_install::InstallReport>,
+        uninstall: impl FnOnce(canaveral_install::Removal) -> canaveral_install::Result<()>,
+    ) -> canaveral_install::Result<Option<serde_json::Value>> {
+        use canaveral_install::{InstallChange, InstallOptions, Removal};
+        match self {
+            Self::Install(args) => {
+                let report = install(
+                    env!("CARGO_PKG_VERSION"),
+                    InstallOptions {
+                        allow_state_format_change: args.allow_state_format_change,
+                    },
+                )?;
+                let change = match report.change {
+                    InstallChange::Installed => "installed",
+                    InstallChange::Repaired => "repaired",
+                    InstallChange::Upgraded => "upgraded",
+                    InstallChange::Verified => "verified",
+                };
+                Ok(Some(serde_json::json!({
+                    "change": change,
+                    "setupCredentialFile": report.setup_credential_file,
+                })))
+            }
+            Self::Uninstall(args) => {
+                let removal = match (args.purge, args.purge_all_state_without_confirmation) {
+                    (true, false) => Removal::ConfirmName,
+                    (false, true) => Removal::DeleteAllState,
+                    _ => Removal::KeepState,
+                };
+                uninstall(removal)?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{Parser, Subcommand};
+    use clap::Parser;
 
     #[derive(Parser)]
     struct Grammar {
         #[command(subcommand)]
-        command: Command,
-    }
-
-    #[derive(Subcommand)]
-    enum Command {
-        Install(Install),
-        Uninstall(Uninstall),
+        command: ServiceCommand,
     }
 
     #[test]
@@ -87,7 +99,7 @@ mod tests {
             ),
         ] {
             let args = Grammar::try_parse_from(command).unwrap();
-            assert!(matches!(args.command, Command::Install(args)
+            assert!(matches!(args.command, ServiceCommand::Install(args)
                 if args.allow_state_format_change == expected));
         }
     }
@@ -103,7 +115,7 @@ mod tests {
             let args =
                 Grammar::try_parse_from(["canaverald", "uninstall"].into_iter().chain(option))
                     .unwrap();
-            assert!(matches!(args.command, Command::Uninstall(args)
+            assert!(matches!(args.command, ServiceCommand::Uninstall(args)
                 if args.purge == purge && args.purge_all_state_without_confirmation == force));
         }
         let error = Grammar::try_parse_from(["canaverald", "uninstall", "--purge", purge_all])

@@ -56,7 +56,7 @@ impl fmt::Display for Error {
             Self::Downgrade => out.write_str("an installed newer release cannot be downgraded"),
             Self::StateFormatChange => out.write_str("state-format version differs or is unavailable; an upgrade requires --allow-state-format-change"),
             Self::VersionConflict => out.write_str("the installed release has this version with a different binary"),
-            Self::ConfirmationRequired => out.write_str("purge requires the current installation name in an interactive terminal or --yes-delete-all-state"),
+            Self::ConfirmationRequired => out.write_str("purge requires the current installation name in an interactive terminal or explicit deletion without confirmation"),
             Self::Unhealthy => out.write_str("the service did not pass its local health check"),
             Self::RolledBack => out.write_str("the upgrade failed and the previous service was restored"),
         }
@@ -850,5 +850,31 @@ fn limit(path: &str, layout: Layout) -> usize {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 mod tests;
+
+#[cfg(feature = "testing")]
+pub mod testing {
+    //! Fake account and service-manager operations for integration tests.
+    pub use crate::tests::{Fake, FixtureDaemon};
+
+    #[cfg(unix)]
+    pub fn api_ready(address: std::net::SocketAddr, deadline: std::time::Instant) -> bool {
+        assert!(address.ip().is_loopback());
+        crate::host::native::probe_api(address, deadline)
+    }
+
+    #[cfg(unix)]
+    pub fn state_format(program: &std::path::Path) -> Option<u32> {
+        crate::host::native::probe_state_format(
+            program.to_str()?,
+            None,
+            std::time::Duration::from_secs(8),
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn confirm_name(input: impl std::io::BufRead, name: &str) -> crate::Result<bool> {
+        crate::host::native::confirm_name(input, name)
+    }
+}

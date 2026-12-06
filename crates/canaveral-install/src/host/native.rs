@@ -402,9 +402,7 @@ impl Host for NativeHost {
         // Debug formatting escapes control characters in an API-controlled name.
         eprint!("Type the installation name ({name:?}) to delete all state: ");
         io::stderr().flush()?;
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        Ok(line.trim_end_matches(['\n', '\r']) == name)
+        confirm_name(io::stdin().lock(), name)
     }
 
     fn setup_file(&self, layout: Layout, (uid, gid): (u32, u32)) -> Result<bool> {
@@ -443,7 +441,13 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     Ok(time_left)
 }
 
-fn probe_api(address: SocketAddr, deadline: Instant) -> bool {
+pub(crate) fn confirm_name(mut stdin: impl io::BufRead, name: &str) -> Result<bool> {
+    let mut line = String::new();
+    stdin.read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\n', '\r']) == name)
+}
+
+pub(crate) fn probe_api(address: SocketAddr, deadline: Instant) -> bool {
     // Limit a silent peer to one short attempt while preserving the overall deadline.
     let deadline = deadline.min(Instant::now() + Duration::from_millis(300));
     check_api_response(address, deadline).unwrap_or(false)
@@ -482,7 +486,11 @@ fn check_api_response(address: SocketAddr, deadline: Instant) -> io::Result<bool
     Ok(false)
 }
 
-fn probe_state_format(program: &str, owner: Option<(u32, u32)>, timeout: Duration) -> Option<u32> {
+pub(crate) fn probe_state_format(
+    program: &str,
+    owner: Option<(u32, u32)>,
+    timeout: Duration,
+) -> Option<u32> {
     let output = run_command(program, &["--state-format-version"], owner, timeout, None).ok()?;
     output.success().then_some(())?;
     let line = std::str::from_utf8(&output.stdout)

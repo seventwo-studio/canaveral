@@ -1,3 +1,4 @@
+#![cfg(unix)]
 use canaveral_domain::*;
 use canaveral_store::StoreHealth;
 use canaverald::{
