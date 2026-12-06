@@ -212,7 +212,7 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The core writes command envelope version 2 and outcome envelope version 1.
-SQLite schema and state format are both 20. Raft format 17 includes
+SQLite schema and state format are both 21. Raft format 18 includes
 replication, ephemeral leases and permanent execution records. The store
 rejects earlier prototypes at open.
 For development, use a fresh state directory.

@@ -811,7 +811,7 @@ fn state_format_version_is_a_standalone_probe() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let expected = canaveral_store::STATE_FORMAT_VERSION;
-    assert_eq!(expected, 20);
+    assert_eq!(expected, 21);
     assert_eq!(output.stdout, format!("{expected}\n").as_bytes());
     assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 0);
 }

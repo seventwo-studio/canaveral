@@ -728,16 +728,20 @@ fn update_run(
             if run.hold.is_some() || operation_id.is_nil() {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
-            if unstarted
-                && (!unobserved(&run, value)
-                    || !execution(
-                        reader,
-                        Identity::Node(work.node()),
-                        work.object,
-                        work.replica,
-                    )?
-                    .runnable)
-            {
+            if !run.retiring {
+                let view = execution(
+                    reader,
+                    Identity::Node(work.node()),
+                    work.object,
+                    work.replica,
+                )?;
+                if !view.runnable
+                    || view.volumes.access != VolumeAccess::Ready
+                    || (unstarted && !unobserved(&run, value))
+                {
+                    return Err(ErrorCode::PermanentReportStale.into());
+                }
+            } else if unstarted {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
             run.first_dispatch.get_or_insert(operation_id);

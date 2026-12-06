@@ -552,7 +552,7 @@ pub(super) fn prepare(
                 {
                     return Err(ErrorCode::InvalidCredentials.into());
                 }
-                if !ledger.reservations.is_empty() {
+                if !ledger.reservations.is_empty() || !ledger.volume_copies.is_empty() {
                     return Err(ErrorCode::NodeHasReservations.into());
                 }
                 ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
@@ -677,7 +677,9 @@ pub(super) fn prepare(
             value.cluster.state = NodeState::Removed;
             value.cluster.control_ca = None;
             ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
+            let copies: Vec<_> = ledger.volume_copies.keys().copied().collect();
             let mut plan = write_ledger(value, ledger, at)?;
+            storage::mark_node_copies_stale(&mut plan, reader, *node, &copies)?;
             plan.outcome = Applied::Empty;
             Ok(plan)
         }

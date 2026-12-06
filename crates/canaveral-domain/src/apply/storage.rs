@@ -37,7 +37,7 @@ pub(super) fn guard(reader: &impl Reader, identity: Identity, mutation: &Mutatio
         Mutation::GrantVolumeAttachments { .. } | Mutation::RefreshPermanentVolumes { .. } => {
             host(reader, identity).map(|_| ())
         }
-        Mutation::ClearVolumeHold { .. } => {
+        Mutation::ClearVolumeHold { .. } | Mutation::DiscardVolumeCopy { .. } => {
             check(reader, identity, Action::EditNode, Target::Installation)
         }
         Mutation::ReportVolume { .. } | Mutation::BeginVolumeOperation { .. } => {
@@ -59,6 +59,83 @@ fn host(reader: &impl Reader, identity: Identity) -> Decision<NodeActor> {
         return Err(ErrorCode::VolumeReportAuthority.into());
     }
     Ok(actor)
+}
+
+pub(super) fn recovery(reader: &impl Reader, identity: Identity, object: Object) -> Decision<View> {
+    check(reader, identity, Action::EditNode, Target::Installation)?;
+    scope(object)?;
+    let copy = copy(reader, object)?.ok_or(ErrorCode::NotFound)?;
+    Ok(View::VolumeRecovery(VolumeRecovery {
+        copy_id: copy.id,
+        epoch: copy.epoch,
+        stale: copy.stale,
+        held: copy.attachment.is_some_and(|attachment| attachment.held),
+    }))
+}
+
+fn audit_recovery(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    identity: Identity,
+    command: &CommandV2,
+    object: Object,
+    copy: VolumeCopy,
+    action: VolumeRecoveryAction,
+) -> Decision<()> {
+    let Identity::Person { account, .. } = identity else {
+        return Err(ErrorCode::Forbidden.into());
+    };
+    let operation = command
+        .operation
+        .as_ref()
+        .ok_or(ErrorCode::InvalidRequest)?;
+    let at = maintenance::clock(reader)?.at;
+    plan.put(
+        RecordKey::VolumeRecoveryAudit {
+            actor: account,
+            operation_id: operation.id,
+            object,
+            action,
+            at,
+        },
+        Record::VolumeRecoveryAudit(VolumeRecoveryAudit {
+            actor: account,
+            object,
+            node: copy.node,
+            copy_id: copy.id,
+            epoch: copy.epoch,
+            at,
+            action,
+        }),
+    );
+    Ok(())
+}
+
+pub(in crate::apply) fn mark_node_copies_stale(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    node: NodeActor,
+    copies: &[Uuid],
+) -> Decision<()> {
+    for &copy_id in copies {
+        let Some(Record::VolumeCopyOwner(object)) =
+            reader.get(&RecordKey::VolumeCopyIdentity(copy_id))?
+        else {
+            return Err(StoreError::Corrupt.into());
+        };
+        let mut copy = copy(reader, object)?.ok_or(StoreError::Corrupt)?;
+        if copy.id != copy_id || copy.node != node {
+            return Err(StoreError::Corrupt.into());
+        }
+        copy.stale = true;
+        copy.observed_bytes = None;
+        write_floor(plan, object, copy, false);
+        publish(plan, object, row(reader, object)?, Some(copy))?;
+    }
+    if !copies.is_empty() {
+        bump_floor_revision(plan, reader, node.node_id)?;
+    }
+    Ok(())
 }
 
 fn row(reader: &impl Reader, object: Object) -> Decision<Volume> {
@@ -175,6 +252,16 @@ fn write_floor(plan: &mut Plan, object: Object, copy: VolumeCopy, deleted: bool)
             generation: copy.engine_generation,
             epoch: copy.epoch,
             deleted,
+            attach_authorized: !deleted
+                && !copy.stale
+                && copy.attachment.is_some_and(|attachment| !attachment.held)
+                && !copy.dispatch.is_some_and(|dispatch| {
+                    matches!(
+                        dispatch.operation,
+                        VolumeOperation::Detach | VolumeOperation::ResolveDetach { .. }
+                    )
+                }),
+            answered_epoch: copy.answered_epoch,
         }),
     );
 }
@@ -198,15 +285,22 @@ fn publish(
             .map(|copy| VolumeObservation {
                 copy_id: copy.id,
                 size_bytes: copy.observed_bytes,
-                attached: copy
-                    .attachment
-                    .is_some_and(|attachment| attachment.attached && !attachment.held),
+                attached: !copy.stale
+                    && copy
+                        .attachment
+                        .is_some_and(|attachment| attachment.attached && !attachment.held),
             });
     let mut conditions = Vec::new();
     if value.state == VolumeState::Deleting {
         conditions.push(VolumeCondition::DeletionPending);
     }
     if let Some(copy) = copy {
+        if copy.stale {
+            conditions.push(VolumeCondition::StaleCopy);
+        }
+        if copy.refusal.is_some() {
+            conditions.push(VolumeCondition::EngineRefused);
+        }
         match copy.observed_bytes {
             None if !copy.provisioned && !copy.ownership_uncertain => {
                 conditions.push(VolumeCondition::ProvisionPending)
@@ -228,7 +322,7 @@ fn publish(
             RecordKey::VolumeCopy(object),
             Record::VolumeCopy(Box::new(copy)),
         );
-    } else {
+    } else if value.state == VolumeState::Desired {
         conditions.push(VolumeCondition::AllocationPending);
     }
     value.conditions = conditions;
@@ -319,9 +413,14 @@ fn reserve(ledger: &mut CapacityLedger, node: &Node, copy_id: Uuid, bytes: u64) 
         return Err(ErrorCode::VolumeContribution.into());
     }
     ledger.volume_copies.insert(copy_id, bytes);
-    if ledger.over_committed(node.cluster.budgets, node.inventory.capacity()) {
-        return Err(ErrorCode::VolumeContribution.into());
-    }
+    let (permanent, ephemeral, borrowed) = ledger.usage();
+    ledger.check_totals(
+        node.cluster.budgets,
+        node.inventory.capacity(),
+        permanent,
+        ephemeral,
+        borrowed,
+    )?;
     ledger.revision = ledger.revision.checked_add(1).ok_or(StoreError::Corrupt)?;
     Ok(())
 }
@@ -481,6 +580,7 @@ pub(super) fn requirements(
             result.access = VolumeAccess::RequiresAttachment;
         }
         if row.state != VolumeState::Desired
+            || copy.stale
             || copy.observed_bytes != Some(row.spec.size_bytes)
             || result.node.is_some_and(|node| node != copy.node)
             || permit.is_some_and(|permit| permit.node != copy.node)
@@ -533,6 +633,7 @@ fn grant_attachments(
             work,
             attached: false,
             first_dispatch: None,
+            refused_without_holder: false,
             exposure: None,
             held: false,
         });
@@ -563,6 +664,7 @@ fn finish_delete(
     quota(plan, reader, value.project, value.spec.size_bytes, 0)?;
     plan.put(live_key(object, value.project), Record::Pruned);
     if let Some(copy) = copy(reader, object)? {
+        plan.put(RecordKey::VolumeCopyIdentity(copy.id), Record::Tombstone);
         write_floor(plan, object, copy, true);
         bump_floor_revision(plan, reader, copy.node.node_id)?;
     }
@@ -607,7 +709,8 @@ pub(super) fn prepare(
         | AllocateVolume { object, .. }
         | BeginVolumeOperation { object, .. }
         | ReportVolume { object, .. }
-        | ClearVolumeHold { object, .. } => object,
+        | ClearVolumeHold { object, .. }
+        | DiscardVolumeCopy { object, .. } => object,
         _ => return Err(StoreError::Corrupt.into()),
     };
     let project = scope(object)?;
@@ -652,9 +755,9 @@ pub(super) fn prepare(
     if matches!(
         command.mutation,
         ReportVolume { .. } | BeginVolumeOperation { .. }
-    ) && !stored_copy
-        .is_some_and(|copy| matches!(identity, Identity::Node(node) if copy.node == node))
-    {
+    ) && !stored_copy.is_some_and(|copy| {
+        !copy.stale && matches!(identity, Identity::Node(node) if copy.node == node)
+    }) {
         return Err(ErrorCode::VolumeReportAuthority.into());
     }
     let mut value = row(reader, object)?;
@@ -701,7 +804,10 @@ pub(super) fn prepare(
             let accounting = mutation::write_ledger(node.clone(), ledger, command.at)?;
             plan.writes.extend(accounting.writes);
             plan.events.extend(accounting.events);
-            plan.put(RecordKey::VolumeCopyIdentity(copy_id), Record::Tombstone);
+            plan.put(
+                RecordKey::VolumeCopyIdentity(copy_id),
+                Record::VolumeCopyOwner(object),
+            );
             let bytes = value.spec.size_bytes;
             let engine_generation = value.generation;
             let copy = VolumeCopy {
@@ -716,6 +822,9 @@ pub(super) fn prepare(
                 provision_started: false,
                 provisioned: false,
                 ownership_uncertain: false,
+                refusal: None,
+                stale: false,
+                answered_epoch: None,
                 observed_bytes: None,
                 observed_sequence: 0,
                 epoch: 1,
@@ -732,6 +841,9 @@ pub(super) fn prepare(
                 return Err(ErrorCode::VolumeShrink.into());
             }
             if value.state != VolumeState::Desired {
+                return Err(ErrorCode::VolumeNotReady.into());
+            }
+            if stored_copy.is_some_and(|copy| copy.stale) {
                 return Err(ErrorCode::VolumeNotReady.into());
             }
             if stored_copy.is_some_and(|copy| copy.attachment.is_some() || copy.dispatch.is_some())
@@ -751,9 +863,9 @@ pub(super) fn prepare(
             }
             let copy = if let Some(mut copy) = stored_copy {
                 if copy.reserved_bytes != size_bytes {
-                    let node = mutation::current_node(reader, copy.node)?;
+                    let node = live_copy_node(reader, copy)?;
                     let mut ledger = mutation::node_ledger(reader, node.id)?;
-                    reserve(&mut ledger, &node, copy.id, size_bytes)?;
+                    reserve(&mut ledger, &node, copy.id, size_bytes).map_err(volume_grow_error)?;
                     let accounting = mutation::write_ledger(node, ledger, command.at)?;
                     plan.writes.extend(accounting.writes);
                     plan.events.extend(accounting.events);
@@ -773,6 +885,11 @@ pub(super) fn prepare(
                 return Err(ErrorCode::VolumeReferenced.into());
             }
             if let Some(copy) = stored_copy {
+                if copy.stale {
+                    value.state = VolumeState::Deleting;
+                    publish_write(&mut plan, identity, object, value, Some(copy))?;
+                    return Ok(plan);
+                }
                 if copy.attachment.is_some() {
                     return Err(ErrorCode::VolumeWriterBusy.into());
                 }
@@ -789,14 +906,54 @@ pub(super) fn prepare(
         }
         ClearVolumeHold { copy_id, epoch, .. } => {
             let mut copy = stored_copy.ok_or(ErrorCode::VolumeReportStale)?;
-            let Some(attachment) = copy.attachment.as_mut() else {
+            if copy.id != copy_id || copy.epoch != epoch || copy.stale {
                 return Err(ErrorCode::VolumeReportStale.into());
-            };
+            }
+            audit_recovery(
+                &mut plan,
+                reader,
+                identity,
+                command,
+                object,
+                copy,
+                VolumeRecoveryAction::ClearHold,
+            )?;
+            if let Some(attachment) = copy.attachment.as_mut().filter(|a| a.held) {
+                attachment.held = false;
+                write_floor(&mut plan, object, copy, false);
+                bump_floor_revision(&mut plan, reader, copy.node.node_id)?;
+                publish(&mut plan, object, value, Some(copy))?;
+            }
+            plan.outcome = Applied::Empty;
+        }
+        DiscardVolumeCopy { copy_id, epoch, .. } => {
+            let mut copy = stored_copy.ok_or(ErrorCode::NotFound)?;
             if copy.id != copy_id || copy.epoch != epoch {
                 return Err(ErrorCode::VolumeReportStale.into());
             }
-            attachment.held = false;
-            publish(&mut plan, object, value, Some(copy))?;
+            if !copy.stale {
+                return Err(ErrorCode::VolumeNotReady.into());
+            }
+            plan = release_copy(reader, copy, command.at)?;
+            if copy.attachment.is_some() {
+                detach(&mut plan, reader, object, &mut copy)?;
+            }
+            audit_recovery(
+                &mut plan,
+                reader,
+                identity,
+                command,
+                object,
+                copy,
+                VolumeRecoveryAction::Discard,
+            )?;
+            plan.put(RecordKey::VolumeCopyIdentity(copy.id), Record::Tombstone);
+            plan.put(RecordKey::VolumeCopy(object), Record::Pruned);
+            write_floor(&mut plan, object, copy, true);
+            bump_floor_revision(&mut plan, reader, copy.node.node_id)?;
+            value.state = VolumeState::Deleting;
+            publish(&mut plan, object, value, None)?;
+            plan.outcome = Applied::Empty;
         }
         BeginVolumeOperation {
             copy_id,
@@ -820,6 +977,8 @@ pub(super) fn prepare(
                         return Err(ErrorCode::VolumeWriterBusy.into());
                     }
                     detach(&mut plan, reader, object, &mut copy)?;
+                    write_floor(&mut plan, object, copy, false);
+                    bump_floor_revision(&mut plan, reader, copy.node.node_id)?;
                     publish(&mut plan, object, value, Some(copy))?;
                     return Ok(plan);
                 }
@@ -834,6 +993,13 @@ pub(super) fn prepare(
                 return Err(ErrorCode::VolumeNotReady.into());
             }
             let dispatch = begin(&mut plan, reader, &value, &mut copy, operation)?;
+            if matches!(
+                operation,
+                VolumeOperation::Detach | VolumeOperation::ResolveDetach { .. }
+            ) {
+                write_floor(&mut plan, object, copy, false);
+                bump_floor_revision(&mut plan, reader, copy.node.node_id)?;
+            }
             plan.put(
                 RecordKey::VolumeCopy(object),
                 Record::VolumeCopy(Box::new(copy)),
@@ -842,10 +1008,17 @@ pub(super) fn prepare(
         }
         ReportVolume { report, .. } => {
             let mut copy = stored_copy.ok_or(ErrorCode::VolumeReportAuthority)?;
+            let before = copy;
             if apply_report(&mut plan, reader, object, &value, &mut copy, report)? {
                 plan = release_copy(reader, copy, command.at)?;
                 finish_delete(&mut plan, reader, object, &value)?;
             } else {
+                if copy.attachment != before.attachment
+                    || copy.answered_epoch != before.answered_epoch
+                {
+                    write_floor(&mut plan, object, copy, false);
+                    bump_floor_revision(&mut plan, reader, copy.node.node_id)?;
+                }
                 publish(&mut plan, object, value, Some(copy))?;
             }
         }
@@ -854,8 +1027,37 @@ pub(super) fn prepare(
     Ok(plan)
 }
 
+fn live_copy_node(reader: &impl Reader, copy: VolumeCopy) -> Decision<Node> {
+    mutation::current_node(reader, copy.node).map_err(|error| match error {
+        Failure::Rejected(_) => ErrorCode::VolumeNotReady.into(),
+        other => other,
+    })
+}
+
+fn volume_grow_error(error: Failure) -> Failure {
+    match error {
+        Failure::Rejected(ErrorCode::InsufficientCpu) => ErrorCode::BudgetCpuExceeded.into(),
+        Failure::Rejected(ErrorCode::InsufficientMemory) => ErrorCode::BudgetMemoryExceeded.into(),
+        Failure::Rejected(ErrorCode::InsufficientDisk) => ErrorCode::BudgetDiskExceeded.into(),
+        Failure::Rejected(ErrorCode::InsufficientGpuMemory) => {
+            ErrorCode::BudgetGpuMemoryExceeded.into()
+        }
+        Failure::Rejected(ErrorCode::InsufficientFailoverReserve) => {
+            ErrorCode::InvalidFailoverReserve.into()
+        }
+        other => other,
+    }
+}
+
 fn release_copy(reader: &impl Reader, copy: VolumeCopy, at: Timestamp) -> Decision<Plan> {
-    let node = mutation::current_node(reader, copy.node)?;
+    let node = if copy.stale {
+        match required(reader, obj(Collection::Nodes, copy.node.node_id))? {
+            Resource::Node(node) => node,
+            _ => return Err(StoreError::Corrupt.into()),
+        }
+    } else {
+        live_copy_node(reader, copy)?
+    };
     let mut ledger = mutation::node_ledger(reader, node.id)?;
     if ledger.volume_copies.remove(&copy.id) != Some(copy.reserved_bytes) {
         return Err(StoreError::Corrupt.into());
@@ -877,7 +1079,8 @@ fn begin(
     let allowed = match operation {
         Provision => {
             value.state == VolumeState::Desired
-                && !copy.provision_started
+                && (!copy.provision_started
+                    || (!copy.provisioned && copy.refusal == Some(VolumeRefusal::Missing)))
                 && !copy.ownership_uncertain
                 && attachment.is_none()
         }
@@ -897,8 +1100,7 @@ fn begin(
             if let Some(attachment) = attachment {
                 !matches!(operation, ResolveDetach { proof_id } if proof_id.is_nil() || path_proof.is_some_and(|expected| proof_id != expected))
                     && attachment.first_dispatch.is_some()
-                    && reader.get(&RecordKey::VolumeConsumerStopped(attachment.work.permit.id))?
-                        == Some(Record::ExecutionRevision(attachment.work.permit.id))
+                    && consumer_stopped(reader, attachment.work)?
             } else {
                 false
             }
@@ -941,6 +1143,7 @@ fn begin(
             ResolveDetach { proof_id } => Some(proof_id),
             _ => None,
         },
+        size_bytes: matches!(operation, Provision | Grow).then_some(copy.reserved_bytes),
     };
     copy.dispatch = Some(dispatch);
     if matches!(operation, Detach | ResolveDetach { .. }) {
@@ -963,6 +1166,13 @@ fn attach_authority(reader: &impl Reader, copy: &VolumeCopy) -> Decision<Permane
         return Err(ErrorCode::PermanentReportStale.into());
     }
     Ok(work)
+}
+
+fn consumer_stopped(reader: &impl Reader, work: PermanentWork) -> StorageResult<bool> {
+    Ok(
+        reader.get(&RecordKey::VolumeConsumerStopped(work.permit.id))?
+            == Some(Record::ExecutionRevision(work.permit.id)),
+    )
 }
 
 fn detach(
@@ -1015,11 +1225,15 @@ fn apply_report(
     let result = match (dispatch.operation, report.event) {
         (VolumeOperation::Provision, VolumeEvent::Provisioned { size_bytes })
         | (VolumeOperation::Grow, VolumeEvent::Grown { size_bytes })
-            if size_bytes == copy.reserved_bytes =>
+            if Some(size_bytes) == dispatch.size_bytes =>
         {
             copy.observed_bytes = Some(size_bytes);
             copy.provisioned = true;
             copy.ownership_uncertain = false;
+            copy.refusal = None;
+            if dispatch.operation == VolumeOperation::Provision {
+                copy.answered_epoch = Some(copy.epoch);
+            }
             false
         }
         (VolumeOperation::Attach { .. }, VolumeEvent::Attached) => {
@@ -1027,6 +1241,8 @@ fn apply_report(
                 .as_mut()
                 .ok_or(StoreError::Corrupt)?
                 .attached = true;
+            copy.refusal = None;
+            copy.answered_epoch = Some(copy.epoch);
             false
         }
         (
@@ -1034,6 +1250,8 @@ fn apply_report(
             VolumeEvent::Detached { proof_id },
         ) if proof_id == dispatch.proof_id => {
             detach(plan, reader, object, copy)?;
+            copy.refusal = None;
+            copy.ownership_uncertain = false;
             false
         }
         (
@@ -1045,26 +1263,75 @@ fn apply_report(
             copy.attachment.as_mut().ok_or(StoreError::Corrupt)?.held = true;
             false
         }
+        (_, VolumeEvent::Refused { reason }) => {
+            if reason == VolumeRefusal::NeverAttached {
+                let Some(attachment) = copy.attachment.as_mut().filter(|attachment| {
+                    !attachment.attached
+                        && matches!(dispatch.operation, VolumeOperation::Attach { .. })
+                }) else {
+                    return Err(ErrorCode::VolumeReportStale.into());
+                };
+                attachment.refused_without_holder = true;
+            }
+            copy.refusal = Some(reason);
+            if !matches!(
+                reason,
+                VolumeRefusal::Rejected | VolumeRefusal::NeverAttached
+            ) {
+                copy.observed_bytes = None;
+                copy.ownership_uncertain = reason != VolumeRefusal::Missing || copy.provisioned;
+            }
+            if let Some(attachment) = &mut copy.attachment {
+                attachment.held = true;
+            }
+            false
+        }
         (VolumeOperation::Observe, VolumeEvent::Observed { state, size_bytes }) => {
+            let detached = match copy.attachment {
+                None => true,
+                Some(attachment)
+                    if attachment.refused_without_holder
+                        && state == VolumeEngineState::Ready
+                        && size_bytes == Some(copy.reserved_bytes)
+                        && consumer_stopped(reader, attachment.work)? =>
+                {
+                    // There was no engine holder. The owned observation and
+                    // committed stop allow the claim to close.
+                    detach(plan, reader, object, copy)?;
+                    true
+                }
+                Some(_) => false,
+            };
             if state == VolumeEngineState::Ready
                 && copy.provision_started
-                && copy.attachment.is_none()
-                && size_bytes == Some(copy.reserved_bytes)
+                && detached
+                && size_bytes.is_some_and(|bytes| {
+                    validate_size(bytes).is_ok() && bytes <= copy.reserved_bytes
+                })
             {
                 copy.observed_bytes = size_bytes;
                 copy.provisioned = true;
                 copy.ownership_uncertain = false;
+                copy.refusal = None;
             } else if state == VolumeEngineState::Missing
-                && !copy.provision_started
+                && !copy.provisioned
                 && copy.attachment.is_none()
             {
                 copy.ownership_uncertain = false;
-            } else if state != VolumeEngineState::AttachedLive
-                || !copy
+                if copy.provision_started {
+                    copy.refusal = Some(VolumeRefusal::Missing);
+                }
+            } else if state == VolumeEngineState::AttachedLive
+                && size_bytes == Some(copy.reserved_bytes)
+                && copy
                     .attachment
                     .is_some_and(|attachment| attachment.attached)
-                || size_bytes != Some(copy.reserved_bytes)
             {
+                copy.attachment.as_mut().ok_or(StoreError::Corrupt)?.held = false;
+                copy.observed_bytes = size_bytes;
+                copy.ownership_uncertain = false;
+                copy.refusal = None;
+            } else {
                 copy.observed_bytes = None;
                 if let Some(attachment) = &mut copy.attachment {
                     attachment.held = true;

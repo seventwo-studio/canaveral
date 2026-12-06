@@ -146,6 +146,7 @@ paths:
       operationId: growVolume
       x-domain-binding: "Mutation::GrowVolume"
       summary: Grow a volume
+      description: Returns volume_writer_busy while the copy is attached or a dispatch is in flight.
       x-authorization:
         - action: write_volume
           actors: [project_owner, member, permanent_key]
@@ -185,6 +186,7 @@ paths:
         "412": {$ref: "#/components/responses/Problem412"}
         "413": {$ref: "#/components/responses/Problem413"}
         "415": {$ref: "#/components/responses/Problem415"}
+        "422": {$ref: "#/components/responses/Problem422"}
         "428": {$ref: "#/components/responses/Problem428"}
         "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: "#/components/responses/Problem500"}
@@ -233,6 +235,119 @@ paths:
         "429": {$ref: "#/components/responses/Problem429"}
         "500": {$ref: "#/components/responses/Problem500"}
         "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    get:
+      operationId: getVolumeRecovery
+      x-domain-binding: "QueryKind::VolumeRecovery"
+      summary: Read recovery status for a volume copy
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      responses:
+        "200":
+          description: Recovery status
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VolumeRecovery"}
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: clearVolumeHold
+      x-domain-binding: "Mutation::ClearVolumeHold"
+      summary: Record an operator clear of a volume hold
+      description: Uses the current copy ID and epoch. Preserves writer ownership and detach proof requirements.
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeRecoveryInput"}
+      responses:
+        "204":
+          description: Recovery action recorded
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+  /organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy:
+    parameters:
+      - {$ref: "#/components/parameters/organisationId"}
+      - {in: path, name: projectId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+      - {in: path, name: resourceId, required: true, schema: {$ref: "#/components/schemas/Id"}}
+    put:
+      operationId: discardVolumeCopy
+      x-domain-binding: "Mutation::DiscardVolumeCopy"
+      summary: Record operator discard of a stale volume copy
+      description: Releases the charge for the stale copy. The project keeps its logical quota charge until the volume is deleted.
+      x-authorization:
+        - action: edit_node
+          actors: [operator]
+          scope: visible
+      security:
+        - sessionCookie: []
+        - sessionBearer: []
+      parameters:
+        - {$ref: "#/components/parameters/OperationId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/VolumeRecoveryInput"}
+      responses:
+        "204":
+          description: Recovery action recorded
+        "400": {$ref: "#/components/responses/Problem400"}
+        "401": {$ref: "#/components/responses/Problem401"}
+        "403": {$ref: "#/components/responses/Problem403"}
+        "404": {$ref: "#/components/responses/Problem404"}
+        "405": {$ref: "#/components/responses/Problem405"}
+        "408": {$ref: "#/components/responses/Problem408"}
+        "409": {$ref: "#/components/responses/Problem409"}
+        "413": {$ref: "#/components/responses/Problem413"}
+        "415": {$ref: "#/components/responses/Problem415"}
+        "429": {$ref: "#/components/responses/Problem429"}
+        "500": {$ref: "#/components/responses/Problem500"}
+        "503": {$ref: "#/components/responses/Problem503"}
+
   /organisations/{organisationId}/projects/{projectId}/vms:
     parameters:
       - {$ref: "#/components/parameters/organisationId"}
@@ -3948,12 +4063,29 @@ components:
       required: [sizeBytes]
       properties:
         sizeBytes: {$ref: '#/components/schemas/VolumeBytes'}
+    VolumeRecoveryInput:
+      type: object
+      additionalProperties: false
+      required: [copyId, epoch]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Version'}
+    VolumeRecovery:
+      type: object
+      additionalProperties: false
+      required: [copyId, epoch, stale, held]
+      properties:
+        copyId: {$ref: '#/components/schemas/Id'}
+        epoch: {$ref: '#/components/schemas/Version'}
+        stale: {type: boolean}
+        held: {type: boolean}
     VolumeState:
       type: string
       enum: [desired, deleting]
     VolumeCondition:
       type: string
-      enum: [allocation_pending, provision_pending, growth_pending, deletion_pending, attachment_pending, detach_unconfirmed, unavailable]
+      description: Allocation pending waits for the storage host allocator to plan and commit a copy. Engine refused and stale copy are recovery conditions.
+      enum: [allocation_pending, provision_pending, growth_pending, deletion_pending, attachment_pending, detach_unconfirmed, unavailable, engine_refused, stale_copy]
     VolumeObservation:
       type: object
       additionalProperties: false

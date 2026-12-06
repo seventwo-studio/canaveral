@@ -400,6 +400,44 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
     let mut host = fixture_node(&f.tx, HOST);
     host.cluster.roles.control = false;
     put_node(&mut f.tx, host);
+    f.begin(volume, VolumeOperation::Observe);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work: first }
+        ),
+        Applied::Rejected(ErrorCode::VolumeWriterBusy)
+    );
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::Ready,
+            size_bytes: Some(4096),
+        },
+    );
+    assert!(matches!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::UpdatePermanentRun {
+                work: first,
+                update: PermanentRunUpdate::Track { retiring: false }
+            }
+        ),
+        Applied::Resource(_) | Applied::Empty
+    ));
+    let mark = Mutation::UpdatePermanentRun {
+        work: first,
+        update: PermanentRunUpdate::MarkDispatched {
+            operation_id: id(553),
+            unstarted: false,
+        },
+    };
+    assert_eq!(
+        f.send(Actor::Node(HOST), None, mark.clone()),
+        Applied::Rejected(ErrorCode::PermanentReportStale)
+    );
     assert_eq!(
         f.send(
             Actor::Node(HOST),
@@ -522,6 +560,25 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
         ),
         Applied::Resource(_)
     ));
+    let workload_id = permanent_assignment(object, 0);
+    f.tx.put(
+        RecordKey::AssignmentRevision(workload_id),
+        Record::ExecutionRevision(first.permit.reservation_revision.unwrap() + 1),
+    )
+    .unwrap();
+    assert_eq!(
+        f.send(
+            Actor::Node(CONTROL),
+            None,
+            Mutation::PermitPermanentReport {
+                object,
+                replica: 0,
+                generation: first.generation(),
+                node: HOST,
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeWriterBusy)
+    );
     f.begin(volume, VolumeOperation::Detach);
     f.complete(volume, VolumeEvent::DetachUnknown);
     assert_eq!(
@@ -533,7 +590,7 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
         Applied::Rejected(ErrorCode::VolumeDetachHeld)
     );
     let copy = f.copy(volume);
-    assert!(matches!(
+    assert_eq!(
         f.send(
             f.operator,
             None,
@@ -543,7 +600,20 @@ fn volume_attachment_requires_exact_committed_dispatch_and_detach_proof() {
                 epoch: copy.epoch
             }
         ),
-        Applied::Resource(_)
+        Applied::Empty
+    );
+    let audit_key = RecordKey::VolumeRecoveryAudit {
+        actor: id(101),
+        operation_id: id(u128::from(f.sequence)),
+        object: volume,
+        action: VolumeRecoveryAction::ClearHold,
+        at: AT + f.sequence,
+    };
+    assert!(matches!(
+        f.tx.get(&audit_key).unwrap(),
+        Some(Record::VolumeRecoveryAudit(audit))
+            if audit.copy_id == copy.id && audit.epoch == copy.epoch && audit.node == HOST
+                && audit.action == VolumeRecoveryAction::ClearHold
     ));
     assert_eq!(
         f.send(
@@ -687,6 +757,29 @@ fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
         assert_eq!(f.copy(volume).attachment.unwrap().work, work);
         assert_eq!(f.ledger(HOST).volume_copies.get(&id(400)), Some(&4096));
     }
+    let copy = f.copy(volume);
+    assert_eq!(
+        f.send(
+            f.operator,
+            None,
+            Mutation::ClearVolumeHold {
+                object: volume,
+                copy_id: copy.id,
+                epoch: copy.epoch,
+            }
+        ),
+        Applied::Empty
+    );
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::AttachedLive,
+            size_bytes: Some(4096),
+        },
+    );
+    assert!(f.volume(volume).conditions.is_empty());
+    assert_eq!(f.copy(volume).observed_bytes, Some(4096));
     assert!(matches!(
         f.send(
             Actor::Node(HOST),
@@ -715,7 +808,9 @@ fn volume_observations_retain_ownership_and_the_confirmed_detach_releases_it() {
         f.complete(volume, VolumeEvent::Detached { proof_id: None }),
         Applied::Resource(_)
     ));
+
     assert!(f.copy(volume).attachment.is_none());
+    assert!(!engine_floor(&f, HOST, volume).unwrap().attach_authorized);
     f.begin(volume, VolumeOperation::Observe);
     f.complete(
         volume,
@@ -895,6 +990,19 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
     let path = VolumeOperation::Attach {
         exposure: VolumeExposure::Path,
     };
+    let copy = f.copy(volume);
+    let replay = command(
+        Actor::Node(HOST),
+        f.sequence + 1,
+        None,
+        Mutation::BeginVolumeOperation {
+            object: volume,
+            copy_id: copy.id,
+            generation: f.volume(volume).generation,
+            epoch: copy.epoch,
+            operation: path,
+        },
+    );
     let Applied::VolumeDispatch(marked) = f.begin(volume, path) else {
         panic!("no attach")
     };
@@ -1010,6 +1118,10 @@ fn path_attachment_replay_and_detach_use_the_exact_committed_identity() {
         Applied::Resource(_)
     ));
     assert!(f.copy(volume).attachment.is_none());
+    assert_eq!(run(&mut f.tx, replay), Applied::VolumeDispatch(marked));
+    let detached_floor = engine_floor(&f, HOST, volume).unwrap();
+    assert_eq!(detached_floor.epoch, marked.epoch);
+    assert!(!detached_floor.attach_authorized);
 }
 
 #[test]
@@ -1080,7 +1192,8 @@ fn engine_floors_are_scoped_paginated_and_keep_deleted_ids() {
     );
     assert_ne!(volume_engine_id(same_public_id), volume_engine_id(volume));
 
-    let old = engine_floor(&f, HOST, volume).unwrap();
+    let allocated = engine_floor(&f, HOST, volume).unwrap();
+    assert!(allocated.answered_epoch.is_none());
     f.begin(volume, VolumeOperation::Provision);
     f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
     assert!(matches!(
@@ -1095,7 +1208,15 @@ fn engine_floors_are_scoped_paginated_and_keep_deleted_ids() {
         Applied::Resource(_)
     ));
     assert_eq!(f.volume(volume).generation, 2);
-    assert_eq!(engine_floor(&f, HOST, volume), Some(old));
+    let old = engine_floor(&f, HOST, volume).unwrap();
+    assert_eq!(
+        old,
+        VolumeEngineFloor {
+            answered_epoch: Some(1),
+            ..allocated
+        }
+    );
+    let started_revision = page(&f, None).revision;
     f.begin(volume, VolumeOperation::Grow);
     f.complete(volume, VolumeEvent::Grown { size_bytes: 8192 });
     let mut host = fixture_node(&f.tx, HOST);
@@ -1115,10 +1236,11 @@ fn engine_floors_are_scoped_paginated_and_keep_deleted_ids() {
         engine_floor(&f, HOST, volume),
         Some(VolumeEngineFloor {
             epoch: old.epoch + 1,
+            attach_authorized: true,
             ..old
         })
     );
-    assert_eq!(page(&f, None).revision, first.revision + 1);
+    assert_eq!(page(&f, None).revision, started_revision + 1);
 
     assert_eq!(
         f.send(
@@ -1129,5 +1251,543 @@ fn engine_floors_are_scoped_paginated_and_keep_deleted_ids() {
         Applied::Empty
     );
     assert!(engine_floor(&f, HOST, retired).unwrap().deleted);
-    assert_eq!(page(&f, None).revision, first.revision + 2);
+    assert_eq!(page(&f, None).revision, started_revision + 2);
+}
+
+#[test]
+fn final_engine_refusals_end_dispatch_without_releasing_ownership() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    let copy_id = id(400);
+    f.allocate(volume, copy_id, HOST);
+    let Applied::VolumeDispatch(provision) = f.begin(volume, VolumeOperation::Provision) else {
+        panic!("no provision dispatch");
+    };
+    assert_eq!(provision.size_bytes, Some(4096));
+    let refused = |reason| VolumeEvent::Refused { reason };
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::GrowVolume {
+                object: volume,
+                size_bytes: 8192,
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeWriterBusy)
+    );
+    let late = f.report(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    f.complete(volume, refused(VolumeRefusal::Missing));
+    assert!(f
+        .volume(volume)
+        .conditions
+        .contains(&VolumeCondition::EngineRefused));
+    assert!(f.copy(volume).dispatch.is_none());
+    assert_eq!(f.ledger(HOST).volume_copies.get(&copy_id), Some(&4096));
+    let Applied::VolumeDispatch(retry) = f.begin(volume, VolumeOperation::Provision) else {
+        panic!("no retry after definite absence");
+    };
+    assert_ne!(retry.operation_id, provision.operation_id);
+    f.complete(volume, refused(VolumeRefusal::Rejected));
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::Missing,
+            size_bytes: None,
+        },
+    );
+    let Applied::VolumeDispatch(after_observation) = f.begin(volume, VolumeOperation::Provision)
+    else {
+        panic!("no retry after the engine observed definite absence");
+    };
+    assert_ne!(after_observation.operation_id, retry.operation_id);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::ReportVolume {
+                object: volume,
+                report: late
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeReportStale)
+    );
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    assert!(matches!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::GrowVolume {
+                object: volume,
+                size_bytes: 8192,
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    let Applied::VolumeDispatch(grow) = f.begin(volume, VolumeOperation::Grow) else {
+        panic!("no grow dispatch");
+    };
+    assert_eq!(grow.size_bytes, Some(8192));
+    f.complete(volume, refused(VolumeRefusal::Rejected));
+    assert!(f.copy(volume).dispatch.is_none());
+    assert_eq!(f.ledger(HOST).volume_copies.get(&copy_id), Some(&8192));
+    f.begin(volume, VolumeOperation::Grow);
+    f.complete(volume, VolumeEvent::Grown { size_bytes: 8192 });
+    assert!(f.volume(volume).conditions.is_empty());
+
+    assert!(matches!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::DeleteVolume { object: volume }
+        ),
+        Applied::Resource(_)
+    ));
+    for reason in [VolumeRefusal::Unowned, VolumeRefusal::OwnershipMismatch] {
+        assert!(matches!(
+            f.begin(volume, VolumeOperation::Delete),
+            Applied::VolumeDispatch(_)
+        ));
+        f.complete(volume, refused(reason));
+        assert!(f.copy(volume).dispatch.is_none());
+        assert!(f.copy(volume).ownership_uncertain);
+        assert!(f
+            .volume(volume)
+            .conditions
+            .contains(&VolumeCondition::EngineRefused));
+        assert_eq!(f.ledger(HOST).volume_copies.get(&copy_id), Some(&8192));
+    }
+    assert!(matches!(
+        f.begin(volume, VolumeOperation::Delete),
+        Applied::VolumeDispatch(_)
+    ));
+    assert_eq!(f.complete(volume, VolumeEvent::Deleted), Applied::Empty);
+    assert!(!f.ledger(HOST).volume_copies.contains_key(&copy_id));
+    assert!(engine_floor(&f, HOST, volume).unwrap().deleted);
+}
+
+#[test]
+fn final_attachment_refusals_require_proof_before_releasing_the_writer() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    f.allocate(volume, id(400), HOST);
+    f.begin(volume, VolumeOperation::Provision);
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 8192;
+    put_node(&mut f.tx, host);
+    let workload = f.workload(volume, 2);
+    let work = f.grant(workload, 0);
+    let replacement = f.grant(workload, 1);
+    let grant = |work| Mutation::GrantVolumeAttachments { work };
+    assert_eq!(f.send(Actor::Node(HOST), None, grant(work)), Applied::Empty);
+    f.begin(
+        volume,
+        VolumeOperation::Attach {
+            exposure: VolumeExposure::Path,
+        },
+    );
+    let refusal = VolumeEvent::Refused {
+        reason: VolumeRefusal::OwnershipMismatch,
+    };
+    assert!(matches!(f.complete(volume, refusal), Applied::Resource(_)));
+    assert!(f.copy(volume).dispatch.is_none());
+    assert_eq!(f.copy(volume).attachment.unwrap().work, work);
+    assert!(!engine_floor(&f, HOST, volume).unwrap().attach_authorized);
+    assert_eq!(
+        f.send(Actor::Node(HOST), None, grant(replacement)),
+        Applied::Rejected(ErrorCode::VolumeDetachHeld)
+    );
+    assert_eq!(
+        f.begin(volume, VolumeOperation::Detach),
+        Applied::Rejected(ErrorCode::VolumeNotReady)
+    );
+
+    assert!(matches!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::ReportPermanent {
+                object: workload,
+                report: ReplicaReport {
+                    permit_id: work.permit.id,
+                    replica: work.replica,
+                    generation: work.generation(),
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: ReplicaState::Stopped,
+                    stop_evidence: Some(StopEvidence::AbsenceConfirmed),
+                },
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(matches!(
+        f.begin(volume, VolumeOperation::Detach),
+        Applied::VolumeDispatch(_)
+    ));
+    f.complete(volume, refusal);
+    assert!(f.copy(volume).dispatch.is_none());
+    assert_eq!(f.copy(volume).attachment.unwrap().work, work);
+    let Applied::VolumeDispatch(detach) = f.begin(volume, VolumeOperation::Detach) else {
+        panic!("no detach retry");
+    };
+    assert!(detach.proof_id.is_some());
+    assert!(matches!(
+        f.complete(
+            volume,
+            VolumeEvent::Detached {
+                proof_id: detach.proof_id
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(f.copy(volume).attachment.is_none());
+    assert_eq!(f.ledger(HOST).volume_copies.get(&id(400)), Some(&4096));
+}
+
+#[test]
+fn removed_copies_hold_their_bytes_until_audited_discard() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    let copy_id = id(400);
+    f.allocate(volume, copy_id, HOST);
+    f.begin(volume, VolumeOperation::Provision);
+    let late = f.report(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    let host = fixture_node(&f.tx, HOST);
+    assert_eq!(
+        f.send(
+            f.operator,
+            Some(host.version),
+            Mutation::RemoveNode {
+                node: HOST,
+                force: true
+            }
+        ),
+        Applied::Empty
+    );
+    assert!(f.copy(volume).stale);
+    assert!(f
+        .volume(volume)
+        .conditions
+        .contains(&VolumeCondition::StaleCopy));
+    assert_eq!(f.ledger(HOST).volume_copies.get(&copy_id), Some(&4096));
+    let next = NodeActor {
+        incarnation: HOST.incarnation + 1,
+        ..HOST
+    };
+    assert_eq!(
+        f.send(
+            Actor::Node(next),
+            None,
+            Mutation::ReportVolume {
+                object: volume,
+                report: late
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeReportAuthority)
+    );
+
+    let token = verifier(95);
+    assert!(matches!(
+        f.send(
+            f.operator,
+            None,
+            Mutation::CreateJoinToken {
+                id: id(550),
+                verifier: token,
+                ttl_seconds: None,
+                name: None,
+                roles: None,
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    let enrol = Mutation::EnrolNode {
+        node_id: HOST.node_id,
+        previous_incarnation: Some(HOST.incarnation),
+        name: "Returning host".into(),
+        inventory: host.inventory,
+        mesh_public_key: "replacement-key".into(),
+        enrolment_public_key: None,
+        endpoints: vec![],
+    };
+    assert_eq!(
+        f.send(Actor::Join(token), None, enrol.clone()),
+        Applied::Rejected(ErrorCode::NodeHasReservations)
+    );
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::GrowVolume {
+                object: volume,
+                size_bytes: 8192
+            }
+        ),
+        Applied::Rejected(ErrorCode::VolumeNotReady)
+    );
+    assert!(matches!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::DeleteVolume { object: volume }
+        ),
+        Applied::Resource(_)
+    ));
+    assert!(f
+        .volume(volume)
+        .conditions
+        .contains(&VolumeCondition::StaleCopy));
+
+    let discard = |epoch| Mutation::DiscardVolumeCopy {
+        object: volume,
+        copy_id,
+        epoch,
+    };
+    assert!(matches!(
+        f.send(f.owner, None, discard(1)),
+        Applied::Rejected(ErrorCode::NotFound | ErrorCode::Forbidden)
+    ));
+    assert_eq!(
+        f.send(f.operator, None, discard(2)),
+        Applied::Rejected(ErrorCode::VolumeReportStale)
+    );
+    assert_eq!(f.send(f.operator, None, discard(1)), Applied::Empty);
+    let audit_key = RecordKey::VolumeRecoveryAudit {
+        actor: id(101),
+        operation_id: id(u128::from(f.sequence)),
+        object: volume,
+        action: VolumeRecoveryAction::Discard,
+        at: AT + f.sequence,
+    };
+    assert!(
+        matches!(f.tx.get(&audit_key).unwrap(), Some(Record::VolumeRecoveryAudit(audit)) if audit.copy_id == copy_id && audit.action == VolumeRecoveryAction::Discard)
+    );
+    assert!(!f.ledger(HOST).volume_copies.contains_key(&copy_id));
+    assert_eq!(
+        f.tx.get(&RecordKey::VolumeCopyIdentity(copy_id)).unwrap(),
+        Some(Record::Tombstone)
+    );
+    assert!(
+        matches!(f.send(Actor::Join(token), None, enrol), Applied::Resource(Resource::Node(ref new)) if new.cluster.incarnation == next.incarnation)
+    );
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::DeleteVolume { object: volume }
+        ),
+        Applied::Empty
+    );
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(1),
+            Mutation::Delete {
+                object: project_object(f.project)
+            }
+        ),
+        Applied::Empty
+    );
+}
+
+#[test]
+fn volume_reservations_enforce_copy_count_growth_and_compute_limits() {
+    let mut f = Volumes::new();
+    let mut ledger = f.ledger(HOST);
+    for index in 0..1023 {
+        ledger.volume_copies.insert(id(20_000 + index), 4096);
+    }
+    f.tx.put(
+        RecordKey::CapacityLedger(HOST.node_id),
+        Record::CapacityLedger(ledger),
+    )
+    .unwrap();
+    let (last, _) = f.create(300, 4096);
+    assert!(matches!(
+        f.allocate(last, id(400), HOST),
+        Applied::Resource(_)
+    ));
+    assert_eq!(f.ledger(HOST).volume_copies.len(), 1024);
+    let (extra, _) = f.create(301, 4096);
+    assert_eq!(
+        f.allocate(extra, id(401), HOST),
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.volume_bytes = 4096;
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host.clone());
+    f.allocate(volume, id(400), HOST);
+    let growth = || Mutation::GrowVolume {
+        object: volume,
+        size_bytes: 8192,
+    };
+    assert_eq!(
+        f.send(f.owner, Some(f.volume(volume).version), growth()),
+        Applied::Rejected(ErrorCode::VolumeContribution)
+    );
+    assert_eq!(f.ledger(HOST).volume_copies.get(&id(400)), Some(&4096));
+
+    f.begin(volume, VolumeOperation::Provision);
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    let workload = f.workload(volume, 1);
+    f.grant(workload, 0);
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.cpu_millicores = 0;
+    host.cluster.budgets.volume_bytes = 8192;
+    put_node(&mut f.tx, host);
+    let (extra, _) = f.create(301, 4096);
+    assert_eq!(
+        f.allocate(extra, id(401), HOST),
+        Applied::Rejected(ErrorCode::InsufficientCpu)
+    );
+    assert_eq!(
+        f.send(f.owner, Some(f.volume(volume).version), growth()),
+        Applied::Rejected(ErrorCode::BudgetCpuExceeded)
+    );
+}
+
+#[test]
+fn growing_a_volume_checks_project_quota_before_reserving() {
+    let mut f = Volumes::new();
+    for index in 0..3 {
+        assert!(matches!(
+            f.create(300 + index, MAX_VOLUME_BYTES).1,
+            Applied::Resource(_)
+        ));
+    }
+    assert!(matches!(
+        f.create(303, MAX_VOLUME_BYTES - 4096).1,
+        Applied::Resource(_)
+    ));
+    let (volume, _) = f.create(304, 4096);
+    let grow = Mutation::GrowVolume {
+        object: volume,
+        size_bytes: 8192,
+    };
+    assert_eq!(
+        f.send(f.owner, Some(1), grow.clone()),
+        Applied::Rejected(ErrorCode::VolumeQuota)
+    );
+    assert_eq!(f.volume(volume).spec.size_bytes, 4096);
+    assert_eq!(
+        f.send(
+            f.owner,
+            Some(1),
+            Mutation::DeleteVolume {
+                object: volume_object(f.project, id(300))
+            }
+        ),
+        Applied::Empty
+    );
+    assert!(matches!(
+        f.send(f.owner, Some(1), grow),
+        Applied::Resource(_)
+    ));
+}
+
+#[test]
+fn undelivered_attach_recovers_with_stop_and_owned_detached_evidence() {
+    let mut f = Volumes::new();
+    let (volume, _) = f.create(300, 4096);
+    f.allocate(volume, id(400), HOST);
+    f.begin(volume, VolumeOperation::Provision);
+    let refused = VolumeEvent::Refused {
+        reason: VolumeRefusal::NeverAttached,
+    };
+    assert_eq!(
+        f.complete(volume, refused),
+        Applied::Rejected(ErrorCode::VolumeReportStale)
+    );
+    f.complete(volume, VolumeEvent::Provisioned { size_bytes: 4096 });
+    let mut host = fixture_node(&f.tx, HOST);
+    host.cluster.budgets.permanent.disk_bytes = 4096;
+    put_node(&mut f.tx, host);
+    let workload = f.workload(volume, 1);
+    let work = f.grant(workload, 0);
+    assert_eq!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::GrantVolumeAttachments { work }
+        ),
+        Applied::Empty
+    );
+    let ready = VolumeEvent::Observed {
+        state: VolumeEngineState::Ready,
+        size_bytes: Some(4096),
+    };
+    let Applied::VolumeDispatch(attach) = f.begin(
+        volume,
+        VolumeOperation::Attach {
+            exposure: VolumeExposure::Path,
+        },
+    ) else {
+        panic!("no attach dispatch");
+    };
+    assert!(matches!(f.complete(volume, refused), Applied::Resource(_)));
+    assert!(f.copy(volume).attachment.unwrap().refused_without_holder);
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(volume, ready);
+    assert_eq!(f.copy(volume).attachment.unwrap().work, work);
+
+    assert!(matches!(
+        f.send(
+            Actor::Node(HOST),
+            None,
+            Mutation::ReportPermanent {
+                object: workload,
+                report: ReplicaReport {
+                    permit_id: work.permit.id,
+                    replica: work.replica,
+                    generation: work.generation(),
+                    sequence: 1,
+                    exits: 0,
+                    restarts: 0,
+                    state: ReplicaState::Stopped,
+                    stop_evidence: Some(StopEvidence::AbsenceConfirmed),
+                },
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(
+        volume,
+        VolumeEvent::Observed {
+            state: VolumeEngineState::Missing,
+            size_bytes: None,
+        },
+    );
+    assert!(f.copy(volume).attachment.is_some());
+    f.begin(volume, VolumeOperation::Observe);
+    f.complete(volume, ready);
+    assert!(f.copy(volume).attachment.is_none());
+    assert!(f.volume(volume).conditions.is_empty());
+    assert_eq!(f.ledger(HOST).volume_copies.get(&id(400)), Some(&4096));
+
+    assert!(matches!(
+        f.send(
+            f.owner,
+            Some(f.volume(volume).version),
+            Mutation::GrowVolume {
+                object: volume,
+                size_bytes: 8192,
+            }
+        ),
+        Applied::Resource(_)
+    ));
+    f.begin(volume, VolumeOperation::Grow);
+    f.complete(volume, VolumeEvent::Grown { size_bytes: 8192 });
+    let floor = engine_floor(&f, HOST, volume).unwrap();
+    assert_eq!(floor.epoch, attach.epoch);
+    assert_eq!(floor.answered_epoch, Some(1));
+    assert!(!floor.attach_authorized);
 }

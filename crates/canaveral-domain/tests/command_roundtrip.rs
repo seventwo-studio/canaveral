@@ -806,6 +806,7 @@ fn samples() -> Golden {
         consumer: Some(work),
         operation: VolumeOperation::ResolveDetach { proof_id: id },
         proof_id: Some(id),
+        size_bytes: None,
     };
     let storage_mutations = [
         (
@@ -878,6 +879,31 @@ fn samples() -> Golden {
                     sequence: 3,
                     event: VolumeEvent::Detached { proof_id: Some(id) },
                 },
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::ReportVolume {
+                object: volume,
+                report: VolumeReport {
+                    operation_id: 2,
+                    copy_id: id,
+                    generation: 2,
+                    epoch: 2,
+                    consumer: Some(work),
+                    sequence: 4,
+                    event: VolumeEvent::Refused {
+                        reason: VolumeRefusal::NeverAttached,
+                    },
+                },
+            },
+        ),
+        (
+            Actor::Session(verifier),
+            Mutation::DiscardVolumeCopy {
+                object: volume,
+                copy_id: id,
+                epoch: 2,
             },
         ),
         (

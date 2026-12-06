@@ -28,6 +28,23 @@ pub(super) enum Command {
         #[arg(long)]
         version: u64,
     },
+    Recovery {
+        id: Uuid,
+    },
+    ClearHold {
+        id: Uuid,
+        #[arg(long)]
+        copy_id: Uuid,
+        #[arg(long)]
+        epoch: u64,
+    },
+    DiscardCopy {
+        id: Uuid,
+        #[arg(long)]
+        copy_id: Uuid,
+        #[arg(long)]
+        epoch: u64,
+    },
     Watch {
         #[arg(long, allow_hyphen_values = true)]
         cursor: Option<String>,
@@ -58,6 +75,21 @@ impl Command {
                 .await
             }
             Self::Delete { id, version } => api.delete(&format!("{base}/{id}"), version).await,
+            Self::Recovery { id } => api.get(&format!("{base}/{id}/recovery")).await,
+            Self::ClearHold { id, copy_id, epoch } => {
+                api.put(
+                    &format!("{base}/{id}/clear-hold"),
+                    json!({"copyId": copy_id, "epoch": epoch}),
+                )
+                .await
+            }
+            Self::DiscardCopy { id, copy_id, epoch } => {
+                api.put(
+                    &format!("{base}/{id}/discard-copy"),
+                    json!({"copyId": copy_id, "epoch": epoch}),
+                )
+                .await
+            }
             Self::Watch { cursor } => {
                 permanent::watch(api, "volume", org, project, cursor.as_deref()).await
             }

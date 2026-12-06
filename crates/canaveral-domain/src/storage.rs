@@ -56,6 +56,8 @@ pub enum VolumeCondition {
     AttachmentPending,
     DetachUnconfirmed,
     Unavailable,
+    EngineRefused,
+    StaleCopy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -92,6 +94,7 @@ pub struct VolumeAttachment {
     pub work: PermanentWork,
     pub attached: bool,
     pub first_dispatch: Option<Version>,
+    pub refused_without_holder: bool,
     pub exposure: Option<VolumeExposure>,
     pub held: bool,
 }
@@ -107,11 +110,24 @@ pub struct VolumeCopy {
     pub provision_started: bool,
     pub provisioned: bool,
     pub ownership_uncertain: bool,
+    pub refusal: Option<VolumeRefusal>,
+    pub stale: bool,
+    pub answered_epoch: Option<Version>,
     pub observed_bytes: Option<u64>,
     pub observed_sequence: Version,
     pub epoch: Version,
     pub attachment: Option<VolumeAttachment>,
     pub dispatch: Option<VolumeDispatch>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeRefusal {
+    Missing,
+    Unowned,
+    OwnershipMismatch,
+    Rejected,
+    NeverAttached,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -132,6 +148,9 @@ pub enum VolumeEvent {
         proof_id: Option<Uuid>,
     },
     DetachUnknown,
+    Refused {
+        reason: VolumeRefusal,
+    },
     Deleted,
     Observed {
         state: VolumeEngineState,
@@ -217,6 +236,8 @@ pub struct VolumeDispatch {
     pub consumer: Option<PermanentWork>,
     pub operation: VolumeOperation,
     pub proof_id: Option<Uuid>,
+    /// The committed target size for Provision and Grow.
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -225,8 +246,13 @@ pub struct VolumeEngineFloor {
     pub volume_id: Uuid,
     pub copy_id: Uuid,
     pub generation: Version,
+    /// The current committed attachment epoch for dispatch authorization.
     pub epoch: Version,
     pub deleted: bool,
+    /// Attach also requires a matching outstanding dispatch.
+    pub attach_authorized: bool,
+    /// The last engine-confirmed epoch. Pass this minimum to engine open.
+    pub answered_epoch: Option<Version>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -234,6 +260,34 @@ pub struct VolumeEngineFloorPage {
     pub revision: Version,
     pub items: Vec<VolumeEngineFloor>,
     pub next_after: Option<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeRecovery {
+    pub copy_id: Uuid,
+    pub epoch: Version,
+    pub stale: bool,
+    pub held: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeRecoveryAction {
+    ClearHold,
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeRecoveryAudit {
+    pub actor: Uuid,
+    pub object: Object,
+    pub node: NodeActor,
+    pub copy_id: Uuid,
+    pub epoch: Version,
+    pub at: crate::Timestamp,
+    pub action: VolumeRecoveryAction,
 }
 
 /// The engine namespace includes the project because public volume UUIDs

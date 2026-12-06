@@ -661,7 +661,35 @@ route!(
     [WriteVolume]
 );
 
+route!(
+    GET_VOLUME_RECOVERY,
+    "GET",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/recovery",
+    "getVolumeRecovery",
+    "QueryKind::VolumeRecovery",
+    [EditNode]
+);
+route!(
+    CLEAR_VOLUME_HOLD,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/clear-hold",
+    "clearVolumeHold",
+    "Mutation::ClearVolumeHold",
+    [EditNode]
+);
+route!(
+    DISCARD_VOLUME_COPY,
+    "PUT",
+    "/organisations/{organisationId}/projects/{projectId}/volumes/{resourceId}/discard-copy",
+    "discardVolumeCopy",
+    "Mutation::DiscardVolumeCopy",
+    [EditNode]
+);
+
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    GET_VOLUME_RECOVERY,
+    CLEAR_VOLUME_HOLD,
+    DISCARD_VOLUME_COPY,
     LIST_VOLUMES,
     GET_VOLUME,
     CREATE_VOLUME,

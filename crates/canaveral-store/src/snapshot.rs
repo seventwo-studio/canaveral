@@ -1662,7 +1662,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 17);
+    assert_eq!(header.raft_format, 18);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,
@@ -2043,6 +2043,23 @@ async fn volume_dispatch_and_ledger_survive_restart_and_snapshot() {
     assert_eq!(dispatch.operation_id, 2);
     assert_eq!(dispatch.generation, 2);
     assert_eq!(dispatch.engine_generation, 1);
+    assert_eq!(dispatch.size_bytes, Some(8192));
+    assert_eq!(
+        store
+            .propose(command(
+                operator(),
+                7_012,
+                None,
+                Mutation::ClearVolumeHold {
+                    object,
+                    copy_id,
+                    epoch: 1,
+                }
+            ))
+            .await
+            .unwrap(),
+        Applied::Empty.into()
+    );
     let volume_id = volume_engine_id(object);
     let query_floor = || read(QueryKind::VolumeEngineFloor { volume_id });
     let floor = VolumeEngineFloor {
@@ -2051,12 +2068,27 @@ async fn volume_dispatch_and_ledger_survive_restart_and_snapshot() {
         generation: 1,
         epoch: 1,
         deleted: false,
+        attach_authorized: false,
+        answered_epoch: Some(1),
     };
     assert_eq!(
         store.read(query_floor()).await.unwrap().unwrap().value,
         View::VolumeEngineFloor(Some(floor))
     );
     let mut image = build(&store.database).await.unwrap();
+    let limits = crate::SnapshotLimits::default();
+    let (header, bytes) = envelope(&mut image.snapshot, marker, limits).unwrap();
+    let mut audit_found = false;
+    visit(&header, &mut image.snapshot, bytes, limits.frame_bytes, |row| {
+        if let Row::Record { key: RecordKey::VolumeRecoveryAudit { .. }, value } = row {
+            assert!(matches!(value,
+                Record::VolumeRecoveryAudit(audit) if audit.object == object && audit.copy_id == copy_id
+                    && audit.node == node && audit.epoch == 1 && audit.action == VolumeRecoveryAction::ClearHold));
+            audit_found = true;
+        }
+        Ok(())
+    }).unwrap();
+    assert!(audit_found);
     let destination = tempfile::tempdir().unwrap();
     let receiver = crate::SqliteStore::create_empty_member(
         destination.path().join("standby.db"),
@@ -2134,24 +2166,60 @@ async fn volume_dispatch_and_ledger_survive_restart_and_snapshot() {
             .unwrap(),
         Outcome::V1(Applied::VolumeDispatch(_))
     ));
+    let report = |event, operation_id, sequence| Mutation::ReportVolume {
+        object,
+        report: VolumeReport {
+            operation_id,
+            copy_id,
+            generation: 2,
+            epoch: 1,
+            sequence,
+            consumer: None,
+            event,
+        },
+    };
+    let refusal = VolumeEvent::Refused {
+        reason: VolumeRefusal::OwnershipMismatch,
+    };
+    assert!(matches!(
+        store
+            .propose(command(actor, 7_011, None, report(refusal, 3, 3)))
+            .await
+            .unwrap(),
+        Outcome::V1(Applied::Resource(Resource::Volume(_)))
+    ));
+    store.shutdown().await.unwrap();
+    store = crate::SqliteStore::open(&path, marker).await.unwrap();
+    assert!(matches!(
+        store.read(read(QueryKind::VolumeCopy { object })).await.unwrap().unwrap().value,
+        View::VolumeCopy { copy: Some(copy), .. }
+            if copy.refusal == Some(VolumeRefusal::OwnershipMismatch) && copy.dispatch.is_none()
+    ));
+    let retry = store
+        .propose(command(
+            actor,
+            7_013,
+            None,
+            Mutation::BeginVolumeOperation {
+                object,
+                copy_id,
+                generation: 2,
+                epoch: 1,
+                operation: VolumeOperation::Delete,
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry, Outcome::V1(Applied::VolumeDispatch(dispatch)) if dispatch.operation_id == 4)
+    );
     assert_eq!(
         store
             .propose(command(
                 actor,
-                7_011,
+                7_014,
                 None,
-                Mutation::ReportVolume {
-                    object,
-                    report: VolumeReport {
-                        operation_id: 3,
-                        copy_id,
-                        generation: 2,
-                        epoch: 1,
-                        sequence: 3,
-                        consumer: None,
-                        event: VolumeEvent::Deleted
-                    },
-                }
+                report(VolumeEvent::Deleted, 4, 4)
             ))
             .await
             .unwrap(),
