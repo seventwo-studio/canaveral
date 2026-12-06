@@ -745,10 +745,12 @@ coverage:
           - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
       - feature:enrolment-handshake-prefix-admission
+      - feature:enrolment-global-handshake-admission
     checks:
       - job: core/foundation
         tests:
           - canaverald-bin::node_enrolment::control::tests::handshake_prefix_slots_are_bounded_and_released
+          - canaverald-bin::node_enrolment::control::tests::listener_handshake_pool_admits_32_and_refuses_33
           - canaverald-bin::node_enrolment::control::tests::tls_enrolment_recovers_lost_reply_and_rejects_other_claims
   - capabilities:
       - feature:enrolment-pinned-tls
