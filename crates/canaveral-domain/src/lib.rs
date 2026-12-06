@@ -6,6 +6,7 @@ mod apply;
 mod authorization;
 mod cluster;
 mod credentials;
+mod lease;
 mod model;
 mod routes;
 mod scheduler;
@@ -20,6 +21,7 @@ pub use apply::{
 pub use authorization::*;
 pub use cluster::*;
 pub use credentials::*;
+pub use lease::*;
 pub use model::*;
 pub use routes::{HttpRoute, HTTP_ROUTES};
 pub use scheduler::*;

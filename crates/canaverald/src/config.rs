@@ -221,7 +221,8 @@ impl Serve {
             if replication_bind.is_none()
                 && !node_enrolment::BootstrapReplica::has_provision(&state)?
             {
-                return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
+                return node_enrolment::run_member(member, &state, renewal, None, signals.wait())
+                    .await;
             }
             Some(member)
         } else {

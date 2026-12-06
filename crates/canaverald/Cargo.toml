@@ -15,6 +15,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 canaveral-domain = { path = "../canaveral-domain" }
 canaveral-store = { path = "../canaveral-store" }
+canaveral-supervisor = { path = "../canaveral-supervisor" }
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
 libc = "0.2"
@@ -48,5 +49,5 @@ canaveral-store = { path = "../canaveral-store", features = ["test-bootstrap-cra
 futures-util = "0.3"
 jsonschema = { version = "0.46", default-features = false }
 serde_yaml_ng = "0.10"
-tokio = { version = "1", features = ["io-util", "process"] }
+tokio = { version = "1", features = ["io-util", "process", "test-util"] }
 tokio-tungstenite = "0.29"

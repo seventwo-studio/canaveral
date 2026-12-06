@@ -589,6 +589,12 @@ pub enum Mutation {
         expires_at: Timestamp,
     },
     SignOut,
+    AdmitProtectedExecution {
+        admission: crate::LeaseAdmission,
+    },
+    RenewProtectedExecution {
+        renewal: crate::LeaseRenewal,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

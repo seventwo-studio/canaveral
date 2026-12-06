@@ -2707,6 +2707,57 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [canaveral_supervisor::record::tests::renewal_crash_cuts_keep_the_term_floor_without_restoring_an_arm]
+  - capabilities:
+      - command:AdmitProtectedExecution
+      - command:RenewProtectedExecution
+      - query:LeaseAdmission
+      - feature:lease-control-committed-execution-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::protected_admission_is_internal_immutable_and_bound_to_the_active_execution
+          - command_roundtrip::command_roundtrip
+  - capabilities:
+      - feature:lease-control-heartbeat-mtls
+      - feature:lease-control-follower-leader-hint
+      - feature:lease-control-deposed-leader-refusal
+      - feature:lease-control-successor-keeps-original-send-stamp
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::heartbeat_listener_authenticates_the_sender_and_refuses_missing_committed_admission
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp
+  - capabilities:
+      - feature:lease-control-committed-issuer-key
+      - feature:lease-control-cutoff-restart
+      - feature:lease-control-default-off
+      - feature:lease-control-verified-roster-projection
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::renewal_tests::applied_confirmation_produces_a_grant_from_the_committed_voter_key
+          - canaverald::control_proof::tests::renewal_projection_pins_only_the_verified_stable_voters
+  - capabilities:
+      - feature:lease-control-fixed-epoch-gate
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_renewal::tests::fixed_epoch_rejects_both_voter_changes_and_learner_only_entries
+  - capabilities:
+      - feature:lease-daemon-supervisor-mailbox
+      - feature:lease-daemon-host-heartbeat-interval
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_renewal::tests::heartbeat_mailbox_passes_only_the_original_challenge_to_the_supervisor
+          - canaverald-bin::node_enrolment::member::tests::heartbeat_worker_retries_at_five_seconds_with_the_original_request
+  - capabilities:
+      - feature:lease-control-boot-origin-clock
+    checks:
+      - job: core/host-supervisor
+        tests:
+          - canaveral_supervisor::clock::tests::native_boot_origin_survives_reopen
+          - canaveral_supervisor::clock::tests::stalled_and_reversed_samples_are_refused_and_a_forward_jump_is_retained
 
 unhosted:
   - capability: vm-native-kvm-boot

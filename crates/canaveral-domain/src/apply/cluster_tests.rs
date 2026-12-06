@@ -227,6 +227,243 @@ fn fixture_node(tx: &impl Reader, actor: NodeActor) -> Node {
 }
 
 #[test]
+fn protected_admission_is_internal_immutable_and_bound_to_the_active_execution() {
+    let (mut tx, operator) = fixture();
+    let position = LeasePosition {
+        term: 1,
+        index: 51,
+        leader: CONTROL.node_id,
+    };
+    let execution = ProtectedExecution {
+        installation_id: id(90),
+        workload_id: id(91),
+        node: HOST,
+        generation: 3,
+        execution_generation: id(92),
+        epoch: LEASE_EPOCH,
+        boot_origin: id(93),
+        supervisor_origin: 5,
+    };
+    let admission = LeaseAdmission {
+        execution,
+        permit_id: 4,
+        admission: LeasePosition {
+            index: 52,
+            ..position
+        },
+        required_revocation: 50,
+        roster: position,
+        voter_keys_digest: [7; 32],
+    };
+    let renewal = LeaseRenewal {
+        execution,
+        challenge: 11,
+        sent_nanos: 19,
+        roster: position,
+        voter_keys_digest: [7; 32],
+        duration_nanos: LEASE_DURATION_NS,
+        term_floor: 1,
+        permit_id: admission.permit_id,
+        admission: admission.admission,
+        required_revocation: admission.required_revocation,
+    };
+    let admit = Mutation::AdmitProtectedExecution { admission };
+    let renew = Mutation::RenewProtectedExecution { renewal };
+    let query = QueryKind::LeaseAdmission {
+        execution_generation: execution.execution_generation,
+    };
+    let propose = |tx: &mut MemoryTransaction, actor, mutation| {
+        apply(
+            tx,
+            Command::V2(CommandV2 {
+                actor,
+                at: AT,
+                operation: None,
+                if_match: None,
+                mutation,
+            }),
+        )
+        .unwrap()
+    };
+    for actor in [
+        operator,
+        Actor::Anonymous,
+        Actor::Node(HOST),
+        Actor::Setup(verifier(61)),
+        Actor::Join(verifier(62)),
+        Actor::ProjectKey(verifier(63)),
+    ] {
+        assert!(read_as(&tx, actor, query.clone()).is_err());
+        for mutation in [admit.clone(), renew.clone()] {
+            assert!(matches!(
+                propose(&mut tx, actor, mutation),
+                Outcome::V1(Applied::Rejected(_))
+            ));
+        }
+    }
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query.clone()),
+        Ok(View::LeaseAdmission(None))
+    );
+    tx.put(
+        RecordKey::AssignmentNode(execution.workload_id),
+        Record::AssignmentNode(HOST.node_id),
+    )
+    .unwrap();
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    let changes = tx.change_bounds().unwrap();
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, admit.clone()),
+        Applied::Empty.into()
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, admit),
+        Applied::Empty.into()
+    );
+    let mut conflicting = admission;
+    conflicting.permit_id += 1;
+    assert_eq!(
+        propose(
+            &mut tx,
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: conflicting
+            }
+        ),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    let another_execution = LeaseAdmission {
+        execution: ProtectedExecution {
+            execution_generation: id(97),
+            ..execution
+        },
+        ..admission
+    };
+    assert_eq!(
+        propose(
+            &mut tx,
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: another_execution
+            }
+        ),
+        Applied::Rejected(ErrorCode::AlreadyExists).into()
+    );
+    assert_eq!(
+        read_as(&tx, Actor::Internal, query),
+        Ok(View::LeaseAdmission(Some(admission)))
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, renew.clone()),
+        Applied::Empty.into()
+    );
+    for (modified, reason) in [
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    node: SECOND,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    generation: 99,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    boot_origin: id(999),
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    supervisor_origin: 99,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                execution: ProtectedExecution {
+                    epoch: 2,
+                    ..execution
+                },
+                ..renewal
+            },
+            LeaseRefusal::UnsupportedEpoch,
+        ),
+        (
+            LeaseRenewal {
+                duration_nanos: 1,
+                ..renewal
+            },
+            LeaseRefusal::InvalidRequest,
+        ),
+        (
+            LeaseRenewal {
+                required_revocation: 0,
+                ..renewal
+            },
+            LeaseRefusal::ExecutionMismatch,
+        ),
+        (
+            LeaseRenewal {
+                roster: LeasePosition {
+                    index: 50,
+                    ..position
+                },
+                ..renewal
+            },
+            LeaseRefusal::RosterMismatch,
+        ),
+        (
+            LeaseRenewal {
+                voter_keys_digest: [8; 32],
+                ..renewal
+            },
+            LeaseRefusal::RosterMismatch,
+        ),
+    ] {
+        assert_eq!(
+            check_lease_renewal(&tx, &modified).unwrap(),
+            Err(reason),
+            "{modified:?}"
+        );
+    }
+    assert_eq!(tx.change_bounds().unwrap(), changes);
+    let mut reincarnated = fixture_node(&tx, HOST);
+    reincarnated.cluster.incarnation += 1;
+    put_node(&mut tx, reincarnated);
+    assert_eq!(
+        check_lease_renewal(&tx, &renewal).unwrap(),
+        Err(LeaseRefusal::NotAdmitted)
+    );
+    assert_eq!(
+        propose(&mut tx, Actor::Internal, renew),
+        Applied::Rejected(ErrorCode::InvalidRequest).into()
+    );
+}
+
+#[test]
 fn operator_role_loss_refuses_established_installation_scope() {
     let (mut tx, operator) = fixture();
     let kind = QueryKind::WatchCheckpoint(WatchScope::Installation);
@@ -1213,7 +1450,9 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,
-        Mutation::Initialise { .. }
+        Mutation::AdmitProtectedExecution { .. }
+        | Mutation::RenewProtectedExecution { .. }
+        | Mutation::Initialise { .. }
         | Mutation::RefreshOperatorSetup { .. }
         | Mutation::EditInstallation { .. }
         | Mutation::CreateOrganisation { .. }

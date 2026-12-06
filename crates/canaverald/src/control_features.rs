@@ -3,6 +3,21 @@ use canaveral_store::{replication::LeaderCommandReceipt, SqliteStore};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+/// A fixed roster must be agreed on all replicas before renewal is enabled.
+/// Phase 1 has no production caller that can establish this permission yet.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OrdinaryRenewal {
+    #[default]
+    Disabled,
+    FixedEpoch,
+}
+
+impl OrdinaryRenewal {
+    pub fn enabled(self) -> bool {
+        self == Self::FixedEpoch
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlFeatureRefusal {
     ControlStateUnavailable,

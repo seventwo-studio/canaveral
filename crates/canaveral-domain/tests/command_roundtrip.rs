@@ -48,7 +48,55 @@ fn samples() -> Golden {
     };
     let password: PasswordHash =
         serde_json::from_value(serde_json::json!("fixture-phc-placeholder")).unwrap();
+    let position = LeasePosition {
+        term: 1,
+        index: 2,
+        leader: id,
+    };
+    let execution = ProtectedExecution {
+        installation_id: id,
+        workload_id: id,
+        node: NodeActor {
+            node_id: id,
+            incarnation: 1,
+        },
+        generation: 1,
+        execution_generation: id,
+        epoch: LEASE_EPOCH,
+        boot_origin: id,
+        supervisor_origin: 1,
+    };
     let mutations = [
+        (
+            Actor::Internal,
+            Mutation::AdmitProtectedExecution {
+                admission: LeaseAdmission {
+                    execution,
+                    permit_id: 1,
+                    admission: position,
+                    required_revocation: 1,
+                    roster: position,
+                    voter_keys_digest: [1; 32],
+                },
+            },
+        ),
+        (
+            Actor::Internal,
+            Mutation::RenewProtectedExecution {
+                renewal: LeaseRenewal {
+                    execution,
+                    permit_id: 1,
+                    admission: position,
+                    required_revocation: 1,
+                    roster: position,
+                    voter_keys_digest: [1; 32],
+                    challenge: 1,
+                    sent_nanos: 100,
+                    duration_nanos: LEASE_DURATION_NS,
+                    term_floor: 1,
+                },
+            },
+        ),
         (
             Actor::Internal,
             Mutation::Initialise {

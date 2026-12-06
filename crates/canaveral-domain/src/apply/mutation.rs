@@ -56,7 +56,10 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
     use crate::routes::*;
     use Mutation::*;
     let (route, target, ids): (HttpRoute, Target, &[Uuid]) = match *mutation {
-        Initialise { .. } | RefreshOperatorSetup { .. } => {
+        Initialise { .. }
+        | RefreshOperatorSetup { .. }
+        | AdmitProtectedExecution { .. }
+        | RenewProtectedExecution { .. } => {
             return Ok(Access {
                 action: Action::Internal,
                 target: Target::Public,
@@ -244,6 +247,30 @@ pub(super) fn prepare(
     let at = command.at;
     let version = command.if_match;
     match &command.mutation {
+        Mutation::AdmitProtectedExecution { admission } => {
+            crate::lease::check_admission(reader, admission)?
+                .map_err(|_| ErrorCode::InvalidRequest)?;
+            let id = admission.execution.execution_generation;
+            let mut plan = Plan::new(Applied::Empty);
+            let permit = RecordKey::LeasePermit(admission.permit_id);
+            match lease_admission(reader, id)? {
+                Some(current) if current == *admission => {}
+                Some(_) => return Err(ErrorCode::AlreadyExists.into()),
+                None if reader.get(&permit)?.is_none() => {
+                    plan.put(permit, Record::LeaseExecution(id));
+                    plan.put(
+                        RecordKey::LeaseAdmission(id),
+                        Record::LeaseAdmission(*admission),
+                    );
+                }
+                None => return Err(ErrorCode::AlreadyExists.into()),
+            }
+            Ok(plan)
+        }
+        Mutation::RenewProtectedExecution { renewal } => {
+            check_lease_renewal(reader, renewal)?.map_err(|_| ErrorCode::InvalidRequest)?;
+            Ok(Plan::new(Applied::Empty))
+        }
         Mutation::Initialise {
             installation_id,
             node_id,

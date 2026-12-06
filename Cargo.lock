@@ -492,6 +492,7 @@ name = "canaveral-supervisor"
 version = "0.1.0"
 dependencies = [
  "canaveral-vm",
+ "libc",
  "ring",
  "serde",
  "serde_json",
@@ -524,6 +525,7 @@ dependencies = [
  "base64 0.22.1",
  "canaveral-domain",
  "canaveral-store",
+ "canaveral-supervisor",
  "clap",
  "flate2",
  "futures-util",

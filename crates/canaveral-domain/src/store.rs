@@ -142,6 +142,9 @@ pub enum QueryKind {
     },
     Session,
     WatchCheckpoint(WatchScope),
+    LeaseAdmission {
+        execution_generation: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,6 +195,7 @@ pub enum View {
     },
     Session(Session),
     WatchCheckpoint(WatchGrant),
+    LeaseAdmission(Option<crate::LeaseAdmission>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

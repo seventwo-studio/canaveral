@@ -1,0 +1,599 @@
+use super::{
+    renewal_tests::{admit_heartbeat, heartbeat_for, sign_first_confirmation},
+    *,
+};
+use crate::node_enrolment::member::connect;
+use canaveral_store::{
+    replication::{
+        ControlEndpoints, MembershipChange, MembershipError, MembershipIntent, MemoryNetwork, Peer,
+        ReplicationOptions, TokioClock, TrustCheckpointArchive,
+    },
+    OpenOptions, StoreMarker,
+};
+use canaveral_supervisor::renewal::{Heartbeat, Message};
+use canaverald::{control_renewal::ControlRenewalGate, ControlDomainEffect};
+use std::collections::BTreeSet;
+
+const SEED: u64 = 9077;
+
+struct TestVoter {
+    directory: tempfile::TempDir,
+    subject: SubjectId,
+    ca: Authority,
+    leaf_key: KeyPair,
+    issued: Issued,
+    listener: Option<TcpListener>,
+}
+
+impl TestVoter {
+    async fn new(id: u128) -> Self {
+        let subject = SubjectId {
+            installation_id: Uuid::from_u128(77),
+            node_id: Uuid::from_u128(id),
+            incarnation: 1,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("store")).unwrap();
+        let ca = Authority::generate(subject.actor(), subject.installation_id).unwrap();
+        let leaf_key = key().unwrap();
+        let issued = ca.issue(subject, &leaf_key, 600).unwrap();
+        save(&directory.path().join(CA_FILE), &ca, false).unwrap();
+        Self {
+            directory,
+            subject,
+            ca,
+            leaf_key,
+            issued,
+            listener: Some(TcpListener::bind("127.0.0.1:0").await.unwrap()),
+        }
+    }
+
+    fn peer(&self) -> Peer {
+        Peer {
+            identity: self.subject.replication_identity(),
+            addresses: vec![],
+        }
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.listener.as_ref().unwrap().local_addr().unwrap()
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.directory.path().join("store/store.sqlite3")
+    }
+
+    fn serve(
+        &mut self,
+        store: Arc<SqliteStore>,
+    ) -> (tokio::sync::watch::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (stop, receiver) = tokio::sync::watch::channel(());
+        let socket = self.listener.take();
+        let directory = self.directory.path().to_owned();
+        let server = tokio::spawn(async move {
+            listen(
+                Listener {
+                    socket,
+                    replicated: true,
+                    renewal: OrdinaryRenewal::FixedEpoch,
+                    ..Listener::new(None)
+                },
+                store,
+                &directory,
+                true,
+                600,
+                None,
+                receiver,
+            )
+            .await;
+        });
+        (stop, server)
+    }
+
+    fn options(
+        &self,
+        network: &MemoryNetwork,
+        first: &Self,
+        feature: OrdinaryRenewal,
+    ) -> ReplicationOptions {
+        let mut options = ReplicationOptions::new(network.attach(self.peer().identity).unwrap());
+        options.timing_seed = SEED;
+        options.membership_domain_effect = Some(Arc::new(ControlDomainEffect));
+        options.gate = Arc::new(ControlRenewalGate::new(feature));
+        options.bootstrap_ca = Some(self.ca.certificate.clone());
+        options.bootstrap_leaf_spki = Some(self.leaf_key.subject_public_key_info());
+        options.bootstrap_control_endpoints = vec![self.address()];
+        options.bootstrap_api_address = Some(self.address());
+        if self.subject != first.subject {
+            options.seed_peers = vec![first.peer()];
+        }
+        options
+    }
+}
+
+fn operation(id: u128) -> Option<Operation> {
+    Some(Operation {
+        id: Uuid::from_u128(id),
+        fingerprint: Fingerprint::of(&id.to_be_bytes()),
+    })
+}
+
+async fn enrol_voter(
+    store: &SqliteStore,
+    operator: Actor,
+    first: &TestVoter,
+    voter: &TestVoter,
+    index: u128,
+) {
+    let verifier = CredentialKind::Join
+        .verifier(&CredentialKind::Join.generate().unwrap())
+        .unwrap();
+    let roles = NodeRoles {
+        control: false,
+        host: BTreeSet::from([HostRole::Vm]),
+    };
+    propose(
+        store,
+        None,
+        operator,
+        Mutation::CreateJoinToken {
+            id: Uuid::from_u128(170 + index),
+            verifier,
+            ttl_seconds: None,
+            name: None,
+            roles: Some(roles.clone()),
+        },
+        operation(100 + index * 10),
+    )
+    .await
+    .unwrap();
+    propose(
+        store,
+        None,
+        Actor::Join(verifier),
+        Mutation::EnrolNode {
+            node_id: voter.subject.node_id,
+            previous_incarnation: None,
+            name: format!("Control {index}"),
+            inventory: canaverald::inventory(first.directory.path(), false)
+                .await
+                .unwrap(),
+            mesh_public_key: format!("test-mesh-{index}"),
+            enrolment_public_key: Some(public_key(&voter.leaf_key)),
+            endpoints: vec![],
+        },
+        operation(101 + index * 10),
+    )
+    .await
+    .unwrap();
+    let activated = propose(
+        store,
+        None,
+        Actor::Node(first.subject.actor()),
+        Mutation::ActivateNode {
+            node: voter.subject.actor(),
+            certificate_fingerprint: format!("test-fingerprint-{index}"),
+            certificate_issuer: ControlCaIssuer {
+                node_id: first.subject.node_id,
+                ca_fingerprint: first.ca.certificate.fingerprint().into(),
+            },
+            control_ca: None,
+        },
+        operation(102 + index * 10),
+    )
+    .await
+    .unwrap();
+    let Applied::Resource(Resource::Node(current)) = activated else {
+        panic!("activation did not return the enrolled node");
+    };
+    let outcome = store
+        .propose(Command::V2(CommandV2 {
+            actor: operator,
+            at: now(),
+            operation: operation(103 + index * 10),
+            if_match: Some(current.version),
+            mutation: Mutation::ConfigureNode {
+                node: voter.subject.actor(),
+                name: None,
+                budgets: None,
+                tenancy: None,
+                roles: Some(NodeRoles {
+                    control: true,
+                    ..roles
+                }),
+            },
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        Outcome::V1(Applied::Resource(Resource::Node(_)))
+    ));
+}
+
+async fn commit_membership(
+    store: &SqliteStore,
+    change: MembershipChange,
+    sequence: u128,
+    voters: &[TestVoter],
+) {
+    let id = Uuid::from_u128(sequence);
+    let mut revision = store.view().await.unwrap().committed.revision.unwrap();
+    store
+        .prepare_membership(MembershipIntent {
+            operation_id: id,
+            expected_revision: revision,
+            change,
+        })
+        .await
+        .unwrap();
+    loop {
+        match store.apply_membership(id, revision).await {
+            Ok(_) => return,
+            Err(MembershipError::CheckpointRequired(position)) => {
+                let evidence = store.committed_trust_evidence(position).await.unwrap();
+                let message = evidence
+                    .checkpoint_bytes(evidence.predecessor_digest())
+                    .unwrap();
+                let previous = evidence.predecessor.as_ref().unwrap();
+                assert_eq!(previous.voter_sets.len(), 1);
+                let signatures = voters
+                    .iter()
+                    .filter(|voter| previous.voter_sets[0].contains(&voter.subject.node_id))
+                    .map(|voter| {
+                        (
+                            voter.subject.node_id,
+                            key_from_base64(&voter.ca.private_key)
+                                .unwrap()
+                                .sign(&message)
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                store
+                    .archive_trust_checkpoint(TrustCheckpointArchive {
+                        position,
+                        signatures,
+                    })
+                    .await
+                    .unwrap();
+                revision = store.view().await.unwrap().committed.revision.unwrap();
+            }
+            Err(error) => panic!("seed {SEED}: membership did not commit: {error:?}"),
+        }
+    }
+}
+
+async fn three_fixed_voters() -> (
+    Vec<TestVoter>,
+    Vec<Arc<SqliteStore>>,
+    MemoryNetwork,
+    Heartbeat,
+) {
+    let voters = vec![
+        TestVoter::new(78).await,
+        TestVoter::new(79).await,
+        TestVoter::new(80).await,
+    ];
+    eprintln!("renewal Raft transport seed {SEED}");
+    let network = MemoryNetwork::new(SEED, Arc::new(TokioClock));
+    let first = &voters[0];
+    let disabled = OrdinaryRenewal::Disabled;
+    let leader = SqliteStore::create_replicated(
+        first.path(),
+        OpenOptions {
+            installation_id: Some(first.subject.installation_id),
+            node_id: Some(first.subject.node_id),
+        },
+        first.options(&network, first, disabled),
+    )
+    .await
+    .unwrap();
+    let operator = tests::bootstrap_operator(&leader, first.directory.path()).await;
+    propose(
+        &leader,
+        None,
+        Actor::Node(first.subject.actor()),
+        Mutation::PublishControlCa {
+            node: first.subject.actor(),
+            ca: first.ca.certificate.clone(),
+            enrolment_public_key: Some(public_key(&first.leaf_key)),
+        },
+        operation(105),
+    )
+    .await
+    .unwrap();
+    let mut stores = vec![leader];
+    for (index, voter) in voters.iter().enumerate().skip(1) {
+        let leader = &stores[0];
+        enrol_voter(leader, operator, first, voter, index as u128).await;
+        let learner = SqliteStore::create_replicated_learner(
+            voter.path(),
+            StoreMarker {
+                installation_id: voter.subject.installation_id,
+                node_id: voter.subject.node_id,
+                epoch: 1,
+            },
+            voter.options(&network, first, disabled),
+        )
+        .await
+        .unwrap();
+        commit_membership(
+            leader,
+            MembershipChange::AddLearner {
+                peer: voter.peer(),
+                ca: voter.ca.certificate.clone(),
+                endpoints: vec![voter.address()],
+                leaf_spki: Some(voter.leaf_key.subject_public_key_info()),
+            },
+            200 + index as u128,
+            &voters,
+        )
+        .await;
+        commit_membership(
+            leader,
+            MembershipChange::UpdateEndpoints {
+                identity: voter.peer().identity,
+                endpoints: ControlEndpoints {
+                    replication: vec![],
+                    enrolment: vec![voter.address()],
+                    api: Some(voter.address()),
+                },
+                leaf_spki: None,
+            },
+            210 + index as u128,
+            &voters,
+        )
+        .await;
+        stores.push(learner);
+    }
+    let revision = stores[0].view().await.unwrap().committed.revision.unwrap();
+    wait_applied(&stores, revision.index).await;
+    let target: BTreeSet<_> = voters.iter().map(|voter| voter.subject.node_id).collect();
+    commit_membership(
+        &stores[0],
+        MembershipChange::Transition {
+            voters: target,
+            departing: Default::default(),
+        },
+        205,
+        &voters,
+    )
+    .await;
+    let checkpoint = control_proof::current(&stores[0]).await.unwrap();
+    let heartbeat = heartbeat_for(first.subject, &checkpoint);
+    admit_heartbeat(&stores[0], first.subject, heartbeat).await;
+    let applied = stores[0].leader_barrier().await.unwrap().through;
+    wait_applied(&stores, applied.index).await;
+    let markers = stores.iter().map(SqliteStore::marker).collect::<Vec<_>>();
+    for store in stores {
+        store.shutdown().await.unwrap();
+    }
+    let mut fixed = Vec::new();
+    for (marker, voter) in markers.into_iter().zip(&voters) {
+        fixed.push(Arc::new(
+            SqliteStore::open_replicated(
+                voter.path(),
+                marker,
+                voter.options(&network, first, OrdinaryRenewal::FixedEpoch),
+            )
+            .await
+            .unwrap(),
+        ));
+    }
+    (voters, fixed, network, heartbeat)
+}
+
+async fn wait_applied(stores: &[SqliteStore], index: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            let mut all_applied = true;
+            for store in stores {
+                all_applied &= store
+                    .health()
+                    .await
+                    .unwrap()
+                    .last_applied
+                    .is_some_and(|last| last >= index);
+            }
+            if all_applied {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("seed 9077: controls did not apply the fixed roster");
+}
+
+async fn assert_follower_refuses(
+    voters: &mut [TestVoter],
+    stores: &[Arc<SqliteStore>],
+    leader_index: usize,
+    client_index: usize,
+    heartbeat: Heartbeat,
+) {
+    let leader = voters[leader_index].subject.node_id;
+    let leader_address = voters[leader_index].address();
+    let follower_index = (leader_index + 1) % voters.len();
+    let follower = stores[follower_index].clone();
+    let endpoint = voters[follower_index].address();
+    let (stop, server) = voters[follower_index].serve(follower.clone());
+    let mut stream = heartbeat_connection(
+        endpoint,
+        &voters[follower_index].ca.certificate,
+        &voters[client_index],
+    )
+    .await;
+    write_frame(
+        &mut stream,
+        &Request::Heartbeat {
+            envelope: STANDARD.encode(Message::Request(heartbeat).encode().unwrap()),
+        },
+        REQUEST_LIMIT,
+    )
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT))
+        .await
+        .unwrap()
+        .unwrap();
+    let Reply::RenewalRefused {
+        reason: renewal::Refused::NotLeader,
+        leader: Some(hint),
+    } = reply
+    else {
+        panic!("seed {SEED}: follower did not return a leader hint");
+    };
+    assert_eq!(hint.id, leader);
+    assert_eq!(hint.address, leader_address);
+    assert_eq!(follower.renewal_cutoff().await.unwrap(), None);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp() {
+    let (mut voters, stores, network, heartbeat) = three_fixed_voters().await;
+    let old = elected(&voters, &stores, None).await;
+    let checkpoint = control_proof::current(&stores[old]).await.unwrap();
+    let client_index = 0;
+    let client = voters[client_index].subject;
+    assert_follower_refuses(&mut voters, &stores, old, client_index, heartbeat).await;
+    let before =
+        sign_first_confirmation(&stores[old], &checkpoint, heartbeat, &voters[old].ca).await;
+    let endpoint = voters[old].address();
+    let (stop, server) = voters[old].serve(stores[old].clone());
+    let mut stream =
+        heartbeat_connection(endpoint, &voters[old].ca.certificate, &voters[client_index]).await;
+    let old_id = voters[old].subject.node_id;
+    for (index, voter) in voters.iter().enumerate() {
+        if index != old {
+            network.cut(old_id, voter.subject.node_id, true);
+            network.cut(voter.subject.node_id, old_id, true);
+        }
+    }
+    let new = elected(&voters, &stores, Some(old)).await;
+    let former = &voters[old].ca;
+    let request = STANDARD.encode(Message::Request(heartbeat).encode().unwrap());
+    // The isolated leader cannot emit a grant even to an already connected host.
+    if write_frame(
+        &mut stream,
+        &Request::Heartbeat {
+            envelope: request.clone(),
+        },
+        REQUEST_LIMIT,
+    )
+    .await
+    .is_ok()
+    {
+        let reply =
+            tokio::time::timeout(DEADLINE, read_frame::<Reply>(&mut stream, REPLY_LIMIT)).await;
+        if let Ok(Ok(reply)) = reply {
+            assert!(matches!(
+                reply,
+                Reply::Rejected {
+                    code: ErrorCode::Unavailable
+                } | Reply::RenewalRefused {
+                    reason: renewal::Refused::Unavailable,
+                    leader: None
+                }
+            ));
+        }
+    }
+    let refused = renewal::answer(
+        &stores[old],
+        OrdinaryRenewal::FixedEpoch,
+        Some(&checkpoint),
+        client,
+        &former.certificate,
+        &former.private_key,
+        &request,
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Reply::RenewalRefused {
+            reason: renewal::Refused::Unavailable,
+            leader: None
+        }
+    ));
+    let after =
+        sign_first_confirmation(&stores[new], &checkpoint, heartbeat, &voters[new].ca).await;
+    assert_eq!(before.heartbeat, after.heartbeat);
+    assert_eq!(before.required_revocation, after.required_revocation);
+    assert!(after.renewal.term > before.renewal.term);
+    assert!(after.renewal.index > before.renewal.index);
+    assert_eq!(after.issuer, voters[new].subject.node_id);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+    for store in stores {
+        Arc::try_unwrap(store)
+            .ok()
+            .unwrap()
+            .shutdown()
+            .await
+            .unwrap();
+    }
+}
+
+async fn heartbeat_connection(
+    endpoint: SocketAddr,
+    root: &PublicControlCa,
+    client: &TestVoter,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            if let Ok(stream) = connect(
+                &[endpoint],
+                std::slice::from_ref(root),
+                Some((&client.leaf_key, &client.issued)),
+            )
+            .await
+            {
+                return stream;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seed 9077: renewal listener did not become ready")
+}
+
+async fn elected(
+    voters: &[TestVoter],
+    stores: &[Arc<SqliteStore>],
+    excluded: Option<usize>,
+) -> usize {
+    let result = tokio::time::timeout(Duration::from_secs(45), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            for (index, (voter, store)) in voters.iter().zip(stores).enumerate() {
+                if Some(index) != excluded
+                    && store.leader_command_authority().await.is_ok()
+                    && store
+                        .leader_barrier()
+                        .await
+                        .is_ok_and(|leader| leader.leader.node_id == voter.subject.node_id)
+                {
+                    return index;
+                }
+            }
+        }
+    })
+    .await;
+    if let Ok(index) = result {
+        return index;
+    }
+    for (index, store) in stores.iter().enumerate() {
+        let health = store.health().await.unwrap();
+        let revision = store.view().await.map(|view| view.effective.revision);
+        eprintln!(
+            "seed {SEED}: voter {index}, running {}, applied {:?}, roster {revision:?}",
+            health.raft_running, health.last_applied,
+        );
+    }
+    panic!("seed {SEED}: no quorum-backed leader with {excluded:?} isolated");
+}

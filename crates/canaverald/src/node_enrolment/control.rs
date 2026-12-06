@@ -1,6 +1,7 @@
 use super::*;
 use canaveral_store::{Identity, SqliteStore};
 use canaverald::{
+    control_features::OrdinaryRenewal,
     control_proof::{self, CheckpointEvidence},
     ChangeSignal,
 };
@@ -446,6 +447,7 @@ pub(crate) struct Listener {
     socket: Option<TcpListener>,
     retry_at: Instant,
     replicated: bool,
+    renewal: OrdinaryRenewal,
     #[cfg(test)]
     fail_once: bool,
     #[cfg(test)]
@@ -466,6 +468,7 @@ impl Listener {
             socket: None,
             retry_at: Instant::now(),
             replicated: false,
+            renewal: OrdinaryRenewal::default(),
             #[cfg(test)]
             fail_once: false,
             #[cfg(test)]
@@ -679,13 +682,14 @@ pub(crate) async fn listen(
                 let limits = Arc::clone(&limits);
                 let slots = [Arc::clone(&visitors), Arc::clone(&members)];
                 let replicated = listener.replicated;
+                let renewal = listener.renewal;
                 connections.spawn(async move {
                     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                     drop((prefix_slot, slot));
                     let Ok(Ok(stream)) = tls else { return; };
                     let authenticated = stream.get_ref().1.peer_certificates().is_some();
                     let Ok(_slot) = Arc::clone(&slots[usize::from(authenticated)]).try_acquire_owned() else { return };
-                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated };
+                    let services = Services { store: &store, ca: &ca, issuance: &issuance, lifetime, signal: signal.as_ref(), limits: &limits, replicated, renewal };
                     let _ = tokio::time::timeout(DEADLINE - HANDSHAKE_TIMEOUT, connection(stream, peer, &captured, services)).await;
                 });
             }
@@ -956,6 +960,7 @@ struct Services<'a> {
     signal: Option<&'a ChangeSignal>,
     limits: &'a Admission,
     replicated: bool,
+    renewal: OrdinaryRenewal,
 }
 
 async fn connection(
@@ -972,6 +977,7 @@ async fn connection(
         signal,
         limits,
         replicated,
+        ..
     } = services;
     let (_, tls) = stream.get_ref();
     let peer = tls.peer_certificates().map(<[_]>::to_vec);
@@ -989,6 +995,21 @@ async fn connection(
                 },
             },
             _ => Reply::Rejected {
+                code: ErrorCode::InvalidCredentials,
+            },
+        };
+        return write_frame(&mut stream, &reply, REPLY_LIMIT).await;
+    }
+    if let Request::Heartbeat { envelope } = request {
+        let reply = match peer {
+            Some(chain) => match renewal_reply(services, &chain, &envelope).await {
+                Ok(reply) => reply,
+                Err(Failure::Api(code)) => Reply::Rejected { code },
+                Err(_) => Reply::Rejected {
+                    code: ErrorCode::Unavailable,
+                },
+            },
+            None => Reply::Rejected {
                 code: ErrorCode::InvalidCredentials,
             },
         };
@@ -1054,6 +1075,31 @@ async fn connection(
         },
     };
     write_frame(&mut stream, &reply, REPLY_LIMIT).await
+}
+
+async fn renewal_reply(
+    services: Services<'_>,
+    chain: &[CertificateDer<'_>],
+    envelope: &str,
+) -> Result<Reply, Failure> {
+    let current = cluster_for(services.store, services.replicated).await?;
+    let (leaf, intermediates) = chain.split_first().ok_or_else(crypto_error)?;
+    let (subject, _) = current.authenticate(leaf)?;
+    current
+        .client_verifier()?
+        .verify_client_cert(leaf, intermediates, UnixTime::now())
+        .map_err(|_| Failure::Api(ErrorCode::InvalidCredentials))?;
+    services.limits.member(subject.node_id)?;
+    Ok(renewal::answer(
+        services.store,
+        services.renewal,
+        current.checkpoint.as_ref(),
+        subject,
+        &services.ca.certificate,
+        &services.ca.private_key,
+        envelope,
+    )
+    .await)
 }
 
 async fn checkpoint_reply(
@@ -1313,6 +1359,14 @@ async fn report(
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+
+#[cfg(test)]
+#[path = "renewal_tests.rs"]
+mod renewal_tests;
+
+#[cfg(test)]
+#[path = "renewal_replication_tests.rs"]
+mod renewal_replication_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1710,8 +1764,13 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        let operator = bootstrap_operator(&store, directory).await;
+        (store, operator)
+    }
+
+    pub(super) async fn bootstrap_operator(store: &SqliteStore, directory: &Path) -> Actor {
         let loaded =
-            canaverald::initialise_durable(&store, directory, "Fixture", "Control", false, |_| {
+            canaverald::initialise_durable(store, directory, "Fixture", "Control", false, |_| {
                 Ok(())
             })
             .await
@@ -1721,7 +1780,7 @@ mod tests {
             .unwrap();
         let account_id = bootstrap.setup_account_id();
         propose(
-            &*store,
+            store,
             None,
             Actor::Setup(bootstrap),
             Mutation::RedeemSetup {
@@ -1737,7 +1796,7 @@ mod tests {
             .verifier(&CredentialKind::Session.generate().unwrap())
             .unwrap();
         propose(
-            &*store,
+            store,
             None,
             Actor::Internal,
             Mutation::SignIn {
@@ -1751,8 +1810,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let operator = Actor::Session(operator_session);
-        (store, operator)
+        Actor::Session(operator_session)
     }
 
     async fn alternate_authority(

@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod control;
 mod member;
+mod renewal;
 pub(crate) use control::replica::BootstrapReplica;
 pub(crate) use control::{listen, Listener};
 #[cfg(test)]
@@ -183,13 +184,18 @@ enum Request {
     Checkpoint {
         anchor: Position,
     },
+    Heartbeat {
+        envelope: String,
+    },
 }
 
 impl Request {
     fn proof(&mut self) -> Result<&mut String, Failure> {
         match self {
             Self::Enrol { proof, .. } | Self::Reanchor { proof, .. } => Ok(proof),
-            Self::Report { .. } | Self::Checkpoint { .. } => Err(crypto_error()),
+            Self::Report { .. } | Self::Checkpoint { .. } | Self::Heartbeat { .. } => {
+                Err(crypto_error())
+            }
         }
     }
 
@@ -228,6 +234,15 @@ enum Reply {
     },
     Checkpoint {
         proof: Option<Proof>,
+    },
+    Renewal {
+        envelope: String,
+        signature: String,
+    },
+    RenewalRefused {
+        reason: renewal::Refused,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        leader: Option<renewal::LeaderContact>,
     },
 }
 

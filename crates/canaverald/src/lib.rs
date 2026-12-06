@@ -9,6 +9,7 @@ pub mod control_features;
 pub mod control_membership;
 pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};
 pub mod control_proof;
+pub mod control_renewal;
 mod cursor;
 mod dashboard;
 mod diagnostics;

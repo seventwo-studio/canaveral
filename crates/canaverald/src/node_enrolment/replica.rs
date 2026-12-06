@@ -650,7 +650,9 @@ impl BootstrapReplica {
         }
         let options = || {
             let mut options = ReplicationOptions::new(transport.clone());
-            options.gate = Arc::new(canaverald::control_membership::ControlRelayGate);
+            options.gate = Arc::new(canaverald::control_renewal::ControlRenewalGate::new(
+                canaverald::control_features::OrdinaryRenewal::default(),
+            ));
             if self.provision.bind.port() != 0 {
                 options.advertised_addresses.push(self.provision.bind);
             }

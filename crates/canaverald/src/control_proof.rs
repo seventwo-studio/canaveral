@@ -559,7 +559,7 @@ pub fn follow(trusted: &Checkpoint, chain: &[Proof]) -> Result<Checkpoint, Refus
     Ok(verified.clone())
 }
 
-fn ca_public_key(ca: &PublicControlCa) -> Result<Vec<u8>, Refusal> {
+pub(crate) fn ca_public_key(ca: &PublicControlCa) -> Result<Vec<u8>, Refusal> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let der = STANDARD
         .decode(ca.certificate())
@@ -623,6 +623,32 @@ mod tests {
         next.position.index += 1;
         next.predecessor = Some(trusted.id().unwrap());
         next
+    }
+
+    #[test]
+    fn renewal_projection_pins_only_the_verified_stable_voters() {
+        use crate::control_renewal::HostRenewalTrust;
+        let (keys, mut checkpoint) = setup();
+        let trust = HostRenewalTrust::from_verified_checkpoint(&checkpoint).unwrap();
+        let input = trust.configuration();
+        assert_eq!(input.roster.keys.len(), 3);
+        for (index, key) in keys.iter().take(3).enumerate() {
+            assert_eq!(
+                input.roster.keys[&Uuid::from_u128(index as u128 + 1)],
+                key.public_key_raw()
+            );
+        }
+        assert_eq!(
+            input.authenticated_digest,
+            input.roster.configuration_digest(input.duration)
+        );
+        checkpoint
+            .voter_sets
+            .push(BTreeSet::from([Uuid::from_u128(4)]));
+        assert!(HostRenewalTrust::from_verified_checkpoint(&checkpoint).is_none());
+        checkpoint.voter_sets.pop();
+        checkpoint.epoch += 1;
+        assert!(HostRenewalTrust::from_verified_checkpoint(&checkpoint).is_none());
     }
 
     fn signed(checkpoint: Checkpoint, keys: &[KeyPair], signers: &[u128]) -> Proof {

@@ -403,3 +403,19 @@ leader-proven command. That design permits several voters. A
 Workload recovery, WireGuard and the proof-authorized TLS key replacement
 exchange are separate. The domain supports deliberate replacement of the
 enrolled TLS key independently from ordinary renewal.
+
+### Protected execution heartbeats
+
+Ordinary renewal is disabled in production. It requires a fixed epoch and
+roster, a committed admission for the exact execution, and a live supervisor
+already controlling that execution. A scheduler reservation alone provides
+no execution authority. Protected placement supplies the admission and
+attaches the supervisor mailbox. Enablement also requires the ordinary
+renewal acceptance checks in the lease refinement contract.
+
+The host renews over the enrolled mutual-TLS connection on a five-second
+cadence. A follower can return a leader hint. The host checks it against its
+verified control checkpoint and retries with the original challenge and
+send stamp. A grant carries the applied renewal log position and is signed
+with the issuing voter's committed control CA key. All refusals on this
+path carry zero execution authority.
