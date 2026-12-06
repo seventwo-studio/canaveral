@@ -2,7 +2,7 @@
 
 use canaveral_vm::{
     qemu::{Config, QemuDriver},
-    Architecture, Boot, BootDisk, Driver, InstanceHandle, Limits, Network, Observation, VmSpec,
+    Architecture, Boot, BootDisk, Driver, InstanceHandle, Limits, Network, RunRef, VmSpec, VmState,
 };
 use std::{
     env, fs,
@@ -13,11 +13,13 @@ use std::{
 };
 use uuid::Uuid;
 
-struct Running<'a>(&'a QemuDriver, InstanceHandle);
+struct Running<'a>(&'a QemuDriver, InstanceHandle, Option<RunRef>);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        let _ = self.0.force_stop(&self.1);
+        if let Some(run) = &self.2 {
+            let _ = self.0.force_stop(run);
+        }
         let _ = self.0.destroy(&self.1);
     }
 }
@@ -36,13 +38,15 @@ fn real_qemu_kvm_boot() {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
         .unwrap();
+    let delegated = env::var_os("CNV_QEMU_CGROUP").map(PathBuf::from);
     let driver = QemuDriver::new(Config {
         installation: Uuid::new_v4(),
         root: root.path().to_path_buf(),
         qemu_system: path("CNV_QEMU_SYSTEM"),
         qemu_img: path("CNV_QEMU_IMG"),
         helper: path("CNV_QEMU_HELPER"),
-        cgroup_subtree: env::var_os("CNV_QEMU_CGROUP").map(PathBuf::from),
+        firmware: None,
+        cgroup_subtree: delegated.clone(),
         limits: Limits {
             vcpus: 2,
             memory_mib: 2048,
@@ -65,8 +69,6 @@ fn real_qemu_kvm_boot() {
         *byte = u8::from_str_radix(&sha256[index * 2..index * 2 + 2], 16).unwrap();
     }
     let id = Uuid::new_v4();
-    let dir = driver.instance_directory(id);
-    let serial = dir.join("serial.log");
     let spec = VmSpec {
         architecture,
         vcpus: 1,
@@ -81,11 +83,17 @@ fn real_qemu_kvm_boot() {
             command_line: env::var("CNV_QEMU_CMDLINE").expect("set CNV_QEMU_CMDLINE"),
         },
         network: Network::None,
-        serial_log: serial.clone(),
-        agent_socket: dir.join("agent.sock"),
+        serial_log: true,
+        agent_channel: true,
     };
-    let vm = Running(&driver, driver.prepare(id, &spec).unwrap());
-    driver.start(&vm.1).unwrap();
+    let prepared = driver.prepare(id, &spec).unwrap();
+    let serial = prepared.serial_log.unwrap();
+    let mut vm = Running(&driver, prepared.instance, None);
+    vm.2 = Some(driver.start(&vm.1).unwrap());
+    let run = vm.2.as_ref().unwrap();
+    if let Some(subtree) = delegated {
+        assert_cgroup_layout(&driver, run, subtree);
+    }
     let marker = env::var("CNV_QEMU_SERIAL_MARKER").expect("set CNV_QEMU_SERIAL_MARKER");
     assert!(!marker.is_empty());
     let limit = Instant::now() + Duration::from_secs(30);
@@ -93,10 +101,45 @@ fn real_qemu_kvm_boot() {
         assert!(Instant::now() < limit, "serial boot marker did not arrive");
         thread::sleep(Duration::from_millis(100));
     }
-    driver.pause(&vm.1).unwrap();
-    assert_eq!(driver.observe(&vm.1), Ok(Observation::Paused));
-    driver.resume(&vm.1).unwrap();
-    assert_eq!(driver.observe(&vm.1), Ok(Observation::Running));
-    driver.force_stop(&vm.1).unwrap();
-    assert_eq!(driver.observe(&vm.1), Ok(Observation::Stopped));
+    driver.pause(run).unwrap();
+    assert_eq!(driver.observe(&vm.1).unwrap().state, VmState::Paused);
+    driver.resume(run).unwrap();
+    assert_eq!(driver.observe(&vm.1).unwrap().state, VmState::Running);
+    driver.force_stop(run).unwrap();
+    assert_eq!(driver.observe(&vm.1).unwrap().state, VmState::Stopped);
+}
+
+fn assert_cgroup_layout(driver: &QemuDriver, run: &RunRef, subtree: PathBuf) {
+    let dir = driver.instance_directory(run.instance.id);
+    let bytes = fs::read(dir.join("run.json")).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let pid = record["identity"]["pid"].as_u64().unwrap();
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let watchdog: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(watchdog > 1);
+    let path = |pid| {
+        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let relative = cgroup
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .unwrap();
+        PathBuf::from("/sys/fs/cgroup")
+            .join(relative)
+            .canonicalize()
+            .unwrap()
+    };
+    let workload_path = path(pid);
+    let watchdog_path = path(watchdog);
+    let caller_path = path(std::process::id().into());
+    let subtree = subtree.canonicalize().unwrap();
+    assert_eq!(workload_path.parent(), Some(subtree.as_path()));
+    assert_eq!(watchdog_path.parent(), Some(subtree.as_path()));
+    assert_ne!(workload_path, watchdog_path);
+    assert!(!watchdog_path.starts_with(caller_path));
 }

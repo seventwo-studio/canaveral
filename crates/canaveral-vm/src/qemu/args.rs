@@ -39,28 +39,12 @@ fn validate_tap(name: &str) -> io::Result<()> {
 
 pub(super) fn validate(spec: &VmSpec, directory: &Path) -> io::Result<()> {
     clean_path(directory)?;
-    for path in [&spec.disk.base, &spec.serial_log, &spec.agent_socket] {
-        clean_path(path)?;
-    }
-    if spec.serial_log.parent() != Some(directory)
-        || spec.agent_socket.parent() != Some(directory)
-        || spec.serial_log == spec.agent_socket
-        || spec.disk.base.starts_with(directory)
-    {
+    clean_path(&spec.disk.base)?;
+    if spec.disk.base.starts_with(directory) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    for path in [&spec.serial_log, &spec.agent_socket] {
-        match path.file_name().and_then(|name| name.to_str()) {
-            Some(name) if !super::RESERVED_NAMES.contains(&name) => {}
-            _ => return Err(io::ErrorKind::InvalidInput.into()),
-        }
-    }
-    for path in [
-        spec.agent_socket.clone(),
-        directory.join(QMP_SOCKET),
-        directory.join(super::WATCH_SOCKET),
-    ] {
-        rustix::net::SocketAddrUnix::new(path)?;
+    for name in [super::AGENT_SOCKET, QMP_SOCKET, super::WATCH_SOCKET] {
+        rustix::net::SocketAddrUnix::new(directory.join(name))?;
     }
     if let Network::NamedAttachment(name) = &spec.network {
         validate_tap(name)?;
@@ -79,18 +63,18 @@ pub(super) fn validate(spec: &VmSpec, directory: &Path) -> io::Result<()> {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
         }
-        Boot::Firmware {
-            code,
-            variables_template,
-        } => {
-            clean_path(code)?;
-            clean_path(variables_template)?;
-        }
+        Boot::Efi => {}
+        Boot::MacOs => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(())
 }
 
-pub(super) fn build(spec: &VmSpec, directory: &Path, software: bool) -> io::Result<Vec<String>> {
+pub(super) fn build(
+    spec: &VmSpec,
+    directory: &Path,
+    software: bool,
+    firmware: Option<&Path>,
+) -> io::Result<Vec<String>> {
     validate(spec, directory)?;
     let (machine, qemu_cpu) = match (spec.architecture, software) {
         (Architecture::X86_64, true) => ("q35", "max"),
@@ -117,15 +101,32 @@ pub(super) fn build(spec: &VmSpec, directory: &Path, software: bool) -> io::Resu
             "file": { "driver": "file", "filename": clean_path(&directory.join(OVERLAY))? }
         }).to_string(),
         "-device".into(), "virtio-blk-pci,drive=boot,bootindex=0".into(),
-        "-chardev".into(),
-        format!("file,id=serial,path={},append=on", clean_path(&spec.serial_log)?),
-        "-serial".into(), "chardev:serial".into(),
-        "-chardev".into(),
-        format!("socket,id=agent,path={},server=on,wait=off", clean_path(&spec.agent_socket)?),
-        "-device".into(), "virtio-serial-pci".into(),
-        "-device".into(), format!("virtserialport,chardev=agent,name={AGENT_CHANNEL}"),
-        "-nic".into(), "none".into(),
     ];
+    if spec.serial_log {
+        arguments.extend([
+            "-chardev".into(),
+            format!(
+                "file,id=serial,path={},append=on",
+                clean_path(&directory.join(super::SERIAL_LOG))?
+            ),
+            "-serial".into(),
+            "chardev:serial".into(),
+        ]);
+    }
+    if spec.agent_channel {
+        arguments.extend([
+            "-chardev".into(),
+            format!(
+                "socket,id=agent,path={},server=on,wait=off",
+                clean_path(&directory.join(super::AGENT_SOCKET))?
+            ),
+            "-device".into(),
+            "virtio-serial-pci".into(),
+            "-device".into(),
+            format!("virtserialport,chardev=agent,name={AGENT_CHANNEL}"),
+        ]);
+    }
+    arguments.extend(["-nic".into(), "none".into()]);
     if let Network::NamedAttachment(name) = &spec.network {
         arguments.extend([
             "-netdev".into(),
@@ -148,7 +149,8 @@ pub(super) fn build(spec: &VmSpec, directory: &Path, software: bool) -> io::Resu
                 arguments.extend(["-append".into(), command_line.clone()]);
             }
         }
-        Boot::Firmware { code, .. } => {
+        Boot::Efi => {
+            let code = firmware.ok_or(io::ErrorKind::InvalidInput)?;
             arguments.extend([
                 "-drive".into(),
                 format!(
@@ -162,6 +164,7 @@ pub(super) fn build(spec: &VmSpec, directory: &Path, software: bool) -> io::Resu
                 ),
             ]);
         }
+        Boot::MacOs => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(arguments)
 }
@@ -186,15 +189,15 @@ mod tests {
                 command_line: "console=ttyS0 root=/dev/vda".into(),
             },
             network: Network::NamedAttachment("tap-42".into()),
-            serial_log: "/private/vm/serial.log".into(),
-            agent_socket: "/private/vm/agent.sock".into(),
+            serial_log: true,
+            agent_channel: true,
         }
     }
 
     #[test]
     fn kernel_kvm_arguments() {
         let spec = spec();
-        let actual = build(&spec, Path::new("/private/vm"), false).unwrap();
+        let actual = build(&spec, Path::new("/private/vm"), false, None).unwrap();
         assert_eq!(actual.join("\n") + "\n", include_str!("kernel-kvm.txt"));
     }
 
@@ -202,12 +205,15 @@ mod tests {
     fn firmware_tcg_arguments() {
         let mut spec = spec();
         spec.architecture = Architecture::Aarch64;
-        spec.boot = Boot::Firmware {
-            code: "/images/uefi.fd".into(),
-            variables_template: "/images/vars.fd".into(),
-        };
+        spec.boot = Boot::Efi;
         spec.network = Network::None;
-        let actual = build(&spec, Path::new("/private/vm"), true).unwrap();
+        let actual = build(
+            &spec,
+            Path::new("/private/vm"),
+            true,
+            Some(Path::new("/images/uefi.fd")),
+        )
+        .unwrap();
         assert_eq!(actual.join("\n") + "\n", include_str!("firmware-tcg.txt"));
     }
 
@@ -215,12 +221,9 @@ mod tests {
     fn rejects_options_and_artifact_collisions() {
         let mut invalid = spec();
         invalid.network = Network::NamedAttachment("tap0,script=/bad".into());
-        assert!(build(&invalid, Path::new("/private/vm"), false).is_err());
+        assert!(build(&invalid, Path::new("/private/vm"), false, None).is_err());
         let mut invalid = spec();
-        invalid.serial_log = "/private/vm/run.json".into();
-        assert!(build(&invalid, Path::new("/private/vm"), false).is_err());
-        let mut invalid = spec();
-        invalid.agent_socket = "/private/vm/../other/agent.sock".into();
-        assert!(build(&invalid, Path::new("/private/vm"), false).is_err());
+        invalid.disk.base = "/private/vm/boot.qcow2".into();
+        assert!(build(&invalid, Path::new("/private/vm"), false, None).is_err());
     }
 }

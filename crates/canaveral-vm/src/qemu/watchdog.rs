@@ -3,9 +3,10 @@ use super::{
     process::{self, Identity, Process, PROCESS_TOKEN_ENV},
     quiet_command, remove_socket,
     wire::{self, BootInstant, Status},
-    HALT, QMP_SOCKET, QMP_TIMEOUT, RECORD, RUN, WATCH_SOCKET,
+    AGENT_SOCKET, QMP_SOCKET, QMP_TIMEOUT, RECORD, RUN, WATCH_SOCKET,
 };
 use crate::{DriverError, Result};
+use crate::{ErrorCode, StopOutcome};
 use rustix::{
     event::{poll, PollFd, PollFlags},
     fd::OwnedFd,
@@ -38,9 +39,15 @@ const KILL_GRACE: Duration = Duration::from_millis(250);
 const CGROUP_GRACE: Duration = Duration::from_millis(350);
 
 #[derive(Serialize, Deserialize)]
-struct Arm {
+struct DeadlineRequest {
     generation: Uuid,
-    deadline_ns: u64,
+    update: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct Deadline {
+    instant: Option<BootInstant>,
+    epoch: Option<u64>,
 }
 
 /// Dispatch these private invocations before parsing the normal daemon CLI.
@@ -102,6 +109,7 @@ fn watch(dir: &Path, generation: Uuid) -> io::Result<()> {
         || owner.handle.id != id
         || run.boot != boot
         || run.identity.is_some()
+        || super::halt_recorded(dir, &run).map_err(io::Error::other)?
         || BootInstant::from_nanos(run.startup_deadline_ns).expired()
     {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -109,11 +117,16 @@ fn watch(dir: &Path, generation: Uuid) -> io::Result<()> {
     if (run.software && !cfg!(feature = "testing")) || (!run.software && !super::kvm_available()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let arguments = args::build(&owner.spec, dir, run.software)?;
+    let arguments = args::build(
+        &owner.spec,
+        dir,
+        run.software,
+        owner.firmware_code.as_deref(),
+    )?;
     for path in [
         dir.join(QMP_SOCKET),
         dir.join(WATCH_SOCKET),
-        owner.spec.agent_socket,
+        dir.join(AGENT_SOCKET),
     ] {
         remove_socket(&path)?;
     }
@@ -124,6 +137,10 @@ fn watch(dir: &Path, generation: Uuid) -> io::Result<()> {
     let cgroup = run.cgroup(id);
     if let Some(subtree) = &run.cgroup_subtree {
         validate_cgroup(subtree)?;
+        require_separate_subtree(subtree)?;
+        let watchdog = run.watch_cgroup(id).ok_or(io::ErrorKind::InvalidInput)?;
+        fs::create_dir(&watchdog)?;
+        fs::write(watchdog.join("cgroup.procs"), b"0")?;
     }
     if let Some(path) = &cgroup {
         fs::create_dir(path)?;
@@ -149,7 +166,8 @@ fn watch(dir: &Path, generation: Uuid) -> io::Result<()> {
     let mut child = process::spawn_native(&mut command)?;
 
     #[cfg(feature = "testing")]
-    if run.cut_after_spawn {
+    if run.cut == Some(crate::testing::LaunchCut::AfterSpawnBeforeProcessRecord) {
+        disk::write(&dir.join("fixture-spawn-cut"), &generation)?;
         // Simulate losing the watchdog after spawn and before writing the PID.
         // The child has PDEATHSIG and has not received authorization to exec.
         std::process::exit(1);
@@ -182,6 +200,10 @@ fn permit_exec(
     let process = identity.open()?.ok_or(io::ErrorKind::NotFound)?;
     run.identity = Some(identity);
     disk::write(&dir.join(RUN), run)?;
+    #[cfg(feature = "testing")]
+    if run.cut == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec) {
+        std::process::exit(1);
+    }
     let mut gate = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     gate.write_all(&[1])?;
     Ok(process)
@@ -197,20 +219,28 @@ fn supervise(
     listener: &UnixListener,
 ) -> io::Result<()> {
     let timer = timerfd_create(TimerfdClockId::Boottime, TimerfdFlags::CLOEXEC)?;
-    let mut deadline: Option<BootInstant> = None;
+    let mut deadline = Deadline::default();
+    let mut enforcing = false;
     loop {
-        if child.try_wait()?.is_some() {
+        if process.exited()? {
+            process.signal_group(Signal::KILL, true);
             let _ = empty_cgroup(id, run);
-            return Ok(());
+            if process.group_empty()? {
+                let _ = child.wait();
+                return Ok(());
+            }
+            BootInstant::after(IPC_TIMEOUT).sleep_slice();
+            continue;
         }
-        if deadline.is_some_and(BootInstant::expired) {
+        if deadline.instant.is_some_and(BootInstant::expired) {
             // The daemon may be stopped while it holds this lock. The
             // watchdog still signals its pidfd, but cannot certify a QMP
             // halt against a concurrent resume unless it owns the lock.
-            let lock = disk::lock(root, id, BootInstant::now()).ok();
-            let _ = stop(dir, id, run, process, lock.is_some());
-            if child.try_wait()?.is_some() {
-                return Ok(());
+            if enforcing {
+                process.signal_group(Signal::KILL, true);
+            } else {
+                enforcing = true;
+                let _ = stop_inner(dir, id, run, process, Some(root), false);
             }
             BootInstant::after(IPC_TIMEOUT).sleep_slice();
             continue;
@@ -225,13 +255,17 @@ fn supervise(
             Err(rustix::io::Errno::INTR) => continue,
             Err(error) => return Err(error.into()),
         }
-        if !fds[2].revents().contains(PollFlags::IN) || deadline.is_some_and(BootInstant::expired) {
+        if !fds[2].revents().contains(PollFlags::IN)
+            || deadline.instant.is_some_and(BootInstant::expired)
+        {
             continue;
         }
         match listener.accept() {
             Ok((socket, _)) => {
                 let io_deadline = BootInstant::after(IPC_TIMEOUT);
-                let io_deadline = deadline.map_or(io_deadline, |armed| armed.min(io_deadline));
+                let io_deadline = deadline
+                    .instant
+                    .map_or(io_deadline, |armed| armed.min(io_deadline));
                 let _ = accept_arm(socket, &timer, run.generation, &mut deadline, io_deadline);
             }
             Err(error)
@@ -248,7 +282,7 @@ fn accept_arm(
     stream: UnixStream,
     timer: &OwnedFd,
     generation: Uuid,
-    deadline: &mut Option<BootInstant>,
+    deadline: &mut Deadline,
     limit: BootInstant,
 ) -> io::Result<()> {
     if socket_peercred(&stream)?.uid != os_process::geteuid() {
@@ -256,11 +290,26 @@ fn accept_arm(
     }
     stream.set_nonblocking(true)?;
     let mut reader = BufReader::new(stream);
-    let request: Arm = serde_json::from_slice(&wire::read_line(&mut reader, limit)?)?;
-    let mut accepted =
-        request.generation == generation && !deadline.is_some_and(BootInstant::expired);
+    let request: DeadlineRequest = serde_json::from_slice(&wire::read_line(&mut reader, limit)?)?;
+    let valid =
+        request.generation == generation && !deadline.instant.is_some_and(BootInstant::expired);
+    let Some((epoch, deadline_ns)) = request.update else {
+        return wire::write_all(
+            reader.get_mut(),
+            if valid && deadline.instant.is_some() {
+                b"ok\n"
+            } else {
+                b"unarmed\n"
+            },
+            limit,
+        );
+    };
+    if deadline.epoch.is_some_and(|highest| epoch < highest) {
+        return wire::write_all(reader.get_mut(), b"epoch\n", limit);
+    }
+    let mut accepted = valid;
     if accepted {
-        let value = Duration::from_nanos(request.deadline_ns);
+        let value = Duration::from_nanos(deadline_ns);
         timerfd_settime(
             timer,
             TimerfdTimerFlags::ABSTIME,
@@ -277,9 +326,10 @@ fn accept_arm(
         )?;
         // If the watchdog was descheduled in settime, the old deadline
         // still governs. The loop checks it before polling the new timer.
-        accepted = !deadline.is_some_and(BootInstant::expired);
+        accepted = !deadline.instant.is_some_and(BootInstant::expired);
         if accepted {
-            *deadline = Some(BootInstant::from_nanos(request.deadline_ns));
+            deadline.instant = Some(BootInstant::from_nanos(deadline_ns));
+            deadline.epoch = Some(epoch);
         }
     }
     wire::write_all(
@@ -289,29 +339,69 @@ fn accept_arm(
     )
 }
 
-pub(super) fn arm(dir: &Path, generation: Uuid, deadline_ns: u64) -> Result<()> {
+pub(super) fn arm(dir: &Path, generation: Uuid, deadline_ns: u64, epoch: u64) -> Result<()> {
+    deadline_request(
+        dir,
+        DeadlineRequest {
+            generation,
+            update: Some((epoch, deadline_ns)),
+        },
+    )
+}
+
+pub(super) fn check_armed(dir: &Path, generation: Uuid) -> Result<()> {
+    deadline_request(
+        dir,
+        DeadlineRequest {
+            generation,
+            update: None,
+        },
+    )
+}
+
+fn deadline_request(dir: &Path, request: DeadlineRequest) -> Result<()> {
     let limit = BootInstant::after(QMP_TIMEOUT);
     let exchange = || -> io::Result<Vec<u8>> {
         let mut stream = wire::connect(&dir.join(WATCH_SOCKET), limit)?;
         if socket_peercred(&stream)?.uid != os_process::geteuid() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let mut request = serde_json::to_vec(&Arm {
-            generation,
-            deadline_ns,
-        })?;
+        let mut request = serde_json::to_vec(&request)?;
         request.push(b'\n');
         wire::write_all(&mut stream, &request, limit)?;
         wire::read_line(&mut BufReader::new(stream), limit)
     };
     match exchange().as_deref() {
         Ok(b"ok\n") => Ok(()),
+        Ok(b"epoch\n") => Err(DriverError::Refused(ErrorCode::DeadlineEpochStale)),
+        Ok(b"unarmed\n") => Err(DriverError::Refused(ErrorCode::DeadlineRequired)),
         Ok(b"no\n") => Err(DriverError::Refused(
-            "deadline or launch generation expired",
+            ErrorCode::DeadlineOrLaunchGenerationExpired,
         )),
         _ => Err(DriverError::OutcomeUnknown(
-            "watchdog acknowledgement unavailable",
+            ErrorCode::WatchdogAcknowledgementUnavailable,
         )),
+    }
+}
+
+fn require_separate_subtree(subtree: &Path) -> io::Result<()> {
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    let caller = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mount = Path::new("/sys/fs/cgroup").canonicalize()?;
+    let caller = mount.join(caller).canonicalize()?;
+    let subtree = subtree.canonicalize()?;
+    if subtree.starts_with(caller) || !subtree.starts_with(mount) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+pub(super) fn remove_empty_watch_group(id: Uuid, run: &super::Run) {
+    if let Some(path) = run.watch_cgroup(id) {
+        let _ = fs::remove_dir(path);
     }
 }
 
@@ -359,7 +449,7 @@ fn cgroup_kill(path: &Path) -> io::Result<()> {
 pub(super) fn empty_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(cgroup) = run.cgroup(id) {
         cgroup_kill(&cgroup)
-            .map_err(|_| DriverError::OutcomeUnknown("cannot empty instance cgroup"))?;
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotEmptyInstanceCgroup))?;
         remove_cgroup(id, run)?;
     }
     Ok(())
@@ -369,7 +459,7 @@ pub(super) fn verify_empty(id: Uuid, run: &super::Run) -> Result<()> {
     if let Some(path) = run.cgroup(id) {
         if !matches!(cgroup_empty(&path), Ok(true)) {
             return Err(DriverError::OutcomeUnknown(
-                "cannot verify empty instance cgroup",
+                ErrorCode::CannotVerifyEmptyInstanceCgroup,
             ));
         }
     }
@@ -381,7 +471,11 @@ pub(super) fn remove_cgroup(id: Uuid, run: &super::Run) -> Result<()> {
         match fs::remove_dir(path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(DriverError::Failed("cannot remove empty instance cgroup")),
+            Err(_) => {
+                return Err(DriverError::Failed(
+                    ErrorCode::CannotRemoveEmptyInstanceCgroup,
+                ))
+            }
         }
     }
     Ok(())
@@ -393,49 +487,78 @@ pub(super) fn stop(
     run: &super::Run,
     process: &Process,
     exclusive: bool,
-) -> Result<()> {
-    let unknown = || DriverError::OutcomeUnknown("cannot verify workload stop");
-    let deadline = BootInstant::after(QMP_TIMEOUT);
-    let halted = (|| -> io::Result<bool> {
-        let mut qmp = process.qmp(dir, deadline)?;
-        if qmp.status(deadline)? == Status::Running {
-            qmp.command("stop", deadline)?;
+) -> Result<StopOutcome> {
+    stop_inner(dir, id, run, process, None, exclusive)
+}
+
+fn stop_inner(
+    dir: &Path,
+    id: Uuid,
+    run: &super::Run,
+    process: &Process,
+    watchdog_root: Option<&Path>,
+    exclusive: bool,
+) -> Result<StopOutcome> {
+    let unknown = || DriverError::OutcomeUnknown(ErrorCode::CannotVerifyWorkloadStop);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let qmp_process = process.clone();
+    let qmp_dir = dir.to_owned();
+    let root = watchdog_root.map(Path::to_owned);
+    let qmp_end = BootInstant::after(2 * QMP_TIMEOUT);
+    // Disk access (even Unix socket path resolution) can block. Signals
+    // are issued by this thread without waiting indefinitely for QMP.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let lock = root.and_then(|root| disk::lock(&root, id, BootInstant::now()).ok());
+        let halted = (|| -> io::Result<bool> {
+            let deadline = BootInstant::after(QMP_TIMEOUT).min(qmp_end);
+            let mut qmp = qmp_process.qmp(&qmp_dir, deadline)?;
+            if qmp.status(deadline)? == Status::Running {
+                qmp.command("stop", deadline)?;
+            }
+            Ok(qmp.status(deadline)? != Status::Running)
+        })();
+        if let Ok(mut qmp) = qmp_process.qmp(&qmp_dir, qmp_end) {
+            let _ = qmp.command("quit", qmp_end);
         }
-        Ok(qmp.status(deadline)? != Status::Running)
-    })();
-
-    // Recording halt before exit lets a restarted driver recover the same
-    // proof. An exclusive caller prevents cont after this marker is written.
-    let proof = matches!(halted, Ok(true))
-        && exclusive
-        && disk::write(&dir.join(HALT), &run.generation).is_ok();
-
-    let deadline = BootInstant::after(QMP_TIMEOUT);
-    if let Ok(mut qmp) = process.qmp(dir, deadline) {
-        let _ = qmp.command("quit", deadline);
+        let _ = send.send((matches!(halted, Ok(true)), lock));
+    });
+    let confirmation = receive.recv_timeout(qmp_end.remaining()).ok();
+    let parent = watchdog_root.is_some();
+    let _ = process.wait_for_exit(BootInstant::after(QUIT_GRACE));
+    if !process.exited().unwrap_or(false) || !process.group_empty().unwrap_or(false) {
+        process.signal_group(Signal::TERM, parent);
+        let deadline = BootInstant::after(TERM_GRACE);
+        let _ = process.wait_for_exit(deadline);
+        while !deadline.expired() && !process.group_empty().unwrap_or(false) {
+            deadline.sleep_slice();
+        }
     }
-    if !process
-        .wait_for_exit(BootInstant::after(QUIT_GRACE))
-        .unwrap_or(false)
-    {
-        let _ = process.signal(Signal::TERM);
-        if !process
-            .wait_for_exit(BootInstant::after(TERM_GRACE))
-            .unwrap_or(false)
-        {
-            let _ = process.signal(Signal::KILL);
-            let _ = process.wait_for_exit(BootInstant::after(KILL_GRACE));
+    if !process.exited().unwrap_or(false) || !process.group_empty().unwrap_or(false) {
+        process.signal_group(Signal::KILL, parent);
+        let deadline = BootInstant::after(KILL_GRACE);
+        let _ = process.wait_for_exit(deadline);
+        while !deadline.expired() && !process.group_empty().unwrap_or(false) {
+            deadline.sleep_slice();
         }
     }
     empty_cgroup(id, run).map_err(|_| unknown())?;
-    if !process.exited().map_err(|_| unknown())? {
+    if !process.exited().map_err(|_| unknown())? || !process.group_empty().map_err(|_| unknown())? {
         return Err(unknown());
     }
-    if exclusive && (proof || super::stopped_state(dir, run)? == crate::Observation::Stopped) {
-        Ok(())
-    } else {
-        Err(DriverError::OutcomeUnknown(
-            "process exited without confirmed vCPU halt",
-        ))
+    if let Some((true, lock)) = confirmation {
+        if exclusive || lock.is_some() {
+            #[cfg(feature = "testing")]
+            while dir.join("fixture-block-halt").exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(feature = "testing")]
+            if dir.join("fixture-drop-halt").exists() {
+                return Ok(StopOutcome::ExitedUnverified);
+            }
+            if super::persist_halt(dir, run).is_ok() {
+                return Ok(StopOutcome::Stopped);
+            }
+        }
     }
+    Ok(StopOutcome::ExitedUnverified)
 }

@@ -4,10 +4,10 @@ fn main() {}
 #[cfg(target_os = "linux")]
 mod linux {
     use canaveral_vm::{
-        qemu::{run_helper, BootInstant, Config, QemuDriver},
-        testing::{driver_conformance, Fixture, LaunchCut},
-        Architecture, Boot, BootDisk, Driver, DriverError, InstanceHandle, Limits, Network,
-        Observation, VmSpec,
+        qemu::{run_helper, Config, QemuDriver},
+        testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut},
+        Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
+        Network, RunRef, StopOutcome, VmSpec, VmState,
     };
     use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
     use serde_json::{json, Value};
@@ -45,6 +45,7 @@ mod linux {
             qemu_img: binary.clone(),
             helper: binary,
             cgroup_subtree: None,
+            firmware: None,
             limits: Limits {
                 vcpus: 8,
                 memory_mib: 1024,
@@ -84,7 +85,7 @@ mod linux {
         fn prepare(&self, mode: &str) -> (InstanceHandle, PathBuf) {
             let id = Uuid::new_v4();
             let driver = self.driver();
-            let handle = driver.prepare(id, &self.spec(id)).unwrap();
+            let handle = driver.prepare(id, &self.spec(id)).unwrap().instance;
             let directory = driver.instance_directory(id);
             fs::write(directory.join("fixture-mode"), mode).unwrap();
             (handle, directory)
@@ -100,7 +101,16 @@ mod linux {
                         let value: Value = serde_json::from_slice(&owner).unwrap();
                         let handle: InstanceHandle =
                             serde_json::from_value(value["handle"].clone()).unwrap();
-                        let _ = self.driver().force_stop(&handle);
+                        let _ = fs::remove_file(entry.path().join("fixture-block-halt"));
+                        let driver = self.driver();
+                        if let Ok(observed) = driver.observe(&handle) {
+                            if let Some(generation) = observed.generation {
+                                let _ = driver.force_stop(&RunRef {
+                                    instance: handle,
+                                    generation,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -124,8 +134,7 @@ mod linux {
                 .with_test_emulation()
         }
 
-        fn spec(&self, id: Uuid) -> VmSpec {
-            let dir = self.root().join(id.to_string());
+        fn spec(&self, _: Uuid) -> VmSpec {
             VmSpec {
                 architecture: if cfg!(target_arch = "aarch64") {
                     Architecture::Aarch64
@@ -144,14 +153,60 @@ mod linux {
                     command_line: "quiet".into(),
                 },
                 network: Network::None,
-                serial_log: dir.join("serial.log"),
-                agent_socket: dir.join("agent.sock"),
+                serial_log: true,
+                agent_channel: true,
             }
         }
 
         fn interrupt_launch(&self, cut: LaunchCut) {
             *self.cut.lock().unwrap() = Some(cut);
         }
+
+        fn interrupt_recovery(&self, handle: &InstanceHandle, cut: RecoveryCut) {
+            let driver = self.driver();
+            let dir = driver.instance_directory(handle.id);
+            if matches!(
+                cut,
+                RecoveryCut::GuestExit | RecoveryCut::RebootWithRunningGuest
+            ) {
+                let fd = fixture_pidfd(&dir, "fixture-pid");
+                pidfd_send_signal(&fd, Signal::KILL).unwrap();
+                eventual(|| state(&driver, handle) == Ok(VmState::ExitedUnverified));
+            }
+            if !matches!(cut, RecoveryCut::GuestExit) {
+                let path = dir.join("run.json");
+                let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                match cut {
+                    RecoveryCut::ExpireUnlaunchedIntent => record["startup_deadline_ns"] = json!(0),
+                    _ => record["boot"] = json!(Uuid::new_v4()),
+                }
+                fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+            }
+        }
+    }
+
+    fn state(driver: &QemuDriver, handle: &InstanceHandle) -> canaveral_vm::Result<VmState> {
+        driver.observe(handle).map(|observation| observation.state)
+    }
+
+    fn fixture_pidfd(dir: &Path, name: &str) -> rustix::fd::OwnedFd {
+        let pid =
+            Pid::from_raw(fs::read_to_string(dir.join(name)).unwrap().parse().unwrap()).unwrap();
+        pidfd_open(pid, PidfdFlags::empty()).unwrap()
+    }
+
+    fn exited(fd: &rustix::fd::OwnedFd) -> bool {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        )
+        .unwrap()
+            != 0
     }
 
     fn eventual(mut predicate: impl FnMut() -> bool) {
@@ -170,20 +225,20 @@ mod linux {
             let fixture = FixtureState::new();
             let (handle, dir) = fixture.prepare(mode);
             let driver = fixture.driver();
-            driver.start(&handle).unwrap();
-            driver.system_powerdown(&handle).unwrap();
+            let run = driver.start(&handle).unwrap();
+            driver.system_powerdown(&run).unwrap();
             if mode == "hang" {
                 fs::write(dir.join("hang-now"), b"").unwrap();
             }
-            let start = BootInstant::now();
-            let result = driver.force_stop(&handle);
-            assert!(BootInstant::now() <= start.checked_add(driver.stop_bound()).unwrap());
+            let start = Instant::now();
+            let result = driver.force_stop(&run);
+            assert!(start.elapsed() <= driver.stop_bound());
             if mode == "hang" {
-                assert!(matches!(result, Err(DriverError::OutcomeUnknown(_))));
-                assert_eq!(driver.observe(&handle), Ok(Observation::ExitedUnverified));
+                assert_eq!(result, Ok(StopOutcome::ExitedUnverified));
+                assert_eq!(state(&driver, &handle), Ok(VmState::ExitedUnverified));
             } else {
-                assert_eq!(result, Ok(()));
-                assert_eq!(driver.observe(&handle), Ok(Observation::Stopped));
+                assert_eq!(result, Ok(StopOutcome::Stopped));
+                assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
             }
             driver.destroy(&handle).unwrap();
         }
@@ -192,7 +247,7 @@ mod linux {
         let (handle, _) = fixture.prepare("exit");
         let driver = fixture.driver();
         assert!(matches!(driver.start(&handle), Err(DriverError::Failed(_))));
-        assert_eq!(driver.observe(&handle), Ok(Observation::ExitedUnverified));
+        assert_eq!(state(&driver, &handle), Ok(VmState::ExitedUnverified));
         driver.destroy(&handle).unwrap();
     }
 
@@ -216,17 +271,17 @@ mod linux {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("");
         let driver = fixture.driver();
-        driver.start(&handle).unwrap();
-        let run = dir.join("run.json");
-        let original = fs::read(&run).unwrap();
+        let run = driver.start(&handle).unwrap();
+        let path = dir.join("run.json");
+        let original = fs::read(&path).unwrap();
         let mut edited: Value = serde_json::from_slice(&original).unwrap();
         edited["identity"]["token"] = json!(Uuid::new_v4());
-        fs::write(&run, serde_json::to_vec(&edited).unwrap()).unwrap();
-        let stop = driver.force_stop(&handle);
-        fs::write(&run, original).unwrap();
+        fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let stop = driver.force_stop(&run);
+        fs::write(&path, original).unwrap();
         assert!(matches!(stop, Err(DriverError::OutcomeUnknown(_))));
-        assert_eq!(driver.observe(&handle), Ok(Observation::Running));
-        driver.force_stop(&handle).unwrap();
+        assert_eq!(state(&driver, &handle), Ok(VmState::Running));
+        driver.force_stop(&run).unwrap();
     }
 
     fn parent_death() {
@@ -234,6 +289,14 @@ mod linux {
         let (handle, dir) = fixture.prepare("");
         let driver = fixture.driver();
         driver.start(&handle).unwrap();
+        let parent = watchdog_pid(&dir);
+        let fd = pidfd_open(Pid::from_raw(parent).unwrap(), PidfdFlags::empty()).unwrap();
+        pidfd_send_signal(&fd, Signal::KILL).unwrap();
+        eventual(|| state(&driver, &handle) == Ok(VmState::ExitedUnverified));
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn watchdog_pid(dir: &Path) -> i32 {
         let pid: i32 = fs::read_to_string(dir.join("fixture-pid"))
             .unwrap()
             .parse()
@@ -247,10 +310,7 @@ mod linux {
             .parse()
             .unwrap();
         assert!(parent > 1);
-        let fd = pidfd_open(Pid::from_raw(parent).unwrap(), PidfdFlags::empty()).unwrap();
-        pidfd_send_signal(&fd, Signal::KILL).unwrap();
-        eventual(|| driver.observe(&handle) == Ok(Observation::ExitedUnverified));
-        driver.destroy(&handle).unwrap();
+        parent
     }
 
     struct ChildGuard(Child);
@@ -277,7 +337,7 @@ mod linux {
         daemon.0.kill().unwrap();
         daemon.0.wait().unwrap();
         let driver = fixture.driver();
-        eventual(|| driver.observe(&handle) == Ok(Observation::Stopped));
+        eventual(|| state(&driver, &handle) == Ok(VmState::Stopped));
         driver.destroy(&handle).unwrap();
     }
 
@@ -285,37 +345,164 @@ mod linux {
         let fixture = FixtureState::new();
         let (handle, dir) = fixture.prepare("");
         let driver = fixture.driver();
-        driver.start(&handle).unwrap();
+        let run = driver.start(&handle).unwrap();
         let pid: i32 = fs::read_to_string(dir.join("fixture-pid"))
             .unwrap()
             .parse()
             .unwrap();
         let fd = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap();
-        let deadline = BootInstant::now()
-            .checked_add(Duration::from_millis(150))
+        let deadline = driver
+            .continuous_now()
+            .unwrap()
+            .checked_add(Duration::from_millis(750))
             .unwrap();
-        driver.arm_deadline(&handle, deadline).unwrap();
+        driver.arm_deadline(&run, deadline, 1).unwrap();
         let lock = fixture
             .root()
             .join(format!(".lock-{:02x}", handle.id.as_bytes()[0]));
         let lock = File::open(lock).unwrap();
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
-        eventual(|| {
-            use rustix::event::{poll, PollFd, PollFlags, Timespec};
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            poll(
-                &mut fds,
-                Some(&Timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                }),
-            )
-            .unwrap()
-                != 0
-        });
+        eventual(|| exited(&fd));
         drop(lock);
-        eventual(|| driver.observe(&handle) == Ok(Observation::ExitedUnverified));
+        eventual(|| state(&driver, &handle) == Ok(VmState::ExitedUnverified));
         driver.destroy(&handle).unwrap();
+    }
+
+    fn stalled_proof() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("ignore-term");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+        let fd = fixture_pidfd(&dir, "fixture-pid");
+        let marker = dir.join("fixture-block-halt");
+        fs::write(&marker, b"").unwrap();
+        let begin = Instant::now();
+        let result = driver.force_stop(&run);
+        let elapsed = begin.elapsed();
+        let guest_exited = exited(&fd);
+        fs::remove_file(marker).unwrap();
+        assert_eq!(
+            result,
+            Err(DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))
+        );
+        assert!(guest_exited, "halt proof I/O blocked signal escalation");
+        assert!(elapsed >= driver.stop_bound());
+        assert!(
+            elapsed < driver.stop_bound() + Duration::from_millis(300),
+            "{elapsed:?}"
+        );
+        eventual(|| state(&driver, &handle) == Ok(VmState::Stopped));
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn lost_halt_proof() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+        fs::write(dir.join("fixture-drop-halt"), b"").unwrap();
+        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::ExitedUnverified));
+        let restarted = fixture.driver();
+        assert_eq!(state(&restarted, &handle), Ok(VmState::ExitedUnverified));
+        restarted.acknowledge_exit(&run).unwrap();
+        assert!(dir.join("boot.qcow2").exists());
+    }
+
+    fn watchdog_stalled_proof() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("ignore-term");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+        let fd = fixture_pidfd(&dir, "fixture-pid");
+        let marker = dir.join("fixture-block-halt");
+        fs::write(&marker, b"").unwrap();
+        let expiry = driver
+            .continuous_now()
+            .unwrap()
+            .checked_add(Duration::from_millis(250))
+            .unwrap();
+        driver.arm_deadline(&run, expiry, 1).unwrap();
+        eventual(|| exited(&fd));
+        fs::remove_file(marker).unwrap();
+        eventual(|| state(&driver, &handle) == Ok(VmState::Stopped));
+    }
+
+    fn descendants() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("descendant");
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+        let child = fixture_pidfd(&dir, "fixture-descendant");
+        assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+        assert!(exited(&child));
+    }
+
+    fn validates_base_again() {
+        let fixture = FixtureState::new();
+        let (handle, _) = fixture.prepare("");
+        let path = fixture.temp.path().join("base.raw");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, [1; 4096]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let driver = fixture.driver();
+        assert_eq!(
+            driver.start(&handle),
+            Err(DriverError::Refused(ErrorCode::BaseImageVerificationFailed))
+        );
+        assert_eq!(state(&driver, &handle), Ok(VmState::Stopped));
+    }
+
+    fn closes_inherited_fd() {
+        let fixture = FixtureState::new();
+        let (handle, dir) = fixture.prepare("inspect-fds");
+        let path = dir.join("fixture-fd");
+        let file = File::create(path).unwrap();
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+        let driver = fixture.driver();
+        let run = driver.start(&handle).unwrap();
+        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::CLOEXEC).unwrap();
+        assert!(dir.join("fixture-fds-clean").exists());
+        let descriptors = fs::read_dir(format!("/proc/{}/fd", watchdog_pid(&dir))).unwrap();
+        assert!(!descriptors.flatten().any(
+            |entry| fs::read_link(entry.path()).is_ok_and(|path| path.ends_with("fixture-fd"))
+        ));
+        driver.force_stop(&run).unwrap();
+    }
+
+    fn cgroup_config_requires_cgroupfs() {
+        let fixture = FixtureState::new();
+        let mut settings = config(fixture.root(), fixture.install);
+        settings.cgroup_subtree = Some(fixture.temp.path().to_path_buf());
+        let result = QemuDriver::new(settings);
+        assert!(matches!(
+            result,
+            Err(DriverError::Refused(ErrorCode::InvalidCgroupV2Subtree))
+        ));
+    }
+
+    fn qmp_faults() {
+        for mode in ["oversize", "event-flood", "eof", "suspended"] {
+            eprintln!("QMP fixture {mode}");
+            let fixture = FixtureState::new();
+            let (handle, dir) = fixture.prepare(mode);
+            let driver = fixture.driver();
+            let run = driver.start(&handle).unwrap();
+            let fault = dir.join("fixture-fault");
+            fs::write(&fault, b"").unwrap();
+            let before = Instant::now();
+            let observed = state(&driver, &handle);
+            assert!(before.elapsed() < Duration::from_secs(1), "{mode}");
+            if mode == "suspended" {
+                assert_eq!(observed, Ok(VmState::Suspended));
+            } else {
+                assert!(
+                    matches!(observed, Err(DriverError::OutcomeUnknown(_))),
+                    "{mode}: {observed:?}"
+                );
+            }
+            fs::remove_file(fault).unwrap();
+            assert_eq!(driver.force_stop(&run), Ok(StopOutcome::Stopped));
+        }
     }
 
     fn daemon(arguments: &[OsString]) {
@@ -327,13 +514,15 @@ mod linux {
         let value: Value =
             serde_json::from_slice(&fs::read(dir.join("owner.json")).unwrap()).unwrap();
         let handle = serde_json::from_value(value["handle"].clone()).unwrap();
-        driver.start_paused(&handle).unwrap();
-        assert_eq!(driver.observe(&handle), Ok(Observation::Paused));
-        let instant = BootInstant::now()
+        let run = driver.start_paused(&handle).unwrap();
+        assert_eq!(state(&driver, &handle), Ok(VmState::Paused));
+        let instant = driver
+            .continuous_now()
+            .unwrap()
             .checked_add(Duration::from_millis(1150))
             .unwrap();
-        driver.arm_deadline(&handle, instant).unwrap();
-        driver.resume(&handle).unwrap();
+        driver.arm_deadline(&run, instant, 1).unwrap();
+        driver.resume(&run).unwrap();
         fs::write(dir.join("fixture-armed"), b"").unwrap();
         thread::sleep(Duration::from_secs(10));
     }
@@ -371,6 +560,22 @@ mod linux {
             let mut signals = nix::sys::signal::SigSet::empty();
             signals.add(nix::sys::signal::Signal::SIGTERM);
             signals.thread_block()?;
+        }
+        if mode == "descendant" {
+            let child = Command::new(std::env::current_exe()?)
+                .arg("fixture-descendant")
+                .spawn()?;
+            fs::write(dir.join("fixture-descendant"), child.id().to_string())?;
+            // The watchdog must clean up this child after the QMP leader exits.
+            drop(child);
+        }
+        if mode == "inspect-fds" {
+            for entry in fs::read_dir("/proc/self/fd")? {
+                if fs::read_link(entry?.path()).is_ok_and(|path| path.ends_with("fixture-fd")) {
+                    return Err(io::Error::other("fixture inherited daemon descriptor"));
+                }
+            }
+            fs::write(dir.join("fixture-fds-clean"), b"")?;
         }
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
@@ -425,6 +630,24 @@ mod linux {
                     thread::sleep(limit.saturating_duration_since(Instant::now()));
                     return Ok(true);
                 }
+                "query-status" if dir.join("fixture-fault").exists() => match mode {
+                    "oversize" => {
+                        io.get_mut().write_all(&vec![b'x'; 65_537])?;
+                        return Ok(false);
+                    }
+                    "event-flood" => {
+                        while Instant::now() < limit {
+                            writeln!(io.get_mut(), "{{\"event\":\"FIXTURE_EVENT\"}}")?;
+                        }
+                        return Ok(false);
+                    }
+                    "eof" => {
+                        io.get_mut().write_all(b"{\"return\":")?;
+                        return Ok(false);
+                    }
+                    "suspended" => json!({"running": false, "status": "suspended"}),
+                    _ => unreachable!(),
+                },
                 "query-status" => json!({"running": *state == "running", "status": *state}),
                 "cont" => {
                     *state = "running";
@@ -453,6 +676,11 @@ mod linux {
         Ok(false)
     }
 
+    fn run_case(name: &str, run: impl FnOnce()) {
+        eprintln!("Linux VM fixture {name}");
+        run();
+    }
+
     pub fn main() {
         let arguments: Vec<_> = std::env::args_os().skip(1).collect();
         if let Some(result) = run_helper(&arguments) {
@@ -462,15 +690,29 @@ mod linux {
             Some("create") => image(&arguments),
             Some("-nodefaults") => std::process::exit(i32::from(qemu(&arguments).is_err())),
             Some("fixture-daemon") => daemon(&arguments[1..]),
+            Some("fixture-descendant") => thread::sleep(Duration::from_secs(20)),
             _ if arguments.iter().any(|arg| arg == "--ignored") => {}
             _ => {
-                driver_conformance(&FixtureState::new());
-                force_cases();
-                rejects_script_executable();
-                wrong_process_token();
-                parent_death();
-                daemon_deadline();
-                proof_without_owner_lock();
+                run_case("driver conformance", || {
+                    driver_conformance(&FixtureState::new())
+                });
+                run_case("stop escalation", force_cases);
+                run_case("script refusal", rejects_script_executable);
+                run_case("owned process identity", wrong_process_token);
+                run_case("launcher death", parent_death);
+                run_case("independent deadline", daemon_deadline);
+                run_case("held instance lock", proof_without_owner_lock);
+                run_case("bounded caller stop with stalled proof", stalled_proof);
+                run_case("watchdog with stalled proof", watchdog_stalled_proof);
+                run_case("interrupted stop proof persistence", lost_halt_proof);
+                run_case("process group cleanup", descendants);
+                run_case("base validation on launch", validates_base_again);
+                run_case("inherited FD cleanup", closes_inherited_fd);
+                run_case(
+                    "invalid cgroup configuration",
+                    cgroup_config_requires_cgroupfs,
+                );
+                run_case("QMP transport faults and S3", qmp_faults);
                 println!("Linux VM lifecycle fixtures passed");
             }
         }

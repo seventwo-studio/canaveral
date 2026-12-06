@@ -1,75 +1,86 @@
 # Canaveral VM drivers
 
 `Driver` is a synchronous, platform-neutral interface. Prepare persists an
-immutable specification and returns a serializable ownership handle. Keep the
-handle private. Reuse it after a driver restart. `Refused` means the operation
-made no lifecycle change, `Failed` means the resulting state is known, and
-`OutcomeUnknown` requires observation before another decision.
-`testing::driver_conformance` runs the lifecycle and crash checkpoints against
-a fixture that can reopen a driver over the same state.
+immutable specification and returns a private, serializable ownership handle
+and any host paths chosen for the requested serial log and agent channel. Use
+`list` to rediscover owned instances on restart. Each start returns a `RunRef`.
+Use its generation on all run mutations, including stop and deadline renewal.
+Observation returns the current generation, including for interrupted launches.
+Stale-generation requests are refused before changing the current run.
+
+`Refused` means the operation made no lifecycle change, `Failed` gives a known
+resulting state, and `OutcomeUnknown` requires observation before deciding what
+to do next. Errors carry an `ErrorCode`. `ExitedUnverified` establishes
+containment without pre-exit hypervisor halt evidence. To reuse its overlay,
+explicitly acknowledge that exit on the observed generation. A previous boot's
+generation is stopped. An expired intent that never published a PID is stopped
+once the driver acquires the instance lock. `testing::driver_conformance` runs
+these transitions against replaceable driver fixtures.
 
 ## Linux QEMU
 
-Supply absolute paths to a trusted native-architecture QEMU, `qemu-img`, and
-an executable that dispatches the private `run_helper` entry before its
-normal CLI. Use ordinary ELF executables without set-ID bits or file
-capabilities. The example helper can be used for operator trials. KVM is required
-in production. The `testing` feature has an explicit software-emulation
-option. The caller creates an owner-only state root on a local filesystem,
-sets resource limits, and keeps base, kernel and firmware files under trusted
-host control. Use a raw base image with no write permission bits. Prepare
-checks its SHA-256 and creates a per-instance qcow2 overlay. Firmware variables
-are copied from the supplied template. Put the serial and agent paths directly
-inside the instance directory. A named Linux network attachment is a caller-
-managed tap. No network is configured by the driver.
+Supply absolute paths to trusted native-architecture QEMU and `qemu-img`
+binaries, and a helper executable with early dispatch to `run_helper`. Use
+ordinary ELF executables without set-ID bits or file capabilities. Launch
+marks inherited descriptors close-on-exec with Linux's `close_range` (Linux 5.11 or newer). KVM is required in production.
+The `testing` feature has an explicit software-emulation option.
 
-The driver syncs ownership and launch-intent records before spawning. The
-watchdog writes the host boot ID, PID, PID start time and per-launch token
-durably before releasing a pipe gate that permits QEMU to execute. A
-crash with no PID record leaves a launch intent that can be cancelled by
-`force_stop`. Its bootstrap cannot run vCPUs. Signals use a pidfd after
-verifying the recorded identity. The QMP peer must be the same process, and the
-socket and instance directory are owner-only. The process group and optional
-delegated cgroup are per launch. The bootstrap moves itself into the cgroup
-before executing QEMU.
+The caller supplies an owner-only local state root and controls the boot
+artifact paths. Linux checks the read-only raw base's SHA-256 during prepare
+and again before each new launch. EFI uses driver-configured firmware and a
+per-instance copy of the variable store. A named attachment is a caller-owned
+tap. Kernel and firmware inputs must remain under trusted host control.
 
-A certified stop takes up to two seconds under ordinary scheduling and local
-filesystem conditions. The driver uses QMP `stop` and `query-status`, records
-halt before sending `quit`, then escalates to SIGTERM, SIGKILL and, if needed,
-`cgroup.kill`. It verifies process exit and cgroup emptiness. An exit without
-the earlier halt evidence is `ExitedUnverified`. An unresponsive kernel,
-unreadable identity or live process without a stop proof yields uncertainty.
-Linux reports process exit through the pidfd even while the kernel retains a
-zombie for its parent to reap. Destroy can remove disposable files after an
-unverified exit once process absence and cgroup emptiness are established.
+Ownership and launch intent are synced before spawning. The watchdog durably
+records the boot ID, PID, start ticks and a per-launch token before allowing
+the bootstrap to execute QEMU. Process signals use the verified pidfd and QMP
+peer credentials must match that process.
+
+Force-stop has a two-second caller budget. A timeout yields uncertainty and a
+stop worker may still be finishing. A finite QMP attempt requests halt, queries
+status, then requests quit. Independent signal escalation proceeds if QMP or
+its filesystem lookup stalls. SIGTERM, SIGKILL and optional `cgroup.kill`
+follow as needed. The driver records any halt proof after issuing escalation
+and establishing containment. A blocked or interrupted record write cannot
+keep vCPUs running. A QMP S3 report is exposed as `Suspended`.
+
+Without a delegated cgroup, the watchdog signals the process group while its
+unreaped child pins the group's identity. Other callers can use pidfd group
+signals on Linux 6.9 and newer, and use the verified leader pidfd on older
+kernels. Stop checks for live members of the original group. Processes that
+leave that group require cgroup containment. A delegated subtree under
+`/sys/fs/cgroup` must be outside the caller's cgroup. The driver moves the
+watchdog into one child cgroup before allowing QEMU to launch in its sibling.
+The supervisor package owns unit and common-ancestor lifecycle policy.
 
 For supervised starts, call `start_paused`, `arm_deadline`, then `resume`.
-Use a same-boot `BootInstant` from `CLOCK_BOOTTIME`. A boot-time timerfd wakes
-the watchdog when the deadline expires. The watchdog retains the
-deadline across caller hangs, restarts or death while its own process survives.
-Its death sends SIGKILL to QEMU through Linux's parent-death signal. Run the
-watchdog outside any daemon restart policy that kills its entire service
-cgroup if workloads should survive that restart. If a stalled caller holds
-the instance lock, the watchdog still attempts a bounded stop. That path
-cannot certify that a concurrent caller did not resume after QMP reported
-halt. Deadlines count suspend and are acted on after wake when userspace runs
-again. Pre-sleep pause, wake admission, lease rules, kernel stalls and host
-reboot recovery beyond local observation belong to the supervisor or native
-qualification.
+Use `continuous_now` and a same-boot deadline. The watchdog retains the deadline
+and highest fencing epoch it has accepted for this run. An older epoch cannot
+renew it. The private watchdog socket currently authenticates the effective
+UID only. Any same-user process with access to the state directory can reach
+it. The supervisor must supply an authenticated channel or isolate the helper
+under a dedicated identity before relying on this boundary.
+
+Linux uses a `CLOCK_BOOTTIME` timerfd. Suspended time counts, and the watchdog
+acts after wake when userspace runs again. The watchdog survives caller death
+or a stall while its own process and cgroup remain runnable. Watchdog death
+sends SIGKILL to the direct QEMU process. Pre-sleep pause and wake admission
+belong to the supervisor. Kernel stalls and freezing a common ancestor of
+both cgroups can prevent timely execution.
 
 ## Verification
 
-Ordinary tests cover the portable contract and, on Linux, QMP protocol,
-launch cuts, process identity, escalation and watchdog expiry with fixture
-processes. They do not prove native guest boot, KVM, firmware or tap behavior,
-delegated cgroup enforcement, suspend/wake timing, or the real VM stop bound.
+Ordinary tests cover the portable contract and Linux fixture processes. They
+do not establish native boot, KVM, firmware or tap behavior, delegated cgroup
+enforcement, suspend/wake timing, or the real VM stop bound.
 
 On an operator-approved Linux KVM host, set `CNV_QEMU_SYSTEM`, `CNV_QEMU_IMG`,
 `CNV_QEMU_BASE` (absolute read-only raw image), `CNV_QEMU_BASE_SHA256`,
 `CNV_QEMU_KERNEL`, `CNV_QEMU_CMDLINE` (with the guest serial console enabled),
 and `CNV_QEMU_SERIAL_MARKER` for the expected boot milestone. Set
 `CNV_QEMU_INITRD` or `CNV_QEMU_CGROUP` when needed. This trial checks direct
-kernel boot, serial output, pause, resume and stop.
+kernel boot, serial output, pause, resume and stop. With delegation configured,
+it also checks that the watchdog and QEMU are in sibling cgroups outside the caller.
 
 ```sh
 cargo build --locked -p canaveral-vm --example qemu-helper

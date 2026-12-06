@@ -21,6 +21,7 @@ use std::{
     path::Path,
     process::{Child, Command},
     ptr,
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -28,7 +29,7 @@ pub(super) const PROCESS_TOKEN_ENV: &str = "CANAVERAL_QEMU_PROCESS";
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Identity {
-    pid: i32,
+    pub(super) pid: i32,
     start_ticks: u64,
     pub(super) token: Uuid,
 }
@@ -75,7 +76,10 @@ impl Identity {
             Err(rustix::io::Errno::SRCH) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let process = Process { pid, fd };
+        let process = Process {
+            pid,
+            fd: Arc::new(fd),
+        };
         let (ticks, exited) = match stat(pid) {
             Ok(stat) => stat,
             Err(_) if process.exited()? => return Ok(None),
@@ -99,14 +103,15 @@ impl Identity {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Process {
     pub(super) pid: Pid,
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
 }
 
 impl Process {
     pub(super) fn poll_fd(&self) -> PollFd<'_> {
-        PollFd::new(&self.fd, PollFlags::IN)
+        PollFd::new(self.fd.as_ref(), PollFlags::IN)
     }
 
     pub(super) fn exited(&self) -> io::Result<bool> {
@@ -134,10 +139,36 @@ impl Process {
     }
 
     pub(super) fn signal(&self, signal: Signal) -> io::Result<()> {
-        match process::pidfd_send_signal(&self.fd, signal) {
+        match process::pidfd_send_signal(self.fd.as_ref(), signal) {
             Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub(super) fn signal_group(&self, signal: Signal, direct_parent: bool) {
+        if direct_parent {
+            // The watchdog never reaps its child until the group is empty.
+            let _ = process::kill_process_group(self.pid, signal);
+            return;
+        }
+        // Linux 6.9 PIDFD_SIGNAL_PROCESS_GROUP. Unlike kill(-pgid),
+        // this cannot target a recycled process group.
+        // SAFETY: fd is live, siInfo is null, and all other arguments are scalars.
+        const PIDFD_SIGNAL_PROCESS_GROUP: u32 = 1 << 2;
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.fd.as_raw_fd(),
+                signal.as_raw(),
+                ptr::null::<libc::siginfo_t>(),
+                PIDFD_SIGNAL_PROCESS_GROUP,
+            )
+        };
+        let _ = self.signal(signal);
+    }
+
+    pub(super) fn group_empty(&self) -> io::Result<bool> {
+        group_empty(self.pid.as_raw_nonzero().get())
     }
 
     pub(super) fn qmp(&self, dir: &Path, deadline: BootInstant) -> io::Result<Qmp> {
@@ -258,8 +289,74 @@ impl NativeExec {
 
 pub(super) fn spawn_native(command: &mut Command) -> io::Result<Child> {
     let executable = NativeExec::new(command)?;
-    // SAFETY: this pre-exec callback uses only stack storage and execveat.
+    // SAFETY: this pre-exec callback uses only stack storage and async-signal-safe syscalls.
     // It never returns successfully to std's execvp shell fallback.
-    unsafe { command.pre_exec(move || Err(executable.exec())) };
+    unsafe {
+        command.pre_exec(move || {
+            // The watchdog must retain its exited child until group
+            // cleanup completes. SIG_IGN inherited across exec would
+            // otherwise let the kernel auto-reap it and free its PGID.
+            if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            // Mark inherited descriptors close-on-exec, including the std
+            // exec error pipe and our ELF fd. Both are needed until exec.
+            const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+            if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Err(executable.exec())
+        })
+    };
     command.spawn()
+}
+
+fn group_empty(group: i32) -> io::Result<bool> {
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.parse::<i32>().is_ok())
+        {
+            continue;
+        }
+        let bytes = match fs::read(entry.path().join("stat")) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if matches!(error.kind(), io::ErrorKind::NotFound)
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        let end = bytes
+            .iter()
+            .rposition(|byte| *byte == b')')
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let text =
+            std::str::from_utf8(&bytes[end + 1..]).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut fields = text.split_ascii_whitespace();
+        let state = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+        let pgid: i32 = fields
+            .nth(1)
+            .and_then(|value| value.parse().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if pgid == group && !matches!(state, "Z" | "X") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn verify_group_empty(identity: Option<&Identity>) -> crate::Result<()> {
+    if let Some(identity) = identity {
+        if !matches!(group_empty(identity.pid), Ok(true)) {
+            return Err(crate::DriverError::OutcomeUnknown(
+                crate::ErrorCode::RunContainmentUnverified,
+            ));
+        }
+    }
+    Ok(())
 }

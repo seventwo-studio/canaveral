@@ -26,6 +26,14 @@ impl BootInstant {
         Self(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
     }
 
+    pub(super) fn portable(self) -> crate::ContinuousInstant {
+        crate::ContinuousInstant::from_elapsed(self.0)
+    }
+
+    pub(super) fn remaining(self) -> Duration {
+        self.0.saturating_sub(Self::now().0)
+    }
+
     pub fn checked_add(self, duration: Duration) -> Option<Self> {
         self.0.checked_add(duration).map(Self)
     }
@@ -136,6 +144,7 @@ pub(super) enum Status {
     Running,
     Prelaunch,
     Halted,
+    Suspended,
 }
 
 pub(super) struct Qmp {
@@ -196,6 +205,7 @@ impl Qmp {
         let reply = self.command("query-status", deadline)?;
         match (reply["running"].as_bool(), reply["status"].as_str()) {
             (Some(true), Some("running")) => Ok(Status::Running),
+            (Some(false), Some("suspended")) => Ok(Status::Suspended),
             (Some(false), Some("prelaunch")) => Ok(Status::Prelaunch),
             (
                 Some(false),
