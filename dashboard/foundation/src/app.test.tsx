@@ -1,14 +1,16 @@
 import { webcrypto } from "node:crypto";
-import { CanaveralClient, generateCredential, setupAccountId } from "@canaveral/sdk";
+import { CanaveralClient, composeJoinString, generateCredential, setupAccountId } from "@canaveral/sdk";
 import type { Schemas } from "@canaveral/sdk";
 import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { useContext } from "react";
 import { validatedFetch } from "../../../sdk/typescript/test/contract";
 import type { FakeReply, ValidatedRequest } from "../../../sdk/typescript/test/contract";
-import { account, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinToken, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
+import { account, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "../../../sdk/typescript/test/fixtures";
 import { sockets } from "../../../sdk/typescript/test/socket";
 import { App } from "./app";
+import { CredentialConfirmation, ShowCredential } from "./components/credential";
 
 configure({ getElementError: message => new Error(message?.split("\nHere are")[0]) });
 beforeEach(() => vi.stubGlobal("crypto", webcrypto));
@@ -31,6 +33,7 @@ function baseline(call: ValidatedRequest): FakeReply {
     case "getInstallation": return ok(installation);
     case "getInstallationDiagnostics": return ok(diagnostics);
     case "listNodes": return ok(page([node]));
+    case "getNodeUsage": return ok(nodeUsage);
     case "listOrganisations": return ok(page([listedOrganisation], null));
     case "getOrganisation": return { ...ok(organisation), headers: { ETag: '"1"' } };
     case "listOrganisationMembers": return ok(page([orgMember]));
@@ -753,6 +756,29 @@ it("shows cluster inventory, configured budgets and read-only scheduling flags",
   validated.assertValid();
 });
 
+it("renders one node usage snapshot even when node metadata is older", async () => {
+  history.replaceState(null, "", "/installation/nodes/" + node.id);
+  let unavailable = true;
+  const { user, button, validated } = workspace(call => {
+    if (call.operation === "getNode") return ok(node);
+    if (call.operation === "getNodeUsage" && unavailable) return issue(503, "unavailable");
+    return baseline(call);
+  });
+  const capacity = within(await screen.findByRole("region", { name: "Capacity usage" }));
+  expect(await capacity.findByRole("alert")).toBeTruthy();
+  unavailable = false;
+  await user.click(button("Reload"));
+  const permanent = within(await capacity.findByRole("table", { name: "Permanent" }));
+  const cpu = within(permanent.getByRole("row", { name: /CPU \(millicores\)/ }));
+  expect(cpu.getAllByRole("cell").map(cell => cell.textContent)).toEqual([
+    (1000).toLocaleString(), (300).toLocaleString(), (700).toLocaleString(),
+  ]);
+  expect(capacity.getByText(/Ledger revision/).textContent).toContain("Ledger revision 7.");
+  expect(screen.getAllByText(/Ledger revision/)).toHaveLength(1);
+  expect(capacity.getByRole("heading", { name: "Configured headroom" })).toBeTruthy();
+  validated.assertValid();
+});
+
 it("reloads conflicting node configuration, edits its roles and budgets, and explains a removal refusal", async () => {
   history.replaceState(null, "", "/installation/nodes/" + node.id);
   let current: Schemas["Node"] = node;
@@ -835,12 +861,82 @@ it("lists join token metadata and revokes a token without displaying its secret"
     return baseline(call);
   });
   expect(await screen.findByText(joinToken.name)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /create join token/i })).toBeNull();
   await user.click(screen.getByRole("button", { name: "Revoke join token" }));
   await user.click(dialogButton("Revoke join token"));
   expect(await screen.findByText("Revoked")).toBeTruthy();
   expect(screen.queryByText(/^cnv1\.|^cnv_join_/)).toBeNull();
   validated.assertValid();
+});
+
+it("replays join token creation with the same intent and offers the join string once", async () => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  let attempts = 0;
+  let token = "";
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "getJoinMaterial") return ok(joinMaterial);
+    if (call.operation === "listJoinTokens") return ok(page(attempts ? [joinToken] : [], null));
+    if (call.operation === "createJoinToken") {
+      token = (call.body as Schemas["JoinTokenPut"]).token;
+      return { ...created(joinToken), drop: ++attempts < 3 };
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Create join token" }));
+  await user.type(screen.getByLabelText("Name (optional)"), joinToken.name);
+  await user.click(dialogButton("Create join token"));
+  await user.click(await screen.findByRole("button", { name: "Retry safely" }));
+  const confirmation = within(await screen.findByRole("dialog", { name: "Save your join string" }));
+  const offer = composeJoinString(joinMaterial, token);
+  const shown = confirmation.getByText(/^cnv1\./);
+  expect(shown.textContent === offer).toBe(true);
+  expect(confirmation.getByText(/cannot be shown again/)).toBeTruthy();
+  await user.click(confirmation.getByRole("button", { name: "Copy credential" }));
+  expect(await navigator.clipboard.readText() === offer).toBe(true);
+  await navigator.clipboard.writeText("");
+  await user.click(confirmation.getByRole("button", { name: "I have copied it" }));
+  expect(await screen.findByText(joinToken.name)).toBeTruthy();
+  await user.click(button("Refresh join tokens"));
+  await user.click(button("Create join token"));
+  expect(screen.queryByText(/^cnv1\./)).toBeNull();
+  const requests = validated.calls.filter(call => call.operation === "createJoinToken");
+  expect(requests).toHaveLength(3);
+  expect(validated.calls.filter(call => call.operation === "getJoinMaterial")).toHaveLength(1);
+  expect(new Set(requests.map(call => call.headers.get("Operation-Id"))).size).toBe(1);
+  expect(new Set(requests.map(call => call.url.pathname)).size).toBe(1);
+  expect(requests.every(call => (call.body as Schemas["JoinTokenPut"]).token === token)).toBe(true);
+  validated.assertValid();
+});
+
+it.each([200, 503])("keeps the join token unissued when material cannot be used (%s)", async status => {
+  history.replaceState(null, "", "/installation/join-tokens");
+  const { user, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listJoinTokens") return ok(page([], null));
+    if (call.operation === "getJoinMaterial") return status === 200
+      ? ok({ ...joinMaterial, endpoints: [] }) : issue(status, "unavailable");
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Create join token" }));
+  await user.click(dialogButton("Create join token"));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain(status === 200 ? "Configure advertised enrolment addresses" : "Canaveral could not complete");
+  expect(validated.calls.some(call => call.operation === "createJoinToken")).toBe(false);
+  validated.assertValid();
+});
+
+it("clears the credential object when its confirmation closes", async () => {
+  const credential = { secret: "test credential", label: "join string", context: "Test", nextStep: "Test" };
+  function Show() {
+    const show = useContext(ShowCredential);
+    return <button onClick={event => show({ value: credential, returnTo: event.currentTarget })}>Show test credential</button>;
+  }
+  const user = userEvent.setup();
+  render(<CredentialConfirmation><Show /></CredentialConfirmation>);
+  await user.click(screen.getByRole("button", { name: "Show test credential" }));
+  const display = screen.getByText("test credential", { exact: true });
+  await user.click(screen.getByRole("button", { name: "I have copied it" }));
+  expect(credential.secret).toBe("");
+  expect(display.textContent).toBe("");
+  expect(screen.queryByText("test credential", { exact: true })).toBeNull();
 });
 
 it("previews placement failures per node and shows an empty search result", async () => {
@@ -899,6 +995,6 @@ it.each(["nodes", "nodes/" + node.id, "node-defaults", "join-tokens", "placement
     expect(await screen.findByText("Installation access requires the operator role.")).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Cluster" })).toBeNull();
     expect(screen.queryByText(node.id)).toBeNull();
-    expect(validated.calls.some(call => /Node|JoinToken|Placement/.test(call.operation))).toBe(false);
+    expect(validated.calls.some(call => /Node|JoinToken|JoinMaterial|Placement/.test(call.operation))).toBe(false);
     validated.assertValid();
   });

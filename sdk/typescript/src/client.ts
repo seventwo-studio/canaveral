@@ -125,12 +125,14 @@ export class CanaveralClient {
   editInstallation = this.bind("editInstallation");
   listNodes = this.bind("listNodes");
   getNode = this.bind("getNode");
+  getNodeUsage = this.bind("getNodeUsage");
   editNode = this.bind("editNode");
   removeNode = this.bind("removeNode");
   rotateNodeIdentity = this.bind("rotateNodeIdentity");
   getNodeDefaults = this.bind("getNodeDefaults");
   setNodeDefaults = this.bind("setNodeDefaults");
   listJoinTokens = this.bind("listJoinTokens");
+  getJoinMaterial = this.bind("getJoinMaterial");
   createJoinToken = this.bind("createJoinToken", "joinTokenId");
   revokeJoinToken = this.bind("revokeJoinToken");
   explainPlacement = this.bind("explainPlacement");

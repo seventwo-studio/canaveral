@@ -65,10 +65,14 @@ preview placement. Use the resource version for node, default and token
 mutations. Node changes use the installation watch. Join-token pages have
 no watch cursor.
 
-Generate a join token with `generateCredential("join")` and retain it only
-while producing the onboarding offer. `composeJoinString(material, token)`
-accepts trusted enrolment addresses and public certificates and returns the
-same `cnv1` format as the CLI. The create response and list contain metadata.
+Use `getNodeUsage({ nodeId })` for configured, reserved and free capacity
+from one ledger revision. Headroom is returned as a configured amount.
+
+Read `getJoinMaterial()` before issuing a token. Generate the secret with
+`generateCredential("join")` and pass it to `createJoinToken` and
+`composeJoinString(material, token)`. The SDK and CLI share a golden for the
+`cnv1` offer, which includes the secret. The create response and list contain
+token metadata. Keep the token and offer only as long as needed for onboarding.
 
 ## Grant candidates
 

@@ -42,6 +42,16 @@ export const routes = {
       "limit"
     ]
   },
+  "getNodeUsage": {
+    "method": "GET",
+    "path": "/nodes/{nodeId}/usage",
+    "query": []
+  },
+  "getJoinMaterial": {
+    "method": "GET",
+    "path": "/installation/join-material",
+    "query": []
+  },
   "getNode": {
     "method": "GET",
     "path": "/nodes/{nodeId}",

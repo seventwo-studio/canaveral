@@ -39,6 +39,13 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     const changedIdentity = (await operator.rotateNodeIdentity({ nodeId, version: local.version,
       body: { meshPublicKey: "sdk-fixture-mesh", endpoints: [enrolment] } })).data;
     expect(changedIdentity.cluster.identity.endpoints).toEqual([enrolment]);
+    const usage = (await operator.getNodeUsage({ nodeId })).data;
+    expect(usage.ledgerRevision).toBe(changedIdentity.cluster.ledgerRevision);
+    for (const bucket of ["permanent", "ephemeral"] as const) {
+      expect(usage[bucket].configured).toEqual(changedIdentity.cluster.budgets[bucket]);
+      expect(usage[bucket].free).toEqual(usage[bucket].configured);
+      expect(Object.values(usage[bucket].reserved).every(amount => amount === 0)).toBe(true);
+    }
     await expect(operator.removeNode({ nodeId, version: changedIdentity.version }))
       .rejects.toMatchObject({ status: 409, code: "last_control_node" });
 
@@ -61,13 +68,15 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
 
     // The Rust CLI exercises the same offer encoder used in the durable enrolment test.
     // Keep the offer in memory and assert only equality, never credential values.
-    const offer = await cli(bearer.token, ["join-token", "create", "--endpoint", enrolment]) as {
+    const material = (await operator.getJoinMaterial()).data;
+    expect(material.installationId).toBe(install.id);
+    expect(material.endpoints).toEqual([enrolment]);
+    expect(material.authorities.length > 0).toBe(true);
+    const offer = await cli(bearer.token, ["join-token", "create"]) as {
       joinString: string; joinToken: Schemas["JoinToken"];
     };
     const offerSecret = JSON.parse(Buffer.from(offer.joinString.slice("cnv1.".length), "base64url").toString("utf8")).token;
-    const authority = (await operator.getNode({ nodeId })).data.cluster.controlCa;
-    if (!authority) throw new Error("The control node did not publish its enrolment CA");
-    expect(composeJoinString({ installationId: install.id, endpoints: [enrolment], authorities: [authority] }, offerSecret)
+    expect(composeJoinString(material, offerSecret)
       === offer.joinString, "SDK offer must match the CLI bytes").toBe(true);
 
     const expiresAt = Math.floor(Date.now() / 1000) + 3600;
@@ -100,6 +109,7 @@ test("TypeScript SDK HTTP methods against the real daemon", async () => {
     for (const read of [
       () => user.listNodes(), () => user.getNode({ nodeId }), () => user.getNodeDefaults(),
       () => user.listJoinTokens(), () => user.explainPlacement(placement),
+      () => user.getNodeUsage({ nodeId }), () => user.getJoinMaterial(),
     ]) {
       try {
         await read();

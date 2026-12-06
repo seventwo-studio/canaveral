@@ -88,7 +88,13 @@ Operators can replace a pending first-owner invitation from the installation
 list or organisation details. Both views use live installation updates to
 remove the action when the owner accepts.
 
-Installation links to node inventory and configuration, defaults, join-token
-metadata and revocation, and placement preview. Node state follows the
-installation watch. The join-token list has a refresh action because its API
-does not provide a watch cursor.
+Installation links to node inventory, configuration and capacity usage, node
+defaults, join-token management, and placement previews. Node state and capacity
+refresh after installation watch updates. The capacity view uses one ledger
+revision for the configured, reserved and free amounts. The join-token list has
+a refresh action because its API does not provide a watch cursor.
+
+Join creation reads the advertised enrolment endpoints and public control
+authorities before issuing a token. The browser generates the secret, displays
+the join string in a one-time copy dialog, and clears its copy when the dialog
+closes. The token list shows metadata.

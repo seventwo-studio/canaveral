@@ -11,6 +11,14 @@ export const diagnostics = {
 } satisfies Schemas["InstallationDiagnostics"];
 export const amounts = { cpuMillicores: 0, memoryBytes: 0, diskBytes: 0, gpuMemoryBytes: 0 };
 export const budgets = { permanent: amounts, ephemeral: amounts, headroom: amounts };
+const unusedBucket = { configured: amounts, reserved: amounts, free: amounts };
+export const nodeUsage = { ledgerRevision: 7, permanent: {
+  configured: { ...amounts, cpuMillicores: 1000 }, reserved: { ...amounts, cpuMillicores: 300 },
+  free: { ...amounts, cpuMillicores: 700 },
+}, ephemeral: unusedBucket, headroom: amounts } satisfies Schemas["NodeUsage"];
+export const joinMaterial = { installationId: installation.id, endpoints: ["127.0.0.1:3800"], authorities: [
+  { certificate: "AQID", fingerprint: "a".repeat(64) },
+] } satisfies Schemas["JoinMaterial"];
 export const defaults = { version: 1, roles: { control: true, host: [] }, budgets } satisfies Schemas["NodeDefaults"];
 export const joinToken = { ...meta(11), name: "Test seat", roles: null, usedBy: null, state: "available", expiresAt: now + 900 } satisfies Schemas["JoinToken"];
 export const node = { ...meta(2), name: "Local node", inventory: {

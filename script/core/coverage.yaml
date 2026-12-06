@@ -1922,3 +1922,76 @@ coverage:
         tests: ["dashboard-unit::handles empty nodes results and access failures on refresh"]
       - job: core/foundation-browser
         tests: *cluster-ui-variants
+  - capabilities: [sdk-method:getNodeUsage]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getNodeUsage"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getNodeUsage"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [sdk-method:getJoinMaterial]
+    checks:
+      - job: core/foundation-web
+        tests: ["sdk-unit::contract methods getJoinMaterial"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::contract methods getJoinMaterial"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:sdk.cluster.join-material-golden]
+    checks:
+      - job: core/foundation
+        tests: ["canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden"]
+      - job: core/foundation-web
+        tests: ["sdk-unit::encodes the CLI cnv1 enrolment offer byte for byte"]
+      - job: core/foundation-web-portable
+        tests: ["sdk-unit::encodes the CLI cnv1 enrolment offer byte for byte"]
+      - job: core/foundation-browser
+        tests: ["browser-sdk::TypeScript SDK HTTP methods against the real daemon"]
+  - capabilities: [feature:dashboard.cluster.capacity-snapshot]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::renders one node usage snapshot even when node metadata is older"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::renders one node usage snapshot even when node metadata is older"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.join-token-creation]
+    checks:
+      - job: core/foundation-web
+        tests:
+          - "dashboard-unit::replays join token creation with the same intent and offers the join string once"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (200)"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (503)"
+      - job: core/foundation-web-portable
+        tests:
+          - "dashboard-unit::replays join token creation with the same intent and offers the join string once"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (200)"
+          - "dashboard-unit::keeps the join token unissued when material cannot be used (503)"
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.join-string-cleanup]
+    checks:
+      - job: core/foundation-web
+        tests: ["dashboard-unit::clears the credential object when its confirmation closes"]
+      - job: core/foundation-web-portable
+        tests: ["dashboard-unit::clears the credential object when its confirmation closes"]
+      - job: core/foundation-browser
+        tests: *cluster-ui-variants
+  - capabilities: [feature:dashboard.cluster.operator-read-isolation]
+    checks:
+      - job: core/foundation-web
+        tests:
+          - "dashboard-unit::keeps cluster data and requests out of tenant view nodes/00000000-0000-4000-8000-000000000002"
+          - "dashboard-unit::keeps cluster data and requests out of tenant view join-tokens"
+      - job: core/foundation-web-portable
+        tests:
+          - "dashboard-unit::keeps cluster data and requests out of tenant view nodes/00000000-0000-4000-8000-000000000002"
+          - "dashboard-unit::keeps cluster data and requests out of tenant view join-tokens"
+      - job: core/foundation-browser
+        tests:
+          - "browser-sdk::TypeScript SDK HTTP methods against the real daemon"
+          - "browser-desktop-light::cluster operator views, revision recovery and tenant isolation"
+          - "browser-desktop-dark::cluster operator views, revision recovery and tenant isolation"
+          - "browser-mobile-light::cluster operator views, revision recovery and tenant isolation"
+          - "browser-mobile-dark::cluster operator views, revision recovery and tenant isolation"

@@ -75,6 +75,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/nodes/{nodeId}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["parameters"]["nodeId"];
+            };
+            cookie?: never;
+        };
+        /** Read aggregate node budget usage */
+        get: operations["getNodeUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/installation/join-material": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read public join string material */
+        get: operations["getJoinMaterial"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/nodes/{nodeId}": {
         parameters: {
             query?: never;
@@ -593,6 +629,23 @@ export interface components {
         NodeRoles: {
             control: boolean;
             host: components["schemas"]["HostRoleV1"][];
+        };
+        NodeUsage: {
+            ledgerRevision: components["schemas"]["Version"];
+            permanent: components["schemas"]["BucketUsage"];
+            ephemeral: components["schemas"]["BucketUsage"];
+            headroom: components["schemas"]["ResourceAmounts"];
+        };
+        BucketUsage: {
+            configured: components["schemas"]["ResourceAmounts"];
+            reserved: components["schemas"]["ResourceAmounts"];
+            /** @description Configured budget less charged reservations, clamped to zero in each dimension. */
+            free: components["schemas"]["ResourceAmounts"];
+        };
+        JoinMaterial: {
+            installationId: components["schemas"]["Id"];
+            endpoints: string[];
+            authorities: components["schemas"]["PublicControlCa"][];
         };
         NodeBudgets: {
             permanent: components["schemas"]["ResourceAmounts"];
@@ -1553,6 +1606,60 @@ export interface operations {
             405: components["responses"]["Problem405"];
             408: components["responses"]["Problem408"];
             410: components["responses"]["Problem410"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getNodeUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: components["parameters"]["nodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NodeUsage"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
+            500: components["responses"]["Problem500"];
+            503: components["responses"]["Problem503"];
+        };
+    };
+    getJoinMaterial: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JoinMaterial"];
+                };
+            };
+            400: components["responses"]["Problem400"];
+            404: components["responses"]["Problem404"];
+            405: components["responses"]["Problem405"];
+            408: components["responses"]["Problem408"];
             500: components["responses"]["Problem500"];
             503: components["responses"]["Problem503"];
         };

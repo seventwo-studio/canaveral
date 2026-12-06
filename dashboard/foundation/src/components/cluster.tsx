@@ -1,4 +1,4 @@
-import { ApiError, collectPages } from "@canaveral/sdk";
+import { ApiError, collectPages, composeJoinString, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -97,14 +97,15 @@ function BudgetSummary({ budgets, compact = false }: { budgets: Budgets; compact
   </div>;
 }
 
-function NodeSummary({ node }: { node: Schemas["Node"] }) {
+function NodeSummary({ node, showLedger }: { node: Schemas["Node"]; showLedger: boolean }) {
+  const ledger: [string, number][] = showLedger ? [["Ledger revision", node.cluster.ledgerRevision]] : [];
   return <Details entries={[
     ["State", <Badge>{stateLabel(node.cluster.state)}</Badge>],
     ["Roles", <RoleSummary value={node.cluster.roles} />],
     ["Architecture", node.inventory.architecture],
     ["Incarnation", node.cluster.incarnation],
     ["Last inventory", <DateTime seconds={node.inventory.reportedAt} />],
-    ["Ledger revision", node.cluster.ledgerRevision],
+    ...ledger,
     ["Fenced", node.cluster.placement.fenced ? "Yes" : "No"],
     ["Draining", node.cluster.placement.draining ? "Yes" : "No"],
     ["Over committed", node.cluster.overCommitted ? "Yes" : "No"],
@@ -131,7 +132,7 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
     {view.data?.length === 0 && <Empty>No nodes have reported inventory yet.</Empty>}
     {view.data?.map(node => <section key={node.id} className="grid gap-3 rounded-sm border p-4">
       {!nodeId && <h3 className="font-semibold"><a className="underline underline-offset-4" href={`/installation/nodes/${node.id}`}>{node.name}</a></h3>}
-      <NodeSummary node={node} />
+      <NodeSummary node={node} showLedger={!nodeId} />
       {nodeId && <>
         <Section title="Inventory">
           <Details entries={[["Node ID", <code>{node.id}</code>], ["Platform", node.inventory.osName ?? node.inventory.platform],
@@ -161,13 +162,14 @@ function Nodes({ client, nodeId, checkAccount, signedOut }: ReadProps & { nodeId
               return { submit: () => client.removeNode(request) };
             }} />
         </div>}
+        <NodeCapacity client={client} checkAccount={checkAccount} signedOut={signedOut} node={node} />
       </>}
-      <Section title="Configured budgets"><BudgetSummary budgets={node.cluster.budgets} compact={!nodeId} /></Section>
+      {!nodeId && <Section title="Configured budgets"><BudgetSummary budgets={node.cluster.budgets} compact /></Section>}
     </section>)}
   </>;
 }
 
-function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAccount, signedOut }: ReadProps) {
+function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAccount, signedOut }: ReadProps, refreshKey?: string) {
   const latest = useRef(read);
   latest.current = read;
   const [revision, setRevision] = useState(0);
@@ -187,8 +189,43 @@ function useClusterRead<T>(read: (signal: AbortSignal) => Promise<T>, { checkAcc
       if (!abort.signal.aborted) setRefreshing(false);
     });
     return () => abort.abort();
-  }, [revision, checkAccount, signedOut]);
+  }, [revision, checkAccount, signedOut, refreshKey]);
   return { result, refreshing, reload: () => setRevision(previous => previous + 1) };
+}
+
+function NodeCapacity({ node, ...props }: ReadProps & { node: Schemas["Node"] }) {
+  const { result, refreshing, reload } = useClusterRead(async signal =>
+    (await props.client.getNodeUsage({ nodeId: node.id, signal })).data,
+  props, `${node.version}/${node.cluster.ledgerRevision}`);
+  const columns = { configured: "Configured", reserved: "Reserved", free: "Free" } as const;
+  const usage = result && "data" in result ? result.data : undefined;
+  return <Section title="Capacity usage">
+    {refreshing && <Loading />}
+    {result && "error" in result && <ViewError error={result.error} reload={reload} />}
+    {usage && <>
+      <p className="text-muted-foreground">Ledger revision <span className="tabular-nums">{usage.ledgerRevision}</span>. Reserved capacity shows the charges for placements.</p>
+      {(["permanent", "ephemeral"] as const).map(bucket => (
+        <table key={bucket} className="w-full table-fixed rounded-sm text-left">
+          <caption className="pb-2 text-left font-medium">{bucketLabels[bucket]}</caption>
+          <thead className="text-xs text-muted-foreground">
+            <tr className="border-b">
+              <th scope="col" className="w-[36%] py-2 pr-1 font-medium">Resource</th>
+              {Object.values(columns).map(label => <th scope="col" key={label} className="py-2 pr-1 font-medium">{label}</th>)}
+            </tr>
+          </thead>
+          <tbody>{dimensions.map(key => <tr key={key} className="border-b">
+            <th scope="row" className="py-2 pr-1 font-normal">{dimensionLabels[key]}</th>
+            {(Object.keys(columns) as (keyof typeof columns)[]).map(column =>
+              <td key={column} className="break-all py-2 pr-1 tabular-nums">{usage[bucket][column][key].toLocaleString()}</td>)}
+          </tr>)}</tbody>
+        </table>
+      ))}
+      <div className="rounded-sm border p-3">
+        <h3 className="mb-2 font-medium">Configured headroom</h3>
+        <Details entries={dimensions.map(key => [dimensionLabels[key], usage.headroom[key].toLocaleString()])} />
+      </div>
+    </>}
+  </Section>;
 }
 
 function NodeDefaults(props: ReadProps) {
@@ -217,7 +254,35 @@ function JoinTokens(props: ReadProps) {
     (await collectPages(cursor => client.listJoinTokens({ cursor, signal }))).items, props);
   if (!result) return <Loading />;
   if ("error" in result) return <ViewError error={result.error} reload={reload} />;
-  return <Section title="Join tokens" action={<Button variant="outline" onClick={reload}>Refresh join tokens</Button>}>
+  return <Section title="Join tokens" action={<div className="flex flex-wrap gap-2">
+    <Button variant="outline" onClick={reload}>Refresh join tokens</Button>
+    <Mutation title="Create join token" description="Give the node a time-limited credential for enrolment."
+      changed={reload} prepare={async form => {
+        const name = value(form, "name");
+        const minutes = Number(value(form, "lifetime"));
+        if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) {
+          throw new InputError("Enter a lifetime from 1 to 1440 minutes.");
+        }
+        const { data: material } = await client.getJoinMaterial();
+        if (!material.endpoints.length || !material.authorities.length) {
+          throw new InputError("Configure advertised enrolment addresses and public control authorities before creating a join token.");
+        }
+        const token = generateCredential("join");
+        const secret = composeJoinString(material, token);
+        const request = { ...intent(), body: { token, name: name || null, ttlSeconds: minutes * 60 } };
+        return {
+          submit: () => client.createJoinToken(request),
+          credential: {
+            secret, label: "join string",
+            context: <>Join string for {name || "the new node"}.</>,
+            nextStep: <>Save it in an owner-only file on the new node and run <code>canaverald join --offer-file PATH --state-dir PATH</code>.</>,
+          },
+        };
+      }}>
+      <Field label="Name (optional)" name="name" maxLength={128} />
+      <Field label="Lifetime (minutes)" name="lifetime" type="number" defaultValue={15} min={1} max={1440} step={1} required />
+    </Mutation>
+  </div>}>
     {refreshing && <Loading />}
     {result.data.length === 0 ? <Empty>No join tokens have been issued.</Empty> :
       <ul className="divide-y border-y">{result.data.map(token => <li key={token.id} className="grid gap-3 py-3">

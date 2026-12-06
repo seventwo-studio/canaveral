@@ -1,9 +1,10 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { CanaveralClient, collectPages, composeJoinString, generateCredential, paginate, setupAccountId } from "../src/index.js";
-import type { Operation } from "../src/index.js";
+import type { JoinMaterial, Operation } from "../src/index.js";
 import { operationIds, validatedFetch } from "./contract.js";
 import type { FakeReply } from "./contract.js";
-import { account, amounts, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinToken, key, listedOrganisation, me, node, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
+import { account, amounts, audit, candidate, defaults, diagnostics, grant, id, installation, issue, joinMaterial, joinToken, key, listedOrganisation, me, node, nodeUsage, now, organisation, orgMember, page, project, scope, session } from "./fixtures.js";
 
 const baseUrl = "http://127.0.0.1/api/v1";
 const org = { organisationId: organisation.id };
@@ -24,6 +25,7 @@ const cases = {
   editInstallation: [c => c.editInstallation({ ...version, ...name }), ok(installation)],
   listNodes: [c => c.listNodes({ limit: 5, cursor: "previous" }), ok(page([node]))],
   getNode: [c => c.getNode({ nodeId: node.id }), ok(node)],
+  getNodeUsage: [c => c.getNodeUsage({ nodeId: node.id }), ok(nodeUsage)],
   editNode: [c => c.editNode({ nodeId: node.id, ...version, ...name }), ok(node)],
   removeNode: [c => c.removeNode({ nodeId: node.id, ...version, force: false }), empty],
   rotateNodeIdentity: [c => c.rotateNodeIdentity({ nodeId: node.id, ...version,
@@ -32,6 +34,7 @@ const cases = {
   setNodeDefaults: [c => c.setNodeDefaults({ ...version,
     body: { roles: defaults.roles, budgets: defaults.budgets } }), ok(defaults)],
   listJoinTokens: [c => c.listJoinTokens(), ok(page([joinToken], null))],
+  getJoinMaterial: [c => c.getJoinMaterial(), ok(joinMaterial)],
   createJoinToken: [c => c.createJoinToken({ body: { token: generateCredential("join"), ttlSeconds: 900 } }), created(joinToken)],
   revokeJoinToken: [c => c.revokeJoinToken({ joinTokenId: joinToken.id, ...version }), empty],
   explainPlacement: [c => c.explainPlacement({ ...amounts, role: "vm", bucket: "permanent", architecture: "aarch64",
@@ -100,15 +103,11 @@ describe("contract methods", () => {
 });
 
 it("encodes the CLI cnv1 enrolment offer byte for byte", () => {
-  // Match Offer::encode's field order, socket spelling, UTF-8 and unpadded base64url.
-  const token = "cnv_join_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
-  const material = {
-    installationId: id(1), endpoints: ["127.0.0.1:3800", "[::1]:3800"],
-    authorities: [{ certificate: "AQID", fingerprint: "a".repeat(64) }],
+  const { offer, encoded } = JSON.parse(readFileSync(new URL("../../../api/fixtures/join-string-v1.json", import.meta.url), "utf8")) as {
+    offer: JoinMaterial & { token: string }; encoded: string;
   };
-  expect(composeJoinString(material, token)).toBe(
-    "cnv1.eyJpbnN0YWxsYXRpb25JZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImVuZHBvaW50cyI6WyIxMjcuMC4wLjE6MzgwMCIsIls6OjFdOjM4MDAiXSwiYXV0aG9yaXRpZXMiOlt7ImZpbmdlcnByaW50IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImNlcnRpZmljYXRlIjoiQVFJRCJ9XSwidG9rZW4iOiJjbnZfam9pbl9BQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWEdCa2FHeHdkSGg4In0",
-  );
+  const { token, ...material } = offer;
+  expect(composeJoinString(material, token) === encoded).toBe(true);
   expect(() => composeJoinString({ ...material, endpoints: [] }, token)).toThrow(TypeError);
   expect(() => composeJoinString({ ...material, authorities: [] }, token)).toThrow(TypeError);
 });

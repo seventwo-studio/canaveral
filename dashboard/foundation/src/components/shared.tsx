@@ -138,38 +138,43 @@ type Attempt = PreparedAction | (() => Promise<void>);
 
 export function Mutation({ title, subject, trigger, submitLabel = title, description, children, prepare, changed, reload = changed, handleError, danger, primary, rowAction, pinOnOpen }: {
   title: string; subject?: string; trigger?: string; submitLabel?: string; description: string; children?: ReactNode;
-  prepare(form: FormData): Attempt;
+  prepare(form: FormData): Attempt | Promise<Attempt>;
   pinOnOpen?: boolean;
   handleError?(error: unknown): boolean;
   changed: () => void; reload?: () => void; danger?: boolean; primary?: boolean; rowAction?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>();
+  const [error, setError] = useState<{ message: string; stale: boolean }>();
   const showCredential = useContext(ShowCredential);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const reloadRef = useRef<HTMLButtonElement>(null);
   const handedOff = useRef(false);
-  const [retry, setRetry] = useState<PreparedAction>();
+  const retryAction = useRef<PreparedAction | undefined>(undefined);
   const pending = useRef(false);
   const openedPrepare = useRef<typeof prepare | undefined>(undefined);
 
   function close() {
     setOpen(false);
     setError(undefined);
-    setRetry(undefined);
+    if (retryAction.current?.credential) retryAction.current.credential.secret = "";
+    retryAction.current = undefined;
   }
 
-  async function run(action: PreparedAction) {
+  async function run(prepareAction: () => Attempt | Promise<Attempt>) {
     if (pending.current) return;
     pending.current = true;
+    retryAction.current = undefined;
     setBusy(true);
     setError(undefined);
+    let action: PreparedAction | undefined;
     try {
+      const attempt = await prepareAction();
+      action = typeof attempt === "function" ? { submit: attempt } : attempt;
       await action.submit();
       if (action.credential) {
         handedOff.current = true;
-        showCredential({ ...action.credential, returnTo: triggerRef.current });
+        showCredential({ value: action.credential, returnTo: triggerRef.current });
       }
       close();
       changed();
@@ -178,9 +183,12 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
         close();
         return;
       }
-      setError(failure);
-      setRetry(failure instanceof UncertainMutationError && failure.canRetry
-        ? { ...action, submit: () => failure.retry() } : undefined);
+      if (action && failure instanceof UncertainMutationError && failure.canRetry) {
+        retryAction.current = { ...action, submit: () => failure.retry() };
+      } else if (action?.credential) {
+        action.credential.secret = "";
+      }
+      setError({ message: problem(failure), stale: failure instanceof ApiError && failure.status === 412 });
     } finally {
       pending.current = false;
       setBusy(false);
@@ -189,15 +197,12 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    try {
-      const attempt = (openedPrepare.current ?? prepare)(new FormData(event.currentTarget));
-      void run(typeof attempt === "function" ? { submit: attempt } : attempt);
-    } catch (failure) {
-      setError(failure);
-    }
+    const form = new FormData(event.currentTarget);
+    void run(() => (openedPrepare.current ?? prepare)(form));
   }
 
-  const stale = error instanceof ApiError && error.status === 412;
+  const stale = error?.stale;
+  const retrying = !!retryAction.current;
   useEffect(() => {
     if (stale) reloadRef.current?.focus();
   }, [stale]);
@@ -209,7 +214,7 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
     }
     else if (!pending.current) {
       close();
-      if (retry) changed();
+      if (retrying) changed();
     }
   }}>
     <DialogTrigger asChild>
@@ -221,13 +226,16 @@ export function Mutation({ title, subject, trigger, submitLabel = title, descrip
       onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
       <DialogHeader className={!children ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={submit} className="grid gap-4">
-        {children && !stale && <fieldset disabled={busy || !!retry} className="grid min-w-0 gap-4">{children}</fieldset>}
+        {children && !stale && <fieldset disabled={busy || retrying} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">
-          {retry ? "The response was lost. Retry sends the same request and operation ID." : problem(error)}
+          {retrying ? "The response was lost. Retry sends the same request and operation ID." : error.message}
         </div>}
         <DialogFooter>
           <DialogClose asChild><Button disabled={busy} type="button" variant="outline">Cancel</Button></DialogClose>
-          {retry ? <Button type="button" disabled={busy} onClick={() => void run(retry)}>{busy ? "Retrying…" : "Retry safely"}</Button> :
+          {retrying ? <Button type="button" disabled={busy} onClick={() => {
+            const retry = retryAction.current;
+            if (retry) void run(() => retry);
+          }}>Retry safely</Button> :
             stale ? <Button key="reload" ref={reloadRef} type="button" onClick={() => { close(); reload(); }}>Reload</Button> :
             <Button type="submit" disabled={busy} variant={danger ? "destructive" : "default"}>{busy ? "Saving…" : submitLabel}</Button>}
         </DialogFooter>

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { CanaveralClient, generateCredential } from "@canaveral/sdk";
+import { ApiError, CanaveralClient, composeJoinString, generateCredential } from "@canaveral/sdk";
+import type { Schemas } from "@canaveral/sdk";
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
 import { withDaemon } from "./daemon";
@@ -29,7 +30,8 @@ async function cancel(page: Page, opener: string) {
 }
 
 test("cluster operator views, revision recovery and tenant isolation", async ({ browser }, testInfo) => {
-  await withDaemon(async ({ origin, setup }) => {
+  await withDaemon(async ({ origin, setup, enrolment }) => {
+    if (!enrolment) throw new Error("Missing test enrolment listener");
     const password = "Acceptance-" + randomUUID();
     const baseUrl = origin + "/api/v1";
     const anonymous = new CanaveralClient({ baseUrl });
@@ -38,6 +40,18 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
     if (session.delivery !== "bearer") throw new Error("Expected bearer session");
     const client = new CanaveralClient({ baseUrl, credentials: { kind: "bearer", token: session.token } });
     const nodeId = (await client.getInstallationDiagnostics()).data.nodeId;
+    await expect.poll(async () => {
+      const { data: node } = await client.getNode({ nodeId });
+      try {
+        await client.rotateNodeIdentity({ nodeId, version: node.version, body: {
+          meshPublicKey: "cluster-acceptance-mesh", endpoints: [enrolment],
+        } });
+        return true;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 412) return false;
+        throw error;
+      }
+    }).toBe(true);
     const paths = ["nodes", "nodes/" + nodeId, "node-defaults", "join-tokens", "placement"];
     const contextOptions = { viewport: testInfo.project.use.viewport ?? undefined, colorScheme: testInfo.project.use.colorScheme };
     const operator = await browser.newContext(contextOptions);
@@ -52,6 +66,16 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       const tenantAudit = observe(tenant);
       const page = await operator.newPage();
       await operatorAudit.watchStorage(page);
+      await page.addInitScript(() => {
+        // Verify the exact clipboard payload without writing to the host clipboard.
+        Object.defineProperty(navigator, "clipboard", { value: {
+          async writeText(text: string) {
+            if (text !== document.querySelector('[role="dialog"] code[tabindex="0"]')?.textContent || !text.startsWith("cnv1.")) {
+              throw new Error("Incorrect clipboard payload");
+            }
+          },
+        } });
+      });
       const capture = (name: string) => review(page, testInfo.project.name, "cluster-" + name);
       async function go(path: string) { await page.goto(origin + install + path); }
 
@@ -67,6 +91,14 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       await nodeLink.click();
       await expect(page.getByRole("heading", { name: initialName })).toBeVisible();
       await expect(page.getByText("Live updates", { exact: true })).toBeVisible();
+      const capacity = page.getByRole("region", { name: "Capacity usage" });
+      const permanentCpu = capacity.getByRole("table", { name: "Permanent" }).getByRole("row", { name: /CPU \(millicores\)/ });
+      const initialUsage = (await client.getNodeUsage({ nodeId })).data;
+      await expect(capacity.getByText(/Ledger revision/)).toContainText(`Ledger revision ${initialUsage.ledgerRevision}.`);
+      await expect(permanentCpu.getByRole("cell")).toHaveText([
+        initialUsage.permanent.configured.cpuMillicores, initialUsage.permanent.reserved.cpuMillicores,
+        initialUsage.permanent.free.cpuMillicores,
+      ].map(value => value.toLocaleString("en-US")));
       await capture("node-detail");
 
       await button(page, "Edit node configuration").click();
@@ -89,6 +121,9 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       await expect(dialog(page)).toHaveCount(0);
       await expect(button(page, "Edit node configuration")).toBeFocused();
       await expect.poll(async () => (await client.getNode({ nodeId })).data.cluster.budgets.permanent.cpuMillicores).toBe(100);
+      await expect(permanentCpu.getByRole("cell")).toHaveText(["100", "0", "100"]);
+      const updatedUsage = (await client.getNodeUsage({ nodeId })).data;
+      await expect(capacity.getByText(/Ledger revision/)).toContainText(`Ledger revision ${updatedUsage.ledgerRevision}.`);
       await button(page, "Remove node").click();
       await expect(dialog(page)).toHaveAccessibleDescription(/stop being eligible for placement/);
       await capture("node-remove");
@@ -109,11 +144,33 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       await go("join-tokens");
       await expect(page.getByText("No join tokens have been issued.")).toBeVisible();
       await capture("join-tokens-empty");
-      const joinSecret = generateCredential("join");
-      await client.createJoinToken({ body: { token: joinSecret, name: "Integration seat" } });
+      await button(page, "Create join token").click();
+      await expect(dialog(page)).toHaveAccessibleName("Create join token");
+      await capture("join-token-create");
+      await page.getByLabel("Name (optional)").fill("Integration seat");
+      const issued = page.waitForRequest(request => request.method() === "PUT" &&
+        new URL(request.url()).pathname.startsWith("/api/v1/join-tokens/"));
+      await submit(page, "Create join token");
+      await expect(dialog(page)).toHaveAccessibleName("Save your join string");
+      const secret = ((await issued).postDataJSON() as Schemas["JoinTokenPut"]).token;
+      const material = (await client.getJoinMaterial()).data;
+      const offer = composeJoinString(material, secret);
+      const shown = dialog(page).locator('code[tabindex="0"]');
+      expect((await shown.textContent()) === offer, "The offered bytes match the issued token and advertised material").toBe(true);
+      await capture("join-token-offer");
+      await submit(page, "Copy credential");
+      await expect(dialog(page).getByRole("status")).toHaveText("Copied.");
+      await submit(page, "I have copied it");
+      await expect(dialog(page)).toHaveCount(0);
+      await expect(button(page, "Create join token")).toBeFocused();
+      await expect(page.getByRole("heading", { name: "Integration seat" })).toBeVisible();
       await button(page, "Refresh join tokens").click();
       await expect(page.getByRole("heading", { name: "Integration seat" })).toBeVisible();
-      expect(await page.locator("body").evaluate((body, secret) => !body.textContent?.includes(secret), joinSecret)).toBe(true);
+      await button(page, "Create join token").click();
+      expect(await page.locator("body").evaluate((body, secrets) =>
+        secrets.every(secret => !body.textContent?.includes(secret)), [secret, offer])).toBe(true);
+      expect(await page.evaluate(async () => (await indexedDB.databases()).length === 0 && (await caches.keys()).length === 0)).toBe(true);
+      await cancel(page, "Create join token");
       await capture("join-tokens");
       await button(page, "Revoke join token").click();
       await capture("join-token-revoke");
@@ -134,7 +191,8 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       const clusterReads = [
         ["nodes", "/nodes"], ["nodes/" + nodeId, "/nodes/" + nodeId],
         ["join-tokens", "/join-tokens"], ["node-defaults", "/installation/node-defaults"],
-      ];
+        ["nodes/" + nodeId, "/nodes/" + nodeId + "/usage"],
+      ] as const;
       for (const [view, endpoint] of clusterReads) {
         const path = "/api/v1" + endpoint;
         expectedStatus.set(path, 503);
@@ -146,13 +204,14 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
           await route.fulfill({ status: 503, contentType: "application/problem+json",
             json: { status: 503, code: "unavailable", title: "Test unavailable", type: "urn:canaveral:problem:unavailable" } });
         });
+        const scope = endpoint.endsWith("/usage") ? capacity : page;
         try {
-          await go(view!);
-          await expect(page.getByRole("status").filter({ hasText: "Loading…" })).toBeVisible();
+          await go(view);
+          await expect(scope.getByRole("status").filter({ hasText: "Loading…" })).toBeVisible();
         } finally {
           release();
         }
-        await expect(page.getByRole("alert")).toContainText("Canaveral could not complete the request.");
+        await expect(scope.getByRole("alert")).toContainText("Canaveral could not complete the request.");
         await page.unroute(match);
       }
       await page.route("**/api/v1/nodes?**", route =>
@@ -188,7 +247,7 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
       const surfaced: string[] = [];
       memberPage.on("request", request => {
         const path = new URL(request.url()).pathname;
-        if (/^\/api\/v1\/(nodes|placement|join-tokens|installation\/node-defaults)(\/|$)/.test(path)) surfaced.push(path);
+        if (/^\/api\/v1\/(nodes|placement|join-tokens|installation\/(node-defaults|join-material))(\/|$)/.test(path)) surfaced.push(path);
       });
       await memberPage.goto(origin);
       await signIn(memberPage, member.id, password);
@@ -200,6 +259,8 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
         await expect(memberPage.getByText(nodeId, { exact: true })).toHaveCount(0);
         await expect(memberPage.getByText("Name changed elsewhere", { exact: true })).toHaveCount(0);
         await expect(memberPage.getByText("Private tenant", { exact: true })).toHaveCount(0);
+        await expect(memberPage.getByRole("region", { name: "Capacity usage" })).toHaveCount(0);
+        await expect(memberPage.getByRole("button", { name: "Create join token" })).toHaveCount(0);
       }
       expect(surfaced).toEqual([]);
       await operatorAudit.check();
@@ -207,5 +268,5 @@ test("cluster operator views, revision recovery and tenant isolation", async ({ 
     } finally {
       await Promise.all([operator.close(), tenant.close()]);
     }
-  });
+  }, "directory", { enrolment: true });
 });
