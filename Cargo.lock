@@ -422,6 +422,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "canaveral-mesh"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "canaveral-mobile-native"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,575 @@
+use super::*;
+use std::net::Ipv4Addr;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nat {
+    Public,
+    FullCone,
+    Restricted,
+    Symmetric,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Frame {
+    Probe(u64),
+    Reply(u64),
+    ToRelay { token: u64, reply: bool },
+    FromRelay { token: u64, reply: bool },
+}
+
+#[derive(Clone, Copy)]
+struct Event {
+    from: SocketAddr,
+    to: SocketAddr,
+    frame: Frame,
+    arrival: Tick,
+}
+
+struct Binding {
+    node: usize,
+    allowed: BTreeSet<SocketAddr>,
+}
+
+struct Wire {
+    random: Seed,
+    nat: [Nat; 3],
+    mappings: BTreeMap<(usize, Option<SocketAddr>), SocketAddr>,
+    bindings: BTreeMap<SocketAddr, Binding>,
+    cuts: BTreeSet<(usize, usize)>,
+    pending: Vec<Event>,
+    now: Tick,
+    sent: usize,
+    dropped: usize,
+    duplicated: usize,
+    reordered: bool,
+}
+
+impl Wire {
+    fn new(random: Seed, left: Nat, right: Nat) -> Self {
+        Self {
+            random,
+            nat: [left, right, Nat::Public],
+            mappings: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            cuts: BTreeSet::new(),
+            pending: vec![],
+            now: Tick::ZERO,
+            sent: 0,
+            dropped: 0,
+            duplicated: 0,
+            reordered: false,
+        }
+    }
+
+    fn outward(&mut self, node: usize, to: SocketAddr) -> SocketAddr {
+        let key = (node, (self.nat[node] == Nat::Symmetric).then_some(to));
+        let next_port = 8000 + self.mappings.len() as u16;
+        let endpoint = *self
+            .mappings
+            .entry(key)
+            .or_insert_with(|| (Ipv4Addr::new(198, 51, 100, node as u8 + 1), next_port).into());
+        self.bindings
+            .entry(endpoint)
+            .or_insert_with(|| Binding {
+                node,
+                allowed: BTreeSet::new(),
+            })
+            .allowed
+            .insert(to);
+        endpoint
+    }
+
+    fn send(&mut self, source: usize, to: SocketAddr, frame: Frame) {
+        let from = self.outward(source, to);
+        self.sent += 1;
+        if self.random.sample(5) == 0 {
+            self.dropped += 1;
+            return;
+        }
+        let copies = if self.random.sample(4) == 0 {
+            self.duplicated += 1;
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            let arrival = self.now + Tick::from_millis(20 + self.random.sample(430));
+            self.reordered |= self
+                .pending
+                .last()
+                .is_some_and(|last| last.arrival > arrival);
+            self.pending.push(Event {
+                from,
+                to,
+                frame,
+                arrival,
+            });
+        }
+    }
+
+    fn next(&mut self, end: Tick) -> Option<(usize, Event)> {
+        while let Some((index, _)) = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| event.arrival <= end)
+            .min_by_key(|(_, event)| event.arrival)
+        {
+            let event = self.pending.swap_remove(index);
+            self.now = event.arrival;
+            let source = self.bindings[&event.from].node;
+            let destination = &self.bindings[&event.to];
+            let allowed = match self.nat[destination.node] {
+                Nat::Public | Nat::FullCone => true,
+                Nat::Restricted => destination
+                    .allowed
+                    .iter()
+                    .any(|address| address.ip() == event.from.ip()),
+                Nat::Symmetric => destination.allowed.contains(&event.from),
+            };
+            if allowed && !self.cuts.contains(&(source, destination.node)) {
+                return Some((destination.node, event));
+            }
+        }
+        self.now = end;
+        None
+    }
+}
+
+struct Authority;
+
+impl RelayAuthority for Authority {
+    type RegistrationProof = Registration;
+    type RevocationProof = (NodeId, Scope, u64, Pair);
+
+    fn authorize_registration(
+        &self,
+        registration: &Registration,
+        proof: &Registration,
+        _: Tick,
+    ) -> bool {
+        registration == proof
+    }
+
+    fn authorize_revoke(
+        &self,
+        relay: NodeId,
+        scope: Scope,
+        revision: u64,
+        pair: Pair,
+        proof: &Self::RevocationProof,
+    ) -> bool {
+        (relay, scope, revision, pair) == *proof
+    }
+}
+
+struct Scenario {
+    wire: Wire,
+    clock: Clock,
+    mesh: [TestMesh; 3],
+    data: [MemoryHandle<Clock>; 3],
+    candidates: [SocketAddr; 2],
+    listener: SocketAddr,
+    identities: [PeerIdentity; 3],
+    relay: Relay<Authority>,
+    registration: Registration,
+    challenge: u64,
+    forwarded: usize,
+}
+
+impl Scenario {
+    fn new(seed: Seed, left: Nat, right: Nat) -> Self {
+        let mut wire = Wire::new(seed, left, right);
+        let listener = wire.outward(2, address(3));
+        // A reachable observer learns both addresses from outbound packets.
+        let candidates = [wire.outward(0, listener), wire.outward(1, listener)];
+        let peers = [
+            peer(1, candidates[0]),
+            peer(2, candidates[1]),
+            peer(3, listener),
+        ];
+        let identities = peers.clone().map(|peer| peer.identity);
+        let clock = Clock::default();
+        let (a, a_data) = mesh(&clock, 1);
+        let (b, b_data) = mesh(&clock, 2);
+        let (c, c_data) = mesh(&clock, 3);
+        let mut mesh = [a, b, c];
+        for (index, mesh) in mesh.iter_mut().enumerate() {
+            mesh.apply(plan(
+                1,
+                peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, peer)| peer.clone()),
+            ))
+            .unwrap();
+            mesh.set_gate(Some(gate(1, 120))).unwrap();
+        }
+        let registration = Registration {
+            scope: scope(),
+            relay: id(3),
+            revision: 1,
+            pair: Pair::new(identities[0], identities[1]).unwrap(),
+            sequence: 1,
+            listener,
+            endpoints: candidates,
+            deadline: seconds(55),
+        };
+        let mut relay = Relay::new(Authority, RelayLimits::default());
+        relay
+            .register(&mut mesh[2], registration, &registration)
+            .unwrap();
+        Self {
+            wire,
+            clock,
+            mesh,
+            data: [a_data, b_data, c_data],
+            candidates,
+            listener,
+            identities,
+            relay,
+            registration,
+            challenge: 0,
+            forwarded: 0,
+        }
+    }
+
+    fn round(&mut self) {
+        let start = self.wire.now;
+        let end = start + seconds(1);
+        let challenge = self.challenge;
+        self.challenge += 2;
+        for (node, candidate) in self.candidates.into_iter().rev().enumerate() {
+            self.wire
+                .send(node, candidate, Frame::Probe(challenge + node as u64));
+            self.wire.send(
+                node,
+                self.listener,
+                Frame::ToRelay {
+                    token: challenge + node as u64,
+                    reply: false,
+                },
+            );
+        }
+        while let Some((target, event)) = self.wire.next(end) {
+            self.clock.set(event.arrival);
+            match event.frame {
+                Frame::Probe(value) => self.wire.send(target, event.from, Frame::Reply(value)),
+                Frame::Reply(value) => {
+                    let remote = 1 - target;
+                    if value == challenge + target as u64 && event.from == self.candidates[remote] {
+                        self.observe(target, Path::Direct(event.from), start);
+                    }
+                }
+                Frame::ToRelay { token, reply } => {
+                    let mut opaque = [0; 9];
+                    opaque[..8].copy_from_slice(&token.to_be_bytes());
+                    opaque[8] = u8::from(reply);
+                    if self
+                        .relay
+                        .forward(&mut self.mesh[2], event.to, event.from, &opaque)
+                        .unwrap()
+                    {
+                        let packet = self.data[2].take_relay().unwrap();
+                        assert_eq!(packet.payload, opaque);
+                        self.forwarded += 1;
+                        self.wire
+                            .send(2, packet.destination, Frame::FromRelay { token, reply });
+                    }
+                }
+                Frame::FromRelay {
+                    token,
+                    reply: false,
+                } => {
+                    self.wire
+                        .send(target, self.listener, Frame::ToRelay { token, reply: true });
+                }
+                Frame::FromRelay { token, reply: true } => {
+                    let round_token = challenge + target as u64;
+                    if token == round_token || round_token.checked_sub(2) == Some(token) {
+                        let sent_at = if token == round_token {
+                            start
+                        } else {
+                            start - seconds(1)
+                        };
+                        self.observe(
+                            target,
+                            Path::Relay {
+                                relay: self.identities[2],
+                                endpoint: self.listener,
+                            },
+                            sent_at,
+                        );
+                    }
+                }
+            }
+        }
+        self.clock.set(end);
+        for node in 0..2 {
+            self.mesh[node]
+                .refresh_path(self.identities[1 - node].node)
+                .unwrap();
+        }
+    }
+
+    fn observe(&mut self, target: usize, path: Path, sent_at: Tick) {
+        self.mesh[target]
+            .observe_path(PathEvidence {
+                scope: scope(),
+                revision: 1,
+                peer: self.identities[1 - target],
+                path,
+                sent_at,
+            })
+            .unwrap();
+    }
+
+    fn path(&self, node: usize) -> Option<Path> {
+        self.data[node].path(self.identities[1 - node].node)
+    }
+}
+
+#[test]
+fn observed_addresses_and_outbound_probes_connect_full_cone_and_restricted_nodes() {
+    seeded(0x1265, |seed| {
+        let mut scenario = Scenario::new(seed, Nat::FullCone, Nat::Restricted);
+        for _ in 0..16 {
+            scenario.round();
+        }
+        for node in 0..2 {
+            assert_eq!(
+                scenario.path(node),
+                Some(Path::Direct(scenario.candidates[1 - node]))
+            );
+        }
+        assert!(
+            scenario.wire.sent > 0
+                && scenario.wire.dropped > 0
+                && scenario.wire.duplicated > 0
+                && scenario.wire.reordered
+        );
+    });
+}
+
+#[test]
+fn symmetric_nat_nodes_send_opaque_datagrams_through_the_relay() {
+    seeded(0xd38f, |seed| {
+        let mut scenario = Scenario::new(seed, Nat::Symmetric, Nat::Symmetric);
+        for _ in 0..16 {
+            scenario.round();
+        }
+        for node in 0..2 {
+            assert!(matches!(scenario.path(node), Some(Path::Relay { .. })));
+        }
+        assert!(scenario.forwarded > 0);
+        let before = scenario.forwarded;
+        let proof = (id(3), scope(), 1, scenario.registration.pair);
+        scenario
+            .relay
+            .revoke(&mut scenario.mesh[2], scenario.registration.pair, &proof)
+            .unwrap();
+        for _ in 0..3 {
+            scenario.round();
+        }
+        assert_eq!(scenario.forwarded, before);
+    });
+}
+
+#[test]
+fn one_way_cut_uses_relay_then_recovers_direct_without_flapping() {
+    seeded(0x8946, |seed| {
+        let mut scenario = Scenario::new(seed, Nat::Restricted, Nat::Restricted);
+        for _ in 0..12 {
+            scenario.round();
+        }
+        assert!(matches!(scenario.path(0), Some(Path::Direct(_))));
+        scenario.wire.cuts.insert((0, 1));
+        while !matches!(scenario.path(0), Some(Path::Relay { .. })) {
+            assert!(scenario.clock.now() < seconds(36));
+            scenario.round();
+        }
+        let switched = scenario.clock.now();
+        scenario.wire.cuts.clear();
+        // Direct proofs can arrive quickly, but must not change paths during hold-down.
+        for _ in 0..4 {
+            scenario.round();
+            assert!(matches!(scenario.path(0), Some(Path::Relay { .. })));
+        }
+        while !matches!(scenario.path(0), Some(Path::Direct(_))) {
+            assert!(scenario.clock.now() < switched + seconds(12));
+            scenario.round();
+        }
+    });
+}
+
+#[test]
+fn relay_binds_pair_revision_and_source_and_drops_on_lease_expiry() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 3);
+    let a = peer(1, address(1));
+    let b = peer(2, address(2));
+    mesh.apply(plan(1, [a.clone(), b.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 20))).unwrap();
+    let pair = Pair::new(a.identity, b.identity).unwrap();
+    let registration = Registration {
+        scope: scope(),
+        relay: id(3),
+        revision: 1,
+        pair,
+        sequence: 1,
+        listener: address(3),
+        endpoints: [address(1), address(2)],
+        deadline: seconds(45),
+    };
+    let mut relay = Relay::new(Authority, RelayLimits::default());
+    let foreign_relay = Registration {
+        relay: id(4),
+        ..registration
+    };
+    assert!(matches!(
+        relay.register(&mut mesh, foreign_relay, &foreign_relay),
+        Err(RelayError::InvalidRegistration)
+    ));
+    let fake = Registration {
+        endpoints: [address(4), address(2)],
+        ..registration
+    };
+    assert!(matches!(
+        relay.register(&mut mesh, fake, &registration),
+        Err(RelayError::Unauthorized)
+    ));
+    relay
+        .register(&mut mesh, registration, &registration)
+        .unwrap();
+    assert!(!relay
+        .forward(&mut mesh, address(3), address(4), b"unverified")
+        .unwrap());
+    assert!(wire.take_relay().is_none());
+    assert!(!relay
+        .forward(&mut mesh, address(4), address(1), b"wrong listener")
+        .unwrap());
+    let data = b"ciphertext";
+    assert!(relay
+        .forward(&mut mesh, address(3), address(1), data)
+        .unwrap());
+    let forwarded = wire.take_relay().unwrap();
+    assert_eq!(forwarded.payload, data);
+    assert_eq!(forwarded.destination, address(2));
+    clock.set(seconds(20));
+    assert!(!relay
+        .forward(&mut mesh, address(3), address(1), data)
+        .unwrap());
+    mesh.set_gate(Some(gate(2, 60))).unwrap();
+    assert!(!relay
+        .forward(&mut mesh, address(3), address(1), data)
+        .unwrap());
+    mesh.apply(plan(2, [a, b])).unwrap();
+    assert!(!relay
+        .forward(&mut mesh, address(3), address(1), data)
+        .unwrap());
+    assert!(matches!(
+        relay.register(&mut mesh, registration, &registration),
+        Err(RelayError::InvalidRegistration)
+    ));
+}
+
+#[test]
+fn relay_enforces_pair_packets_source_bytes_registration_expiry_and_revoke() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 4);
+    let a = peer(1, address(1)).identity;
+    let b = peer(2, address(2)).identity;
+    let c = peer(3, address(3)).identity;
+    mesh.apply(plan(1, (1..=3).map(|node| peer(node, address(node)))))
+        .unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    let mut relay = Relay::new(
+        Authority,
+        RelayLimits {
+            per_pair: Quota {
+                packets: 1,
+                bytes: 8,
+            },
+            per_source: Quota {
+                packets: 3,
+                bytes: 8,
+            },
+            registrations: 2,
+            sources: 2,
+        },
+    );
+    let register = |pair, endpoints, listener| Registration {
+        scope: scope(),
+        relay: id(4),
+        revision: 1,
+        pair,
+        sequence: 1,
+        listener,
+        endpoints,
+        deadline: seconds(3),
+    };
+    let left = register(
+        Pair::new(a, b).unwrap(),
+        [address(1), address(2)],
+        address(4),
+    );
+    let other_port = SocketAddr::new(address(1).ip(), 6000);
+    let right = register(
+        Pair::new(a, c).unwrap(),
+        [other_port, address(3)],
+        address(5),
+    );
+    let overflow = register(
+        Pair::new(b, c).unwrap(),
+        [address(2), address(3)],
+        address(6),
+    );
+    for registration in [left, right] {
+        relay
+            .register(&mut mesh, registration, &registration)
+            .unwrap();
+    }
+    assert!(matches!(
+        relay.register(&mut mesh, overflow, &overflow),
+        Err(RelayError::Capacity)
+    ));
+    assert!(relay
+        .forward(&mut mesh, address(4), address(1), &[0; 5])
+        .unwrap());
+    assert!(!relay
+        .forward(&mut mesh, address(4), address(2), &[0; 1])
+        .unwrap());
+    assert!(!relay
+        .forward(&mut mesh, address(5), other_port, &[0; 4])
+        .unwrap());
+    assert!(relay
+        .forward(&mut mesh, address(5), other_port, &[0; 3])
+        .unwrap());
+    assert_eq!(wire.take_relay().unwrap().payload.len(), 3);
+    clock.set(seconds(1));
+    assert!(relay
+        .forward(&mut mesh, address(5), other_port, &[0; 8])
+        .unwrap());
+    assert!(relay
+        .revoke(&mut mesh, right.pair, &(id(4), scope(), 2, right.pair))
+        .is_err());
+    relay
+        .revoke(&mut mesh, right.pair, &(id(4), scope(), 1, right.pair))
+        .unwrap();
+    assert!(!relay
+        .forward(&mut mesh, address(5), other_port, b"test")
+        .unwrap());
+    let renewed = Registration {
+        sequence: 2,
+        ..right
+    };
+    assert!(matches!(
+        relay.register(&mut mesh, renewed, &renewed),
+        Err(RelayError::StaleRegistration)
+    ));
+    clock.set(seconds(3));
+    assert!(!relay
+        .forward(&mut mesh, address(4), address(1), b"expired")
+        .unwrap());
+}
