@@ -23,6 +23,48 @@ pub const PLACEMENT: Placement = Placement {
 
 type Block = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
+#[derive(Default)]
+pub struct ManualWait {
+    expiry: Mutex<Option<(usize, mpsc::Receiver<()>)>>,
+    pub elapsed: AtomicU64,
+}
+
+impl ManualWait {
+    pub fn expire_after(&self, calls: usize, entered: mpsc::Receiver<()>) {
+        *self.expiry.lock().unwrap() = Some((calls, entered));
+    }
+}
+
+impl DriverWaitClock for ManualWait {
+    fn wait(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool {
+        let entered = {
+            let mut expiry = self.expiry.lock().unwrap();
+            match expiry.as_mut() {
+                Some((0, _)) => expiry.take().map(|(_, entered)| entered),
+                Some((calls, _)) => {
+                    *calls -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(entered) = entered {
+            entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("driver did not block");
+            self.elapsed
+                .fetch_add(budget.as_nanos().try_into().unwrap(), Relaxed);
+            false
+        } else {
+            assert_ne!(
+                completed.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            true
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TestVm {
     pub memory: MemoryDriver,
@@ -36,6 +78,7 @@ pub struct TestVm {
     pub clock_loss: Arc<AtomicU64>,
     pub watchdog_pad: Arc<AtomicU64>,
     pub block_observe: Arc<Mutex<Option<Block>>>,
+    pub block_start: Arc<Mutex<Option<Block>>>,
 }
 
 impl TestVm {
@@ -68,6 +111,7 @@ impl TestVm {
             clock_loss: Arc::new(0.into()),
             watchdog_pad: Arc::new(PAD.into()),
             block_observe: Arc::default(),
+            block_start: Arc::default(),
         }
     }
 
@@ -118,6 +162,11 @@ impl Driver for TestVm {
         self.memory.start(instance)
     }
     fn start_paused(&self, instance: &InstanceHandle) -> canaveral_vm::Result<RunRef> {
+        let block = self.block_start.lock().unwrap().take();
+        if let Some((entered, release)) = block {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         self.memory.start_paused(instance)
     }
     fn continuous_now(&self) -> canaveral_vm::Result<ContinuousInstant> {
@@ -354,4 +403,28 @@ pub fn launch(
         VmState::Running
     );
     grant
+}
+
+pub fn open_manual<'a>(
+    vm: &TestVm,
+    store: &'a mut MemoryStore,
+    clock: Arc<ManualWait>,
+) -> std::result::Result<DriverBinding<'a, TestVm, MemoryStore>, Outcome> {
+    DriverBinding::recover_with_wait_clock(
+        Arc::new(vm.clone()),
+        store,
+        vm.handle.clone(),
+        Config {
+            target: Target {
+                workload: vm.handle.id,
+                ..TARGET
+            },
+            boot: origin(8, 0).boot,
+            timing: Timing::new(limits()).unwrap(),
+            protected: true,
+            has_other_node: true,
+        },
+        Duration::from_millis(300),
+        clock,
+    )
 }

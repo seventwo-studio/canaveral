@@ -1088,6 +1088,28 @@ coverage:
     checks:
       - job: core/host-supervisor
         tests: [supervision::sequences::generated_histories_validate_physical_runs_and_commands_without_interlocks]
+  - capabilities:
+      - supervisor-record-error:ReceiptMismatch
+      - feature:supervisor-authority-record-rollback-fences
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::restored_authority_cannot_lower_the_receipt_floor]
+  - capabilities:
+      - supervisor-emergency-stop:MutationPending
+      - feature:supervisor-late-driver-generation-reconciliation
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::late_start_requires_fresh_inventory_before_a_definitive_stop]
+  - capabilities:
+      - feature:supervisor-detached-worker-blocks-replacement
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::abandoned_worker_lease_prevents_replacement_until_it_returns]
+  - capabilities:
+      - feature:supervisor-oracle-rejects-omitted-admission-stop
+    checks:
+      - job: core/host-supervisor
+        tests: [supervision::sequences::oracle_rejects_a_machine_that_omits_stop_after_admission_denial]
 
 unhosted:
   - capability: vm-native-kvm-boot

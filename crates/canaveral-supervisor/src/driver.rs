@@ -2,8 +2,8 @@ use crate::{
     Command, Completion, Config, Decision, EmergencyStopResult, Event, Instant, Machine, Outcome,
     Report, Request, Store,
 };
-use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef, StopOutcome};
-use std::sync::{mpsc, Arc};
+use canaveral_vm::{ContinuousInstant, Driver, InstanceHandle, RunRef, StopOutcome, VmState};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -15,6 +15,47 @@ pub struct Dispatch {
 
 type StopResult = (Option<Uuid>, EmergencyStopResult);
 
+/// Controls the wait budget independently of the VM's authority clock.
+pub trait DriverWaitClock: Send + Sync {
+    fn wait(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool;
+}
+
+struct SystemWaitClock;
+
+impl DriverWaitClock for SystemWaitClock {
+    fn wait(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool {
+        completed.recv_timeout(budget) != Err(mpsc::RecvTimeoutError::Timeout)
+    }
+}
+
+struct Worker<T> {
+    result: mpsc::Receiver<T>,
+    completed: mpsc::Receiver<()>,
+}
+
+impl<T> Worker<T> {
+    fn wait(&self, clock: &dyn DriverWaitClock, budget: Duration) -> Result<T, ()> {
+        if clock.wait(&self.completed, budget) {
+            self.result.try_recv().map_err(|_| ())
+        } else {
+            Err(())
+        }
+    }
+}
+
+static ACTIVE: Mutex<Vec<(InstanceHandle, Weak<()>)>> = Mutex::new(Vec::new());
+
+fn claim(instance: &InstanceHandle) -> Result<Arc<()>, Outcome> {
+    let mut active = ACTIVE.lock().expect("binding registry poisoned");
+    active.retain(|(_, binding)| binding.strong_count() > 0);
+    if active.iter().any(|(owned, _)| owned == instance) {
+        return Err(Outcome::DriverTimedOut);
+    }
+    let lease = Arc::new(());
+    active.push((instance.clone(), Arc::downgrade(&lease)));
+    Ok(lease)
+}
+
 /// One isolated executor per owned VM. A timed-out driver worker is never
 /// reused. An independent escalation worker can still attempt physical stop.
 pub struct DriverBinding<'a, D, S> {
@@ -24,7 +65,11 @@ pub struct DriverBinding<'a, D, S> {
     machine: Machine,
     timeout: Duration,
     offline: Option<Outcome>,
-    escalation: Option<mpsc::Receiver<StopResult>>,
+    wait_clock: Arc<dyn DriverWaitClock>,
+    lease: Arc<()>,
+    pending_mutation: Option<Worker<Completion>>,
+    late_generation: Option<Uuid>,
+    escalation: Option<(Worker<StopResult>, bool)>,
 }
 
 impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
@@ -37,11 +82,30 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         config: Config,
         timeout: Duration,
     ) -> Result<Self, Outcome> {
+        Self::recover_with_wait_clock(
+            driver,
+            store,
+            instance,
+            config,
+            timeout,
+            Arc::new(SystemWaitClock),
+        )
+    }
+
+    pub fn recover_with_wait_clock(
+        driver: Arc<D>,
+        store: &'a mut S,
+        instance: InstanceHandle,
+        config: Config,
+        timeout: Duration,
+        wait_clock: Arc<dyn DriverWaitClock>,
+    ) -> Result<Self, Outcome> {
         if instance.id != config.target.workload
             || instance.installation != config.target.installation
         {
             return Err(Outcome::WrongTarget);
         }
+        let lease = claim(&instance)?;
         let record = if config.protected && config.has_other_node {
             store.load().ok()
         } else {
@@ -55,6 +119,10 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
             machine,
             timeout,
             offline: None,
+            wait_clock,
+            lease,
+            pending_mutation: None,
+            late_generation: None,
             escalation: None,
         };
         if !binding.machine.managed() {
@@ -234,46 +302,111 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         if self.report().emergency_stop == Some(EmergencyStopResult::Driver(StopOutcome::Stopped)) {
             return;
         }
-        if self.escalation.is_none() {
-            self.escalation = self.worker(move |driver, instance| {
-                let generation = generation.or_else(|| {
-                    driver
-                        .observe(&instance)
-                        .ok()
-                        .and_then(|obs| obs.generation)
-                });
-                let stop = match generation {
-                    Some(generation) => match driver.force_stop(&RunRef {
-                        instance,
-                        generation,
-                    }) {
-                        Ok(stop) => EmergencyStopResult::Driver(stop),
-                        Err(error) => EmergencyStopResult::DriverError(error),
-                    },
-                    None => EmergencyStopResult::GenerationUnknown,
-                };
-                (generation, stop)
-            });
-        }
-        if let Some(worker) = &self.escalation {
-            let stop_timeout = self.timeout.min(self.machine.stop_bound());
-            let (generation, stop) = match worker.recv_timeout(stop_timeout) {
-                Ok(result) => {
-                    self.escalation = None;
-                    result
+        if let Some(worker) = &self.pending_mutation {
+            match worker.result.try_recv() {
+                Ok(completion) => {
+                    if let Completion::Started(generation) = completion {
+                        self.late_generation = Some(generation);
+                    }
+                    self.pending_mutation = None;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(mpsc::TryRecvError::Disconnected) => self.pending_mutation = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let late_generation = self.late_generation;
+        let generation = late_generation.or(generation);
+        if self.escalation.is_none() {
+            let quiesced = self.pending_mutation.is_none();
+            let worker = self.worker(move |driver, instance| {
+                let stop = |generation| match driver.force_stop(&RunRef {
+                    instance: instance.clone(),
+                    generation,
+                }) {
+                    Ok(stop) => EmergencyStopResult::Driver(stop),
+                    Err(error) => EmergencyStopResult::DriverError(error),
+                };
+                let generation = if quiesced {
+                    // Even a known prior handle can refer to an older generation.
+                    match driver.observe(&instance) {
+                        Ok(obs)
+                            if obs.state == VmState::Stopped
+                                && obs.generation.is_some()
+                                && late_generation
+                                    .is_none_or(|late| obs.generation == Some(late)) =>
+                        {
+                            return (
+                                obs.generation,
+                                EmergencyStopResult::Driver(StopOutcome::Stopped),
+                            );
+                        }
+                        Ok(obs)
+                            if late_generation.is_some() && obs.generation != late_generation =>
+                        {
+                            // Stop the late run by its returned identity. A view
+                            // of another generation cannot prove its absence.
+                            let result = stop(late_generation.expect("late run"));
+                            return (
+                                late_generation,
+                                if result == EmergencyStopResult::Driver(StopOutcome::Stopped) {
+                                    EmergencyStopResult::GenerationUnknown
+                                } else {
+                                    result
+                                },
+                            );
+                        }
+                        Ok(obs) => obs.generation.or(generation),
+                        Err(error) => {
+                            let result = generation.map(stop);
+                            return (
+                                generation,
+                                match result {
+                                    None
+                                    | Some(EmergencyStopResult::Driver(StopOutcome::Stopped)) => {
+                                        EmergencyStopResult::DriverError(error)
+                                    }
+                                    Some(result) => result,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    generation
+                };
+                (
+                    generation,
+                    generation.map_or(EmergencyStopResult::GenerationUnknown, stop),
+                )
+            });
+            self.escalation = worker.map(|worker| (worker, quiesced));
+        }
+        let stop_timeout = self.timeout.min(self.machine.stop_bound());
+        let (generation, stop) = match &self.escalation {
+            Some((worker, quiesced)) => match worker.wait(&*self.wait_clock, stop_timeout) {
+                Ok((generation, stop)) => {
+                    let quiesced = *quiesced;
                     self.escalation = None;
+                    (
+                        generation,
+                        if quiesced {
+                            stop
+                        } else {
+                            EmergencyStopResult::MutationPending
+                        },
+                    )
+                }
+                Err(()) => {
+                    if worker.completed.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+                        self.escalation = None;
+                    }
                     (generation, EmergencyStopResult::TimedOut)
                 }
-                // The worker still owns the attempt. A later tick collects
-                // its proof or retries a completed, inconclusive attempt.
-                Err(mpsc::RecvTimeoutError::Timeout) => (generation, EmergencyStopResult::TimedOut),
-            };
-            self.machine
-                .emergency_result(generation, stop, outcome != Outcome::ClockUncertain);
-            self.save_emergency_report();
-        }
+            },
+            None => (generation, EmergencyStopResult::TimedOut),
+        };
+        self.machine
+            .emergency_result(generation, stop, outcome != Outcome::ClockUncertain);
+        self.save_emergency_report();
     }
 
     fn save_emergency_report(&mut self) {
@@ -295,16 +428,24 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     fn worker<T: Send + 'static>(
         &self,
         call: impl FnOnce(Arc<D>, InstanceHandle) -> T + Send + 'static,
-    ) -> Option<mpsc::Receiver<T>> {
+    ) -> Option<Worker<T>> {
         let (send, receive) = mpsc::sync_channel(1);
+        let (complete, completed) = mpsc::channel();
         let driver = Arc::clone(&self.driver);
+        let lease = Arc::clone(&self.lease);
         let instance = self.instance.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let _ = send.send(call(driver, instance));
+                let value = call(driver, instance);
+                drop(lease);
+                let _ = send.send(value);
+                let _ = complete.send(());
             })
             .ok()?;
-        Some(receive)
+        Some(Worker {
+            result: receive,
+            completed,
+        })
     }
 
     fn call<T: Send + 'static>(
@@ -314,8 +455,7 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
     ) -> Result<T, ()> {
         self.worker(call)
             .ok_or(())?
-            .recv_timeout(timeout)
-            .map_err(|_| ())
+            .wait(&*self.wait_clock, timeout)
     }
 
     fn execute(&mut self, command: Command) -> Result<Completion, Outcome> {
@@ -331,42 +471,52 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
         } else {
             self.timeout
         };
-        self.call(timeout, move |driver, instance| {
-            let run = |generation| RunRef {
-                instance: instance.clone(),
-                generation,
-            };
-            match command {
-                Command::Observe => driver
-                    .observe(&instance)
-                    .map(Completion::Observed)
-                    .unwrap_or(Completion::Failed),
-                Command::StartPaused => driver
-                    .start_paused(&instance)
-                    .map(|run| Completion::Started(run.generation))
-                    .unwrap_or(Completion::Failed),
-                Command::Arm {
+        let worker = self
+            .worker(move |driver, instance| {
+                let run = |generation| RunRef {
+                    instance: instance.clone(),
                     generation,
-                    epoch,
-                    deadline,
-                    ..
-                } => {
-                    let instant =
-                        ContinuousInstant::from_elapsed(Duration::from_nanos(deadline.due.0));
-                    acknowledge(driver.arm_deadline(&run(generation), instant, epoch))
+                };
+                match command {
+                    Command::Observe => driver
+                        .observe(&instance)
+                        .map(Completion::Observed)
+                        .unwrap_or(Completion::Failed),
+                    Command::StartPaused => driver
+                        .start_paused(&instance)
+                        .map(|run| Completion::Started(run.generation))
+                        .unwrap_or(Completion::Failed),
+                    Command::Arm {
+                        generation,
+                        epoch,
+                        deadline,
+                        ..
+                    } => {
+                        let instant =
+                            ContinuousInstant::from_elapsed(Duration::from_nanos(deadline.due.0));
+                        acknowledge(driver.arm_deadline(&run(generation), instant, epoch))
+                    }
+                    Command::Pause(generation) => acknowledge(driver.pause(&run(generation))),
+                    Command::Resume(generation) => acknowledge(driver.resume(&run(generation))),
+                    Command::ForceStop(generation) => driver
+                        .force_stop(&run(generation))
+                        .map(Completion::Stopped)
+                        .unwrap_or(Completion::Failed),
+                    Command::Persist | Command::EmergencyStop(_) => {
+                        unreachable!("command is handled outside the driver worker")
+                    }
                 }
-                Command::Pause(generation) => acknowledge(driver.pause(&run(generation))),
-                Command::Resume(generation) => acknowledge(driver.resume(&run(generation))),
-                Command::ForceStop(generation) => driver
-                    .force_stop(&run(generation))
-                    .map(Completion::Stopped)
-                    .unwrap_or(Completion::Failed),
-                Command::Persist | Command::EmergencyStop(_) => {
-                    unreachable!("command is handled outside the driver worker")
+            })
+            .ok_or(Outcome::DriverTimedOut)?;
+        match worker.wait(&*self.wait_clock, timeout) {
+            Ok(completion) => Ok(completion),
+            Err(()) => {
+                if command != Command::Observe {
+                    self.pending_mutation = Some(worker);
                 }
+                Err(Outcome::DriverTimedOut)
             }
-        })
-        .map_err(|_| Outcome::DriverTimedOut)
+        }
     }
 }
 

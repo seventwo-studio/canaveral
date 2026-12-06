@@ -151,6 +151,7 @@ struct Scenario {
     armed: Option<Execution>,
     execution: Option<Execution>,
     asleep: bool,
+    sleep_requested: bool,
     fenced: bool,
     failed: bool,
     fail_write: bool,
@@ -159,6 +160,12 @@ struct Scenario {
     missing_helper: bool,
     timer_blocked: bool,
     interlocks: bool,
+    mutate_denial_stop: bool,
+    halt_required: bool,
+    reconcile_required: bool,
+    unknown_inventory: bool,
+    process: u64,
+    request_number: u64,
 }
 
 impl Scenario {
@@ -180,6 +187,12 @@ impl Scenario {
             record,
             parameters,
             interlocks,
+            mutate_denial_stop: false,
+            halt_required: false,
+            reconcile_required: false,
+            unknown_inventory: false,
+            process: 1,
+            request_number: 0,
             host: 0,
             elapsed: 0,
             missing: 0,
@@ -194,6 +207,7 @@ impl Scenario {
             armed: None,
             execution: None,
             asleep: false,
+            sleep_requested: false,
             fenced: false,
             failed: false,
             fail_write: false,
@@ -227,7 +241,7 @@ impl Scenario {
         self.outstanding = None;
         self.may_start = None;
         if self.fail_write {
-            self.gate();
+            self.require_halt();
             return;
         }
         let changed = self.floor != reply.placement;
@@ -239,20 +253,31 @@ impl Scenario {
         self.applied = reply.applied.max(if new_epoch { 0 } else { self.applied });
         self.denied = denied;
         let raw = reply.sent.sent.0 + reply.duration;
-        let Some(usable) = raw.checked_sub(self.parameters.lost) else {
-            return;
-        };
+        let usable = raw.saturating_sub(self.parameters.lost);
         let due = usable / self.parameters.quantum * self.parameters.quantum;
-        if !denied
-            && reply.applied >= required
-            && due > self.host
-            && !self.asleep
-            && (!changed || self.physical.state == VmState::Stopped)
-            && self.armed.is_none_or(|old| due >= old.authority.due)
+        let usable = !denied && reply.applied >= required && due > self.host;
+        if denied
+            || (changed && self.physical.state != VmState::Stopped)
+            || (!usable && self.physical.state == VmState::Running)
+            || (usable && self.armed.is_some_and(|old| due < old.authority.due))
         {
+            self.require_halt();
+        } else if usable && !self.asleep {
             self.may_start = Some(Authority { reply, due });
             self.fenced = false;
         }
+    }
+
+    fn require_halt(&mut self) {
+        self.gate();
+        self.halt_required = matches!(self.physical.state, VmState::Running | VmState::Paused);
+    }
+
+    fn check_boundary(&self) -> Result<(), &'static str> {
+        if self.halt_required && self.physical.state == VmState::Running && !self.missing_helper {
+            return Err("guest kept executing after the scripted authority was revoked");
+        }
+        Ok(())
     }
 
     fn advance(&mut self, host: u64, physical: u64) -> Result<(), &'static str> {
@@ -293,7 +318,7 @@ impl Scenario {
                 Command::Persist => {
                     if std::mem::take(&mut self.fail_write) {
                         self.failed = true;
-                        self.gate();
+                        self.require_halt();
                         Completion::Failed
                     } else {
                         self.record = self
@@ -308,13 +333,20 @@ impl Scenario {
                     }
                 }
                 Command::Observe if self.missing_helper => {
+                    self.unknown_inventory = true;
                     self.gate();
                     Completion::Observed(Observation::new(
                         VmState::ExitedUnverified,
                         self.physical.generation,
                     ))
                 }
-                Command::Observe => Completion::Observed(self.physical),
+                Command::Observe => {
+                    self.unknown_inventory = false;
+                    if self.physical.state == VmState::Stopped {
+                        self.armed = None;
+                    }
+                    Completion::Observed(self.physical)
+                }
                 Command::StartPaused => {
                     self.require_authority()?;
                     if self.physical.state != VmState::Stopped {
@@ -399,6 +431,7 @@ impl Scenario {
                     if self.physical.generation != Some(generation) {
                         return Err("stop for foreign run");
                     }
+                    self.unknown_inventory = self.missing_helper;
                     if self.missing_helper {
                         Completion::Stopped(StopOutcome::ExitedUnverified)
                     } else {
@@ -420,6 +453,9 @@ impl Scenario {
                 }
             };
             decision = self.machine.complete(Instant(self.host), completion);
+            if self.mutate_denial_stop && self.denied && command == Command::Persist {
+                decision.command = None;
+            }
         }
         Ok(issued_stop)
     }
@@ -433,7 +469,10 @@ impl Scenario {
     fn restart(&mut self, reboot: bool) -> Result<(), &'static str> {
         self.gate();
         self.asleep = false;
+        self.sleep_requested = false;
         self.failed = false;
+        self.process += 1;
+        self.request_number = 0;
         if reboot {
             self.config.boot = Uuid::from_u128(self.config.boot.as_u128() + 1);
             self.host = 0;
@@ -449,20 +488,38 @@ impl Scenario {
         self.machine = Machine::recover(self.config, Instant(self.host), Some(&self.record));
         self.record = self.machine.startup_record().unwrap();
         self.machine.startup_committed();
+        self.require_halt();
         self.event(Event::Tick, 0)
     }
 
     fn event(&mut self, event: Event<'_>, delay: u64) -> Result<(), &'static str> {
-        let live_overdue = self.expired() && self.physical.state == VmState::Running;
+        let must_stop = self.halt_required
+            || (self.reconcile_required
+                && event == Event::Tick
+                && self.physical.state != VmState::Stopped)
+            || (self.expired()
+                && !self.unknown_inventory
+                && self.physical.state != VmState::Stopped
+                && matches!(
+                    event,
+                    Event::Tick
+                        | Event::Wake
+                        | Event::PrepareSleep
+                        | Event::Start
+                        | Event::Authority(_)
+                ));
         let decision = self.machine.step(Instant(self.host), event);
         let stopped = self.execute(decision, delay)?;
-        if live_overdue
-            && matches!(event, Event::Tick | Event::Wake | Event::PrepareSleep)
-            && !stopped
-            && self.physical.state == VmState::Running
-        {
-            return Err("supervisor failed to ask for stop on an overdue live run");
+        if self.crashed {
+            return Ok(());
         }
+        self.check_boundary()?;
+        if must_stop && !stopped && self.physical.state != VmState::Stopped {
+            return Err("supervisor omitted a required fencing command");
+        }
+        self.reconcile_required = (self.reconcile_required || self.halt_required || stopped)
+            && self.physical.state != VmState::Stopped;
+        self.halt_required = false;
         Ok(())
     }
 
@@ -475,7 +532,15 @@ impl Scenario {
                 applied,
                 admitted,
             } => {
-                if let Ok(staged) = self.machine.prepare_request(Instant(self.host)) {
+                let can_send = !self.failed
+                    && !self.sleep_requested
+                    && !self.expired()
+                    && !self.unknown_inventory;
+                let prepared = self.machine.prepare_request(Instant(self.host));
+                if prepared.is_ok() != can_send {
+                    return Err("request issuance diverged from the scripted inventory and clock");
+                }
+                if let Ok(staged) = prepared {
                     if std::mem::take(&mut self.fail_write) {
                         // Model the adapter refusing the request and driving
                         // containment on a failed request write.
@@ -486,10 +551,16 @@ impl Scenario {
                         return Ok(());
                     }
                     self.record = staged;
-                    let sent = self.machine.request_committed(staged);
-                    if sent.sent != Instant(self.host)
-                        || sent.origin.supervisor != self.record.process_counter
-                    {
+                    self.request_number += 1;
+                    let sent = Request {
+                        origin: ClockOrigin {
+                            boot: self.config.boot,
+                            supervisor: self.process,
+                        },
+                        challenge: self.request_number,
+                        sent: Instant(self.host),
+                    };
+                    if self.machine.request_committed(staged) != sent {
                         return Err("challenge lost its send stamp or process counter");
                     }
                     let mut placement = self.floor;
@@ -519,7 +590,8 @@ impl Scenario {
             }
             Action::Advance(ticks) => {
                 for _ in 0..ticks {
-                    self.advance(STEP, STEP)?;
+                    let host = STEP * u64::from(self.parameters.fast) / 1_000_000;
+                    self.advance(host, host)?;
                 }
             }
             Action::LostTime(ticks) => {
@@ -532,6 +604,7 @@ impl Scenario {
             Action::Sleep(ticks) => {
                 self.gate();
                 self.event(Event::PrepareSleep, ticks * STEP)?;
+                self.sleep_requested = true;
                 self.asleep = self.physical.state != VmState::Running;
             }
             Action::Wake => {
@@ -539,8 +612,13 @@ impl Scenario {
                     self.physical.state = VmState::Paused;
                     self.execution = None;
                 }
-                self.gate();
+                if self.sleep_requested {
+                    self.gate();
+                } else {
+                    self.require_halt();
+                }
                 self.asleep = false;
+                self.sleep_requested = false;
                 self.event(Event::Wake, 0)?;
             }
             Action::Restart => self.restart(false)?,
@@ -548,11 +626,17 @@ impl Scenario {
             Action::FailWrite => self.fail_write = true,
             Action::CrashAfterWrite => self.crash_write = true,
             Action::Regress(ticks) if self.host > 0 => {
-                self.gate();
+                self.event(Event::Tick, 0)?;
+                self.require_halt();
+                self.failed = true;
                 let decision = self
                     .machine
                     .step(Instant(self.host.saturating_sub(ticks)), Event::Tick);
-                self.execute(decision, 0)?;
+                if !self.execute(decision, 0)? {
+                    return Err("supervisor omitted emergency stop on clock regression");
+                }
+                self.check_boundary()?;
+                self.halt_required = false;
             }
             Action::Regress(_) => {}
             Action::HelperMissing(missing) => self.missing_helper = missing,
@@ -639,7 +723,21 @@ fn generated_histories_validate_physical_runs_and_commands_without_interlocks() 
             let (parameters, mut trace) = history(seed);
             let fails = |actions: &[Action]| run(parameters, interlocks, actions).is_err();
             if !fails(&trace) {
-                continue;
+                let mut failed = None;
+                'boundaries: for boundary in 0..=trace.len() {
+                    for restart in [Action::Restart, Action::Reboot] {
+                        let mut candidate = trace.clone();
+                        candidate.insert(boundary, restart);
+                        if fails(&candidate) {
+                            failed = Some(candidate);
+                            break 'boundaries;
+                        }
+                    }
+                }
+                let Some(candidate) = failed else {
+                    continue;
+                };
+                trace = candidate;
             }
             let mut chunk = trace.len() / 2;
             while chunk > 0 {
@@ -669,6 +767,54 @@ fn generated_histories_validate_physical_runs_and_commands_without_interlocks() 
                 }
             }
             panic!("seed {seed}, interlocks {interlocks}, parameters {parameters:?}: {:?}\nminimal trace: {trace:#?}", run(parameters, interlocks, &trace));
+        }
+    }
+}
+
+#[test]
+fn oracle_rejects_a_machine_that_omits_stop_after_admission_denial() {
+    let parameters = Parameters {
+        lost: 0,
+        quantum: 1,
+        fast: 1_000_000,
+    };
+    for interlocks in [false, true] {
+        let start = [
+            Action::Poll,
+            Action::Request {
+                field: 0,
+                epoch: 2,
+                ticks: 10,
+                applied: 4,
+                admitted: true,
+            },
+            Action::Reply(0),
+            Action::Start,
+            Action::Request {
+                field: 0,
+                epoch: 2,
+                ticks: 10,
+                applied: 4,
+                admitted: false,
+            },
+        ];
+        for mutate in [false, true] {
+            let mut scenario = Scenario::new(parameters, interlocks);
+            for action in start {
+                scenario.apply(action).unwrap();
+            }
+            assert_eq!(scenario.physical.state, VmState::Running);
+            scenario.mutate_denial_stop = mutate;
+            let outcome = scenario.apply(Action::Reply(0));
+            if mutate {
+                assert_eq!(
+                    outcome,
+                    Err("guest kept executing after the scripted authority was revoked")
+                );
+            } else {
+                outcome.unwrap();
+                assert_eq!(scenario.physical.state, VmState::Stopped);
+            }
         }
     }
 }

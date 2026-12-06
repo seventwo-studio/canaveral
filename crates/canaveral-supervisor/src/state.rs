@@ -110,6 +110,7 @@ pub enum EmergencyStopResult {
     Driver(StopOutcome),
     DriverError(DriverError),
     GenerationUnknown,
+    MutationPending,
     TimedOut,
 }
 

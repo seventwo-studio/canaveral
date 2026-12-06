@@ -983,6 +983,7 @@ fn blocked_driver_times_out_while_the_other_instance_stops() {
     let (entered, call_started) = mpsc::channel();
     let (release, stay_blocked) = mpsc::channel();
     let (begin, continue_first) = mpsc::channel();
+    let (timed, timeout_seen) = mpsc::channel();
     let (reported, first_result) = mpsc::channel();
     let (retry, retry_first) = mpsc::channel();
 
@@ -1021,34 +1022,26 @@ fn blocked_driver_times_out_while_the_other_instance_stops() {
         VmState::Running
     );
     let first_vm = first.clone();
-    let runner = DriverBinding::spawn(
-        Arc::new(first.clone()),
-        first_store,
-        first.handle.clone(),
-        Config {
-            target: TARGET,
-            boot,
-            timing: Timing::new(limits()).unwrap(),
-            protected: true,
-            has_other_node: true,
-        },
-        timeout,
-        move |mut blocked| {
-            launch(&mut blocked, 8 * SECOND);
-            continue_first.recv().unwrap();
-            first_vm.helper_gone.store(true, Relaxed);
-            *first_vm.block_observe.lock().unwrap() = Some((entered, stay_blocked));
-            reported.send(blocked.dispatch(Event::Tick)).unwrap();
-            assert_eq!(blocked.record_request(), Err(Outcome::DriverTimedOut));
-            retry_first.recv().unwrap();
-            first_vm.helper_gone.store(false, Relaxed);
-            blocked.dispatch(Event::Tick).report
-        },
-    )
-    .unwrap();
+    let runner = std::thread::spawn(move || {
+        let clock = Arc::new(ManualWait::default());
+        let mut first_store = first_store;
+        let mut blocked = open_manual(&first_vm, &mut first_store, clock.clone()).unwrap();
+        launch(&mut blocked, 8 * SECOND);
+        continue_first.recv().unwrap();
+        first_vm.helper_gone.store(true, Relaxed);
+        *first_vm.block_observe.lock().unwrap() = Some((entered, stay_blocked));
+        clock.expire_after(1, call_started);
+        let report = blocked.dispatch(Event::Tick);
+        timed.send(()).unwrap();
+        reported.send(report).unwrap();
+        assert_eq!(blocked.record_request(), Err(Outcome::DriverTimedOut));
+        retry_first.recv().unwrap();
+        first_vm.helper_gone.store(false, Relaxed);
+        blocked.dispatch(Event::Tick).report
+    });
 
     begin.send(()).unwrap();
-    call_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    timeout_seen.recv_timeout(Duration::from_secs(5)).unwrap();
     // The first worker is still waiting on the channel. The second stops
     // through its own binding before the simulated watchdog fires.
     other.advance(SECOND);
@@ -1068,7 +1061,7 @@ fn blocked_driver_times_out_while_the_other_instance_stops() {
     assert_eq!(first.physical().state, VmState::Running);
     release.send(()).unwrap();
     retry.send(()).unwrap();
-    let confirmed = runner.join().unwrap().unwrap();
+    let confirmed = runner.join().unwrap();
     assert_eq!(
         confirmed.emergency_stop,
         Some(EmergencyStopResult::Driver(
@@ -1246,22 +1239,15 @@ fn emergency_reports_driver_error_unknown_generation_and_timeout() {
         record: Some(initial_record(TARGET, PLACEMENT)),
         ..MemoryStore::default()
     };
-    let mut runner = open(
-        &vm,
-        &mut store,
-        origin(8, 1).boot,
-        limits(),
-        true,
-        true,
-        Duration::from_millis(300),
-    );
+    let clock = std::sync::Arc::new(ManualWait::default());
+    let mut runner = open_manual(&vm, &mut store, clock.clone()).unwrap();
     let (entered, started) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
     *vm.block_observe.lock().unwrap() = Some((entered, blocked));
     vm.memory
         .inject(Operation::ContinuousNow, Injection::Before, error);
+    clock.expire_after(1, started);
     let timed_out = runner.dispatch(Event::Tick).report;
-    started.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(
         timed_out.emergency_stop,
         Some(EmergencyStopResult::TimedOut)
@@ -1284,4 +1270,144 @@ fn emergency_reports_driver_error_unknown_generation_and_timeout() {
         Some(EmergencyStopResult::GenerationUnknown)
     );
     assert_eq!(unresolved.stop_completed, None);
+}
+
+#[test]
+fn restored_authority_cannot_lower_the_receipt_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let mut store = FileStore::new(path.clone());
+    store.provision(first_placement(TARGET)).unwrap();
+    let older = std::fs::read(&path).unwrap();
+    let mut newer = store.load().unwrap();
+    newer.placement.epoch = 9;
+    newer.placement.incarnation = 9;
+    store.save(&newer).unwrap();
+    std::fs::write(&path, older).unwrap();
+    let vm = TestVm::new();
+    let mut binding = open(
+        &vm,
+        &mut store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        std::time::Duration::from_secs(2),
+    );
+    assert_eq!(
+        binding.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        binding.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
+    drop(binding);
+    assert!(store.load().is_err());
+}
+
+#[test]
+fn late_start_requires_fresh_inventory_before_a_definitive_stop() {
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+
+    let vm = TestVm::new();
+    let mut store = MemoryStore {
+        record: Some(initial_record(TARGET, PLACEMENT)),
+        ..MemoryStore::default()
+    };
+    let clock = Arc::new(ManualWait::default());
+    let mut binding = open_manual(&vm, &mut store, clock.clone()).unwrap();
+    launch(&mut binding, SECOND);
+    let earlier = vm.physical().generation;
+    vm.advance(SECOND);
+    binding.dispatch(Event::Tick);
+    let grant = mint(&mut binding, PLACEMENT, 8 * SECOND);
+    binding.dispatch(Event::Authority(&grant));
+
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    *vm.block_start.lock().unwrap() = Some((entered, blocked));
+    clock.expire_after(1, started); // Clock read, then StartPaused.
+    let timed_out = binding.dispatch(Event::Start);
+    assert_eq!(timed_out.outcome, Some(Outcome::DriverTimedOut));
+    assert_eq!(timed_out.report.inventory.state, VmState::Unknown);
+    assert_eq!(
+        timed_out.report.emergency_stop,
+        Some(EmergencyStopResult::MutationPending)
+    );
+    assert_eq!(vm.physical().generation, earlier);
+
+    let mut replacement = MemoryStore::default();
+    assert!(matches!(
+        open_manual(&vm, &mut replacement, clock.clone()),
+        Err(Outcome::DriverTimedOut)
+    ));
+    release.send(()).unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = binding.dispatch(Event::Tick).report;
+        if report.inventory.state == VmState::Stopped {
+            assert_ne!(report.inventory.generation, earlier);
+            assert_eq!(report.inventory, vm.physical());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "late generation was not reconciled"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(clock.elapsed.load(Relaxed), 300_000_000);
+    assert_eq!(binding.record_request(), Err(Outcome::DriverTimedOut));
+}
+
+#[test]
+fn abandoned_worker_lease_prevents_replacement_until_it_returns() {
+    use std::{
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
+    let vm = TestVm::new();
+    let mut store = MemoryStore {
+        record: Some(initial_record(TARGET, PLACEMENT)),
+        ..MemoryStore::default()
+    };
+    let clock = Arc::new(ManualWait::default());
+    let mut binding = open_manual(&vm, &mut store, clock.clone()).unwrap();
+    let grant = mint(&mut binding, PLACEMENT, 8 * SECOND);
+    binding.dispatch(Event::Authority(&grant));
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    *vm.block_start.lock().unwrap() = Some((entered, blocked));
+    clock.expire_after(1, started);
+    assert_eq!(
+        binding.dispatch(Event::Start).outcome,
+        Some(Outcome::DriverTimedOut)
+    );
+    drop(binding);
+    assert!(matches!(
+        open_manual(&vm, &mut store, clock.clone()),
+        Err(Outcome::DriverTimedOut)
+    ));
+    release.send(()).unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match open_manual(&vm, &mut store, clock.clone()) {
+            Ok(recovered) => {
+                assert_eq!(recovered.report().inventory.state, VmState::Stopped);
+                break;
+            }
+            Err(Outcome::DriverTimedOut) => {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "worker lease was not released"
+                );
+                std::thread::yield_now();
+            }
+            Err(other) => panic!("unexpected recovery outcome {other:?}"),
+        }
+    }
 }

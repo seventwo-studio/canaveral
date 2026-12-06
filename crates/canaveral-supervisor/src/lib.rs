@@ -5,7 +5,7 @@ mod record;
 mod state;
 mod timing;
 
-pub use driver::{Dispatch, DriverBinding};
+pub use driver::{Dispatch, DriverBinding, DriverWaitClock};
 pub use record::{FileStore, FirstPlacement, Record, RecordError, Store};
 pub use state::{
     Admission, AppliedPlacement, ClockOrigin, Command, Completion, Condition, Config, Decision,
