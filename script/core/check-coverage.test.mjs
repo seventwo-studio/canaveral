@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities } from './check-coverage.mjs';
 
 function fixture() {
   const command = 'cargo test --locked';
@@ -33,6 +33,16 @@ test('snapshot receiver and compaction limits are derived from Rust', () => {
   assert.ok(limits.includes('compaction.entries'));
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
+});
+
+test('replication traits, limits, membership and gate changes are derived from Rust', () => {
+  const names = replicationCapabilities();
+  assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
+  assert.ok(names['membership-op'].includes('transition'));
+  assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['gate-change'].includes('Purge'));
+  assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });
 
 test('missing or ignored test fails', () => {

@@ -14,6 +14,7 @@ const foundation = 'core/foundation';
 const domain = 'crates/canaveral-domain/src';
 const daemon = 'crates/canaverald/src';
 const store = 'crates/canaveral-store/src';
+const replication = `${store}/replication`;
 const rustRuns = [
   {
     job: foundation,
@@ -60,6 +61,25 @@ export function configLimits() {
   ];
 }
 
+export function replicationCapabilities() {
+  const methods = /^    (?:pub )?(?:async )?fn (\w+)\b/gm;
+  const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  return {
+    trait: [
+      ...['Clock', 'SendFrames', 'ReceiveFrames', 'Transport'].flatMap(name =>
+        rustMembers(`${replication}/transport.rs`, `pub trait ${name}\\b`, methods)
+          .map(method => `${name}.${method}`)),
+      ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
+        .map(method => `ConsensusGate.${method}`),
+    ],
+    'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),
+    'gate-change': rustMembers(`${replication}/persistence.rs`, 'pub enum DurableChange', variants),
+    'replication-limit': [...read(`${replication}/mod.rs`).matchAll(/^(?:pub )?const (MAX_\w+):/gm)]
+      .map(match => match[1]),
+  };
+}
+
 function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
@@ -95,10 +115,14 @@ function deriveCapabilities(contract, cli) {
     [`${domain}/apply.rs`, 'Transaction'],
     // Register the public driver and adapter traits as their packages land.
   ];
+  const replicationSurface = replicationCapabilities();
   add('trait', traits.flatMap(([path, name]) =>
     rustMembers(path, `pub trait ${name}\\b`, /^    (?:async )?fn (\w+)\b/gm)
       .map(method => `${name}.${method}`),
-  ));
+  ).concat(replicationSurface.trait));
+  for (const [kind, names] of Object.entries(replicationSurface)) {
+    if (kind !== 'trait') add(kind, names);
+  }
   return sources;
 }
 

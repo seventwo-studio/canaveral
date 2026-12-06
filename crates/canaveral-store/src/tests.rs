@@ -134,7 +134,7 @@ async fn sign_in(store: &SqliteStore, account_id: Uuid, session: Verifier) {
     assert!(matches!(result, Ok(Outcome::V1(Applied::Session(_)))));
 }
 
-fn edit(seq: u64) -> Command {
+pub(super) fn edit(seq: u64) -> Command {
     command(
         operator(),
         seq,
@@ -156,7 +156,7 @@ fn installed(outcome: Outcome) -> Installation {
     value
 }
 
-async fn read_installation(store: &SqliteStore) -> Versioned<View> {
+pub(super) async fn read_installation(store: &SqliteStore) -> Versioned<View> {
     store
         .read(Query {
             actor: operator(),
@@ -1395,7 +1395,7 @@ async fn snapshots_round_trip_conformance() {
         for boundary in (65_536..length).step_by(65_536) {
             snapshot.snapshot.rewind().unwrap();
             let mut prefix = tempfile::tempfile().unwrap();
-            std::io::copy(&mut (&mut snapshot.snapshot).take(boundary), &mut prefix).unwrap();
+            std::io::copy(&mut (&mut *snapshot.snapshot).take(boundary), &mut prefix).unwrap();
             assert!(
                 snapshot::install(&receiver.database, snapshot.meta.clone(), prefix)
                     .await

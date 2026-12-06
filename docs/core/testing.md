@@ -103,8 +103,8 @@ boundaries before killing it.
 
 The [scheduled workflow](../../.github/workflows/core-soak.yaml) has a
 30-minute limit per Linux or macOS runner. It repeats every store and daemon
-test binary three times, runs the extended seeded crash soak and runs the
-two ignored store measurements. The summary records each run's result and
+test binary three times, runs the extended crash and replication schedules,
+and runs the two ignored store measurements. The summary records each run's result and
 seed. A measurement is diagnostic and has no shared-runner throughput gate.
 Reproduce with `CANAVERAL_TEST_SEED=1729 bash script/core/repeat-tests.sh`.
 
