@@ -4,7 +4,7 @@ use crate::{
     tests::{bootstrap, edit, leader_test_command, read_installation},
     CompactionOptions, OpenOptions, SqliteStore, StartupOptions,
 };
-use canaveral_domain::Store;
+use canaveral_domain::{StorageResult, Store};
 use openraft::{async_runtime::WatchReceiver, RaftLogReader, ServerState};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -164,6 +164,8 @@ struct TestGate {
     saw_command: AtomicBool,
     loss_subject: StateLock<Option<LossSubject>>,
     loss_admission: StateLock<Vec<(AssignedConfiguration, LeaderCommandPhase)>>,
+    loss_bounds: StateLock<Option<[Option<u64>; 3]>>,
+    loss_clock_after_preflight: StateLock<Option<RenewalInstant>>,
     renewal_instant: StateLock<Option<RenewalInstant>>,
     refuse_renewal_signing: AtomicBool,
     relay_node: StateLock<Option<(PeerIdentity, canaveral_domain::NodeActor)>>,
@@ -215,7 +217,8 @@ impl ConsensusGate for TestGate {
     }
 
     fn loss_subject(&self, command: &Command) -> Option<LossSubject> {
-        (command == &leader_test_command())
+        let Command::V2(body) = command;
+        matches!(body.mutation, canaveral_domain::Mutation::SignIn { session_id, .. } if session_id == Uuid::from_u128(6_200))
             .then(|| *self.loss_subject.lock().unwrap())
             .flatten()
     }
@@ -226,13 +229,94 @@ impl ConsensusGate for TestGate {
         phase: LeaderCommandPhase,
         _: LossSubject,
         _: &Command,
-        _: &mut GateState<'_>,
+        state: &mut GateState<'_>,
     ) -> io::Result<GateDecision> {
+        if matches!(phase, LeaderCommandPhase::Confirmation { .. })
+            && state.get("hold-loss-confirmation")?.is_some()
+        {
+            self.deferred_suffix.notify_one();
+            return Ok(GateDecision::Refuse);
+        }
         self.loss_admission
             .lock()
             .unwrap()
             .push((assigned.clone(), phase));
         Ok(GateDecision::Allow)
+    }
+
+    fn authorize_timed_loss(
+        &self,
+        admission: &LossAdmission<'_>,
+        _: &Command,
+        _: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        // The fixture expects two protected executions. The third is unprotected.
+        let wait = match *self.loss_bounds.lock().unwrap() {
+            None => 0,
+            Some([Some(first), Some(second), _]) => first.max(second),
+            Some(_) => return false,
+        };
+        let start = admission
+            .grant_cutoff
+            .map_or(admission.installation.elapsed_nanos, |grant| {
+                grant
+                    .at
+                    .elapsed_nanos
+                    .max(admission.installation.elapsed_nanos)
+            });
+        let allowed = admission.sampled_at.elapsed_nanos.saturating_sub(start) >= wait;
+        if allowed && matches!(admission.phase, LeaderCommandPhase::Confirmation { .. }) {
+            if let Some(sample) = self.loss_clock_after_preflight.lock().unwrap().take() {
+                *self.renewal_instant.lock().unwrap() = Some(sample);
+            }
+        }
+        allowed
+    }
+
+    fn validate_loss_target(
+        &self,
+        subject: LossSubject,
+        _: &Command,
+        _: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        *self.loss_subject.lock().unwrap() == Some(subject)
+    }
+
+    fn lookup_loss_outcome(
+        &self,
+        command: &Command,
+        rows: &dyn canaveral_domain::Reader,
+    ) -> StorageResult<Option<Outcome>> {
+        use canaveral_domain::{Applied, ErrorCode, Mutation, Record, RecordKey};
+        let Command::V2(body) = command;
+        let Mutation::SignIn {
+            account_id,
+            session_id,
+            verifier,
+            expires_at,
+            ..
+        } = body.mutation
+        else {
+            return Ok(None);
+        };
+        if rows
+            .get(&RecordKey::SessionId(account_id, session_id))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let outcome = match rows.get(&RecordKey::Session(verifier))? {
+            Some(Record::Session { session, .. })
+                if session.id == session_id
+                    && session.account_id == account_id
+                    && session.created_at == body.at
+                    && session.expires_at == expires_at =>
+            {
+                Applied::Session(session)
+            }
+            _ => Applied::Rejected(ErrorCode::OperationConflict),
+        };
+        Ok(Some(outcome.into()))
     }
 
     fn renewal_clock(&self) -> Option<RenewalInstant> {
@@ -419,6 +503,16 @@ impl Group {
 
     async fn start_group(seed: u64, count: usize, gate_mode: GateMode, managed: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
+        Self::start_group_in(seed, count, gate_mode, managed, directory).await
+    }
+
+    async fn start_group_in(
+        seed: u64,
+        count: usize,
+        gate_mode: GateMode,
+        managed: bool,
+        directory: tempfile::TempDir,
+    ) -> Self {
         let clock = Arc::new(TokioClock);
         let network = MemoryNetwork::new(seed, clock);
         let install = Uuid::from_u128(50_000 + u128::from(seed));
@@ -6478,9 +6572,737 @@ fn loss_entry_identity(entry: &crate::raft::Entry) -> EntryIdentity {
     }
 }
 
+fn loss_clock(gate: &TestGate, origin: u128, elapsed_nanos: u64) {
+    *gate.renewal_instant.lock().unwrap() = Some(RenewalInstant {
+        origin: Uuid::from_u128(origin),
+        elapsed_nanos,
+    });
+}
+
+async fn make_loss_group(
+    seed: u64,
+    directory: tempfile::TempDir,
+) -> (Group, LeaderCommandAuthority) {
+    let group = Group::start_group_in(seed, 3, GateMode::Test, false, directory).await;
+    let authority = group.node(0).leader_command_authority().await.unwrap();
+    for replica in 0..3 {
+        *group.gates[replica].loss_subject.lock().unwrap() = Some(LossSubject {
+            node_id: Uuid::from_u128(99_400),
+            incarnation: 2,
+        });
+        loss_clock(&group.gates[replica], 100 + replica as u128, 10);
+        group
+            .node(replica)
+            .pin_renewal_roster(authority.membership)
+            .await
+            .unwrap();
+        if replica != 0 {
+            group.gates[replica]
+                .postpone_campaign
+                .store(true, Ordering::Release);
+        }
+    }
+    (group, authority)
+}
+
+async fn hold_loss(store: &SqliteStore, hold: bool) {
+    store
+        .update_gate_state(move |state| {
+            if hold {
+                state.put("hold-loss-confirmation", b"yes")
+            } else {
+                state.remove("hold-loss-confirmation")
+            }
+        })
+        .await
+        .unwrap();
+}
+
+#[test]
+fn append_match_is_scoped_to_the_probe_or_exact_retry() {
+    let node = Uuid::from_u128(100);
+    let old = Vote::new_committed(1, node).leader_id().to_committed();
+    let next = Vote::new_committed(2, node).leader_id().to_committed();
+    let prefix = crate::raft::LogId::new(old, 3);
+    let replaced = crate::raft::LogId::new(old, 4);
+    let conflict = crate::raft::LogId::new(next, 4);
+    let retry = crate::raft::LogId::new(next, 5);
+    assert!(append_match_in_request(Some(prefix), &[], Some(prefix)));
+    assert!(!append_match_in_request(Some(prefix), &[], Some(replaced)));
+    assert!(!append_match_in_request(
+        Some(conflict),
+        &[retry],
+        Some(replaced)
+    ));
+    assert!(append_match_in_request(
+        Some(conflict),
+        &[retry],
+        Some(retry)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_deferral_keeps_prefix_probes_independent_and_requires_durable_retry() {
+    let seed = review_seed(299);
+    eprintln!("seed {seed}: confirmation deferral and prefix probes");
+    let (group, authority) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    for replica in 1..3 {
+        hold_loss(group.node(replica), true).await;
+    }
+    let leader = group.node(0);
+    let command = leader_test_command();
+    let Command::V2(mut unidentified) = command.clone();
+    unidentified.operation = None;
+    assert!(leader
+        .propose_leader_command(authority, Command::V2(unidentified))
+        .await
+        .is_err());
+    // The local-leader path is the only one that admits this command class.
+    for replica in 0..3 {
+        assert_eq!(
+            group.node(replica).propose(command.clone()).await.unwrap(),
+            rejected_leader_command()
+        );
+    }
+    assert!(group
+        .node(1)
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    let proposal = leader.propose_leader_command(authority, command.clone());
+    let unblock = async {
+        for replica in 1..3 {
+            let gate = &group.gates[replica];
+            tokio::time::timeout(TEST_TIMEOUT, gate.deferred_suffix.notified())
+                .await
+                .unwrap();
+            let mut prefix = gate.prefix_ack.subscribe();
+            let initial = *prefix.borrow_and_update();
+            tokio::time::timeout(TEST_TIMEOUT, prefix.wait_for(|count| *count > initial))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                group
+                    .node(replica)
+                    .oldest_historical_loss_pin()
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        let held = leader.oldest_historical_loss_pin().await.unwrap().unwrap();
+        assert!(leader.health().await.unwrap().last_applied < Some(held));
+        hold_loss(group.node(1), false).await;
+        held
+    };
+    let (receipt, held) = tokio::join!(proposal, unblock);
+    let receipt = receipt.unwrap();
+    assert_eq!(receipt.applied.index, held);
+    let mut backend = crate::raft::Backend(leader.database.clone());
+    use openraft::RaftLogReader;
+    let exact = loss_entry_identity(&backend.try_get_log_entries(held..=held).await.unwrap()[0]);
+    let evidence = leader.loss_commit_evidence(exact).await.unwrap().unwrap();
+    assert_eq!(evidence.committing_term, authority.term);
+    assert_eq!(evidence.issuer, authority.leader);
+    let mut stale = exact;
+    stale.position.index += 1;
+    assert_eq!(leader.loss_commit_evidence(stale).await.unwrap(), None);
+    assert_eq!(
+        leader.lookup_loss_outcome(command.clone()).await.unwrap(),
+        Some(receipt.outcome.clone())
+    );
+    assert_eq!(
+        group.node(2).oldest_historical_loss_pin().await.unwrap(),
+        None
+    );
+    leader.propose(edit(299)).await.unwrap();
+    hold_loss(group.node(2), false).await;
+    group.converge(0).await;
+    assert_eq!(
+        group.node(2).lookup_loss_outcome(command).await.unwrap(),
+        Some(receipt.outcome)
+    );
+    group.close().await;
+}
+
+async fn leave_loss_for_successor(
+    group: &mut Group,
+    authority: LeaderCommandAuthority,
+) -> EntryIdentity {
+    hold_loss(group.node(2), true).await;
+    let pause = Pause::default();
+    let successor = group.node(1).replication.as_ref().unwrap();
+    *successor.pause_loss_append_reply.lock().unwrap() = Some(pause.clone());
+    let lane = group.node(0).replication.as_ref().unwrap().clone();
+    let original = tokio::spawn(async move {
+        lane.write_leader_command(authority, leader_test_command())
+            .await
+    });
+    tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
+        .await
+        .unwrap();
+    let position = group
+        .node(1)
+        .oldest_historical_loss_pin()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(group.node(0).health().await.unwrap().last_applied < Some(position));
+    let mut backend = crate::raft::Backend(group.node(1).database.clone());
+    let exact = loss_entry_identity(
+        &backend
+            .try_get_log_entries(position..=position)
+            .await
+            .unwrap()[0],
+    );
+    assert_eq!(
+        group.node(1).loss_commit_evidence(exact).await.unwrap(),
+        None
+    );
+    group.stop(0).await;
+    pause.resume.notify_one();
+    assert!(original.await.unwrap().is_err());
+    for gate in &group.gates {
+        *gate.renewal_instant.lock().unwrap() = None;
+    }
+    hold_loss(group.node(2), false).await;
+    exact
+}
+
+#[tokio::test(start_paused = true)]
+async fn inherited_loss_commits_without_a_fresh_timer_under_its_successor() {
+    let seed = review_seed(300);
+    eprintln!("seed {seed}: inherit a durably matched confirmation");
+    let (mut group, authority) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    let exact = leave_loss_for_successor(&mut group, authority).await;
+    let command = leader_test_command();
+    group.gates[1]
+        .postpone_campaign
+        .store(false, Ordering::Release);
+    assert_eq!(group.leader(0).await, 1);
+    let leader = group.node(1);
+    let outcome = leader
+        .lookup_loss_outcome(command.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+    let proof = leader.loss_commit_evidence(exact).await.unwrap().unwrap();
+    assert!(proof.committing_term > exact.position.term);
+    assert_eq!(proof.issuer, group.identities[1]);
+    assert!(proof.committed_through.index > exact.position.index);
+    assert_eq!(leader.oldest_historical_loss_pin().await.unwrap(), None);
+    group.restart(0).await;
+    group.converge(1).await;
+    assert_eq!(
+        group.node(0).lookup_loss_outcome(command).await.unwrap(),
+        Some(outcome)
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_admission_rechecks_applied_grant_revision_and_clock_origin() {
+    let seed = review_seed(302);
+    eprintln!("seed {seed}: grant cutoff and clock origin races");
+    let (mut group, authority) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    let leader = group.node(0);
+    let gate = &group.gates[0];
+    *gate.loss_bounds.lock().unwrap() = Some([Some(2), Some(5), Some(100)]);
+    let command = leader_test_command();
+    // The first current-term quorum barrier establishes the anchor.
+    assert!(leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    loss_clock(gate, 100, 20);
+    let Command::V2(mut grant) = renewal_test_command();
+    let canaveral_domain::Mutation::SignIn { verifier, .. } = &mut grant.mutation else {
+        unreachable!();
+    };
+    let kind = canaveral_domain::CredentialKind::Session;
+    *verifier = kind
+        .verifier(&format!(
+            "{}BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+            kind.prefix()
+        ))
+        .unwrap();
+    let grant = leader
+        .propose_leader_command(authority, Command::V2(grant))
+        .await
+        .unwrap();
+    assert!(matches!(
+        grant.outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+    loss_clock(gate, 100, 24);
+    let before = leader.health().await.unwrap().last_applied;
+    assert!(leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    assert_eq!(leader.health().await.unwrap().last_applied, before);
+    for replica in 1..3 {
+        group.applied(replica, grant.applied.index).await;
+        assert_eq!(
+            group
+                .node(replica)
+                .renewal_cutoff()
+                .await
+                .unwrap()
+                .unwrap()
+                .at
+                .elapsed_nanos,
+            10
+        );
+    }
+
+    loss_clock(gate, 100, 25);
+    *gate.loss_bounds.lock().unwrap() = Some([Some(2), None, Some(100)]);
+    assert!(leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    *gate.loss_bounds.lock().unwrap() = Some([Some(2), Some(5), Some(100)]);
+    let lane = leader.replication.as_ref().unwrap();
+    for change in ["revision", "origin", "uncertain"] {
+        let pause = Pause::default();
+        *lane.pause_leader_confirmation.lock().unwrap() = Some(pause.clone());
+        let loss = leader.propose_leader_command(authority, command.clone());
+        let interrupt = async {
+            tokio::time::timeout(TEST_TIMEOUT, pause.entered.notified())
+                .await
+                .unwrap();
+            match change {
+                "revision" => leader
+                    .database
+                    .run(|handle| {
+                        // Keep the term, applied predecessor and clock identical.
+                        let mut state: serde_json::Value =
+                            crate::database::raft_state(&handle.connection, "renewal")?.unwrap();
+                        state["cutoff_revision"] =
+                            (state["cutoff_revision"].as_u64().unwrap() + 1).into();
+                        crate::database::save_raft_state(&handle.connection, "renewal", &state)
+                    })
+                    .await
+                    .unwrap(),
+                "origin" => loss_clock(gate, 200, 1_000),
+                "uncertain" => *gate.renewal_instant.lock().unwrap() = None,
+                _ => unreachable!(),
+            }
+            pause.resume.notify_one();
+        };
+        let (result, ()) = tokio::join!(loss, interrupt);
+        assert!(result.is_err(), "{change}");
+        assert_eq!(
+            leader.oldest_historical_loss_pin().await.unwrap(),
+            None,
+            "{change}"
+        );
+        assert_eq!(
+            leader.lookup_loss_outcome(command.clone()).await.unwrap(),
+            None
+        );
+        if change == "origin" {
+            assert!(leader
+                .propose_leader_command(authority, command.clone())
+                .await
+                .is_err());
+            loss_clock(gate, 200, 1_005);
+        }
+    }
+    // The failed phase must invalidate the old anchor even if the same
+    // origin reappears before another request samples the clock.
+    loss_clock(gate, 200, 1_010);
+    assert!(leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    loss_clock(gate, 300, 2_000);
+    assert!(leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    loss_clock(gate, 300, 2_005);
+    let receipt = leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        receipt.outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+
+    // Snapshots keep the domain result and conservatively rebase the local cutoff.
+    group.applied(1, receipt.applied.index).await;
+    let image = snapshot::build(&leader.database).await.unwrap();
+    loss_clock(&group.gates[1], 501, 3_000);
+    snapshot::install(&group.node(1).database, image.meta, image.snapshot)
+        .await
+        .unwrap();
+    group.stop(1).await;
+    group.restart(1).await;
+    assert_eq!(
+        group.node(1).renewal_cutoff().await.unwrap(),
+        Some(RenewalCutoff {
+            through: receipt.applied,
+            at: RenewalInstant {
+                origin: Uuid::from_u128(501),
+                elapsed_nanos: 3_000
+            },
+        })
+    );
+    assert_eq!(
+        group
+            .node(1)
+            .lookup_loss_outcome(command.clone())
+            .await
+            .unwrap(),
+        Some(receipt.outcome)
+    );
+    let Command::V2(mut changed) = command;
+    let canaveral_domain::Mutation::SignIn { expires_at, .. } = &mut changed.mutation else {
+        unreachable!();
+    };
+    *expires_at += 1;
+    assert_eq!(
+        group
+            .node(1)
+            .lookup_loss_outcome(Command::V2(changed))
+            .await
+            .unwrap(),
+        Some(
+            canaveral_domain::Applied::Rejected(canaveral_domain::ErrorCode::OperationConflict)
+                .into()
+        )
+    );
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_clock_change_after_preflight_stops_before_storage_credit() {
+    let seed = review_seed(304);
+    eprintln!("seed {seed}: clock origin changes after assigned confirmation preflight");
+    let (mut group, authority) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    let leader = group.node(0);
+    let original = leader.health().await.unwrap().last_applied.unwrap();
+    *group.gates[0].loss_clock_after_preflight.lock().unwrap() = Some(RenewalInstant {
+        origin: Uuid::from_u128(304),
+        elapsed_nanos: 100,
+    });
+    let command = leader_test_command();
+    assert!(leader
+        .propose_leader_command(authority, command.clone())
+        .await
+        .is_err());
+    leader
+        .raft
+        .wait(Some(TEST_TIMEOUT))
+        .metrics(
+            |metrics| metrics.running_state.is_err() || metrics.state == ServerState::Shutdown,
+            "loss clock changed after Raft accepted the append",
+        )
+        .await
+        .unwrap();
+    assert!(leader.gate_faulted());
+    assert_eq!(
+        leader.health().await.unwrap().last_applied,
+        Some(original + 1)
+    );
+    assert_eq!(leader.oldest_historical_loss_pin().await.unwrap(), None);
+    group.stop(0).await;
+    group.restart(0).await;
+    assert_eq!(group.leader(usize::MAX).await, 0);
+    let leader = group.node(0);
+    let next = leader.leader_command_authority().await.unwrap();
+    assert!(next.term > authority.term);
+    assert_eq!(
+        leader.lookup_loss_outcome(command.clone()).await.unwrap(),
+        None
+    );
+    *group.gates[0].loss_bounds.lock().unwrap() = Some([Some(2), Some(5), None]);
+    assert!(leader
+        .propose_leader_command(next, command.clone())
+        .await
+        .is_err());
+    loss_clock(&group.gates[0], 304, 105);
+    assert!(leader.propose_leader_command(next, command).await.is_ok());
+    group.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_loss_waits_from_each_new_leaders_installation() {
+    let seed = review_seed(305);
+    eprintln!("seed {seed}: two successive loss leader installations");
+    let (mut group, first) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    let command = leader_test_command();
+    for gate in &group.gates {
+        *gate.loss_bounds.lock().unwrap() = Some([Some(2), Some(5), None]);
+    }
+    assert!(group
+        .node(0)
+        .propose_leader_command(first, command.clone())
+        .await
+        .is_err());
+    group.gates[0]
+        .postpone_campaign
+        .store(true, Ordering::Release);
+    group.stop(0).await;
+    group.gates[1]
+        .postpone_campaign
+        .store(false, Ordering::Release);
+    assert_eq!(group.leader(0).await, 1);
+    loss_clock(&group.gates[1], 101, 100);
+    let second = group.node(1).leader_command_authority().await.unwrap();
+    assert!(second.term > first.term);
+    assert!(group
+        .node(1)
+        .propose_leader_command(second, command.clone())
+        .await
+        .is_err());
+    group.restart(0).await;
+    let through = group.node(1).leader_barrier().await.unwrap().through.index;
+    group.applied(0, through).await;
+    group.applied(2, through).await;
+    group.stop(1).await;
+    group.gates[2]
+        .postpone_campaign
+        .store(false, Ordering::Release);
+    assert_eq!(group.leader(1).await, 2);
+    loss_clock(&group.gates[2], 102, 500);
+    let third = group.node(2).leader_command_authority().await.unwrap();
+    assert!(third.term > second.term);
+    assert!(group
+        .node(2)
+        .propose_leader_command(third, command.clone())
+        .await
+        .is_err());
+    loss_clock(&group.gates[2], 102, 505);
+    let receipt = group
+        .node(2)
+        .propose_leader_command(third, command)
+        .await
+        .unwrap();
+    assert!(matches!(
+        receipt.outcome,
+        Outcome::V1(canaveral_domain::Applied::Session(_))
+    ));
+    group.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loss_match_crash_child() {
+    use crate::tests::{Fault, Point};
+    let Some(parent) = std::env::var_os("CANAVERAL_LOSS_MATCH_DIR") else {
+        return;
+    };
+    let directory = tempfile::tempdir_in(parent).unwrap();
+    let (mut group, authority) = make_loss_group(301, directory).await;
+    let trial = std::env::var("CANAVERAL_LOSS_MATCH_POINT").unwrap();
+    if matches!(
+        trial.as_str(),
+        "before-inherited-apply" | "after-inherited-apply"
+    ) {
+        let exact = leave_loss_for_successor(&mut group, authority).await;
+        println!("LOSS_GROUP {}", group.directory.path().display());
+        println!("LOSS_SLOT {}", exact.position.index);
+        let point = if trial == "before-inherited-apply" {
+            Point::BeforeLossResolutionCommit
+        } else {
+            Point::AfterLossResolutionCommit
+        };
+        group
+            .node(1)
+            .database
+            .run(move |handle| {
+                handle.fault = Some(Fault::Park(point));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        group.gates[1]
+            .postpone_campaign
+            .store(false, Ordering::Release);
+        return std::future::pending::<()>().await;
+    }
+    let leader = group.node(0);
+    let predecessor = leader.health().await.unwrap().last_applied.unwrap();
+    println!("LOSS_GROUP {}", group.directory.path().display());
+    println!("LOSS_SLOT {}", predecessor + 2);
+    let point = match trial.as_str() {
+        "before" => Point::BeforeLossMatchCommit,
+        "after" => Point::AfterLossMatchCommit,
+        _ => unreachable!(),
+    };
+    leader
+        .database
+        .run(move |handle| {
+            handle.fault = Some(Fault::Park(point));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let _ = leader
+        .propose_leader_command(authority, leader_test_command())
+        .await;
+    std::future::pending::<()>().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn loss_commit_frontier_survives_sigkill_before_local_apply() {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::io::AsyncBufReadExt;
+    for boundary in [
+        "before",
+        "after",
+        "before-inherited-apply",
+        "after-inherited-apply",
+    ] {
+        eprintln!("seed 301: SIGKILL {boundary} durable matching frontier");
+        let parent = tempfile::tempdir().unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "replication::tests::loss_match_crash_child",
+                "--nocapture",
+            ])
+            .env("CANAVERAL_LOSS_MATCH_DIR", parent.path())
+            .env("CANAVERAL_LOSS_MATCH_POINT", boundary)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = child.spawn().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let (directory, slot): (std::path::PathBuf, u64) =
+            tokio::time::timeout(TEST_TIMEOUT, async {
+                let mut directory = None;
+                let mut slot = None;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if let Some(path) = line.strip_prefix("LOSS_GROUP ") {
+                        directory = Some(path.into());
+                    }
+                    if let Some(value) = line.strip_prefix("LOSS_SLOT ") {
+                        slot = Some(value.parse().unwrap());
+                    }
+                    if line == "STORE_CHILD PARKED" {
+                        return (directory.unwrap(), slot.unwrap());
+                    }
+                }
+                panic!("loss match child exited at {boundary}");
+            })
+            .await
+            .unwrap();
+        child.start_kill().unwrap();
+        assert_eq!(child.wait().await.unwrap().signal(), Some(9));
+        let mut durable_matches = 0;
+        for replica in 0..3 {
+            let marker = StoreMarker {
+                installation_id: Uuid::from_u128(50_301),
+                node_id: Uuid::from_u128(100 + replica),
+                epoch: 1,
+            };
+            let db = Database::open(
+                directory.join(replica.to_string()).join("state.db"),
+                crate::database::OpenMode::Existing(marker.into()),
+            )
+            .unwrap();
+            let (pin, applied, committed, outcome) = db
+                .run(move |handle| {
+                    let tx = &handle.connection;
+                    Ok((
+                        super::loss_history::pins_in(tx, slot, slot)?,
+                        crate::raft::last_applied(tx)?.unwrap().index,
+                        super::loss_history::recover_committed(tx)?.map(|position| position.index),
+                        TestGate::default().lookup_loss_outcome(
+                            &leader_test_command(),
+                            &crate::records::Rows::new(tx, None),
+                        )?,
+                    ))
+                })
+                .await
+                .unwrap();
+            if pin || applied >= slot {
+                durable_matches += 1;
+            }
+            if replica == 0 && matches!(boundary, "before" | "after") {
+                assert!(pin);
+                assert_eq!(applied, slot - 1);
+                assert_eq!(committed, (boundary == "after").then_some(slot));
+            }
+            if replica == 1 && boundary.ends_with("inherited-apply") {
+                let was_applied = boundary == "after-inherited-apply";
+                assert_eq!(pin, !was_applied);
+                assert_eq!(applied >= slot, was_applied);
+                assert_eq!(outcome.is_some(), was_applied);
+                assert!(committed > Some(slot));
+            }
+            db.close().await.unwrap();
+        }
+        assert!(
+            durable_matches >= 2,
+            "{boundary}: matching quorum must already be durable"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn loss_apply_refuses_a_raft_member_and_resolves_its_slot() {
+    use openraft::storage::{IOFlushed, RaftLogStorage, RaftStateMachine};
+    let seed = review_seed(303);
+    eprintln!("seed {seed}: target role changed before loss apply");
+    let (group, authority) = make_loss_group(seed, tempfile::tempdir().unwrap()).await;
+    let follower = group.node(1);
+    let last = group.node(0).health().await.unwrap().last_applied.unwrap();
+    group.applied(1, last).await;
+    let mut backend = crate::raft::Backend(follower.database.clone());
+    let prior = backend.try_get_log_entries(last..=last).await.unwrap()[0].log_id;
+    let [intent, confirmation, _] = loss_fixture_entries(authority, prior);
+    backend
+        .append(vec![intent.clone()], IOFlushed::noop())
+        .await
+        .unwrap();
+    backend
+        .apply(futures_util::stream::iter([Ok((intent, None))]))
+        .await
+        .unwrap();
+    backend
+        .append(vec![confirmation.clone()], IOFlushed::noop())
+        .await
+        .unwrap();
+    assert_eq!(
+        follower.oldest_historical_loss_pin().await.unwrap(),
+        Some(confirmation.log_id.index)
+    );
+    // Simulate a bad adapter reporting a different, voting subject at apply.
+    *group.gates[1].loss_subject.lock().unwrap() = Some(LossSubject {
+        node_id: group.id(0),
+        incarnation: 1,
+    });
+    let index = confirmation.log_id.index;
+    backend
+        .apply(futures_util::stream::iter([Ok((confirmation, None))]))
+        .await
+        .unwrap();
+    assert_eq!(follower.oldest_historical_loss_pin().await.unwrap(), None);
+    assert_eq!(follower.health().await.unwrap().last_applied, Some(index));
+    let outcome = follower
+        .database
+        .snapshot(|rows| TestGate::default().lookup_loss_outcome(&leader_test_command(), rows))
+        .await
+        .unwrap();
+    assert_eq!(outcome, None);
+    group.close().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence() {
-    use openraft::storage::{RaftLogStorage, RaftStateMachine};
+    use openraft::storage::RaftLogStorage;
     let seed = review_seed(296);
     println!("seed {seed}: exact loss append evidence");
     let mut group = Group::start_group(seed, 2, GateMode::Test, true).await;
@@ -6514,16 +7336,24 @@ async fn loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidenc
         .unwrap();
     let vote = backend.read_vote().await.unwrap().unwrap();
     let [intent, confirmation, _] = loss_fixture_entries(authority, predecessor.log_id);
+    loss_clock(&group.gates[0], 101, 10);
+    leader
+        .replication
+        .as_ref()
+        .unwrap()
+        .prepare_loss(authority)
+        .await
+        .unwrap();
     assert_eq!(
         super::persistence::admit_local(
             &leader.database,
             group.identities[0],
             vote,
-            vec![intent.payload.clone(), confirmation.payload.clone()],
+            vec![intent.payload.clone()],
         )
         .await
         .unwrap(),
-        Some((predecessor.log_id, confirmation.log_id))
+        Some((predecessor.log_id, intent.log_id))
     );
     assert_eq!(
         leader
@@ -6588,8 +7418,30 @@ async fn loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidenc
     ));
     assert!(matches!(
         lane.dispatch(group.identities[0], request(vec![intent.clone(), confirmation.clone()]), &mut None).await.unwrap(),
-        Response::Append(Ok(Some(id)), _) if id == confirmation.log_id
+        Response::Append(Ok(Some(id)), _) if id == intent.log_id
     ));
+    for (entries, committed) in [
+        (Vec::new(), intent.log_id),
+        (vec![confirmation.clone()], intent.log_id),
+    ] {
+        let is_probe = entries.is_empty();
+        assert!(matches!(
+            lane.dispatch(
+                group.identities[0],
+                Request::Append(AppendEntriesRequest {
+                    vote,
+                    prev_log_id: Some(intent.log_id),
+                    entries,
+                    leader_commit: Some(committed),
+                }, false),
+                &mut None,
+            ).await.unwrap(),
+            Response::Append(Ok(Some(id)), _) if id == if is_probe { intent.log_id } else { confirmation.log_id }
+        ));
+        if is_probe {
+            group.applied(1, intent.log_id.index).await;
+        }
+    }
     for (entry, prior, phase) in [
         (&intent, &predecessor, LeaderCommandPhase::Intent),
         (
@@ -6645,10 +7497,6 @@ async fn loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidenc
         id
     );
     let intent_identity = loss_entry_identity(&intent);
-    backend
-        .apply(futures_util::stream::iter([Ok((intent.clone(), None))]))
-        .await
-        .unwrap();
     let _image = snapshot::build(&follower.database).await.unwrap();
     backend.purge(intent.log_id).await.unwrap();
     assert_eq!(
@@ -6704,11 +7552,19 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
         .unwrap()
         .log_id;
     let staged = loss_fixture_entries(authority, base);
-    let [_, first, neighbor] = staged.each_ref().map(|entry| entry.log_id);
+    let [intent, first, neighbor] = staged.each_ref().map(|entry| entry.log_id);
+    backend
+        .append(vec![staged[0].clone()], IOFlushed::noop())
+        .await
+        .unwrap();
+    backend
+        .apply(futures_util::stream::iter([Ok((staged[0].clone(), None))]))
+        .await
+        .unwrap();
     use openraft::type_config::TypeConfigExt;
     let (signal, flushed) = crate::raft::Types::oneshot();
     backend
-        .append(staged.to_vec(), IOFlushed::signal(signal))
+        .append(vec![staged[1].clone()], IOFlushed::signal(signal))
         .await
         .unwrap();
     flushed.await.unwrap().unwrap();
@@ -6720,6 +7576,35 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
             .len(),
         1
     );
+    // Consecutive unresolved slots cannot arise with the applied-predecessor
+    // restriction. Inject a neighboring pin to exercise exact retirement.
+    let mut additional = follower
+        .historical_loss_pins(first.index)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    additional.assigned.entry = loss_entry_identity(&staged[2]);
+    additional.assigned.predecessor = loss_entry_identity(&staged[1]);
+    follower
+        .database
+        .run(move |handle| {
+            let digest = additional.assigned.entry.digest.into_bytes();
+            handle
+                .connection
+                .execute(
+                    "INSERT INTO loss_pins VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        crate::database::sql_index(neighbor.index)?,
+                        digest.as_slice(),
+                        crate::database::encode(&additional)?
+                    ],
+                )
+                .map_err(crate::database::sql_error)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert_eq!(
         follower
             .historical_loss_pins(neighbor.index)
@@ -6732,7 +7617,7 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
     snapshot::install(&follower.database, before.meta, before.snapshot)
         .await
         .unwrap();
-    backend.truncate_after(Some(base)).await.unwrap();
+    backend.truncate_after(Some(intent)).await.unwrap();
     drop(backend);
     group.stop(1).await;
     group.restart(1).await;
@@ -6761,7 +7646,7 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
     });
     let mut backend = crate::raft::Backend(follower.database.clone());
     backend
-        .append(conflicts.to_vec(), IOFlushed::noop())
+        .append(conflicts[1..].to_vec(), IOFlushed::noop())
         .await
         .unwrap();
     let mut leader_backend = crate::raft::Backend(group.node(0).database.clone());
@@ -6783,12 +7668,12 @@ async fn loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error(
     );
     assert_eq!(
         follower.health().await.unwrap().last_applied,
-        Some(base.index)
+        Some(intent.index)
     );
 
     backend
         .apply(futures_util::stream::iter(
-            conflicts[..2]
+            conflicts[1..2]
                 .iter()
                 .cloned()
                 .map(|entry| Ok((entry, None))),
@@ -6877,7 +7762,7 @@ async fn loss_history_crash_child() {
         node_id: Uuid::from_u128(99_300),
         incarnation: 1,
     });
-    options.gate = gate;
+    options.gate = gate.clone();
     let store = SqliteStore::create_replicated(path, OpenOptions::default(), options)
         .await
         .unwrap();
@@ -6896,6 +7781,32 @@ async fn loss_history_crash_child() {
         .unwrap()
         .log_id;
     let staged = loss_fixture_entries(authority, base);
+    loss_clock(&gate, 101, 10);
+    store
+        .replication
+        .as_ref()
+        .unwrap()
+        .prepare_loss(authority)
+        .await
+        .unwrap();
+    let vote = backend.read_vote().await.unwrap().unwrap();
+    assert!(super::persistence::admit_local(
+        &store.database,
+        local,
+        vote,
+        vec![staged[0].payload.clone()]
+    )
+    .await
+    .unwrap()
+    .is_some());
+    backend
+        .append(vec![staged[0].clone()], IOFlushed::noop())
+        .await
+        .unwrap();
+    backend
+        .apply(futures_util::stream::iter([Ok((staged[0].clone(), None))]))
+        .await
+        .unwrap();
     let slot = staged[1].log_id.index;
     println!("LOSS_SLOT {slot}");
     let point = match trial.as_str() {
@@ -6917,8 +7828,17 @@ async fn loss_history_crash_child() {
             .await
             .unwrap();
     }
+    assert!(super::persistence::admit_local(
+        &store.database,
+        local,
+        vote,
+        vec![staged[1].payload.clone()]
+    )
+    .await
+    .unwrap()
+    .is_some());
     backend
-        .append(staged.to_vec(), IOFlushed::noop())
+        .append(vec![staged[1].clone()], IOFlushed::noop())
         .await
         .unwrap();
     if matches!(point, Point::SnapshotPublish | Point::SnapshotInstalled) {
@@ -6935,9 +7855,12 @@ async fn loss_history_crash_child() {
             .await
             .unwrap();
     } else {
-        backend.truncate_after(Some(base)).await.unwrap();
+        backend
+            .truncate_after(Some(staged[0].log_id))
+            .await
+            .unwrap();
         let vote = Vote::new_committed(authority.term + 1, local.node_id);
-        let conflicts = staged[..2]
+        let conflicts = staged[1..2]
             .iter()
             .map(|old| crate::raft::Entry {
                 log_id: crate::raft::LogId::new(vote.leader_id().to_committed(), old.log_id.index),
@@ -7034,22 +7957,21 @@ async fn loss_history_survives_sigkill_on_either_side_of_durable_boundaries() {
             !matches!(trial, "before-append" | "after-apply"),
             "{trial}"
         );
-        assert_eq!(neighbor, trial != "before-append", "{trial}");
+        assert!(!neighbor, "{trial}");
         assert_eq!(
             applied,
             if trial == "after-apply" {
                 slot
             } else {
-                slot - 2
+                slot - 1
             },
             "{trial}"
         );
         assert_eq!(
             tail,
             match trial {
-                "before-append" => slot - 2,
-                "before-apply" | "after-apply" => slot,
-                _ => slot + 1,
+                "before-append" => slot - 1,
+                _ => slot,
             },
             "{trial}"
         );

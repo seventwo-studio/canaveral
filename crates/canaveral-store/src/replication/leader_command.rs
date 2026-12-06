@@ -169,7 +169,7 @@ impl SqliteStore {
 }
 
 impl Replication {
-    async fn command_authority(&self) -> io::Result<LeaderCommandAuthority> {
+    pub(super) async fn command_authority(&self) -> io::Result<LeaderCommandAuthority> {
         let local = self.local;
         self.node()?
             .with_raft_state(move |state| {
@@ -193,7 +193,7 @@ impl Replication {
             .ok_or_else(unavailable)
     }
 
-    async fn write_leader_command(
+    pub(super) async fn write_leader_command(
         &self,
         authority: LeaderCommandAuthority,
         command: Command,
@@ -209,7 +209,6 @@ impl Replication {
                     node_id: self.local.node_id,
                 },
             )
-            || self.options.gate.loss_subject(&command).is_some()
             || !self.requires_leader_proof(&command)
         {
             return Err(refused());
@@ -219,6 +218,38 @@ impl Replication {
             .try_lock()
             .map_err(|_| unavailable())?;
         let renewal = self.options.gate.is_renewal(&command);
+        let loss = self.options.gate.loss_subject(&command).is_some();
+        let _membership = if loss {
+            if renewal
+                || self.options.gate.requires_single_voter(&command)
+                || !super::loss_history::has_operation(&command)
+            {
+                return Err(refused());
+            }
+            if self.command_authority().await? != authority {
+                return Err(unavailable());
+            }
+            let guard = self
+                .membership_operation
+                .try_lock()
+                .map_err(|_| unavailable())?;
+            let prepared = super::transport::deadline(
+                self.clock(),
+                super::RPC_TIMEOUT,
+                self.prepare_loss(authority),
+            )
+            .await;
+            if let Err(error) = prepared {
+                self.database
+                    .run(|handle| super::loss_history::save_anchor(&handle.connection, None))
+                    .await
+                    .map_err(crate::raft::io_error)?;
+                return Err(error);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         if renewal {
             if self.command_authority().await? != authority {
                 return Err(unavailable());

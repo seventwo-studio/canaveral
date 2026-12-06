@@ -834,12 +834,44 @@ coverage:
           - canaveral_store::replication::tests::loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence
   - capabilities:
       - loss-history-op:historical_loss_pins
+      - loss-history-op:oldest_historical_loss_pin
       - feature:atomic-historical-loss-pins
     checks:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::loss_history_retires_only_committed_slot_and_rolls_back_on_apply_error
           - canaveral_store::replication::tests::loss_history_survives_sigkill_on_either_side_of_durable_boundaries
+  - capabilities:
+      - trait:ConsensusGate.authorize_timed_loss
+      - trait:ConsensusGate.validate_loss_target
+      - feature:applied-grant-loss-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_admission_rechecks_applied_grant_revision_and_clock_origin
+          - canaveral_store::replication::tests::loss_history_binds_both_assigned_phases_and_refuses_overwritten_evidence
+          - canaveral_store::replication::tests::loss_apply_refuses_a_raft_member_and_resolves_its_slot
+          - canaveral_store::replication::tests::loss_clock_change_after_preflight_stops_before_storage_credit
+          - canaveral_store::replication::tests::fresh_loss_waits_from_each_new_leaders_installation
+  - capabilities:
+      - loss-history-op:loss_commit_evidence
+      - feature:durable-loss-confirmation
+      - feature:independent-loss-prefix-probes
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_deferral_keeps_prefix_probes_independent_and_requires_durable_retry
+          - canaveral_store::replication::tests::append_match_is_scoped_to_the_probe_or_exact_retry
+          - canaveral_store::replication::tests::inherited_loss_commits_without_a_fresh_timer_under_its_successor
+          - canaveral_store::replication::tests::loss_commit_frontier_survives_sigkill_before_local_apply
+  - capabilities:
+      - trait:ConsensusGate.lookup_loss_outcome
+      - loss-history-op:lookup_loss_outcome
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::loss_admission_rechecks_applied_grant_revision_and_clock_origin
+          - canaveral_store::replication::tests::inherited_loss_commits_without_a_fresh_timer_under_its_successor
   - capabilities:
       - trait:ConsensusGate.is_renewal
       - trait:ConsensusGate.renewal_clock

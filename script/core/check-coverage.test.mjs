@@ -62,7 +62,16 @@ test('replication traits, limits, membership and gate changes are derived from R
   assert.ok(names.trait.includes('ConsensusGate.apply_leader_command'));
   assert.ok(names['renewal-op'].includes('sign_renewal'));
   assert.ok(names['renewal-op'].includes('lookup_renewal_confirmation'));
-  assert.deepEqual(names['loss-history-op'], ['assigned_configuration', 'historical_loss_pins']);
+  assert.deepEqual(names['loss-history-op'], [
+    'assigned_configuration',
+    'historical_loss_pins',
+    'oldest_historical_loss_pin',
+    'loss_commit_evidence',
+    'lookup_loss_outcome',
+  ]);
+  assert.ok(names.trait.includes('ConsensusGate.authorize_timed_loss'));
+  assert.ok(names.trait.includes('ConsensusGate.validate_loss_target'));
+  assert.ok(names.trait.includes('ConsensusGate.lookup_loss_outcome'));
   assert.ok(names['renewal-error'].includes('RenewalMembershipChanged'));
   assert.ok(names.trait.includes('ConsensusGate.renewal_clock'));
   assert.ok(names['leader-command-op'].includes('propose_leader_command'));

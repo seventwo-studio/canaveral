@@ -145,6 +145,7 @@ struct State {
     membership_changed: bool,
     floor: Option<LogPosition>,
     cutoff: Option<RenewalInstant>,
+    cutoff_revision: u64,
     candidates: BTreeMap<u64, LeaderCommandAuthority>,
     evidence: BTreeMap<u64, RenewalCommitEvidence>,
     recover_committed: Option<LogId>,
@@ -179,9 +180,35 @@ fn continuous(cutoff: RenewalInstant, now: RenewalInstant) -> bool {
 fn recover(state: &mut State, now: Option<RenewalInstant>) {
     if state.floor.is_some()
         && !matches!((state.cutoff, now), (Some(cutoff), Some(now)) if continuous(cutoff, now))
+        && state.cutoff != now
     {
-        state.cutoff = now;
+        set_cutoff(state, now);
     }
+}
+
+fn set_cutoff(state: &mut State, at: Option<RenewalInstant>) {
+    state.cutoff = at;
+    state.cutoff_revision = state.cutoff_revision.saturating_add(1);
+}
+
+pub(super) fn loss_cutoff(
+    tx: &Connection,
+    sample: Option<RenewalInstant>,
+    rebase: bool,
+) -> StorageResult<(u64, Option<RenewalCutoff>, bool)> {
+    let mut state = read(tx)?;
+    let before = state.cutoff_revision;
+    if rebase {
+        recover(&mut state, sample);
+        if state.cutoff_revision != before {
+            save_raft_state(tx, STATE, &state)?;
+        }
+    }
+    let cutoff = state
+        .floor
+        .zip(state.cutoff)
+        .map(|(through, at)| RenewalCutoff { through, at });
+    Ok((state.cutoff_revision, cutoff, state.floor.is_some()))
 }
 
 fn observe(state: &mut State, applied: Option<&Roster>) {
@@ -198,6 +225,7 @@ pub(crate) async fn startup(db: &Database) -> StorageResult<()> {
     let database = db.clone();
     db.run(move |handle| {
         let tx = handle.connection.transaction().map_err(sql_error)?;
+        super::loss_history::startup(&tx, &database)?;
         if let Some(mut state) = raft_state::<State>(&tx, STATE)? {
             if state.pinned.is_some() && database.gate().is_none() {
                 return Err(canaveral_domain::StoreError::Unavailable);
@@ -378,7 +406,7 @@ pub(crate) fn installed(
     // A snapshot can cover grants this replica never applied. Charge the
     // receiver a full wait from installation using its own elapsed clock.
     state.floor = Some(LogPosition::from_log_id(&through));
-    state.cutoff = clock(db);
+    set_cutoff(&mut state, clock(db));
     state.candidates.retain(|index, _| *index > through.index);
     trim_evidence(&mut state, history, through.index);
     save_raft_state(tx, HISTORY, history)?;
@@ -402,7 +430,7 @@ pub(crate) fn applied(
     let mut state = read(tx)?;
     let mut history = history(tx)?;
     state.floor = Some(confirmation);
-    state.cutoff = clock(db);
+    set_cutoff(&mut state, clock(db));
     let grant = Grant {
         authority: request.authority,
         intent,
@@ -578,6 +606,10 @@ impl SqliteStore {
     ) -> Result<T, RenewalError> {
         let lane = self.replication.as_ref().ok_or(RenewalError::Unavailable)?;
         let authority = receipt.authority;
+        let _operation = lane
+            .leader_command_operation
+            .try_lock()
+            .map_err(unavailable)?;
         let intent = receipt.intent;
         let confirmation = receipt.applied;
         let node = lane.node().map_err(unavailable)?;

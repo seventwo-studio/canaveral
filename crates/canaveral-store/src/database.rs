@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 20;
-pub(crate) const RAFT_FORMAT: u32 = 17;
+pub(crate) const SCHEMA_VERSION: u32 = 21;
+pub(crate) const RAFT_FORMAT: u32 = 18;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -50,6 +50,7 @@ struct Connections {
     trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
     renewal_commit_pending: std::sync::atomic::AtomicBool,
+    loss_commit_pending: std::sync::atomic::AtomicBool,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
     size_probe_failures: std::sync::atomic::AtomicUsize,
@@ -310,6 +311,7 @@ impl Database {
                 trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
                 renewal_commit_pending: Default::default(),
+                loss_commit_pending: Default::default(),
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
                 size_probe_failures: Default::default(),
@@ -518,6 +520,18 @@ impl Database {
     pub(crate) fn set_renewal_commit_pending(&self, pending: bool) {
         self.connections
             .renewal_commit_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn loss_commit_pending(&self) -> bool {
+        self.connections
+            .loss_commit_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_loss_commit_pending(&self, pending: bool) {
+        self.connections
+            .loss_commit_pending
             .store(pending, std::sync::atomic::Ordering::Release);
     }
 
@@ -910,8 +924,12 @@ fn migrate(
                     .map_err(open_sql)?;
             }
             5..=19 => {}
-            SCHEMA_VERSION => {
+            20 => {
                 tx.execute_batch(include_str!("schema_v20.sql"))
+                    .map_err(open_sql)?;
+            }
+            SCHEMA_VERSION => {
+                tx.execute_batch(include_str!("schema_v21.sql"))
                     .map_err(open_sql)?;
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;
