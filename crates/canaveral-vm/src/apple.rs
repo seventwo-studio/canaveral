@@ -295,6 +295,49 @@ fn sync_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn install_outcome_unavailable() -> DriverError {
+    DriverError::OutcomeUnknown(ErrorCode::MacOsInstallOutcomeUnavailable)
+}
+
+fn read_install_outcome(
+    directory: &Path,
+    generation: Uuid,
+    flush: impl FnOnce(&File, &Path) -> Result<()>,
+) -> Result<Option<MacOsInstallation>> {
+    let path = directory.join(format!("mac-install-{generation}.json"));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(install_outcome_unavailable()),
+    };
+    let result: MacOsInstallation =
+        serde_json::from_reader(&file).map_err(|_| install_outcome_unavailable())?;
+    if result.generation != generation
+        || !matches!(
+            (result.state, result.reason),
+            (
+                VmState::Installing | VmState::Installed | VmState::InstallCancelled,
+                None
+            ) | (VmState::InstallFailed, Some(_))
+        )
+    {
+        return Err(install_outcome_unavailable());
+    }
+    if result.state != VmState::Installing {
+        // A rename can become visible before its publisher can fsync the
+        // directory. Complete both flushes before delivering a terminal reply.
+        flush(&file, directory).map_err(|_| install_outcome_unavailable())?;
+    }
+    Ok(Some(result))
+}
+
 impl<B: Backend> AppleDriver<B> {
     pub fn observe_macos_install(
         &self,
@@ -306,30 +349,20 @@ impl<B: Backend> AppleDriver<B> {
         if !owner.spec.boot.is_macos() {
             return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
         }
-        let result = load::<MacOsInstallation>(
-            &directory.join(format!("mac-install-{}.json", run.generation)),
-        )?;
-        if result.as_ref().is_some_and(|value| {
-            value.generation != run.generation
-                || match value.state {
-                    VmState::Installing | VmState::Installed | VmState::InstallCancelled => {
-                        value.reason.is_some()
-                    }
-                    VmState::InstallFailed => value.reason.is_none(),
-                    _ => true,
-                }
-        }) {
-            return Err(unknown());
-        }
+        let read = || {
+            read_install_outcome(&directory, run.generation, |file, parent| {
+                file.sync_all().map_err(|_| install_outcome_unavailable())?;
+                sync_directory(parent)
+            })
+        };
+        let result = read()?;
         if result
             .as_ref()
             .is_some_and(|value| value.state == VmState::Installing)
         {
-            let unavailable =
-                || DriverError::OutcomeUnknown(ErrorCode::MacOsInstallOutcomeUnavailable);
             let current = load_run(&directory, &owner)?.filter(|current| current.reference == *run);
             let Some(current) = current else {
-                return Err(unavailable());
+                return Err(install_outcome_unavailable());
             };
             let mut scoped = self.clone();
             scoped.supervisor = Some(*token);
@@ -337,26 +370,17 @@ impl<B: Backend> AppleDriver<B> {
             let mut sessions = cache.lock().map_err(|_| unknown())?;
             if scoped.observe_run(&mut sessions, &directory, &current)? != VmState::Installing {
                 // A terminal receipt may have arrived while the IPC was in flight.
-                return load::<MacOsInstallation>(
-                    &directory.join(format!("mac-install-{}.json", run.generation)),
-                )?
-                .filter(|value| {
-                    value.generation == run.generation
-                        && matches!(
-                            (value.state, value.reason),
-                            (VmState::InstallFailed, Some(_))
-                                | (VmState::InstallCancelled | VmState::Installed, None)
-                        )
-                })
-                .map(Some)
-                .ok_or_else(unavailable);
+                return read()?
+                    .filter(|value| value.state != VmState::Installing)
+                    .map(Some)
+                    .ok_or_else(install_outcome_unavailable);
             }
         }
         Ok(result)
     }
     /// Begin or replay installation for this armed, supervisor-owned run.
     /// A successful call schedules installation. Observe `Installing` and
-    /// wait for `Paused` before requesting the first boot with `resume`.
+    /// wait for `Installed` before requesting the first boot with `resume`.
     pub fn install_macos(&self, run: &RunRef, owner: &SupervisorToken) -> Result<()> {
         let mut scoped = self.clone();
         scoped.supervisor = Some(*owner);
@@ -1032,6 +1056,38 @@ pub use native::NativeBackend;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_install_outcome_requires_a_durable_rename() {
+        let directory = tempfile::tempdir().unwrap();
+        let generation = Uuid::new_v4();
+        let path = directory
+            .path()
+            .join(format!("mac-install-{generation}.json"));
+        let installed = MacOsInstallation {
+            generation,
+            state: VmState::Installed,
+            reason: None,
+        };
+        // Model the state after rename with both file data and name visible.
+        fs::write(&path, serde_json::to_vec(&installed).unwrap()).unwrap();
+        assert_eq!(
+            read_install_outcome(directory.path(), generation, |file, _| {
+                file.sync_all().unwrap();
+                // Inject a failure after the file flush but before directory sync.
+                Err(unknown())
+            }),
+            Err(install_outcome_unavailable())
+        );
+        assert_eq!(
+            read_install_outcome(directory.path(), generation, |file, parent| {
+                file.sync_all().map_err(|_| unknown())?;
+                sync_directory(parent)
+            })
+            .unwrap(),
+            Some(installed)
+        );
+    }
 
     #[test]
     fn apple_owner_record_roundtrips_with_legacy_compatibility() {

@@ -191,7 +191,7 @@ final class ProtocolTests: XCTestCase {
 }
 
 @MainActor private final class ProtocolGuest: MacInstallerCancellation {
-    var activeInstallerProgress: Progress?
+    let installOperation = MacInstallerOperation()
     var state: GuestState = .configured
     func start() async throws { state = .running }
     func pause() async throws { state = .paused }
@@ -285,7 +285,7 @@ extension ProtocolTests {
         let root = try privateFixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let identity = MacHostBoot(host: UUID(), boot: UUID())
-        let slots = MacGuestSlots(directory: root.appendingPathComponent("slots"), identity: { identity }, liveProcesses: { [] })
+        let slots = slotFixture(directory: root.appendingPathComponent("slots"), session: identity)
         try slots.initializeEmpty(roots: [])
         let instance = try own(run, in: root, session: identity)
         let service = Service(
@@ -323,7 +323,7 @@ extension ProtocolTests {
         let root = try privateFixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let identity = MacHostBoot(host: UUID(), boot: UUID())
-        let slots = MacGuestSlots(directory: root.appendingPathComponent("slots"), identity: { identity }, liveProcesses: { [] })
+        let slots = slotFixture(directory: root.appendingPathComponent("slots"), session: identity)
         func reference() -> Reference {
             Reference(instance: .init(id: UUID(), installation: UUID(), ownership: UUID()), generation: UUID())
         }
@@ -346,7 +346,7 @@ extension ProtocolTests {
         let refused = try XCTUnwrap(admitted.first { $0.1 != nil }?.0)
         let liveDirectory = instances[try XCTUnwrap(refs.firstIndex(of: live))]
         let refusedDirectory = instances[try XCTUnwrap(refs.firstIndex(of: refused))]
-        let reopened = MacGuestSlots(directory: root.appendingPathComponent("slots"), identity: { identity }, liveProcesses: { [] })
+        let reopened = slotFixture(directory: root.appendingPathComponent("slots"), session: identity)
         try reopened.reconcile(Reference(instance: live.instance, generation: UUID()))
         XCTAssertThrowsError(try reopened.reconcile(live)) { XCTAssertEqual($0 as? PolicyError, .unproven) }
         XCTAssertThrowsError(try reopened.reserve(refused, in: refusedDirectory)) { XCTAssertEqual($0 as? ConfigurationError, .guestLimit) }
@@ -390,7 +390,7 @@ extension ProtocolTests {
     func testMissingMacSlotJournalRefusesAnUnprovisionedHost() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let slots = MacGuestSlots(directory: root)
+        let slots = slotFixture(directory: root, session: MacHostBoot(host: UUID(), boot: UUID()))
         let run = Reference(instance: .init(id: UUID(), installation: UUID(), ownership: UUID()), generation: UUID())
         XCTAssertThrowsError(try slots.reserve(run, in: root)) { XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
@@ -402,7 +402,7 @@ extension ProtocolTests {
         let root = try privateFixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let current = MacHostBoot(host: UUID(), boot: UUID())
-        let slots = MacGuestSlots(directory: root.appendingPathComponent("slots"), identity: { current }, liveProcesses: { [] })
+        let slots = slotFixture(directory: root.appendingPathComponent("slots"), session: current)
         // A crash before any journal write requires explicit initialization.
         func run() -> Reference {
             Reference(instance: .init(id: UUID(), installation: UUID(), ownership: UUID()), generation: UUID())
@@ -431,9 +431,9 @@ extension ProtocolTests {
         XCTAssertThrowsError(try slots.recoverUnstarted(active, in: activePath))
         try slots.reserve(second, in: secondPath)
         XCTAssertThrowsError(try slots.reserve(third, in: thirdPath)) { XCTAssertEqual($0 as? ConfigurationError, .guestLimit) }
-        let foreign = MacGuestSlots(directory: slots.directory, identity: { MacHostBoot(host: UUID(), boot: UUID()) })
+        let foreign = slotFixture(directory: slots.directory, session: MacHostBoot(host: UUID(), boot: UUID()))
         XCTAssertThrowsError(try foreign.reserve(third, in: thirdPath)) { XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable) }
-        let restarted = MacGuestSlots(directory: slots.directory, identity: { reboot })
+        let restarted = slotFixture(directory: slots.directory, session: reboot)
         try restarted.reserve(third, in: thirdPath)
         try restarted.attestStopped(third, in: thirdPath, reason: "fixture: writer independently quiesced")
         let attestation = try JSONDecoder().decode(MacOperatorStop.self, from: Data(contentsOf: thirdPath.appendingPathComponent("macos-operator-stop.json")))
@@ -446,6 +446,15 @@ extension ProtocolTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         return root
+    }
+
+    private func slotFixture(directory: URL, session: MacHostBoot,
+                             liveProcesses: @escaping @Sendable () throws -> [String] = { [] }) -> MacGuestSlots {
+        let key = Data((directory.path + session.boot.uuidString).utf8)
+        let digest = SHA256.hash(data: key).prefix(10).map { String(format: "%02x", $0) }.joined()
+        let name = "/cnv-test-" + digest
+        addTeardownBlock { _ = shm_unlink(name) }
+        return MacGuestSlots(directory: directory, watermark: name, identity: { session }, liveProcesses: liveProcesses)
     }
 
     private func slotTestRun() -> Reference {
@@ -474,8 +483,7 @@ extension ProtocolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let current = MacHostBoot(host: UUID(), boot: UUID())
         let old = MacHostBoot(host: current.host, boot: UUID())
-        let slots = MacGuestSlots(directory: root.appendingPathComponent("journal"),
-                                  identity: { current }, liveProcesses: { [] })
+        let slots = slotFixture(directory: root.appendingPathComponent("journal"), session: current)
         try slots.initializeEmpty(roots: [root.path])
         let run = slotTestRun()
         let instance = try own(run, in: root, session: old)
@@ -493,7 +501,7 @@ extension ProtocolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let session = MacHostBoot(host: UUID(), boot: UUID())
         let journal = root.appendingPathComponent("journal")
-        let slots = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { [] })
+        let slots = slotFixture(directory: journal, session: session)
         try slots.initializeEmpty(roots: [root.path])
         let runs = [slotTestRun(), slotTestRun()]
         let instances = try runs.map { try own($0, in: root, session: session) }
@@ -504,7 +512,7 @@ extension ProtocolTests {
         try FileManager.default.removeItem(at: journal)
         // The helper and daemon have been reconstructed. Writers in the
         // virtualization service may survive their last control process.
-        let restarted = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { [] })
+        let restarted = slotFixture(directory: journal, session: session)
         XCTAssertThrowsError(try restarted.initializeEmpty(roots: [])) {
             XCTAssertEqual(($0 as? MacSlotProvisioningBlocked)?.evidence, instances.map(\.path).sorted())
         }
@@ -515,7 +523,7 @@ extension ProtocolTests {
         XCTAssertThrowsError(try restarted.initializeEmpty(roots: [root.path])) {
             XCTAssertEqual(($0 as? MacSlotProvisioningBlocked)?.evidence, instances.map(\.path).sorted())
         }
-        let census = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { ["fixture writer PID 123"] })
+        let census = slotFixture(directory: journal, session: session, liveProcesses: { ["fixture writer PID 123"] })
         XCTAssertThrowsError(try census.initializeEmpty(roots: [])) {
             XCTAssertEqual(($0 as? MacSlotProvisioningBlocked)?.evidence, ["fixture writer PID 123"])
         }
@@ -530,7 +538,7 @@ extension ProtocolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let session = MacHostBoot(host: UUID(), boot: UUID())
         let journal = root.appendingPathComponent("journal")
-        let slots = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { [] })
+        let slots = slotFixture(directory: journal, session: session)
         try slots.initializeEmpty(roots: [root.path])
         let path = journal.appendingPathComponent("slots.json")
         let empty = try Data(contentsOf: path)
@@ -540,7 +548,7 @@ extension ProtocolTests {
             try slots.markStarted(run, in: instance)
         }
         try empty.write(to: path)
-        let restarted = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { [] })
+        let restarted = slotFixture(directory: journal, session: session)
         let third = slotTestRun()
         let instance = try own(third, in: root, session: session)
         XCTAssertThrowsError(try restarted.reserve(third, in: instance)) {
@@ -548,12 +556,108 @@ extension ProtocolTests {
         }
     }
 
+    func testRestoringBothSlotFilesHoldsWithEitherOneOrTwoLiveWriters() throws {
+        for stopSecond in [false, true] {
+            let root = try privateFixture()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = MacHostBoot(host: UUID(), boot: UUID())
+            let journal = root.appendingPathComponent("journal")
+            let files = [journal.appendingPathComponent("slots.json"),
+                         journal.appendingPathExtension("ownership").appendingPathComponent("owners.json")]
+            let empty = try {
+                let slots = slotFixture(directory: journal, session: session)
+                try slots.initializeEmpty(roots: [root.path])
+                return try files.map { try Data(contentsOf: $0) }
+            }()
+            let first = slotTestRun(), second = slotTestRun(), candidate = slotTestRun()
+            let a = try own(first, in: root, session: session)
+            let b = try own(second, in: root, session: session)
+            let c = try own(candidate, in: root, session: session)
+            let firstLease = try MacSlotLease(in: a, create: true)
+            let secondLease = stopSecond ? nil : try MacSlotLease(in: b, create: true)
+            try {
+                let slots = slotFixture(directory: journal, session: session)
+                try slots.reserve(first, in: a)
+                try slots.markStarted(first, in: a)
+                try slots.reserve(second, in: b)
+                try slots.markStarted(second, in: b)
+                if stopSecond {
+                    try persistFrameworkStopProof(second.generation, in: b)
+                    try slots.reconcile(second)
+                }
+            }()
+            let otherBoot = UUID().uuidString
+            let foreign = try files.map { file in
+                var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+                snapshot["boot"] = otherBoot
+                return try json(snapshot)
+            }
+            // Restore both files, then create a fresh helper-side slot manager.
+            // A sequence collision from a different boot is also refused.
+            let reopened = slotFixture(directory: journal, session: session)
+            try withExtendedLifetime((firstLease, secondLease)) {
+                for snapshots in [empty, foreign] {
+                    for (file, bytes) in zip(files, snapshots) { try bytes.write(to: file) }
+                    XCTAssertThrowsError(try reopened.reserve(candidate, in: c)) {
+                        XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable)
+                    }
+                }
+            }
+        }
+    }
+
+    func testRebootProofRequiresTheAnchoredOwnerSession() throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recorded = MacHostBoot(host: UUID(), boot: UUID())
+        let current = MacHostBoot(host: recorded.host, boot: UUID())
+        let journal = root.appendingPathComponent("journal")
+        let initial = slotFixture(directory: journal, session: recorded)
+        try initial.initializeEmpty(roots: [root.path])
+        let instanceRun = slotTestRun()
+        let instance = try own(instanceRun, in: root, session: recorded)
+        try initial.reserve(instanceRun, in: instance)
+        try initial.markStarted(instanceRun, in: instance)
+        let reopened = slotFixture(directory: journal, session: current)
+        let substituted = MacHostBoot(host: recorded.host, boot: UUID())
+        try writeOwner(instanceRun, in: instance, session: substituted)
+        XCTAssertThrowsError(try reopened.verifyReboot(instanceRun, in: instance))
+        XCTAssertThrowsError(try reopened.reconcile(instanceRun))
+        try writeOwner(instanceRun, in: instance, session: recorded)
+        try reopened.verifyReboot(instanceRun, in: instance)
+        try reopened.reconcile(instanceRun)
+        let proof = try Data(contentsOf: instance.appendingPathComponent("framework-stopped.json"))
+        XCTAssertEqual(try JSONDecoder().decode(UUID.self, from: proof), instanceRun.generation)
+    }
+
+    func testSlotLockContentionReturnsTheBoundedRefusal() throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = MacHostBoot(host: UUID(), boot: UUID())
+        let journal = root.appendingPathComponent("journal")
+        let slots = slotFixture(directory: journal, session: session)
+        try slots.initializeEmpty(roots: [root.path])
+        let lock = open(journal.appendingPathExtension("ownership").appendingPathComponent("lock").path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(lock, 0)
+        defer { close(lock) }
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        let run = slotTestRun()
+        let instance = try own(run, in: root, session: session)
+        let start = continuousNanoseconds()
+        XCTAssertThrowsError(try slots.reserve(run, in: instance)) {
+            XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable)
+        }
+        XCTAssertGreaterThanOrEqual(continuousNanoseconds() - start, MacGuestSlots.lockBudget)
+        XCTAssertEqual(flock(lock, LOCK_UN), 0)
+        try slots.reserve(run, in: instance)
+    }
+
     func testReconcileFinishesInterruptedAttestationPublication() throws {
         let root = try privateFixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let session = MacHostBoot(host: UUID(), boot: UUID())
         let journal = root.appendingPathComponent("journal")
-        let slots = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { [] })
+        let slots = slotFixture(directory: journal, session: session)
         try slots.initializeEmpty(roots: [root.path])
         let first = slotTestRun(), second = slotTestRun(), third = slotTestRun()
         let firstPath = try own(first, in: root, session: session)
@@ -562,18 +666,30 @@ extension ProtocolTests {
         try slots.reserve(second, in: own(second, in: root, session: session))
         try persistVMReceipt(MacOperatorStop(run: first, session: session, reason: "fixture inspection"),
                              named: "macos-operator-stop.json", in: firstPath)
-        let restarted = MacGuestSlots(directory: journal, identity: { session }, liveProcesses: { [] })
+        let restarted = slotFixture(directory: journal, session: session)
         try restarted.reconcile(first)
         try restarted.reserve(third, in: own(third, in: root, session: session))
     }
 
-    @MainActor func testNativeInstallerCancellationCancelsProgress() throws {
+    @MainActor func testNativeInstallerCancellationCancelsProgress() async throws {
         let native = ProtocolGuest()
         let guest: any Guest = native
+        XCTAssertFalse(native.installOperation.cancel())
+        let progress = Progress(totalUnitCount: 1)
+        let started = expectation(description: "framework installation started")
+        var finish: MacInstallerOperation.Completion?
+        let task = Task {
+            try await native.installOperation.run(progress: progress) { completion in
+                finish = completion
+                started.fulfill()
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
         guest.cancelInstallation()
-        native.activeInstallerProgress = Progress(totalUnitCount: 1)
-        guest.cancelInstallation()
-        XCTAssertTrue(try XCTUnwrap(native.activeInstallerProgress).isCancelled)
+        XCTAssertTrue(progress.isCancelled)
+        try XCTUnwrap(finish)(.success(()))
+        try await task.value
+        XCTAssertFalse(native.installOperation.cancel())
     }
 }
 
@@ -637,6 +753,34 @@ extension ProtocolTests {
             _ = try await inspectStagedRestore(media, in: publicParent) { _ in XCTFail("unsafe path inspected") }
             XCTFail("untrusted parent staged")
         } catch { XCTAssertEqual(error as? ConfigurationError, .restoreUnverified) }
+    }
+
+    @MainActor func testInstallerRefusesNewDirectoryHoldingTheOriginalInode() async throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.ipsw")
+        let bytes = Data("same file".utf8)
+        try bytes.write(to: source)
+        XCTAssertEqual(chmod(source.path, 0o400), 0)
+        let replacement = root.appendingPathComponent("replacement", isDirectory: true)
+        XCTAssertEqual(mkdir(replacement.path, 0o700), 0)
+        let media = Spec.RestoreBoot.Image(path: source.path, sha256: Array(SHA256.hash(data: bytes)))
+        let (staged, _) = try await inspectStagedRestore(media, in: root, clone: { _, directory, name in
+            // A second name for the original inode exists before its final
+            // stamp is taken. Both names share timestamps, bytes and mode.
+            let fd = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL, 0o400)
+            guard fd >= 0 else { return false }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            guard (try? file.write(contentsOf: bytes)) != nil else { return false }
+            return linkat(directory, name, AT_FDCWD, replacement.appendingPathComponent(name).path, 0) == 0
+        }) { _ in () }
+        let parent = URL(fileURLWithPath: staged.path).deletingLastPathComponent()
+        let original = root.appendingPathComponent("original")
+        try FileManager.default.moveItem(at: parent, to: original)
+        try FileManager.default.moveItem(at: replacement, to: parent)
+        XCTAssertThrowsError(try staged.withVerifiedURL { _ in XCTFail("replaced parent reached installer") }) {
+            XCTAssertEqual($0 as? ConfigurationError, .restoreUnverified)
+        }
     }
 
     @MainActor func testCloneOnlyRefusalLeavesNoStageInPreflightOrConfigure() async throws {

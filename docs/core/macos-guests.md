@@ -19,14 +19,20 @@ Every parent is checked for ownership and replacement permissions.
 `VZMacOSInstaller` takes a file URL. A process with the helper's UID or root
 access can still replace the pathname after the last check, which runs
 immediately before installer construction, and before the framework's last
-open of the URL.
+open of the URL. Keep staging on the private, owner-only filesystem tree
+and dedicate the service account to Canaveral. Exclude other same-UID
+and privileged writers throughout installation. After the first boot,
+the operator re-reads the installed build from inside the guest, for
+example with `sw_vers -buildVersion`, and compares it with the intended
+restore build before accepting the installation.
 
 After an install request is acknowledged, query
 `AppleDriver::observe_macos_install` with its generation and supervisor
 token. The outcomes are `Installing`, `Installed`, `InstallFailed` with
 a reason, and `InstallCancelled`. The in-progress receipt needs matching
 live helper evidence. A failed terminal receipt write holds the slot and
-returns `mac_os_install_outcome_unavailable` until the outcome can be read.
+returns `mac_os_install_outcome_unavailable` until recovery can flush
+both the receipt file and its containing directory.
 Boot only after `Installed`. After a deadline, stop request, or launcher
 loss, the helper requests cancellation and waits for the completion callback.
 Cancellation wins over a later success callback. An interrupted install
@@ -44,21 +50,33 @@ with unconfirmed writers and PIDs it cannot clear. Only a fresh account with
 no earlier pools can start with an empty root list.
 
 The private `.canaveral-macos-slots.ownership` directory holds the host-wide
-lock and ownership inventory. Its sequence and reservation snapshot are
-persisted before the matching `.canaveral-macos-slots/slots.json`. A crash
-between writes blocks admission while cleanup can still use the ownership
-inventory. Keep that inventory during repair. Account for every writer
-and move an unreadable or rolled-back journal aside before provisioning.
-Stop all legacy helpers before migrating and use the new helper for every
-pool. Rollbacks to helpers that predate the ownership inventory bypass these
-checks. The service account and its private state are trusted.
+lock and ownership inventory. A helper waits up to two seconds for the lock
+before reporting `mac_os_slot_journal_unavailable`, which the caller can
+retry. The sequence advances in a service-account-owned Darwin POSIX
+shared memory object before any on-disk update. The object survives daemon
+and helper exits, lives in the kernel namespace, and has no pathname in
+the filesystem. Restoring both files in the same boot therefore holds
+admission. A commit interrupted before publication also holds admission
+when the files lag the kernel watermark. A previously valid snapshot can
+start a new watermark after a verified boot change.
+
+For repair, retain the ownership inventory, independently account for
+every writer, and move the unreadable or rolled-back journal aside before
+provisioning. Use generation-matched stop receipts or operator attestations
+before clearing uncertain writers. Before upgrading from a helper that
+predates the kernel watermark, stop all legacy helpers and guests, move
+the old journal aside, and provision again. Use this helper for every
+pool. The service account needs access to POSIX shared memory. File restore
+operators must leave the kernel object alone and exclude other code
+running as that UID or root.
 
 The kernel host UUID and boot session UUID are recorded in the daemon's
 generation-bound protected owner record before it launches the helper.
 The helper verifies the run and fresh kernel values against that record
 before reserving a slot or starting the framework. Its ownership inventory
-records the same values. Recovery compares saved values with
-fresh kernel values for the same host. The helper's attach file is mutable
+records the same values. A reboot proves a generation stopped only when
+the daemon's owner record agrees with the authenticated inventory and the
+current kernel reports a different boot on the same host. The helper's attach file is mutable
 and provides no macOS reboot proof. A force-stop can recover an abandoned
 reservation if it acquires the old helper's exclusive lease and the
 ownership inventory proves that generation never entered the framework's

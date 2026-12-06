@@ -213,7 +213,7 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     private var agent: AgentRelay?
     #if arch(arm64)
     private let macMedia: MacGuestMaterial?
-    private var installer: VZMacOSInstaller?
+
     private var installed: Bool
     #endif
 
@@ -337,6 +337,8 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         if vm.state != .stopped { try await vm.stop() }
     }
 
+    let installOperation = MacInstallerOperation()
+
     var requiresInstallation: Bool {
         #if arch(arm64)
         !installed
@@ -352,13 +354,11 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         let installer = try image.withVerifiedURL {
             VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: $0)
         }
-        self.installer = installer
-        defer { self.installer = nil }
         do {
-            // Start the installer synchronously on the VM's queue before
-            // permitting cancellation to interleave on the main actor.
-            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
-                installer.install { completion.resume(with: $0) }
+            // The framework dispatches start synchronously on the VM's
+            // queue before cancellation can interleave on the main actor.
+            try await installOperation.run(progress: installer.progress) { completion in
+                installer.install(completionHandler: completion)
             }
         }
         catch let error as VZError where error.code == .virtualMachineLimitExceeded {
@@ -367,14 +367,6 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         guard vm.state == .stopped else { throw PolicyError.unproven }
         #else
         throw ConfigurationError.wrongOS
-        #endif
-    }
-
-    var activeInstallerProgress: Progress? {
-        #if arch(arm64)
-        installer?.progress
-        #else
-        nil
         #endif
     }
 
@@ -388,12 +380,32 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     }
 }
 
+@MainActor final class MacInstallerOperation {
+    typealias Completion = @Sendable (Result<Void, Error>) -> Void
+    private var active: Progress?
+
+    func run(progress: Progress, launch: (@escaping Completion) -> Void) async throws {
+        guard active == nil else { throw PolicyError.transition }
+        active = progress
+        defer { active = nil }
+        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+            launch { completion.resume(with: $0) }
+        }
+    }
+
+    /// False means no framework operation has started, or its callback ran.
+    /// The supervisor fences the task before asking it to cancel.
+    @discardableResult func cancel() -> Bool {
+        guard let active else { return false }
+        if !active.isCancelled { active.cancel() }
+        return true
+    }
+}
+
 @MainActor protocol MacInstallerCancellation: Guest {
-    var activeInstallerProgress: Progress? { get }
+    var installOperation: MacInstallerOperation { get }
 }
 
 extension MacInstallerCancellation {
-    func cancelInstallation() {
-        if let progress = activeInstallerProgress, !progress.isCancelled { progress.cancel() }
-    }
+    func cancelInstallation() { installOperation.cancel() }
 }

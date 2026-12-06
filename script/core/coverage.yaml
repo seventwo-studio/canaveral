@@ -838,12 +838,14 @@ coverage:
       - error:VmErrorCode.MacOsInstallFailed
       - error:VmErrorCode.MacOsInstallOutcomeUnavailable
       - feature:vm-apple-macos-install-fencing
+      - feature:vm-apple-macos-durable-terminal-outcome
     checks:
       - job: core/vm-driver
         tests:
           - contract::complete_wire_vocabulary_roundtrips
           - apple_driver::macos_install_is_armed_and_missing_state_never_releases_the_instance
           - apple_driver::macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss
+          - canaveral_vm::apple::tests::terminal_install_outcome_requires_a_durable_rename
       - job: core/apple-helper
         tests:
           - CanaveralVMHelperTests::SupervisorTests.testInterruptedInstallRetainsWriterUntilCallback
@@ -851,12 +853,14 @@ coverage:
           - CanaveralVMHelperTests::SupervisorTests.testFailedMacInstallDoesNotLookConfigured
           - CanaveralVMHelperTests::SupervisorTests.testTerminalInstallWriteFailureHoldsProofUntilPersistenceRecovers
           - CanaveralVMHelperTests::ProtocolTests.testNativeInstallerCancellationCancelsProgress
-          - canaveral_vm::apple::native::tests::macos_accepts_only_same_host_verified_boot_changes_or_generation_proof
+          - canaveral_vm::apple::native::tests::macos_requires_verification_of_the_slot_anchor_after_reboot
   - capabilities:
       - error:VmErrorCode.MacOsGuestLimitReached
       - error:VmErrorCode.MacOsSlotJournalUnavailable
       - apple-refusal:guestLimit
       - feature:vm-apple-macos-host-slot-limit
+      - feature:vm-apple-macos-boot-local-watermark
+      - feature:vm-apple-macos-anchored-reboot-proof
     checks:
       - job: core/apple-helper
         tests:
@@ -866,6 +870,9 @@ coverage:
           - CanaveralVMHelperTests::ProtocolTests.testMacSlotsRequireMatchingDaemonBootRecord
           - CanaveralVMHelperTests::ProtocolTests.testLostJournalCannotOpenEmptySlotsWithTwoWritersAfterRestart
           - CanaveralVMHelperTests::ProtocolTests.testRestoredOlderJournalRefusesThirdWriterAfterRestart
+          - CanaveralVMHelperTests::ProtocolTests.testRestoringBothSlotFilesHoldsWithEitherOneOrTwoLiveWriters
+          - CanaveralVMHelperTests::ProtocolTests.testSlotLockContentionReturnsTheBoundedRefusal
+          - CanaveralVMHelperTests::ProtocolTests.testRebootProofRequiresTheAnchoredOwnerSession
           - CanaveralVMHelperTests::ProtocolTests.testReconcileFinishesInterruptedAttestationPublication
   - capabilities:
       - feature:vm-apple-macos-install-receipt-binding
@@ -881,6 +888,7 @@ coverage:
           - CanaveralVMHelperTests::ProtocolTests.testRestoreInspectionUsesPinnedPrivateCopyAndRefusesWritableSource
           - CanaveralVMHelperTests::ProtocolTests.testRestoreMetadataTimeoutRejectsLateCallback
           - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesSwapOfInspectedStageParentOrFile
+          - CanaveralVMHelperTests::ProtocolTests.testInstallerRefusesNewDirectoryHoldingTheOriginalInode
   - capabilities:
       - feature:vm-apple-macos-restore-staging-policy
       - error:VmErrorCode.MacOsRestoreCloneUnavailable

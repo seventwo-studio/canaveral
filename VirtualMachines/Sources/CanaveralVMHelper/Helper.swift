@@ -404,7 +404,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         }
         if CommandLine.arguments.count == 2 {
             let mode = CommandLine.arguments[1]
-            if ["--macos-init-empty-slots", "--macos-recover-unstarted", "--macos-reconcile-slot", "--macos-attest-stopped"].contains(mode) {
+            if ["--macos-init-empty-slots", "--macos-recover-unstarted", "--macos-reconcile-slot", "--macos-verify-reboot", "--macos-attest-stopped"].contains(mode) {
                 do {
                     let slots = MacGuestSlots.host()
                     let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
@@ -416,6 +416,9 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                     case "--macos-recover-unstarted":
                         let run = try JSONDecoder().decode(Reference.self, from: FileHandle.standardInput.readDataToEndOfFile())
                         try slots.recoverUnstarted(run, in: directory)
+                    case "--macos-verify-reboot":
+                        let run = try JSONDecoder().decode(Reference.self, from: FileHandle.standardInput.readDataToEndOfFile())
+                        try slots.verifyReboot(run, in: directory)
                     case "--macos-reconcile-slot":
                         let run = try JSONDecoder().decode(Reference.self, from: FileHandle.standardInput.readDataToEndOfFile())
                         try slots.reconcile(run)

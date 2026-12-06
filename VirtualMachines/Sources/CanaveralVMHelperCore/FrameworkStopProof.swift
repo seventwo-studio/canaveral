@@ -18,6 +18,10 @@ public func persistVMReceipt<T: Encodable>(_ value: T, named name: String, in di
     try descriptor.synchronize()
     try descriptor.close()
     guard rename(stage.path, path.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    try syncVMReceiptDirectory(directory)
+}
+
+public func syncVMReceiptDirectory(_ directory: URL) throws {
     let fd = open(directory.path, O_RDONLY | O_CLOEXEC)
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     defer { close(fd) }

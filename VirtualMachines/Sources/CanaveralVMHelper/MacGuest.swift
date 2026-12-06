@@ -32,11 +32,23 @@ private func ownedMacFile(_ path: URL) throws -> stat {
     return info
 }
 
-private func readOptional<T: Decodable>(_ type: T.Type, at url: URL) throws -> T? {
+private func readOptional<T: Decodable>(_ type: T.Type, at url: URL,
+                                        flushIn directory: URL? = nil) throws -> T? {
+    let access = directory == nil ? O_RDONLY : O_RDWR
+    let fd = open(url.path, access | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    if fd < 0 && errno == ENOENT { return nil }
+    guard fd >= 0 else { throw ConfigurationError.invalidBase }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var info = stat()
-    if lstat(url.path, &info) != 0 && errno == ENOENT { return nil }
-    _ = try ownedMacFile(url)
-    return try JSONDecoder().decode(type, from: Data(contentsOf: url))
+    guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+          info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o077 == 0
+    else { throw ConfigurationError.invalidBase }
+    let value = try JSONDecoder().decode(type, from: file.readToEnd() ?? Data())
+    if let directory {
+        try file.synchronize()
+        try syncVMReceiptDirectory(directory)
+    }
+    return value
 }
 
 func openRestore(_ media: Spec.RestoreBoot.Image) throws -> FileHandle {
@@ -392,7 +404,7 @@ private struct MacInstallOutcome: Codable {
     private static func installedReceipt(_ platform: OwnedMacPlatform, in directory: URL) throws -> MacInstallReceipt? {
         for path in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where path.lastPathComponent.hasPrefix("mac-install-") {
-            guard let status = try readOptional(MacInstallOutcome.self, at: path), status.state == .installed else { continue }
+            guard let status = try readOptional(MacInstallOutcome.self, at: path, flushIn: directory), status.state == .installed else { continue }
             guard let completion = status.completion, completion.run.instance == platform.instance,
                   completion.run.generation == status.generation else { throw ConfigurationError.invalidBase }
             return completion
