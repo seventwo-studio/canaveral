@@ -780,7 +780,12 @@ pub(super) fn prepare(
                     borrowed,
                 },
             )?;
+            let revision = ledger.revision;
             let mut plan = write_ledger(value, ledger, at)?;
+            plan.put(
+                RecordKey::AssignmentRevision(*workload_id),
+                Record::ExecutionRevision(revision),
+            );
             plan.put(key, Record::AssignmentNode(node.node_id));
             if let Some(hold) = hold {
                 ephemeral::consume_hold(&mut plan, reader, node.node_id, hold)?;
@@ -822,11 +827,15 @@ pub(super) fn prepare(
                 ledger.reservations.clear();
             }
             let mut plan = write_ledger(value, ledger, at)?;
+            if hold.fenced {
+                permanent::fence(&mut plan, reader, *node)?;
+            }
             for key in released {
                 let RecordKey::AssignmentNode(workload) = key else {
                     return Err(StoreError::Corrupt.into());
                 };
                 ephemeral::fence_lease(&mut plan, reader, workload, *node)?;
+                plan.put(RecordKey::AssignmentRevision(workload), Record::Pruned);
                 plan.put(key, Record::Pruned);
             }
             Ok(plan)
@@ -914,5 +923,6 @@ fn unassign(
     }
     let mut plan = write_ledger(value, ledger, at)?;
     plan.put(key, Record::Pruned);
+    plan.put(RecordKey::AssignmentRevision(workload_id), Record::Pruned);
     Ok(plan)
 }

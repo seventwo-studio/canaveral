@@ -2034,7 +2034,7 @@ async fn combined_layout_can_snapshot_and_restore() {
         database::require_supported_schema(version, 2)
             .unwrap_err()
             .to_string(),
-        "store schema 11 is newer than supported schema 2"
+        "store schema 14 is newer than supported schema 2"
     );
     drop(newer);
     let built = snapshot::build(&reopened.database).await.unwrap();
@@ -2947,20 +2947,28 @@ async fn kill_on_both_sides_of_snapshot_install_commit() {
 }
 
 #[tokio::test]
-async fn format_eight_refuses_both_format_seven_layouts_before_replay() {
+async fn permanent_format_refuses_all_predecessor_layouts_before_replay() {
     use rusqlite::params;
 
-    for replicated in [false, true] {
+    for (schema, format, replicated) in [
+        (10, 7, false),
+        (10, 7, true),
+        (11, 8, true),
+        (12, 9, true),
+        (13, 9, true),
+        (13, 10, true),
+        (14, 10, true),
+    ] {
         let directory = tempdir().unwrap();
         let path = directory.path().join("store.db");
         let id = Uuid::new_v4();
         let db = Connection::open(&path).unwrap();
         db.execute_batch(include_str!("schema_v1.sql")).unwrap();
-        db.execute_batch("ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 7;")
+        db.execute_batch("ALTER TABLE identity ADD COLUMN raft_format INTEGER NOT NULL DEFAULT 0;")
             .unwrap();
         db.execute(
-            "INSERT INTO identity VALUES (1, ?1, ?1, 7)",
-            params![id.as_bytes().as_slice()],
+            "INSERT INTO identity VALUES (1, ?1, ?1, ?2)",
+            params![id.as_bytes().as_slice(), format],
         )
         .unwrap();
         if replicated {
@@ -2980,7 +2988,7 @@ async fn format_eight_refuses_both_format_seven_layouts_before_replay() {
         assert_eq!(epoch_column, replicated);
         db.pragma_update(None, "application_id", 0x434e5653)
             .unwrap();
-        db.pragma_update(None, "user_version", 10).unwrap();
+        db.pragma_update(None, "user_version", schema).unwrap();
         db.execute("INSERT INTO raft_log VALUES (0, x'00')", [])
             .unwrap();
         drop(db);
@@ -2988,8 +2996,8 @@ async fn format_eight_refuses_both_format_seven_layouts_before_replay() {
         assert_eq!(
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
-                found: 7,
-                supported: 8
+                found: format,
+                supported: 11
             })
         );
         assert!(fs::read(&path).unwrap() == before);

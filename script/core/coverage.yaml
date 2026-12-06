@@ -1320,7 +1320,7 @@ coverage:
     checks:
       - job: core/foundation
         tests:
-          - canaveral_store::tests::format_eight_refuses_both_format_seven_layouts_before_replay
+          - canaveral_store::tests::permanent_format_refuses_all_predecessor_layouts_before_replay
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
   - capabilities:
       - command:RelativeTime
@@ -1338,3 +1338,176 @@ coverage:
         tests:
           - http::ephemeral_api_refuses_new_work_without_a_clock_driver
           - canaveral_store::tests::clock_proposals_are_local_to_standalone_until_term_provenance_exists
+
+  - capabilities:
+      - api:listVms
+      - api:getVm
+      - api:createVm
+      - api:editVm
+      - api:deleteVm
+      - api:manageVm
+      - api:listServices
+      - api:getService
+      - api:createService
+      - api:editService
+      - api:deleteService
+      - api:manageService
+      - api:listRoutes
+      - api:getRoute
+      - api:createRoute
+      - api:editRoute
+      - api:deleteRoute
+      - api:manageRoute
+    checks:
+      - job: core/foundation
+        tests:
+          - http::tenant_matrix
+          - contract_lint::contract_lint
+
+  - capabilities:
+      - cli:permanent
+      - cli:permanent create
+      - cli:permanent list
+      - cli:permanent show
+      - cli:permanent edit
+      - cli:permanent delete
+      - cli:permanent adopt
+      - cli:permanent release
+      - cli:permanent watch
+      - feature:permanent-cli-watch
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+
+  - capabilities:
+      - command:CreatePermanent
+      - command:EditPermanent
+      - command:DeletePermanent
+      - command:ManagePermanent
+      - command:PermitPermanentReport
+      - command:ReportPermanent
+      - command:ConfirmPermanentRemoval
+      - error:permanent_busy
+      - error:permanent_management_conflict
+      - error:permanent_report_authority
+      - error:permanent_report_stale
+      - state:PermanentState.desired
+      - state:PermanentState.deleting
+      - state:PermanentReplicaState.starting
+      - state:PermanentReplicaState.ready
+      - state:PermanentReplicaState.not_ready
+      - state:PermanentReplicaState.stopped
+      - feature:permanent-typed-unresolved-references
+      - feature:permanent-tombstones
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_lifecycle_matrix_uses_real_apply_and_observation_authority
+          - canaveral_domain::apply::cluster_tests::permanent_tests::generated_host_report_sequences_reject_stale_versions_without_changes
+          - command_roundtrip::command_roundtrip
+          - http::permanent_cli_and_project_watch_use_the_same_resource_versions
+
+  - capabilities:
+      - error:permanent_quota
+      - feature:permanent-shared-quota
+      - feature:permanent-command-order
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::generated_permanent_intent_preserves_quota_versions_and_project_parents
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_and_ephemeral_compete_for_the_same_held_quota
+          - canaveral_domain::apply::cluster_tests::permanent_tests::independent_permanent_writes_have_the_same_state_when_permuted
+
+  - capabilities:
+      - feature:permanent-service-placement
+      - feature:permanent-windows-capabilities
+      - feature:permanent-macos-guest-cap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::whole_service_replica_charges_one_reservation_and_isolation_overhead
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_macos_guest_uses_the_same_mac_only_two_guest_limit
+
+  - capabilities:
+      - feature:permanent-snapshot
+      - feature:permanent-format-gate
+      - state:PermanentReplicaState.uncertain
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::snapshot::permanent_snapshot_round_trips_observations_permits_and_tombstones
+          - canaveral_store::tests::permanent_format_refuses_all_predecessor_layouts_before_replay
+
+  - capabilities:
+      - feature:permanent-list-watch-scale
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permanent_project_list_and_watch_are_bounded_at_scale
+
+  - capabilities:
+      - feature:permanent-execution-identity
+      - feature:permanent-retiring-permit
+      - feature:permanent-durable-fence
+      - command:FencePermanentExecution
+      - feature:permanent-terminal-receipt-capacity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::execution_evidence_does_not_transfer_between_permits
+          - canaveral_domain::apply::cluster_tests::permanent_tests::retiring_permit_cannot_observe_a_new_generation
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_removal_and_incarnation_changes_are_not_fence_evidence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::permit_pins_compute_reservation_across_tenancy_changes_but_not_reuse
+
+  - capabilities:
+      - feature:permanent-safe-scaling
+      - feature:permanent-size-drain
+      - feature:permanent-report-wire-limit
+      - feature:permanent-management-drift-exclusion
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::scale_checks_only_retired_slots_and_placement_changes_check_live_slots
+          - canaveral_domain::apply::cluster_tests::permanent_tests::fenced_scale_down_clears_the_retired_replica_and_its_uncertainty
+          - canaveral_domain::apply::cluster_tests::permanent_tests::overlimit_components_can_drain_and_new_resources_check_max_size
+          - canaveral_domain::apply::cluster_tests::permanent_tests::report_sequence_stays_within_the_wire_limit
+          - canaveral_domain::apply::cluster_tests::permanent_tests::drift_allows_only_the_recorded_drifter_and_blocks_delete
+          - canaveral_domain::apply::cluster_tests::permanent_tests::service_limits_and_duplicate_ports_are_pinned
+          - canaveral_domain::apply::cluster_tests::permanent_tests::mac_hypervisor_capability_is_required_for_isolated_service
+
+  - capabilities:
+      - feature:permanent-merge-patch
+      - feature:permanent-key-receipts
+      - feature:permanent-additive-responses
+    checks:
+      - job: core/foundation
+        tests:
+          - http::permanent_partial_writes_require_versions_and_redact_write_only_receipts
+          - contract_lint::permanent_additive_responses_and_architecture_principle
+          - canaverald-bin::cli::permanent::tests::cli_requires_resource_id_and_validates_known_response_types
+
+  - capabilities:
+      - feature:permanent-budget-independent-operation-identity
+      - feature:permanent-terminal-progress-at-capacity
+      - feature:permanent-internal-target-privacy
+      - feature:permanent-same-incarnation-permit-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_domain::apply::cluster_tests::permanent_tests::node_receipt_conflicts_ignore_every_pair_of_accounting_classes
+          - canaveral_domain::apply::cluster_tests::permanent_tests::ready_and_stopped_share_operation_identity_in_both_directions
+          - canaveral_domain::apply::cluster_tests::permanent_tests::routine_observations_leave_receipts_for_stop_and_release_needs_unassign
+          - canaveral_domain::apply::cluster_tests::permanent_tests::internal_permanent_commands_refuse_authority_before_existence
+          - canaveral_domain::apply::cluster_tests::permanent_tests::same_host_replacement_rejects_stale_reports_and_foreign_stop_evidence
+
+  - capabilities:
+      - feature:permanent-cli-future-response-fields
+      - feature:permanent-cli-future-intent-preservation
+      - feature:permanent-cli-conflict-etag
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
+          - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
