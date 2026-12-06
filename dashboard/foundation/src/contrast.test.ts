@@ -37,3 +37,9 @@ it("restores the dark increased-contrast overrides and readable text", () => {
   expect(contrast(increased.input!, dark.popover!)).toBeGreaterThan(contrast(dark.input!, dark.popover!));
   expect(contrast(increased["muted-foreground"]!, dark.card!)).toBeGreaterThanOrEqual(4.5);
 });
+
+it("reserves the heading focus ring for focus-visible and enlarges mobile actions", () => {
+  expect(css).toMatch(/:is\(h1, h2\)\[tabindex\]:focus\s*\{\s*outline:\s*none/);
+  expect(css).toMatch(/:is\(h1, h2\)\[tabindex\]:focus-visible\s*\{\s*outline:\s*2px/);
+  expect(css).toMatch(/@media \(width < 48rem\)[\s\S]*?button, select[^\n]*min-height:\s*44px/);
+});

@@ -21,11 +21,14 @@ export const listedOrganisation = { ...organisation, version: 17 } satisfies Sch
 export const account = { ...meta(4), displayName: "Casey", operator: true } satisfies Schemas["Account"];
 export const orgMember = {
   ...meta(5), organisationId: organisation.id, accountId: account.id, role: "owner",
+  displayName: account.displayName,
 } satisfies Schemas["OrganisationMember"];
 export const scope = { organisationId: organisation.id, projectId: id(6) };
 export const candidate = { membershipId: id(451), displayName: "Riley" } satisfies Schemas["GrantCandidate"];
 export const project = { ...meta(6), project: scope, name: "Orbital" } satisfies Schemas["Project"];
-export const grant = { ...meta(7), project: scope, organisationMemberId: orgMember.id, role: "owner" } satisfies Schemas["ProjectMember"];
+export const grant = { ...meta(7), project: scope, organisationMemberId: orgMember.id, role: "owner",
+  displayName: account.displayName,
+} satisfies Schemas["ProjectMember"];
 export const key = { ...meta(8), project: scope, name: "Integration", actions: ["project:read"] } satisfies Schemas["ProjectKey"];
 export const audit = {
   ...meta(9), organisationId: organisation.id, memberId: orgMember.id, createdBy: account.id,

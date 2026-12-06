@@ -1,10 +1,21 @@
 import { Copy } from "lucide-react";
 import { createContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+import { DateTime } from "./presentation";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 
-export interface OneTimeCredential { secret: string; label: string }
+export interface OneTimeCredential { secret: string; label: string; context: ReactNode; nextStep: ReactNode }
+
+export function invitationCredential(secret: string, organisation: string, role: "owner" | "member" | "first owner", expiresAt: number): OneTimeCredential {
+  const firstOwner = role === "first owner";
+  return {
+    secret,
+    label: firstOwner ? "first-owner invitation" : "invitation credential",
+    context: <>Invitation for the {role} of {organisation}, valid until <DateTime seconds={expiresAt} />.</>,
+    nextStep: <>The invitee opens the sign-in page and chooses “New account with a setup credential or invitation”. If they already have an account, they sign in and choose “Accept invitation”.{firstOwner && " The organisation has no owner until they redeem the invitation."}</>,
+  };
+}
 interface PendingCredential extends OneTimeCredential { returnTo: HTMLElement | null }
 
 export const ShowCredential = createContext<(credential: PendingCredential) => void>(() => {
@@ -36,8 +47,9 @@ function Confirmation({ credential, acknowledge }: { credential: PendingCredenti
       }}>
       <DialogHeader>
         <DialogTitle>Save your {credential.label}</DialogTitle>
-        <DialogDescription>Keep this credential somewhere secure.</DialogDescription>
+        <DialogDescription>{credential.context}</DialogDescription>
       </DialogHeader>
+      <p>{credential.nextStep}</p>
       <p ref={warning} tabIndex={-1} className="rounded-sm bg-warning-surface p-3 text-warning">
         Copy this {credential.label} now. It cannot be shown again after you close this dialog.
       </p>

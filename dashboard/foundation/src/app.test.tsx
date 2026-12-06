@@ -18,6 +18,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  sessionStorage.clear();
 });
 
 const ok = (data: unknown): FakeReply => ({ status: 200, data });
@@ -75,9 +76,16 @@ it("redeems setup with a password, signs in with an account ID, and signs out", 
   await user.type(screen.getByLabelText("Display name"), account.displayName);
   await user.type(screen.getByLabelText("Password"), "test-only password");
   await user.click(button("Create account"));
-  expect((await screen.findByLabelText<HTMLInputElement>("Account ID")).value).toBe(account.id);
+  const idField = await screen.findByLabelText<HTMLInputElement>("Account ID");
+  expect(idField.value).toBe(account.id);
+  await user.click(button("Copy account ID"));
+  expect(await navigator.clipboard.readText()).toBe(account.id);
+  await user.clear(idField);
+  await user.type(idField, "  " + account.id + "  ");
   await user.type(screen.getByLabelText("Password"), "test-only password");
   await user.click(button("Sign in"));
+  await user.click(await screen.findByRole("button", { name: "Copy account ID" }));
+  expect(await navigator.clipboard.readText()).toBe(account.id);
   await user.click(await screen.findByRole("button", { name: "Sign out" }));
   expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
   validated.assertValid();
@@ -103,7 +111,7 @@ it("shows memberships, accepts a signed-in invitation, and switches organisation
   await user.click(dialogButton("Accept invitation"));
   await user.click(await screen.findByRole("button", { name: "Open Voyager" }));
   expect(await screen.findByRole("heading", { name: "Voyager" })).toBeTruthy();
-  expect(screen.getByText("No visible projects.")).toBeTruthy();
+  expect(screen.getByText("Ask an owner for access to a project.")).toBeTruthy();
   expect(screen.getByText("Organisation owners manage membership, invitations and project creation.")).toBeTruthy();
   expect(button("Account")).toBeTruthy();
   validated.assertValid();
@@ -155,7 +163,7 @@ it("issues a pending invitation, shows its credential once, and revokes the seat
   const { user, button, dialogButton, validated } = workspace(call => {
     if (call.operation === "listOrganisationMembers") return ok(page(pendingMember ? [orgMember, pendingMember] : [orgMember]));
     if (call.operation === "createOrganisationMember") {
-      pendingMember = { ...orgMember, id: call.params.organisationMemberId!, accountId: null, role: "member" };
+      pendingMember = { ...orgMember, id: call.params.organisationMemberId!, accountId: null, role: "member", displayName: null };
       return created(pendingMember);
     }
     if (call.operation === "deleteOrganisationMember") {
@@ -176,7 +184,7 @@ it("issues a pending invitation, shows its credential once, and revokes the seat
   await user.click(await screen.findByRole("button", { name: "Revoke invitation" }));
   await user.click(dialogButton("Revoke invitation"));
   await waitFor(() => expect(revoked).toBe(true));
-  expect(await screen.findByText("No pending invitations.")).toBeTruthy();
+  expect(await screen.findByText("Choose Create invitation to invite someone.")).toBeTruthy();
   validated.assertValid();
 });
 
@@ -201,7 +209,7 @@ it("shows grants, creates and revokes a one-time project key, and explains recei
   expect(screen.queryByText(/^cnv_key_/)).toBeNull();
   await user.click(button("Revoke key"));
   await user.click(dialogButton("Revoke key"));
-  expect(await screen.findByText("No project keys.")).toBeTruthy();
+  expect(await screen.findByText("Choose Create key to connect an integration to this project.")).toBeTruthy();
   await user.click(button("Create key"));
   await user.type(screen.getByLabelText("Key name"), "Automation");
   await user.click(dialogButton("Create key"));
@@ -231,7 +239,7 @@ it("shows restricted project access and updates inventory from a watch frame", a
     resourceVersion: 2, resource: { ...node, version: 2, name: nodeName },
   });
   expect(await screen.findByText(nodeName)).toBeTruthy();
-  expect(screen.getByText("Live")).toBeTruthy();
+  expect(screen.getByText("Live updates")).toBeTruthy();
   authenticated = false;
   socket.refuse(4401);
   expect(await screen.findByText(/Your session has ended/)).toBeTruthy();
@@ -288,11 +296,11 @@ it("searches across grant candidate pages, selects a display name, and changes t
   expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Member" }));
   await user.selectOptions(screen.getByRole("combobox", { name: "Member" }), candidate.membershipId);
   await user.click(dialogButton("Grant access"));
-  expect(await screen.findByText("viewer")).toBeTruthy();
-  await user.click(button("Edit grant"));
+  expect(await screen.findByText("Viewer")).toBeTruthy();
+  await user.click(button("Change role"));
   await user.selectOptions(screen.getByLabelText("Project role"), "member");
-  await user.click(dialogButton("Edit grant"));
-  expect(await screen.findByText("member")).toBeTruthy();
+  await user.click(dialogButton("Change role"));
+  expect(await screen.findByText("Member")).toBeTruthy();
   validated.assertValid();
 });
 
@@ -314,7 +322,7 @@ it("keeps a displayed project key after the watch is revoked and the project vie
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
   access = false;
   act(() => connections.at(-1)!.socket.refuse(4403));
-  expect(await screen.findByText(/You don’t have permission/)).toBeTruthy();
+  expect(await screen.findByText(/This resource is unavailable or you no longer have access/)).toBeTruthy();
   expect(screen.getAllByText(/^cnv_key_/)).toHaveLength(1);
   expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
   await user.click(dialogButton("I have copied it"));
@@ -420,5 +428,58 @@ it("distinguishes and selects same-name candidates by short membership ID", asyn
   expect(options.map(option => option.textContent?.trim())).toEqual(["Riley · 00000000", "Riley · cccccccc"]);
   await user.selectOptions(screen.getByRole("combobox", { name: "Member" }), candidate.membershipId);
   expect((screen.getByRole("combobox", { name: "Member" }) as HTMLSelectElement).value).toBe(candidate.membershipId);
+  validated.assertValid();
+});
+
+it("identifies colliding people by name and disambiguates destructive member and grant confirmations", async () => {
+  const other = { ...orgMember, id: "abcdef12-0000-4000-8000-000000000022", accountId: id(22), displayName: "Casey", role: "member" };
+  const named = { ...orgMember, displayName: "Casey" };
+  const firstGrant = { ...grant, displayName: "Casey" };
+  const secondGrant = { ...grant, id: id(101), organisationMemberId: other.id, displayName: "Casey", role: "viewer" };
+  const { user, button, validated } = workspace(call => {
+    if (call.operation === "getMe") return ok({ ...me, memberships: [named] });
+    if (call.operation === "listOrganisationMembers") return ok(page([named, other]));
+    if (call.operation === "listProjectMembers") return ok(page([firstGrant, secondGrant]));
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  expect(await screen.findByRole("heading", { name: "Casey · abcdef12" })).toBeTruthy();
+  await user.click(button("Change role"));
+  expect(screen.getByRole("heading", { name: "Change role for Casey · abcdef12" })).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await user.click(button("Remove member"));
+  expect(screen.getByRole("heading", { name: "Remove member for Casey · abcdef12" })).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await user.click(button("Open Orbital"));
+  expect(await screen.findByRole("heading", { name: "Casey · abcdef12" })).toBeTruthy();
+  await user.click(button("Change role"));
+  expect(screen.getByRole("heading", { name: "Change role for Casey · abcdef12" })).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await user.click(button("Remove grant"));
+  expect(screen.getByRole("heading", { name: "Remove grant for Casey · abcdef12" })).toBeTruthy();
+  expect(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove grant" }).getAttribute("data-variant")).toBe("destructive");
+  validated.assertValid();
+});
+
+it("offers invitation notes only for operations whose schema accepts them", async () => {
+  const seat = { ...orgMember, id: id(45), accountId: null, role: "member",
+    displayName: null };
+  const { user, button, dialogButton, validated } = workspace(call => {
+    if (call.operation === "listOrganisationMembers") return ok(page([orgMember, seat]));
+    if (call.operation === "issueSetupCredential") {
+      const body = call.body as Record<string, unknown>;
+      expect(body.note).toBe("For the evening team");
+      return noContent;
+    }
+    return baseline(call);
+  });
+  await user.click(await screen.findByRole("button", { name: "Organisation" }));
+  await user.click(await screen.findByRole("button", { name: "Create invitation" }));
+  expect(screen.queryByLabelText("Note (optional)")).toBeNull();
+  await user.keyboard("{Escape}");
+  await user.click(button("Replace credential"));
+  await user.type(screen.getByLabelText("Note (optional)"), "For the evening team");
+  await user.click(dialogButton("Replace credential"));
+  expect(await screen.findByText(/Invitation for .* Atlas, valid until/)).toBeTruthy();
   validated.assertValid();
 });

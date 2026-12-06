@@ -216,3 +216,13 @@
   background: var(--sidebar-accent);
   color: var(--sidebar-accent-foreground);
 }
+
+@media (width < 48rem) {
+  button, select { min-height: 44px; }
+  button { min-width: 44px; }
+  [data-size="icon"], [data-slot="dialog-close"] { min-width: 44px; }
+}
+
+:is(h1, h2)[tabindex]:focus { outline: none; }
+:is(h1, h2)[tabindex]:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+[data-slot="dialog-content"], [data-slot="dialog-content"] :is(button, input, label, select) { font-size: var(--text-ui); }

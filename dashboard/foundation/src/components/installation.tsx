@@ -1,17 +1,12 @@
-import { collectPages, generateCredential } from "@canaveral/sdk";
+import { ApiError, collectPages, generateCredential } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useLiveView } from "../lib/live";
+import { DateTime, bytes, enumLabel } from "./presentation";
 import { Badge } from "./ui/badge";
+import { invitationCredential } from "./credential";
 import { Diagnostics } from "./diagnostics";
-import { Connection, date, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, Section, value, ViewError } from "./shared";
-
-function bytes(value: number) {
-  const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-  if (value >= 1024 ** 3) return `${format.format(value / 1024 ** 3)} GiB`;
-  if (value >= 1024 ** 2) return `${format.format(value / 1024 ** 2)} MiB`;
-  return `${format.format(value)} B`;
-}
+import { Connection, Details, Empty, Field, intent, invitationExpiry, Loading, Mutation, InputError, Section, value, ViewError } from "./shared";
 
 // The daemon normally reports inventory every 15 seconds. Allow four intervals.
 const maxReportAge = 60;
@@ -41,12 +36,32 @@ function Inventory({ node, health }: { node: Schemas["Node"]; health: NodeHealth
       ["State disk", inv.disk ? `${bytes(inv.disk.availableBytes)} free of ${bytes(inv.disk.totalBytes)}` : "Unreported"],
       ["OS", [inv.osName ?? inv.platform, inv.osVersion].filter(Boolean).join(" ")],
       ["KVM", flag(virt?.kvm)], ["Apple Virtualization", flag(virt?.appleVirtualization)], ["Nested virtualisation", flag(virt?.nested)],
-      ["Last report", date(inv.reportedAt)], ["Last health report", inv.health ? date(inv.health.reportedAt) : "Unreported"],
+      ["Last report", <DateTime seconds={inv.reportedAt} />], ["Last health report", inv.health ? <DateTime seconds={inv.health.reportedAt} /> : "Unreported"],
     ]} />
   </li>;
 }
 
-export function Installation({ client, checkAccount, signedOut }: { client: CanaveralClient; checkAccount(): void; signedOut(): void }) {
+type FirstOwner = { memberId: string; expiresAt: number };
+
+export function Installation({ client, accountId, checkAccount, signedOut }: {
+  client: CanaveralClient; accountId: string; checkAccount(): void; signedOut(): void;
+}) {
+  const ownerHelp = useId();
+  const storageKey = "canaveral:first-owner-invitations:" + accountId;
+  const [firstOwners, setFirstOwners] = useState<Record<string, FirstOwner>>(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(storageKey) ?? "{}") ?? {};
+    } catch { return {}; }
+  });
+  function track(organisationId: string, invitation?: FirstOwner) {
+    setFirstOwners(current => {
+      const updated = { ...current };
+      if (invitation) updated[organisationId] = invitation;
+      else delete updated[organisationId];
+      try { sessionStorage.setItem(storageKey, JSON.stringify(updated)); } catch {}
+      return updated;
+    });
+  }
   const view = useLiveView(client, { scope: "installation" }, async signal => {
     const nodes = await collectPages(cursor => client.listNodes({ cursor, signal }));
     const [installation, organisations] = await Promise.all([
@@ -78,17 +93,17 @@ export function Installation({ client, checkAccount, signedOut }: { client: Cana
     {view.data && <>
       <div className="rounded-sm border p-4">
         <Details entries={[
-          ["Installation ID", <code>{view.data.installation.id}</code>], ["Created", date(view.data.installation.createdAt)],
+          ["Installation ID", <code>{view.data.installation.id}</code>], ["Created", <DateTime seconds={view.data.installation.createdAt} />],
           ["Node health", healthSummary],
         ]} />
       </div>
       <Diagnostics client={client} />
       <Section title="Nodes">
         {nodes.length ? <ul className="divide-y rounded-sm border">{nodes.map(({ node, health }) => <Inventory key={node.id} node={node} health={health} />)}</ul> :
-          <Empty>No nodes have reported inventory.</Empty>}
+          <Empty>Waiting for inventory. Check that the host role is running.</Empty>}
       </Section>
       <Section title="Organisations" action={<Mutation title="Create organisation" primary changed={changed}
-        description="Create an organisation and choose its first owner." prepare={form => {
+        description="Create an organisation for your team." prepare={form => {
           const setup = form.get("firstOwner") === "on" ? undefined : {
             id: crypto.randomUUID(), token: generateCredential("setup"), expiresAt: invitationExpiry(),
           };
@@ -97,15 +112,20 @@ export function Installation({ client, checkAccount, signedOut }: { client: Cana
           } };
           return {
             submit: () => client.createOrganisation(request),
-            credential: setup ? { secret: setup.token, label: "first-owner invitation" } : undefined,
+            credential: setup ? invitationCredential(setup.token, request.body.name, "first owner", setup.expiresAt) : undefined,
+            onSuccess: setup ? () => track(request.organisationId, { memberId: request.body.firstOwnerId, expiresAt: setup.expiresAt }) : undefined,
           };
         }}>
         <Field label="Organisation name" name="name" maxLength={128} required />
-        <label className="flex items-center gap-2"><input name="firstOwner" type="checkbox" defaultChecked /> Make me the first owner</label>
+        <div className="grid gap-1">
+          <label className="flex items-center gap-2"><input name="firstOwner" type="checkbox" aria-describedby={ownerHelp} defaultChecked /> Make me the first owner</label>
+          <p id={ownerHelp} className="text-muted-foreground">Select this to become the owner now. Clear it to create an invitation for someone else.</p>
+        </div>
       </Mutation>}>
         {view.data.organisations.length ? <ul className="divide-y border-y">{view.data.organisations.map(org => {
           const state: Schemas["OrganisationState"] = org.state === "active" ? "disabled" : "active";
           const title = state === "disabled" ? "Disable organisation" : "Re-enable organisation";
+          const firstOwner = firstOwners[org.id];
           return <li key={org.id} className="grid gap-3 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-semibold">{org.name}</h3>
@@ -118,11 +138,36 @@ export function Installation({ client, checkAccount, signedOut }: { client: Cana
             </div>
             <Details entries={[
               ["ID", <code>{org.id}</code>],
-              ["State", <Badge variant={org.state === "active" ? "success" : "secondary"}>{org.state}</Badge>],
-              ["Created", date(org.createdAt)], ["Members", org.memberCount], ["Projects", org.projectCount],
+              ["State", <Badge variant={org.state === "active" ? "success" : "secondary"}>{enumLabel(org.state)}</Badge>],
+              ["Created", <DateTime seconds={org.createdAt} />], ["Members", org.memberCount], ["Projects", org.projectCount],
             ]} />
+            {firstOwner && <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+              <p>First-owner invitation issued here. {firstOwner.expiresAt <= now ? "Expired " : "Valid until "}<DateTime seconds={firstOwner.expiresAt} />.</p>
+              <Mutation title="Replace first-owner invitation" rowAction changed={changed}
+                description="Issue a new invitation if the first owner has not redeemed the original."
+                prepare={() => {
+                  const token = generateCredential("setup");
+                  const expiresAt = invitationExpiry();
+                  const request = { ...intent(), organisationId: org.id, setupId: crypto.randomUUID(),
+                    body: { memberId: firstOwner.memberId, token, expiresAt } };
+                  return {
+                    submit: async () => {
+                      try { await client.issueSetupCredential(request); }
+                      catch (error) {
+                        if (error instanceof ApiError && [403, 404].includes(error.status)) {
+                          track(org.id);
+                          throw new InputError("The first-owner invitation can no longer be replaced.");
+                        }
+                        throw error;
+                      }
+                    },
+                    credential: invitationCredential(token, org.name, "first owner", expiresAt),
+                    onSuccess: () => track(org.id, { memberId: firstOwner.memberId, expiresAt }),
+                  };
+                }} />
+            </div>}
           </li>;
-        })}</ul> : <Empty>No organisations have been created.</Empty>}
+        })}</ul> : <Empty>Choose Create organisation to add your first organisation.</Empty>}
       </Section>
     </>}
   </>;

@@ -10,7 +10,7 @@ import { Organisation } from "./components/organisation";
 import { Project } from "./components/project";
 import { Button } from "./components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "./components/ui/dialog";
-import { Empty, Loading, ViewError, uuidPattern } from "./components/shared";
+import { Empty, Loading, NotAvailable, ViewError, uuidPattern } from "./components/shared";
 
 type Destination = "account" | "installation" | "organisation";
 type Route = { destination: Destination; active: string; project: string };
@@ -185,13 +185,13 @@ export function App({ client }: { client: CanaveralClient }) {
     : project ? "Project" : "Organisation";
 
   const navigation = <div className="flex min-h-0 flex-1 flex-col gap-5">
-    <nav aria-label="Workspace" className="grid gap-1">
+    <nav aria-label="Navigation" className="grid gap-1">
       <Button className="justify-start" variant="ghost" aria-current={destination === "account" ? "page" : undefined}
         onClick={() => navigate("account")}><UserRound aria-hidden="true" /> Account</Button>
       {me.account.operator && <Button className="justify-start" variant="ghost" aria-current={destination === "installation" ? "page" : undefined}
         onClick={() => navigate("installation")}><Server aria-hidden="true" /> Installation</Button>}
-      <Button className="justify-start" variant="ghost" aria-current={destination === "organisation" ? "page" : undefined}
-        onClick={() => navigate("organisation")}><Building2 aria-hidden="true" /> Organisation</Button>
+      {me.memberships.length > 0 && <Button className="justify-start" variant="ghost" aria-current={destination === "organisation" ? "page" : undefined}
+        onClick={() => navigate("organisation")}><Building2 aria-hidden="true" /> Organisation</Button>}
     </nav>
     {me.memberships.length > 0 && <label className="grid gap-1.5 px-2">
       <span className="text-xs text-muted-foreground">Active organisation</span>
@@ -219,28 +219,25 @@ export function App({ client }: { client: CanaveralClient }) {
           <Dialog open={menu} onOpenChange={setMenu}>
             <DialogTrigger asChild><Button variant="outline" size="icon" aria-label="Open navigation"><Menu aria-hidden="true" /></Button></DialogTrigger>
             <DialogContent>
-              <DialogHeader><DialogTitle>Canaveral</DialogTitle><DialogDescription>Workspace and account</DialogDescription></DialogHeader>
+              <DialogHeader><DialogTitle>Canaveral</DialogTitle><DialogDescription>Go to a page or sign out</DialogDescription></DialogHeader>
               {navigation}
             </DialogContent>
           </Dialog>
         </div>
-        {destination === "organisation" && project && <Button variant="link" className="px-0 text-muted-foreground" onClick={() => openOrganisation(active)}>
-          Organisation <span aria-hidden="true">/</span>
-        </Button>}
         <h1 className="font-medium outline-none" ref={heading} tabIndex={-1}>{title}</h1>
       </header>
       <main id="main" tabIndex={-1} className="mx-auto grid max-w-7xl gap-6 px-4 py-6 md:px-6">
         {!!error && <ViewError error={error} reload={checkAccount} />}
         {destination === "account" && <Account client={client} me={me} names={names} openOrganisation={openOrganisation} reload={loadAccount} />}
         {destination === "installation" && (me.account.operator ?
-          <Installation client={client} checkAccount={checkAccount} signedOut={handleSignedOut} /> : <Empty>Installation access requires the operator role.</Empty>)}
+          <Installation client={client} accountId={me.account.id} checkAccount={checkAccount} signedOut={handleSignedOut} /> : <Empty>Installation access requires the operator role.</Empty>)}
         {destination === "organisation" && (membership ?
           project && active === organisationId
             ? <Project key={`${organisationId}/${project}`} client={client} organisationId={membership.organisationId}
-                projectId={project} membership={membership} checkAccount={checkAccount} signedOut={handleSignedOut} onDelete={() => openOrganisation(active)} />
+                projectId={project} organisationName={names[membership.organisationId]} membership={membership} checkAccount={checkAccount} signedOut={handleSignedOut} onDelete={() => openOrganisation(active)} />
             : <Organisation key={membership.organisationId} client={client} membership={membership}
                 checkAccount={checkAccount} signedOut={handleSignedOut} openProject={id => visit({ destination: "organisation", active: membership.organisationId, project: id })} />
-          : active ? <p role="alert">This resource is unavailable or you no longer have access.</p>
+          : active ? <NotAvailable kind={project ? "Project" : "Organisation"} href="/" backLabel="Back to account" />
             : <Empty>Join an organisation to view its projects.</Empty>)}
       </main>
     </div>

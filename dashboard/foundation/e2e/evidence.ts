@@ -103,6 +103,10 @@ export async function review(page: Page, variant: string, name: string) {
   const dialog = page.getByRole("dialog");
   if (await dialog.count()) {
     await expect(dialog).toHaveAccessibleName(/\S/);
+    const sizes = await dialog.evaluate(element => Array.from(element.querySelectorAll("label, button, select, input"))
+      .filter(control => control.getClientRects().length > 0)
+      .map(control => Number.parseFloat(getComputedStyle(control).fontSize)));
+    expect(sizes.filter(size => size < 13 || size > 14), "Dialog control font sizes outside 13–14 px").toEqual([]);
     await checkFocusOrder(page, dialog, true);
   } else {
     await expect(page.getByRole("main")).toBeVisible();
@@ -165,6 +169,8 @@ export async function firstLoad(page: Page, origin: string, variant: string) {
     };
   });
   await wire.detach();
+  const csp = resources.find(asset => asset.path === "/")?.headers["content-security-policy"];
+  expect(csp, "Daemon enforces the dashboard CSP").toContain("style-src-attr 'none'");
   const script = resources.find(asset => /^\/assets\/.*\.js$/.test(asset.path));
   let conditionalStatus: number | undefined;
   const etag = script?.headers.etag;

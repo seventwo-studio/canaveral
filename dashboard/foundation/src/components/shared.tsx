@@ -1,16 +1,16 @@
 import { ApiError, UncertainMutationError } from "@canaveral/sdk";
 import type { WatchState } from "@canaveral/sdk";
-import { Cable, Inbox } from "lucide-react";
+import { Inbox } from "lucide-react";
 import { useContext, useId, useRef, useState } from "react";
 import type { FormEvent, ReactNode, ComponentProps } from "react";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "./ui/dialog";
 import { Input } from "./ui/input";
+import { enumLabel } from "./presentation";
 import { ShowCredential } from "./credential";
 import type { OneTimeCredential } from "./credential";
 
-export const date = (seconds: number) => new Date(seconds * 1000).toLocaleString();
 export const uuidPattern = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 export const setupPattern = "cnv_setup_[A-Za-z0-9_\\-]{42}[AEIMQUYcgkosw048]";
 export const value = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
@@ -33,6 +33,7 @@ export function problem(error: unknown): string {
         return seconds > 0 ? `Too many attempts. Try again in ${seconds} seconds.` : "Too many attempts. Wait and try again.";
       }
       case "already_exists": return "This resource or membership already exists.";
+      case "membership_fanout_exceeded": return "This account belongs to too many organisations and projects to change its display name.";
       case "operation_conflict": return "This operation ID was already used for a different request.";
       case "invalid_request": return "Some details were rejected. Check the form and try again.";
       default: return "Canaveral could not complete the request.";
@@ -43,6 +44,17 @@ export function problem(error: unknown): string {
 }
 
 export class InputError extends Error {}
+
+export const unavailableMessage = "This resource is unavailable or you no longer have access.";
+export const resourceUnavailable = (error: unknown) => error instanceof ApiError && [403, 404].includes(error.status);
+
+export function NotAvailable({ kind, href, backLabel }: { kind: "Organisation" | "Project"; href: string; backLabel: string }) {
+  return <section className="grid gap-3">
+    <h2 className="text-xl font-semibold">{kind} not available</h2>
+    <p role="alert">{unavailableMessage}</p>
+    <a className="w-fit underline underline-offset-4" href={href}>{backLabel}</a>
+  </section>;
+}
 
 export function ViewError({ error, reload }: { error: unknown; reload?: () => void }) {
   return <div role="alert" className="flex flex-wrap items-center gap-3 rounded-sm border bg-card p-4">
@@ -63,13 +75,13 @@ export function Loading() {
 
 export function Connection({ state }: { state: WatchState }) {
   const labels: Record<WatchState, string> = {
-    connecting: "Connecting", live: "Live", reconnecting: "Reconnecting",
+    connecting: "Connecting", live: "Live updates", reconnecting: "Reconnecting",
     relisting: "Refreshing", "access-lost": "Access changed", "signed-out": "Signed out", incompatible: "Watch unavailable",
   };
   return <span role="status" className="shrink-0">
-    <Badge variant={state === "live" ? "success" : "secondary"}>
-      <Cable aria-hidden="true" />{labels[state]}
-    </Badge>
+    {["live", "connecting", "relisting"].includes(state)
+      ? <span className="text-xs text-muted-foreground">{labels[state]}</span>
+      : <Badge>{labels[state]}</Badge>}
   </span>;
 }
 
@@ -103,19 +115,19 @@ export function Picker<T extends string>({ label, name, options, defaultValue }:
 }) {
   return <label className="grid gap-1.5 font-medium">
     {label}
-    <select name={name} defaultValue={defaultValue} className="h-8 rounded-md border border-input bg-card px-2.5 text-base md:text-ui">
-      {options.map(option => <option key={option} value={option}>{option}</option>)}
+    <select name={name} defaultValue={defaultValue} className="h-8 rounded-md border border-input bg-card px-2.5 text-ui">
+      {options.map(option => <option key={option} value={option}>{enumLabel(option)}</option>)}
     </select>
   </label>;
 }
 
 
-interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeCredential }
+interface PreparedAction { submit: () => Promise<unknown>; credential?: OneTimeCredential; onSuccess?(): void }
 type Attempt = PreparedAction | (() => Promise<void>);
 
 
-export function Mutation({ title, trigger, description, children, prepare, changed, reload = changed, danger, primary, rowAction }: {
-  title: string; trigger?: string; description: string; children?: ReactNode;
+export function Mutation({ title, subject, trigger, description, children, prepare, changed, reload = changed, danger, primary, rowAction }: {
+  title: string; subject?: string; trigger?: string; description: string; children?: ReactNode;
   prepare(form: FormData): Attempt;
   changed: () => void; reload?: () => void; danger?: boolean; primary?: boolean; rowAction?: boolean;
 }) {
@@ -141,6 +153,7 @@ export function Mutation({ title, trigger, description, children, prepare, chang
     setError(undefined);
     try {
       await action.submit();
+      action.onSuccess?.();
       if (action.credential) {
         handedOff.current = true;
         showCredential({ ...action.credential, returnTo: triggerRef.current });
@@ -179,13 +192,13 @@ export function Mutation({ title, trigger, description, children, prepare, chang
     }
   }}>
     <DialogTrigger asChild>
-      <Button ref={triggerRef} variant={rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" data-header-primary={primary || undefined}>{trigger ?? title}</Button>
+      <Button ref={triggerRef} variant={danger ? "danger-outline" : rowAction ? "outline" : "default"} className="h-auto min-h-8 max-w-full whitespace-normal text-left [overflow-wrap:anywhere]" data-header-primary={primary || undefined}>{trigger ?? title}</Button>
     </DialogTrigger>
     <DialogContent showCloseButton={!busy}
       onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}
       onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
       onCloseAutoFocus={event => { if (handedOff.current) event.preventDefault(); }}>
-      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
+      <DialogHeader className={danger ? "border-b-0 pb-0" : undefined}><DialogTitle>{subject ? title + " for " + subject : title}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       <form onSubmit={submit} className="grid gap-4">
         {children && <fieldset disabled={busy || !!retry || stale} className="grid min-w-0 gap-4">{children}</fieldset>}
         {!!error && <div role="alert" className="rounded-sm bg-destructive-surface p-3 text-destructive">

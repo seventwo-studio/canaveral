@@ -360,7 +360,10 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Change the signed-in display name */
+        /**
+         * Change the signed-in display name
+         * @description An actual rename refreshes all the account's member rows atomically. If more than 4,096 rows would change, returns membership_fanout_exceeded.
+         */
         patch: operations["editMe"];
         trace?: never;
     };
@@ -396,7 +399,7 @@ export interface paths {
         get?: never;
         /**
          * Sign in using an account ID and password
-         * @description Sign-in is rate-limited per account and per source. After a lost response, use a fresh session ID and operation ID to sign in again.
+         * @description Failed verifications are limited per account and source prefix. Distributed failures trigger account-wide pacing. After a lost response, use a fresh session ID and operation ID to sign in again.
          */
         put: operations["signIn"];
         post?: never;
@@ -436,7 +439,7 @@ export interface paths {
          *
          *     Use scope=installation with no IDs, scope=organisation with organisationId, or scope=project with both IDs. A cursor resumes after the point it represents. With no cursor the server starts at the current checkpoint.
          *
-         *     The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. A checkpoint may follow an empty batch.
+         *     The server sends only UTF-8 JSON text messages matching WatchMessage in components. The client sends no application frames. The server sends a ping every 30 seconds by default and closes streams that miss two pongs. A checkpoint may follow an empty batch.
          *
          *     A well-formed upgrade that offers canaveral.watch.v1 and passes the Origin, Host and connection limit checks receives 101. If the server refuses access or cannot serve the stream, it sends exactly one problem frame and then closes:
          *     - 4401 (unauthenticated) when there is no valid session or credential.
@@ -444,7 +447,7 @@ export interface paths {
          *     - 4409 (cursor_expired) when the cursor expires. This is the only watch cursor expiry signal. Relist and resume from the first page's watchCursor.
          *     - 1013 (unavailable) when the store is unavailable. Retry with backoff.
          *
-         *     Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, a request exceeding the per-principal stream limit or the total stream or connection limit gets 429 with rate_limited and Retry-After in seconds. No event contains a credential.
+         *     Problem frames never reset client backoff. Invalid upgrades and requests that fail the handshake checks receive a plain HTTP response. Before upgrade, exceeding the per-principal, total stream or pending authentication limit returns 429 with rate_limited and Retry-After in seconds. At the connection limit a plaintext listener attempts a rate-limited 429 response. TLS listeners and plaintext listeners with an exhausted refusal budget close excess connections without a response. A connection with incomplete headers at the header deadline is closed without a response. No event contains a credential.
          */
         get: operations["watchResources"];
         put?: never;
@@ -468,7 +471,7 @@ export interface components {
         /** @description Opaque cursor scoped to the authenticated principal, view and installation. */
         Cursor: string;
         /** @enum {string} */
-        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "parent_not_empty" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
+        ErrorCode: "invalid_request" | "unauthenticated" | "invalid_credentials" | "forbidden" | "origin_rejected" | "not_found" | "method_not_allowed" | "request_timeout" | "operation_conflict" | "already_exists" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner" | "cursor_expired" | "version_conflict" | "payload_too_large" | "unsupported_media_type" | "upgrade_required" | "precondition_required" | "receipt_quota_exceeded" | "rate_limited" | "internal" | "unavailable";
         Problem: {
             /** Format: uri */
             type: string;
@@ -560,6 +563,8 @@ export interface components {
             version: components["schemas"]["Version"];
             organisationId: components["schemas"]["Id"];
             accountId: components["schemas"]["Id"] | null;
+            /** @description The account's display name, or null for a pending seat. */
+            readonly displayName: components["schemas"]["Name"] | null;
             role: components["schemas"]["OrganisationRole"];
         };
         Project: {
@@ -575,6 +580,8 @@ export interface components {
             version: components["schemas"]["Version"];
             project: components["schemas"]["ProjectScope"];
             organisationMemberId: components["schemas"]["Id"];
+            /** @description The linked account's display name. */
+            readonly displayName: components["schemas"]["Name"];
             role: components["schemas"]["ProjectRole"];
         };
         ProjectKey: {
@@ -595,6 +602,8 @@ export interface components {
             redeemedBy: components["schemas"]["Id"] | null;
             expiresAt: components["schemas"]["Timestamp"];
             redeemedAt: components["schemas"]["Timestamp"] | null;
+            /** @description The issuer's label, when supplied at issuance. */
+            readonly note?: components["schemas"]["Name"];
         };
         Me: {
             account: components["schemas"]["Account"];
@@ -666,6 +675,8 @@ export interface components {
             token: components["schemas"]["SetupToken"];
             /** @description Must be in the future and at most 24 hours after issuance. */
             expiresAt: components["schemas"]["Timestamp"];
+            /** @description Optional issuer label visible in the organisation's setup audit. Canaveral credential prefixes are reserved. */
+            note?: components["schemas"]["Name"] | null;
         };
         AccountPatch: {
             displayName: components["schemas"]["Name"];
@@ -902,7 +913,7 @@ export interface components {
                     /** @constant */
                     status?: 409;
                     /** @enum {unknown} */
-                    code?: "operation_conflict" | "already_exists" | "parent_not_empty" | "last_owner";
+                    code?: "operation_conflict" | "already_exists" | "parent_not_empty" | "membership_fanout_exceeded" | "last_owner";
                 };
             };
         };

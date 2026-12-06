@@ -59,3 +59,13 @@ eight characters of each membership ID.
 
 The operator-only diagnostics panel reads the answering node directly. Use
 “Refresh diagnostics” to update uptime and local store counters.
+
+## Known design gaps
+
+The inherited outlined cards, dashed empty boxes and generic empty-state icon
+are still in place. The tonal surfaces and product illustration come later.
+
+The installation screen remembers first-owner invitation metadata for the
+current operator and browser tab. It stores the membership ID and expiry,
+never the credential. The operator listing has no redemption status. The
+server checks whether a replacement is still possible.

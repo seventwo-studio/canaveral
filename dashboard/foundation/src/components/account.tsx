@@ -2,9 +2,10 @@ import { ApiError, setupAccountId, UncertainMutationError } from "@canaveral/sdk
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { DateTime, CopyId, enumLabel } from "./presentation";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { date, Details, Empty, Field, InputError, intent, Mutation, problem, Section, setupPattern, uuidPattern, value } from "./shared";
+import { Details, Empty, Field, InputError, intent, Mutation, problem, Section, setupPattern, uuidPattern, value } from "./shared";
 
 export function Brand() {
   return <div className="flex items-center gap-2 font-semibold">
@@ -53,7 +54,7 @@ export function Auth({ client, onSignIn, expired }: {
         try {
           const { data } = await client.redeemSetup({ body: { token, displayName: value(form, "name"), password } });
           setLoginId(data.id);
-          setNotice("Account created. Save your account ID and sign in.");
+          setNotice("Account created. Save your account ID. You use it to sign in.");
         } catch (failure) {
           if (!(failure instanceof UncertainMutationError)) throw failure;
           setLoginId(recoveredId);
@@ -62,7 +63,9 @@ export function Auth({ client, onSignIn, expired }: {
         element.reset();
         setSetup(false);
       } else {
-        const { data } = await client.signIn({ body: { accountId: value(form, "id"), password, delivery: "cookie" } });
+        const accountId = value(form, "id");
+        if (!new RegExp("^" + uuidPattern + "$").test(accountId)) throw new InputError("Enter your account ID.");
+        const { data } = await client.signIn({ body: { accountId, password, delivery: "cookie" } });
         element.reset();
         await onSignIn(data.session.expiresAt);
       }
@@ -81,14 +84,17 @@ export function Auth({ client, onSignIn, expired }: {
       <Brand />
       <h1 ref={heading} tabIndex={-1} className="text-xl font-semibold">{setup ? "Set up your account" : "Sign in"}</h1>
       {expired && !notice && <p role="status">Your session has ended. Sign in again to continue.</p>}
-      {notice && <p role="status" className="rounded-sm bg-muted p-3">{notice}</p>}
+      <div className={notice ? "grid gap-2 rounded-sm bg-muted p-3" : "hidden"}>
+        <p role="status">{notice}</p>
+        {loginId && <CopyId value={loginId} label="Account ID" />}
+      </div>
       {!!error && <p role="alert" className="text-destructive">{problem(error)}</p>}
       <form key={String(setup)} className="grid gap-4" onSubmit={submit}>
         <fieldset className="grid min-w-0 gap-4" disabled={busy}>
           {setup ? <>
             <Field label="Setup credential" name="token" autoComplete="off" type="password" pattern={setupPattern} required />
             <Field label="Display name" name="name" autoComplete="name" maxLength={128} required />
-          </> : <Field label="Account ID" name="id" autoComplete="username" pattern={uuidPattern} defaultValue={loginId} required />}
+          </> : <Field label="Account ID" name="id" autoComplete="username" defaultValue={loginId} required />}
           <Field label="Password" name="password" type="password" autoComplete={setup ? "new-password" : "current-password"} required />
         </fieldset>
         <Button data-header-primary type="submit" disabled={busy}>
@@ -118,8 +124,8 @@ export function Account({ client, me, names, openOrganisation, reload }: {
       <Field label="Display name" name="name" defaultValue={me.account.displayName} maxLength={128} required />
     </Mutation>}>
       <div className="rounded-sm border p-4">
-        <Details entries={[["Display name", me.account.displayName], ["Account ID", <code>{me.account.id}</code>],
-          ["Created", date(me.account.createdAt)], ["Installation role", me.account.operator ? "Operator" : "Member"]]} />
+        <Details entries={[["Display name", me.account.displayName], ["Account ID", <CopyId value={me.account.id} label="Account ID" />],
+          ["Created", <DateTime seconds={me.account.createdAt} />], ["Installation role", me.account.operator ? "Operator" : "Member"]]} />
       </div>
     </Section>
     <Section title="Memberships" action={<Mutation title="Accept invitation" primary
@@ -137,14 +143,14 @@ export function Account({ client, me, names, openOrganisation, reload }: {
       }}>
       <Field label="Invitation credential" name="token" type="password" autoComplete="off" pattern={setupPattern} required />
     </Mutation>}>
-      {me.memberships.length === 0 ? <Empty>You haven’t joined an organisation yet.</Empty> :
+      {me.memberships.length === 0 ? <Empty>Accept an invitation to join your first organisation.</Empty> :
         <ul className="divide-y border-y">{me.memberships.map(member => <li key={member.organisationId} className="flex flex-wrap items-center justify-between gap-3 py-3">
           <div className="min-w-0">
             <p className="font-medium">{names[member.organisationId] ?? "Organisation"}</p>
             <code className="text-xs text-muted-foreground">{member.organisationId}</code>
           </div>
           <div className="flex items-center gap-2">
-            <Badge>{member.role}</Badge>
+            <Badge>{enumLabel(member.role)}</Badge>
             <Button variant="outline" aria-label={`Open ${names[member.organisationId] ?? member.organisationId}`}
               onClick={() => openOrganisation(member.organisationId)}>Open</Button>
           </div>

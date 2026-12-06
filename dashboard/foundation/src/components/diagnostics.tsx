@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { Details, Loading, Section, ViewError } from "./shared";
+import { bytes, enumLabel } from "./presentation";
 import { Button } from "./ui/button";
 
 type Result = { data: Schemas["InstallationDiagnostics"] } | { error: unknown };
@@ -28,8 +29,8 @@ export function Diagnostics({ client }: { client: CanaveralClient }) {
     {data && <div className="rounded-sm border p-4">
       <Details entries={[
         ["Answering node", <code>{data.nodeId}</code>], ["Daemon version", data.daemonVersion],
-        ["Uptime", `${number.format(data.uptimeSeconds)} s`], ["Roles", data.roles.join(", ") || "None"],
-        ["Store schema version", data.store.schemaVersion], ["Store size", `${number.format(data.store.sizeBytes)} B`],
+        ["Uptime", `${number.format(data.uptimeSeconds)} s`], ["Roles", data.roles.map(enumLabel).join(", ") || "None"],
+        ["Store schema version", data.store.schemaVersion], ["Store size", bytes(data.store.sizeBytes)],
         ["Last applied index", data.store.lastApplied == null ? "None" : number.format(data.store.lastApplied)],
       ]} />
     </div>}

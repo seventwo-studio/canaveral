@@ -1,6 +1,7 @@
 import { ApiError, paginate } from "@canaveral/sdk";
 import type { CanaveralClient, Schemas } from "@canaveral/sdk";
 import { useEffect, useState } from "react";
+import { normaliseName, personLabel } from "./presentation";
 import { Field, Loading, ViewError } from "./shared";
 
 export function GrantCandidatePicker({ client, scope, grants }: {
@@ -46,15 +47,14 @@ export function GrantCandidatePicker({ client, scope, grants }: {
   const eligible = candidates.filter(candidate => !granted.has(candidate.membershipId));
   if (!eligible.length) return <p role="status">No eligible members are available.</p>;
 
-  const normalise = (name: string) => name.trim().toLocaleLowerCase();
   const names = new Map<string, number>();
   for (const candidate of candidates) {
-    const name = normalise(candidate.displayName);
+    const name = normaliseName(candidate.displayName);
     names.set(name, (names.get(name) ?? 0) + 1);
   }
-  const ambiguous = (candidate: Schemas["GrantCandidate"]) => (names.get(normalise(candidate.displayName)) ?? 0) > 1;
-  const query = normalise(search);
-  const matches = eligible.filter(candidate => normalise(candidate.displayName).includes(query));
+  const ambiguous = (candidate: Schemas["GrantCandidate"]) => (names.get(normaliseName(candidate.displayName)) ?? 0) > 1;
+  const query = normaliseName(search);
+  const matches = eligible.filter(candidate => normaliseName(candidate.displayName).includes(query));
   return <>
     <Field label="Search members" type="search" value={search} onChange={event => {
       setSearch(event.currentTarget.value);
@@ -67,7 +67,7 @@ export function GrantCandidatePicker({ client, scope, grants }: {
         className="h-8 min-w-0 rounded-md border border-input bg-card px-2.5 text-base md:text-ui">
         <option value="">Select a member</option>
         {matches.map(candidate => <option key={candidate.membershipId} value={candidate.membershipId}>
-          {candidate.displayName}{ambiguous(candidate) ? " · " + candidate.membershipId.slice(0, 8) : ""}
+          {personLabel(candidate.displayName, candidate.membershipId, ambiguous(candidate))}
         </option>)}
       </select>
     </label>
