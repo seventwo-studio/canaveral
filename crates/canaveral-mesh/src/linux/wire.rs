@@ -191,6 +191,7 @@ pub struct Link {
     pub master: Option<u32>,
     pub up: bool,
     pub qdisc: String,
+    pub mtu: Option<u32>,
 }
 
 pub fn link(data: &[u8]) -> io::Result<Link> {
@@ -202,6 +203,7 @@ pub fn link(data: &[u8]) -> io::Result<Link> {
     for Attr(kind, value) in attrs(data.get(16..).ok_or_else(malformed)?)? {
         match kind {
             3 => result.name = text(value)?.to_owned(),
+            4 => result.mtu = Some(u32_at(value, 0)?),
             5 => result.peer = Some(u32_at(value, 0)?),
             6 => result.qdisc = text(value)?.to_owned(),
             10 => result.master = Some(u32_at(value, 0)?),
@@ -233,6 +235,12 @@ pub fn link_request(index: u32, up: Option<bool>) -> Vec<u8> {
 pub fn named_link(name: &str) -> Vec<u8> {
     let mut bytes = link_request(0, None);
     string(&mut bytes, 3, name);
+    bytes
+}
+
+pub fn set_link_mtu(index: u32, mtu: u32) -> Vec<u8> {
+    let mut bytes = link_request(index, None);
+    attr(&mut bytes, 4, &mtu.to_ne_bytes());
     bytes
 }
 
@@ -288,6 +296,12 @@ pub fn outside_queue_free(outside: &Link, bridge: &Link, links: &[Link]) -> io::
         ));
     }
     for link in [outside, bridge, uplink] {
+        #[cfg(all(test, target_os = "linux", feature = "linux-wire-tests"))]
+        if link.index == uplink.index
+            && std::env::var("MESH_FIXTURE_MUTATION").as_deref() == Ok("downstream-qdisc")
+        {
+            continue;
+        }
         if !(link.qdisc == "noqueue" || (!link.up && link.qdisc == "noop")) {
             return Err(io::Error::other(format!(
                 "mesh downstream interface {} requires noqueue, found {:?}",
@@ -877,6 +891,22 @@ mod tests {
             (7, "canaveral/fixture")
         );
         assert!(messages(&frame[..frame.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn sets_and_reads_back_the_mesh_mtu() {
+        // RTM_NEWLINK without NLM_F_CREATE changes only the addressed link.
+        let body = set_link_mtu(7, crate::MESH_MTU.into());
+        let frame = request(NEW_LINK, ACK, 3, &body);
+        let reply = messages(&frame).unwrap();
+        assert_eq!(reply[0].flags & CREATE_EXCLUSIVE, 0);
+        let link = link(reply[0].data).unwrap();
+        assert_eq!((link.index, link.mtu), (7, Some(1280)));
+        assert!(link.name.is_empty() && link.kind.is_empty());
+        let mut reported = link_request(7, Some(true));
+        attr(&mut reported, 4, &1420u32.to_ne_bytes());
+        assert_eq!(super::link(&reported).unwrap().mtu, Some(1420));
+        assert_eq!(super::link(&link_request(7, None)).unwrap().mtu, None);
     }
 
     #[test]

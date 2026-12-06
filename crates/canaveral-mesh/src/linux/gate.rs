@@ -18,14 +18,15 @@ const MAP_NEXT: u32 = 4;
 const PROG_LOAD: u32 = 5;
 const OBJ_PIN: u32 = 6;
 const OBJ_GET: u32 = 7;
+const PROG_RUN: u32 = 10;
 const OBJ_INFO: u32 = 15;
 const PROG_QUERY: u32 = 16;
 const LINK_CREATE: u32 = 28;
 const TCX_LINK: u32 = 11;
-const STATE_LEN: usize = 48;
+use program::STATE_LEN;
 const RELAY_LEN: usize = 16;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct State {
     pub deadline: u64,
     pub required: u64,
@@ -70,8 +71,11 @@ impl State {
 pub struct KernelGate {
     directory: PathBuf,
     state_map: OwnedFd,
+    renewal: OwnedFd,
     relay_map: OwnedFd,
     hooks: Vec<Hook>,
+    #[cfg(all(test, feature = "linux-wire-tests"))]
+    pub(super) pause_renewal: std::cell::Cell<bool>,
 }
 
 struct Hook {
@@ -123,6 +127,8 @@ impl KernelGate {
                 "probe mesh TCX query (Linux 6.6+ with TCX)",
             )?;
         }
+        let probe = load(&program::deny(), 0)?;
+        context(run_program(&probe, &[0; 64]), "probe mesh BPF_PROG_RUN")?;
         Ok(())
     }
 
@@ -150,11 +156,18 @@ impl KernelGate {
             open_map(&directory.join("relay"), RELAY_LEN, MAX_REGISTRATIONS),
             "open or create pinned BPF relay map",
         )?;
+        let renewal = context(
+            load(&program::renew(state_map.as_raw_fd()), 0),
+            "load mesh renewal commit program",
+        )?;
         let this = Self {
             directory: directory.to_owned(),
             state_map,
+            renewal,
             relay_map,
             hooks: Vec::new(),
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            pause_renewal: std::cell::Cell::new(false),
         };
         match this.state() {
             Ok(_) => {}
@@ -290,13 +303,7 @@ impl KernelGate {
         result
     }
 
-    pub fn renew(
-        &self,
-        now: crate::Tick,
-        stamp: AppliedRevision,
-        previous: Gate,
-        next: Gate,
-    ) -> io::Result<bool> {
+    pub fn renew(&self, stamp: AppliedRevision, previous: Gate, next: Gate) -> io::Result<bool> {
         let mut state = self.state()?;
         if state.stamp != Some(stamp)
             || state.epoch != previous.epoch
@@ -305,14 +312,57 @@ impl KernelGate {
         {
             return Err(io::Error::other("Linux mesh gate changed before renewal"));
         }
-        if !wire::live_renewal(now, state.stamp, previous, next) {
-            return Ok(false);
+        let expected = state;
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if self.pause_renewal.replace(false) {
+            let until = previous.deadline + std::time::Duration::from_millis(50);
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while super::native::boot_time()? < until {
+                assert!(
+                    std::time::Instant::now() < limit,
+                    "renewal pause exceeded its fixture limit"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            println!("RENEWAL_PAUSE crossed old deadline before publication");
         }
         state.deadline =
             u64::try_from(next.deadline.as_nanos()).map_err(|_| io::ErrorKind::InvalidInput)?;
         state.required = next.required_revision;
-        self.set_state(state)?;
-        Ok(true)
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if std::env::var("MESH_FIXTURE_MUTATION").as_deref() == Ok("late-renewal") {
+            // Negative control: the earlier design, in which the caller's clock
+            // sample decided and userspace published the extension afterwards.
+            self.set_state(state)?;
+            return Ok(true);
+        }
+        let committed = self.commit(expected, state)?;
+        #[cfg(all(test, feature = "linux-wire-tests"))]
+        if !committed {
+            println!("RENEWAL_COMMIT refused expired");
+        }
+        Ok(committed)
+    }
+
+    /// Replaces `expected` with `next` in the kernel. The kernel reads its boot
+    /// clock and replaces the value only while both deadlines are ahead of it,
+    /// so a stall before this call cannot revive an expired grant. Returns
+    /// false when a deadline has passed and the state is unchanged.
+    pub(super) fn commit(&self, expected: State, next: State) -> io::Result<bool> {
+        let frame = program::renewal_frame(&expected.encode(), &next.encode());
+        let status = context(
+            run_program(&self.renewal, &frame),
+            "commit mesh renewal in kernel",
+        )?;
+        match status {
+            program::RENEW_COMMITTED => Ok(true),
+            program::RENEW_EXPIRED => Ok(false),
+            program::RENEW_CHANGED => {
+                Err(io::Error::other("Linux mesh gate changed during renewal"))
+            }
+            status if (status as i32) < 0 => Err(io::Error::from_raw_os_error(-(status as i32))),
+            _ => Err(wire::malformed()),
+        }
     }
 
     pub fn verify(&self) -> io::Result<()> {
@@ -648,6 +698,16 @@ fn attach(
         put32(&mut attributes, 16, before.as_raw_fd() as u32);
     }
     descriptor(LINK_CREATE, &mut attributes)
+}
+
+fn run_program(program: &OwnedFd, frame: &[u8]) -> io::Result<u32> {
+    let mut attributes = [0; 40];
+    put32(&mut attributes, 0, program.as_raw_fd() as u32);
+    put32(&mut attributes, 8, frame.len() as u32);
+    put64(&mut attributes, 16, frame.as_ptr() as u64);
+    put32(&mut attributes, 32, 1); // repeat once
+    syscall(PROG_RUN, &mut attributes)?;
+    wire::u32_at(&attributes, 4)
 }
 
 fn put32(bytes: &mut [u8], offset: usize, value: u32) {

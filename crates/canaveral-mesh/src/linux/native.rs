@@ -48,7 +48,7 @@ impl ContinuousClock for LinuxClock {
     }
 }
 
-fn boot_time() -> io::Result<Duration> {
+pub(super) fn boot_time() -> io::Result<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -363,10 +363,13 @@ impl LinuxAdapter {
         if check_bridge(&inside, &outside, &underlay)? != (self.outside_bridge, self.uplink) {
             return Err(invalid("mesh outside bridge changed"));
         }
-        if self.wireguard.is_some()
-            && owned_link(&self.config.wireguard, &self.owner, "wireguard")?.qdisc != "noqueue"
-        {
-            return Err(invalid("mesh WireGuard link requires noqueue"));
+        if self.wireguard.is_some() {
+            let link = owned_link(&self.config.wireguard, &self.owner, "wireguard")?;
+            if link.qdisc != "noqueue" || link.mtu != Some(u32::from(crate::MESH_MTU)) {
+                return Err(invalid(
+                    "mesh WireGuard link requires noqueue and the mesh MTU",
+                ));
+            }
         }
         check_routes(underlay.index, self.wireguard)
     }
@@ -516,7 +519,7 @@ impl LinuxAdapter {
             let stamp = enforced.stamp;
             if wire::live_renewal(self.clock.now(), Some(stamp), previous, next) {
                 self.check_enforcement()?;
-                if self.gate.renew(self.clock.now(), stamp, previous, next)? {
+                if self.gate.renew(stamp, previous, next)? {
                     self.grant = Some(next);
                     return Ok(());
                 }
@@ -625,6 +628,11 @@ impl Adapter for LinuxAdapter {
             self.index()?
         };
         let result = (|| {
+            netlink::route()?.command(
+                wire::NEW_LINK,
+                0,
+                &wire::set_link_mtu(index, crate::MESH_MTU.into()),
+            )?;
             self.wg(&wire::set_device(
                 index,
                 &config.private_key,
@@ -664,7 +672,11 @@ impl Adapter for LinuxAdapter {
             }
             let integrity = self.gate.verify();
             let close = self.close();
-            if integrity.is_err() || close.is_err() {
+            let fence_links = integrity.is_err() || close.is_err();
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            let fence_links = fence_links
+                && std::env::var("MESH_FIXTURE_MUTATION").as_deref() != Ok("missing-pin");
+            if fence_links {
                 if let Ok(index) = self.index() {
                     set_link_state(index, false)?;
                 }
@@ -790,6 +802,22 @@ impl Adapter for LinuxAdapter {
             }
             if endpoint.is_none() {
                 self.restore_grant(previous)?;
+            }
+            #[cfg(all(test, feature = "linux-wire-tests"))]
+            if let Some(expected) = &self.expected {
+                let stamp = expected.stamp;
+                let mutation = std::env::var("MESH_FIXTURE_MUTATION");
+                if matches!(
+                    (mutation.as_deref(), stamp.revision),
+                    (Ok("default"), 1) | (Ok("restart"), 7)
+                ) {
+                    // Negative control: let path setup incorrectly open admission without a grant.
+                    self.restore_grant(Some(Gate {
+                        epoch: stamp.epoch,
+                        required_revision: stamp.revision,
+                        deadline: self.clock.now() + Duration::from_secs(60),
+                    }))?;
+                }
             }
             Ok(())
         })();

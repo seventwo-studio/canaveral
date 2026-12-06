@@ -44,13 +44,12 @@ const OVERLAY = "userdata-qemu.img.qcow2", BASE = "userdata-qemu.img";
 /** A lease that must fail before its device is ever launched. Returns the failure the application sees. */
 async function refusedLease(h: Harness, app: string, templateId: string): Promise<{ view: any; journal: any }> {
   const request = await acquire(h, app, 60, false, templateId);
-  let view: any, launched = false, journal: any;
+  let view: any, launched = false;
   await until(async () => {
     view = (await h.api("GET", `/v1/leases/${request.id}`, undefined, app)).body;
     const machine = view.members?.[0]?.machineId as string | undefined;
     if (machine) {
       launched ||= emulators(h.registry).some(e => e.name === `cvm-${machine}`) || existsSync(join(h.storage(machine), "launch.json"));
-      try { journal = JSON.parse(readFileSync(join(h.storage(machine), "baseline-clone.json"), "utf8")); } catch { /* Not written yet, or already removed with the device. */ }
     }
     return view.state === "failed";
   }, "the failed lease", 40000);
@@ -59,11 +58,11 @@ async function refusedLease(h: Harness, app: string, templateId: string): Promis
   await cleaned(h, app, request.id);
   assert.equal(existsSync(h.storage(machine)), false, "the partial copy was removed with the device");
   assert.equal(existsSync(join(h.root, "devices", "avds", `cvm-${machine}.ini`)), false);
-  return { view, journal };
+  return { view, journal: h.cleanupRecord(machine, "baseline-clone.json") };
 }
 
 test("an overlay that cannot be made self-contained is refused at save and at clone; a copy that fails after it started is removed with proof; the controller checks the data size", { skip, timeout: 420000 }, async t => {
-  const options: HarnessOptions = { relocations: [], extra: { diskGiB: 48 }, warmPool: { maxDevices: 1, maxAgeSeconds: 600 } }, h = await harness(t, 2, options);
+  const options: HarnessOptions = { captureCleanup: ["baseline-clone.json"], relocations: [], extra: { diskGiB: 48 }, warmPool: { maxDevices: 1, maxAgeSeconds: 600 } }, h = await harness(t, 2, options);
   const tool = join(h.sdk, "emulator", "qemu-img"), source = await device(h), sourceBase = join(h.storage(source), "device.avd", BASE);
   await prepare(h, source, "accounts"); await stop(h, source);
   // The device's overlay records its base image by absolute path, as a real emulator's does.

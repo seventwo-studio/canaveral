@@ -4,6 +4,26 @@ pub const INGRESS: u32 = 46;
 pub const EGRESS: u32 = 47;
 pub const RELAY_MARK: u32 = 1 << 31;
 const MARK: i16 = 8;
+pub const STATE_LEN: usize = 48;
+/// BPF_PROG_RUN builds an skb from the frame and treats the first 14 bytes as
+/// its Ethernet header. The two state values follow it.
+const RENEW_HEADER_LEN: usize = 14;
+pub const RENEW_FRAME_LEN: usize = RENEW_HEADER_LEN + STATE_LEN * 2;
+/// The renewal replaced the state value while the current grant was unexpired.
+pub const RENEW_COMMITTED: u32 = 0;
+/// The kernel boot clock had reached the current or the proposed deadline.
+pub const RENEW_EXPIRED: u32 = 1;
+/// The state value differs from the one the renewal was built from.
+pub const RENEW_CHANGED: u32 = 2;
+
+/// The synthetic packet for [`renew`]: the expected current value, then the
+/// proposed value.
+pub fn renewal_frame(current: &[u8; STATE_LEN], next: &[u8; STATE_LEN]) -> [u8; RENEW_FRAME_LEN] {
+    let mut frame = [0; RENEW_FRAME_LEN];
+    frame[RENEW_HEADER_LEN..][..STATE_LEN].copy_from_slice(current);
+    frame[RENEW_HEADER_LEN + STATE_LEN..].copy_from_slice(next);
+    frame
+}
 
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -43,6 +63,63 @@ pub fn deny() -> Vec<Instruction> {
         Instruction::new(0xb7, 0, 0, 0, 2),
         Instruction::new(0x95, 0, 0, 0, 0),
     ]
+}
+
+/// A private, unattached SCHED_CLS program that the adapter invokes once with
+/// BPF_PROG_RUN on a [`renewal_frame`]. It replaces the gate state only if the
+/// map still holds the expected value and the kernel boot clock, read
+/// immediately before the update, is below both the current and the proposed
+/// deadline. A renewal therefore never publishes a later deadline under a
+/// generation whose grant has already run out, however long the caller
+/// stalled after sampling its own clock.
+pub fn renew(state: i32) -> Vec<Instruction> {
+    const CURRENT: i16 = -104;
+    const NEXT: i16 = CURRENT + STATE_LEN as i16;
+    let mut code = vec![
+        Instruction::new(0xb7, 2, 0, 0, RENEW_HEADER_LEN as i32),
+        Instruction::new(0xbf, 3, 10, 0, 0),
+        Instruction::new(0x07, 3, 0, 0, i32::from(CURRENT)),
+        Instruction::new(0xb7, 4, 0, 0, (STATE_LEN * 2) as i32),
+        Instruction::new(0x85, 0, 0, 0, 26), // skb_load_bytes
+    ];
+    let mut mismatch = Vec::new();
+    branch(&mut code, &mut mismatch, 0x55, 0, 0, 0);
+    code.push(Instruction::new(0x62, 10, 0, -4, 0));
+    lookup(&mut code, state);
+    branch(&mut code, &mut mismatch, 0x15, 0, 0, 0);
+    for offset in (0..STATE_LEN as i16).step_by(8) {
+        code.push(Instruction::new(0x79, 1, 0, offset, 0));
+        code.push(Instruction::new(0x79, 2, 10, CURRENT + offset, 0));
+        branch(&mut code, &mut mismatch, 0x5d, 1, 2, 0);
+    }
+    code.extend([
+        Instruction::new(0x79, 7, 10, CURRENT, 0),
+        Instruction::new(0x79, 8, 10, NEXT, 0),
+        Instruction::new(0x85, 0, 0, 0, 125), // ktime_get_boot_ns()
+    ]);
+    let mut expired = Vec::new();
+    branch(&mut code, &mut expired, 0x3d, 0, 7, 0);
+    branch(&mut code, &mut expired, 0x3d, 0, 8, 0);
+    code.extend([
+        Instruction::new(0x18, 1, 1, 0, state), // map fd, ldimm64
+        Instruction::new(0, 0, 0, 0, 0),
+        Instruction::new(0xbf, 2, 10, 0, 0),
+        Instruction::new(0x07, 2, 0, 0, -4),
+        Instruction::new(0xbf, 3, 10, 0, 0),
+        Instruction::new(0x07, 3, 0, 0, i32::from(NEXT)),
+        Instruction::new(0xb7, 4, 0, 0, 2), // BPF_EXIST
+        Instruction::new(0x85, 0, 0, 0, 2), // map_update_elem: 0 or -errno
+        Instruction::new(0x95, 0, 0, 0, 0),
+    ]);
+    for (jumps, status) in [(expired, RENEW_EXPIRED), (mismatch, RENEW_CHANGED)] {
+        let target = code.len();
+        for jump in jumps {
+            jump_to(&mut code, jump, target);
+        }
+        code.push(Instruction::new(0xb7, 0, 0, 0, status as i32));
+        code.push(Instruction::new(0x95, 0, 0, 0, 0));
+    }
+    code
 }
 
 pub fn admit(mode: Mode, state: i32, relay: i32) -> Vec<Instruction> {
@@ -259,6 +336,259 @@ mod tests {
         assert_eq!(interpret_code(&code, 99, valid, 16, None).0, 2);
     }
 
+    #[test]
+    fn paused_renewal_cannot_revive_a_queued_packet_of_an_expired_grant() {
+        use crate::{AppliedRevision, Gate};
+        use std::time::Duration;
+
+        let tick = Duration::from_nanos;
+        let stamp = AppliedRevision {
+            epoch: 8,
+            revision: 4,
+        };
+        let previous = Gate {
+            epoch: 8,
+            required_revision: 4,
+            deadline: tick(100),
+        };
+        let next = Gate {
+            deadline: tick(200),
+            ..previous
+        };
+        // The daemon's own sample (99) says the renewal is continuous.
+        assert!(super::super::wire::live_renewal(
+            tick(99),
+            Some(stamp),
+            previous,
+            next
+        ));
+
+        let old = [100, 8, 8, 4, 4, 17];
+        let (_, queued_mark) = interpret(
+            Mode::Tag {
+                accepts_relay: true,
+            },
+            99,
+            old,
+            0,
+            None,
+        );
+        assert_eq!(queued_mark, 17);
+        assert_eq!(interpret(Mode::Release, 101, old, queued_mark, None).0, 2);
+
+        // Hazard: publishing the extension at 101 under the same generation
+        // would release the datagram queued before the grant ran out.
+        let revived = [200, 8, 8, 4, 4, 17];
+        assert_eq!(
+            interpret(Mode::Release, 101, revived, queued_mark, None).0,
+            0
+        );
+
+        // The kernel commit reads its own clock at 101 and refuses.
+        let mut map = Some(state_bytes(old));
+        let frame = renewal_frame(&state_bytes(old), &state_bytes(revived));
+        assert_eq!(
+            run_renewal(101, &mut map, &frame).0,
+            u64::from(RENEW_EXPIRED)
+        );
+        assert_eq!(map, Some(state_bytes(old)));
+        assert_eq!(interpret(Mode::Release, 101, old, queued_mark, None).0, 2);
+
+        // The refusal sends the adapter to fresh admission, which advances
+        // the generation before reopening.
+        let advanced = [200, 8, 8, 4, 4, 18];
+        assert_eq!(
+            interpret(Mode::Release, 101, advanced, queued_mark, None).0,
+            2
+        );
+    }
+
+    #[test]
+    fn renewal_commit_checks_kernel_clock_and_expected_state_before_update() {
+        let current = [100, 8, 8, 4, 4, 17];
+        let next = [200, 8, 8, 4, 5, 17];
+        let frame = renewal_frame(&state_bytes(current), &state_bytes(next));
+        let verdict = |now: u64, map: Option<[u64; 6]>| {
+            let mut map = map.map(state_bytes);
+            let (status, trace) = run_renewal(now, &mut map, &frame);
+            (status, map, trace)
+        };
+
+        // In time: one update, and the clock is the last helper before it.
+        let (status, map, trace) = verdict(99, Some(current));
+        assert_eq!(status, u64::from(RENEW_COMMITTED));
+        assert_eq!(map, Some(state_bytes(next)));
+        assert_eq!(trace, [26, 1, 125, 2]);
+
+        // Deadline equality already drops, so it also refuses renewal.
+        for now in [100, 101, u64::MAX] {
+            let (status, map, trace) = verdict(now, Some(current));
+            assert_eq!(status, u64::from(RENEW_EXPIRED), "now {now}");
+            assert_eq!(map, Some(state_bytes(current)));
+            assert_eq!(trace, [26, 1, 125]);
+        }
+
+        // A proposed deadline at or before the kernel clock is refused too.
+        let short = renewal_frame(&state_bytes(current), &state_bytes([50, 8, 8, 4, 4, 17]));
+        let mut map = Some(state_bytes(current));
+        assert_eq!(
+            run_renewal(60, &mut map, &short).0,
+            u64::from(RENEW_EXPIRED)
+        );
+        assert_eq!(map, Some(state_bytes(current)));
+
+        // Any change since the caller read the map, including a close that
+        // advanced the generation, and a missing value refuse without update.
+        for (index, changed) in [0, 1, 2, 3, 4, 5].map(|index| {
+            let mut changed = current;
+            changed[index] += 1;
+            (index, changed)
+        }) {
+            let (status, map, trace) = verdict(99, Some(changed));
+            assert_eq!(status, u64::from(RENEW_CHANGED), "word {index}");
+            assert_eq!(map, Some(state_bytes(changed)));
+            assert!(!trace.contains(&2));
+        }
+        let mut unstamped = state_bytes(current);
+        unstamped[44..48].copy_from_slice(&0u32.to_ne_bytes());
+        let mut map = Some(unstamped);
+        assert_eq!(
+            run_renewal(99, &mut map, &frame).0,
+            u64::from(RENEW_CHANGED)
+        );
+        assert_eq!(map, Some(unstamped));
+        assert_eq!(verdict(99, None).0, u64::from(RENEW_CHANGED));
+    }
+
+    fn state_bytes(words: [u64; 6]) -> [u8; STATE_LEN] {
+        let mut bytes = [0; STATE_LEN];
+        for (index, word) in words[..5].iter().enumerate() {
+            bytes[index * 8..][..8].copy_from_slice(&word.to_ne_bytes());
+        }
+        bytes[40..44].copy_from_slice(&(words[5] as u32).to_ne_bytes());
+        bytes[44..48].copy_from_slice(&1u32.to_ne_bytes());
+        bytes
+    }
+
+    // Execute the renewal program with a byte-addressed stack and one map
+    // value. Returns the verdict and the helper calls in order. Native CI
+    // separately runs the real verifier and BPF_PROG_RUN.
+    fn run_renewal(now: u64, map: &mut Option<[u8; STATE_LEN]>, frame: &[u8]) -> (u64, Vec<i32>) {
+        const MAP: u64 = 11;
+        const CONTEXT: u64 = 1;
+        const VALUE: u64 = 1 << 20;
+        const TOP: u64 = 1 << 24;
+        const ENOENT: u64 = 2;
+        let code = renew(MAP as i32);
+        let mut stack = [0u8; 512];
+        let slot = |address: u64, len: usize| {
+            let offset = (address as usize)
+                .checked_sub(TOP as usize - 512)
+                .expect("stack access below frame");
+            assert!(address + len as u64 <= TOP, "stack access above frame");
+            offset..offset + len
+        };
+        let mut registers = [0u64; 11];
+        registers[1] = CONTEXT;
+        registers[10] = TOP;
+        let mut trace = Vec::new();
+        let mut pc = 0;
+        while pc < code.len() {
+            let insn = code[pc];
+            let (dst, src) = if cfg!(target_endian = "little") {
+                (insn.registers & 15, insn.registers >> 4)
+            } else {
+                (insn.registers >> 4, insn.registers & 15)
+            };
+            let (dst, src) = (usize::from(dst), usize::from(src));
+            let immediate = insn.immediate as i64 as u64;
+            let offset = insn.offset as i64 as u64;
+            pc += 1;
+            let jump = match insn.code {
+                0x95 => return (registers[0], trace),
+                0x85 => {
+                    trace.push(insn.immediate);
+                    let (r1, r2, r3, r4) = (registers[1], registers[2], registers[3], registers[4]);
+                    registers[0] = match insn.immediate {
+                        26 => {
+                            assert_eq!(r1, CONTEXT);
+                            let source = frame
+                                .get(r2 as usize..(r2 + r4) as usize)
+                                .expect("skb_load_bytes beyond the frame");
+                            stack[slot(r3, r4 as usize)].copy_from_slice(source);
+                            0
+                        }
+                        1 => {
+                            assert_eq!(r1, MAP);
+                            assert_eq!(stack[slot(r2, 4)], [0; 4]);
+                            if map.is_some() {
+                                VALUE
+                            } else {
+                                0
+                            }
+                        }
+                        125 => now,
+                        2 => {
+                            assert_eq!((r1, r4), (MAP, 2), "update must require BPF_EXIST");
+                            assert_eq!(stack[slot(r2, 4)], [0; 4]);
+                            match map {
+                                Some(value) => {
+                                    value.copy_from_slice(&stack[slot(r3, STATE_LEN)]);
+                                    0
+                                }
+                                None => ENOENT.wrapping_neg(),
+                            }
+                        }
+                        helper => panic!("unexpected helper {helper}"),
+                    };
+                    // Calls clobber the caller-saved registers.
+                    registers[1..6].fill(0xdead_beef);
+                    false
+                }
+                0x18 | 0xb7 => {
+                    registers[dst] = immediate;
+                    pc += usize::from(insn.code == 0x18);
+                    false
+                }
+                0xbf => {
+                    registers[dst] = registers[src];
+                    false
+                }
+                0x07 => {
+                    registers[dst] = registers[dst].wrapping_add(immediate);
+                    false
+                }
+                0x79 => {
+                    let address = registers[src].wrapping_add(offset);
+                    let bytes: [u8; 8] = if (VALUE..VALUE + STATE_LEN as u64).contains(&address) {
+                        let start = (address - VALUE) as usize;
+                        map.expect("load from a missing value")[start..start + 8]
+                            .try_into()
+                            .unwrap()
+                    } else {
+                        stack[slot(address, 8)].try_into().unwrap()
+                    };
+                    registers[dst] = u64::from_ne_bytes(bytes);
+                    false
+                }
+                0x62 => {
+                    let address = registers[dst].wrapping_add(offset);
+                    stack[slot(address, 4)].copy_from_slice(&(immediate as u32).to_ne_bytes());
+                    false
+                }
+                0x05 => true,
+                0x15 => registers[dst] == immediate,
+                0x55 => registers[dst] != immediate,
+                0x3d => registers[dst] >= registers[src],
+                0x5d => registers[dst] != registers[src],
+                code => panic!("unexpected instruction {code:#x}"),
+            };
+            if jump {
+                pc = (pc as i64 + i64::from(insn.offset)) as usize;
+            }
+        }
+        panic!("no program verdict")
+    }
     #[test]
     fn gate_program_checks_deadline_revision_epoch_generation_and_relay_permit() {
         let valid = [100, 8, 8, 4, 4, 17];
