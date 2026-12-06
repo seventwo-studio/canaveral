@@ -221,6 +221,32 @@ async fn restart_after_commit() {
 }
 
 #[tokio::test]
+async fn shutdown_releases_duplicated_lock() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("store.db");
+    let store = create(&path).await;
+    // dup retains the same flock owner as a descriptor inherited across fork.
+    let inherited = store
+        .database
+        .run(|handle| Ok(handle.duplicate_lock().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::InUse)
+    );
+    store.shutdown().await.unwrap();
+
+    let reopened = open(&path).await;
+    drop(inherited);
+    assert_eq!(
+        SqliteStore::open(&path, OpenOptions::default()).await.err(),
+        Some(OpenError::InUse)
+    );
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn duplicate_command() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("store.db");
