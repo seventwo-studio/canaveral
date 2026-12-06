@@ -2,7 +2,7 @@ use crate::{
     cli::{Failure, Output},
     local,
     local_status::{self, Monitor},
-    private_file,
+    node_enrolment, private_file,
 };
 use canaveral_domain::ErrorCode;
 use canaveral_store::{OpenOptions, SqliteStore};
@@ -26,6 +26,12 @@ const CORE: &str = "canaveral-core";
 pub struct Settings {
     #[arg(long, env = "CANAVERAL_CORE_BIND")]
     pub bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
+    pub enrolment_bind: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
+    pub node_certificate_seconds: Option<u64>,
+    #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
+    pub node_renew_before_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_ORIGIN")]
     pub origin: Option<String>,
     #[arg(long, env = "CANAVERAL_CORE_TLS_CERT")]
@@ -144,6 +150,13 @@ pub fn session_path() -> Result<PathBuf, Failure> {
     Ok(paths(false)?.state.join("session.json"))
 }
 
+pub(crate) fn state_path(system: bool, path: Option<PathBuf>) -> Result<PathBuf, Failure> {
+    match path {
+        Some(path) => Ok(path),
+        None => Ok(paths(system)?.state),
+    }
+}
+
 impl Serve {
     pub async fn run(self, output: Output) -> Result<(), Failure> {
         let started = Instant::now();
@@ -153,6 +166,18 @@ impl Serve {
         let flags = self.overrides;
         let control = flags.control.or(file.control).unwrap_or(true);
         let host = flags.host.or(file.host).unwrap_or(true);
+        let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
+        let _state_lock = node_enrolment::lock_state(&state)?;
+        let renewal = flags
+            .node_renew_before_seconds
+            .or(file.node_renew_before_seconds)
+            .unwrap_or(node_enrolment::RENEW_BEFORE_SECONDS);
+        if !(15..=86_400).contains(&renewal) {
+            return Err(local("invalid node certificate renewal interval"));
+        }
+        if let Some(member) = node_enrolment::MemberState::read(&state)? {
+            return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
+        }
         if !control && !host {
             return Err(local("enable at least one role"));
         }
@@ -204,13 +229,22 @@ impl Serve {
             None
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
-        let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
+        let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
+        if enrolment_address.is_some() && !control {
+            return Err(local("the enrolment listener requires the control role"));
+        }
+        let certificate_seconds = flags
+            .node_certificate_seconds
+            .or(file.node_certificate_seconds)
+            .unwrap_or(node_enrolment::CERTIFICATE_SECONDS);
+        if !(60..=86_400).contains(&certificate_seconds) {
+            return Err(local("invalid node certificate lifetime"));
+        }
         let runtime = flags
             .runtime_dir
             .or(file.runtime_dir)
             .or(paths.runtime)
             .unwrap_or_else(|| state.join("runtime"));
-        private_file::private_dir(&state).map_err(|_| local("could not create state directory"))?;
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
@@ -240,6 +274,11 @@ impl Serve {
             )
             .await
             .map_err(Failure::Api)?;
+            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
+            enrolment.bind().await;
+            let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
+            let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
+                certificate_seconds, change_signal.clone(), stop_receiver);
             if !self.system && bootstrap.setup_credential.is_some() {
                 match output {
                     Output::Json => {
@@ -251,7 +290,7 @@ impl Serve {
 
             let inventory = async {
                 if host {
-                    bootstrap.node.report(&*store, &state, change_signal).await;
+                    bootstrap.node.report(&*store, &state, change_signal.clone()).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -276,11 +315,17 @@ impl Serve {
                 }
                 Ok(())
             };
-            tokio::select! {
-                _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
-                result = control_plane => result,
-                _ = inventory => Err(local("host role stopped")),
-            }
+            let run = async {
+                let result = tokio::select! {
+                    _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
+                    result = control_plane => result,
+                    _ = inventory => Err(local("host role stopped")),
+                };
+                let _ = stop_enrolment.send(());
+                result
+            };
+            let (result, ()) = tokio::join!(run, transport);
+            result
         }
         .await;
 

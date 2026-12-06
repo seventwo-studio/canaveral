@@ -63,6 +63,7 @@ fn authenticate_join(
     at: Timestamp,
     node_id: Uuid,
     mesh_public_key: &str,
+    enrolment_public_key: Option<&str>,
 ) -> Decision<(JoinToken, Option<Node>)> {
     let Identity::Join(verifier) = identity else {
         return Err(ErrorCode::InvalidCredentials.into());
@@ -96,11 +97,27 @@ fn authenticate_join(
                 (JoinTokenState::Used, Some(Record::JoinBinding(node)))
                     if node.id == node_id
                         && node.cluster.identity.mesh_public_key == mesh_public_key
-                        && matches!(&target, Some(Resource::Node(current))
-                                if current.cluster.state == NodeState::Joining
-                                    && current.cluster.incarnation == node.cluster.incarnation) =>
+                        && node.cluster.identity.enrolment_public_key.as_deref()
+                            == enrolment_public_key =>
                 {
-                    Some((token, Some(node)))
+                    match target {
+                        Some(Resource::Node(current))
+                            if current.cluster.incarnation == node.cluster.incarnation
+                                && current.cluster.state == NodeState::Joining =>
+                        {
+                            Some((token, Some(node)))
+                        }
+                        Some(Resource::Node(current))
+                            if current.cluster.incarnation == node.cluster.incarnation
+                                && current.cluster.state == NodeState::Active
+                                && enrolment_public_key.is_some()
+                                && current.cluster.identity.enrolment_public_key.as_deref()
+                                    == enrolment_public_key =>
+                        {
+                            Some((token, Some(current)))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }
@@ -178,6 +195,9 @@ pub(in crate::apply) fn cluster_guard(
                 return Err(ErrorCode::Forbidden.into());
             }
         }
+        Mutation::ReplaceNodeEnrolmentKey { node, .. } => {
+            guard_node(reader, identity, *node, true)?;
+        }
         Mutation::RotateNodeIdentity { node, .. } if matches!(identity, Identity::Node(_)) => {
             guard_node(reader, identity, *node, false)?;
         }
@@ -211,10 +231,17 @@ pub(in crate::apply) fn cluster_guard(
         Mutation::EnrolNode {
             node_id,
             mesh_public_key,
+            enrolment_public_key,
             ..
         } => {
-            let (_, bound) =
-                authenticate_join(reader, identity, command.at, *node_id, mesh_public_key)?;
+            let (_, bound) = authenticate_join(
+                reader,
+                identity,
+                command.at,
+                *node_id,
+                mesh_public_key,
+                enrolment_public_key.as_deref(),
+            )?;
             return Ok(bound.map(|node| Applied::Resource(Resource::Node(node)).into()));
         }
         _ => {}
@@ -246,6 +273,19 @@ fn unique_ca(reader: &impl Reader, id: Uuid, ca: &PublicControlCa) -> Decision<(
         Ok(object.id != id
             && matches!(resource, Resource::Node(other)
             if other.cluster.control_ca.as_ref().is_some_and(|other| other.shares_key_with(ca))))
+    })? {
+        return Err(ErrorCode::NodeIdentityInUse.into());
+    }
+    Ok(())
+}
+
+fn unique_enrolment_key(reader: &impl Reader, id: Uuid, key: &str) -> Decision<()> {
+    validate_public(key)?;
+    if any_object(reader, Collection::Nodes, |object, resource| {
+        Ok(object.id != id
+            && matches!(resource, Resource::Node(other)
+            if other.cluster.state != NodeState::Removed
+                && other.cluster.identity.enrolment_public_key.as_deref() == Some(key)))
     })? {
         return Err(ErrorCode::NodeIdentityInUse.into());
     }
@@ -467,20 +507,36 @@ pub(super) fn prepare(
             name: node_name,
             inventory,
             mesh_public_key,
+            enrolment_public_key,
             endpoints,
         } => {
-            let (mut token, _) =
-                authenticate_join(reader, identity, at, *node_id, mesh_public_key)?;
+            let (mut token, _) = authenticate_join(
+                reader,
+                identity,
+                at,
+                *node_id,
+                mesh_public_key,
+                enrolment_public_key.as_deref(),
+            )?;
             name(node_name)?;
             validate_public(mesh_public_key)?;
             validate_endpoints(endpoints)?;
             unique_identity(reader, *node_id, Some(mesh_public_key), None)?;
+            if let Some(key) = enrolment_public_key {
+                unique_enrolment_key(reader, *node_id, key)?;
+            }
             let prior = match object_resource(reader, node_object(*node_id))? {
                 Some(Resource::Node(node)) => Some(node),
                 None => None,
                 _ => return Err(StoreError::Corrupt.into()),
             };
             let defaults = node_defaults(reader)?;
+            let roles = token.roles.clone().unwrap_or(defaults.roles);
+            if enrolment_public_key.is_some() && roles.control {
+                // This transport enrols inventory-only members. Control
+                // membership needs a separate provisioned store and CA.
+                return Err(ErrorCode::Forbidden.into());
+            }
             defaults.budgets.validate(inventory.capacity())?;
             let mut ledger = node_ledger(reader, *node_id)?;
             let (incarnation, revision, created_at, version) = if let Some(old) = prior {
@@ -526,12 +582,13 @@ pub(super) fn prepare(
                 cluster: Box::new(NodeCluster {
                     state: NodeState::Joining,
                     incarnation,
-                    roles: token.roles.clone().unwrap_or(defaults.roles),
+                    roles,
                     budgets: defaults.budgets,
                     identity: PublicNodeIdentity {
                         certificate_fingerprint: None,
                         certificate_issuer: None,
                         mesh_public_key: mesh_public_key.clone(),
+                        enrolment_public_key: enrolment_public_key.clone(),
                         endpoints: endpoints.clone(),
                         revision,
                     },
@@ -633,6 +690,7 @@ pub(super) fn prepare(
             }
             if replacement.certificate_fingerprint != value.cluster.identity.certificate_fingerprint
                 || replacement.certificate_issuer != value.cluster.identity.certificate_issuer
+                || replacement.enrolment_public_key != value.cluster.identity.enrolment_public_key
             {
                 return Err(ErrorCode::CertificateChangeForbidden.into());
             }
@@ -654,6 +712,30 @@ pub(super) fn prepare(
                 revision,
                 ..replacement.clone()
             };
+            write_node(value, at)
+        }
+        Mutation::ReplaceNodeEnrolmentKey {
+            node,
+            previous_key,
+            replacement_key,
+        } => {
+            let mut value = current_node(reader, *node)?;
+            if value.cluster.state != NodeState::Active {
+                return Err(ErrorCode::NodeNotActive.into());
+            }
+            if value.cluster.identity.enrolment_public_key.as_deref() != Some(previous_key)
+                || previous_key == replacement_key
+            {
+                return Err(ErrorCode::InvalidCredentials.into());
+            }
+            unique_enrolment_key(reader, node.node_id, replacement_key)?;
+            value.cluster.identity.enrolment_public_key = Some(replacement_key.clone());
+            value.cluster.identity.revision = value
+                .cluster
+                .identity
+                .revision
+                .checked_add(1)
+                .ok_or(StoreError::Corrupt)?;
             write_node(value, at)
         }
         Mutation::Assign {
@@ -723,6 +805,9 @@ pub(super) fn prepare(
             // the old node is excluded. Removal alone carries no such proof.
             let mut released = Vec::new();
             if hold.fenced {
+                if ledger.reservations.len() > MAX_NODE_RESERVATIONS {
+                    return Err(StoreError::Corrupt.into());
+                }
                 for &workload in ledger.reservations.keys() {
                     let key = RecordKey::AssignmentNode(workload);
                     if reader.get(&key)? != Some(Record::AssignmentNode(node.node_id)) {

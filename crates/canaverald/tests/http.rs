@@ -185,6 +185,11 @@ impl Reply {
     fn identical_missing(&self, other: &Self) {
         self.code(ErrorCode::NotFound);
         other.code(ErrorCode::NotFound);
+        self.identical_problem(other);
+    }
+
+    fn identical_problem(&self, other: &Self) {
+        assert_eq!(self.status, other.status);
         for name in [
             "content-type",
             "cache-control",
@@ -884,6 +889,10 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
         ("projectMemberId", id(53)),
         ("keyId", id(70)),
         ("sessionId", Uuid::new_v4()),
+        (
+            "joinTokenId",
+            id(if actor == "operator_member" { 920 } else { 921 }),
+        ),
     ]);
     let setup = || {
         json!({
@@ -892,7 +901,23 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
-        "editInstallation" | "editNode" | "editProject" => Some(name()),
+        "editInstallation" | "editProject" => Some(name()),
+        "editNode" => Some(json!({
+            "name": "Changed", "roles": {"control": true, "host": ["vm"]},
+            "budgets": NodeBudgets::default(),
+        })),
+        "setNodeDefaults" => Some(json!({
+            "roles": NodeDefaults::default().roles, "budgets": NodeBudgets::default(),
+        })),
+        "rotateNodeIdentity" => Some(json!({"meshPublicKey": "fixture-key", "endpoints": []})),
+        "createJoinToken" => Some(json!({"token": credential(CredentialKind::Join)})),
+        "removeNode" => {
+            ids.insert(
+                "nodeId",
+                id(if actor == "operator_member" { 922 } else { 923 }),
+            );
+            None
+        }
         "createOrganisation" => {
             ids.insert(
                 "organisationId",
@@ -1309,9 +1334,59 @@ async fn tenant_matrix() {
             continue;
         }
         let f = Fixture::build().await;
+        let name = operation["operationId"].as_str().unwrap();
+        if matches!(name, "removeNode" | "revokeJoinToken") {
+            let View::Resource(Resource::Node(local)) =
+                f.s.read(Query {
+                    actor: Actor::Internal,
+                    at: time(),
+                    kind: QueryKind::LocalNode { node_id: f.node },
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+            else {
+                panic!("missing local node")
+            };
+            for (token_id, node_id) in [(id(920), id(922)), (id(921), id(923))] {
+                let token = verifier(CredentialKind::Join, &credential(CredentialKind::Join));
+                proposal(
+                    &f.s,
+                    f.operator,
+                    Mutation::CreateJoinToken {
+                        id: token_id,
+                        verifier: token,
+                        ttl_seconds: None,
+                        name: None,
+                        roles: None,
+                    },
+                    None,
+                    time(),
+                )
+                .await;
+                if name == "removeNode" {
+                    proposal(
+                        &f.s,
+                        Actor::Join(token),
+                        Mutation::EnrolNode {
+                            node_id,
+                            previous_incarnation: None,
+                            name: "Joining node".into(),
+                            inventory: local.inventory.clone(),
+                            mesh_public_key: format!("fixture-{node_id}"),
+                            enrolment_public_key: None,
+                            endpoints: vec![],
+                        },
+                        None,
+                        time(),
+                    )
+                    .await;
+                }
+            }
+        }
         let server = f.serve().await;
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes()).unwrap();
-        let name = operation["operationId"].as_str().unwrap();
         let signup = if name == "redeemSetup" {
             let org = id(12);
             Some((org, organisation(&f.s, f.operator, org, id(1)).await))
@@ -1368,16 +1443,21 @@ async fn tenant_matrix() {
                     // Confirm the current version independently using the correct
                     // actor to avoid baking state changes into the matrix.
                     let reader = match name {
-                        "editInstallation" | "editNode" | "editOrganisation" => f.auth("operator"),
+                        "editInstallation" | "editNode" | "editOrganisation" | "removeNode"
+                        | "rotateNodeIdentity" | "setNodeDefaults" => f.auth("operator"),
                         "editProjectMember" | "deleteProjectMember" | "deleteProjectKey" => {
                             f.auth("project_owner")
                         }
                         "editMe" => f.auth(actor),
                         _ => f.auth("organisation_owner"),
                     };
-                    if is_allowed(actor) {
+                    if name == "revokeJoinToken" {
+                        case.version = Some(1);
+                    } else if is_allowed(actor) {
+                        let current_path =
+                            case.path.strip_suffix("/identity").unwrap_or(&case.path);
                         let current = server
-                            .send(Method::GET, &case.path, reader, None, None)
+                            .send(Method::GET, current_path, reader, None, None)
                             .await;
                         current.assert_status(200);
                         case.version = Some(if name == "editMe" {
@@ -1444,10 +1524,81 @@ async fn tenant_matrix() {
                     policy["scope"],
                     reply.status,
                 );
-                if matches!(name, "getInstallationDiagnostics" | "listGrantCandidates")
-                    && !is_allowed(actor)
+                if matches!(
+                    name,
+                    "getInstallationDiagnostics"
+                        | "listGrantCandidates"
+                        | "removeNode"
+                        | "rotateNodeIdentity"
+                        | "getNodeDefaults"
+                        | "setNodeDefaults"
+                        | "listJoinTokens"
+                        | "createJoinToken"
+                        | "revokeJoinToken"
+                ) && !is_allowed(actor)
                 {
                     reply.code(ErrorCode::NotFound);
+                }
+                if !is_allowed(actor) && matches!(name, "getNodeDefaults" | "listJoinTokens") {
+                    // These routes have no addressable resource ID. Compare
+                    // their denial to an actual missing node on the same API.
+                    let missing = server
+                        .send(
+                            Method::GET,
+                            &format!("/nodes/{}", id(9999)),
+                            f.auth("operator"),
+                            None,
+                            None,
+                        )
+                        .await;
+                    reply.identical_missing(&missing);
+                }
+                if !is_allowed(actor)
+                    && matches!(
+                        name,
+                        "listNodes"
+                            | "getNode"
+                            | "editNode"
+                            | "removeNode"
+                            | "rotateNodeIdentity"
+                            | "setNodeDefaults"
+                            | "createJoinToken"
+                            | "revokeJoinToken"
+                    )
+                {
+                    let missing = match name {
+                        "rotateNodeIdentity" | "setNodeDefaults" => {
+                            format!("/nodes/{}/identity", id(9999))
+                        }
+                        "listNodes" | "getNode" | "editNode" | "removeNode" => {
+                            format!("/nodes/{}", id(9999))
+                        }
+                        "createJoinToken" | "revokeJoinToken" => {
+                            format!("/join-tokens/{}", id(9999))
+                        }
+                        _ => unreachable!(),
+                    };
+                    let operation_id = Uuid::new_v4();
+                    let mut request = server
+                        .request(method.clone(), &missing, f.auth(actor))
+                        .header("Operation-Id", operation_id.to_string());
+                    if let Some(version) = case.version {
+                        request = request.header("If-Match", format!("\"{version}\""));
+                    }
+                    if name == "setNodeDefaults" {
+                        // The singleton has no missing ID. Exercise the
+                        // operator-only identity PATCH against a missing node.
+                        request =
+                            request.json(&json!({"meshPublicKey": "fixture-key", "endpoints": []}));
+                    } else if let Some(body) = &case.body {
+                        request = request.json(body);
+                    }
+                    let missing = collect(request.send().await.unwrap()).await;
+                    if matches!(name, "listNodes" | "getNode" | "editNode") {
+                        reply.identical_problem(&missing);
+                    } else {
+                        reply.identical_missing(&missing);
+                    }
                 }
                 if name == "issueFirstOwnerSetup" {
                     if is_allowed(actor) {
@@ -3470,6 +3621,10 @@ async fn edit_node_budget_refusal_matches_contract() {
     let operator = f.auth("operator");
     let before = server.send(Method::GET, &path, operator, None, None).await;
     before.assert_status(200);
+    assert_eq!(
+        before.json()["cluster"]["reservationLimit"],
+        MAX_NODE_RESERVATIONS
+    );
     let version = before.json()["version"].as_u64().unwrap();
     let zero = Resources::default();
     let cases = [

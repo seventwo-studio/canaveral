@@ -398,6 +398,7 @@ async fn foreign_or_newer_store_refused() {
         (5, 2),
         (6, 3),
         (7, 4),
+        (8, 5),
         (database::SCHEMA_VERSION, 1),
         (database::SCHEMA_VERSION, 2),
         (database::SCHEMA_VERSION, 99),
@@ -412,7 +413,7 @@ async fn foreign_or_newer_store_refused() {
             SqliteStore::open(&path, OpenOptions::default()).await.err(),
             Some(OpenError::UnsupportedRaftFormat {
                 found,
-                supported: 5
+                supported: 6
             }),
             "schema {schema}, Raft format {found}"
         );

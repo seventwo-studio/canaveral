@@ -11,6 +11,7 @@ use x509_parser::parse_x509_certificate;
 pub const DEFAULT_JOIN_TTL_SECONDS: u32 = 900;
 pub const MIN_JOIN_TTL_SECONDS: u32 = 60;
 pub const MAX_JOIN_TTL_SECONDS: u32 = 86_400;
+pub const MAX_NODE_RESERVATIONS: usize = 1_024;
 pub const MAX_API_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -269,6 +270,8 @@ pub struct PublicNodeIdentity {
     pub certificate_fingerprint: Option<String>,
     pub certificate_issuer: Option<ControlCaIssuer>,
     pub mesh_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolment_public_key: Option<String>,
     pub endpoints: Vec<String>,
     pub revision: Version,
 }
@@ -457,6 +460,13 @@ impl CapacityLedger {
         self.check_usage(budgets, capacity).is_err()
     }
 
+    pub(crate) fn check_reservation_limit(&self) -> Result<(), ErrorCode> {
+        if self.reservations.len() >= MAX_NODE_RESERVATIONS {
+            return Err(ErrorCode::ReservationLimitExceeded);
+        }
+        Ok(())
+    }
+
     pub fn reserve(
         &mut self,
         node: &crate::Node,
@@ -472,6 +482,7 @@ impl CapacityLedger {
         if self.reservations.contains_key(&request.workload_id) {
             return Err(ErrorCode::AlreadyExists);
         }
+        self.check_reservation_limit()?;
         if request.architecture != node.inventory.architecture {
             return Err(ErrorCode::ArchitectureMismatch);
         }

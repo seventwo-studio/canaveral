@@ -83,6 +83,12 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         SetPlacementHold { node, .. } => {
             return Ok(cluster::internal_access("placement-hold", node.node_id))
         }
+        ReplaceNodeEnrolmentKey { node, .. } => {
+            return Ok(cluster::internal_access(
+                "replace-node-enrolment-key",
+                node.node_id,
+            ))
+        }
         ConfigureNode { node, .. } => (
             EDIT_NODE,
             Target::Object(obj(Collection::Nodes, node.node_id)),
