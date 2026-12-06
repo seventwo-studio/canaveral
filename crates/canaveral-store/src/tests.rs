@@ -3322,6 +3322,21 @@ async fn ordinary_clock_proposals_are_standalone_only() {
         View::Clock(AT)
     );
     assert_eq!(replica.health().await.unwrap().last_applied, before);
+    let authority = replica.leader_command_authority().await.unwrap();
+    assert!(replica
+        .propose_leader_command(authority, tick.clone())
+        .await
+        .is_err());
+    assert_eq!(
+        replica
+            .read(peek_clock.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        View::Clock(AT)
+    );
+    assert_eq!(replica.health().await.unwrap().last_applied, before);
     let bare = replica
         .raft
         .client_write(raft::Prepared::Command(Box::new(tick)))
