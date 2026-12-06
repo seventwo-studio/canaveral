@@ -39,7 +39,8 @@ format and entropy rules as setup, with prefix `cnv_join_`. Submit it once
 through the operator's token creation endpoint. The daemon computes the
 verifier before proposal and applies the same per-source rate limiting at the
 enrolment boundary as for setup. Token TTL is 60 to 86,400 seconds, with a
-default of 900. Lists expose metadata and the consuming node ID.
+default of 900. The issuer adds ten committed seconds to the nominal TTL.
+Lists expose metadata and the consuming node ID.
 
 | Token state | Entry | Redeemer response |
 | --- | --- | --- |
@@ -145,10 +146,10 @@ order. It contains no workload IDs, tenant names or existing reservations.
 
 Assignment and release receipts share a namespace per active control
 incarnation, across all targets. Each namespace retains up to 60,000
-receipts for five minutes of committed time. An authorised retry replays the
-original outcome while its receipt remains. A separate FIFO prunes up to 32
+receipts for five minutes of committed time plus the ten-second issuer margin.
+An authorised retry replays the original outcome while its receipt remains. A separate FIFO prunes up to 32
 expired scheduler receipts per apply,
-independently of the 24-hour ordinary queue. An expired receipt may still
+independently of the ordinary queue with its 24-hour nominal window. An expired receipt may still
 replay until pruned. After the window, an active control node can use
 `AssignmentNode` to look up a workload's current node and incarnation before
 using a fresh operation ID. Pruning leaves reservations intact. A previously
@@ -235,6 +236,12 @@ Inbound appends, snapshot install and empty learner startup follow the
 committed intent without running that policy. The store rejects
 the parent formats and older prototypes at open. Replication uses snapshot
 magic `CNVSNP14`, frame magic `CNVC` and TLS ALPN `canaveral-store/12`.
+
+The issuer computes new deadlines as committed time plus the nominal duration
+plus ten seconds. An in-flight tick and the next accumulating interval can
+charge up to five seconds each from before issuance. If neither does, the
+deadline is ten logical seconds beyond the nominal lifetime. Slow ticks and
+outages can extend physical lifetimes without a finite upper bound.
 
 The committed clock advances on a standalone store or under a proven,
 stable single voter. A healthy multi-voter cluster can serve quorum reads

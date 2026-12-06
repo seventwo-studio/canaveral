@@ -478,9 +478,7 @@ pub(super) fn prepare(
                 state: JoinTokenState::Available,
                 used_by: None,
                 created_at: at,
-                expires_at: at
-                    .checked_add(u64::from(ttl))
-                    .ok_or(ErrorCode::InvalidRequest)?,
+                expires_at: issuer_deadline(at, u64::from(ttl)).ok_or(ErrorCode::InvalidRequest)?,
                 version: 1,
             });
             let mut plan = Plan::new(Applied::Resource(value.clone()));

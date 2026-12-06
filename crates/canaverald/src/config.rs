@@ -555,7 +555,7 @@ fn clock_step(previous: &mut tokio::time::Instant, observed: tokio::time::Instan
     }
     // Consume this interval even if the caller cannot commit the tick.
     *previous += std::time::Duration::from_secs(elapsed);
-    Some(elapsed.min(5) as u8)
+    Some(elapsed.min(u64::from(canaveral_domain::CLOCK_TICK_CAP)) as u8)
 }
 
 fn read_settings(path: Option<PathBuf>, default: &Path) -> Result<Settings, Failure> {

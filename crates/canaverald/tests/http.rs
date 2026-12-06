@@ -4404,6 +4404,9 @@ async fn relative_lifetimes_after_downtime() {
         };
     }
     let assert_timing = |reply: &Reply, issued: u64, lifetime: u64| {
+        // Two capped ticks may have accrued before issuance. The exact
+        // upper bound also covers the case where neither was outstanding.
+        let lifetime = lifetime + 10;
         assert_eq!(reply.headers["canaveral-logical-time"], issued.to_string());
         assert_eq!(
             reply.headers["canaveral-expires-at"],
@@ -4422,6 +4425,7 @@ async fn relative_lifetimes_after_downtime() {
     )
     .await;
     assert_timing(&session, at, MAX_SESSION_LIFETIME);
+    let issued_session = Auth::bearer(session.json()["token"].as_str().unwrap());
 
     let work = tempfile::tempdir().unwrap();
     let session_path = work.path().join("operator");
@@ -4543,7 +4547,7 @@ async fn relative_lifetimes_after_downtime() {
         .code(ErrorCode::InvalidRequest);
     let waiting = put!(&path, &key_auth, request).await;
     assert_eq!(waiting.json()["state"], "waiting");
-    assert_eq!(waiting.json()["spec"]["queueDeadline"], at + 720);
+    assert_eq!(waiting.json()["spec"]["queueDeadline"], at + 730);
     assert_timing(&waiting, at, 720);
 
     let View::EphemeralAdmission(Some(expected)) = store
@@ -4578,7 +4582,43 @@ async fn relative_lifetimes_after_downtime() {
     let renewed = put!(&renew_path, &key_auth, json!({"ttlSeconds": 900})).await;
     assert_eq!(renewed.status, 200);
     assert_timing(&renewed, at + 5, 900);
-    assert_eq!(renewed.json()["lease"]["deadline"], at + 905);
+    assert_eq!(renewed.json()["lease"]["deadline"], at + 915);
+
+    for (elapsed, expected) in [(99, "available"), (100, "expired")] {
+        testing::tick_to(&*store, at + elapsed).await;
+        let list = server
+            .send(Method::GET, "/join-tokens", &operator.auth, None, None)
+            .await;
+        assert_eq!(list.json()["items"][0]["state"], expected);
+    }
+    for (elapsed, status) in [(43_209, 200), (43_210, 401)] {
+        testing::advance_memory_fixture_clock(&store, at + elapsed);
+        assert_eq!(
+            server
+                .send(Method::GET, "/me", &issued_session, None, None)
+                .await
+                .status,
+            status
+        );
+    }
+    let verifier = CredentialKind::Setup.verifier(&new_token).unwrap();
+    let check_setup = || {
+        store.read(Query {
+            actor: Actor::Setup(verifier),
+            at: time(),
+            kind: QueryKind::CheckSetup,
+        })
+    };
+    testing::advance_memory_fixture_clock(&store, at + 86_409);
+    assert_eq!(
+        check_setup().await.unwrap().unwrap().value,
+        View::SetupUsable
+    );
+    testing::tick_to(&*store, at + 86_410).await;
+    assert!(matches!(
+        check_setup().await,
+        Ok(Err(ErrorCode::InvalidCredentials))
+    ));
     server.stop().await;
 }
 

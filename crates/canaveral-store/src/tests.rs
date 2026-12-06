@@ -927,7 +927,16 @@ async fn no_plaintext_credentials() {
         .iter()
         .all(|encoded| contains_bytes(&bytes, encoded)));
 
-    seed_clock(&store, AT + RECEIPT_REPLAY_WINDOW).await;
+    seed_clock(&store, AT + RECEIPT_REPLAY_WINDOW + 9).await;
+    for key in &pruned_keys {
+        let key = key.clone();
+        assert!(store
+            .database
+            .run(move |handle| Ok(Rows::new(&handle.connection, None).get(&key)?.is_some()))
+            .await
+            .unwrap());
+    }
+    seed_clock(&store, AT + RECEIPT_REPLAY_WINDOW + 10).await;
     store
         .database
         .run(move |handle| {

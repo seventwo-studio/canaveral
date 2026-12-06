@@ -438,13 +438,13 @@ fn load_scopes(
     Ok([organisation, project])
 }
 
-fn queue_lifetime(value: &EphemeralRequest) -> Timestamp {
-    value.spec.queue_deadline.saturating_sub(value.created_at)
+fn exceeds_queue_limit(deadline: Timestamp, issued: Timestamp, policy: &EphemeralPolicy) -> bool {
+    issuer_deadline(issued, policy.max_queue_seconds.into()).is_some_and(|upper| deadline > upper)
 }
 
 fn admission_fits(state: &ScopeState, value: &EphemeralRequest) -> bool {
     state.policy.permits(&value.spec)
-        && queue_lifetime(value) <= state.policy.max_queue_seconds.into()
+        && !exceeds_queue_limit(value.spec.queue_deadline, value.created_at, &state.policy)
         && state.usage.waiting.fits(state.policy.waiting)
         && state
             .usage
@@ -475,7 +475,7 @@ fn fit_key(value: &EphemeralRequest) -> StorageResult<RecordKey> {
         spec.duration_seconds,
         spec.image_source,
         &spec.access,
-        queue_lifetime(value),
+        spec.queue_deadline.saturating_sub(value.created_at),
     ))
     .map_err(|_| StoreError::Corrupt)?;
     Ok(RecordKey::EphemeralShapeId { project, fit })
@@ -1019,7 +1019,7 @@ pub(super) fn relative_queue_deadline(
     let anchor = existing.as_ref().map_or(at, |value| value.created_at);
     let duration = match (seconds, existing) {
         (Some(seconds), _) => u64::from(seconds),
-        (None, Some(value)) => value.spec.queue_deadline.saturating_sub(anchor),
+        (None, Some(value)) => return Ok(value.spec.queue_deadline),
         (None, None) => self::policy(reader, EphemeralScope::Project { project })?
             .max_queue_seconds
             .into(),
@@ -1027,9 +1027,7 @@ pub(super) fn relative_queue_deadline(
     if duration == 0 {
         return Err(ErrorCode::InvalidRequest.into());
     }
-    Ok(anchor
-        .checked_add(duration)
-        .ok_or(ErrorCode::InvalidRequest)?)
+    Ok(issuer_deadline(anchor, duration).ok_or(ErrorCode::InvalidRequest)?)
 }
 
 pub(super) fn prepare(
@@ -1104,8 +1102,7 @@ pub(super) fn prepare(
             let scopes = load_scopes(reader, *project, queue)?;
             let refusal = if scopes.iter().any(|scope| {
                 !scope.policy.permits(spec)
-                    || spec.queue_deadline.saturating_sub(at)
-                        > u64::from(scope.policy.max_queue_seconds)
+                    || exceeds_queue_limit(spec.queue_deadline, at, &scope.policy)
             }) {
                 Some(ErrorCode::EphemeralPolicyDenied)
             } else if scopes.iter().any(|scope| {
@@ -1189,11 +1186,9 @@ pub(super) fn prepare(
                 id: *lease_id,
                 node: expected.node,
                 admitted_at: at,
-                deadline: at
-                    .checked_add(value.spec.duration_seconds.into())
+                deadline: issuer_deadline(at, value.spec.duration_seconds.into())
                     .ok_or(ErrorCode::InvalidRequest)?,
-                max_deadline: at
-                    .checked_add(max_lifetime.into())
+                max_deadline: issuer_deadline(at, max_lifetime.into())
                     .ok_or(ErrorCode::InvalidRequest)?,
                 notice_deadline: None,
                 notice_from: None,
@@ -1288,9 +1283,10 @@ pub(super) fn prepare(
                 .min()
                 .expect("two scopes");
             if *deadline
-                > lease
-                    .max_deadline
-                    .min(lease.admitted_at.saturating_add(max_lifetime.into()))
+                > lease.max_deadline.min(
+                    issuer_deadline(lease.admitted_at, max_lifetime.into())
+                        .unwrap_or(Timestamp::MAX),
+                )
             {
                 return Err(ErrorCode::EphemeralPolicyDenied.into());
             }
@@ -1367,7 +1363,8 @@ pub(super) fn prepare(
             };
             let mut leases = Vec::new();
             {
-                let mut expires_at = at.saturating_add(HOLD_SECONDS);
+                let mut expires_at =
+                    issuer_deadline(at, HOLD_SECONDS).ok_or(ErrorCode::InvalidRequest)?;
                 if let EphemeralPreemption::HigherPriority {
                     project,
                     request_id,
@@ -1408,8 +1405,8 @@ pub(super) fn prepare(
                 let lease = value.lease.as_mut().ok_or(StoreError::Corrupt)?;
                 lease.notice_from = Some(value.state);
                 value.state = EphemeralState::PreemptionNotice;
-                let deadline = at
-                    .saturating_add(PREEMPTION_NOTICE_SECONDS)
+                let deadline = issuer_deadline(at, PREEMPTION_NOTICE_SECONDS)
+                    .unwrap_or(Timestamp::MAX)
                     .min(lease.deadline);
                 lease.notice_deadline = Some(deadline);
                 leases.push(EphemeralNotice {
@@ -1768,7 +1765,9 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
     }
     for (entry, row) in tx.objects(Collection::EphemeralTerminal, None, SWEEP_BATCH)? {
         let position = entry.id;
-        if at.saturating_sub((position.as_u128() >> 64) as u64) < HISTORY_SECONDS {
+        if issuer_deadline((position.as_u128() >> 64) as u64, HISTORY_SECONDS)
+            .is_none_or(|deadline| at < deadline)
+        {
             break;
         }
         let Record::EphemeralObject(object) = row else {
@@ -1811,8 +1810,11 @@ pub(super) fn maintain(tx: &mut impl Transaction, at: Timestamp) -> StorageResul
             if scopes.iter().any(|scope| {
                 !scope.usage.waiting.fits(scope.policy.waiting)
                     || !scope.policy.permits(&value.spec)
-                    || value.spec.queue_deadline.saturating_sub(value.created_at)
-                        > u64::from(scope.policy.max_queue_seconds)
+                    || exceeds_queue_limit(
+                        value.spec.queue_deadline,
+                        value.created_at,
+                        &scope.policy,
+                    )
                     || !EphemeralCapacity::default()
                         .add(value.spec.resources)
                         .fits(scope.policy.held)

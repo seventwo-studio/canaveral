@@ -1843,7 +1843,7 @@ async fn verify_cluster(
     assert!(
         matches!(send(store, at, operator, 30_002, None, issue).await,
         Applied::Resource(Resource::JoinToken(JoinToken { expires_at, state: JoinTokenState::Available, .. }))
-        if expires_at == at + 900)
+        if expires_at == at + 910)
     );
     let enrol = Mutation::EnrolNode {
         node_id: host.node_id,
@@ -2235,7 +2235,7 @@ async fn verify_cluster(
         .await,
         Applied::Resource(Resource::JoinToken(_))
     ));
-    tick_to(store, at + 60).await;
+    tick_to(store, at + 70).await;
     let View::Page(expired) = read(
         store,
         at + 60,

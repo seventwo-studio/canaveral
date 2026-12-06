@@ -2745,7 +2745,9 @@ fn placement_revisions_and_scheduler_receipts_survive_interleaved_commands() {
     }
     assert_eq!(run(&mut tx, original.clone()), recorded);
     let mut expired = original;
-    expired.at += super::maintenance::SCHEDULER_RECEIPT_WINDOW;
+    expired.at += 309;
+    assert_eq!(run(&mut tx, expired.clone()), recorded);
+    expired.at += 1;
     // The bounded scheduler queue prunes independently of the unexpired hold receipts.
     assert_eq!(
         run(&mut tx, expired),
@@ -3341,7 +3343,7 @@ fn assignment_lookup_and_fencing_reconcile_pruned_receipts() {
         run(&mut tx, retry.clone()),
         Applied::Rejected(ErrorCode::AssignmentAlreadyReserved)
     );
-    retry.at += super::maintenance::SCHEDULER_RECEIPT_WINDOW;
+    retry.at += 310;
     assert!(matches!(run(&mut tx, retry), Applied::Resource(_)));
     assert_eq!(
         read_as(&tx, actor, lookup),

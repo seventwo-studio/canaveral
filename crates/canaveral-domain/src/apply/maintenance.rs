@@ -143,7 +143,7 @@ fn advance_queue(
         let Some(Record::PruneEntry { at: issued, target }) = tx.get(&key)? else {
             return Err(StoreError::Corrupt);
         };
-        if at.saturating_sub(issued) < window {
+        if issuer_deadline(issued, window).is_none_or(|deadline| at < deadline) {
             break;
         }
         prune(tx, target)?;

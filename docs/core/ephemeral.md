@@ -24,8 +24,8 @@ Project owners set policy within the organisation's effective limits. Each polic
 separate waiting and held quotas for count, CPU, memory, disk and GPU memory.
 Both policies must allow size, lifetime, image source and network access.
 The default count limits are 100,000 waiting and 1,024 held per scope, with
-each resource dimension bounded by the largest exact JSON integer. The maximum lifetime and the maximum queue horizon each default to 24 hours
-and may be set lower. An edit that would reduce a quota below current
+each resource dimension bounded by the largest exact JSON integer. The nominal
+maximum lifetime and queue horizon each default to 24 hours and may be set lower. An edit that would reduce a quota below current
 usage fails. Changes to image, access and size rules apply to new requests
 and admission of queued requests. Changes to lifetime also constrain
 renewal. Existing lease deadlines remain valid.
@@ -82,14 +82,19 @@ check makes delayed or duplicate proposals harmless. These delays extend
 wall time to expiry, with no finite bound during an unbounded outage. A bad wall
 clock after bootstrap cannot change elapsed lifetime. Absolute timestamps
 are anchored to bootstrap time and can drift from UTC. Lease deadline and
-renewal checks use logical time, with zero grace and no timeout reads inside
-apply. A later host supervisor must enforce its own deadline while control is
+renewal checks use logical time, with no timeout reads inside apply. Each new deadline adds ten committed seconds to the requested or configured
+duration, allowing for an in-flight tick and the next accumulating interval.
+With timely, exact-rate ticks, physical time to the computed deadline ranges
+from the nominal duration to that duration plus ten seconds. Lost intervals
+and delayed apply can extend it further. Existing lease or queue deadlines
+can shorten a dependent hold or notice. A later host supervisor must enforce its own deadline while control is
 unavailable.
 
 With multiple voters the clock stands still, including when quorum remains
 healthy. Multi-voter clock advancement is a separate protocol. Leases,
 sessions, setup credentials, join tokens, preemption holds and notices do not
-expire during that interval. Receipt retention also stops. Refusal windows do not reopen. The daemon
+expire during that interval. Receipt retention also stops. Refusal windows
+do not reopen. The daemon
 returns `ephemeral_clock_unavailable` (503) for submissions, renewals and
 placement explanations while the store cannot advance time. Reading existing
 requests, cancelling and releasing work remain available when the store can
@@ -107,7 +112,8 @@ submission. A refusal keeps that ID refused while the record is retained.
 A clock sweep visits at most 32 waiting entries per tick and ends stranded
 requests after a policy or node change. It also clears expired terminal
 records, up to 32 per tick. The newest 1,024 terminal records per project are
-retained for up to 24 logical hours plus bounded-batch sweep lag. This count
+retained for up to 24 logical hours plus the issuer margin and bounded-batch
+sweep lag. This count
 also caps stored refusals. An organisation can retain up to 1,024 terminal
 records per existing project. There is no organisation project-count limit,
 so the per-project bound gives no fixed organisation-wide history limit.
@@ -186,14 +192,14 @@ the node ID. Multidimensional subset selection can be combinatorial. If it
 cannot prove the minimum in 16,384 trials, the command refuses with
 `unavailable` and issues no notice. A successful command returns the selected
 leases with project, request and node identities and notice deadlines. It
-holds the node for at most 60 logical seconds, bounded by the
+holds the node for 60 logical seconds plus the issuer margin, bounded by the
 request's queue deadline. Failover identifies the workload, placement shape
 and ledger revision. During the hold, only that trigger may reserve on the
 node. Confirmed destruction still precedes capacity reuse.
 
 Cancelling a waiting trigger or withdrawing a named failover restores notices
-that have yet to finish. Hold expiry does the same. Notices last 15 seconds
-or until the original lease deadline, whichever comes first. The assignment
+that have yet to finish. Hold expiry does the same. Notices use a nominal 15 seconds plus the issuer margin,
+bounded by the original lease deadline. The assignment
 must still pass revision, quota and capacity checks.
 
 The existing single scheduler function still owns the failover reserve

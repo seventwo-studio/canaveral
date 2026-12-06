@@ -939,7 +939,8 @@ pub(super) fn name(name: &str) -> Decision<()> {
 }
 
 fn expiry(at: Timestamp, expires_at: Timestamp, max_lifetime: u64) -> Decision<()> {
-    if expires_at <= at || expires_at - at > max_lifetime {
+    if expires_at <= at || issuer_deadline(at, max_lifetime).is_some_and(|upper| expires_at > upper)
+    {
         return Err(ErrorCode::InvalidRequest.into());
     }
     Ok(())

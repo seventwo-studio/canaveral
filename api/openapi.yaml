@@ -12,7 +12,10 @@ info:
     collection. watchCursor is the page's change checkpoint where applicable.
     Deadlines and expiry use the installation clock, anchored at bootstrap
     and advanced by committed elapsed time. It can lag wall time when control
-    is unavailable. Clients supply relative lifetimes. Expiring resources and
+    is unavailable. Clients supply nominal relative lifetimes. The server adds
+    ten committed seconds to a newly computed deadline for two ticks that
+    may have accrued before issuance. Earlier existing deadlines still cap
+    dependent lifetimes. Expiring resources and
     credentials include Canaveral-Logical-Time, Canaveral-Expires-At and
     Canaveral-Remaining-Seconds response headers. A list reports the clock
     in Canaveral-Logical-Time for interpreting the items' logical deadlines.
@@ -2967,7 +2970,7 @@ components:
       additionalProperties: false
       required: [ttlSeconds]
       properties:
-        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: New remaining lease duration at apply time. Must extend the deadline within its lifetime limit.}
+        ttlSeconds: {type: integer, minimum: 1, maximum: 86400, description: Nominal remaining lease duration at apply time. With the issuer margin, it must extend the deadline within its lifetime limit.}
     EphemeralPage:
       type: object
       additionalProperties: false
@@ -3993,7 +3996,7 @@ components:
         id: {$ref: '#/components/schemas/Id'}
         accountId: {$ref: '#/components/schemas/Id'}
         createdAt: {$ref: '#/components/schemas/Timestamp'}
-        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Expires at most 12 hours after creation.}
+        expiresAt: {$ref: '#/components/schemas/Timestamp', description: Expires after 12 hours plus the ten-second issuer margin on the installation clock.}
     SetupToken:
       type: string
       pattern: ^cnv_setup_[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$

@@ -745,8 +745,8 @@ fn samples() -> Golden {
         .chain([EphemeralState::Waiting, EphemeralState::Admitted, EphemeralState::Ready, EphemeralState::Released, EphemeralState::Expired, EphemeralState::PreemptionNotice, EphemeralState::Preempted, EphemeralState::Destroyed, EphemeralState::Cancelled, EphemeralState::DeadlinePassed, EphemeralState::Refused].into_iter().map(|state| {
             let lease = match state {
                 EphemeralState::Waiting | EphemeralState::Cancelled | EphemeralState::DeadlinePassed | EphemeralState::Refused => None,
-                _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: at+600, max_deadline: at+3600,
-                    notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(at+15),
+                _ => Some(EphemeralLease { id, node, admitted_at: at, deadline: issuer_deadline(at, 600).unwrap(), max_deadline: issuer_deadline(at, 3600).unwrap(),
+                    notice_deadline: (state == EphemeralState::PreemptionNotice).then_some(issuer_deadline(at, 15).unwrap()),
                     ended_as: match state { EphemeralState::Released | EphemeralState::Expired | EphemeralState::Preempted => Some(state), EphemeralState::Destroyed => Some(EphemeralState::Released), _ => None },
                     notice_from: None, fenced: false })
             };
@@ -760,9 +760,9 @@ fn samples() -> Golden {
                 created_at: at,
                 expires_at,
             }),
-            Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: at + 15 }]),
+            Applied::EphemeralNotices(vec![EphemeralNotice { project, request_id: id, lease_id: id, node, deadline: issuer_deadline(at, 15).unwrap() }]),
             Applied::EphemeralPolicyChanged { waiting: 1, held: 2 },
-            Applied::Timed { outcome: Box::new(Applied::Empty), expires_at },
+            Applied::Timed { outcome: Box::new(Applied::Empty), expires_at: issuer_deadline(at, 900).unwrap() },
             Applied::Empty,
         ])
         .chain(ErrorCode::ALL.iter().copied().map(Applied::Rejected))

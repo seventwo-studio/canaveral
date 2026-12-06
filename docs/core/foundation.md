@@ -34,8 +34,8 @@ separate operation. In the same scope, an authorised replay returns the original
 result, including committed application rejections. A different fingerprint
 returns 409. Authorization runs before receipt lookup and precondition checks run
 only for an operation without a receipt. Receipts contain the committed command
-time, a fingerprint and a safe outcome. The replay window is 24 hours. An
-authorised principal can store 256 receipts, including committed application
+time, a fingerprint and a safe outcome. The replay window is 24 hours plus the
+ten-second issuer margin. An authorised principal can store 256 receipts, including committed application
 rejections. At capacity, existing receipts still replay and a new operation
 gets 429 `receipt_quota_exceeded`. The quota response takes no receipt slot.
 After the window, an ID may be treated as new once its receipt is pruned.
@@ -228,7 +228,9 @@ individual token. Clients must use an operating-system CSPRNG. Check Origin on
 mutations and WebSocket upgrades. Require it for cookie authentication and
 reject a supplied foreign Origin even when a bearer or project key is used.
 Keep tokens, passwords and verifiers out of access logs and problem responses.
-Setup credentials last at most 24 hours. Sessions last at most 12 hours.
+Setup credentials have a nominal maximum of 24 hours. Sessions have a
+nominal lifetime of 12 hours. The server adds ten committed seconds when
+it computes either deadline.
 Sign-in allows up to 30 attempts per minute per source prefix (IPv4 /24 or
 IPv6 /64) and up to five failed verifications per account and prefix in that
 window. Successful password verifications do not consume the failure budget.
@@ -290,7 +292,8 @@ setup lifetimes.
 Later writes and reads use committed time and ignore caller timestamps. Each
 tick can prune up to 32 entries in each queue. Ordinary receipts, sessions
 with their ID index, and setup verifier records become eligible 24 hours
-after insertion. Scheduler receipts become eligible after five minutes. A
+and ten seconds after insertion. Scheduler receipts become eligible after
+five minutes and ten seconds. A
 session or setup credential stops authenticating at its expiry, revocation
 or redemption even while its row awaits cleanup. The permanent
 setup audit and resource tombstones are retained. The transaction's put

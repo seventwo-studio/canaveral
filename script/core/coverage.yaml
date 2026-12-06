@@ -3018,10 +3018,17 @@ coverage:
   - capabilities:
       - command:RelativeTime
       - feature:relative-lifetimes-after-downtime
+      - feature:committed-clock-issuer-margin
     checks:
       - job: core/foundation
         tests:
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::queue_deadline_covers_two_pre_issuance_ticks
           - http::relative_lifetimes_after_downtime
+          - canaverald::host::tests::bootstrap_setup_keeps_the_issuer_margin
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_lifecycle_quota_policy_and_deduplication
+          - canaveral_domain::apply::cluster_tests::ephemeral_tests::ephemeral_preemption_is_scoped_minimal_and_cancellable
+          - canaveral_domain::apply::cluster_tests::placement_revisions_and_scheduler_receipts_survive_interleaved_commands
+          - canaveral_store::tests::no_plaintext_credentials
           - command_roundtrip::command_roundtrip
   - capabilities:
       - trait:Store.ephemeral_clock_available
