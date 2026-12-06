@@ -75,6 +75,12 @@ trust distribution and mesh behavior belong to the transport and mesh
 packages. The public HTTP API exposes operator configuration, token
 management, node records and placement previews.
 
+An operator can read `GET /installation/join-material` for the installation
+ID, advertised enrolment addresses and public CA certificates with their
+SHA-256 fingerprints. The client generates the credential secret and
+combines it with this material. The [join string fixture](../../api/fixtures/join-string-v1.json)
+pins the exact version-one encoding.
+
 ## Capacity ledger
 
 | Rule | Enforcement |
@@ -151,6 +157,14 @@ revision. For example, an assignment blocked by a reservation on another
 node can succeed once that reservation is released. Other command quotas
 and windows keep their foundation values.
 
+The operator-only `GET /nodes/{nodeId}/usage` reads aggregate capacity at
+one ledger revision. Each bucket reports its configured budget, charged
+reservations and free budget per resource. Free budget is clamped at
+zero. A borrowed permanent reservation counts against the ephemeral
+bucket. The response includes configured headroom and omits assignment
+and organisation identifiers. Use placement previews to check whether a
+specific new workload can run on a node.
+
 ### Open placement decisions
 
 The owner has yet to decide whether non-preemptible ephemeral environments
@@ -212,7 +226,57 @@ hosts. Recommend conservative capacity reporting until the hardware tests can
 prove that the two reported capacities can be reserved safely together.
 
 The cluster integration writes command envelope version 2 and outcome envelope
-version 1. SQLite schema and state format are both 10. Raft format 7 identifies
-the combined scheduler, enrolment and replication state. The store rejects
+version 1. SQLite schema and state format are both 17. Raft format 14 adds
+fixed-roster renewal admission and durable commit attribution. Earlier
+prototype formats must be replaced with fresh stores.
+Managed snapshots need a 32 MiB frame limit for the control header.
+The membership policy screens local proposals and first-voter bootstrap.
+Inbound appends, snapshot install and empty learner startup follow the
+committed intent without running that policy. The store rejects
 the parent formats and older prototypes at open.
 For development, use a fresh state directory.
+
+### Replicated control constraints
+
+The fresh control process provisions one voter in epoch 1. Its ready marker
+requires the original database and local identity. An enrolled host stays
+outside the replica until committed membership authorizes its exact
+incarnation. Two voters require both votes for quorum and therefore
+lose write and linearizable read availability when either is unavailable.
+There is no survivor bootstrap or automatic removal. Reads and forwarded
+writes continue to use the store's ReadIndex and receipt rules.
+
+A member advances automatically when a majority of its last verified
+control set signs the next checkpoint. A sole voter is a majority of one,
+and operators can see which members have confirmed the current set.
+Someone holding the first node's CA key could mislead a member that was
+offline since before the installation grew (D35).
+A joint set requires a majority of each constituent.
+
+An enrolled host persists the verified checkpoint and then confirms its
+position over the enrolment connection. The control process resolves the
+position against exact committed evidence before it records the host's
+confirmation. The installation operator can read
+`GET /installation/control-set` to see the current voter set, pending
+membership intent, and the last confirmed set for each host still awaiting
+confirmation. The query requires a ReadIndex barrier.
+
+Voter transitions require three durable steps. Commit the joint
+configuration, commit a majority of the predecessor voters' signatures over
+that exact checkpoint, then commit the final configuration. The operator
+resumes each step with the original operation ID. The pending intent must
+show when the joint checkpoint is waiting for signatures. Members need to
+be able to verify that archived checkpoint after the old voters leave. A
+member that cannot reach a source for the chain keeps its existing pins.
+
+Membership transitions must use one policy hook so a later package can
+refuse a transition while a lease grant is unexpired. Loss-decision commits
+remain disabled. The store boundary still requires effective configuration
+at the decision index, atomic pin retirement with domain apply, and assigned
+index admission for membership changes before a lease integration can
+enable those decisions.
+
+Replicated clock commands use the store’s leader-proven command path. A
+confirmation in the intent’s originating term establishes that the leader
+observed that intent committed and applied. Queue integration must register
+clock commands and reset the clock baseline when leadership changes.

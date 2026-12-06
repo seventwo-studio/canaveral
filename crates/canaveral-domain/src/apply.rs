@@ -625,7 +625,10 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
     }
     let binding_replay = mutation::cluster_guard(tx, identity, command)?;
     if access.method != Some("INTERNAL")
-        && !matches!(command.mutation, Mutation::ReportInventory { .. })
+        && !matches!(
+            command.mutation,
+            Mutation::ReportInventory { .. } | Mutation::ConfirmControlSet { .. }
+        )
         && !matches!(
             (&command.mutation, identity),
             (Mutation::RotateNodeIdentity { .. }, Identity::Node(_))
@@ -799,6 +802,29 @@ pub fn read_view(reader: &impl Reader, query: Query) -> ReadResult<Versioned<Vie
     read_result(read_snapshot(reader, query))
 }
 
+fn cluster_nodes(reader: &impl Reader) -> Decision<(Uuid, Vec<Node>)> {
+    let Some(Resource::Installation(installation)) = resource(reader, Subject::Installation)?
+    else {
+        return Err(ErrorCode::NotFound.into());
+    };
+    let mut nodes = Vec::new();
+    let mut after = None;
+    loop {
+        let rows = reader.objects(Collection::Nodes, after, MAX_PAGE_SIZE.into())?;
+        let done = rows.len() < MAX_PAGE_SIZE.into();
+        for (object, record) in rows {
+            after = Some(object.id);
+            if let Record::Resource(Resource::Node(node)) = record {
+                nodes.push(node);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    Ok((installation.id, nodes))
+}
+
 fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>> {
     let at = query.at.max(maintenance::clock(reader)?.at);
     let identity = identify(reader, query.actor, at)?;
@@ -883,30 +909,36 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
         }
         QueryKind::LocalCluster => {
             check(reader, identity, Action::Internal, Target::Public)?;
-            let Some(Resource::Installation(installation)) =
-                resource(reader, Subject::Installation)?
-            else {
-                return Err(ErrorCode::NotFound.into());
-            };
-            let mut nodes = Vec::new();
-            let mut after = None;
-            loop {
-                let rows = reader.objects(Collection::Nodes, after, MAX_PAGE_SIZE.into())?;
-                let done = rows.len() < MAX_PAGE_SIZE.into();
-                for (object, record) in rows {
-                    after = Some(object.id);
-                    if let Record::Resource(Resource::Node(node)) = record {
-                        nodes.push(node);
-                    }
-                }
-                if done {
-                    break;
-                }
-            }
+            let (installation_id, nodes) = cluster_nodes(reader)?;
             View::LocalCluster {
-                installation_id: installation.id,
+                installation_id,
                 nodes,
             }
+        }
+        QueryKind::JoinMaterial => {
+            check(
+                reader,
+                identity,
+                GET_JOIN_MATERIAL.action(),
+                Target::Installation,
+            )?;
+            let (installation_id, nodes) = cluster_nodes(reader)?;
+            View::JoinMaterial(JoinMaterial::from_nodes(installation_id, &nodes))
+        }
+        QueryKind::NodeUsage { node_id } => {
+            let object = obj(Collection::Nodes, node_id);
+            check(
+                reader,
+                identity,
+                GET_NODE_USAGE.action(),
+                Target::Object(object),
+            )?;
+            let Resource::Node(node) = required(reader, object)? else {
+                return Err(StoreError::Corrupt.into());
+            };
+            View::NodeUsage(
+                mutation::node_ledger(reader, node_id)?.usage_summary(node.cluster.budgets),
+            )
         }
         QueryKind::NodeDefaults => {
             check(

@@ -203,9 +203,15 @@ To measure sequential read and write round trips on a warm connection, run
 
 Start the control daemon with `serve --enrolment-bind ADDRESS:PORT` to
 enable the dedicated TLS listener. The tenant API still uses its own
-listener and authentication. Choose an address the member can reach.
-For a control node with a usable join listener, the operator runs
-`canaverald join-token create --endpoint ADDRESS:PORT`. The output contains
+listener and authentication. Choose an address the member can reach. The
+daemon advertises a concrete bound address at first boot. Set
+`--enrolment-advertise ADDRESS:PORT` (or `CANAVERAL_CORE_ENROLMENT_ADVERTISE`,
+or `enrolment_advertise` in the config file) when members reach a different
+address. A wildcard listener needs an explicit advertised address. A
+provisioned daemon reuses its recorded enrolment address on restart.
+The operator can inspect `canaverald join-token material` before running
+`canaverald join-token create`. The API returns `enrolment_unavailable` if
+it has no advertised address to give to joining nodes. The output contains
 metadata and the complete join string. Protect that string like a setup
 credential. The list returns metadata without the secret.
 
@@ -289,32 +295,102 @@ no copy of the token. Only one daemon or join operation can own the state
 directory at a time. The daemon checks the state directory and its parents
 for trusted ownership and refuses symlink traversal through the data tree.
 Whole-directory backups include private keys. Exclude `control-ca.json`,
-`node-enrolment.json` and any protected join offer or bootstrap credential
+`node-enrolment.json`, `replica-bootstrap.json` and any protected join offer or bootstrap credential
 files from backups intended to contain cluster state only.
 
+A fresh control daemon provisions a one-voter replica. It writes the
+local key and installation/node marker before creating the SQLite store.
+After committing bootstrap and publishing its CA, it seals the local
+provision before opening the API. On restart a sealed provision requires
+the original database and identity marker. A missing database or a
+missing provision on a replicated store makes startup fail closed.
+`--replication-bind` sets the address at provisioning. By default the first
+start allocates a loopback port, and later starts reuse it. Choose a stable
+reachable address when provisioning nodes on different machines.
+
 Replication can read the current installation ID, node records and
-trusted public CA entries with `QueryKind::LocalCluster`. A
+enrolled keys with `QueryKind::LocalCluster`. A
 `ChangeSignal::subscribe()` receiver marks the trust view stale after a
-committed change. Use the persisted local identity and replace TLS roots
-from a fresh snapshot before a new connection. A contact returns the
-trust bundle and advertised endpoints from the same committed snapshot.
-The member persists the committed change-stream cursor as its trust revision.
-It rejects older revisions, conflicting bundles at the same revision, and
-updates without any overlap with its existing pins. It uses committed
-control endpoints when advertised and keeps its existing endpoints otherwise.
-A former control that retains its key can still claim a higher revision
-and retain itself as the overlapping CA. The replication wiring package
-must attach a verifiable proof to each trust update. The proof must bind
-the installation, committed log position, control membership, and exact
-trust bundle and endpoints. The member must verify the commit and any
-membership transition from the authorities and membership it already
-trusts, using a quorum of control signatures or equivalent verifiable
-evidence from replicated state. On a fork, the member must retain its
-current bundle and endpoints, report the conflicting update, and stay
-fenced from the forged side. The regression test
-`former_control_can_forge_a_higher_revision_until_quorum_proofs_exist`
-records today's behaviour and must be turned around in that package.
-Store replication, workload recovery, setting
-up WireGuard, and the proof-authorized TLS key replacement exchange are
-separate. The domain supports deliberate replacement of the enrolled TLS
-key independently from ordinary renewal.
+committed change. Replication TLS uses the applied node records for peer
+key pins and exact committed membership evidence for CA roots.
+
+Members enrolled against a replicated daemon persist their control checkpoint
+alongside the TLS key. Each successor binds the installation, epoch, log
+position, peers, voter sets, public CA bundle and addresses. A member advances
+after a majority of its pinned voter set signs the successor. Each set in a
+joint configuration needs its own majority. A single pinned voter is a
+majority of one, so someone with the first node's CA can mislead a member that
+has been offline since before growth. Conflicting or unavailable evidence
+leaves the persisted pins in place. If no pinned signer can be reached or the
+anchor is older than retained evidence, the member remains on its current
+pins. On its next report the member confirms the position it persisted.
+`canaverald node control-set` lists hosts still awaiting confirmation and
+the last set each confirmed. The response also reports any pending
+membership intent visible at the read position.
+
+Earlier enrolment state without a checkpoint continues to use its original
+overlapping-authority rule until it first receives a checkpoint matching
+its existing pins.
+
+To admit a control learner, first enrol the node and grant it control in
+the node's roles. On that node, stop the host daemon and run
+`canaverald control-request --replication-address ADDRESS:PORT` with its state
+directory and advertised enrolment addresses. This writes the node's CA
+locally and returns the public `AddLearner` change. The operator then submits
+it as a membership intent. Start the learner with its committed
+`--replication-bind` after applying the intent. The learner verifies the
+admission against its enrolled pins before opening its store. Later starts
+use the durable replica identity and require its database. If the process
+crashes after sealing `identity.json` and before creating the learner
+database, the operator must withdraw or remove that admission and enrol a
+fresh incarnation. The sealed directory cannot be reused as an empty learner.
+The store checks the enrolled identity, leaf key, control role and any
+recorded CA at admission and promotion. Withdraw a pending admission before
+editing its candidate in a way that would disqualify it. Change a voter's or
+trusted learner's control authority through membership, which removes the
+domain role and CA in the same commit when that authority leaves the bundle.
+
+`canaverald --operation-id ID node membership REQUEST.json` submits one phase.
+Use `{"action":"prepare","expectedRevision":REVISION,"change":CHANGE}` to
+prepare, `{"action":"apply","expectedRevision":REVISION}` to apply and
+`{"action":"withdraw","intentPosition":POSITION}` to withdraw. Reuse
+the operation ID across phases and after a lost response. If the operation
+entered joint consensus, use the pending joint revision to resume it.
+When the pending intent shows `checkpointRequired`, submit
+`{"action":"archive","position":POSITION}` to collect and commit its quorum
+signatures. Repeat for each position shown, then apply at the joint revision.
+An archive can be replayed after its response is lost. A returning member
+can verify the retained signatures from a reachable control endpoint it can
+authenticate even after the signers leave. If it cannot reach a source for
+the retained chain, it keeps its existing pins.
+Withdrawal is available before joint consensus. A transition specifies the
+new voters and the disposition of each departing voter. Committing it clears
+the domain control role and CA for a peer that loses signing authority.
+
+Commit each learner's HTTP API address with `UpdateEndpoints` before
+promotion. The first voter uses its concrete API bind address unless
+`--api-advertise` sets a different one. First provisioning requires one of
+these concrete addresses. Ordinary application writes use
+Raft forwarding with the original operation ID. A membership write on a
+follower returns `control_leader_required` and the committed leader's API
+address, or `control_leader_address_unavailable` when a verified remote
+leader has no committed address. The local leader can repair its own address.
+When a quorum cannot be confirmed, membership writes are refused. Reads of
+the control set require ReadIndex.
+A forwarded write can return 503 after it commits. Retry the same request
+with the same operation ID so the leader can return the existing receipt.
+
+Control key rotation needs a durable replacement private key before the
+overlap is committed. A restart must recover both keys during the overlap.
+Switch the local leaf to the new key and prove it is active before retiring
+the old pin. The HTTP API currently rejects both pin changes.
+
+The ephemeral queue must obtain `require_ephemeral_clock`'s permit before
+activation and submit its commands through that permit. The guard returns
+`ephemeral_requires_single_voter` for a joint or multi-voter configuration.
+The store checks the permit's membership at the assigned log index. The
+queue package must register its command with the single-voter classifier.
+
+Workload recovery, WireGuard and the proof-authorized TLS key replacement
+exchange are separate. The domain supports deliberate replacement of the
+enrolled TLS key independently from ordinary renewal.

@@ -3,13 +3,13 @@ use crate::{
     records::Rows,
     snapshot::{self, SNAPSHOT_META},
 };
-use canaveral_domain::{apply, Command, Outcome, StorageResult, StoreError};
+use canaveral_domain::{apply, Applied, Command, ErrorCode, Outcome, StorageResult, StoreError};
 use futures_util::{Stream, TryStreamExt};
 use openraft::{
     async_runtime::WatchReceiver,
     storage::{EntryResponder, IOFlushed, LogState, RaftLogStorage, RaftStateMachine},
     type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, StoredMembershipOf, VoteOf},
-    Config, EntryPayload, Raft, RaftLogReader, RaftSnapshotBuilder, SnapshotPolicy,
+    Config, Raft, RaftLogReader, RaftSnapshotBuilder, SnapshotPolicy,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
@@ -27,10 +27,60 @@ openraft::declare_raft_types!(
         R = Option<Outcome>,
         NodeId = Uuid,
         Node = Member,
+        Payload = Payload,
 );
 
 pub(crate) type Node = Raft<Types, Backend>;
 pub(crate) type Entry = EntryOf<Types>;
+pub(crate) type Voters = openraft::Membership<Uuid, Member>;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Payload {
+    Blank,
+    Normal(Prepared),
+    Membership(Voters),
+    Control(Voters, crate::replication::MembershipEffect),
+    ControlProposal(crate::replication::MembershipEffect),
+}
+
+impl std::fmt::Display for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Blank => "blank",
+            Self::Normal(_) => "application command",
+            Self::Membership(_) | Self::Control(..) | Self::ControlProposal(_) => "membership",
+        })
+    }
+}
+
+impl openraft::entry::RaftPayload for Payload {
+    type D = Prepared;
+    type Membership = Voters;
+
+    fn blank() -> Self {
+        Self::Blank
+    }
+
+    fn with_normal(self, data: Prepared) -> Self {
+        Self::Normal(data)
+    }
+
+    fn with_membership(self, membership: Voters) -> Self {
+        match self {
+            Self::ControlProposal(effect) | Self::Control(_, effect) => {
+                Self::Control(membership, effect)
+            }
+            _ => Self::Membership(membership),
+        }
+    }
+
+    fn get_membership(&self) -> Option<Voters> {
+        match self {
+            Self::Membership(membership) | Self::Control(membership, _) => Some(membership.clone()),
+            _ => None,
+        }
+    }
+}
 pub(crate) type LogId = LogIdOf<Types>;
 pub(crate) type Vote = VoteOf<Types>;
 pub(crate) type Membership = StoredMembershipOf<Types>;
@@ -45,6 +95,14 @@ pub(crate) struct Member {
         skip_serializing_if = "is_initial_incarnation"
     )]
     incarnation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ca: Option<canaveral_domain::PublicControlCa>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) control_endpoints: Vec<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) api_address: Option<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) leaf_spki: Option<Vec<u8>>,
 }
 
 impl Member {
@@ -53,6 +111,10 @@ impl Member {
             node_id,
             addresses: None,
             incarnation: initial_incarnation(),
+            ca: None,
+            control_endpoints: Vec::new(),
+            api_address: None,
+            leaf_spki: None,
         }
     }
 }
@@ -68,6 +130,12 @@ fn is_initial_incarnation(incarnation: &u64) -> bool {
 impl Member {
     pub(crate) fn valid_metadata(&self) -> bool {
         self.incarnation > 0
+            && crate::replication::valid_control_endpoints(&self.control_endpoints)
+            && crate::replication::valid_control_endpoints(self.api_address.as_slice())
+            && self
+                .leaf_spki
+                .as_deref()
+                .is_none_or(crate::replication::valid_pin)
             && self.addresses.as_ref().is_none_or(|addresses| {
                 addresses.len() <= 4
                     && addresses
@@ -86,6 +154,10 @@ impl Member {
             addresses: (!peer.addresses.is_empty())
                 .then(|| peer.addresses.iter().map(ToString::to_string).collect()),
             incarnation: peer.identity.incarnation,
+            ca: None,
+            control_endpoints: Vec::new(),
+            api_address: None,
+            leaf_spki: None,
         }
     }
 
@@ -382,11 +454,19 @@ impl RaftLogStorage<Types> for Backend {
                 let fault = handle.fault.as_ref().filter(|_| {
                     entries
                         .iter()
-                        .any(|e| matches!(e.payload, EntryPayload::Normal(_)))
+                        .any(|e| matches!(e.payload, Payload::Normal(_)))
                 });
                 #[cfg(test)]
                 if let Some(fault) = fault {
                     fault.reach(crate::tests::Point::BeforeAppend);
+                }
+                #[cfg(test)]
+                if let Some(fault) = handle.fault.as_ref().filter(|_| {
+                    entries.iter().any(|entry| {
+                        matches!(entry.payload, Payload::Membership(_) | Payload::Control(..))
+                    })
+                }) {
+                    fault.reach(crate::tests::Point::BeforeMembershipAppend);
                 }
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let gate_entries = db
@@ -426,12 +506,22 @@ impl RaftLogStorage<Types> for Backend {
                         next += 1;
                     }
                 }
+                crate::replication::renewal::appended(&tx, &entries)?;
                 tx.commit().map_err(sql_error)?;
                 if let Some(change) = change {
                     notify_storage(&db, &change);
-                    if let Some(entry) = entries.last() {
-                        db.append_flushed(entry.log_id);
-                    }
+                }
+                if let Some(entry) = entries.last() {
+                    db.append_flushed(entry.log_id);
+                }
+                #[cfg(test)]
+                if let Some(fault) = handle.fault.as_ref().filter(|_| {
+                    entries.iter().any(|entry| {
+                        matches!(&entry.payload, Payload::Control(_, effect)
+                        if effect.step == crate::replication::MembershipStep::Joint)
+                    })
+                }) {
+                    fault.reach(crate::tests::Point::AfterJointFlush);
                 }
                 #[cfg(test)]
                 if let Some(fault) = fault {
@@ -535,6 +625,29 @@ impl RaftLogStorage<Types> for Backend {
     }
 }
 
+fn apply_domain_command(
+    database: &Database,
+    tx: &Connection,
+    mut rows: Rows<'_>,
+    command: Command,
+) -> StorageResult<Outcome> {
+    let Some(effect) = database.membership_domain_effect() else {
+        return apply(&mut rows, command);
+    };
+    tx.execute_batch("SAVEPOINT control_command")
+        .map_err(sql_error)?;
+    rows.track_node_writes();
+    let outcome = apply(&mut rows, command)?;
+    if !crate::replication::permits_node_writes(tx, database.marker(), &rows, effect)? {
+        tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
+            .map_err(sql_error)?;
+        return Ok(Applied::Rejected(ErrorCode::Forbidden).into());
+    }
+    tx.execute_batch("RELEASE control_command")
+        .map_err(sql_error)?;
+    Ok(outcome)
+}
+
 impl RaftStateMachine<Types> for Backend {
     type SnapshotData = snapshot::SnapshotFile;
     type SnapshotBuilder = snapshot::Builder;
@@ -562,10 +675,27 @@ impl RaftStateMachine<Types> for Backend {
         if entries.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        let control_step = entries.iter().find_map(|(entry, _)| match &entry.payload {
+            Payload::Control(_, effect) => Some(effect.step),
+            _ => None,
+        });
+        let database = self.0.clone();
+        let trust_changed = entries.iter().any(|(entry, _)| {
+            matches!(
+                entry.payload,
+                Payload::Membership(_)
+                    | Payload::Control(..)
+                    | Payload::Normal(
+                        Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. }
+                    )
+            )
+        });
+        let marker = self.0.marker();
         let replayable = self.0.gate().is_some()
             && entries
                 .iter()
-                .all(|(entry, _)| matches!(entry.payload, EntryPayload::Normal(_)));
+                .all(|(entry, _)| matches!(entry.payload, Payload::Normal(Prepared::Command(_))));
         let responses = self
             .0
             .run(move |handle| {
@@ -579,35 +709,156 @@ impl RaftStateMachine<Types> for Backend {
                 let result = (|| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut previous = last_applied(&tx)?;
+                let mut pending = crate::replication::pending(&tx)?;
+                let mut changed_pending = false;
                 let mut responses = Vec::with_capacity(entries.len());
                 for (entry, responder) in entries {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
                         return Err(StoreError::Corrupt);
                     }
+                    if pending.as_ref().is_some_and(|pending| {
+                        matches!(entry.payload, Payload::Membership(_) | Payload::Control(..))
+                            || !crate::replication::pending_survives(pending, entry.log_id)
+                    }) {
+                        pending = None;
+                        changed_pending = true;
+                    }
+                    let roster_may_change = matches!(
+                        entry.payload,
+                        Payload::Membership(_) | Payload::Control(..)
+                            | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. })
+                    );
                     let outcome = match entry.payload {
-                        EntryPayload::Normal(Prepared(command)) => Some(apply(
-                            &mut Rows::new(
-                                &tx,
-                                #[cfg(test)]
-                                handle.fault.as_ref(),
-                            ),
-                            command,
-                        )?),
-                        EntryPayload::Membership(membership) => {
-                            let stored = Membership::new(Some(entry.log_id), membership);
+                        Payload::Normal(Prepared::Command(command)) => {
+                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
+                                Some(crate::replication::rejected_leader_command())
+                            } else {
+                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
+                            }
+                        }
+                        Payload::Normal(Prepared::LeaderIntent(request)) => {
+                            pending = crate::replication::stage(&tx, entry.log_id, marker, *request)?;
+                            changed_pending = true;
+                            None
+                        }
+                        Payload::Normal(Prepared::LeaderConfirmation { intent, request }) => {
+                            let matches = crate::replication::confirmed(&tx, entry.log_id, marker, intent, &request, pending.as_ref())?;
+                            if !matches {
+                                Some(crate::replication::rejected_leader_command())
+                            } else {
+                                let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
+                                let renewal = gate.is_renewal(&request.command);
+                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) && !renewal {
+                                    return Err(StoreError::Unavailable);
+                                }
+                                if gate.requires_single_voter(&request.command) {
+                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
+                                    if !matches!(membership.get_joint_config().as_slice(), [voters] if voters.len() == 1) {
+                                        previous = Some(entry.log_id);
+                                        responses.push((Some(crate::replication::rejected_leader_command()), responder));
+                                        continue;
+                                    }
+                                }
+                                let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
+                                if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
+                                    crate::replication::renewal::applied(
+                                        &tx, &database, intent,
+                                        crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                        &request,
+                                    )?;
+                                }
+                                gate.apply_leader_command(
+                                    request.authority,
+                                    crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                    &request.command,
+                                    &outcome,
+                                    &mut crate::replication::GateState::new(&tx),
+                                ).map_err(|_| StoreError::Unavailable)?;
+                                pending = None;
+                                changed_pending = true;
+                                Some(outcome)
+                            }
+                        }
+                        Payload::Normal(Prepared::ArchiveTrust(archive)) => {
+                            crate::replication::apply_trust_archive(&tx, *archive)?;
+                            None
+                        }
+                        Payload::Normal(Prepared::MembershipIntent(intent)) => {
+                            let eligible = crate::replication::commit_control_intent(
+                                &tx, entry.log_id, marker, *intent, database.membership_domain_effect(),
+                            )?;
+                            (!eligible).then(|| Applied::Rejected(ErrorCode::Forbidden).into())
+                        }
+                        Payload::Normal(Prepared::WithdrawMembership { operation_id, intent_position }) => {
+                            crate::replication::withdraw_control_intent(&tx, entry.log_id, operation_id, intent_position)?;
+                            None
+                        }
+                        Payload::Membership(ref membership) | Payload::Control(ref membership, _) => {
+                            let effect = match entry.payload {
+                                Payload::Control(_, ref effect) => Some(effect),
+                                _ => None,
+                            };
+                            let stored = Membership::new(Some(entry.log_id), membership.clone());
+                            let prior = if let Some(effect) = effect {
+                                let handler = database.membership_domain_effect();
+                                if effect.domain_effect.as_deref() != handler.map(|handler| handler.version()) {
+                                    return Err(StoreError::Corrupt);
+                                }
+                                handler.map(|handler| {
+                                    crate::replication::applied_trust(&tx, marker).map(|trust| (handler, trust))
+                                }).transpose()?
+                            } else {
+                                None
+                            };
+                            crate::replication::apply_control_membership(&tx, marker, &stored, effect)?;
                             save_raft_state(&tx, MEMBERSHIP, &stored)?;
+                            if let Some((handler, prior)) = prior {
+                                let after = crate::replication::applied_trust(&tx, marker)?;
+                                let position = crate::replication::LogPosition::from_log_id(&entry.log_id);
+                                let mut rows = Rows::new(&tx, #[cfg(test)] handle.fault.as_ref());
+                                for (id, (identity, _)) in prior.issuers {
+                                    if !after.issuers.contains_key(&id) {
+                                        handler.remove_control_authority(&mut rows, identity, position)?;
+                                    }
+                                }
+                            }
                             if entry.log_id.index == 0 {
                                 tx.execute("UPDATE identity SET bootstrap_pending = 0 WHERE bootstrap_pending = 1", []).map_err(sql_error)?;
                             }
                             None
                         }
-                        EntryPayload::Blank => None,
+                        Payload::Blank => None,
+                        Payload::ControlProposal(_) => return Err(StoreError::Corrupt),
                     };
+                    if roster_may_change {
+                        crate::replication::renewal::observe_applied(&tx, &database)?;
+                    }
                     previous = Some(entry.log_id);
                     responses.push((outcome, responder));
                 }
+                if changed_pending {
+                    crate::replication::save_pending(&tx, &pending)?;
+                }
                 save_raft_state(&tx, APPLIED, &previous.ok_or(StoreError::Corrupt)?)?;
+                #[cfg(test)]
+                if let Some(fault) = handle.fault.as_ref() {
+                    if control_step == Some(crate::replication::MembershipStep::Final) {
+                        fault.reach(crate::tests::Point::BeforeFinalCommit);
+                    }
+                }
                 tx.commit().map_err(sql_error)?;
+                if trust_changed {
+                    database.reconcile_trust(&handle.connection)?;
+                }
+
+                #[cfg(test)]
+                if let Some(fault) = handle.fault.as_ref() {
+                    match control_step {
+                        Some(crate::replication::MembershipStep::Joint) => fault.reach(crate::tests::Point::AfterJointCommit),
+                        Some(crate::replication::MembershipStep::Final) => fault.reach(crate::tests::Point::AfterFinalCommit),
+                        _ => {}
+                    }
+                }
                 #[cfg(test)]
                 if let Some(fault) = handle
                     .fault
@@ -687,8 +938,20 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
 
 /// Serialize the domain command, but never render it into Raft diagnostics.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub(crate) struct Prepared(pub(crate) Command);
+pub(crate) enum Prepared {
+    Command(Box<Command>),
+    LeaderIntent(Box<crate::replication::LeaderCommand>),
+    LeaderConfirmation {
+        intent: crate::replication::LogPosition,
+        request: Box<crate::replication::LeaderCommand>,
+    },
+    MembershipIntent(Box<crate::replication::MembershipIntent>),
+    ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
+    WithdrawMembership {
+        operation_id: Uuid,
+        intent_position: crate::replication::LogPosition,
+    },
+}
 
 impl std::fmt::Display for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

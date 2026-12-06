@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP03";
+const MAGIC: &[u8; 8] = b"CNVSNP09";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -209,6 +209,8 @@ pub(crate) struct Header {
     floor: u64,
     latest: u64,
     records: u64,
+    control: crate::replication::ControlState,
+    leader_command: Option<crate::replication::PendingLeaderCommand>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -379,6 +381,16 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot members"));
     }
+    if header
+        .leader_command
+        .as_ref()
+        .is_some_and(|pending| !pending.valid(identity, id, membership))
+    {
+        return Err(invalid("invalid snapshot leader command"));
+    }
+    if !header.control.valid_snapshot(identity, id, membership) {
+        return Err(invalid("invalid snapshot control state"));
+    }
     Ok((header, body))
 }
 
@@ -405,6 +417,8 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 )
                 .map_err(sql)?;
             let header = Header {
+                control: crate::replication::control_state(&tx).map_err(io_error)?,
+                leader_command: crate::replication::pending(&tx).map_err(io_error)?,
                 raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
@@ -667,8 +681,17 @@ pub(crate) async fn install(
                 #[cfg(test)]
                 handle.fault.as_ref(),
             )?;
+            crate::replication::save_control_state(&tx, &header.control).map_err(io_error)?;
+            crate::replication::save_pending(&tx, &header.leader_command).map_err(io_error)?;
             save_raft_state(&tx, APPLIED, &header.meta.last_log_id.unwrap()).map_err(io_error)?;
             save_raft_state(&tx, MEMBERSHIP, &header.meta.last_membership).map_err(io_error)?;
+            crate::replication::renewal::installed(
+                &tx,
+                &gated_db,
+                header.meta.last_log_id.unwrap(),
+                &header.meta.last_membership,
+            )
+            .map_err(io_error)?;
             tx.execute(
                 "UPDATE change_bounds SET floor = ?1, latest = ?2 WHERE singleton = 1",
                 params![
@@ -683,6 +706,9 @@ pub(crate) async fn install(
                 fault.snapshot(crate::tests::Point::SnapshotPublish)?;
             }
             tx.commit().map_err(sql)?;
+            gated_db
+                .reconcile_trust(&handle.connection)
+                .map_err(io_error)?;
             crate::raft::notify_storage(&gated_db, &change);
             #[cfg(test)]
             if let Some(fault) = &handle.fault {
@@ -811,16 +837,18 @@ fn format_version_is_checked_independently_of_checksum() {
         0x6C40_DF5F_0B49_7347
     );
 
-    let mut legacy = tempfile::tempfile().unwrap();
-    legacy.write_all(b"CNVSNP01").unwrap();
-    finish(&mut legacy, || Ok(())).unwrap();
-    assert_eq!(
-        validate(&mut legacy, identity, crate::SnapshotLimits::default())
-            .err()
-            .unwrap()
-            .to_string(),
-        "unsupported snapshot format"
-    );
+    for magic in [b"CNVSNP03", b"CNVSNP06", b"CNVSNP07", b"CNVSNP08"] {
+        let mut legacy = tempfile::tempfile().unwrap();
+        legacy.write_all(magic).unwrap();
+        finish(&mut legacy, || Ok(())).unwrap();
+        assert_eq!(
+            validate(&mut legacy, identity, crate::SnapshotLimits::default())
+                .err()
+                .unwrap()
+                .to_string(),
+            "unsupported snapshot format"
+        );
+    }
 }
 
 #[test]
@@ -881,6 +909,8 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
     let wrong = Header {
         raft_format: crate::database::RAFT_FORMAT - 1,
         meta: header.meta.clone(),
+        control: header.control.clone(),
+        leader_command: header.leader_command.clone(),
         ..header
     };
     write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();
@@ -894,6 +924,30 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
             .unwrap_err()
             .to_string(),
         "incompatible snapshot store format"
+    );
+    assert_eq!(store.health().await.unwrap().last_applied, before);
+
+    let mut invalid_control = serde_json::to_value(&header).unwrap();
+    invalid_control["control"]["endpoint_overrides"] = serde_json::json!({
+        "ffffffff-ffff-ffff-ffff-ffffffffffff": {
+            "replication": ["127.0.0.1:8080"],
+            "enrolment": [],
+            "api": null
+        }
+    });
+    let mut tampered = tempfile::tempfile().unwrap();
+    tampered.write_all(MAGIC).unwrap();
+    write_frame(&mut tampered, &[&encode(&invalid_control).unwrap()]).unwrap();
+    for row in records.iter().chain(&changes) {
+        write_frame(&mut tampered, &[row]).unwrap();
+    }
+    finish(&mut tampered, || Ok(())).unwrap();
+    assert_eq!(
+        install(&store.database, image.meta.clone(), tampered)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid snapshot control state"
     );
     assert_eq!(store.health().await.unwrap().last_applied, before);
 

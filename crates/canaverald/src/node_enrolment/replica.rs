@@ -1,0 +1,885 @@
+use super::*;
+use canaveral_store::{
+    replication::{
+        Configuration, EnrolledPeers, MembershipChange, Peer, ReplicationOptions, Revision,
+        TlsTransport,
+    },
+    OpenError, OpenOptions, SnapshotLimits, StoreMarker,
+};
+use std::io::ErrorKind;
+
+pub(crate) const BOOTSTRAP_FILE: &str = "replica-bootstrap.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Provision {
+    marker: StoreMarker,
+    bind: SocketAddr,
+    node_key: String,
+    ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrolment: Option<EnrolmentAddresses>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission: Option<Checkpoint>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EnrolmentAddresses {
+    bind: SocketAddr,
+    advertise: Option<SocketAddr>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplicaMarker {
+    installation_id: Uuid,
+    node_id: Uuid,
+    epoch: u64,
+    replicated: bool,
+}
+
+impl From<StoreMarker> for ReplicaMarker {
+    fn from(marker: StoreMarker) -> Self {
+        Self {
+            installation_id: marker.installation_id,
+            node_id: marker.node_id,
+            epoch: marker.epoch,
+            replicated: true,
+        }
+    }
+}
+
+/// Credentials are written before SQLite is created. The ready bit is set
+/// before serving, so a missing database is never interpreted as a fresh node.
+pub(crate) struct BootstrapReplica {
+    provision: Provision,
+    authority: Authority,
+}
+
+pub(crate) struct ReplicaTransport {
+    transport: Arc<TlsTransport>,
+    subject: SubjectId,
+    key: KeyPair,
+    lifetime: u64,
+}
+
+impl ReplicaTransport {
+    /// Applied state narrows transport authority. It is not a public read
+    /// and is never used to attest a trust checkpoint to another process.
+    pub(crate) async fn refresh(
+        &self,
+        store: &SqliteStore,
+        bootstrap: &BootstrapReplica,
+        signal: Option<&ChangeSignal>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut changes = signal.map(ChangeSignal::subscribe);
+        let mut trust = store.applied_trust();
+        let mut renew_at = 0;
+        let mut cursor = None;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = trust.changed() => {}
+                _ = async {
+                    if let Some(changes) = &mut changes { let _ = changes.changed().await; }
+                    else { std::future::pending::<()>().await; }
+                } => {}
+            }
+            if let Ok(Some(applied)) = store.applied_control_snapshot().await {
+                if cursor.replace(applied.cursor) != Some(applied.cursor) {
+                    if let Some(signal) = signal {
+                        signal.notify();
+                    }
+                }
+            }
+            let current = now();
+            if current < renew_at {
+                continue;
+            }
+            let applied = trust.borrow_and_update();
+            let ca = &bootstrap.authority;
+            if !applied
+                .issuers
+                .get(&self.subject.node_id)
+                .is_some_and(|(identity, issuer)| {
+                    *identity == self.subject.replication_identity() && *issuer == ca.certificate
+                })
+            {
+                continue;
+            }
+            // The store owns peer admission and updates it with each commit.
+            // Renewal preserves that applied trust configuration.
+            let update = (|| {
+                let own = ca.issue(self.subject, &self.key, self.lifetime)?;
+                self.transport
+                    .replace_enrolment(
+                        roots(std::slice::from_ref(&ca.certificate))?,
+                        leaf_der(&own.certificate)?,
+                        pkcs8(&self.key),
+                        EnrolledPeers::new(),
+                    )
+                    .map_err(|_| crypto_error())
+            })();
+            if update.is_ok() {
+                renew_at = current + self.lifetime / 2;
+            } else {
+                tracing::warn!("could not renew local replication credentials");
+            }
+        }
+    }
+}
+
+impl BootstrapReplica {
+    pub(crate) async fn collect_checkpoint(
+        store: &SqliteStore,
+        directory: &Path,
+        position: canaveral_store::replication::LogPosition,
+    ) -> Result<BTreeMap<Uuid, Vec<u8>>, canaverald::MembershipRefusal> {
+        use canaverald::control_proof;
+        let unavailable = ErrorCode::ControlCheckpointRequired;
+        let evidence = store
+            .committed_trust_evidence(position)
+            .await
+            .map_err(|_| unavailable)?;
+        if !evidence.archived_signatures.is_empty() {
+            return Ok(evidence.archived_signatures);
+        }
+        let anchor = control_proof::predecessor_checkpoint(&evidence)
+            .map_err(|_| unavailable)?
+            .ok_or(ErrorCode::InvalidRequest)?;
+        let mut proof = control_proof::proof_from_evidence(evidence).map_err(|_| unavailable)?;
+        let sets = if anchor.voter_sets.len() == 2 && proof.checkpoint.voter_sets.len() == 1 {
+            &proof.checkpoint.voter_sets
+        } else {
+            &anchor.voter_sets
+        };
+        let eligible: std::collections::BTreeSet<_> = sets.iter().flatten().copied().collect();
+        let authority = load::<Authority>(&directory.join(CA_FILE))
+            .map_err(|_| unavailable)?
+            .ok_or(unavailable)?;
+        let provision = load::<Provision>(&directory.join(BOOTSTRAP_FILE))
+            .map_err(|_| unavailable)?
+            .ok_or(unavailable)?;
+        let signer = authority.node.node_id;
+        if eligible.contains(&signer) {
+            let key = key_from_base64(&authority.private_key).map_err(|_| unavailable)?;
+            let signature = control_proof::attest(store, &proof.checkpoint, signer, &key)
+                .await
+                .map_err(|_| unavailable)?;
+            proof.signatures.insert(signer, signature);
+        }
+        if proof.verify(&anchor).is_ok() {
+            return Ok(proof.signatures);
+        }
+        let key = key_from_base64(&provision.node_key).map_err(|_| unavailable)?;
+        let issued = Arc::new(
+            authority
+                .issue(
+                    SubjectId {
+                        installation_id: authority.installation,
+                        node_id: signer,
+                        incarnation: authority.node.incarnation,
+                    },
+                    &key,
+                    CERTIFICATE_SECONDS,
+                )
+                .map_err(|_| unavailable)?,
+        );
+        let key = Arc::new(provision.node_key);
+        let mut queries = JoinSet::new();
+        for id in eligible.iter().copied().filter(|id| *id != signer) {
+            let (Some(addresses), Some(root)) =
+                (anchor.endpoints.get(&id), anchor.authorities.get(&id))
+            else {
+                continue;
+            };
+            let addresses = addresses.clone();
+            let root = root.clone();
+            let issued = Arc::clone(&issued);
+            let key = Arc::clone(&key);
+            let anchor = anchor.position;
+            queries.spawn(async move {
+                let key = key_from_base64(&key)?;
+                let mut stream =
+                    super::super::member::connect(&addresses, &[root], Some((&key, &issued)))
+                        .await?;
+                write_frame(&mut stream, &Request::Checkpoint { anchor }, REQUEST_LIMIT).await?;
+                match read_frame(&mut stream, REPLY_LIMIT).await? {
+                    Reply::Checkpoint { proof: Some(proof) } => Ok(proof),
+                    _ => Err(crypto_error()),
+                }
+            });
+        }
+        tokio::time::timeout(DEADLINE, async {
+            while let Some(reply) = queries.join_next().await {
+                let Ok(Ok(candidate)) = reply else {
+                    continue;
+                };
+                if candidate.checkpoint == proof.checkpoint {
+                    for signer in candidate.signatures.keys().copied() {
+                        if eligible.contains(&signer)
+                            && candidate.has_valid_signature(&anchor, signer)
+                        {
+                            proof
+                                .signatures
+                                .entry(signer)
+                                .or_insert_with(|| candidate.signatures[&signer].clone());
+                        }
+                    }
+                    if proof.verify(&anchor).is_ok() {
+                        return Ok(proof.signatures);
+                    }
+                }
+            }
+            Err(unavailable.into())
+        })
+        .await
+        .map_err(|_| unavailable)?
+    }
+
+    pub(crate) fn has_provision(directory: &Path) -> Result<bool, Failure> {
+        present(&directory.join(BOOTSTRAP_FILE))
+    }
+
+    pub(crate) fn learner_request(
+        directory: &Path,
+        bind: SocketAddr,
+        endpoints: Vec<SocketAddr>,
+    ) -> Result<serde_json::Value, Failure> {
+        if bind.ip().is_unspecified()
+            || bind.port() == 0
+            || endpoints.len() > 16
+            || endpoints
+                .iter()
+                .any(|address| address.port() == 0 || address.ip().is_unspecified())
+        {
+            return Err(local(
+                "control admission requires concrete advertised addresses",
+            ));
+        }
+        let _lock = super::super::lock_state(directory)?;
+        let member = MemberState::read(directory)?
+            .ok_or_else(|| local("control admission requires an enrolled node"))?;
+        let (subject, key) = member.local_identity()?;
+        let path = directory.join(CA_FILE);
+        let authority = match load::<Authority>(&path)? {
+            Some(authority)
+                if authority.node == subject.actor()
+                    && authority.installation == subject.installation_id =>
+            {
+                authority
+            }
+            Some(_) => {
+                return Err(local(
+                    "control authority belongs to a different incarnation",
+                ))
+            }
+            None => {
+                let authority = Authority::generate(subject.actor(), subject.installation_id)?;
+                save(&path, &authority, false)?;
+                authority
+            }
+        };
+        serde_json::to_value(MembershipChange::AddLearner {
+            peer: Peer {
+                identity: subject.replication_identity(),
+                addresses: vec![bind],
+            },
+            ca: authority.certificate,
+            endpoints,
+            leaf_spki: Some(key.subject_public_key_info()),
+        })
+        .map_err(|_| crypto_error())
+    }
+
+    pub(crate) async fn prepare_learner(
+        directory: &Path,
+        database: &Path,
+        bind: Option<SocketAddr>,
+        mut member: MemberState,
+    ) -> Result<Self, Failure> {
+        let (subject, key) = member.local_identity()?;
+        let path = directory.join(BOOTSTRAP_FILE);
+        let provision = if let Some(recorded) = load::<Provision>(&path)? {
+            recorded
+        } else {
+            if present(database)? || present(&directory.join("identity.json"))? {
+                return Err(local("learner replica provisioning is missing"));
+            }
+            let bind = bind
+                .filter(|address| address.port() != 0 && !address.ip().is_unspecified())
+                .ok_or_else(|| {
+                    local("learner startup requires --replication-bind with a concrete address")
+                })?;
+            let admission = member.control_admission(directory).await?;
+            let identity = subject.replication_identity();
+            if admission
+                .peers
+                .get(&subject.node_id)
+                .is_none_or(|peer| peer.identity != identity || !peer.addresses.contains(&bind))
+                || admission
+                    .voter_sets
+                    .iter()
+                    .any(|voters| voters.contains(&subject.node_id))
+                || admission.leaf_pins.get(&subject.node_id) != Some(&key.subject_public_key_info())
+                || !admission.authorities.contains_key(&subject.node_id)
+            {
+                return Err(local(
+                    "verified checkpoint does not admit this learner key and address",
+                ));
+            }
+            let provision = Provision {
+                marker: StoreMarker {
+                    installation_id: subject.installation_id,
+                    node_id: subject.node_id,
+                    epoch: identity.epoch,
+                },
+                bind,
+                node_key: STANDARD.encode(key.serialize_der()),
+                ready: false,
+                enrolment: None,
+                admission: Some(admission),
+            };
+            save(&path, &provision, false)?;
+            provision
+        };
+        let authority = load::<Authority>(&directory.join(CA_FILE))?
+            .ok_or_else(|| local("learner control authority is missing"))?;
+        if provision.marker.installation_id != subject.installation_id
+            || provision.marker.node_id != subject.node_id
+            || bind.is_some_and(|bind| bind != provision.bind)
+            || authority.node != subject.actor()
+            || authority.installation != subject.installation_id
+            || provision.node_key != STANDARD.encode(key.serialize_der())
+            || provision.admission.as_ref().is_none_or(|admission| {
+                admission.authorities.get(&subject.node_id) != Some(&authority.certificate)
+            })
+        {
+            return Err(local(
+                "learner provisioning does not match the enrolled identity",
+            ));
+        }
+        Ok(Self {
+            provision,
+            authority,
+        })
+    }
+
+    pub(crate) fn enrolment_bind(
+        &self,
+        requested: Option<SocketAddr>,
+        advertise: Option<SocketAddr>,
+    ) -> Result<Option<SocketAddr>, Failure> {
+        let Some(recorded) = self.provision.enrolment else {
+            return Ok(requested);
+        };
+        let bind_changed = requested.is_some_and(|bind| {
+            bind.ip() != recorded.bind.ip()
+                || (bind.port() != 0 && bind.port() != recorded.bind.port())
+        });
+        if bind_changed || advertise.is_some_and(|address| Some(address) != recorded.advertise) {
+            return Err(local(
+                "enrolment addresses differ from the committed configuration",
+            ));
+        }
+        Ok(Some(recorded.bind))
+    }
+
+    pub(crate) fn record_enrolment(
+        &mut self,
+        directory: &Path,
+        bound: Option<SocketAddr>,
+        advertise: Option<SocketAddr>,
+    ) -> Result<Vec<SocketAddr>, Failure> {
+        if self.provision.enrolment.is_none() && !self.provision.ready {
+            if let Some(bind) = bound {
+                let advertise = advertise.or_else(|| (!bind.ip().is_unspecified()).then_some(bind));
+                self.provision.enrolment = Some(EnrolmentAddresses { bind, advertise });
+                save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)?;
+            }
+        }
+        Ok(self
+            .provision
+            .enrolment
+            .and_then(|addresses| addresses.advertise)
+            .into_iter()
+            .collect())
+    }
+
+    pub(crate) fn reopened_identity(&self) -> Option<canaverald::NodeIdentity> {
+        (self.provision.ready || self.provision.admission.is_some())
+            .then(|| canaverald::NodeIdentity::from_local_replica(self.authority.node))
+    }
+
+    pub(crate) fn prepare(
+        directory: &Path,
+        database: &Path,
+        bind: Option<SocketAddr>,
+    ) -> Result<Option<Self>, Failure> {
+        let path = directory.join(BOOTSTRAP_FILE);
+        let provision = match load::<Provision>(&path)? {
+            Some(provision) => provision,
+            None if present(&directory.join("identity.json"))? || present(database)? => {
+                let marker = load::<serde_json::Value>(&directory.join("identity.json"))?;
+                if marker
+                    .as_ref()
+                    .is_some_and(|value| value["replicated"] == true)
+                    || (marker.is_none() && present(&directory.join(CA_FILE))?)
+                {
+                    return Err(local("replicated store provisioning is missing"));
+                }
+                // Older single-node databases retain their existing opener.
+                return Ok(None);
+            }
+            None => {
+                if present(&directory.join(CA_FILE))? {
+                    return Err(local("local control authority has no replica provisioning"));
+                }
+                let provision = Provision {
+                    marker: StoreMarker {
+                        installation_id: Uuid::new_v4(),
+                        node_id: Uuid::new_v4(),
+                        epoch: EPOCH,
+                    },
+                    bind: bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
+                    node_key: STANDARD.encode(key()?.serialize_der()),
+                    ready: false,
+                    enrolment: None,
+                    admission: None,
+                };
+                save(&path, &provision, false)?;
+                provision
+            }
+        };
+        if provision.marker.epoch != EPOCH
+            || bind.is_some_and(|address| {
+                address.ip() != provision.bind.ip()
+                    || (address.port() != 0 && address.port() != provision.bind.port())
+            })
+            || provision.bind.ip().is_unspecified()
+        {
+            return Err(local(
+                "replication address or epoch conflicts with local provisioning",
+            ));
+        }
+
+        let actor = NodeActor {
+            node_id: provision.marker.node_id,
+            incarnation: 1,
+        };
+        let ca_file = directory.join(CA_FILE);
+        let authority = match load::<Authority>(&ca_file)? {
+            Some(authority)
+                if authority.node == actor
+                    && authority.installation == provision.marker.installation_id =>
+            {
+                authority
+            }
+            None if !provision.ready && !present(database)? => {
+                let authority = Authority::generate(actor, provision.marker.installation_id)?;
+                save(&ca_file, &authority, false)?;
+                authority
+            }
+            _ => {
+                return Err(local(
+                    "replica control CA does not match local provisioning",
+                ))
+            }
+        };
+        Ok(Some(Self {
+            provision,
+            authority,
+        }))
+    }
+
+    pub(crate) async fn open(
+        &mut self,
+        directory: &Path,
+        database: &Path,
+        snapshot_limits: SnapshotLimits,
+        lifetime: u64,
+        enrolment_endpoints: Vec<SocketAddr>,
+        api_address: Option<SocketAddr>,
+    ) -> Result<(SqliteStore, ReplicaTransport), Failure> {
+        if !self.provision.ready && self.provision.admission.is_none() && api_address.is_none() {
+            return Err(local(
+                "first voter provisioning requires a concrete API address",
+            ));
+        }
+        let marker = self.provision.marker;
+        let identity_path = directory.join("identity.json");
+        let recorded = load::<ReplicaMarker>(&identity_path)?;
+        if let Some(recorded) = &recorded {
+            if recorded.installation_id != marker.installation_id
+                || recorded.node_id != marker.node_id
+                || recorded.epoch != marker.epoch
+                || !recorded.replicated
+            {
+                return Err(local(
+                    "replica store identity marker conflicts with local provisioning",
+                ));
+            }
+        } else if self.provision.ready {
+            return Err(local("replica store identity marker is missing"));
+        }
+        let key = key_from_base64(&self.provision.node_key)?;
+        let subject = SubjectId {
+            installation_id: marker.installation_id,
+            node_id: marker.node_id,
+            incarnation: self.authority.node.incarnation,
+        };
+        let certificate = self.authority.issue(subject, &key, lifetime)?;
+        let transport = TlsTransport::bind_enrolled(
+            self.provision.bind,
+            roots(std::slice::from_ref(&self.authority.certificate))?,
+            leaf_der(&certificate.certificate)?,
+            pkcs8(&key),
+            EnrolledPeers::new(),
+        )
+        .await
+        .map_err(|error| Failure::Startup(error.to_string()))?;
+        let transport = Arc::new(transport);
+        if self.provision.bind.port() == 0 && !self.provision.ready {
+            self.provision.bind = transport
+                .local_addr()
+                .map_err(|error| Failure::Startup(error.to_string()))?;
+            save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)?;
+        }
+        let mut seeds = Vec::new();
+        if let Some(checkpoint) = &self.provision.admission {
+            let voters = checkpoint
+                .voter_sets
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            let admission = Configuration {
+                revision: Some(Revision {
+                    index: checkpoint.position.index,
+                    term: checkpoint.position.term,
+                    leader: checkpoint.position.leader,
+                }),
+                voter_sets: checkpoint.voter_sets.clone(),
+                learners: checkpoint
+                    .peers
+                    .iter()
+                    .filter(|(id, _)| !voters.contains(id))
+                    .map(|(id, peer)| (*id, peer.clone()))
+                    .collect(),
+                peers: checkpoint.peers.clone(),
+                leaf_pins: checkpoint.leaf_pins.clone(),
+                alternate_leaf_pins: checkpoint.alternate_leaf_pins.clone(),
+                endpoints: checkpoint.endpoints.clone(),
+            };
+            transport
+                .pin_seed_issuers(&admission, &checkpoint.authorities)
+                .map_err(|_| local("verified learner admission lacks authenticated seed pins"))?;
+            seeds.extend(
+                voters
+                    .iter()
+                    .filter_map(|id| checkpoint.peers.get(id))
+                    .cloned(),
+            );
+        }
+        let options = || {
+            let mut options = ReplicationOptions::new(transport.clone());
+            options.gate = Arc::new(canaverald::control_membership::ControlRelayGate);
+            if self.provision.bind.port() != 0 {
+                options.advertised_addresses.push(self.provision.bind);
+            }
+            options.snapshot_limits = snapshot_limits;
+            options.seed_peers.clone_from(&seeds);
+            options.bootstrap_ca = Some(self.authority.certificate.clone());
+            options.bootstrap_api_address = api_address;
+            options.membership_domain_effect = Some(Arc::new(canaverald::ControlDomainEffect));
+            options.bootstrap_leaf_spki = Some(rcgen::PublicKeyData::subject_public_key_info(&key));
+            options
+                .bootstrap_control_endpoints
+                .clone_from(&enrolment_endpoints);
+            options
+        };
+        let create = || OpenOptions {
+            installation_id: Some(marker.installation_id),
+            node_id: Some(marker.node_id),
+        };
+        let database_present = present(database)?;
+        let create_learner = self.provision.admission.is_some()
+            && !database_present
+            && recorded.is_none()
+            && !self.provision.ready;
+        if create_learner {
+            // The learner can acknowledge Raft traffic during store startup.
+            // Seal its identity first so a restart never recreates a missing
+            // acknowledged replica using the same incarnation.
+            save(&identity_path, &ReplicaMarker::from(marker), false)?;
+        }
+        let store = if database_present || self.provision.ready || recorded.is_some() {
+            match SqliteStore::open_replicated(database, marker, options()).await {
+                Err(OpenError::BootstrapPending)
+                    if !self.provision.ready && self.provision.admission.is_none() =>
+                {
+                    SqliteStore::create_replicated(database, create(), options()).await
+                }
+                result => result,
+            }
+        } else {
+            let parent = database.parent().ok_or_else(crypto_error)?;
+            private_file::private_state_dir(parent)
+                .map_err(|_| local("could not create replica store directory"))?;
+            if create_learner {
+                SqliteStore::create_replicated_learner(database, marker, options()).await
+            } else {
+                SqliteStore::create_replicated(database, create(), options()).await
+            }
+        }
+        .map_err(|error| Failure::Startup(error.to_string()))?;
+        if recorded.is_none() && !create_learner {
+            if let Err(error) = save(&identity_path, &ReplicaMarker::from(store.marker()), false) {
+                let _ = store.shutdown().await;
+                return Err(error);
+            }
+        }
+        Ok((
+            store,
+            ReplicaTransport {
+                transport,
+                subject,
+                key,
+                lifetime,
+            },
+        ))
+    }
+
+    pub(crate) async fn publish(
+        &mut self,
+        directory: &Path,
+        store: &SqliteStore,
+        signal: Option<&ChangeSignal>,
+    ) -> Result<(), Failure> {
+        if self.provision.ready {
+            return Ok(());
+        }
+        if self.provision.admission.is_some() {
+            self.provision.ready = true;
+            return save(&directory.join(BOOTSTRAP_FILE), &self.provision, true);
+        }
+        let ca = &self.authority;
+        let committed = store
+            .read_control_snapshot()
+            .await
+            .map_err(|_| Failure::Api(ErrorCode::Unavailable))?
+            .ok_or_else(crypto_error)?;
+        if !matches!(committed.voters.as_slice(), [sole] if sole.len() == 1 && sole.contains(&ca.node.node_id))
+        {
+            return Err(local(
+                "bootstrap provisioning requires the committed sole voter",
+            ));
+        }
+        let node = committed
+            .nodes
+            .iter()
+            .find(|node| {
+                node.id == ca.node.node_id && node.cluster.incarnation == ca.node.incarnation
+            })
+            .ok_or_else(crypto_error)?;
+        let public = public_key(&key_from_base64(&self.provision.node_key)?);
+        if node
+            .cluster
+            .control_ca
+            .as_ref()
+            .is_some_and(|published| published != &ca.certificate)
+            || node
+                .cluster
+                .identity
+                .enrolment_public_key
+                .as_ref()
+                .is_some_and(|enrolled| enrolled != &public)
+        {
+            return Err(crypto_error());
+        }
+        if node.cluster.control_ca.is_none() || node.cluster.identity.enrolment_public_key.is_none()
+        {
+            propose(
+                store,
+                signal,
+                Actor::Node(ca.node),
+                Mutation::PublishControlCa {
+                    node: ca.node,
+                    ca: ca.certificate.clone(),
+                    enrolment_public_key: Some(public),
+                },
+                Some(Operation {
+                    id: Uuid::new_v4(),
+                    fingerprint: Fingerprint::of(ca.certificate.fingerprint().as_bytes()),
+                }),
+            )
+            .await?;
+        }
+        self.provision.ready = true;
+        save(&directory.join(BOOTSTRAP_FILE), &self.provision, true)
+    }
+}
+
+fn present(path: &Path) -> Result<bool, Failure> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(local("could not inspect replica state")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canaveral_store::replication::Transport;
+
+    #[tokio::test]
+    async fn first_voter_refuses_a_missing_api_address_before_creating_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("store/state.sqlite3");
+        let mut replica = BootstrapReplica::prepare(directory.path(), &database, None)
+            .unwrap()
+            .unwrap();
+        let startup = replica
+            .open(
+                directory.path(),
+                &database,
+                SnapshotLimits::default(),
+                CERTIFICATE_SECONDS,
+                Vec::new(),
+                None,
+            )
+            .await;
+        assert!(matches!(
+            startup,
+            Err(Failure::Local(
+                "first voter provisioning requires a concrete API address"
+            ))
+        ));
+        assert!(!database.exists());
+    }
+
+    #[tokio::test]
+    async fn learner_reinstalls_seed_pins_on_restart_before_catch_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let database = path.join("store/state.sqlite3");
+        let installation_id = Uuid::from_u128(40);
+        let subject = |node| SubjectId {
+            installation_id,
+            node_id: Uuid::from_u128(node),
+            incarnation: 1,
+        };
+        let seed = subject(41);
+        let learner = subject(42);
+        let seed_ca = Authority::generate(seed.actor(), installation_id).unwrap();
+        let learner_ca = Authority::generate(learner.actor(), installation_id).unwrap();
+        let seed_old_key = key().unwrap();
+        let seed_new_key = key().unwrap();
+        let learner_key = key().unwrap();
+        let certificate = seed_ca
+            .issue(seed, &seed_old_key, CERTIFICATE_SECONDS)
+            .unwrap();
+        let listener = TlsTransport::bind_enrolled(
+            ([127, 0, 0, 1], 0).into(),
+            roots(std::slice::from_ref(&learner_ca.certificate)).unwrap(),
+            leaf_der(&certificate.certificate).unwrap(),
+            pkcs8(&seed_old_key),
+            EnrolledPeers::from([(
+                learner.replication_identity(),
+                learner_key.subject_public_key_info(),
+            )]),
+        )
+        .await
+        .unwrap();
+        let peer = Peer {
+            identity: seed.replication_identity(),
+            addresses: vec![listener.local_addr().unwrap()],
+        };
+        let mut replica = BootstrapReplica {
+            provision: Provision {
+                marker: StoreMarker {
+                    installation_id,
+                    node_id: learner.node_id,
+                    epoch: EPOCH,
+                },
+                bind: ([127, 0, 0, 1], 0).into(),
+                node_key: STANDARD.encode(learner_key.serialize_der()),
+                ready: false,
+                enrolment: None,
+                admission: Some(Checkpoint {
+                    installation_id,
+                    epoch: EPOCH,
+                    position: Position {
+                        term: 1,
+                        index: 2,
+                        leader: seed.node_id,
+                    },
+                    predecessor: None,
+                    voter_sets: vec![[seed.node_id].into_iter().collect()],
+                    authorities: BTreeMap::from([
+                        (seed.node_id, seed_ca.certificate),
+                        (learner.node_id, learner_ca.certificate.clone()),
+                    ]),
+                    endpoints: BTreeMap::new(),
+                    peers: BTreeMap::from([
+                        (seed.node_id, peer.clone()),
+                        (
+                            learner.node_id,
+                            Peer {
+                                identity: learner.replication_identity(),
+                                addresses: Vec::new(),
+                            },
+                        ),
+                    ]),
+                    leaf_pins: BTreeMap::from([
+                        (seed.node_id, seed_new_key.subject_public_key_info()),
+                        (learner.node_id, learner_key.subject_public_key_info()),
+                    ]),
+                    alternate_leaf_pins: BTreeMap::from([(
+                        seed.node_id,
+                        seed_old_key.subject_public_key_info(),
+                    )]),
+                    final_disposition: None,
+                }),
+            },
+            authority: learner_ca,
+        };
+        save(&path.join(BOOTSTRAP_FILE), &replica.provision, false).unwrap();
+        save(&path.join(CA_FILE), &replica.authority, false).unwrap();
+        for _ in 0..2 {
+            let (store, transport) = replica
+                .open(
+                    path,
+                    &database,
+                    SnapshotLimits::default(),
+                    CERTIFICATE_SECONDS,
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            replica.publish(path, &store, None).await.unwrap();
+            assert_eq!(store.health().await.unwrap().last_applied, None);
+            // A real TLS peer authenticates, but serves no Raft frames. No
+            // applied membership can replace the verified seed configuration.
+            let (opened, accepted) = tokio::time::timeout(DEADLINE, async {
+                tokio::join!(transport.transport.open(&peer), listener.accept())
+            })
+            .await
+            .unwrap();
+            assert_eq!(opened.unwrap().peer, seed.replication_identity());
+            assert_eq!(accepted.unwrap().peer, learner.replication_identity());
+            assert_eq!(store.health().await.unwrap().last_applied, None);
+            store.shutdown().await.unwrap();
+            drop(transport);
+            replica = BootstrapReplica {
+                provision: load(&path.join(BOOTSTRAP_FILE)).unwrap().unwrap(),
+                authority: load(&path.join(CA_FILE)).unwrap().unwrap(),
+            };
+        }
+    }
+}

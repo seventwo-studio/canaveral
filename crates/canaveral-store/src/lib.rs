@@ -119,7 +119,7 @@ impl From<StoreMarker> for StartupOptions<OpenIdentity> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreHealth {
     /// Index of the most recently applied Raft entry, including internal entries.
     pub last_applied: Option<u64>,
@@ -134,6 +134,7 @@ pub struct StoreHealth {
     pub snapshot_build_failures: u32,
     /// Last log index covered by the latest durable snapshot.
     pub snapshot_last_index: Option<u64>,
+    pub peer_progress: std::collections::BTreeMap<Uuid, replication::PeerProgress>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,6 +158,7 @@ pub enum OpenError {
     DatabaseExists,
     NonEmptyDirectory,
     MissingDatabase,
+    OrphanedRecoveryFiles,
     EmptyDatabase,
     BootstrapPending,
     ForeignDatabase,
@@ -178,6 +180,9 @@ impl fmt::Display for OpenError {
             Self::DatabaseExists => f.write_str("store database already exists"),
             Self::NonEmptyDirectory => f.write_str("new store requires an empty directory"),
             Self::MissingDatabase => f.write_str("existing store database is missing"),
+            Self::OrphanedRecoveryFiles => {
+                f.write_str("database recovery files exist without the store ownership lock")
+            }
             Self::EmptyDatabase => f.write_str("existing store database is empty"),
             Self::BootstrapPending => f.write_str("store bootstrap is pending; resume with create"),
             Self::ForeignDatabase => f.write_str("database is not a Canaveral store"),
@@ -371,10 +376,22 @@ impl SqliteStore {
                 std::future::pending::<()>().await;
             }
             let marker = database.marker();
+            if let Some(options) = &replication {
+                if let Some(effect) = &options.membership_domain_effect {
+                    database.set_membership_domain_effect(Arc::clone(effect));
+                }
+                database
+                    .set_trust_transport(Arc::clone(&options.transport))
+                    .await
+                    .map_err(OpenError::Storage)?;
+            }
             let replication = replication
                 .map(|options| replication::Replication::new(database.clone(), options))
                 .transpose()
                 .map_err(|_| OpenError::RaftStartup)?;
+            replication::renewal::startup(&database)
+                .await
+                .map_err(OpenError::Storage)?;
             let backend = raft::Backend(database.clone());
             let raft = raft::Node::new(
                 marker.node_id,
@@ -429,10 +446,23 @@ impl SqliteStore {
                 .map_err(|_| OpenError::RaftStartup)?
         {
             let member = if let Some(lane) = &self.replication {
+                let member = lane.bootstrap_member();
+                let voters = raft::Voters::new(
+                    vec![std::collections::BTreeSet::from([self.marker.node_id])],
+                    std::collections::BTreeMap::from([(self.marker.node_id, member.clone())]),
+                )
+                .map_err(|_| OpenError::RaftStartup)?;
+                lane.check_membership_policy(
+                    replication::MembershipStep::Bootstrap,
+                    None,
+                    Some(&voters),
+                    None,
+                )
+                .map_err(|_| OpenError::RaftStartup)?;
                 lane.allow_campaign()
                     .await
                     .map_err(|_| OpenError::RaftStartup)?;
-                lane.bootstrap_member()
+                member
             } else {
                 raft::Member::new(self.marker.node_id)
             };
@@ -467,6 +497,10 @@ impl SqliteStore {
     }
 
     /// Return the receive limits configured for this process.
+    pub fn applied_trust(&self) -> tokio::sync::watch::Receiver<replication::AppliedTrust> {
+        self.database.applied_trust()
+    }
+
     pub fn snapshot_limits(&self) -> SnapshotLimits {
         self.database.snapshot_limits()
     }
@@ -486,7 +520,19 @@ impl SqliteStore {
         let (last_applied, schema_version, size_bytes, snapshot_size_bytes, snapshot_last_index) =
             self.database.health().await?;
         let snapshot_install_limit_bytes = self.database.snapshot_limits().total_bytes;
+        let peer_progress = if let Some(lane) = &self.replication {
+            match lane.memberships().await {
+                Ok((committed, effective)) => lane.peer_progress(
+                    &lane.config_view(&effective),
+                    committed.log_id() != effective.log_id(),
+                ),
+                Err(_) => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
         Ok(StoreHealth {
+            peer_progress,
             last_applied,
             schema_version,
             raft_running: raft::running(&self.raft),
@@ -548,7 +594,7 @@ impl Store for SqliteStore {
             return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
         }
         if let Some(lane) = &self.replication {
-            if !replication::bounded_command(&command) {
+            if !replication::bounded_command(&command) || lane.requires_leader_proof(&command) {
                 return Ok(Applied::Rejected(ErrorCode::InvalidRequest).into());
             }
             return Box::pin(async move {
@@ -560,7 +606,7 @@ impl Store for SqliteStore {
             .await;
         }
         self.raft
-            .client_write(raft::Prepared(command))
+            .client_write(raft::Prepared::Command(Box::new(command)))
             .await
             .map_err(|_| StoreError::Unavailable)?
             .data

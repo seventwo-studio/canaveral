@@ -43,21 +43,43 @@ test('unserved API route can be declared uncovered with an owner and reason', ()
   assert.throws(() => checkRegistry(data), /Unknown or non-API uncovered capability error:missing/);
 });
 
-test('snapshot receiver and compaction limits are derived from Rust', () => {
+test('snapshot, compaction and enrolment settings are derived from Rust', () => {
   const limits = configLimits();
   assert.ok(limits.includes('snapshot_total_bytes'));
   assert.ok(limits.includes('snapshot_frame_bytes'));
   assert.ok(limits.includes('compaction.entries'));
   assert.ok(limits.includes('compaction.bytes'));
   assert.ok(limits.includes('compaction.retained_entries'));
+  assert.ok(limits.includes('enrolment_advertise'));
+  assert.ok(limits.includes('api_advertise'));
 });
 
 test('replication traits, limits, membership and gate changes are derived from Rust', () => {
   const names = replicationCapabilities();
   assert.ok(names.trait.includes('ConsensusGate.authorize'));
+  assert.ok(names.trait.includes('ConsensusGate.requires_leader_proof'));
+  assert.ok(names.trait.includes('ConsensusGate.requires_single_voter'));
+  assert.ok(names.trait.includes('ConsensusGate.allow_node_relay'));
+  assert.ok(names.trait.includes('ConsensusGate.apply_leader_command'));
+  assert.ok(names['renewal-op'].includes('sign_renewal'));
+  assert.ok(names['renewal-error'].includes('RenewalMembershipChanged'));
+  assert.ok(names.trait.includes('ConsensusGate.renewal_clock'));
+  assert.ok(names['leader-command-op'].includes('propose_leader_command'));
+  assert.ok(names.trait.includes('MembershipPolicy.allow'));
+  assert.ok(names.trait.includes('MembershipDomainEffect.remove_control_authority'));
+  assert.ok(names.trait.includes('MembershipDomainEffect.eligible_learner'));
+  assert.ok(names.trait.includes('Transport.apply_trust'));
+  assert.ok(names.trait.includes('Transport.active_leaf_pin'));
+  assert.ok(names['membership-op'].includes('archive_trust_checkpoint'));
+  assert.ok(names['membership-error'].includes('CheckpointRequired'));
   assert.ok(names.trait.includes('ReceiveFrames.receive_frame'));
   assert.ok(names['membership-op'].includes('transition'));
+  assert.ok(names['membership-op'].includes('committed_trust_evidence'));
+  assert.ok(names['membership-op'].includes('apply_membership'));
+  assert.ok(names['membership-op'].includes('withdraw_membership'));
+  assert.ok(names['membership-op'].includes('leader_barrier'));
   assert.ok(names['membership-error'].includes('LearnerBehind'));
+  assert.ok(names['membership-error'].includes('StaleLearner'));
   assert.ok(names['gate-change'].includes('Purge'));
   assert.ok(names['replication-limit'].includes('MAX_IN_FLIGHT'));
 });

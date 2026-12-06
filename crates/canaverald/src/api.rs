@@ -106,9 +106,13 @@ impl<S: Store> State<S> {
 enum Endpoint {
     Installation,
     Diagnostics,
+    ControlSet,
+    ControlMembership,
     Nodes,
     Placement,
     Node,
+    NodeUsage,
+    JoinMaterial,
     RemoveNode,
     NodeIdentity,
     NodeDefaults,
@@ -160,10 +164,14 @@ macro_rules! routes {
 routes! {
     GET "/installation" => Installation,
     GET "/installation/diagnostics" => Diagnostics,
+    GET "/installation/control-set" => ControlSet,
+    PUT "/installation/control-membership" => ControlMembership,
     PATCH "/installation" => Installation,
     GET "/nodes" => Nodes,
     GET "/placement" => Placement,
     GET "/nodes/{nodeId}" => Node,
+    GET "/nodes/{nodeId}/usage" => NodeUsage,
+    GET "/installation/join-material" => JoinMaterial,
     PATCH "/nodes/{nodeId}" => Node,
     DELETE "/nodes/{nodeId}" => RemoveNode,
     PATCH "/nodes/{nodeId}/identity" => NodeIdentity,
@@ -331,6 +339,8 @@ impl Endpoint {
         matches!(
             self,
             Self::NodeIdentity
+                | Self::NodeUsage
+                | Self::JoinMaterial
                 | Self::NodeDefaults
                 | Self::JoinTokens
                 | Self::JoinToken
@@ -400,7 +410,13 @@ async fn dispatch<S: Store + 'static>(
         auth::origin(&parts.headers, &state.config.origin, false)?;
     }
     let credentials = auth::authenticate(&parts.headers).map_err(|error| {
-        if matches!(endpoint, Endpoint::Diagnostics | Endpoint::GrantCandidates) {
+        if matches!(
+            endpoint,
+            Endpoint::Diagnostics
+                | Endpoint::ControlSet
+                | Endpoint::ControlMembership
+                | Endpoint::GrantCandidates
+        ) {
             ErrorCode::NotFound.into()
         } else {
             error
@@ -416,9 +432,29 @@ async fn dispatch<S: Store + 'static>(
     if expected == Method::GET {
         return get(&state, endpoint, &ids, credentials.actor, parts.uri.query()).await;
     }
+    if matches!(endpoint, Endpoint::ControlMembership) {
+        diagnostics::require_operator(&state, credentials.actor, Action::ManageCluster)
+            .await
+            .map_err(|error| {
+                if error.0 == ErrorCode::Unavailable
+                    && state
+                        .diagnostics
+                        .as_ref()
+                        .is_some_and(|config| config.membership.is_some())
+                {
+                    ErrorCode::ControlQuorumUnavailable.into()
+                } else {
+                    error
+                }
+            })?;
+    }
     let id = auth::single_header(&parts.headers, "operation-id", ErrorCode::InvalidRequest)?
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ErrorCode::InvalidRequest)?;
+    if matches!(endpoint, Endpoint::ControlMembership) {
+        let request = self::body(Request::from_parts(parts, body)).await?;
+        return diagnostics::membership(&state, id, request).await;
+    }
     let if_match = if expected == Method::PATCH
         || (expected == Method::DELETE && !matches!(endpoint, Endpoint::Logout))
     {
@@ -463,6 +499,25 @@ async fn dispatch<S: Store + 'static>(
         )
     };
     let fingerprint = input::fingerprint(&mutation, actor, if_match)?;
+    let removing_authority = match &mutation {
+        Mutation::RemoveNode { node, .. } => Some(*node),
+        Mutation::ConfigureNode {
+            node,
+            roles: Some(roles),
+            ..
+        } if !roles.control => Some(*node),
+        _ => None,
+    };
+    if let Some((node, probe)) = removing_authority.zip(
+        state
+            .diagnostics
+            .as_ref()
+            .and_then(|config| config.protects_control),
+    ) {
+        if probe(&state.store, node).await? {
+            return Err(ErrorCode::ControlMembershipRequired.into());
+        }
+    }
     let outcome = state
         .propose(CommandV2 {
             actor,
@@ -578,7 +633,12 @@ async fn get<S: Store>(
         Endpoint::NodeDefaults => QueryKind::NodeDefaults,
         Endpoint::Me => QueryKind::Me,
         Endpoint::Placement => QueryKind::ExplainPlacement(placement_request(query)?),
+        Endpoint::NodeUsage => QueryKind::NodeUsage {
+            node_id: required(ids.node_id)?,
+        },
+        Endpoint::JoinMaterial => QueryKind::JoinMaterial,
         Endpoint::Diagnostics => return diagnostics::get(state, actor).await,
+        Endpoint::ControlSet => return diagnostics::control_set(state, actor).await,
         Endpoint::GrantCandidates => return grant_candidates(state, actor, ids, query).await,
         Endpoint::Nodes
         | Endpoint::JoinTokens
@@ -596,6 +656,20 @@ async fn get<S: Store>(
         View::Resource(resource) => resource_response(StatusCode::OK, resource),
         View::Me(me) => Ok(Json(me).into_response()),
         View::Placement(explanation) => Ok(Json(explanation).into_response()),
+        View::NodeUsage(usage) => Ok(Json(usage).into_response()),
+        View::JoinMaterial(mut material) => {
+            if let Some(probe) = state
+                .diagnostics
+                .as_ref()
+                .and_then(|config| config.join_material)
+            {
+                material = probe(&state.store).await?;
+            }
+            if material.endpoints.is_empty() || material.authorities.is_empty() {
+                return Err(ErrorCode::EnrolmentUnavailable.into());
+            }
+            Ok(Json(material).into_response())
+        }
         _ => Err(ErrorCode::Internal.into()),
     }
 }

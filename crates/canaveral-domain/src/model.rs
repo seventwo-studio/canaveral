@@ -462,11 +462,17 @@ pub enum Mutation {
     PublishControlCa {
         node: NodeActor,
         ca: PublicControlCa,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enrolment_public_key: Option<String>,
     },
     ReplaceNodeEnrolmentKey {
         node: NodeActor,
         previous_key: String,
         replacement_key: String,
+    },
+    ConfirmControlSet {
+        node: NodeActor,
+        confirmation: crate::ControlSetConfirmation,
     },
     RemoveNode {
         node: NodeActor,
@@ -648,6 +654,9 @@ errors! {
     MethodNotAllowed => ("method_not_allowed", 405, "Method not allowed"),
     RequestTimeout => ("request_timeout", 408, "Request timeout"),
     OperationConflict => ("operation_conflict", 409, "Operation ID already used for different intent"),
+    ControlMembershipRequired => ("control_membership_required", 409, "Change control authority through membership"),
+    ControlCheckpointRequired => ("control_checkpoint_required", 409, "Archive the required control checkpoint before applying"),
+    ControlLeafKeyInactive => ("control_leaf_key_inactive", 409, "The replacement control key is inactive"),
     AlreadyExists => ("already_exists", 409, "Resource already exists"),
     FirstOwnerSetupComplete => ("first_owner_setup_complete", 409, "First owner setup is complete"),
     ParentNotEmpty => ("parent_not_empty", 409, "Parent has remaining children"),
@@ -695,6 +704,10 @@ errors! {
     InvalidFailoverReserve => ("invalid_failover_reserve", 422, "Failover reserve exceeds the ephemeral budget"),
     Internal => ("internal", 500, "Internal error"),
     Unavailable => ("unavailable", 503, "Store unavailable"),
+    ControlQuorumUnavailable => ("control_quorum_unavailable", 503, "Control quorum unavailable"),
+    ControlLeaderRequired => ("control_leader_required", 503, "Retry on the control leader"),
+    ControlLeaderAddressUnavailable => ("control_leader_address_unavailable", 503, "Control leader address unavailable"),
+    EnrolmentUnavailable => ("enrolment_unavailable", 503, "No advertised enrolment endpoint"),
 }
 
 /// Safe RFC 9457 body. Adapters return the same representation for all 404s.

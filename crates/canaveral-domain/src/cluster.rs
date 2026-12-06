@@ -141,6 +141,72 @@ pub struct NodeBudgets {
     pub failover_reserve: Option<Resources>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUsage {
+    pub ledger_revision: Version,
+    pub permanent: BucketUsage,
+    pub ephemeral: BucketUsage,
+    pub headroom: Resources,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BucketUsage {
+    pub configured: Resources,
+    pub reserved: Resources,
+    pub free: Resources,
+}
+
+impl BucketUsage {
+    fn new(configured: Resources, reserved: Resources) -> Self {
+        Self {
+            configured,
+            reserved,
+            free: configured.saturating_subtract(reserved),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JoinMaterial {
+    pub installation_id: Uuid,
+    pub endpoints: Vec<std::net::SocketAddr>,
+    pub authorities: Vec<PublicControlCa>,
+}
+
+impl JoinMaterial {
+    pub fn from_nodes(installation_id: Uuid, nodes: &[crate::Node]) -> Self {
+        let mut endpoints = Vec::new();
+        let mut authorities = Vec::new();
+        for node in nodes
+            .iter()
+            .filter(|node| node.cluster.roles.control && node.cluster.state == NodeState::Active)
+        {
+            let Some(ca) = &node.cluster.control_ca else {
+                continue;
+            };
+            authorities.push(ca.clone());
+            for value in &node.cluster.identity.endpoints {
+                if let Ok(address) = value.parse::<std::net::SocketAddr>() {
+                    if endpoints.len() < 16
+                        && address.port() != 0
+                        && !address.ip().is_unspecified()
+                        && !endpoints.contains(&address)
+                    {
+                        endpoints.push(address);
+                    }
+                }
+            }
+        }
+        Self {
+            installation_id,
+            endpoints,
+            authorities,
+        }
+    }
+}
+
 impl NodeBudgets {
     pub fn validate(self, capacity: Resources) -> Result<(), ErrorCode> {
         if self
@@ -214,6 +280,10 @@ impl TryFrom<ControlCaWire> for PublicControlCa {
 }
 
 impl PublicControlCa {
+    pub fn from_der(certificate: &[u8]) -> Result<Self, ErrorCode> {
+        Self::from_base64(&STANDARD.encode(certificate))
+    }
+
     pub fn from_base64(certificate: &str) -> Result<Self, ErrorCode> {
         const MAX_DER_BYTES: usize = 16_384;
         if certificate.len() > MAX_DER_BYTES.div_ceil(3) * 4 {
@@ -252,7 +322,14 @@ impl PublicControlCa {
         &self.certificate
     }
 
-    pub(crate) fn shares_key_with(&self, other: &Self) -> bool {
+    pub fn certificate_der(&self) -> Vec<u8> {
+        STANDARD
+            .decode(&self.certificate)
+            .expect("validated public certificate")
+    }
+
+    /// Compare issuing keys even if a CA certificate was reissued.
+    pub fn shares_key_with(&self, other: &Self) -> bool {
         self.public_key_hash == other.public_key_hash
     }
 }
@@ -285,6 +362,8 @@ pub struct NodeCluster {
     pub budgets: NodeBudgets,
     pub identity: PublicNodeIdentity,
     pub control_ca: Option<PublicControlCa>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_set_confirmation: Option<ControlSetConfirmation>,
     pub joined_at: Timestamp,
     pub updated_at: Timestamp,
     pub ledger_revision: Version,
@@ -305,6 +384,7 @@ impl Default for NodeCluster {
             budgets: NodeBudgets::default(),
             identity: PublicNodeIdentity::default(),
             control_ca: None,
+            control_set_confirmation: None,
             joined_at: 0,
             updated_at: 0,
             ledger_revision: 1,
@@ -313,6 +393,16 @@ impl Default for NodeCluster {
             tenancy: NodeTenancy::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControlSetConfirmation {
+    pub epoch: u64,
+    pub term: u64,
+    pub index: u64,
+    pub leader: Uuid,
+    pub voter_sets: Vec<BTreeSet<Uuid>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -394,6 +484,16 @@ impl Default for CapacityLedger {
 }
 
 impl CapacityLedger {
+    pub fn usage_summary(&self, budgets: NodeBudgets) -> NodeUsage {
+        let (permanent, ephemeral, _) = self.usage();
+        NodeUsage {
+            ledger_revision: self.revision,
+            permanent: BucketUsage::new(budgets.permanent, permanent),
+            ephemeral: BucketUsage::new(budgets.ephemeral, ephemeral),
+            headroom: budgets.headroom,
+        }
+    }
+
     pub fn usage(&self) -> (Resources, Resources, Resources) {
         self.reservations.values().fold(
             (

@@ -1,8 +1,14 @@
 use canaveral_domain::*;
-use canaveral_store::StoreHealth;
+use canaveral_store::{
+    replication::{
+        AllowConsensus, ConsensusGate, FaultAction, MemoryNetwork, Peer, PeerIdentity,
+        ReplicationOptions, TokioClock,
+    },
+    OpenOptions, SqliteStore, StoreHealth, StoreMarker,
+};
 use canaverald::{
-    initialise, serve, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
-    API_ROUTES,
+    initialise, serve, serve_with_diagnostics, BoundListener, ControlSetReport, Diagnostics,
+    Limits, ListenConfig, API_ROUTES,
 };
 use futures_util::StreamExt;
 use reqwest::{header::HeaderMap, Client, Method};
@@ -174,6 +180,8 @@ impl Reply {
                     );
                 } else {
                     let optional = name == "Set-Cookie"
+                        || (name == "Canaveral-Leader"
+                            && self.json()["code"] != "control_leader_required")
                         || (name == "Retry-After"
                             && self.json()["code"] == "receipt_quota_exceeded");
                     assert!(optional, "required response header {name} absent");
@@ -276,9 +284,35 @@ impl Server {
             node_id: node.id,
             started: Instant::now(),
             host_enabled: node.inventory.health.is_some(),
+            join_material: None,
+            protects_control: None,
+            membership: Some(Arc::new(|_, operation, _| {
+                Box::pin(async move {
+                    Ok(
+                        json!({"operationId": operation, "position": {"term":1,"index":0,"leader":id(1)}}),
+                    )
+                })
+            })),
+            control_set: Some(|_| {
+                Box::pin(async {
+                    Ok(ControlSetReport {
+                        current: ControlSetConfirmation {
+                            epoch: 1,
+                            term: 1,
+                            index: 0,
+                            leader: id(1),
+                            voter_sets: vec![[id(1)].into_iter().collect()],
+                        },
+                        awaiting_confirmation: Vec::new(),
+                        pending: None,
+                        progress: Vec::new(),
+                    })
+                })
+            }),
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
+                        peer_progress: Default::default(),
                         schema_version: 0,
                         raft_running: true,
                         size_bytes: 0,
@@ -292,6 +326,14 @@ impl Server {
                 })
             },
         };
+        Self::launch(listener, store, Some(diagnostics))
+    }
+
+    fn launch<S: Store + 'static>(
+        listener: BoundListener,
+        store: Arc<S>,
+        diagnostics: Option<Diagnostics<S>>,
+    ) -> Self {
         let address = listener.local_addr().unwrap();
         let (shutdown, stop) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -301,7 +343,7 @@ impl Server {
                 async {
                     let _ = stop.await;
                 },
-                Some(diagnostics),
+                diagnostics,
             )
             .await
             .unwrap();
@@ -436,6 +478,254 @@ async fn collect(response: reqwest::Response) -> Reply {
         headers: response.headers().clone(),
         bytes: response.bytes().await.unwrap().to_vec(),
     }
+}
+
+async fn replicated_leader(
+    gate: Arc<dyn ConsensusGate>,
+) -> (tempfile::TempDir, MemoryNetwork, SqliteStore) {
+    let path = tempfile::tempdir().unwrap();
+    let network = MemoryNetwork::new(1729, Arc::new(TokioClock));
+    let identity = PeerIdentity::from_marker(
+        StoreMarker {
+            installation_id: id(1),
+            node_id: id(2),
+            epoch: 1,
+        },
+        1,
+    );
+    let mut options = ReplicationOptions::new(network.attach(identity).unwrap());
+    options.gate = gate;
+    let leader = SqliteStore::create_replicated(
+        path.path().join("leader.db"),
+        OpenOptions::default(),
+        options,
+    )
+    .await
+    .unwrap();
+    (path, network, leader)
+}
+
+async fn start_replicated_http(store: Arc<SqliteStore>) -> Server {
+    let listener = BoundListener::bind(ListenConfig {
+        bind: ([127, 0, 0, 1], 0).into(),
+        ..ListenConfig::default()
+    })
+    .await
+    .unwrap();
+    Server::launch(listener, store, None)
+}
+
+async fn replicated_operator(server: &Server, setup: &str) -> (Uuid, Auth) {
+    let account = server
+        .send(
+            Method::PUT,
+            "/auth/setup",
+            &Auth::default(),
+            Some(setup_body(setup)),
+            None,
+        )
+        .await;
+    account.assert_status(201);
+    let account = account.json()["id"].as_str().unwrap().parse().unwrap();
+    let session = server
+        .send(
+            Method::PUT,
+            &format!("/auth/sessions/{}", Uuid::new_v4()),
+            &Auth::default(),
+            Some(login_body(account, PASSWORD)),
+            None,
+        )
+        .await;
+    session.assert_status(201);
+    (
+        account,
+        Auth::bearer(session.json()["token"].as_str().unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn forwarded_write_replays_after_lost_raft_reply() {
+    let (path, network, leader) = replicated_leader(Arc::new(AllowConsensus)).await;
+    let bootstrap =
+        canaverald::initialise_durable(&leader, path.path(), "Fixture", "First", false, |_| Ok(()))
+            .await
+            .unwrap();
+    let leader = Arc::new(leader);
+    let root = start_replicated_http(Arc::clone(&leader)).await;
+    let (_, operator) = replicated_operator(&root, &bootstrap.setup_credential.unwrap()).await;
+
+    let leader_identity = PeerIdentity::from_marker(leader.marker(), 1);
+    let marker = StoreMarker {
+        node_id: id(3),
+        ..leader.marker()
+    };
+    let identity = PeerIdentity::from_marker(marker, 1);
+    let mut options = ReplicationOptions::new(network.attach(identity).unwrap());
+    options.seed_peers = vec![Peer {
+        identity: leader_identity,
+        addresses: Vec::new(),
+    }];
+    let follower_directory = path.path().join("follower");
+    std::fs::create_dir(&follower_directory).unwrap();
+    let follower = SqliteStore::create_replicated_learner(
+        follower_directory.join("store.db"),
+        marker,
+        options,
+    )
+    .await
+    .unwrap();
+    let revision = leader.view().await.unwrap().committed.revision.unwrap();
+    let added = leader
+        .add_learner(
+            Peer {
+                identity,
+                addresses: Vec::new(),
+            },
+            revision,
+        )
+        .await
+        .unwrap();
+    let caught_up = async {
+        while follower.health().await.unwrap().last_applied.unwrap_or(0) < added.index {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), caught_up)
+        .await
+        .unwrap();
+    leader
+        .transition(
+            vec![[leader_identity.node_id, identity.node_id]
+                .into_iter()
+                .collect()],
+            added,
+        )
+        .await
+        .unwrap();
+    let follower = Arc::new(follower);
+    let remote = start_replicated_http(Arc::clone(&follower)).await;
+
+    let path = format!("/organisations/{}", Uuid::new_v4());
+    let body =
+        Some(json!({"name":"Ack lost in transit","firstOwnerId":Uuid::new_v4(),"setup":null}));
+    let operation = Uuid::new_v4();
+    network
+        .fault_next(
+            leader_identity.node_id,
+            identity.node_id,
+            FaultAction::DropProposalReply,
+        )
+        .unwrap();
+    let lost = remote
+        .send_id(Method::PUT, &path, &operator, body.clone(), None, operation)
+        .await;
+    lost.code(ErrorCode::Unavailable);
+    let committed = root.send(Method::GET, &path, &operator, None, None).await;
+    committed.assert_status(200);
+    let replay = remote
+        .send_id(Method::PUT, &path, &operator, body, None, operation)
+        .await;
+    replay.assert_status(201);
+    assert_eq!(committed.bytes, replay.bytes);
+    assert_eq!(committed.headers["etag"], replay.headers["etag"]);
+
+    remote.stop().await;
+    root.stop().await;
+    Arc::into_inner(follower).unwrap().shutdown().await.unwrap();
+    Arc::into_inner(leader).unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ephemeral_permit_requires_the_same_membership_at_submission() {
+    use canaverald::control_features::{require_ephemeral_clock, ControlFeatureRefusal};
+
+    struct SingleVoterSignIn;
+    impl ConsensusGate for SingleVoterSignIn {
+        fn requires_single_voter(&self, command: &Command) -> bool {
+            matches!(
+                command,
+                Command::V2(CommandV2 {
+                    mutation: Mutation::SignIn { .. },
+                    ..
+                })
+            )
+        }
+    }
+
+    let (path, _, store) = replicated_leader(Arc::new(SingleVoterSignIn)).await;
+    let bootstrap =
+        canaverald::initialise_durable(&store, path.path(), "Fixture", "First", false, |_| Ok(()))
+            .await
+            .unwrap();
+    let setup = bootstrap.setup_credential.unwrap();
+    let setup = verifier(CredentialKind::Setup, &setup);
+    let account_id = setup.setup_account_id();
+    let at = time();
+    let command = |actor, mutation| {
+        Command::V2(CommandV2 {
+            actor,
+            mutation,
+            at,
+            operation: Some(Operation {
+                id: Uuid::new_v4(),
+                fingerprint: Fingerprint::of(b"single-voter permit fixture"),
+            }),
+            if_match: None,
+        })
+    };
+    let redeemed = store
+        .propose(command(
+            Actor::Setup(setup),
+            Mutation::RedeemSetup {
+                account_id,
+                display_name: "Fixture".into(),
+                password: PasswordHash::prepare(PASSWORD).unwrap(),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(redeemed, Outcome::V1(Applied::Resource(_))));
+    let sign_in = command(
+        Actor::Internal,
+        Mutation::SignIn {
+            account_id,
+            checked_version: 1,
+            session_id: id(6201),
+            verifier: verifier(
+                CredentialKind::Session,
+                &credential(CredentialKind::Session),
+            ),
+            expires_at: at + 1800,
+        },
+    );
+
+    let stale = require_ephemeral_clock(&store).await.unwrap();
+    let identity = PeerIdentity::from_marker(
+        StoreMarker {
+            node_id: id(3),
+            ..store.marker()
+        },
+        1,
+    );
+    let revision = store
+        .add_learner(
+            Peer {
+                identity,
+                addresses: Vec::new(),
+            },
+            stale.revision(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale.propose(&store, sign_in.clone()).await,
+        Err(ControlFeatureRefusal::ControlStateUnavailable)
+    ));
+    let valid = require_ephemeral_clock(&store).await.unwrap();
+    assert_eq!(valid.revision(), revision);
+    let receipt = valid.propose(&store, sign_in).await.unwrap();
+    assert!(matches!(receipt.outcome, Outcome::V1(Applied::Session(_))));
+    store.shutdown().await.unwrap();
 }
 
 async fn frame(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Value {
@@ -715,9 +1005,51 @@ impl Fixture {
             .unwrap()
             .unwrap()
             .value;
-        let View::Resource(Resource::Node(node)) = node else {
+        let View::Resource(Resource::Node(mut node)) = node else {
             panic!("initial node missing")
         };
+        let node_actor = NodeActor {
+            node_id: node.id,
+            incarnation: node.cluster.incarnation,
+        };
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let ca = ca_params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, ca.der());
+        let Applied::Resource(Resource::Node(published)) = proposal(
+            &s,
+            Actor::Node(node_actor),
+            Mutation::PublishControlCa {
+                node: node_actor,
+                ca: PublicControlCa::from_base64(&encoded).unwrap(),
+                enrolment_public_key: None,
+            },
+            None,
+            time(),
+        )
+        .await
+        else {
+            panic!("could not publish fixture CA")
+        };
+        let mut identity = published.cluster.identity;
+        identity.mesh_public_key = "control-fixture-mesh".into();
+        identity.endpoints = vec!["127.0.0.1:8000".into()];
+        let outcome = proposal(
+            &s,
+            Actor::Node(node_actor),
+            Mutation::RotateNodeIdentity {
+                node: node_actor,
+                identity,
+            },
+            Some(published.version),
+            time(),
+        )
+        .await;
+        if let Applied::Resource(Resource::Node(updated)) = outcome {
+            node = updated;
+        }
         let org = id(10);
         let foreign_org = id(20);
         let owner = organisation(&s, operator.actor, org, id(1)).await;
@@ -906,6 +1238,9 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
     };
     let name = || json!({"name": "Changed"});
     let body = match operation {
+        "manageControlMembership" => {
+            Some(json!({"action":"withdraw","intentPosition":{"term":1,"index":0,"leader":id(1)}}))
+        }
         "editInstallation" | "editProject" => Some(name()),
         "editNode" => Some(json!({
             "name": "Changed", "roles": {"control": true, "host": ["vm"]},
@@ -1532,6 +1867,10 @@ async fn tenant_matrix() {
                 if matches!(
                     name,
                     "getInstallationDiagnostics"
+                        | "getNodeUsage"
+                        | "getControlSet"
+                        | "manageControlMembership"
+                        | "getJoinMaterial"
                         | "listGrantCandidates"
                         | "removeNode"
                         | "rotateNodeIdentity"
@@ -1544,7 +1883,16 @@ async fn tenant_matrix() {
                 {
                     reply.code(ErrorCode::NotFound);
                 }
-                if !is_allowed(actor) && matches!(name, "getNodeDefaults" | "listJoinTokens") {
+                if !is_allowed(actor)
+                    && matches!(
+                        name,
+                        "getNodeDefaults"
+                            | "listJoinTokens"
+                            | "getJoinMaterial"
+                            | "getControlSet"
+                            | "manageControlMembership"
+                    )
+                {
                     // These routes have no addressable resource ID. Compare
                     // their denial to an actual missing node on the same API.
                     let missing = server
@@ -1562,6 +1910,7 @@ async fn tenant_matrix() {
                     && matches!(
                         name,
                         "listNodes"
+                            | "getNodeUsage"
                             | "getNode"
                             | "editNode"
                             | "removeNode"
@@ -1572,6 +1921,7 @@ async fn tenant_matrix() {
                     )
                 {
                     let missing = match name {
+                        "getNodeUsage" => format!("/nodes/{}/usage", id(9999)),
                         "rotateNodeIdentity" | "setNodeDefaults" => {
                             format!("/nodes/{}/identity", id(9999))
                         }

@@ -84,6 +84,22 @@ route!(
     [ReadNode]
 );
 route!(
+    GET_NODE_USAGE,
+    "GET",
+    "/nodes/{nodeId}/usage",
+    "getNodeUsage",
+    "QueryKind::NodeUsage",
+    [ReadNode]
+);
+route!(
+    GET_JOIN_MATERIAL,
+    "GET",
+    "/installation/join-material",
+    "getJoinMaterial",
+    "QueryKind::JoinMaterial",
+    [ReadNode]
+);
+route!(
     EDIT_NODE,
     "PATCH",
     "/nodes/{nodeId}",
@@ -364,7 +380,24 @@ route!(
     "NodeLocal::InstallationDiagnostics",
     [ReadInstallationDiagnostics]
 );
+route!(
+    GET_CONTROL_SET,
+    "GET",
+    "/installation/control-set",
+    "getControlSet",
+    "NodeLocal::ControlSetConfirmations",
+    [ReadInstallationDiagnostics]
+);
+route!(
+    CONTROL_MEMBERSHIP,
+    "PUT",
+    "/installation/control-membership",
+    "manageControlMembership",
+    "NodeLocal::ControlMembership",
+    [ManageCluster]
+);
 pub const HTTP_ROUTES: &[HttpRoute] = &[
+    CONTROL_MEMBERSHIP,
     EXPLAIN_PLACEMENT,
     DELETE_NODE,
     ROTATE_NODE_IDENTITY,
@@ -375,10 +408,13 @@ pub const HTTP_ROUTES: &[HttpRoute] = &[
     REVOKE_JOIN_TOKEN,
     LIST_GRANT_CANDIDATES,
     GET_INSTALLATION_DIAGNOSTICS,
+    GET_CONTROL_SET,
     GET_INSTALLATION,
     EDIT_INSTALLATION,
     LIST_NODES,
     GET_NODE,
+    GET_NODE_USAGE,
+    GET_JOIN_MATERIAL,
     EDIT_NODE,
     LIST_ORGANISATIONS,
     GET_ORGANISATION,

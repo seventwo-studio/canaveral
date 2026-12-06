@@ -4,6 +4,8 @@ use base64::{
     Engine,
 };
 use canaveral_domain::*;
+use canaveral_store::replication::PeerIdentity;
+use canaverald::control_proof::{Checkpoint, Position, Proof};
 use rcgen::{CertificateParams, DnType, KeyPair, PublicKeyData, SigningKey};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -20,6 +22,7 @@ use uuid::Uuid;
 
 mod control;
 mod member;
+pub(crate) use control::replica::BootstrapReplica;
 pub(crate) use control::{listen, Listener};
 #[cfg(test)]
 use member::recover_fixture;
@@ -34,6 +37,8 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 const MIN_HEARTBEAT: Duration = Duration::from_secs(5);
 const CLOCK_SKEW_SECONDS: u64 = 60;
+// This package has no epoch-changing recovery operation.
+const EPOCH: u64 = 1;
 pub(crate) const CERTIFICATE_SECONDS: u64 = 12 * 3600;
 pub(crate) const RENEW_BEFORE_SECONDS: u64 = 2 * 3600;
 
@@ -84,7 +89,39 @@ impl Offer {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
+#[test]
+fn join_string_matches_shared_wire_golden() {
+    #[derive(Deserialize)]
+    struct Fixture {
+        offer: Offer,
+        encoded: String,
+        #[serde(default, rename = "invalidEndpoints")]
+        invalid_endpoints: Vec<String>,
+    }
+
+    let fixture: Fixture =
+        serde_json::from_str(include_str!("../../../api/fixtures/join-string-v1.json")).unwrap();
+    assert_eq!(fixture.offer.encode().unwrap(), fixture.encoded);
+    assert_eq!(
+        Offer::decode(&fixture.encoded).unwrap().encode().unwrap(),
+        fixture.encoded
+    );
+    for endpoint in fixture.invalid_endpoints {
+        let mut offer = serde_json::to_value(&fixture.offer).unwrap();
+        offer["endpoints"] = serde_json::json!([endpoint]);
+        let encoded = format!(
+            "cnv1.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&offer).unwrap())
+        );
+        assert!(
+            Offer::decode(&encoded).is_err(),
+            "accepted invalid endpoint {endpoint:?}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubjectId {
     installation_id: Uuid,
@@ -106,6 +143,15 @@ impl SubjectId {
             self.installation_id, self.node_id, self.incarnation
         )
     }
+
+    fn replication_identity(self) -> PeerIdentity {
+        PeerIdentity {
+            installation_id: self.installation_id,
+            node_id: self.node_id,
+            incarnation: self.incarnation,
+            epoch: EPOCH,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -126,11 +172,16 @@ enum Request {
     Report {
         inventory: NodeInventory,
         renew: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed: Option<Position>,
     },
     Reanchor {
         subject: SubjectId,
         csr: String,
         proof: String,
+    },
+    Checkpoint {
+        anchor: Position,
     },
 }
 
@@ -138,7 +189,7 @@ impl Request {
     fn proof(&mut self) -> Result<&mut String, Failure> {
         match self {
             Self::Enrol { proof, .. } | Self::Reanchor { proof, .. } => Ok(proof),
-            Self::Report { .. } => Err(crypto_error()),
+            Self::Report { .. } | Self::Checkpoint { .. } => Err(crypto_error()),
         }
     }
 
@@ -175,6 +226,9 @@ enum Reply {
         certificate: Option<Issued>,
         trust: Trust,
     },
+    Checkpoint {
+        proof: Option<Proof>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,6 +237,8 @@ struct Trust {
     revision: u64,
     authorities: Vec<PublicControlCa>,
     endpoints: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
 }
 
 fn now() -> u64 {
@@ -260,7 +316,7 @@ fn decode_claim(cert: &CertificateDer<'_>) -> Result<(SubjectId, String, u64), F
         .subject_alternative_name()
         .map_err(|_| crypto_error())?
         .ok_or_else(crypto_error)?;
-    let [GeneralName::URI(uri)] = field.value.general_names.as_slice() else {
+    let [GeneralName::URI(uri), other @ ..] = field.value.general_names.as_slice() else {
         return Err(crypto_error());
     };
     let mut fields = uri
@@ -275,6 +331,15 @@ fn decode_claim(cert: &CertificateDer<'_>) -> Result<(SubjectId, String, u64), F
     };
     if !tail.is_empty() || fields.next().is_some() || cert.is_ca() || subject.incarnation == 0 {
         return Err(crypto_error());
+    }
+    let replication = subject.replication_identity();
+    match other {
+        // Previously issued leaves can authenticate enrolment and renew.
+        [] => {}
+        [GeneralName::URI(uri), GeneralName::DNSName(name)]
+            if *uri == replication.certificate_uri()
+                && *name == replication.certificate_dns_name() => {}
+        _ => return Err(crypto_error()),
     }
     Ok((
         subject,

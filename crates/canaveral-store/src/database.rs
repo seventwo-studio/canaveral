@@ -14,8 +14,8 @@ use std::{
 use uuid::Uuid;
 
 const APPLICATION_ID: u32 = 0x434e5653; // CNVS
-pub(crate) const SCHEMA_VERSION: u32 = 10;
-pub(crate) const RAFT_FORMAT: u32 = 7;
+pub(crate) const SCHEMA_VERSION: u32 = 17;
+pub(crate) const RAFT_FORMAT: u32 = 14;
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenMode {
@@ -44,6 +44,10 @@ struct Connections {
     )>,
     vote_context:
         Mutex<std::collections::VecDeque<(crate::raft::Vote, Option<crate::raft::LogId>)>>,
+    trust_transport: std::sync::OnceLock<std::sync::Weak<dyn crate::replication::Transport>>,
+    membership_domain_effect:
+        std::sync::OnceLock<Arc<dyn crate::replication::MembershipDomainEffect>>,
+    trust: tokio::sync::watch::Sender<crate::replication::AppliedTrust>,
     gate_fault: std::sync::atomic::AtomicBool,
     append_flushed: tokio::sync::watch::Sender<Option<crate::raft::LogId>>,
     #[cfg(test)]
@@ -133,6 +137,25 @@ impl Database {
         }
         // SQLite can use flock internally on macOS, so lock a separate file.
         let lock_path = sidecar(&path, "-lock");
+        // Inspect the checkpointed identity before creating a lock sidecar.
+        // Recovery SQLite opens must hold the ownership lock. The immutable
+        // read can reject a checkpointed old format without opening its WAL.
+        let preflight = !lock_path.try_exists().map_err(|_| unavailable())?
+            && path.try_exists().map_err(|_| unavailable())?
+            && !matches!(mode, OpenMode::EmptyMember(_));
+        if preflight {
+            inspect_checkpointed_format(&path)?;
+            if !lock_path.try_exists().map_err(|_| unavailable())? {
+                for suffix in ["-wal", "-journal", "-shm"] {
+                    if sidecar(&path, suffix)
+                        .try_exists()
+                        .map_err(|_| unavailable())?
+                    {
+                        return Err(OpenError::OrphanedRecoveryFiles);
+                    }
+                }
+            }
+        }
         let lock = file_options.open(&lock_path).map_err(|_| unavailable())?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -196,6 +219,9 @@ impl Database {
             } else {
                 OpenError::EmptyDatabase
             });
+        }
+        if fresh.is_none() {
+            inspect_checkpointed_format(&path)?;
         }
         let mut connection =
             Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -278,6 +304,9 @@ impl Database {
                 snapshot_build: snapshot::BuildQueue::default(),
                 gate: Default::default(),
                 vote_context: Default::default(),
+                trust_transport: Default::default(),
+                membership_domain_effect: Default::default(),
+                trust: tokio::sync::watch::Sender::new(crate::replication::AppliedTrust::default()),
                 gate_fault: Default::default(),
                 append_flushed: tokio::sync::watch::Sender::new(None),
                 #[cfg(test)]
@@ -384,6 +413,60 @@ impl Database {
         })
         .await
         .map_err(|_| StoreError::Unavailable)?
+    }
+
+    pub(crate) fn set_membership_domain_effect(
+        &self,
+        effect: Arc<dyn crate::replication::MembershipDomainEffect>,
+    ) {
+        let _ = self.connections.membership_domain_effect.set(effect);
+    }
+
+    pub(crate) fn membership_domain_effect(
+        &self,
+    ) -> Option<&dyn crate::replication::MembershipDomainEffect> {
+        self.connections
+            .membership_domain_effect
+            .get()
+            .map(AsRef::as_ref)
+    }
+
+    pub(crate) async fn set_trust_transport(
+        &self,
+        transport: Arc<dyn crate::replication::Transport>,
+    ) -> StorageResult<()> {
+        self.connections
+            .trust_transport
+            .set(Arc::downgrade(&transport))
+            .map_err(|_| StoreError::Corrupt)?;
+        let database = self.clone();
+        self.run(move |handle| database.reconcile_trust(&handle.connection))
+            .await
+    }
+
+    pub(crate) fn applied_trust(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::replication::AppliedTrust> {
+        self.connections.trust.subscribe()
+    }
+
+    pub(crate) fn reconcile_trust(&self, connection: &Connection) -> StorageResult<()> {
+        let Some(transport) = self
+            .connections
+            .trust_transport
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return Ok(());
+        };
+        let next = crate::replication::applied_trust(connection, self.marker())?;
+        if *self.connections.trust.borrow() != next {
+            transport
+                .apply_trust(&next)
+                .map_err(|_| StoreError::Unavailable)?;
+            self.connections.trust.send_replace(next);
+        }
+        Ok(())
     }
 
     pub(crate) fn set_gate(
@@ -605,6 +688,48 @@ pub(crate) fn quick_check(db: &Connection) -> Result<(), OpenError> {
     }
 }
 
+// New stores stamp all versions together. No older application format
+// can migrate to this binary's format through a pending WAL transaction.
+fn inspect_checkpointed_format(path: &Path) -> Result<(), OpenError> {
+    use std::fmt::Write as _;
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        write!(uri, "%{byte:02X}").expect("writing to a string");
+    }
+    uri.push_str("?immutable=1");
+    let inspection = Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(open_sql)?;
+    if pragma(&inspection, "application_id")? == APPLICATION_ID {
+        inspect_format(&inspection, pragma(&inspection, "user_version")?)?;
+    }
+    Ok(())
+}
+
+fn inspect_format(db: &Connection, version: u32) -> Result<(), OpenError> {
+    require_supported_schema(version, SCHEMA_VERSION)?;
+    let raft_format: u32 = match version {
+        0 => return Err(OpenError::InvalidSchema),
+        1 => 0,
+        _ => db
+            .query_row(
+                "SELECT raft_format FROM identity WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(open_sql)?,
+    };
+    if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
+        return Err(OpenError::UnsupportedRaftFormat {
+            found: raft_format,
+            supported: RAFT_FORMAT,
+        });
+    }
+    Ok(())
+}
+
 fn inspect_existing(
     db: &Connection,
     expected: OpenIdentity,
@@ -624,25 +749,8 @@ fn inspect_existing(
         }
         return Err(OpenError::ForeignDatabase);
     }
-    require_supported_schema(version, SCHEMA_VERSION)?;
+    inspect_format(db, version)?;
     quick_check(db)?;
-    let raft_format: u32 = match version {
-        0 => return Err(OpenError::InvalidSchema),
-        1 => 0,
-        _ => db
-            .query_row(
-                "SELECT raft_format FROM identity WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(open_sql)?,
-    };
-    if version < SCHEMA_VERSION || raft_format != RAFT_FORMAT {
-        return Err(OpenError::UnsupportedRaftFormat {
-            found: raft_format,
-            supported: RAFT_FORMAT,
-        });
-    }
     let identity = read_identity(db, version)?;
     let (options, epoch) = match expected {
         OpenIdentity::InitialEpoch(options) => (options, 1),
@@ -783,7 +891,7 @@ fn migrate(
                 tx.execute("UPDATE identity SET raft_format = 1", [])
                     .map_err(open_sql)?;
             }
-            5..=9 => {}
+            5..=16 => {}
             SCHEMA_VERSION => {
                 tx.execute("UPDATE identity SET raft_format = ?1", [RAFT_FORMAT])
                     .map_err(open_sql)?;

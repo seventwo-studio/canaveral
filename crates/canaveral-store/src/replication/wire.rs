@@ -16,7 +16,7 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
-const MAGIC: &[u8; 4] = b"CNV1";
+const MAGIC: &[u8; 4] = b"CNV7";
 const HEADER_BYTES: usize = 4 + 1 + 8 + 48 * 2;
 const REQUEST: u8 = 0;
 const RESPONSE: u8 = 1;
@@ -33,6 +33,7 @@ pub(super) enum Request {
     Append(AppendEntriesRequest<Types>, bool),
     Barrier,
     Progress,
+    ActiveLeafPin,
     Propose(Command),
     SnapshotBegin {
         vote: Vote,
@@ -61,9 +62,10 @@ impl Request {
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Response {
     Vote(VoteResponse<Types>),
-    Append(StreamAppendResult<Types>),
+    Append(StreamAppendResult<Types>, Option<LogId>),
     Boundary(LogId),
     Progress(Option<LogId>),
+    ActiveLeafPin(Option<Vec<u8>>),
     Outcome(Outcome),
     Snapshot(SnapshotResponse<Types>),
     Unit,

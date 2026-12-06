@@ -32,6 +32,8 @@ pub(crate) struct MemberState {
     authorities: Vec<PublicControlCa>,
     #[serde(default)]
     bundle_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<Checkpoint>,
     private_key: String,
     phase: Phase,
 }
@@ -58,6 +60,33 @@ impl MemberState {
 
     fn write(&self, directory: &Path, replace: bool) -> Result<(), Failure> {
         save(&directory.join(FILE), self, replace)
+    }
+
+    pub(super) fn local_identity(&self) -> Result<(SubjectId, KeyPair), Failure> {
+        let Phase::Active { certificate } = &self.phase else {
+            return Err(local("node enrolment must finish before control admission"));
+        };
+        let key = key_from_base64(&self.private_key)?;
+        let subject = check_issued(self, &key, certificate, None)?.0;
+        Ok((subject, key))
+    }
+
+    pub(super) async fn control_admission(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Checkpoint, Failure> {
+        let (subject, key) = self.local_identity()?;
+        if !self.checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint
+                .peers
+                .get(&subject.node_id)
+                .is_some_and(|peer| peer.identity == subject.replication_identity())
+        }) {
+            contact(self, directory, &key, RENEW_BEFORE_SECONDS).await?;
+        }
+        self.checkpoint
+            .clone()
+            .ok_or_else(|| local("no verified control admission"))
     }
 }
 
@@ -100,6 +129,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
         "identity.json",
         "operator-setup.token",
         "control-ca.json",
+        super::control::replica::BOOTSTRAP_FILE,
         "store",
         "state.sqlite3",
     ] {
@@ -134,6 +164,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
                 endpoints: offer.endpoints.clone(),
                 authorities: offer.authorities.clone(),
                 bundle_revision: 0,
+                checkpoint: None,
                 private_key: STANDARD.encode(key()?.serialize_der()),
                 phase: Phase::Pending {
                     operation_id: Uuid::new_v4(),
@@ -217,6 +248,19 @@ fn check_issued(
 
 impl MemberState {
     fn update_trust(&mut self, trust: Trust, issued: Option<&Issued>) -> Result<bool, Failure> {
+        if self.checkpoint.is_some() {
+            return Err(local(
+                "control trust update requires a verified checkpoint chain",
+            ));
+        }
+        if let Some(checkpoint) = trust.checkpoint {
+            if !checkpoint.validates_pins(self.installation_id, &self.authorities) {
+                return Err(local(
+                    "control checkpoint does not match the pinned authorities",
+                ));
+            }
+            return self.adopt_checkpoint(checkpoint, issued);
+        }
         if trust.revision < self.bundle_revision
             || (trust.revision == self.bundle_revision
                 && (trust.authorities != self.authorities
@@ -235,21 +279,7 @@ impl MemberState {
                 "control node returned a trust bundle without a pinned authority",
             ));
         }
-        if let Some(issued) = issued {
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots(&trust.authorities)?),
-                provider(),
-            )
-            .build()
-            .map_err(|_| crypto_error())?;
-            verifier
-                .verify_client_cert(
-                    &leaf_der(&issued.certificate)?,
-                    &[],
-                    rustls::pki_types::UnixTime::now(),
-                )
-                .map_err(|error| certificate_diagnostic(&error).unwrap_or_else(crypto_error))?;
-        }
+        check_issuer(&trust.authorities, issued)?;
         let changed = self.bundle_revision != trust.revision
             || (!trust.endpoints.is_empty() && trust.endpoints != self.endpoints);
         self.authorities = trust.authorities;
@@ -259,8 +289,123 @@ impl MemberState {
         }
         Ok(changed)
     }
+
+    fn adopt_checkpoint(
+        &mut self,
+        checkpoint: Checkpoint,
+        issued: Option<&Issued>,
+    ) -> Result<bool, Failure> {
+        let (endpoints, authorities) = checkpoint.enrolment_material();
+        if endpoints.is_empty() {
+            return Err(Failure::Api(ErrorCode::EnrolmentUnavailable));
+        }
+        check_issuer(&authorities, issued)?;
+        let changed = self.checkpoint.as_ref() != Some(&checkpoint);
+        self.authorities = authorities;
+        self.endpoints = endpoints;
+        self.checkpoint = Some(checkpoint);
+        Ok(changed)
+    }
 }
 
+fn check_issuer(authorities: &[PublicControlCa], issued: Option<&Issued>) -> Result<(), Failure> {
+    if let Some(issued) = issued {
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots(authorities)?),
+            provider(),
+        )
+        .build()
+        .map_err(|_| crypto_error())?;
+        verifier
+            .verify_client_cert(
+                &leaf_der(&issued.certificate)?,
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+            .map_err(|error| certificate_diagnostic(&error).unwrap_or_else(crypto_error))?;
+    }
+    Ok(())
+}
+
+async fn verify_update(
+    anchor: &Checkpoint,
+    latest: &Checkpoint,
+    key: &KeyPair,
+    certificate: &Issued,
+) -> Result<Checkpoint, Failure> {
+    let fork = || local("conflicting control checkpoint chain");
+    let unavailable = || local("control checkpoint quorum evidence is unavailable");
+    let mut verified = anchor.clone();
+    let key = Arc::new(key.serialize_der());
+    let certificate = Arc::new(certificate.clone());
+    for _ in 0..=canaverald::control_proof::RETAINED_STEPS {
+        if verified == *latest {
+            return Ok(verified);
+        }
+        if verified.position.index >= latest.position.index
+            || verified.installation_id != latest.installation_id
+            || verified.epoch != latest.epoch
+        {
+            return Err(fork());
+        }
+        let (_, authorities) = verified.enrolment_material();
+        let mut queries = tokio::task::JoinSet::new();
+        let authorities = Arc::new(authorities);
+        let mut endpoints = verified.voter_endpoints();
+        endpoints.extend(latest.voter_endpoints());
+        endpoints.sort_unstable();
+        endpoints.dedup();
+        for endpoints in endpoints {
+            let key = Arc::clone(&key);
+            let certificate = Arc::clone(&certificate);
+            let authorities = Arc::clone(&authorities);
+            let anchor = verified.position;
+            queries.spawn(async move {
+                let key = KeyPair::try_from(key.as_slice()).map_err(|_| crypto_error())?;
+                let mut stream =
+                    connect(&endpoints, &authorities, Some((&key, &certificate))).await?;
+                write_frame(&mut stream, &Request::Checkpoint { anchor }, REQUEST_LIMIT).await?;
+                match read_frame(&mut stream, REPLY_LIMIT).await? {
+                    Reply::Checkpoint { proof } => Ok(proof),
+                    _ => Err(crypto_error()),
+                }
+            });
+        }
+        let mut candidates: Vec<Proof> = Vec::new();
+        while let Some(reply) = queries.join_next().await {
+            if let Ok(Ok(Some(proof))) = reply {
+                if proof.signatures.is_empty()
+                    || proof.signatures.len() > 32
+                    || !proof
+                        .signatures
+                        .keys()
+                        .all(|id| proof.has_valid_signature(&verified, *id))
+                {
+                    continue;
+                }
+                if let Some(candidate) = candidates
+                    .iter_mut()
+                    .find(|candidate| candidate.checkpoint == proof.checkpoint)
+                {
+                    for (id, signature) in proof.signatures {
+                        candidate.signatures.entry(id).or_insert(signature);
+                    }
+                } else {
+                    candidates.push(proof);
+                }
+            }
+        }
+        let mut passed = candidates
+            .into_iter()
+            .filter(|proof| proof.verify(&verified).is_ok());
+        let next = passed.next().ok_or_else(unavailable)?;
+        if passed.next().is_some() || next.checkpoint.position.index <= verified.position.index {
+            return Err(fork());
+        }
+        verified = next.checkpoint;
+    }
+    Err(unavailable())
+}
 async fn reanchor(
     state: &MemberState,
     key: &KeyPair,
@@ -311,6 +456,7 @@ async fn contact(
                 &Request::Report {
                     inventory,
                     renew: expiry.saturating_sub(now) <= renew_before,
+                    confirmed: state.checkpoint.as_ref().map(|anchor| anchor.position),
                 },
             )
             .await
@@ -328,7 +474,25 @@ async fn contact(
         check_issued(state, key, certificate, Some(subject.incarnation))?;
     }
     let mut updated = state.clone();
-    let changed = updated.update_trust(trust, renewed.as_ref())?;
+    let changed = if let Some(anchor) = &state.checkpoint {
+        let latest = trust
+            .checkpoint
+            .ok_or_else(|| local("control checkpoint is missing"))?;
+        let verified = tokio::time::timeout(
+            DEADLINE,
+            verify_update(
+                anchor,
+                &latest,
+                key,
+                renewed.as_ref().unwrap_or(certificate),
+            ),
+        )
+        .await
+        .map_err(|_| Failure::Network)??;
+        updated.adopt_checkpoint(verified, renewed.as_ref())?
+    } else {
+        updated.update_trust(trust, renewed.as_ref())?
+    };
     let rotated = renewed.is_some();
     if let Some(certificate) = renewed {
         updated.phase = Phase::Active { certificate };
@@ -470,6 +634,7 @@ pub(super) async fn exchange(
                 }
                 Ok((certificate, trust))
             }
+            Reply::Checkpoint { .. } => Err(crypto_error()),
         }
     })
     .await
@@ -491,6 +656,7 @@ pub(super) async fn recover_fixture(
         endpoints: vec![endpoint],
         authorities,
         bundle_revision: 0,
+        checkpoint: None,
         private_key: STANDARD.encode(key.serialize_der()),
         phase: Phase::Active { certificate },
     };
@@ -535,6 +701,7 @@ mod tests {
             endpoints: vec![old_endpoint],
             authorities: vec![first.clone()],
             bundle_revision: 10,
+            checkpoint: None,
             private_key: String::new(),
             phase: Phase::Pending {
                 operation_id: Uuid::nil(),
@@ -548,6 +715,7 @@ mod tests {
             revision,
             authorities,
             endpoints: vec![new_endpoint],
+            checkpoint: None,
         };
         assert!(state
             .update_trust(update(9, vec![first.clone()]), None)
@@ -578,17 +746,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn former_control_can_forge_a_higher_revision_until_quorum_proofs_exist() {
+    async fn managed_member_does_not_replace_pins_from_a_former_control() {
         let former = authority();
         let survivor = authority();
+        let former_id = Uuid::from_u128(10);
+        let survivor_id = Uuid::from_u128(11);
         let legitimate_endpoint = "127.0.0.1:10100".parse().unwrap();
         let fork_endpoint = "127.0.0.1:10200".parse().unwrap();
+        let checkpoint = Checkpoint {
+            installation_id: Uuid::nil(),
+            epoch: 1,
+            position: Position {
+                term: 1,
+                index: 10,
+                leader: former_id,
+            },
+            predecessor: None,
+            voter_sets: vec![[former_id, survivor_id].into_iter().collect()],
+            authorities: [(former_id, former.clone()), (survivor_id, survivor.clone())]
+                .into_iter()
+                .collect(),
+            endpoints: [(former_id, vec![legitimate_endpoint])]
+                .into_iter()
+                .collect(),
+            peers: Default::default(),
+            leaf_pins: Default::default(),
+            final_disposition: None,
+            alternate_leaf_pins: Default::default(),
+        };
         let mut state = MemberState {
             installation_id: Uuid::nil(),
             node_id: Uuid::nil(),
             endpoints: vec![legitimate_endpoint],
-            authorities: vec![former.clone(), survivor],
+            authorities: vec![former.clone(), survivor.clone()],
             bundle_revision: 10,
+            checkpoint: Some(checkpoint.clone()),
             private_key: String::new(),
             phase: Phase::Pending {
                 operation_id: Uuid::nil(),
@@ -600,16 +792,17 @@ mod tests {
         };
         // The member has not seen the removal, so a response from the former
         // control still arrives over a channel authenticated by its old pin.
-        // Replication must reverse this expectation, retain the previous
-        // trust view, and fence the peer when the purported update forks.
+        // TLS proves the caller still has a pinned CA key. It does not show
+        // that the peer represents the current quorum.
         let forged = Trust {
             revision: 50,
             authorities: vec![former.clone()],
             endpoints: vec![fork_endpoint],
+            checkpoint: None,
         };
-        assert!(state.update_trust(forged, None).unwrap());
-        assert_eq!(state.bundle_revision, 50);
-        assert_eq!(state.authorities, vec![former]);
-        assert_eq!(state.endpoints, vec![fork_endpoint]);
+        assert!(state.update_trust(forged, None).is_err());
+        assert_eq!(state.checkpoint, Some(checkpoint));
+        assert_eq!(state.authorities, vec![former, survivor]);
+        assert_eq!(state.endpoints, vec![legitimate_endpoint]);
     }
 }

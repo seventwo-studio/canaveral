@@ -7,7 +7,8 @@ use crate::{
 use canaveral_domain::ErrorCode;
 use canaveral_store::{OpenError, OpenOptions, SnapshotLimits, SqliteStore, StoreMarker};
 use canaverald::{
-    initialise_durable, serve_with_diagnostics, BoundListener, Diagnostics, Limits, ListenConfig,
+    initialise_durable, serve_with_diagnostics, Bootstrap, BoundListener, Diagnostics, Limits,
+    ListenConfig,
 };
 use clap::Args;
 use serde::Deserialize;
@@ -26,8 +27,16 @@ const CORE: &str = "canaveral-core";
 pub struct Settings {
     #[arg(long, env = "CANAVERAL_CORE_BIND")]
     pub bind: Option<SocketAddr>,
+    /// Address other control nodes and operators use for the HTTP API.
+    #[arg(long, env = "CANAVERAL_CORE_API_ADVERTISE")]
+    pub api_advertise: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_BIND")]
     pub enrolment_bind: Option<SocketAddr>,
+    /// Public address nodes use to reach the enrolment listener.
+    #[arg(long, env = "CANAVERAL_CORE_ENROLMENT_ADVERTISE")]
+    pub enrolment_advertise: Option<SocketAddr>,
+    #[arg(long, env = "CANAVERAL_CORE_REPLICATION_BIND")]
+    pub replication_bind: Option<SocketAddr>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_CERTIFICATE_SECONDS")]
     pub node_certificate_seconds: Option<u64>,
     #[arg(long, env = "CANAVERAL_CORE_NODE_RENEW_BEFORE_SECONDS")]
@@ -186,9 +195,20 @@ impl Serve {
         let flags = self.overrides;
         let snapshot_limits = flags.snapshot_limits(&file);
         let control = flags.control.or(file.control).unwrap_or(true);
+        if control {
+            canaverald::control_proof::check_signing_encoding()
+                .map_err(|_| local("control checkpoint encoding does not match the store"))?;
+        }
+        let api_advertise = flags.api_advertise.or(file.api_advertise);
+        if api_advertise
+            .is_some_and(|address| !control || address.port() == 0 || address.ip().is_unspecified())
+        {
+            return Err(local("advertised API address requires a control listener and a concrete address and port"));
+        }
         let host = flags.host.or(file.host).unwrap_or(true);
         let state = flags.state_dir.or(file.state_dir).unwrap_or(paths.state);
         let _state_lock = node_enrolment::lock_state(&state)?;
+        let replication_bind = flags.replication_bind.or(file.replication_bind);
         let renewal = flags
             .node_renew_before_seconds
             .or(file.node_renew_before_seconds)
@@ -196,11 +216,19 @@ impl Serve {
         if !(15..=86_400).contains(&renewal) {
             return Err(local("invalid node certificate renewal interval"));
         }
-        if let Some(member) = node_enrolment::MemberState::read(&state)? {
-            return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
-        }
-        if !control && !host {
-            return Err(local("enable at least one role"));
+        let member = node_enrolment::MemberState::read(&state)?;
+        let learner = if let Some(member) = member {
+            if replication_bind.is_none()
+                && !node_enrolment::BootstrapReplica::has_provision(&state)?
+            {
+                return node_enrolment::run_member(member, &state, renewal, signals.wait()).await;
+            }
+            Some(member)
+        } else {
+            None
+        };
+        if !control {
+            return Err(local("a host-only daemon must enrol before starting"));
         }
         let defaults = Limits::default();
         let listen = ListenConfig {
@@ -251,8 +279,16 @@ impl Serve {
         };
         let change_signal = listener.as_ref().map(BoundListener::change_signal);
         let enrolment_address = flags.enrolment_bind.or(file.enrolment_bind);
+        let enrolment_advertise = flags.enrolment_advertise.or(file.enrolment_advertise);
         if enrolment_address.is_some() && !control {
             return Err(local("the enrolment listener requires the control role"));
+        }
+        if enrolment_advertise.is_some_and(|address| {
+            enrolment_address.is_none() || address.ip().is_unspecified() || address.port() == 0
+        }) {
+            return Err(local(
+                "advertised enrolment requires a listener and a concrete address and port",
+            ));
         }
         let certificate_seconds = flags
             .node_certificate_seconds
@@ -269,11 +305,63 @@ impl Serve {
         private_file::private_dir(&runtime)
             .map_err(|_| local("could not create runtime directory"))?;
         let monitor = Monitor::start(&state, &runtime)?;
-        let store = open_store(&state, snapshot_limits).await?;
+        let database = local_status::store_path(&state)?;
+        let mut replica = if let Some(member) = learner {
+            Some(
+                node_enrolment::BootstrapReplica::prepare_learner(
+                    &state,
+                    &database,
+                    replication_bind,
+                    member,
+                )
+                .await?,
+            )
+        } else {
+            node_enrolment::BootstrapReplica::prepare(&state, &database, replication_bind)?
+        };
+        let enrolment_bind = match &replica {
+            Some(replica) => replica.enrolment_bind(enrolment_address, enrolment_advertise)?,
+            None => enrolment_address,
+        };
+        let mut enrolment = node_enrolment::Listener::new(enrolment_bind);
+        enrolment.bind().await;
+        let (store, replication) = match &mut replica {
+            Some(replica) => {
+                let enrolment_endpoints = replica.record_enrolment(
+                    &state,
+                    enrolment.bound_address(),
+                    enrolment_advertise,
+                )?;
+                let (store, transport) = replica
+                    .open(
+                        &state,
+                        &database,
+                        snapshot_limits,
+                        certificate_seconds,
+                        enrolment_endpoints,
+                        api_advertise.or_else(|| {
+                            listener
+                                .as_ref()
+                                .and_then(|listener| listener.local_addr().ok())
+                                .filter(|address| !address.ip().is_unspecified())
+                        }),
+                    )
+                    .await?;
+                (store, Some(transport))
+            }
+            None => (open_store(&state, snapshot_limits).await?, None),
+        };
+        if replication.is_some() {
+            enrolment.set_replicated();
+        }
         let store = Arc::new(store);
         let result = async {
             let path = state.join("operator-setup.token");
-            let bootstrap = initialise_durable(
+            let reopened = replica.as_ref().and_then(node_enrolment::BootstrapReplica::reopened_identity);
+            let bootstrap = if let Some(node) = reopened {
+                Bootstrap { node, setup_credential: None }
+            } else {
+            initialise_durable(
                 &store,
                 &state,
                 flags
@@ -295,9 +383,11 @@ impl Serve {
                 },
             )
             .await
-            .map_err(Failure::Api)?;
-            let mut enrolment = node_enrolment::Listener::new(enrolment_address);
-            enrolment.bind().await;
+            .map_err(Failure::Api)?
+            };
+            if let Some(replica) = &mut replica {
+                replica.publish(&state, &store, change_signal.as_ref()).await?;
+            }
             let (stop_enrolment, stop_receiver) = tokio::sync::watch::channel(());
             let transport = node_enrolment::listen(enrolment, Arc::clone(&store), &state, control,
                 certificate_seconds, change_signal.clone(), stop_receiver);
@@ -323,7 +413,18 @@ impl Serve {
                         .local_addr()
                         .map_err(|_| local("could not read listener address"))?;
                     tracing::info!(%address, "control role listening");
-                    let diagnostics = Diagnostics::sqlite(&store, host, started);
+                    let mut diagnostics = Diagnostics::sqlite(&store, host, started);
+                    if replication.is_some() {
+                        let directory = state.clone();
+                        diagnostics = diagnostics.with_replication(Arc::new(move |store, id, request| {
+                            let directory = directory.clone();
+                            Box::pin(async move {
+                                canaverald::control_membership::execute(store, id, request, async |position| {
+                                    node_enrolment::BootstrapReplica::collect_checkpoint(store, &directory, position).await
+                                }).await
+                            })
+                        }));
+                    }
                     serve_with_diagnostics(
                         listener,
                         Arc::clone(&store),
@@ -338,10 +439,17 @@ impl Serve {
                 Ok(())
             };
             let run = async {
+                let replica_transport = async {
+                    if let (Some(transport), Some(replica)) = (&replication, &replica) {
+                        transport.refresh(&store, replica, change_signal.as_ref()).await;
+                    }
+                    std::future::pending::<()>().await;
+                };
                 let result = tokio::select! {
                     _ = monitor.run(&store, Some(path.as_path())) => Err(local("local status monitor stopped")),
                     result = control_plane => result,
                     _ = inventory => Err(local("host role stopped")),
+                    _ = replica_transport => Err(local("replication trust refresh stopped")),
                 };
                 let _ = stop_enrolment.send(());
                 result
@@ -416,6 +524,11 @@ async fn open_store_with_identity(state: &Path) -> Result<SqliteStore, Failure> 
         Ok(contents) => {
             let identity: StoreMarker = serde_json::from_str(&contents)
                 .map_err(|_| local("invalid store identity marker"))?;
+            if identity.epoch != 1 {
+                return Err(local(
+                    "the daemon cannot recover into a different control epoch",
+                ));
+            }
             return match SqliteStore::open(&path, identity).await {
                 Err(OpenError::BootstrapPending) if identity.epoch == 1 => {
                     SqliteStore::create(

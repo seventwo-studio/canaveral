@@ -62,7 +62,7 @@ function rustMembers(path, declaration, memberPattern) {
 
 export function configLimits() {
   return [
-    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+):/gm),
+    ...rustMembers(`${daemon}/config.rs`, 'pub struct Settings', /^    pub ((?:max_|watch_|snapshot_|node_certificate_|node_renew_)\w+|enrolment_advertise|api_advertise):/gm),
     ...rustMembers(`${store}/lib.rs`, 'pub struct CompactionOptions', /^    pub (\w+):/gm)
       .map(name => `compaction.${name}`),
   ];
@@ -78,8 +78,15 @@ export function replicationCapabilities() {
           .map(method => `${name}.${method}`)),
       ...rustMembers(`${replication}/mod.rs`, 'pub trait ConsensusGate', methods)
         .map(method => `ConsensusGate.${method}`),
+      ...['MembershipPolicy', 'MembershipDomainEffect'].flatMap(name =>
+        rustMembers(`${replication}/control.rs`, `pub trait ${name}`, methods)
+          .map(method => `${name}.${method}`)),
     ],
-    'membership-op': rustMembers(`${replication}/membership.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'leader-command-op': rustMembers(`${replication}/leader_command.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'renewal-op': rustMembers(`${replication}/renewal.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm),
+    'renewal-error': rustMembers(`${replication}/renewal.rs`, 'pub enum RenewalError', variants),
+    'membership-op': ['membership', 'archive'].flatMap(file =>
+      rustMembers(`${replication}/${file}.rs`, 'impl SqliteStore', /^    pub async fn (\w+)\b/gm)),
     'membership-error': rustMembers(`${replication}/membership.rs`, 'pub enum MembershipError', variants),
     'gate-change': rustMembers(`${replication}/persistence.rs`, 'pub enum DurableChange', variants),
     'replication-limit': [...read(`${replication}/mod.rs`).matchAll(/^(?:pub )?const (MAX_\w+):/gm)]

@@ -714,6 +714,182 @@ coverage:
           - canaveral_store::replication::tests::resume_joint_configuration_after_leader_restart
           - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
   - capabilities:
+      - membership-op:archive_trust_checkpoint
+      - membership-error:CheckpointRequired
+      - feature:archived-control-proof-after-replacement
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::archived_checkpoint_survives_replacement_of_the_only_old_voter
+  - capabilities:
+      - membership-error:LeafKeyInactive
+      - trait:Transport.active_leaf_pin
+      - feature:committed-leaf-key-overlap
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leaf_rotation_waits_for_offline_learner_to_apply_overlap
+  - capabilities:
+      - feature:promotion-around-failed-departing-voter
+      - feature:seeded-managed-membership-model
+      - feature:withdrawal-replay-and-leader-endpoint-after-failover
+      - feature:replicated-domain-effect-version-mismatch
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::departing_failed_voter_does_not_block_promotion
+          - canaveral_store::replication::tests::managed_membership_scripts_match_the_durable_model
+          - canaveral_store::replication::tests::withdrawn_receipt_and_endpoint_survive_new_leader_and_snapshot
+          - canaveral_store::replication::tests::replica_refuses_membership_with_a_different_domain_effect_version
+  - capabilities:
+      - trait:MembershipDomainEffect.eligible_learner
+      - feature:transactional-control-eligibility
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_eligibility_and_control_node_writes_share_the_membership_order
+  - capabilities:
+      - trait:ConsensusGate.allow_node_relay
+      - feature:forwarded-node-actor-provenance
+      - feature:forwarded-session-verifier-trust-boundary
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::forwarded_node_actors_require_self_or_an_explicit_committed_voter_relay
+          - canaveral_store::replication::tests::committed_voter_can_still_forward_a_replicated_session_verifier
+  - capabilities:
+      - trait:ConsensusGate.requires_single_voter
+      - feature:assigned-index-single-voter-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::single_voter_command_requires_the_exact_effective_stable_revision
+  - capabilities:
+      - feature:deposed-leader-command-receipt-refused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::successor_commits_confirmation_without_a_receipt_from_the_deposed_leader
+  - capabilities:
+      - trait:ConsensusGate.is_renewal
+      - trait:ConsensusGate.renewal_clock
+      - trait:ConsensusGate.validate_renewal_signing
+      - renewal-op:sign_renewal
+      - renewal-op:renewal_commit_evidence
+      - renewal-op:renewal_cutoff
+      - renewal-error:Unavailable
+      - renewal-error:ClockUnavailable
+      - renewal-error:ConfirmationUnavailable
+      - feature:renewal-quorum-commit-provenance
+      - feature:renewal-snapshot-clock-recovery
+      - feature:renewal-cutoff-apply-atomicity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::renewal_signing_uses_durable_same_term_prefix_and_receiver_clock
+          - canaveral_store::replication::tests::renewal_apply_failure_preserves_the_previous_cutoff
+  - capabilities:
+      - renewal-op:pin_renewal_roster
+      - renewal-error:RenewalMembershipChanged
+      - feature:renewal-durable-roster-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::renewal_roster_refusal_survives_suffix_overwrite_and_reopen
+  - capabilities:
+      - feature:leader-command-term-and-command-equality
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::leader_command_rejects_changed_bytes_and_a_later_term_on_the_same_node
+  - capabilities:
+      - feature:archived-checkpoint-majority
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::archived_checkpoint_requires_a_majority_of_three_voters
+  - capabilities:
+      - feature:informed-predecessor-voter-quorum
+      - feature:apply-checkpoint-final-step-fence
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::learner_promotion_requires_an_informed_old_majority
+          - canaveral_store::replication::tests::membership_apply_refuses_a_final_step_with_an_unarchived_joint_checkpoint
+  - capabilities:
+      - leader-command-op:leader_command_authority
+      - leader-command-op:propose_leader_command
+      - trait:ConsensusGate.requires_leader_proof
+      - trait:ConsensusGate.apply_leader_command
+      - feature:leader-proven-internal-command
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::inherited_intent_cannot_authorize_a_leader_command
+          - canaveral_store::replication::tests::leader_command_apply_rolls_back_local_cutoff
+          - canaveral_store::replication::tests::leader_command_can_confirm_after_an_intent_snapshot
+  - capabilities:
+      - feature:replication-protocol-version-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::obsolete_alpn_is_refused_as_a_version_mismatch
+  - capabilities:
+      - trait:Transport.apply_trust
+      - feature:applied-issuer-reconciliation
+      - feature:duplicate-control-keys-refused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::tls_processes::enrolled_transport_rejects_the_right_pin_signed_by_the_wrong_member_ca
+          - canaveral_store::replication::tests::tls_processes::learner_intent_refuses_reissued_ca_and_duplicate_leaf_keys
+  - capabilities:
+      - membership-op:withdraw_membership
+      - membership-op:prepare_membership
+      - membership-op:apply_membership
+      - membership-error:IntentConflict
+      - trait:MembershipDomainEffect.version
+      - trait:MembershipDomainEffect.remove_control_authority
+      - feature:control-membership-atomic-trust
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::withdrawal_releases_a_stalled_membership_intent
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+  - capabilities:
+      - membership-op:committed_trust_evidence
+      - membership-error:EvidenceUnavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::retained_evidence_keeps_evicted_anchor_and_receipts_remain_bounded
+          - canaveral_store::replication::control::checkpoint_bytes_golden
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+          - canaveral_store::replication::tests::tls_processes::control_membership_sigkill_preserves_atomic_trust
+          - canaveral_store::replication::tests::uncommitted_membership_fork_never_yields_trust_evidence
+  - capabilities:
+      - trait:MembershipPolicy.allow
+      - membership-error:PolicyRefused
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::membership_policy_screens_every_operation
+          - canaveral_store::replication::tests::control_membership_resumes_and_preserves_exact_evidence
+  - capabilities:
+      - feature:membership-assigned-index-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::membership_admission_rechecks_tail_and_survives_cancellation
+          - canaveral_store::replication::tests::local_durable_hold_refuses_before_append_and_allows_other_writes
+  - capabilities:
+      - feature:replication-peer-progress
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::rejects_lagging_promotion_and_serializes_leader_removal
+  - capabilities:
       - membership-error:Unavailable
     checks:
       - job: core/foundation
@@ -725,6 +901,22 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::elect_forward_and_restart_three
+  - capabilities:
+      - membership-error:StaleLearner
+      - feature:managed-learner-rotation
+      - feature:committed-learner-seed-pins
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::managed_rotation_requires_resolving_unpromoted_learners
+          - canaveral_store::replication::tests::tls_processes::empty_learner_uses_the_admitted_issuers_and_voter_pins
+  - capabilities:
+      - membership-op:leader_barrier
+      - feature:committed-control-endpoints
+    checks:
+      - job: core/foundation
+        tests:
+          - canaveral_store::replication::tests::committed_endpoint_update_supplies_the_leader_api_address
   - capabilities:
       - membership-error:InProgress
       - membership-error:LearnerBehind
@@ -854,7 +1046,7 @@ coverage:
           - coverage-checker::test commands match their effective checkout-relative working directory
           - coverage-checker::platform inventory must run in its job and rejects missing tests there
           - coverage-checker::platform test inventory honors the selected Swift target and filter
-          - coverage-checker::snapshot receiver and compaction limits are derived from Rust
+          - coverage-checker::snapshot, compaction and enrolment settings are derived from Rust
           - coverage-checker::replication traits, limits, membership and gate changes are derived from Rust
           - coverage-checker::missing or ignored test fails
           - coverage-checker::nonexistent hosted job fails
@@ -1137,11 +1329,11 @@ coverage:
         tests:
           - canaverald-bin::node_enrolment::member::tests::member_accepts_only_monotonic_overlapping_trust_and_updates_endpoints
   - capabilities:
-      - feature:enrolment-trust-overlap-known-limit
+      - feature:enrolment-managed-checkpoint-refuses-downgrade
     checks:
       - job: core/foundation
         tests:
-          - canaverald-bin::node_enrolment::member::tests::former_control_can_forge_a_higher_revision_until_quorum_proofs_exist
+          - canaverald-bin::node_enrolment::member::tests::managed_member_does_not_replace_pins_from_a_former_control
   - capabilities:
       - feature:enrolment-private-state-path
     checks:
@@ -1157,3 +1349,126 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::reservation_limit_bounds_fencing_cleanup
           - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - api:getNodeUsage
+      - query:NodeUsage
+      - api:getJoinMaterial
+      - query:JoinMaterial
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - canaveral_domain::apply::cluster_tests::operator_node_usage_aggregates_charges_without_exposing_assignments
+  - capabilities:
+      - cli:node usage
+      - cli:join-token material
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - error:enrolment_unavailable
+      - config-limit:enrolment_advertise
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::join_material_requires_an_advertised_endpoint
+          - durable::enrolment_advertisement_requires_a_concrete_address
+  - capabilities:
+      - api:getControlSet
+      - command:ConfirmControlSet
+      - cli:node control-set
+      - feature:member-confirmed-control-set
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+          - canaveral_domain::apply::cluster_tests::cluster_authority_matrix_and_indistinguishable_node_errors
+          - http::tenant_matrix
+  - capabilities:
+      - error:control_membership_required
+      - error:control_checkpoint_required
+      - error:control_leaf_key_inactive
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::three_daemons_grow_and_fence_lost_quorum
+          - durable::addressless_leader_can_commit_its_api_address
+          - canaverald::control_membership::tests::membership_execution_maps_a_failed_quorum_barrier
+          - canaverald-bin::node_enrolment::control::replica::tests::first_voter_refuses_a_missing_api_address_before_creating_store
+          - canaverald::control_proof::tests::joint_checkpoint_encoding_matches_store
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - api:manageControlMembership
+      - cli:node membership
+      - cli:control-request
+      - feature:daemon-learner-admission
+      - feature:daemon-control-membership
+      - feature:daemon-archived-control-proofs
+      - feature:daemon-transactional-control-membership
+      - feature:daemon-authenticated-enrolment-relay
+      - feature:daemon-forwarded-receipt-recovery
+      - feature:daemon-learner-restart-before-catch-up
+      - error:control_quorum_unavailable
+      - error:control_leader_required
+      - error:control_leader_address_unavailable
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::three_daemons_grow_and_fence_lost_quorum
+          - durable::store_rolls_back_control_authority_removal
+          - canaverald::control_membership::tests::membership_execution_requires_an_address_only_for_a_remote_leader
+          - canaverald::control_membership::tests::node_relay_is_bound_to_the_reporting_identity_and_command
+          - canaverald-bin::node_enrolment::control::replica::tests::learner_reinstalls_seed_pins_on_restart_before_catch_up
+          - canaverald::control_proof::tests::archived_successor_is_verifiable_without_contacting_its_signers
+          - http::forwarded_write_replays_after_lost_raft_reply
+          - http::tenant_matrix
+          - contract_lint::resource_event_and_problem_samples_match_the_contract
+  - capabilities:
+      - feature:ephemeral-single-voter-clock
+      - feature:installation-watch-operator-role-loss
+      - config-limit:api_advertise
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_features::tests::ephemeral_clock_requires_a_stable_single_voter
+          - http::ephemeral_permit_requires_the_same_membership_at_submission
+          - canaveral_domain::apply::cluster_tests::operator_role_loss_refuses_established_installation_scope
+          - http::revoke_during_watch
+          - durable::enrolment_advertisement_requires_a_concrete_address
+  - capabilities:
+      - feature:shared-join-string-wire-golden
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden
+  - capabilities:
+      - feature:control-checkpoint-quorum-verification
+      - feature:control-checkpoint-exchange
+      - feature:control-checkpoint-admission
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
+          - canaverald::control_proof::tests::final_projection_needs_target_majority_and_refuses_a_skipped_step
+          - canaverald::control_proof::tests::sole_pin_authorizes_expansion_and_a_fork_preserves_the_anchor
+          - canaverald::control_proof::tests::signer_requires_matching_evidence_at_the_requested_position
+          - canaverald-bin::node_enrolment::control::tests::checkpoint_budget_leaves_room_for_reports
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - feature:replication-enrolment-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::legacy_leaf_can_renew_into_matching_dual_identity
+          - canaveral_store::replication::tests::tls_processes::enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins
+  - capabilities:
+      - feature:durable-one-voter-daemon-provisioning
+      - membership-op:applied_control_snapshot
+      - membership-op:read_control_snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
+          - durable::acknowledged_cli_writes_survive_sigkill

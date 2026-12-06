@@ -5,6 +5,10 @@
 mod api;
 mod asset_types;
 mod auth;
+pub mod control_features;
+pub mod control_membership;
+pub use control_membership::{ControlDomainEffect, ControlMembershipRequest, MembershipRefusal};
+pub mod control_proof;
 mod cursor;
 mod dashboard;
 mod diagnostics;
@@ -15,7 +19,7 @@ mod watch;
 
 pub use api::{router, ApiConfig, API_ROUTES};
 pub use dashboard::embedded_digest;
-pub use diagnostics::Diagnostics;
+pub use diagnostics::{ControlSetReport, Diagnostics, UnconfirmedMember};
 pub use host::{initialise, initialise_durable, inventory, Bootstrap, NodeIdentity};
 pub use limits::Limits;
 pub use transport::{serve, serve_with_diagnostics, BoundListener, ListenConfig};
