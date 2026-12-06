@@ -754,6 +754,9 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
+            if permanent::restart_blocked(reader, *object, *replica, *generation)? {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
             let target = current_node(reader, *node)?;
             let mut request = resource
                 .spec

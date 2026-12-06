@@ -188,7 +188,7 @@ pub enum View {
     Me(Me),
     SetupUsable,
     PermanentReconcile {
-        items: Vec<Object>,
+        items: Vec<crate::PermanentReconcileItem>,
         next_after: Option<Uuid>,
     },
     PermanentExecution(Box<crate::PermanentExecution>),

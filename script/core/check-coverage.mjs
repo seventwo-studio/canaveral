@@ -92,7 +92,7 @@ export function workloadCapabilities() {
   const sources = [
     [`${daemon}/workload_host.rs`, ['DriverState', 'DriverStep', 'OperationStatus']],
     [`${daemon}/reconcile.rs`, ['ReconcileStep']],
-    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate']],
+    [`${domain}/permanent.rs`, ['PermanentProtection', 'PermanentHold', 'PermanentResolution', 'PermanentRunUpdate', 'PermanentObservationState']],
   ];
   return {
     state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
@@ -103,6 +103,13 @@ export function workloadCapabilities() {
 }
 
 const workloadEvidence = Object.fromEntries(Object.entries({
+  'local-reconcile-atomic-hold-resolution': 'rejected_absence_cannot_clear_a_retiring_hold',
+  'local-reconcile-observation-freshness': 'delayed_same_counter_sample_cannot_reverse_readiness',
+  'local-reconcile-replacement-after-exit': 'absent_restart_survives_kills_before_and_after_each_effect',
+  'local-reconcile-driver-evidence': 'driver_fixtures_refuse_unseen_permits_and_sealed_ids',
+  'local-reconcile-error-isolation': 'bad_replica_does_not_hide_healthy_siblings',
+  'local-reconcile-bounded-error-scan': 'all_error_scan_waits_for_ticks_and_recovers',
+  'local-reconcile-committed-stop': 'committed_stop_without_drain_refuses_dispatch',
   'local-reconcile-terminal-retirement': 'stopped_permit_cannot_dispatch_after_drain_is_cleared',
   'local-reconcile-superseded-cleanup': 'superseded_permit_remains_in_cleanup_scan',
   'local-reconcile-positive-stop-proof': 'timeouts_indeterminate_and_forgotten_execution_never_prove_stop',

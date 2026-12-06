@@ -138,9 +138,10 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 16 and Raft format 13. Open refuses
-earlier stores before replay. Snapshots include intent, observations,
-report permits, quota totals, live-list indexes and final tombstones.
+The store uses schema and state format 17 and Raft format 14. Open refuses
+earlier stores before replay. Snapshots include intent, observations, report
+permits, execution runs and restart deadlines, quota totals, live-list indexes
+and final tombstones.
 
 Conditions are objects with a type, stable reason code, and optional message
 and choices. Reconcilers can supply detail as they learn more.
@@ -162,7 +163,9 @@ stack ID today. Project keys default to direct management.
 ## Local reconciliation
 
 Control scans a bounded page of committed intent and handles one replica per
-turn. The scan cursor carries no execution state and can start over after a
+turn. It advances across every replica even when a read or a report fails.
+A failed replica slot or superseded execution gets its own retry delay.
+The scan cursor carries no execution state and can start over after a
 restart. Local placement uses the scheduler and the same node ledger as
 other work. `AssignPermanent` checks the desired generation and slot inside
 the reservation transaction and records the target incarnation. The
@@ -188,12 +191,15 @@ Ready and unready are separate running observations. Ingress can consider a
 replica ready only with an observation for its current permit and desired
 generation. A health failure does not start, replace or reschedule the
 replica. A service adapter identifies the exited container and supplies
-monotonic exit and restart counts for the whole replica. Its container's
-restart policy applies after an observed exit. VM exits use the always
-policy. The host records the first logical observation of the exit and waits
-an exponential backoff of up to 64 seconds. Cleanup requires positive proof
-of terminal absence. A missing PID or unavailable engine carries no such
-evidence.
+monotonic exit and restart counts for the whole replica. Each engine assigns
+a strictly increasing observation sequence at sampling time for the exact
+execution. It retains that sequence across restarts. The domain refuses
+older samples even when their counters match. It also tracks the sequence
+of indeterminate samples that the engine attributes to the execution. A
+sample without an established identity carries no sequence authority. The
+container's restart policy applies after an observed exit. VM exits use
+the always policy. The domain records the logical time of the first accepted
+exit observation and waits an exponential backoff of up to 64 seconds.
 
 `serve_with_workloads` runs the injected driver and control API in one
 process. The embedding daemon drives the existing committed logical clock.
@@ -232,7 +238,9 @@ that fails or times out is retried and does not by itself create operator
 work. An indeterminate or unknown driver state records a hold with the
 step for both live and retiring executions. The same condition is available
 while deleting or cleaning up a superseded grant. A definite observation
-with a resolved pending operation clears the hold and records its reason.
+with a resolved pending operation clears the hold and records the evidence
+in the same commit that accepts the observation. A rejected observation
+leaves the hold in place.
 A named service-container exit alone does not establish that the replica
 has stopped. `WorkloadHolds` also permits an explicit operator clear and
 committed drain during daemon operation. A rejected observation is logged
@@ -243,13 +251,20 @@ or the next periodic tick.
 Absent means the engine can authoritatively account for the execution and
 confirm that none of its owned objects remains. An engine that has forgotten
 an execution reports unknown. Process absence, a missing PID, loss of a
-connection and an uncertain helper exit are insufficient. Positive absence
-after an observed exit does not authorize creating an instance again under
-the same permit. An engine must never restart work on its own. It seals an
-operation ID forever when reporting final non-application. The reconciler
+connection and an uncertain helper exit are insufficient. Positive,
+generation-matched absence after an observed exit confirms a stop. The
+domain retires the permit and preserves the restart deadline from the first
+committed observation of the exit. Control then releases the reservation
+through normal cleanup. If the restart policy allows it, control
+places the replica with a new reservation and permit when that deadline
+passes. A policy that declines the restart suppresses replacement at the
+same desired generation. The old permit stays retired. The engine never
+restarts work on its own. It seals an operation ID forever when reporting
+final non-application. The reconciler
 can issue a fresh attempt ID after that proof. It observes before deciding
-and never reuses a completed or sealed ID for another effect. The original
-control proposal ID still gets replayed after a lost commit reply.
+and never reuses a completed or sealed ID for another effect. Control
+proposals with an operation ID still replay it after a lost commit reply.
+Internal engine samples use the execution sequence as their replay watermark.
 
 A failover-protected class is committed alongside the resource and captured
 by every permit. Changing that class advances desired generation. Ordinary

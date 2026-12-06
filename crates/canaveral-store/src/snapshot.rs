@@ -1306,9 +1306,9 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     };
     use canaveral_domain::{
         Actor, Applied, Collection, HostRole, Mutation, NodeBudgets, NodeRoles, NodeTenancy,
-        Object, Outcome, PermanentHold, PermanentKind, PermanentManager, PermanentRunUpdate,
-        PermanentSpec, PermanentState, PermanentWork, Query, QueryKind, ReplicaReport,
-        ReplicaState, Resources, Store, View,
+        Object, Outcome, PermanentHold, PermanentKind, PermanentManager, PermanentObservation,
+        PermanentObservationState, PermanentRunUpdate, PermanentSpec, PermanentState,
+        PermanentWork, Query, QueryKind, ReplicaReport, ReplicaState, Resources, Store, View,
     };
 
     let directory = tempfile::tempdir().unwrap();
@@ -1575,6 +1575,47 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                 .unwrap(),
             Outcome::V1(Applied::Resource(_))
         ));
+        if id == vm {
+            let work = PermanentWork {
+                object,
+                replica: 0,
+                permit,
+            };
+            for (offset, update) in [
+                PermanentRunUpdate::Track { retiring: false },
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 1,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Exited {
+                        container: None,
+                        failed: true,
+                    },
+                    uncertain_if_live: false,
+                }),
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 2,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Absent,
+                    uncertain_if_live: true,
+                }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let Outcome::V1(outcome) = source
+                    .propose(command(
+                        Actor::Node(node),
+                        base + 4 + offset as u64,
+                        None,
+                        Mutation::UpdatePermanentRun { work, update },
+                    ))
+                    .await
+                    .unwrap();
+                assert!(!matches!(outcome, Applied::Rejected(_)), "{outcome:?}");
+            }
+        }
         if id == service {
             assert!(matches!(
                 source
@@ -1616,7 +1657,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 13);
+    assert_eq!(header.raft_format, 14);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,
@@ -1653,6 +1694,24 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                             && work.object.id == service =>
                     {
                         present.insert("run-index");
+                    }
+                    (RecordKey::PermanentRestart(object, 0), Record::PermanentRestart(restart))
+                        if object.id == vm
+                            && restart.generation == 1
+                            && restart.retry_at.is_some() =>
+                    {
+                        present.insert("restart-gate");
+                    }
+                    (RecordKey::PermanentRuns(object), Record::PermanentRuns(runs))
+                        if object.id == vm
+                            && runs.iter().any(|run| {
+                                run.sample.is_some_and(|sample| {
+                                    sample.sequence == 2
+                                        && sample.state == PermanentObservationState::Absent
+                                }) && run.exit.is_some_and(|exit| exit.count == 1 && exit.restart)
+                            }) =>
+                    {
+                        present.insert("accepted-sample-and-exit");
                     }
                     (RecordKey::PermanentRuns(object), Record::PermanentRuns(runs))
                         if object.id == service
@@ -1695,7 +1754,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
                         && value
                             .observed
                             .first()
-                            .is_some_and(|report| report.state == ReplicaState::Starting) =>
+                            .is_some_and(|report| report.state == ReplicaState::Stopped) =>
                     {
                         present.insert("vm-observed");
                     }
@@ -1736,7 +1795,9 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
             "declarative-reservation",
             "reconcile-index",
             "run-index",
-            "held-cleanup"
+            "held-cleanup",
+            "restart-gate",
+            "accepted-sample-and-exit"
         ]
         .into_iter()
         .collect()

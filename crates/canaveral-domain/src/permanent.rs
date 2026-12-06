@@ -1,6 +1,7 @@
 use crate::{
     Bucket, EphemeralCapacity, ErrorCode, Fingerprint, HostPlatform, HostRole, Node, NodeActor,
-    NodeTenancy, Object, PlacementRequest, ProjectScope, Resources, Version, WorkloadKind,
+    NodeTenancy, Object, PlacementRequest, ProjectScope, Resources, Timestamp, Version,
+    WorkloadKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -349,6 +350,7 @@ pub enum PermanentRunUpdate {
     Track { retiring: bool },
     Hold(PermanentHold),
     Resolve(PermanentResolution),
+    Observe(PermanentObservation),
     Cleaned,
 }
 
@@ -359,6 +361,59 @@ pub struct PermanentRun {
     pub retiring: bool,
     pub hold: Option<PermanentHold>,
     pub resolution: Option<PermanentResolution>,
+    pub sample: Option<PermanentObservation>,
+    pub exit: Option<PermanentExit>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentObservation {
+    pub sequence: Version,
+    pub exits: u32,
+    pub restarts: u32,
+    pub state: PermanentObservationState,
+    /// A known absence or stop outside initial creation is uncertain unless
+    /// it matches an accepted exit or a retiring permit.
+    pub uncertain_if_live: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PermanentObservationState {
+    Running {
+        ready: bool,
+    },
+    Stopped,
+    Absent,
+    Exited {
+        container: Option<u16>,
+        failed: bool,
+    },
+    Indeterminate {
+        reason: PermanentHold,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentExit {
+    pub count: u32,
+    pub observed_at: Timestamp,
+    pub restart: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentRestart {
+    pub generation: Version,
+    /// None means the policy suppresses another execution at this generation.
+    pub retry_at: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PermanentReconcileItem {
+    pub object: Object,
+    pub replicas: u16,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -391,6 +446,7 @@ pub struct PermanentExecution {
     pub reservation_revision: Option<Version>,
     pub protection: PermanentProtection,
     pub runs: Vec<PermanentRun>,
+    pub restart_blocked: bool,
 }
 
 impl PermanentSpec {

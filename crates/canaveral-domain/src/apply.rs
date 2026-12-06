@@ -27,6 +27,7 @@ pub enum RecordKey {
     PermanentFence(NodeActor),
     PermanentDrain(NodeActor),
     PermanentRuns(Object),
+    PermanentRestart(Object, u16),
     PermanentProtection(Object),
     PermanentExecutionFence(Version),
     AssignmentRevision(Uuid),
@@ -140,6 +141,7 @@ pub enum Record {
     PermanentReservation(PermanentReservation),
     PermanentPermit(ReportPermit),
     PermanentRuns(Vec<PermanentRun>),
+    PermanentRestart(PermanentRestart),
     PermanentWork(PermanentWork),
     PermanentProtection(PermanentProtection),
     ExecutionRevision(Version),
@@ -829,7 +831,15 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV2) -> Decision<Out
         check(tx, identity, access.action, access.target)?;
     }
     let operation = command.operation.as_ref();
-    if access.method.is_some() && operation.is_none() {
+    // Observations can use their execution sequence as their replay watermark.
+    let observation = matches!(
+        command.mutation,
+        Mutation::UpdatePermanentRun {
+            update: PermanentRunUpdate::Observe(_),
+            ..
+        }
+    );
+    if access.method.is_some() && operation.is_none() && !observation {
         return Err(ErrorCode::InvalidRequest.into());
     }
     let receipt_key = match (access.method, identity, operation) {
@@ -1157,7 +1167,10 @@ fn read_snapshot(reader: &impl Reader, query: Query) -> Decision<Versioned<View>
                 let Record::PermanentObject(object) = record else {
                     return Err(StoreError::Corrupt.into());
                 };
-                items.push(object);
+                items.push(PermanentReconcileItem {
+                    object,
+                    replicas: permanent::row(reader, object)?.spec.replica_count(),
+                });
                 next_after = Some(index.id);
             }
             View::PermanentReconcile { items, next_after }

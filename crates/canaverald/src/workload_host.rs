@@ -57,6 +57,8 @@ pub struct DriverObservation {
     /// The identity established by the adapter, which must match the request.
     pub execution: Execution,
     pub state: DriverState,
+    /// A strictly increasing sample number for this execution.
+    pub sequence: u64,
     pub pending: OperationStatus,
     pub exits: u32,
     pub restarts: u32,
@@ -70,6 +72,7 @@ pub struct DriverFault;
 /// The driver observes a pending ID before any retry. Once it reports
 /// `NotApplied`, it refuses that ID permanently, including delayed calls.
 /// The reconciler can then issue a new attempt if intent still requires it.
+/// Assign the sequence at sampling time and retain it across adapter restarts.
 /// Unknown ownership, a missing PID, a timeout and a lost reply provide no
 /// stop or cleanup proof. The engine never restarts workloads on its own.
 /// `start` returns after dispatch, before boot or readiness. A service adapter

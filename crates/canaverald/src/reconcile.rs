@@ -2,9 +2,9 @@ use crate::workload_host::*;
 use canaveral_domain::{
     permanent_assignment, Actor, Applied, Command, CommandV2, ErrorCode, Fingerprint, Mutation,
     NodeActor, Object, Operation, Outcome, PermanentConfig, PermanentExecution, PermanentHold,
-    PermanentProtection, PermanentResolution, PermanentResource, PermanentRunUpdate,
-    PermanentState, PlacementDecision, Query, QueryKind, ReplicaReport, ReplicaState, Resource,
-    RestartPolicy, StopEvidence, Store, StoreError, Timestamp, Version, View,
+    PermanentObservation, PermanentObservationState, PermanentProtection, PermanentResolution,
+    PermanentResource, PermanentRunUpdate, PermanentState, PlacementDecision, Query, QueryKind,
+    ReplicaReport, ReplicaState, Resource, StopEvidence, Store, StoreError, Version, View,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,12 +62,6 @@ struct Journal {
     attempt: u32,
     created: bool,
     started: bool,
-    exit: Option<(u32, Timestamp)>,
-}
-
-enum Next {
-    Effect(DriverStep, Option<u16>),
-    Report(ReplicaState),
 }
 
 enum HoldRequest {
@@ -136,6 +130,8 @@ impl WorkloadHolds {
     }
 }
 
+type RetrySlot = (Object, u16, Option<Version>);
+
 /// One serial local dispatch loop. The exclusive store owner must only run
 /// one reconciler with this journal directory and driver.
 pub struct Reconciler<D> {
@@ -147,12 +143,12 @@ pub struct Reconciler<D> {
     runs_after: Option<Uuid>,
     scanning_runs: bool,
     completed_scan: bool,
-    active_object: Option<Object>,
+    active_slot: Option<RetrySlot>,
     issue: Option<ReconcileIssue>,
     next_issue_log: Option<tokio::time::Instant>,
-    issue_retries: std::collections::BTreeMap<Object, tokio::time::Instant>,
+    issue_retries: std::collections::BTreeMap<RetrySlot, tokio::time::Instant>,
     observe_skips: std::collections::BTreeMap<Version, (u8, u8)>,
-    current: Option<(Object, u16)>,
+    current: Option<(Object, u16, u16)>,
     holds: WorkloadHolds,
     hold_requests: mpsc::Receiver<HoldRequest>,
 }
@@ -169,7 +165,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             runs_after: None,
             scanning_runs: false,
             completed_scan: false,
-            active_object: None,
+            active_slot: None,
             issue: None,
             next_issue_log: None,
             issue_retries: Default::default(),
@@ -226,6 +222,8 @@ impl<D: WorkloadDriver> Reconciler<D> {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let now = tokio::time::Instant::now();
+            self.issue_retries.retain(|_, until| *until > now);
             let mut progress = false;
             loop {
                 // Yield between bounded batches, without waiting a whole
@@ -242,7 +240,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
                         Ok(_) => {}
                         Err(error) => {
                             self.report_issue(&error);
-                            if self.active_object.is_none() {
+                            if self.active_slot.is_none() {
                                 self.completed_scan = true;
                             }
                         }
@@ -280,7 +278,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
             _ => None,
         };
         let issue = ReconcileIssue {
-            object: self.active_object,
+            object: self.active_slot.map(|slot| slot.0),
             code,
         };
         let now = tokio::time::Instant::now();
@@ -289,9 +287,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
             self.next_issue_log = Some(now + Duration::from_secs(1));
         }
         self.issue = Some(issue);
-        if let Some(object) = issue.object {
+        if let Some(slot) = self.active_slot {
             self.issue_retries
-                .insert(object, now + Duration::from_secs(1));
+                .insert(slot, now + Duration::from_secs(1));
         }
     }
 
@@ -299,7 +297,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
     /// control scan fairness. Every new process starts its scan from zero.
     pub async fn step(&mut self, store: &impl Store) -> Result<ReconcileStep> {
         self.completed_scan = false;
-        self.active_object = None;
+        self.active_slot = None;
         if self.scanning_runs {
             return self.cleanup_step(store).await;
         }
@@ -317,16 +315,18 @@ impl<D: WorkloadDriver> Reconciler<D> {
                 return Err(StoreError::Corrupt.into());
             };
             self.after = next_after;
-            self.current = items.first().map(|object| (*object, 0));
+            self.current = items.first().map(|item| (item.object, 0, item.replicas));
         }
-        let Some((object, replica)) = self.current else {
+        let Some((object, replica, replicas)) = self.current else {
             self.scanning_runs = true;
             return self.cleanup_step(store).await;
         };
-        self.active_object = Some(object);
-        // Rotate even when a replica is blocked, held, or its driver fails.
-        self.current = None;
-        if self.defer_issue_retry(object) {
+        // Advance before reading the slot, so a failed read or skipped retry
+        // cannot hide any of the remaining siblings on this pass.
+        self.current = (replica + 1 < replicas).then_some((object, replica + 1, replicas));
+        let slot = (object, replica, None);
+        self.active_slot = Some(slot);
+        if self.defer_issue_retry(slot) {
             return Ok(ReconcileStep::Idle);
         }
         let view = match self.execution(store, object, replica).await {
@@ -335,9 +335,6 @@ impl<D: WorkloadDriver> Reconciler<D> {
         };
         if replica >= view.resource.spec.replica_count() {
             return Ok(ReconcileStep::Idle);
-        }
-        if replica + 1 < view.resource.spec.replica_count() {
-            self.current = Some((object, replica + 1));
         }
         self.reconcile(store, object, replica, view).await
     }
@@ -360,8 +357,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
             self.completed_scan = true;
             return Ok(ReconcileStep::Idle);
         };
-        self.active_object = Some(work.object);
-        if self.defer_issue_retry(work.object) {
+        let slot = (work.object, work.replica, Some(work.permit.id));
+        self.active_slot = Some(slot);
+        if self.defer_issue_retry(slot) {
             return Ok(ReconcileStep::Idle);
         }
         let view = self.execution(store, work.object, work.replica).await?;
@@ -371,15 +369,15 @@ impl<D: WorkloadDriver> Reconciler<D> {
         self.drive(store, work, view).await
     }
 
-    fn defer_issue_retry(&mut self, object: Object) -> bool {
+    fn defer_issue_retry(&mut self, slot: RetrySlot) -> bool {
         if self
             .issue_retries
-            .get(&object)
+            .get(&slot)
             .is_some_and(|until| *until > tokio::time::Instant::now())
         {
             return true;
         }
-        self.issue_retries.remove(&object);
+        self.issue_retries.remove(&slot);
         false
     }
 
@@ -532,12 +530,18 @@ impl<D: WorkloadDriver> Reconciler<D> {
         mutation: Mutation,
         revision: u64,
     ) -> Result<Applied> {
-        let (_, operation) = operation_id(&(self.node, revision, &mutation));
+        let operation = match mutation {
+            Mutation::UpdatePermanentRun {
+                update: PermanentRunUpdate::Observe(_),
+                ..
+            } => None,
+            _ => Some(operation_id(&(self.node, revision, &mutation)).1),
+        };
         let command = Command::V2(CommandV2 {
             actor: Actor::Node(self.node),
             at: 0,
             if_match: None,
-            operation: Some(operation),
+            operation,
             mutation,
         });
         let result = match store.propose(command.clone()).await {
@@ -650,6 +654,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
         }
         if protected {
             return Err(ReconcileError::ProtectionUnavailable);
+        }
+        if view.restart_blocked {
+            return Ok(ReconcileStep::Idle);
         }
         let Some(mut request) = resource.spec.placement_for(resource.project, &node) else {
             return Ok(ReconcileStep::Idle); // ingress owns routes
@@ -827,7 +834,7 @@ impl<D: WorkloadDriver> Reconciler<D> {
         if observed.execution != execution {
             self.defer_observation(execution);
             return self
-                .indeterminate(store, execution, &view, &path, &mut journal, held)
+                .indeterminate(store, execution, &view, &mut journal, held, 0)
                 .await;
         }
         let resolution = match observed.state {
@@ -853,162 +860,167 @@ impl<D: WorkloadDriver> Reconciler<D> {
         {
             self.defer_observation(execution);
             return self
-                .indeterminate(store, execution, &view, &path, &mut journal, held)
+                .indeterminate(
+                    store,
+                    execution,
+                    &view,
+                    &mut journal,
+                    held,
+                    if observed.state == DriverState::Unknown {
+                        0
+                    } else {
+                        observed.sequence
+                    },
+                )
                 .await;
         }
         self.observe_skips.remove(&execution.permit.id);
-        if held.is_some() || journal.held {
-            self.update_run(
+
+        let container_index = |name: &str| match &view.resource.spec.workload {
+            PermanentConfig::Service(service) => service
+                .containers
+                .iter()
+                .position(|item| item.name == name)
+                .and_then(|index| u16::try_from(index).ok()),
+            _ => None,
+        };
+        let state = match &observed.state {
+            DriverState::Running { ready } => PermanentObservationState::Running { ready: *ready },
+            DriverState::Absent => PermanentObservationState::Absent,
+            DriverState::Stopped => PermanentObservationState::Stopped,
+            DriverState::Exited { container, failed } => PermanentObservationState::Exited {
+                container: match (container, runnable) {
+                    (Some(name), true) => Some(
+                        container_index(name)
+                            .ok_or(ReconcileError::Rejected(ErrorCode::InvalidRequest))?,
+                    ),
+                    // For a retiring permit, only distinguish a component
+                    // exit from an exit of the whole VM.
+                    (Some(_), false) => Some(0),
+                    (None, _) => None,
+                },
+                failed: *failed,
+            },
+            DriverState::Indeterminate | DriverState::Unknown => unreachable!("checked above"),
+        };
+        let applied = journal
+            .pending
+            .filter(|_| observed.pending == OperationStatus::Applied);
+        let created = journal.created || applied.is_some_and(|op| op.step == DriverStep::Create);
+        let started = journal.started || applied.is_some_and(|op| op.step == DriverStep::Start);
+        let uncertain_if_live = match observed.state {
+            DriverState::Absent => observed.exits != 0 || created || started,
+            DriverState::Stopped => observed.exits != 0 || started,
+            _ => false,
+        };
+        let result = self
+            .propose(
                 store,
-                execution,
-                PermanentRunUpdate::Resolve(resolution.ok_or(StoreError::Corrupt)?),
+                Mutation::UpdatePermanentRun {
+                    work: execution,
+                    update: PermanentRunUpdate::Observe(PermanentObservation {
+                        sequence: observed.sequence,
+                        exits: observed.exits,
+                        restarts: observed.restarts,
+                        state,
+                        uncertain_if_live,
+                    }),
+                },
                 version,
             )
             .await?;
-            journal.held = false;
-            save_journal(&path, &journal)?;
-        }
-        if let Some(pending) = journal.pending {
-            if observed.pending == OperationStatus::Applied {
-                journal.created |= pending.step == DriverStep::Create;
-                journal.started |= pending.step == DriverStep::Start;
-            }
-            if observed.pending == OperationStatus::NotApplied {
+        let projected = match &result {
+            Applied::Resource(Resource::Permanent(resource)) => Some(resource.as_ref()),
+            _ => None,
+        };
+        let stopped = state == PermanentObservationState::Absent
+            && projected.is_some_and(|resource| {
+                resource.observed.iter().any(|report| {
+                    report.permit_id == execution.permit.id && report.state == ReplicaState::Stopped
+                })
+            });
+        if journal.pending.is_some() || journal.held {
+            journal.created = created;
+            journal.started = started;
+            if journal.pending.is_some() && observed.pending == OperationStatus::NotApplied {
                 journal.attempt = journal.attempt.checked_add(1).ok_or(StoreError::Corrupt)?;
             }
             journal.pending = None;
+            journal.held = false;
             save_journal(&path, &journal)?;
         }
-
-        let next = if runnable {
-            self.next_running(store, &view.resource, &observed, &mut journal, &path)
+        if state == PermanentObservationState::Absent && (!runnable || stopped) {
+            self.remove_journal(execution)?;
+            self.update_run(store, execution, PermanentRunUpdate::Cleaned, version)
+                .await?;
+            return Ok(ReconcileStep::Progress);
+        }
+        let effect = if runnable {
+            self.next_running_effect(store, &view, state, observed.exits, uncertain_if_live)
                 .await?
         } else {
-            match observed.state {
-                DriverState::Absent => Next::Report(ReplicaState::Stopped),
-                DriverState::Running { .. } | DriverState::Exited { .. } => {
-                    Next::Effect(DriverStep::Stop, None)
-                }
-                DriverState::Stopped => Next::Effect(DriverStep::Destroy, None),
-                DriverState::Indeterminate | DriverState::Unknown => unreachable!("checked above"),
+            match state {
+                PermanentObservationState::Running { .. }
+                | PermanentObservationState::Exited { .. } => Some((DriverStep::Stop, None)),
+                PermanentObservationState::Stopped => Some((DriverStep::Destroy, None)),
+                PermanentObservationState::Absent
+                | PermanentObservationState::Indeterminate { .. } => None,
             }
         };
-        match next {
-            Next::Effect(step, restart_container) => {
-                let (id, _) = operation_id(&(
-                    execution,
-                    step,
-                    restart_container,
-                    observed.exits,
-                    journal.attempt,
-                ));
-                let operation = DriverOperation {
-                    execution,
-                    step,
-                    id,
-                    restart_container,
-                };
-                journal.pending = Some(operation);
-                save_journal(&path, &journal)?;
-                self.effect(store, operation).await?;
-                Ok(ReconcileStep::Progress)
-            }
-            Next::Report(ReplicaState::Stopped) => {
-                if current {
-                    self.report(
-                        store,
-                        execution,
-                        &view.resource,
-                        ReplicaState::Stopped,
-                        observed.exits,
-                        observed.restarts,
-                    )
-                    .await?;
-                }
-                self.remove_journal(execution)?;
-                self.update_run(store, execution, PermanentRunUpdate::Cleaned, version)
-                    .await?;
-                Ok(ReconcileStep::Progress)
-            }
-            Next::Report(state) => {
-                let changed = self
-                    .report(
-                        store,
-                        execution,
-                        &view.resource,
-                        state,
-                        observed.exits,
-                        observed.restarts,
-                    )
-                    .await?;
-                Ok(if changed {
-                    ReconcileStep::Progress
-                } else {
-                    ReconcileStep::Idle
-                })
-            }
-        }
+        let Some((step, restart_container)) = effect else {
+            return Ok(if projected.is_some() {
+                ReconcileStep::Progress
+            } else {
+                ReconcileStep::Idle
+            });
+        };
+        let (id, _) = operation_id(&(
+            execution,
+            step,
+            restart_container,
+            observed.exits,
+            journal.attempt,
+        ));
+        let operation = DriverOperation {
+            execution,
+            step,
+            id,
+            restart_container,
+        };
+        journal.pending = Some(operation);
+        save_journal(&path, &journal)?;
+        self.effect(store, operation).await?;
+        Ok(ReconcileStep::Progress)
     }
 
-    async fn next_running(
+    async fn next_running_effect(
         &self,
         store: &impl Store,
-        resource: &PermanentResource,
-        observed: &DriverObservation,
-        journal: &mut Journal,
-        path: &Path,
-    ) -> Result<Next> {
-        Ok(match &observed.state {
-            DriverState::Absent if observed.exits == 0 && !journal.created && !journal.started => {
-                Next::Effect(DriverStep::Create, None)
-            }
-            DriverState::Stopped if observed.exits == 0 && !journal.started => {
-                Next::Effect(DriverStep::Start, None)
-            }
-            DriverState::Running { ready } => Next::Report(if *ready {
-                ReplicaState::Ready
-            } else {
-                ReplicaState::NotReady
-            }),
-            DriverState::Exited { container, failed } => {
-                let (policy, restart_container) = match &resource.spec.workload {
-                    PermanentConfig::Service(service) => service
-                        .containers
-                        .iter()
-                        .enumerate()
-                        .find(|(_, item)| Some(item.name.as_str()) == container.as_deref())
-                        .map_or((RestartPolicy::Never, None), |(index, item)| {
-                            (item.restart_policy, Some(index as u16))
-                        }),
-                    PermanentConfig::Vm(_) if container.is_none() => (RestartPolicy::Always, None),
-                    PermanentConfig::Vm(_) | PermanentConfig::Route(_) => {
-                        (RestartPolicy::Never, None)
-                    }
+        view: &PermanentExecution,
+        state: PermanentObservationState,
+        exits: u32,
+        uncertain: bool,
+    ) -> Result<Option<(DriverStep, Option<u16>)>> {
+        Ok(match state {
+            PermanentObservationState::Absent if !uncertain => Some((DriverStep::Create, None)),
+            PermanentObservationState::Stopped if !uncertain => Some((DriverStep::Start, None)),
+            PermanentObservationState::Exited { container, .. } => {
+                let Some(exit) = view
+                    .runs
+                    .iter()
+                    .find(|run| Some(run.work.permit) == view.permit)
+                    .and_then(|run| run.exit)
+                    .filter(|exit| exit.count == exits && exit.restart)
+                else {
+                    return Ok(None);
                 };
-                if observed.exits == 0
-                    || policy == RestartPolicy::Never
-                    || (policy == RestartPolicy::OnFailure && !failed)
-                {
-                    return Ok(Next::Report(ReplicaState::NotReady));
-                }
                 let View::Clock(now) = self.read(store, QueryKind::Clock).await? else {
                     return Err(StoreError::Corrupt.into());
                 };
-                let since = match journal.exit {
-                    Some((exits, since)) if exits == observed.exits => since,
-                    _ => {
-                        journal.exit = Some((observed.exits, now));
-                        save_journal(path, journal)?;
-                        now
-                    }
-                };
-                if now.saturating_sub(since) >= 1u64 << observed.exits.min(6) {
-                    Next::Effect(DriverStep::Start, restart_container)
-                } else {
-                    Next::Report(ReplicaState::NotReady)
-                }
+                (now.saturating_sub(exit.observed_at) >= 1u64 << exits.min(6))
+                    .then_some((DriverStep::Start, container))
             }
-            _ => Next::Report(ReplicaState::Uncertain),
+            _ => None,
         })
     }
 
@@ -1059,9 +1071,9 @@ impl<D: WorkloadDriver> Reconciler<D> {
         store: &impl Store,
         execution: Execution,
         view: &PermanentExecution,
-        path: &Path,
         journal: &mut Journal,
         held: Option<PermanentHold>,
+        sequence: Version,
     ) -> Result<ReconcileStep> {
         let reason = match journal.pending.map(|operation| operation.step) {
             Some(DriverStep::Create) => PermanentHold::Create,
@@ -1070,11 +1082,26 @@ impl<D: WorkloadDriver> Reconciler<D> {
             Some(DriverStep::Destroy) => PermanentHold::Destroy,
             None => PermanentHold::Observe,
         };
+        if sequence != 0 {
+            self.update_run(
+                store,
+                execution,
+                PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence,
+                    exits: 0,
+                    restarts: 0,
+                    state: PermanentObservationState::Indeterminate { reason },
+                    uncertain_if_live: false,
+                }),
+                view.resource.version,
+            )
+            .await?;
+        }
         if !journal.held {
             journal.held = true;
-            save_journal(path, journal)?;
+            save_journal(&self.path(execution), journal)?;
         }
-        if held != Some(reason) {
+        if sequence == 0 && held != Some(reason) {
             self.update_run(
                 store,
                 execution,

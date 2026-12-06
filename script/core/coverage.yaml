@@ -1587,6 +1587,12 @@ coverage:
       - state:PermanentRunUpdate.Hold
       - state:PermanentRunUpdate.Resolve
       - state:PermanentRunUpdate.Cleaned
+      - state:PermanentRunUpdate.Observe
+      - state:PermanentObservationState.Running
+      - state:PermanentObservationState.Stopped
+      - state:PermanentObservationState.Absent
+      - state:PermanentObservationState.Exited
+      - state:PermanentObservationState.Indeterminate
       - state:PermanentHold.Create
       - state:PermanentHold.Start
       - state:PermanentHold.Stop
@@ -1602,6 +1608,13 @@ coverage:
       - feature:local-reconcile-positive-stop-proof
       - feature:local-reconcile-fair-scan
       - feature:local-reconcile-operator-issue
+      - feature:local-reconcile-atomic-hold-resolution
+      - feature:local-reconcile-observation-freshness
+      - feature:local-reconcile-replacement-after-exit
+      - feature:local-reconcile-driver-evidence
+      - feature:local-reconcile-error-isolation
+      - feature:local-reconcile-bounded-error-scan
+      - feature:local-reconcile-committed-stop
     checks:
       - job: core/foundation
         tests:
@@ -1614,6 +1627,15 @@ coverage:
           - http::reconcile_cases::absent_after_exit_does_not_create_again_and_backoff_caps_at_64_seconds
           - http::reconcile_cases::role_loss_requires_draining_a_live_replica_and_retires_its_permit
           - http::reconcile_cases::rejected_engine_counters_are_operator_readable
+          - http::reconcile_cases::rejected_absence_cannot_clear_a_retiring_hold
+          - http::reconcile_cases::confirmed_exit_then_absence_restarts_with_a_new_permit
+          - http::reconcile_cases::confirmed_service_absence_honours_the_exited_containers_policy
+          - http::reconcile_cases::absent_restart_survives_kills_before_and_after_each_effect
+          - http::reconcile_cases::driver_fixtures_refuse_unseen_permits_and_sealed_ids
+          - http::reconcile_cases::bad_replica_does_not_hide_healthy_siblings
+          - http::reconcile_cases::committed_stop_without_drain_refuses_dispatch
+          - http::reconcile_cases::delayed_same_counter_sample_cannot_reverse_readiness
+          - http::reconcile_cases::all_error_scan_waits_for_ticks_and_recovers
           - http::reconcile_cases::healthy_replicas_do_not_delay_a_full_reconcile_scan
           - http::reconcile_cases::seeded_workloads_check_every_effect_and_quota_against_an_independent_oracle
           - http::reconcile_cases::automatic_hold_resolution_requires_a_definite_replica_state

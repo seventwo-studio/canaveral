@@ -236,6 +236,7 @@ fn ensure_unbound(
             );
         }
         plan.put(RecordKey::PermanentPermit(object, replica), Record::Pruned);
+        plan.put(RecordKey::PermanentRestart(object, replica), Record::Pruned);
     }
     Ok(())
 }
@@ -405,6 +406,251 @@ fn run_key(work: PermanentWork) -> RecordKey {
     )))
 }
 
+fn validate_report(
+    reader: &impl Reader,
+    object: Object,
+    value: &PermanentResource,
+    actor: NodeActor,
+    permit: ReportPermit,
+    report: &ReplicaReport,
+) -> Decision<()> {
+    let stopped = report.state == ReplicaState::Stopped;
+    if report.generation != permit.generation
+        || report.replica >= value.spec.replica_count()
+        || !(1..=MAX_API_INTEGER).contains(&report.sequence)
+        || (!stopped
+            && (value.state == PermanentState::Deleting || report.generation != value.generation))
+    {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    if !stopped {
+        active_host(reader, actor)?;
+    }
+    if !stopped
+        && (execution_revision(reader, RecordKey::PermanentFence(actor))? >= permit.id
+            || execution_revision(reader, RecordKey::PermanentDrain(actor))? >= permit.id
+            || runs(reader, object)?
+                .get(&permit.id)
+                .is_some_and(|run| run.retiring)
+            || reader
+                .get(&RecordKey::PermanentExecutionFence(permit.id))?
+                .is_some())
+    {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    if stopped != report.stop_evidence.is_some() || report.restarts > report.exits {
+        return Err(ErrorCode::InvalidRequest.into());
+    }
+    if let Some(revision) = permit.reservation_revision.filter(|_| !stopped) {
+        let id = permanent_assignment(object, report.replica);
+        if execution_revision(reader, RecordKey::AssignmentRevision(id))? != revision
+            || reader.get(&RecordKey::AssignmentNode(id))?
+                != Some(Record::AssignmentNode(actor.node_id))
+        {
+            return Err(ErrorCode::PermanentReportAuthority.into());
+        }
+    }
+    if value.observed.iter().any(|before| {
+        before.replica == report.replica
+            && before.permit_id == report.permit_id
+            && (report.sequence <= before.sequence
+                || report.exits < before.exits
+                || report.restarts < before.restarts
+                || (before.state == ReplicaState::Stopped && !stopped))
+    }) {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    Ok(())
+}
+
+fn project_report(value: &mut PermanentResource, report: ReplicaReport) {
+    match value
+        .observed
+        .binary_search_by_key(&report.replica, |item| item.replica)
+    {
+        Ok(index) => value.observed[index] = report,
+        Err(index) => value.observed.insert(index, report),
+    }
+}
+
+pub(super) fn restart_blocked(
+    reader: &impl Reader,
+    object: Object,
+    replica: u16,
+    generation: Version,
+) -> StorageResult<bool> {
+    match reader.get(&RecordKey::PermanentRestart(object, replica))? {
+        None => Ok(false),
+        Some(Record::PermanentRestart(restart)) => Ok(restart.generation == generation
+            && match restart.retry_at {
+                Some(at) => maintenance::clock(reader)?.at < at,
+                None => true,
+            }),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn accept_observation(
+    plan: &mut Plan,
+    reader: &impl Reader,
+    value: &mut PermanentResource,
+    run: &mut PermanentRun,
+    sample: PermanentObservation,
+) -> Decision<bool> {
+    use PermanentObservationState::*;
+    let work = run.work;
+    let current = report_permit(reader, work.object, work.replica)? == Some(work.permit);
+    let previous = value
+        .observed
+        .iter()
+        .find(|report| report.permit_id == work.permit.id);
+    if !(1..=MAX_API_INTEGER).contains(&sample.sequence)
+        || run
+            .sample
+            .is_some_and(|last| sample.sequence <= last.sequence)
+    {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    if let Indeterminate { reason } = sample.state {
+        let exits = run
+            .sample
+            .map_or(0, |last| last.exits)
+            .max(previous.map_or(0, |last| last.exits));
+        let restarts = run
+            .sample
+            .map_or(0, |last| last.restarts)
+            .max(previous.map_or(0, |last| last.restarts));
+        run.sample = Some(PermanentObservation {
+            exits,
+            restarts,
+            ..sample
+        });
+        run.hold = Some(reason);
+        run.resolution = None;
+        return Ok(false);
+    }
+    if sample.restarts > sample.exits
+        || run
+            .sample
+            .is_some_and(|last| sample.exits < last.exits || sample.restarts < last.restarts)
+        || previous.is_some_and(|last| sample.exits < last.exits || sample.restarts < last.restarts)
+    {
+        return Err(ErrorCode::PermanentReportStale.into());
+    }
+    let live = current && !run.retiring;
+    if live {
+        if let Exited { container, failed } = sample.state {
+            let policy = match (&value.spec.workload, container) {
+                (PermanentConfig::Vm(_), None) => RestartPolicy::Always,
+                (PermanentConfig::Service(service), Some(index)) => {
+                    service
+                        .containers
+                        .get(usize::from(index))
+                        .ok_or(ErrorCode::InvalidRequest)?
+                        .restart_policy
+                }
+                _ => return Err(ErrorCode::InvalidRequest.into()),
+            };
+            if sample.exits == 0 {
+                return Err(ErrorCode::PermanentReportStale.into());
+            }
+            if run.exit.is_none_or(|exit| exit.count != sample.exits) {
+                run.exit = Some(PermanentExit {
+                    count: sample.exits,
+                    observed_at: maintenance::clock(reader)?.at,
+                    restart: policy == RestartPolicy::Always
+                        || (policy == RestartPolicy::OnFailure && failed),
+                });
+            }
+        }
+        // Once the engine runs again, its previous exit no longer justifies
+        // treating later absence as completion of that exit.
+        if matches!(sample.state, Running { .. }) {
+            run.exit = None;
+        }
+    }
+    let absent_after_exit =
+        live && sample.state == Absent && run.exit.is_some_and(|exit| exit.count == sample.exits);
+    if absent_after_exit {
+        let exit = run.exit.ok_or(StoreError::Corrupt)?;
+        plan.put(
+            RecordKey::PermanentRestart(work.object, work.replica),
+            Record::PermanentRestart(PermanentRestart {
+                generation: work.generation(),
+                retry_at: exit
+                    .restart
+                    .then(|| exit.observed_at.saturating_add(1 << exit.count.min(6))),
+            }),
+        );
+        run.retiring = true;
+    }
+
+    let state = match sample.state {
+        Absent if current && run.retiring => Some(ReplicaState::Stopped),
+        Running { ready } if live => Some(if ready {
+            ReplicaState::Ready
+        } else {
+            ReplicaState::NotReady
+        }),
+        Exited { .. } if live => Some(ReplicaState::NotReady),
+        Absent | Stopped if live && sample.uncertain_if_live => Some(ReplicaState::Uncertain),
+        _ => None,
+    };
+    let changed = state.is_some_and(|state| {
+        previous.is_none_or(|last| {
+            last.state != state
+                || last.exits != sample.exits
+                || last.restarts != sample.restarts
+                || (state == ReplicaState::Stopped
+                    && last.stop_evidence != Some(StopEvidence::AbsenceConfirmed))
+        })
+    });
+    if let Some(state) = state {
+        let report = ReplicaReport {
+            permit_id: work.permit.id,
+            replica: work.replica,
+            generation: work.generation(),
+            sequence: previous.map_or(1, |last| last.sequence.saturating_add(1)),
+            exits: sample.exits,
+            restarts: sample.restarts,
+            state,
+            stop_evidence: (state == ReplicaState::Stopped)
+                .then_some(StopEvidence::AbsenceConfirmed),
+        };
+        validate_report(
+            reader,
+            work.object,
+            value,
+            work.node(),
+            work.permit,
+            &report,
+        )?;
+        if changed {
+            project_report(value, report);
+        }
+    }
+    // A definite observation clears a matching hold only after all report
+    // checks pass. Both updates are published by the same transaction plan.
+    let resolution = match sample.state {
+        Running { .. } => Some(PermanentResolution::Running),
+        Stopped
+        | Exited {
+            container: None, ..
+        } => Some(PermanentResolution::Stopped),
+        Absent => Some(PermanentResolution::Absent),
+        Exited {
+            container: Some(_), ..
+        }
+        | Indeterminate { .. } => None,
+    };
+    if resolution.is_some() {
+        run.hold = None;
+    }
+    run.resolution = resolution;
+    run.sample = Some(sample);
+    Ok(changed)
+}
+
 fn update_run(
     plan: &mut Plan,
     reader: &impl Reader,
@@ -424,11 +670,14 @@ fn update_run(
     {
         return Err(ErrorCode::PermanentReportAuthority.into());
     }
+    let mut report_changed = false;
     let mut run = before.unwrap_or(PermanentRun {
         work,
         retiring: false,
         hold: None,
         resolution: None,
+        sample: None,
+        exit: None,
     });
     let after = match update {
         PermanentRunUpdate::Track { retiring } => {
@@ -438,7 +687,10 @@ fn update_run(
                 }
                 plan.put(run_key(work), Record::PermanentWork(work));
             }
-            run.retiring |= retiring;
+            if retiring && !run.retiring {
+                run.retiring = true;
+                run.resolution = None;
+            }
             Some(run)
         }
         PermanentRunUpdate::Hold(reason) => {
@@ -446,13 +698,23 @@ fn update_run(
             run.resolution = None;
             Some(run)
         }
+        PermanentRunUpdate::Observe(sample) => {
+            report_changed = accept_observation(plan, reader, value, &mut run, sample)?;
+            Some(run)
+        }
         PermanentRunUpdate::Resolve(resolution) => {
+            if resolution != PermanentResolution::Operator {
+                return Err(ErrorCode::InvalidRequest.into());
+            }
             run.hold = None;
             run.resolution = Some(resolution);
             Some(run)
         }
         PermanentRunUpdate::Cleaned => {
-            if !run.retiring {
+            if !run.retiring
+                || run.hold.is_some()
+                || run.resolution != Some(PermanentResolution::Absent)
+            {
                 return Err(ErrorCode::PermanentBusy.into());
             }
             plan.put(run_key(work), Record::Pruned);
@@ -493,7 +755,7 @@ fn update_run(
             Record::PermanentRuns(runs.into_values().collect())
         },
     );
-    Ok(hold_changed)
+    Ok(hold_changed || report_changed)
 }
 
 pub(super) fn execution(
@@ -564,6 +826,7 @@ pub(super) fn execution(
         _ => return Err(StoreError::Corrupt.into()),
     };
     Ok(PermanentExecution {
+        restart_blocked: restart_blocked(reader, object, replica, resource.generation)?,
         resource,
         permit,
         runnable,
@@ -723,9 +986,6 @@ pub(super) fn prepare(
     // A different host must get the same refusal for a missing object.
     let report_authority = match (&command.mutation, identity) {
         (ReportPermanent { report, .. }, Identity::Node(actor)) => {
-            if report.state != ReplicaState::Stopped {
-                active_host(reader, actor)?;
-            }
             let Some(permit) = report_permit(reader, object, report.replica)? else {
                 return Err(ErrorCode::PermanentReportAuthority.into());
             };
@@ -830,6 +1090,9 @@ pub(super) fn prepare(
             {
                 return Err(ErrorCode::PermanentReportStale.into());
             }
+            if restart_blocked(reader, object, *replica, *generation)? {
+                return Err(ErrorCode::PermanentBusy.into());
+            }
             let host = active_host(reader, *node)?;
             let reservation_revision =
                 reservation_for_permit(reader, object, &value, *replica, &host)?;
@@ -871,6 +1134,10 @@ pub(super) fn prepare(
                 RecordKey::PermanentPermit(object, *replica),
                 Record::PermanentPermit(permit),
             );
+            plan.put(
+                RecordKey::PermanentRestart(object, *replica),
+                Record::Pruned,
+            );
             let before = value.observed.len();
             value.observed.retain(|report| report.replica != *replica);
             if before != value.observed.len() {
@@ -881,58 +1148,8 @@ pub(super) fn prepare(
         }
         ReportPermanent { report, .. } => {
             let (actor, permit) = report_authority.ok_or(StoreError::Corrupt)?;
-            let stopped = report.state == ReplicaState::Stopped;
-            if report.generation != permit.generation
-                || report.replica >= value.spec.replica_count()
-                || !(1..=MAX_API_INTEGER).contains(&report.sequence)
-                || (!stopped
-                    && (value.state == PermanentState::Deleting
-                        || report.generation != value.generation))
-            {
-                return Err(ErrorCode::PermanentReportStale.into());
-            }
-            if !stopped
-                && (execution_revision(reader, RecordKey::PermanentFence(actor))? >= permit.id
-                    || execution_revision(reader, RecordKey::PermanentDrain(actor))? >= permit.id
-                    || runs(reader, object)?
-                        .get(&permit.id)
-                        .is_some_and(|run| run.retiring)
-                    || reader
-                        .get(&RecordKey::PermanentExecutionFence(permit.id))?
-                        .is_some())
-            {
-                return Err(ErrorCode::PermanentReportAuthority.into());
-            }
-            if stopped != report.stop_evidence.is_some() || report.restarts > report.exits {
-                return Err(ErrorCode::InvalidRequest.into());
-            }
-            if let Some(revision) = permit.reservation_revision.filter(|_| !stopped) {
-                let id = permanent_assignment(object, report.replica);
-                if execution_revision(reader, RecordKey::AssignmentRevision(id))? != revision
-                    || reader.get(&RecordKey::AssignmentNode(id))?
-                        != Some(Record::AssignmentNode(actor.node_id))
-                {
-                    return Err(ErrorCode::PermanentReportAuthority.into());
-                }
-            }
-            match value
-                .observed
-                .binary_search_by_key(&report.replica, |item| item.replica)
-            {
-                Ok(index) => {
-                    let before = &value.observed[index];
-                    if before.permit_id == report.permit_id
-                        && (report.sequence <= before.sequence
-                            || report.exits < before.exits
-                            || report.restarts < before.restarts
-                            || (before.state == ReplicaState::Stopped && !stopped))
-                    {
-                        return Err(ErrorCode::PermanentReportStale.into());
-                    }
-                    value.observed[index] = report.clone();
-                }
-                Err(index) => value.observed.insert(index, report.clone()),
-            }
+            validate_report(reader, object, &value, actor, permit, report)?;
+            project_report(&mut value, report.clone());
         }
         FencePermanentExecution {
             replica, permit_id, ..

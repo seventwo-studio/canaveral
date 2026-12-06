@@ -684,7 +684,35 @@ fn samples() -> Golden {
             Actor::Node(node),
             Mutation::UpdatePermanentRun {
                 work,
-                update: PermanentRunUpdate::Resolve(PermanentResolution::Absent),
+                update: PermanentRunUpdate::Resolve(PermanentResolution::Operator),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 4,
+                    exits: 1,
+                    restarts: 0,
+                    state: PermanentObservationState::Absent,
+                    uncertain_if_live: false,
+                }),
+            },
+        ),
+        (
+            Actor::Node(node),
+            Mutation::UpdatePermanentRun {
+                work,
+                update: PermanentRunUpdate::Observe(PermanentObservation {
+                    sequence: 5,
+                    exits: 0,
+                    restarts: 0,
+                    state: PermanentObservationState::Indeterminate {
+                        reason: PermanentHold::Observe,
+                    },
+                    uncertain_if_live: false,
+                }),
             },
         ),
         (
