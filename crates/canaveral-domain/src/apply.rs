@@ -650,17 +650,15 @@ fn apply_command(tx: &mut impl Transaction, command: &CommandV1) -> Decision<Out
         if let Some(record) = tx.get(&RecordKey::Receipt(key.clone()))? {
             let Record::Receipt {
                 fingerprint,
-                mut outcome,
+                outcome,
                 ..
             } = record
             else {
                 return Err(StoreError::Corrupt.into());
             };
             if Some(fingerprint) == operation.map(|op| op.fingerprint) {
-                if let Outcome::V1(Applied::Resource(value)) = &mut outcome {
-                    // Older receipts did not capture member names.
-                    project_member_name(tx, value)?;
-                }
+                // A replay returns the recorded outcome unchanged, whatever
+                // has happened to the resource since.
                 return Ok(outcome);
             }
             return Err(ErrorCode::OperationConflict.into());
