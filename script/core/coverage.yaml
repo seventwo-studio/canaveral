@@ -1351,7 +1351,7 @@ coverage:
       - volume-operation:detach
       - volume-operation:resolve_detach
       - volume-attachment:disk
-      - volume-exposure:DescriptorOnly
+      - volume-exposure:Descriptor
       - volume-outcome:Attached
       - volume-outcome:Detached
       - volume-outcome:Resolved
@@ -1415,12 +1415,34 @@ coverage:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::volume_marker_holds_when_journal_and_watermark_roll_back]
   - capabilities:
-      - volume-floor:copies
-      - volume-floor:deleted_volumes
+      - volume-floor:unplaced
+      - volume-floor:committed
       - feature:local-volume-committed-floors
     checks:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::committed_floors_refuse_a_consistent_restore]
+  - capabilities:
+      - feature:local-volume-fresh-attach-epoch
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::attach_must_raise_the_epoch]
+  - capabilities:
+      - feature:local-volume-issued-floors
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::outcomes_issue_the_floor_to_commit]
+  - capabilities:
+      - volume-confinement:OtherUser
+      - volume-confinement:Sandbox
+      - feature:local-volume-declared-confinement
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::confinement_is_recorded_and_never_exposes_the_path]
+  - capabilities:
+      - feature:local-volume-records-block-empty-start
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::removed_journal_and_watermark_do_not_start_the_root_empty]
   - capabilities:
       - volume-error:UnsupportedFilesystem
       - feature:local-volume-filesystem-check
@@ -1482,6 +1504,11 @@ coverage:
     checks:
       - job: core/storage-local
         tests: [canaveral_storage::local::tests::recovery_removes_only_staging_files_it_can_prove]
+  - capabilities:
+      - feature:local-volume-staging-marker-failure-cleanup
+    checks:
+      - job: core/storage-local
+        tests: [canaveral_storage::local::tests::failed_staging_marker_removes_the_staging_file]
   - capabilities:
       - volume-error:Busy
     checks:
