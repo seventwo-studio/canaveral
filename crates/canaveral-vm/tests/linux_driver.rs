@@ -7,7 +7,8 @@ mod linux {
         qemu::{run_helper, Config, QemuDriver},
         testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut, StopCut},
         Architecture, Boot, BootDisk, Driver, DriverError, ErrorCode, InstanceHandle, Limits,
-        Network, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
+        Network, PinnedWindowsMedia, RunRef, StopOutcome, SupervisorToken, VmSpec, VmState,
+        WindowsBoot, WindowsFirmware, WindowsPhase,
     };
     use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
     use serde_json::{json, Value};
@@ -17,7 +18,7 @@ mod linux {
         fs::{self, File},
         io::{self, BufRead, BufReader, Write},
         os::unix::{
-            fs::{OpenOptionsExt, PermissionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             net::UnixListener,
         },
         path::{Path, PathBuf},
@@ -234,7 +235,7 @@ mod linux {
         }
     }
 
-    fn state(driver: &QemuDriver, handle: &InstanceHandle) -> canaveral_vm::Result<VmState> {
+    fn state(driver: &dyn Driver, handle: &InstanceHandle) -> canaveral_vm::Result<VmState> {
         driver.observe(handle).map(|observation| observation.state)
     }
 
@@ -434,13 +435,39 @@ mod linux {
     }
 
     fn daemon_deadline() {
+        run_daemon_deadline(false);
+    }
+
+    fn windows_daemon_deadline() {
+        run_daemon_deadline(true);
+    }
+
+    fn run_daemon_deadline(windows: bool) {
         let fixture = FixtureState::new();
-        let (handle, dir) = fixture.prepare("");
-        let child = Command::new(std::env::current_exe().unwrap())
+        let executable = std::env::current_exe().unwrap();
+        let driver = if windows {
+            windows_driver(&fixture, executable.clone())
+        } else {
+            fixture.driver()
+        };
+        let (handle, dir) = if windows {
+            let id = Uuid::new_v4();
+            (
+                driver
+                    .prepare(id, &windows_spec(&fixture, id))
+                    .unwrap()
+                    .instance,
+                driver.instance_directory(id),
+            )
+        } else {
+            fixture.prepare("")
+        };
+        let child = Command::new(executable)
             .arg("fixture-daemon")
             .arg(fixture.root())
             .arg(fixture.install.to_string())
             .arg(handle.id.to_string())
+            .arg(if windows { "windows" } else { "kernel" })
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -453,6 +480,7 @@ mod linux {
             dir.join("fixture-armed").exists()
         });
         let guest = fixture_pidfd(&dir, "fixture-pid");
+        let tpm = windows.then(|| fixture_pidfd(&dir, "fixture-tpm-pid"));
         daemon.0.kill().unwrap();
         daemon.0.wait().unwrap();
         assert!(
@@ -478,7 +506,9 @@ mod linux {
             }
         }
         assert!(exited(&guest), "guest pidfd became ready without exit");
-        let driver = fixture.driver();
+        if let Some(tpm) = tpm {
+            eventual(|| exited(&tpm));
+        }
         eventual(|| match state(&driver, &handle) {
             Ok(VmState::Stopped) => true,
             Err(DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable)) => false,
@@ -767,11 +797,506 @@ mod linux {
         }
     }
 
+    fn windows_driver(fixture: &FixtureState, tpm: PathBuf) -> QemuDriver {
+        let mut settings = config(fixture.root(), fixture.install);
+        settings.limits.memory_mib = 8192;
+        QemuDriver::new(settings)
+            .unwrap()
+            .with_test_emulation()
+            .with_swtpm(tpm)
+    }
+
+    fn windows_spec(fixture: &FixtureState, id: Uuid) -> VmSpec {
+        let media = |name: &str| {
+            let path = fixture.temp.path().join(name);
+            let bytes = name.as_bytes();
+            if !path.exists() {
+                fs::write(&path, bytes).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            PinnedWindowsMedia {
+                path,
+                sha256: Sha256::digest(bytes).into(),
+            }
+        };
+        let mut spec = fixture.spec(id);
+        spec.architecture = Architecture::X86_64;
+        spec.vcpus = 2;
+        spec.memory_mib = 4096;
+        spec.serial_log = false;
+        spec.agent_channel = false;
+        spec.network = Network::None;
+        spec.boot = Boot::Windows(Box::new(WindowsBoot {
+            firmware: WindowsFirmware {
+                code: media("firmware"),
+                variables_template: media("initial variables"),
+                secure_boot: true,
+            },
+            installer: media("install disc"),
+            drivers: Some(media("driver disc")),
+            answer: Some(media("answer disc")),
+        }));
+        spec
+    }
+
+    fn windows_prepare(fixture: &FixtureState, driver: &QemuDriver) -> (InstanceHandle, PathBuf) {
+        let id = Uuid::new_v4();
+        let scoped = driver.for_supervisor(&fixture.supervisor);
+        let handle = scoped
+            .prepare(id, &windows_spec(fixture, id))
+            .unwrap()
+            .instance;
+        let directory = driver.instance_directory(id);
+        (handle, directory)
+    }
+
+    fn arm_windows(driver: &dyn Driver, run: &RunRef) {
+        let deadline = driver
+            .continuous_now()
+            .unwrap()
+            .checked_add(Duration::from_secs(30))
+            .unwrap();
+        driver.arm_deadline(run, deadline, 1).unwrap();
+        driver.resume(run).unwrap();
+    }
+
+    fn windows_lifecycle() {
+        let fixture = FixtureState::new();
+        eprintln!("Windows vTPM fixture: stand-in executable");
+        let binary = std::env::current_exe().unwrap();
+        let driver = windows_driver(&fixture, binary.clone());
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        let scope = driver.for_supervisor(&fixture.supervisor);
+        assert_eq!(driver.windows_phase(&handle), Ok(WindowsPhase::Install));
+        fs::remove_file(fixture.temp.path().join("install disc")).unwrap();
+        let run = scope.start_paused(&handle).unwrap();
+        let installer = dir.join("windows-install.iso");
+        assert_eq!(fs::metadata(installer).unwrap().mode() & 0o777, 0o400);
+        assert_eq!(fs::metadata(dir.join("tpm")).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(dir.join("tpm.sock")).unwrap().mode() & 0o077,
+            0
+        );
+        assert_eq!(
+            driver.complete_windows_install(&run, None),
+            Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired))
+        );
+        assert_eq!(
+            driver.complete_windows_install(&run, Some(&fixture.supervisor)),
+            Err(DriverError::Refused(ErrorCode::WindowsInstallUnconfirmed))
+        );
+        let args = fs::read_to_string(dir.join("fixture-windows-media")).unwrap();
+        assert_eq!(args, "2,3,4,5,6");
+        let mut vars = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("firmware-vars.fd"))
+            .unwrap();
+        vars.write_all(b" guest variable").unwrap();
+        fs::write(dir.join("tpm/fixture-persistent"), b"guest TPM data").unwrap();
+        arm_windows(scope.as_ref(), &run);
+        let qemu = fixture_pidfd(&dir, "fixture-pid");
+        let tpm = fixture_pidfd(&dir, "fixture-tpm-pid");
+        assert_eq!(scope.force_stop(&run), Ok(StopOutcome::Stopped));
+        eventual(|| exited(&qemu) && exited(&tpm));
+
+        let owner = dir.join("owner.json");
+        let initial_owner = fs::read(&owner).unwrap();
+        driver
+            .complete_windows_install(&run, Some(&fixture.supervisor))
+            .unwrap();
+        let complete_owner = fs::read(&owner).unwrap();
+        assert_eq!(driver.windows_phase(&handle), Ok(WindowsPhase::Run));
+        // Recreate the crash cut between receipt and owner commit.
+        fs::write(&owner, &initial_owner).unwrap();
+        let reopened = windows_driver(&fixture, binary);
+        assert!(matches!(
+            reopened.windows_phase(&handle),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            reopened
+                .for_supervisor(&fixture.supervisor)
+                .start_paused(&handle),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+        reopened
+            .complete_windows_install(&run, Some(&fixture.supervisor))
+            .unwrap();
+        assert_eq!(fs::read(owner).unwrap(), complete_owner);
+        let receipt = dir.join("windows-installed.json");
+        let retained = dir.join("saved-completion");
+        fs::rename(&receipt, &retained).unwrap();
+        assert!(matches!(
+            reopened.windows_phase(&handle),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+        fs::rename(retained, receipt).unwrap();
+
+        let scope = reopened.for_supervisor(&fixture.supervisor);
+        let next = scope.start_paused(&handle).unwrap();
+        assert_ne!(run.generation, next.generation);
+        assert_eq!(
+            fs::read_to_string(dir.join("fixture-windows-media")).unwrap(),
+            "2,3"
+        );
+        assert_eq!(
+            fs::read(dir.join("firmware-vars.fd")).unwrap(),
+            b"initial variables guest variable"
+        );
+        assert_eq!(
+            fs::read(dir.join("tpm/fixture-persistent")).unwrap(),
+            b"guest TPM data"
+        );
+        assert_eq!(
+            reopened.complete_windows_install(&run, Some(&fixture.supervisor)),
+            Err(DriverError::Refused(ErrorCode::StaleRun))
+        );
+        assert_eq!(scope.force_stop(&next), Ok(StopOutcome::Stopped));
+        scope.destroy(&handle).unwrap();
+        assert!(!dir.exists());
+    }
+
+    fn windows_media_and_host_refusals() {
+        let fixture = FixtureState::new();
+        let binary = std::env::current_exe().unwrap();
+        let driver = windows_driver(&fixture, binary);
+        let id = Uuid::new_v4();
+        let mut spec = windows_spec(&fixture, id);
+        let Boot::Windows(boot) = &mut spec.boot else {
+            unreachable!()
+        };
+        fs::set_permissions(&boot.firmware.code.path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            driver.prepare(id, &spec),
+            Err(DriverError::Refused(ErrorCode::WindowsFirmwareUnavailable))
+        ));
+        assert!(!driver.instance_directory(id).exists());
+        fs::set_permissions(boot_path(&spec, true), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::remove_file(boot_path(&spec, false)).unwrap();
+        assert!(matches!(
+            driver.prepare(id, &spec),
+            Err(DriverError::Refused(ErrorCode::WindowsMediaUnverified))
+        ));
+        assert!(!driver.instance_directory(id).exists());
+        let spec = windows_spec(&fixture, id);
+        assert!(matches!(
+            fixture.driver().prepare(id, &spec),
+            Err(DriverError::Refused(ErrorCode::SwtpmUnavailable))
+        ));
+        assert!(!driver.instance_directory(id).exists());
+        let production = QemuDriver::new(config(fixture.root(), fixture.install)).unwrap();
+        let preflight_refusal = if cfg!(target_arch = "aarch64") {
+            Some(ErrorCode::WrongGuestOs)
+        } else if !production.probe().unwrap().accelerator_present {
+            Some(ErrorCode::KvmIsUnavailable)
+        } else {
+            None
+        };
+        if let Some(code) = preflight_refusal {
+            assert!(
+                matches!(production.prepare(id, &spec), Err(DriverError::Refused(actual)) if actual == code)
+            );
+            assert!(!driver.instance_directory(id).exists());
+        }
+        let mut config = config(fixture.root(), fixture.install);
+        config.qemu_system = PathBuf::from("/bin/false");
+        config.limits.memory_mib = 8192;
+        let unsupported = QemuDriver::new(config)
+            .unwrap()
+            .with_test_emulation()
+            .with_swtpm(std::env::current_exe().unwrap());
+        assert!(matches!(
+            unsupported.prepare(id, &spec),
+            Err(DriverError::Refused(ErrorCode::WindowsHardwareUnavailable))
+        ));
+        assert!(!driver.instance_directory(id).exists());
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        fs::write(dir.join("fixture-block-windows-handoff"), b"").unwrap();
+        let scoped = driver.for_supervisor(&fixture.supervisor);
+        thread::scope(|threads| {
+            let launch = threads.spawn(|| scoped.start_paused(&handle));
+            eventual(|| dir.join("fixture-windows-handoff").exists());
+            let replacement = dir.join("replacement.iso");
+            fs::write(&replacement, b"install disc").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::rename(replacement, dir.join("windows-install.iso")).unwrap();
+            fs::remove_file(dir.join("fixture-block-windows-handoff")).unwrap();
+            assert!(matches!(
+                launch.join().unwrap(),
+                Err(DriverError::Failed(ErrorCode::WindowsMediaUnverified))
+            ));
+        });
+        eventual(|| !matches!(state(scoped.as_ref(), &handle), Ok(VmState::LaunchUnknown)));
+        assert!(!dir.join("fixture-pid").exists());
+    }
+
+    fn boot_path(spec: &VmSpec, firmware: bool) -> PathBuf {
+        let Boot::Windows(boot) = &spec.boot else {
+            unreachable!()
+        };
+        if firmware {
+            boot.firmware.code.path.clone()
+        } else {
+            boot.installer.path.clone()
+        }
+    }
+
+    fn windows_process_death() {
+        for first in ["fixture-pid", "fixture-tpm-pid", "watchdog"] {
+            let fixture = FixtureState::new();
+            let driver = windows_driver(&fixture, std::env::current_exe().unwrap());
+            let (handle, dir) = windows_prepare(&fixture, &driver);
+            let scope = driver.for_supervisor(&fixture.supervisor);
+            let run = scope.start_paused(&handle).unwrap();
+            arm_windows(scope.as_ref(), &run);
+            let qemu = fixture_pidfd(&dir, "fixture-pid");
+            let tpm = fixture_pidfd(&dir, "fixture-tpm-pid");
+            let watchdog = pidfd_open(
+                Pid::from_raw(watchdog_pid(&dir)).unwrap(),
+                PidfdFlags::empty(),
+            )
+            .unwrap();
+            let fd = match first {
+                "fixture-pid" => &qemu,
+                "fixture-tpm-pid" => &tpm,
+                _ => &watchdog,
+            };
+            pidfd_send_signal(fd, Signal::KILL).unwrap();
+            eventual(|| exited(&qemu) && exited(&tpm));
+            eventual(|| {
+                matches!(
+                    scope.observe(&handle).map(|obs| obs.state),
+                    Ok(VmState::Stopped | VmState::ExitedUnverified)
+                )
+            });
+            scope.destroy(&handle).unwrap();
+        }
+    }
+
+    fn windows_journal_cuts() {
+        let fixture = FixtureState::new();
+        let binary = std::env::current_exe().unwrap();
+        let driver = windows_driver(&fixture, binary.clone());
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        let scope = driver.for_supervisor(&fixture.supervisor);
+        let run = scope.start_paused(&handle).unwrap();
+        let journal = dir.join("run.json");
+        let bytes = fs::read(&journal).unwrap();
+        let mut old: Value = serde_json::from_slice(&bytes).unwrap();
+        old["identity"] = Value::Null;
+        old.as_object_mut().unwrap().remove("tpm");
+        fs::write(&journal, serde_json::to_vec(&old).unwrap()).unwrap();
+        let reopened = windows_driver(&fixture, binary.clone());
+        let recovered = reopened.for_supervisor(&fixture.supervisor);
+        assert_eq!(recovered.start_paused(&handle).unwrap(), run);
+        fs::remove_file(&journal).unwrap();
+        let lost = recovered.start_paused(&handle);
+        fs::write(&journal, &bytes).unwrap();
+        assert_eq!(lost.unwrap(), run);
+        fs::remove_file(&journal).unwrap();
+        assert!(recovered.destroy(&handle).is_err());
+        let fence = dir.join("windows-launch.json");
+        let moved = dir.join("saved-fence.json");
+        fs::rename(&fence, &moved).unwrap();
+        assert!(matches!(
+            recovered.observe(&handle),
+            Err(DriverError::OutcomeUnknown(_))
+        ));
+        fs::rename(moved, fence).unwrap();
+        assert_eq!(recovered.force_stop(&run), Ok(StopOutcome::Stopped));
+        recovered.destroy(&handle).unwrap();
+
+        for cut in [
+            "fixture-tpm-before-record",
+            "fixture-windows-fence-cut",
+            "fixture-tpm-before-qemu",
+        ] {
+            let fixture = FixtureState::new();
+            let driver = windows_driver(&fixture, binary.clone());
+            let (handle, dir) = windows_prepare(&fixture, &driver);
+            let scope = driver.for_supervisor(&fixture.supervisor);
+            fs::write(dir.join(cut), b"").unwrap();
+            assert!(scope.start_paused(&handle).is_err());
+            assert!(
+                !dir.join("fixture-pid").exists(),
+                "{cut}: QEMU ran before authorization"
+            );
+            fs::remove_file(dir.join(cut)).unwrap();
+            if cut == "fixture-tpm-before-record" {
+                assert!(
+                    !dir.join("fixture-tpm-pid").exists(),
+                    "swtpm ran before identities were durable"
+                );
+            }
+            if cut == "fixture-tpm-before-qemu" {
+                eventual(|| {
+                    matches!(
+                        scope.observe(&handle).map(|obs| obs.state),
+                        Ok(VmState::ExitedUnverified)
+                    )
+                });
+            }
+            scope.destroy(&handle).unwrap();
+        }
+    }
+
+    fn windows_directory_recovery() {
+        let fixture = FixtureState::new();
+        let executable = std::env::current_exe().unwrap();
+        let driver = windows_driver(&fixture, executable.clone());
+        let id = Uuid::new_v4();
+        let spec = windows_spec(&fixture, id);
+        fs::write(
+            fixture.root().join("fixture-windows-spec"),
+            serde_json::to_vec(&spec).unwrap(),
+        )
+        .unwrap();
+        let stage = fixture.root().join(format!(".windows-stage-{id}"));
+        let reap = fixture.root().join(format!(".windows-reap-{id}"));
+        let directory = driver.instance_directory(id);
+        let crash = |cut: &str, action: &str| {
+            let marker = fixture.root().join(cut);
+            fs::write(&marker, b"").unwrap();
+            let status = Command::new(&executable)
+                .arg("fixture-windows-directory")
+                .arg(fixture.root())
+                .arg(fixture.install.to_string())
+                .arg(id.to_string())
+                .arg(action)
+                .status()
+                .unwrap();
+            fs::remove_file(marker).unwrap();
+            assert_eq!(status.code(), Some(86), "{cut}");
+        };
+
+        crash("fixture-windows-stage-cut", "prepare");
+        assert!(stage.join("firmware-vars.fd").exists());
+        assert!(!directory.exists());
+        crash("fixture-windows-publish-cut", "prepare");
+        assert!(!stage.exists());
+        assert!(stage.with_extension("owner").exists());
+        let mut handle = driver.prepare(id, &spec).unwrap().instance;
+        assert!(!stage.with_extension("owner").exists());
+
+        for cut in [
+            "fixture-windows-destroy-intent",
+            "fixture-windows-destroy-cut",
+            "fixture-windows-reap-cut",
+        ] {
+            crash(cut, "destroy");
+            assert!(reap.with_extension("owner").exists());
+            assert!(matches!(
+                driver.prepare(id, &spec),
+                Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress))
+            ));
+            driver.destroy(&handle).unwrap();
+            assert!(!directory.exists());
+            assert!(!reap.exists());
+            assert!(!reap.with_extension("owner").exists());
+
+            let replacement = driver.prepare(id, &spec).unwrap().instance;
+            assert!(matches!(
+                driver.destroy(&handle),
+                Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+            ));
+            handle = replacement;
+        }
+        driver.destroy(&handle).unwrap();
+    }
+
+    fn windows_directory_child(arguments: &[OsString]) {
+        let [root, install, id, action] = arguments else {
+            panic!("invalid directory case")
+        };
+        let root = PathBuf::from(root);
+        let id = id.to_str().unwrap().parse().unwrap();
+        let mut settings = config(root.clone(), install.to_str().unwrap().parse().unwrap());
+        settings.limits.memory_mib = 8192;
+        let driver = QemuDriver::new(settings)
+            .unwrap()
+            .with_test_emulation()
+            .with_swtpm(std::env::current_exe().unwrap());
+        if action == "prepare" {
+            let spec: VmSpec =
+                serde_json::from_slice(&fs::read(root.join("fixture-windows-spec")).unwrap())
+                    .unwrap();
+            driver.prepare(id, &spec).unwrap();
+        } else {
+            let value: Value = serde_json::from_slice(
+                &fs::read(driver.instance_directory(id).join("owner.json")).unwrap(),
+            )
+            .unwrap();
+            let handle = serde_json::from_value(value["handle"].clone()).unwrap();
+            driver.destroy(&handle).unwrap();
+        }
+        panic!("directory case did not hit crash cut");
+    }
+
+    fn windows_real_tpm_when_available() {
+        let path = PathBuf::from("/usr/bin/swtpm");
+        if !path.is_file() {
+            eprintln!("Windows vTPM: /usr/bin/swtpm absent; stand-in lifecycle exercised");
+            return;
+        }
+        canaveral_vm::qemu::probe_swtpm(&path).unwrap();
+        eprintln!("Windows vTPM: real swtpm with fixture QEMU");
+        let fixture = FixtureState::new();
+        let driver = windows_driver(&fixture, path);
+        let (handle, dir) = windows_prepare(&fixture, &driver);
+        let scope = driver.for_supervisor(&fixture.supervisor);
+        let run = scope.start_paused(&handle).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+        let pid = i32::try_from(saved["tpm"]["pid"].as_i64().unwrap()).unwrap();
+        let tpm = pidfd_open(Pid::from_raw(pid).unwrap(), PidfdFlags::empty()).unwrap();
+        assert!(!exited(&tpm));
+        assert_eq!(scope.force_stop(&run), Ok(StopOutcome::Stopped));
+        assert!(exited(&tpm));
+        scope.destroy(&handle).unwrap();
+    }
+
+    fn swtpm(arguments: &[OsString]) -> io::Result<()> {
+        if arguments
+            .get(1)
+            .is_some_and(|arg| arg == "--print-capabilities")
+        {
+            println!("{}", json!({"features": ["tpm-2.0"]}));
+            return Ok(());
+        }
+        assert_eq!(arguments[1], "--tpm2");
+        assert_eq!(arguments[2], "--tpmstate");
+        let state = arguments[3]
+            .to_str()
+            .unwrap()
+            .strip_prefix("dir=")
+            .unwrap()
+            .strip_suffix(",mode=0600")
+            .unwrap();
+        assert!(state.starts_with("/proc/self/fd/"));
+        fs::write(
+            Path::new(state).join("fixture-opened"),
+            b"state through descriptor",
+        )?;
+        assert_eq!(arguments[4], "--ctrl");
+        assert_eq!(arguments[5], "type=unixio,path=tpm.sock,mode=0600");
+        fs::write("fixture-tpm-pid", std::process::id().to_string())?;
+        let _listener = UnixListener::bind("tpm.sock")?;
+        loop {
+            thread::park();
+        }
+    }
+
     fn daemon(arguments: &[OsString]) {
         let install = arguments[1].to_str().unwrap().parse().unwrap();
-        let driver = QemuDriver::new(config(PathBuf::from(&arguments[0]), install))
-            .unwrap()
-            .with_test_emulation();
+        let windows = arguments.get(3).is_some_and(|arg| arg == "windows");
+        let mut settings = config(PathBuf::from(&arguments[0]), install);
+        if windows {
+            settings.limits.memory_mib = 8192;
+        }
+        let mut driver = QemuDriver::new(settings).unwrap().with_test_emulation();
+        if windows {
+            driver = driver.with_swtpm(std::env::current_exe().unwrap());
+        }
         let dir = driver.instance_directory(arguments[2].to_str().unwrap().parse().unwrap());
         let value: Value =
             serde_json::from_slice(&fs::read(dir.join("owner.json")).unwrap()).unwrap();
@@ -808,6 +1333,21 @@ mod linux {
 
     fn qemu(arguments: &[OsString]) -> io::Result<()> {
         let pos = arguments.iter().position(|arg| arg == "-qmp").unwrap();
+        if arguments[pos + 1] == "stdio" {
+            assert!(arguments.iter().any(|arg| arg == "pc-q35-8.2,smm=on"));
+            assert!(arguments
+                .iter()
+                .any(|arg| arg == "Skylake-Client-noTSX-IBRS,enforce"));
+            let lines = io::stdin()
+                .lock()
+                .lines()
+                .collect::<io::Result<Vec<String>>>()?;
+            assert_eq!(
+                lines,
+                [r#"{"execute":"qmp_capabilities"}"#, r#"{"execute":"quit"}"#]
+            );
+            return Ok(());
+        }
         let path = arguments[pos + 1]
             .to_str()
             .unwrap()
@@ -817,6 +1357,29 @@ mod linux {
             .unwrap();
         let path = Path::new(path);
         let dir = path.parent().unwrap();
+        if arguments.iter().any(|arg| arg == "tpm-tis,tpmdev=tpm0") {
+            let mut ids = Vec::new();
+            for pair in arguments.windows(2).filter(|pair| pair[0] == "-add-fd") {
+                let (fd, set) = pair[1].to_str().unwrap().split_once(",set=").unwrap();
+                let set: u8 = set.parse().unwrap();
+                if set == 1 {
+                    continue;
+                }
+                let bytes = fs::read(format!("/proc/self/fd/{}", fd.strip_prefix("fd=").unwrap()))?;
+                let expected: &[u8] = match set {
+                    2 => b"firmware",
+                    3 => b"initial variables",
+                    4 => b"install disc",
+                    5 => b"driver disc",
+                    6 => b"answer disc",
+                    _ => panic!("unexpected Windows media descriptor"),
+                };
+                assert!(bytes.starts_with(expected));
+                ids.push(set.to_string());
+            }
+            ids.sort();
+            fs::write(dir.join("fixture-windows-media"), ids.join(","))?;
+        }
         let mode = fs::read_to_string(dir.join("fixture-mode")).unwrap_or_default();
         let fd_arg = arguments.iter().position(|arg| arg == "-add-fd").unwrap();
         let base_fd: u32 = arguments[fd_arg + 1]
@@ -1000,6 +1563,25 @@ mod linux {
             "invalid cgroup configuration",
             cgroup_config_requires_cgroupfs,
         ),
+        ("Windows install phases and persistence", windows_lifecycle),
+        (
+            "Windows host refusal and verified media handoff",
+            windows_media_and_host_refusals,
+        ),
+        ("Windows QEMU, TPM and watchdog loss", windows_process_death),
+        (
+            "Windows deadline after launcher loss",
+            windows_daemon_deadline,
+        ),
+        ("Windows launch journal recovery", windows_journal_cuts),
+        (
+            "Windows directory transaction recovery",
+            windows_directory_recovery,
+        ),
+        (
+            "Windows real swtpm when available",
+            windows_real_tpm_when_available,
+        ),
         ("QMP transport faults and S3", qmp_faults),
     ];
 
@@ -1014,9 +1596,20 @@ mod linux {
                     println!("{name}: test");
                 }
             }
+            Some("--case") => {
+                let name = arguments[1].to_str().unwrap();
+                let (_, run) = CASES
+                    .iter()
+                    .find(|(candidate, _)| candidate == &name)
+                    .unwrap();
+                eprintln!("Linux VM fixture {name}");
+                run();
+            }
             Some("create") => image(&arguments),
+            Some("socket") => std::process::exit(i32::from(swtpm(&arguments).is_err())),
             Some("-nodefaults") => std::process::exit(i32::from(qemu(&arguments).is_err())),
             Some("fixture-daemon") => daemon(&arguments[1..]),
+            Some("fixture-windows-directory") => windows_directory_child(&arguments[1..]),
             Some("fixture-descendant") => thread::sleep(Duration::from_secs(20)),
             _ if arguments.iter().any(|arg| arg == "--ignored") => {}
             _ => {

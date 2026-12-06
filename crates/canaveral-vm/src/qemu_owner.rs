@@ -13,6 +13,8 @@ pub(crate) struct Record {
     pub(crate) firmware_code: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_stamp: Option<BaseStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) windows: Option<WindowsOwner>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,6 +24,20 @@ pub(crate) struct BaseStamp {
     pub(crate) size: u64,
     pub(crate) modified: (i64, i64),
     pub(crate) changed: (i64, i64),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct WindowsOwner {
+    pub(crate) immutable: Vec<(String, BaseStamp)>,
+    pub(crate) variables: OwnedPath,
+    pub(crate) tpm: OwnedPath,
+    pub(crate) completed_install: Option<uuid::Uuid>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub(crate) struct OwnedPath {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
 }
 
 #[cfg(test)]

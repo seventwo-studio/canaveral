@@ -11,6 +11,8 @@ pub(crate) use firecracker_ids::FirecrackerPool;
 mod process;
 mod serial;
 mod watchdog;
+mod windows;
+pub use windows::probe_swtpm;
 pub(crate) mod wire;
 
 use crate::{
@@ -87,6 +89,7 @@ pub struct Config {
 #[derive(Clone)]
 pub struct QemuDriver {
     firecracker: Option<FirecrackerPool>,
+    swtpm: Option<PathBuf>,
     supervisor: Option<SupervisorToken>,
     config: Config,
     boot: Uuid,
@@ -98,7 +101,9 @@ pub struct QemuDriver {
 fn read_owner(path: &Path) -> io::Result<Record> {
     let record = disk::read::<OwnerFile<Record>>(path)?
         .into_record(|record| record.supervisor_verifier.is_some())?;
-    if record.firecracker.is_some() && record.supervisor_verifier.is_none() {
+    if (record.firecracker.is_some() && record.supervisor_verifier.is_none())
+        || record.windows.is_some() != record.spec.boot.is_windows()
+    {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(record)
@@ -127,7 +132,7 @@ impl Record {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct Run {
     generation: Uuid,
     boot: Uuid,
@@ -136,6 +141,12 @@ struct Run {
     software: bool,
     cgroup_subtree: Option<PathBuf>,
     identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tpm: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swtpm: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows: Option<crate::WindowsPhase>,
     namespace: process::PidNamespace,
     base_stamp: disk::BaseStamp,
     supervised: bool,
@@ -203,8 +214,51 @@ fn read_optional<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Opti
 }
 
 fn read_run(dir: &Path) -> Result<Option<Run>> {
-    read_optional(&dir.join(RUN))
-        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
+    let load = || -> io::Result<Option<Run>> {
+        let run: Option<Run> = read_optional(&dir.join(RUN))?;
+        let owner = read_owner(&dir.join(RECORD))?;
+        if owner.windows.is_none() {
+            if run.as_ref().is_some_and(|run| run.windows.is_some()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(run);
+        }
+        let fence: Option<Run> = disk::read(&dir.join(windows::LAUNCH_FENCE))?;
+        match (fence, run) {
+            (None, None) => Ok(None),
+            (Some(fence), None) if fence.windows.is_some() => Ok(Some(fence)),
+            (Some(fence), Some(run)) if fence == run && fence.windows.is_some() => Ok(Some(fence)),
+            (Some(fence), Some(run))
+                if fence.windows.is_some()
+                    && fence.identity.is_some()
+                    && run.identity.is_none()
+                    && run.tpm.is_none() =>
+            {
+                let mut pending = fence.clone();
+                pending.identity = None;
+                pending.tpm = None;
+                if pending == run {
+                    return Ok(Some(fence));
+                }
+                Err(io::ErrorKind::InvalidData.into())
+            }
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    };
+    load().map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
+}
+
+fn write_run(dir: &Path, run: &Run) -> io::Result<()> {
+    if run.windows.is_some() {
+        // The independent ownership fence precedes the journal at both
+        // publication cuts. Neither executable can run before both commits.
+        disk::write(&dir.join(windows::LAUNCH_FENCE), &Some(run))?;
+        #[cfg(feature = "testing")]
+        if run.identity.is_some() && dir.join("fixture-windows-fence-cut").exists() {
+            std::process::exit(86);
+        }
+    }
+    disk::write(&dir.join(RUN), run)
 }
 
 fn validate_namespace(run: &Run) -> Result<()> {
@@ -246,6 +300,24 @@ fn read_launch_error(dir: &Path, run: &Run) -> Result<Option<ErrorCode>> {
                 .map(|report| report.code)
         })
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
+}
+
+fn tpm_process(run: &Run) -> Result<Option<Process>> {
+    let unknown = || DriverError::OutcomeUnknown(ErrorCode::CannotVerifyProcessIdentity);
+    match &run.tpm {
+        Some(identity) if run.windows.is_some() => identity.open().map_err(|_| unknown()),
+        None if run.windows.is_none() || run.identity.is_none() => Ok(None),
+        _ => Err(unknown()),
+    }
+}
+
+fn require_live_tpm(run: &Run) -> Result<()> {
+    if run.windows.is_some() && tpm_process(run)?.is_none() {
+        return Err(DriverError::OutcomeUnknown(
+            ErrorCode::CannotVerifyProcessIdentity,
+        ));
+    }
+    Ok(())
 }
 
 fn process_for(run: &Run, boot: Uuid) -> Result<Option<Process>> {
@@ -312,9 +384,97 @@ impl QemuDriver {
             software: false,
             supervisor: None,
             firecracker: None,
+            swtpm: None,
             #[cfg(feature = "testing")]
             cut: Default::default(),
         })
+    }
+
+    /// Use a trusted local swtpm executable for Windows guests.
+    pub fn with_swtpm(mut self, binary: PathBuf) -> Self {
+        self.swtpm = Some(binary);
+        self
+    }
+
+    fn windows_host(&self, spec: &VmSpec) -> Result<&Path> {
+        spec.validate_windows()?;
+        if self.firecracker.is_some()
+            || (!self.software && native_architecture() != Some(Architecture::X86_64))
+        {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
+        if !self.software && !kvm_available() {
+            return Err(DriverError::Refused(ErrorCode::KvmIsUnavailable));
+        }
+        let binary = self
+            .swtpm
+            .as_deref()
+            .ok_or(DriverError::Refused(ErrorCode::SwtpmUnavailable))?;
+        windows::probe_swtpm(binary)?;
+        let Boot::Windows(boot) = &spec.boot else {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        };
+        windows::probe_qemu(&self.config.qemu_system, boot)?;
+        Ok(binary)
+    }
+
+    /// Read the durable installation/media phase for this owned instance.
+    pub fn windows_phase(&self, instance: &InstanceHandle) -> Result<crate::WindowsPhase> {
+        let (_lock, dir, owner) = self.lock_owned(instance)?;
+        if !owner.spec.boot.is_windows() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
+        windows::phase(
+            owner.windows.as_ref().expect("Windows owner validated"),
+            &dir,
+        )
+        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))
+    }
+
+    /// The caller attests that installation completed. Only an executed,
+    /// positively stopped install generation can detach the install media.
+    pub fn complete_windows_install(
+        &self,
+        reference: &RunRef,
+        token: Option<&SupervisorToken>,
+    ) -> Result<()> {
+        let (_lock, dir, owner) = self.lock_owned(&reference.instance)?;
+        authorize_supervisor(
+            owner.supervisor_verifier,
+            token.copied().or(self.supervisor),
+        )?;
+        if !owner.spec.boot.is_windows() {
+            return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+        }
+        let run = matching_run(&dir, reference)?;
+        let mut owner = owner;
+        let windows = owner.windows.as_mut().expect("Windows owner validated");
+        let unavailable = || DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord);
+        let receipt = windows::completion(&dir).map_err(|_| unavailable())?;
+        if windows
+            .completed_install
+            .is_some_and(|id| id != run.generation)
+            || receipt.is_some_and(|id| id != run.generation)
+        {
+            return Err(unavailable());
+        }
+        if run.windows != Some(crate::WindowsPhase::Install)
+            || process_for(&run, self.boot)?.is_some()
+            || !halt_recorded(&dir, &run)?
+            || absent_state(&dir, reference.instance.id, &run, self.boot)? != VmState::Stopped
+            || !windows::executed(&dir, run.generation).map_err(|_| unavailable())?
+        {
+            return Err(DriverError::Refused(ErrorCode::WindowsInstallUnconfirmed));
+        }
+        let persist = |_| DriverError::OutcomeUnknown(ErrorCode::CannotPersistLaunchIntent);
+        if receipt.is_none() {
+            windows::complete(&dir, run.generation).map_err(persist)?;
+        }
+        if windows.completed_install.is_none() {
+            windows.completed_install = Some(run.generation);
+            write_owner(&dir.join(RECORD), &owner).map_err(persist)?;
+        }
+        disk::sync(&dir).map_err(persist)
     }
 
     pub(crate) fn firecracker(config: Config, pool: FirecrackerPool) -> Result<Self> {
@@ -403,6 +563,17 @@ impl QemuDriver {
         let process = process_for(&run, self.boot)?
             .ok_or(DriverError::Refused(ErrorCode::InstanceIsStopped))?;
         let running = name == "cont";
+        if name == "cont"
+            && owner
+                .windows
+                .as_ref()
+                .is_some_and(|windows| windows::phase(windows, &dir).ok() != run.windows)
+        {
+            return Err(DriverError::OutcomeUnknown(
+                ErrorCode::CannotReadLaunchRecord,
+            ));
+        }
+        require_live_tpm(&run)?;
         if running && halt_recorded(&dir, &run)? {
             return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
         }
@@ -418,7 +589,11 @@ impl QemuDriver {
                 .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::PowerdownUnconfirmed))?;
             return Ok(());
         }
-        status_change(&mut qmp, name, running, deadline)
+        status_change(&mut qmp, name, running, deadline)?;
+        if running {
+            record_install_execution(&dir, &run)?;
+        }
+        Ok(())
     }
 
     pub fn system_powerdown(&self, run: &RunRef) -> Result<()> {
@@ -432,6 +607,7 @@ impl QemuDriver {
         base: File,
         base_stamp: disk::BaseStamp,
         deadline: BootInstant,
+        windows_launch: Option<(crate::WindowsPhase, PathBuf)>,
     ) -> Result<()> {
         let generation = Uuid::new_v4();
         #[cfg(feature = "testing")]
@@ -444,6 +620,9 @@ impl QemuDriver {
             software: self.software,
             cgroup_subtree: self.config.cgroup_subtree.clone(),
             identity: None,
+            tpm: None,
+            windows: windows_launch.as_ref().map(|(phase, _)| *phase),
+            swtpm: windows_launch.map(|(_, binary)| binary),
             base_stamp,
             namespace: process::PidNamespace::current()
                 .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::PidNamespaceUnverified))?,
@@ -452,7 +631,7 @@ impl QemuDriver {
             #[cfg(feature = "testing")]
             cut,
         };
-        disk::write(&dir.join(RUN), &run)
+        write_run(dir, &run)
             .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotPersistLaunchIntent))?;
         #[cfg(feature = "testing")]
         if cut == Some(crate::testing::LaunchCut::AfterIntent) {
@@ -514,13 +693,21 @@ impl QemuDriver {
                 BootInstant::after(LOCK_TIMEOUT).min(deadline)
             };
             let (lock, dir, record) = self.lock_owned_until(handle, lock_deadline)?;
-            if self.retiring_identity(handle.id)? {
+            if self.retiring_identity(handle.id)?
+                || windows::reap_pending(&self.config.root, handle.id)?
+            {
                 return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
             }
             authorize_supervisor(record.supervisor_verifier, self.supervisor)?;
             if self.supervisor.is_some() && !paused {
                 return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
             }
+            let phase = record
+                .windows
+                .as_ref()
+                .map(|owner| windows::phase(owner, &dir))
+                .transpose()
+                .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))?;
             if let Some(run) = read_run(&dir)? {
                 validate_namespace(&run)?;
                 if launched {
@@ -530,6 +717,12 @@ impl QemuDriver {
                 }
                 match process_for(&run, self.boot) {
                     Ok(Some(process)) => {
+                        if run.windows != phase {
+                            return Err(DriverError::OutcomeUnknown(
+                                ErrorCode::CannotReadLaunchRecord,
+                            ));
+                        }
+                        require_live_tpm(&run)?;
                         if run.supervised && !paused {
                             return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
                         }
@@ -541,6 +734,7 @@ impl QemuDriver {
                             match qmp.status(qmp_deadline) {
                                 Ok(Status::Prelaunch) if !paused => {
                                     status_change(&mut qmp, "cont", true, qmp_deadline)?;
+                                    record_install_execution(&dir, &run)?;
                                     #[cfg(feature = "testing")]
                                     if run.cut
                                         == Some(crate::testing::LaunchCut::AfterExecutionBeforeAck)
@@ -559,6 +753,10 @@ impl QemuDriver {
                                 }
                                 Ok(_) if paused && !run.supervised => {
                                     return Err(DriverError::Refused(ErrorCode::DeadlineRequired));
+                                }
+                                Ok(Status::Running) => {
+                                    record_install_execution(&dir, &run)?;
+                                    return Ok(run.reference(handle));
                                 }
                                 Ok(_) => return Ok(run.reference(handle)),
                                 Err(_) => {}
@@ -583,7 +781,7 @@ impl QemuDriver {
                                     watchdog::remove_cgroup(handle.id, &run)?;
                                     watchdog::remove_watch_group(handle.id, &run)?;
                                 }
-                                clear_run(&dir)?;
+                                clear_run(&dir, &run)?;
                                 continue;
                             }
                             VmState::Stopped => {
@@ -620,13 +818,20 @@ impl QemuDriver {
                 if !self.software && !kvm_available() {
                     return Err(DriverError::Refused(ErrorCode::KvmIsUnavailable));
                 }
-                if Some(record.spec.architecture) != native_architecture() {
+                if Some(record.spec.architecture) != native_architecture()
+                    && !(record.spec.boot.is_windows() && self.software)
+                {
                     return Err(DriverError::Refused(
                         ErrorCode::KvmRequiresANativeGuestArchitecture,
                     ));
                 }
                 drop(lock);
                 self.verify_firecracker_engine()?;
+                let swtpm = if record.spec.boot.is_windows() {
+                    Some(self.windows_host(&record.spec)?.to_owned())
+                } else {
+                    None
+                };
                 let (base, stamp) = disk::open_base(
                     &record.spec.disk.base,
                     &record.spec.disk.sha256,
@@ -648,8 +853,16 @@ impl QemuDriver {
                         )
                     })?;
                 }
+                let windows_launch =
+                    if let (Some(windows), Some(binary)) = (&current.windows, swtpm) {
+                        windows::verify_assets(windows, &dir)
+                            .map_err(|_| DriverError::Refused(ErrorCode::WindowsMediaUnverified))?;
+                        Some((phase.expect("Windows phase checked"), binary))
+                    } else {
+                        None
+                    };
                 deadline = BootInstant::after(START_TIMEOUT);
-                self.launch(&dir, paused, base, stamp, deadline)?;
+                self.launch(&dir, paused, base, stamp, deadline, windows_launch)?;
                 launched = true;
                 continue;
             }
@@ -674,6 +887,7 @@ impl QemuDriver {
             return watchdog::stop(&dir, id, &run, &process, true);
         }
         if run.boot == self.boot {
+            watchdog::stop_tpm(&run, deadline)?;
             watchdog::empty_cgroup(id, &run)?;
         }
         match absent_state(&dir, id, &run, self.boot)? {
@@ -693,9 +907,13 @@ impl QemuDriver {
         self.config.root.join(format!("{prefix}-{id}"))
     }
 
-    fn finish_firecracker_preparation(&self, id: Uuid) -> Result<()> {
-        if self.firecracker.is_some() {
-            let path = self.firecracker_scratch(FIRECRACKER_STAGE, id);
+    fn finish_preparation(&self, id: Uuid, windows: bool) -> Result<()> {
+        if self.firecracker.is_some() || windows {
+            let path = if windows {
+                windows::stage_path(&self.config.root, id)
+            } else {
+                self.firecracker_scratch(FIRECRACKER_STAGE, id)
+            };
             if path
                 .symlink_metadata()
                 .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
@@ -790,10 +1008,16 @@ impl QemuDriver {
         runtime: Option<crate::firecracker::Runtime>,
     ) -> Result<()> {
         let mut create = || -> io::Result<()> {
-            let stage = self.firecracker_scratch(FIRECRACKER_STAGE, handle.id);
+            let is_windows = spec.boot.is_windows();
+            let durable = is_windows || self.firecracker.is_some();
+            let stage = if is_windows {
+                windows::stage_path(&self.config.root, handle.id)
+            } else {
+                self.firecracker_scratch(FIRECRACKER_STAGE, handle.id)
+            };
             let receipt = stage.with_extension("owner");
             let temporary;
-            let dir = if self.firecracker.is_some() {
+            let dir = if durable {
                 // The receipt precedes every staged artifact. A retry can
                 // discard that generation only on the same supervisor scope.
                 let verifier = self.supervisor.as_ref().map(SupervisorToken::verifier);
@@ -801,7 +1025,7 @@ impl QemuDriver {
                     read_optional::<(Uuid, Option<[u8; 32]>)>(&receipt)?
                 {
                     if installation != self.config.installation
-                        || previous.is_none()
+                        || (!is_windows && previous.is_none())
                         || authorize_supervisor(previous, self.supervisor).is_err()
                     {
                         return Err(io::ErrorKind::PermissionDenied.into());
@@ -848,6 +1072,10 @@ impl QemuDriver {
                 wait_tool(child)?;
                 disk::sync(&overlay)?;
             }
+            let windows = match &spec.boot {
+                Boot::Windows(boot) => Some(windows::stage(boot, dir)?),
+                _ => None,
+            };
             let firmware = if spec.boot == Boot::Efi {
                 self.config.firmware.as_ref()
             } else {
@@ -877,14 +1105,29 @@ impl QemuDriver {
                     spec: spec.clone(),
                     handle: handle.clone(),
                     firmware_code: firmware.map(|fw| fw.code.clone()),
+                    windows,
                     base_stamp: Some(base_stamp),
                     firecracker: runtime.clone(),
                     supervisor_verifier: self.supervisor.as_ref().map(SupervisorToken::verifier),
                 },
             )?;
+            #[cfg(feature = "testing")]
+            if is_windows && self.config.root.join("fixture-windows-stage-cut").exists() {
+                std::process::exit(86);
+            }
             fs::rename(dir, directory)?;
-            if self.firecracker.is_some() {
+            if durable {
                 disk::sync(&self.config.root)?;
+                #[cfg(feature = "testing")]
+                if is_windows
+                    && self
+                        .config
+                        .root
+                        .join("fixture-windows-publish-cut")
+                        .exists()
+                {
+                    std::process::exit(86);
+                }
                 fs::remove_file(receipt)?;
             }
             Ok(())
@@ -917,10 +1160,19 @@ fn wait_tool(mut child: Child) -> io::Result<()> {
     }
 }
 
-fn clear_run(dir: &Path) -> Result<()> {
-    fs::remove_file(dir.join(RUN))
-        .and_then(|_| disk::sync(dir))
-        .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotConfirmLaunchIntentRemoval))
+fn clear_run(dir: &Path, run: &Run) -> Result<()> {
+    let clear = || -> io::Result<()> {
+        match fs::remove_file(dir.join(RUN)) {
+            Ok(()) => disk::sync(dir)?,
+            Err(error) if run.windows.is_some() && error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        if run.windows.is_some() {
+            disk::write(&dir.join(windows::LAUNCH_FENCE), &Option::<Run>::None)?;
+        }
+        Ok(())
+    };
+    clear().map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotConfirmLaunchIntentRemoval))
 }
 
 fn halt_recorded(dir: &Path, run: &Run) -> Result<bool> {
@@ -978,6 +1230,11 @@ fn absent_state(dir: &Path, id: Uuid, run: &Run, boot: Uuid) -> Result<VmState> 
         ));
     }
     watchdog::verify_empty(id, run)?;
+    if tpm_process(run)?.is_some() {
+        return Err(DriverError::OutcomeUnknown(
+            ErrorCode::RunContainmentUnverified,
+        ));
+    }
     let ended = read_optional::<RunEnd>(&dir.join(ENDED))
         .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::RunContainmentUnverified))?
         .filter(|end| end.generation == run.generation);
@@ -994,6 +1251,17 @@ fn absent_state(dir: &Path, id: Uuid, run: &Run, boot: Uuid) -> Result<VmState> 
     } else {
         VmState::Stopped
     })
+}
+
+fn record_install_execution(dir: &Path, run: &Run) -> Result<()> {
+    if run.windows == Some(crate::WindowsPhase::Install)
+        && !windows::executed(dir, run.generation)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotReadLaunchRecord))?
+    {
+        windows::record_execution(dir, run.generation)
+            .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::CannotPersistLaunchIntent))?;
+    }
+    Ok(())
 }
 
 fn status_change(qmp: &mut Qmp, command: &str, running: bool, deadline: BootInstant) -> Result<()> {
@@ -1044,7 +1312,29 @@ impl Driver for QemuDriver {
             return Err(DriverError::Refused(ErrorCode::SupervisorTokenRequired));
         }
         let dir = self.instance_directory(id);
+        if let Boot::Windows(boot) = &spec.boot {
+            spec.validate_windows()?;
+            if self.firecracker.is_some() {
+                return Err(DriverError::Refused(ErrorCode::WrongGuestOs));
+            }
+            if self.record(&dir)?.is_none() {
+                args::validate(spec, &dir)
+                    .map_err(|_| DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec))?;
+                if !process::native_available(&self.config.qemu_system)
+                    || !process::native_available(&self.config.qemu_img)
+                {
+                    return Err(DriverError::Refused(ErrorCode::UnsupportedOrInvalidVmSpec));
+                }
+                self.windows_host(spec)?;
+                windows::verify_sources(boot)?;
+            }
+        }
         let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
+        if windows::reap_pending(&self.config.root, id)?
+            || (!spec.boot.is_windows() && windows::stage_pending(&self.config.root, id)?)
+        {
+            return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
+        }
         if let Some(record) = self.record(&dir)? {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
@@ -1059,7 +1349,7 @@ impl Driver for QemuDriver {
             if self.retiring_identity(id)? {
                 return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
             }
-            self.finish_firecracker_preparation(id)?;
+            self.finish_preparation(id, record.windows.is_some())?;
             // Retry also completes a lost directory fsync reply.
             disk::sync(&self.config.root).map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
@@ -1070,7 +1360,8 @@ impl Driver for QemuDriver {
             || spec.vcpus > self.config.limits.vcpus
             || spec.memory_mib == 0
             || spec.memory_mib > self.config.limits.memory_mib
-            || Some(spec.architecture) != native_architecture()
+            || (Some(spec.architecture) != native_architecture()
+                && !(spec.boot.is_windows() && self.software))
             || if self.firecracker.is_some() {
                 firecracker_adapter::validate_spec(spec, &dir).is_err()
             } else {
@@ -1087,6 +1378,11 @@ impl Driver for QemuDriver {
         let (base, stamp) = disk::open_base(&spec.disk.base, &spec.disk.sha256, None, &dir)
             .map_err(|_| DriverError::Refused(ErrorCode::BaseImageVerificationFailed))?;
         let _lock = retryable_lock(&self.config.root, id, BootInstant::after(LOCK_TIMEOUT))?;
+        if windows::reap_pending(&self.config.root, id)?
+            || (!spec.boot.is_windows() && windows::stage_pending(&self.config.root, id)?)
+        {
+            return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
+        }
         if let Some(record) = self.record(&dir)? {
             if record.handle.installation != self.config.installation
                 || record.handle.id != id
@@ -1101,7 +1397,7 @@ impl Driver for QemuDriver {
             if self.retiring_identity(id)? {
                 return Err(DriverError::Refused(ErrorCode::InstanceStopIsInProgress));
             }
-            self.finish_firecracker_preparation(id)?;
+            self.finish_preparation(id, record.windows.is_some())?;
             disk::sync(&self.config.root).map_err(|_| {
                 DriverError::OutcomeUnknown(ErrorCode::CannotConfirmDurableInstanceDirectory)
             })?;
@@ -1192,6 +1488,7 @@ impl Driver for QemuDriver {
         if process_for(&run, self.boot)?.is_none() {
             return Err(DriverError::Refused(ErrorCode::NoLiveInstanceToArm));
         }
+        require_live_tpm(&run)?;
         let instant = u64::try_from(instant.elapsed().as_nanos())
             .map_err(|_| DriverError::Refused(ErrorCode::DeadlineIsOutOfRange))?;
         watchdog::arm(&dir, run.generation, instant, epoch)
@@ -1246,6 +1543,7 @@ impl Driver for QemuDriver {
                 VmState::Unknown
             }
             Some(process) => {
+                require_live_tpm(&run)?;
                 let deadline = BootInstant::after(QMP_TIMEOUT);
                 match process
                     .qmp(&dir, deadline)
@@ -1299,6 +1597,21 @@ impl Driver for QemuDriver {
                 }
                 return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
             }
+            Err(DriverError::Refused(ErrorCode::InstanceNotOwned))
+                if handle.installation == self.config.installation =>
+            {
+                let _lock = retryable_lock(
+                    &self.config.root,
+                    handle.id,
+                    BootInstant::after(LOCK_TIMEOUT),
+                )?;
+                if !windows::reap_pending(&self.config.root, handle.id)?
+                    || self.record(&self.instance_directory(handle.id))?.is_some()
+                {
+                    return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
+                }
+                return windows::finish_reap(&self.config.root, handle, self.supervisor);
+            }
             result => result?,
         };
         authorize_supervisor(owner.supervisor_verifier, self.supervisor)?;
@@ -1335,6 +1648,15 @@ impl Driver for QemuDriver {
                 std::process::exit(86);
             }
             return self.clear_firecracker_reap(handle.id, Some(handle));
+        }
+        if owner.windows.is_some() {
+            return windows::destroy(
+                &self.config.root,
+                &dir,
+                handle,
+                owner.supervisor_verifier,
+                self.supervisor,
+            );
         }
         let scratch = tempfile::Builder::new()
             .prefix(".reap-")

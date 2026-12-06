@@ -3,7 +3,7 @@ use super::{
     process::{self, Identity, Process, PROCESS_TOKEN_ENV},
     quiet_command, remove_socket,
     wire::{self, BootInstant, Status},
-    AGENT_SOCKET, QMP_SOCKET, QMP_TIMEOUT, RECORD, RUN, WATCH_SOCKET,
+    AGENT_SOCKET, QMP_SOCKET, QMP_TIMEOUT, RECORD, WATCH_SOCKET,
 };
 use crate::{DriverError, Result};
 use crate::{ErrorCode, StopOutcome};
@@ -40,6 +40,7 @@ impl Drop for KillWorkload {
 }
 
 pub(super) const WATCH: &str = "__canaveral-qemu-watch";
+const TPM_BOOTSTRAP: &str = "__canaveral-tpm-exec";
 const BOOTSTRAP: &str = "__canaveral-qemu-exec";
 const IPC_TIMEOUT: Duration = Duration::from_millis(40);
 const QUIT_GRACE: Duration = Duration::from_millis(150);
@@ -81,6 +82,7 @@ pub fn run_helper(arguments: &[OsString]) -> Option<io::Result<()>> {
             result
         })()),
         BOOTSTRAP => Some(bootstrap(&arguments[1..])),
+        TPM_BOOTSTRAP => Some(tpm_bootstrap(&arguments[1..])),
         super::firecracker_adapter::ENTRY => Some(super::firecracker_adapter::run(&arguments[1..])),
         _ => None,
     }
@@ -116,8 +118,41 @@ fn record_unclassified_failure(dir: &Path, generation: Uuid) {
     }
 }
 
+fn authorize_exec() -> io::Result<()> {
+    // EOF means the watchdog died or abandoned launch before authorizing exec.
+    let mut go = [0];
+    io::stdin().read_exact(&mut go)?;
+    if go != [1] {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
+fn tpm_bootstrap(arguments: &[OsString]) -> io::Result<()> {
+    let [cgroup, binary, expected] = arguments else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if !cgroup.is_empty() {
+        fs::write(Path::new(cgroup).join("cgroup.procs"), b"0")?;
+    }
+    authorize_exec()?;
+    os_process::umask(Mode::from_raw_mode(0o077));
+    let token = std::env::var_os(PROCESS_TOKEN_ENV).ok_or(io::ErrorKind::PermissionDenied)?;
+    let mut command = quiet_command(Path::new(binary));
+    let expected = serde_json::from_slice(expected.as_encoded_bytes())?;
+    let state = super::windows::tpm_directory(&expected, Path::new("."))?;
+    rustix::io::fcntl_setfd(&state, rustix::io::FdFlags::empty())?;
+    command
+        .args(super::windows::tpm_args(Path::new(&format!(
+            "/proc/self/fd/{}",
+            state.as_raw_fd()
+        )))?)
+        .env(PROCESS_TOKEN_ENV, token);
+    Err(process::NativeExec::new(&command)?.exec())
+}
+
 fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
-    let [cgroup, fd, stamp, generation, binary, arguments @ ..] = arguments else {
+    let [cgroup, fd, stamp, generation, binary, windows, arguments @ ..] = arguments else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let base = process::take_inherited_base(fd)?;
@@ -140,15 +175,35 @@ fn bootstrap(arguments: &[OsString]) -> io::Result<()> {
         })?;
     }
     let token = std::env::var_os(PROCESS_TOKEN_ENV).ok_or(io::ErrorKind::PermissionDenied)?;
-    // EOF means the watchdog died or abandoned launch before authorizing exec.
-    let mut go = [0];
-    io::stdin().read_exact(&mut go)?;
-    if go != [1] {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    authorize_exec()?;
     os_process::umask(Mode::from_raw_mode(0o077));
     let mut command = quiet_command(Path::new(binary));
     command.args(arguments).env(PROCESS_TOKEN_ENV, token);
+    let _windows_assets = if windows.is_empty() {
+        Vec::new()
+    } else {
+        #[cfg(feature = "testing")]
+        if Path::new("fixture-block-windows-handoff").exists() {
+            fs::write("fixture-windows-handoff", b"")?;
+            let deadline = BootInstant::after(super::START_TIMEOUT);
+            while Path::new("fixture-block-windows-handoff").exists() {
+                if deadline.expired() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                deadline.sleep_slice();
+            }
+        }
+        let (owner, phase) = serde_json::from_slice(windows.as_encoded_bytes())?;
+        super::windows::add_media_descriptors(&owner, phase, &mut command).map_err(|error| {
+            record_failure(
+                Path::new("."),
+                generation,
+                ErrorCode::WindowsMediaUnverified,
+                "private Windows media or variables changed",
+                error,
+            )
+        })?
+    };
     let executable = process::NativeExec::new(&command).map_err(|error| {
         record_failure(
             Path::new("."),
@@ -200,13 +255,18 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     let lock = disk::lock(root, id, BootInstant::after(super::START_TIMEOUT))?;
     disk::private_directory(dir)?;
     let owner = super::read_owner(&dir.join(RECORD))?;
-    let mut run: super::Run = disk::read(&dir.join(RUN))?;
+    let mut run = super::read_run(dir)
+        .map_err(io::Error::other)?
+        .ok_or(io::ErrorKind::NotFound)?;
     let boot = current_boot()?;
     super::validate_namespace(&run).map_err(io::Error::other)?;
     if run.generation != generation
         || owner.handle.id != id
         || run.boot != boot
         || run.identity.is_some()
+        || run.tpm.is_some()
+        || owner.spec.boot.is_windows() != run.windows.is_some()
+        || run.windows.is_some() != run.swtpm.is_some()
         || (owner.supervisor_verifier.is_some() && !run.supervised)
         || (owner.firecracker.is_some()
             && (owner.supervisor_verifier.is_none() || run.cgroup_subtree.is_none()))
@@ -238,6 +298,13 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
             error,
         )
     })?;
+    if let Some(windows) = &owner.windows {
+        super::windows::verify_assets(windows, dir)?;
+        if Some(super::windows::phase(windows, dir)?) != run.windows {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        remove_socket(&dir.join(super::windows::TPM_SOCKET))?;
+    }
     let arguments = if owner.firecracker.is_some() {
         vec![
             super::firecracker_adapter::ENTRY.to_owned(),
@@ -251,6 +318,7 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
             run.software,
             owner.firmware_code.as_deref(),
             base.as_raw_fd(),
+            run.windows.map(|phase| (phase, id)),
         )?
     };
     for path in [
@@ -322,6 +390,13 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
         .arg(serde_json::to_string(&run.base_stamp)?)
         .arg(generation.to_string())
         .arg(&run.qemu)
+        .arg(
+            if let Some(windows) = owner.windows.as_ref().zip(run.windows) {
+                serde_json::to_string(&windows)?
+            } else {
+                String::new()
+            },
+        )
         .args(arguments)
         .current_dir(dir)
         .env(PROCESS_TOKEN_ENV, token.to_string())
@@ -370,8 +445,15 @@ fn watch(dir: &Path, generation: Uuid, base: File) -> io::Result<()> {
     if let Some(stdout) = child.stdout.take() {
         super::serial::collect(stdout, &dir.join(super::SERIAL_LOG));
     }
-    let process = match permit_exec(dir, &mut run, &mut child, token, cgroup.as_deref()) {
-        Ok(process) => process,
+    let (process, _tpm_child) = match permit_exec(
+        dir,
+        &mut run,
+        &mut child,
+        token,
+        cgroup.as_deref(),
+        owner.windows.as_ref().map(|windows| &windows.tpm),
+    ) {
+        Ok(children) => children,
         Err(error) => {
             drop(child.stdin.take());
             let _ = child.kill();
@@ -403,18 +485,101 @@ fn permit_exec(
     child: &mut Child,
     token: Uuid,
     cgroup: Option<&Path>,
-) -> io::Result<Process> {
+    state_owner: Option<&crate::qemu_owner::OwnedPath>,
+) -> io::Result<(Process, Option<TpmChild>)> {
     let identity = Identity::record(child.id(), token, cgroup)?;
     let process = identity.open()?.ok_or(io::ErrorKind::NotFound)?;
+    let tpm = if let Some(binary) = &run.swtpm {
+        let mut command = quiet_command(&run.helper);
+        command
+            .arg(TPM_BOOTSTRAP)
+            .arg(cgroup.map_or_else(|| std::ffi::OsStr::new(""), Path::as_os_str))
+            .arg(binary)
+            .arg(serde_json::to_string(
+                state_owner.ok_or(io::ErrorKind::InvalidData)?,
+            )?)
+            .env(PROCESS_TOKEN_ENV, token.to_string())
+            .current_dir(dir)
+            .stdin(Stdio::piped());
+        process::configure_group_member(&mut command, identity.pid);
+        let tpm = TpmChild(process::spawn_native(&mut command)?);
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-tpm-before-record").exists() {
+            std::process::exit(86);
+        }
+        run.tpm = Some(Identity::record(tpm.0.id(), token, cgroup)?);
+        Some(tpm)
+    } else {
+        None
+    };
     run.identity = Some(identity);
-    disk::write(&dir.join(RUN), run)?;
+    super::write_run(dir, run)?;
     #[cfg(feature = "testing")]
     if run.cut == Some(crate::testing::LaunchCut::AfterIdentityBeforeExec) {
         std::process::exit(1);
     }
-    let mut gate = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    gate.write_all(&[1])?;
-    Ok(process)
+    let mut tpm = tpm;
+    if let Some(sidecar) = &mut tpm {
+        send_permit(&mut sidecar.0)?;
+        let deadline = BootInstant::from_nanos(run.startup_deadline_ns);
+        loop {
+            if sidecar.0.try_wait()?.is_some() || deadline.expired() {
+                return Err(record_failure(
+                    dir,
+                    run.generation,
+                    ErrorCode::SwtpmUnavailable,
+                    "TPM did not become ready",
+                    io::ErrorKind::TimedOut.into(),
+                ));
+            }
+            if super::windows::socket_ready(dir, deadline)? {
+                break;
+            }
+            deadline.sleep_slice();
+        }
+        #[cfg(feature = "testing")]
+        if dir.join("fixture-tpm-before-qemu").exists() {
+            std::process::exit(86);
+        }
+    }
+    send_permit(child)?;
+    Ok((process, tpm))
+}
+
+fn send_permit(child: &mut Child) -> io::Result<()> {
+    child
+        .stdin
+        .take()
+        .ok_or(io::ErrorKind::BrokenPipe)?
+        .write_all(&[1])
+}
+
+struct TpmChild(Child);
+
+impl Drop for TpmChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub(super) fn stop_tpm(run: &super::Run, deadline: BootInstant) -> Result<()> {
+    if let Some(process) = super::tpm_process(run)? {
+        let unknown = |_| DriverError::OutcomeUnknown(ErrorCode::CannotVerifyWorkloadStop);
+        process.signal(Signal::TERM).map_err(unknown)?;
+        if !process
+            .wait_for_exit(BootInstant::after(TERM_GRACE).min(deadline))
+            .map_err(unknown)?
+        {
+            process.signal(Signal::KILL).map_err(unknown)?;
+            if !process.wait_for_exit(deadline).map_err(unknown)? {
+                return Err(DriverError::OutcomeUnknown(
+                    ErrorCode::CannotVerifyWorkloadStop,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn supervise(
@@ -429,12 +594,17 @@ fn supervise(
     let timer = timerfd_create(TimerfdClockId::Boottime, TimerfdFlags::CLOEXEC)?;
     let mut deadline = Deadline::default();
     let mut enforcing = false;
+    let tpm = super::tpm_process(run).map_err(io::Error::other)?;
     loop {
         #[cfg(feature = "testing")]
         if dir.join("fixture-watchdog-error").exists() {
             return Err(io::Error::other("injected watchdog error"));
         }
         if process.exited()? {
+            if run.windows.is_some() {
+                stop_tpm(run, BootInstant::after(TERM_GRACE + KILL_GRACE))
+                    .map_err(io::Error::other)?;
+            }
             process.signal_group(Signal::KILL, true);
             let containment = empty_cgroup(id, run).is_ok();
             if process.group_empty()? {
@@ -463,6 +633,19 @@ fn supervise(
             BootInstant::after(IPC_TIMEOUT).sleep_slice();
             continue;
         }
+        if run.windows.is_some()
+            && tpm
+                .as_ref()
+                .map(Process::exited)
+                .transpose()?
+                .unwrap_or(true)
+        {
+            let _ = stop_inner(dir, id, run, process, Some(root), false);
+            if !process.exited()? {
+                return Err(io::Error::other("TPM exited while QEMU remained live"));
+            }
+            continue;
+        }
         if deadline.instant.is_some_and(BootInstant::expired) {
             // The daemon may be stopped while it holds this lock. The
             // watchdog still signals its pidfd, but cannot certify a QMP
@@ -476,11 +659,14 @@ fn supervise(
             BootInstant::after(IPC_TIMEOUT).sleep_slice();
             continue;
         }
-        let mut fds = [
+        let mut fds = vec![
             process.poll_fd(),
             PollFd::new(&timer, PollFlags::IN),
             PollFd::new(listener, PollFlags::IN),
         ];
+        if let Some(tpm) = &tpm {
+            fds.push(tpm.poll_fd());
+        }
         match poll(&mut fds, None) {
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
@@ -774,6 +960,9 @@ fn stop_inner(
     let confirmation = receive.recv_timeout(qmp_end.remaining()).ok();
     let parent = watchdog_root.is_some();
     let _ = process.wait_for_exit(BootInstant::after(QUIT_GRACE));
+    if run.windows.is_some() && process.exited().map_err(|_| unknown())? {
+        stop_tpm(run, BootInstant::after(TERM_GRACE + KILL_GRACE))?;
+    }
     if !process.exited().unwrap_or(false) || !process.group_empty().unwrap_or(false) {
         process.signal_group(Signal::TERM, parent);
         let deadline = BootInstant::after(TERM_GRACE);
@@ -791,6 +980,9 @@ fn stop_inner(
         }
     }
     empty_cgroup(id, run).map_err(|_| unknown())?;
+    if super::tpm_process(run)?.is_some() {
+        return Err(unknown());
+    }
     if !process.exited().map_err(|_| unknown())? || !process.group_empty().map_err(|_| unknown())? {
         return Err(unknown());
     }
