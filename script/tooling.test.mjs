@@ -35,7 +35,7 @@ test('coordination shards cover each suite once, including suites without durati
   .every(shard => shard.milliseconds === 1000 * shard.files.length));
 });
 
-test('Validate requires a successful result and completion proof from each coordination shard', () => {
+test('Validate requires coordination shard results and completion proofs for shards and core coverage', () => {
  const workflow = readFileSync(new URL('../.github/workflows/validate.yaml', import.meta.url), 'utf8');
  // Job IDs sit two spaces under jobs. Parse the fields used by this contract
  // and decode the gate's inline arrays as JSON, which is also valid YAML.
@@ -62,6 +62,7 @@ test('Validate requires a successful result and completion proof from each coord
 
  const program = gate.match(/<<'JSCODE'\n([\s\S]+?)^          JSCODE$/m)[1];
  const success = Object.fromEntries(needs.map(id => [id, { result: 'success', outputs: { completed: 'true' } }]));
+ success.validate.outputs['core-coverage'] = 'true';
  const gateStatus = results => spawnSync(process.execPath, ['--input-type=module'], {
   input: program,
   env: { ...process.env, RESULTS: JSON.stringify(results), EXPECTED_SHARDS: JSON.stringify(gateShards) },
@@ -72,6 +73,10 @@ test('Validate requires a successful result and completion proof from each coord
   assert.equal(gateStatus({ ...success, [firstShard]: { ...success[firstShard], result } }), 1, result);
  }
  assert.equal(gateStatus({ ...success, [firstShard]: { result: 'success' } }), 1, 'missing completion proof');
+ for (const proof of [undefined, 'false', true]) {
+  const validate = { ...success.validate, outputs: { 'core-coverage': proof } };
+  assert.equal(gateStatus({ ...success, validate }), 1, `invalid core coverage proof: ${JSON.stringify(proof)}`);
+ }
  const missing = { ...success };
  delete missing[firstShard];
  assert.equal(gateStatus(missing), 1, 'missing shard');
