@@ -5,6 +5,12 @@ import Darwin
 import Foundation
 import struct OSLog.Logger
 
+enum ControlLossSource: String {
+    case parentExit = "parent exit"
+    case controlPipe = "control pipe ended"
+    case attachment = "attachment transport failed"
+}
+
 private let fenceLog = Logger(subsystem: "studio.seventwo.canaveral.vmhelper", category: "fence")
 
 struct Rendezvous: Codable, Sendable {
@@ -205,6 +211,10 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
                     requestTermination()
                     return try failureReply("instance_stop_is_in_progress")
                 }
+            } catch PolicyError.installOutcomeUnavailable {
+                configuring = false
+                if !recordStopped() { requestTermination() }
+                return try failureReply(PolicyError.installOutcomeUnavailable.rawValue, kind: "OutcomeUnknown")
             } catch let failure as ConfigurationError {
                 configuring = false
                 if !recordStopped() { requestTermination() }
@@ -325,10 +335,11 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         await supervisor?.sleep() ?? true
     }
 
-    func parentDied(_ pid: Int32) async {
+    func parentDied(_ pid: Int32, source: ControlLossSource = .parentExit) async {
         guard watchedPID == pid, !parentLost else { return }
         parentLost = true
         fenceLog.notice("launcher lost; attempting detach")
+        fenceLog.notice("launcher loss source: \(source.rawValue, privacy: .public)")
         fence.parentLost(parentToken)
         guard rendezvous.grace_nanos > 0, let supervisor else {
             await terminate()
@@ -362,7 +373,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     }
 
     func rejectBrokenAttachment() async {
-        if let watchedPID { await parentDied(watchedPID) }
+        if let watchedPID { await parentDied(watchedPID, source: .attachment) }
     }
 
     func tick() {
@@ -464,7 +475,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
         guard power.install() else { await service.terminate(); exit(2) }
         Task.detached {
             await serve(service, input: .standardInput, output: .standardOutput)
-            await service.parentDied(parent)
+            await service.parentDied(parent, source: .controlPipe)
         }
         while true {
             try? await Task.sleep(for: .milliseconds(10))

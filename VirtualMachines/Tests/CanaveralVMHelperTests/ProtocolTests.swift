@@ -797,12 +797,81 @@ extension ProtocolTests {
         try restarted.reserve(third, in: own(third, in: root, session: session))
     }
 
+    @MainActor func testInstallerCallbackWaitsForLaterFrameworkStop() async throws {
+        let operation = MacInstallerOperation()
+        let installer = ProtocolInstaller(started: expectation(description: "installer started"))
+        let waiting = expectation(description: "success callback received before halt")
+        let earlyEvent = expectation(description: "early delegate event checked")
+        var stopped = false
+        var checks = 0
+        var returned = false
+        let observation = MacInstallStopWait {
+            checks += 1
+            if checks == 2 { earlyEvent.fulfill() }
+            return stopped
+        }
+        let task = Task {
+            try await operation.run(installer) {
+                waiting.fulfill()
+                return await observation.wait(for: .seconds(5))
+            }
+            returned = true
+        }
+        await fulfillment(of: [installer.started], timeout: 2)
+        try XCTUnwrap(installer.completion)(.success(()))
+        await fulfillment(of: [waiting], timeout: 2)
+        XCTAssertFalse(returned)
+        observation.changed.yield(())
+        await fulfillment(of: [earlyEvent], timeout: 2)
+        XCTAssertFalse(returned)
+        stopped = true
+        observation.changed.yield(())
+        try await task.value
+        XCTAssertTrue(returned)
+    }
+
+    @MainActor func testInstallerCallbackWithoutStopKeepsOutcomeUnknown() async throws {
+        let installer = ProtocolInstaller(started: expectation(description: "installer started"))
+        let observation = MacInstallStopWait { false }
+        let task = Task {
+            try await MacInstallerOperation().run(installer) { await observation.wait(for: .zero) }
+        }
+        await fulfillment(of: [installer.started], timeout: 2)
+        try XCTUnwrap(installer.completion)(.success(()))
+        do { try await task.value; XCTFail("installer completed without a proved halt") }
+        catch { XCTAssertEqual(error as? PolicyError, .installOutcomeUnavailable) }
+    }
+
+    #if arch(arm64)
+    @MainActor func testPriorUncertainMacInstallHoldsItsMedia() async throws {
+        let directory = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = directory.appendingPathComponent("disk.raw")
+        let contents = Data("possibly installed disk".utf8)
+        try contents.write(to: disk)
+        let prior = slotTestRun()
+        let run = Reference(instance: prior.instance, generation: UUID())
+        let owner = try JSONSerialization.jsonObject(with: JSONEncoder().encode(prior.instance))
+        let platform = directory.appendingPathComponent("mac-platform.json")
+        let attempt = directory.appendingPathComponent("mac-install-\(prior.generation.uuidString).json")
+        try json(["instance": owner, "hardware": "", "identifier": ""]).write(to: platform)
+        try json(["generation": prior.generation.uuidString, "state": "installing"]).write(to: attempt)
+        for file in [platform, attempt] { XCTAssertEqual(chmod(file.path, 0o600), 0) }
+        let spec = try JSONDecoder().decode(Spec.self, from: json(macSpec()))
+        do {
+            _ = try await MacGuestMaterial.prepare(spec, in: directory, run: run)
+            XCTFail("another install could overwrite uncertain media")
+        } catch { XCTAssertEqual(error as? PolicyError, .installOutcomeUnavailable) }
+        XCTAssertEqual(try Data(contentsOf: disk), contents)
+    }
+    #endif
+
     @MainActor func testNativeInstallerCancellationCancelsProgress() async throws {
         let native = ProtocolGuest()
         let guest: any Guest = native
         XCTAssertFalse(native.installOperation.cancel())
         let installer = ProtocolInstaller(started: expectation(description: "framework installation started"))
-        let task = Task { try await native.installOperation.run(installer) }
+        let task = Task { try await native.installOperation.run(installer, waitForStop: { true }) }
         await fulfillment(of: [installer.started], timeout: 2)
         guest.cancelInstallation()
         XCTAssertTrue(installer.progress.isCancelled)

@@ -65,7 +65,8 @@ public func continuousNanoseconds() -> UInt64 {
     private var installFailure: PolicyError?
     private var installPhase: InstallPhase?
     private var pendingInstallOutcome: (phase: InstallPhase, reason: PolicyError?)?
-    public var installOutcomeUnavailable: Bool { pendingInstallOutcome != nil }
+    private var installOutcomeUnresolved = false
+    public var installOutcomeUnavailable: Bool { pendingInstallOutcome != nil || installOutcomeUnresolved }
     private let beforeExecution: () throws -> Void
 
     public init(guest: any Guest, supervised: Bool, now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
@@ -144,6 +145,12 @@ public func continuousNanoseconds() -> UInt64 {
                     try beforeExecution()
                     try await guest.install()
                 }
+            } catch PolicyError.installOutcomeUnavailable {
+                // Leave the durable in-progress receipt as a hold on the
+                // disk, while fencing this run through the normal stop path.
+                installOutcomeUnresolved = true
+                fenced = true
+                return
             } catch {
                 failure = (error as? PolicyError) ?? .installFailed
             }
@@ -229,7 +236,7 @@ public func continuousNanoseconds() -> UInt64 {
     /// the completion handler is still pending. Never certify a start or
     /// pause that could still be changing the state.
     public var stopConfirmed: Bool {
-        !installOutcomeUnavailable && (!transition || stopTask != nil) && (guest.state == .configured || guest.state == .stopped)
+        pendingInstallOutcome == nil && (!transition || stopTask != nil) && (guest.state == .configured || guest.state == .stopped)
     }
 
     /// The caller can treat true as positive proof of halted vCPUs.

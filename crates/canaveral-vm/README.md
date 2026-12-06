@@ -183,10 +183,10 @@ Prepare with the supervisor token, call `start_paused`, arm the generation,
 then call `AppleDriver::install_macos` for its `RunRef`. Poll
 `observe_macos_install` for the durable installation outcome. While
 `Installing`, renew the deadline as needed. After `Installed`, `resume`
-boots the guest. Replays use the same install operation, and a later
-generation can retry an interrupted install after stop has been proven. The
-disk, auxiliary storage, hardware model copy and machine identifier belong
-to the instance. Restart after a proved stop uses the installed disk and
+boots the guest. Replays use the same install operation. An attempted install
+without a durable installed receipt keeps its media for operator inspection.
+A reinstall uses a new instance. The disk, auxiliary storage, hardware model
+copy and machine identifier belong to the instance. Restart after a proved stop uses the installed disk and
 the same machine identifier.
 
 Use one dedicated host service account across all Canaveral workload pools.

@@ -33,12 +33,24 @@ a reason, and `InstallCancelled`. The in-progress receipt needs matching
 live helper evidence. A failed terminal receipt write holds the slot and
 returns `mac_os_install_outcome_unavailable` until recovery can flush
 both the receipt file and its containing directory.
-Boot only after `Installed`. After a deadline, stop request, or launcher
-loss, the helper requests cancellation and waits for the completion callback.
-Cancellation wins over a later success callback. An interrupted install
-keeps its slot until there is positive stop evidence, even if the independent
-watchdog exits the helper. A new generation rebuilds incomplete media
-after stop has been proven.
+Boot only after `Installed`. After a successful installer callback, the
+helper allows two seconds for Virtualization to report a stopped VM. Delegate
+and state notifications wake the wait. The helper confirms the current
+framework state before publishing the installed receipt. If the wait expires,
+the install outcome stays unknown and the helper uses the ordinary fenced stop
+path. An unconfirmed stop reply can arrive before that path publishes its
+generation-matched proof. The driver checks for the proof within its existing
+three-second stop budget.
+
+After a deadline, stop request, or launcher loss during installation, the
+helper cancels the installer and waits for its callback before attempting a
+framework stop. Cancellation wins over a later success callback. A slot stays
+charged until positive stop evidence, including if the watchdog exits the
+helper. A stopped VM can still have an unknown installation outcome. The
+generation-bound `Installed` receipt is the evidence for reusing an installed
+disk. If an attempt has a receipt but lacks that evidence, the driver holds
+the media for operator inspection. Preserve the disk, inspect any installed
+build independently, and explicitly provision a new instance if reinstalling.
 
 Use one host service account across workload pools. Run
 `--macos-init-empty-slots` as that account before first use or during

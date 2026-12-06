@@ -14,7 +14,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -705,7 +705,7 @@ impl<B: Backend> AppleDriver<B> {
         result
     }
 
-    fn stop_inner(&self, reference: &RunRef) -> Result<StopOutcome> {
+    fn stop_inner(&self, reference: &RunRef, deadline: Instant) -> Result<StopOutcome> {
         let (_lock, directory, mut run) = self.lock_matching(reference)?;
         let cache = self.instance_sessions(reference.instance.id)?;
         let mut sessions = cache.lock().map_err(|_| unknown())?;
@@ -739,7 +739,7 @@ impl<B: Backend> AppleDriver<B> {
                         Request::Stop {
                             run: reference.clone(),
                         },
-                        RPC_BOUND,
+                        RPC_BOUND.min(deadline.saturating_duration_since(Instant::now())),
                         self.supervisor,
                     ) {
                         Ok(Reply::Stopped {
@@ -750,7 +750,10 @@ impl<B: Backend> AppleDriver<B> {
                         _ if !run.macos
                             && session
                                 .channel
-                                .terminate(STOP_BOUND - RPC_BOUND)
+                                .terminate(
+                                    (STOP_BOUND - RPC_BOUND)
+                                        .min(deadline.saturating_duration_since(Instant::now())),
+                                )
                                 .map_err(|_| unknown())? =>
                         {
                             reaped = true;
@@ -766,11 +769,23 @@ impl<B: Backend> AppleDriver<B> {
                 self.helper_exit(&run)
             }
         })();
-        let result = if result.is_err() && self.has_stop_proof(&directory, &run)? {
-            Ok(StopOutcome::Stopped)
-        } else {
-            result
-        };
+        let mut result = result;
+        if result.is_err() {
+            loop {
+                if self.has_stop_proof(&directory, &run)? {
+                    result = Ok(StopOutcome::Stopped);
+                    break;
+                }
+                // A macOS helper may still be stopping the installer VM
+                // after it replies OutcomeUnknown. Wait only for durable
+                // proof of this generation within the original stop budget.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !run.macos || remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
         if reaped || result.is_ok() {
             sessions.remove(&reference.generation);
             self.backend.release(reference);
@@ -945,17 +960,17 @@ impl<B: Backend> Driver for AppleDriver<B> {
         self.mutate(run, Request::Resume { run: run.clone() })
     }
     fn force_stop(&self, reference: &RunRef) -> Result<StopOutcome> {
-        let start = std::time::Instant::now();
+        let deadline = Instant::now() + STOP_BOUND;
         let driver = self.clone();
         let reference = reference.clone();
         let (send, receive) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .spawn(move || {
-                let _ = send.send(driver.stop_inner(&reference));
+                let _ = send.send(driver.stop_inner(&reference, deadline));
             })
             .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))?;
         receive
-            .recv_timeout(STOP_BOUND.saturating_sub(start.elapsed()))
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| DriverError::OutcomeUnknown(ErrorCode::StopTimedOut))?
     }
 
