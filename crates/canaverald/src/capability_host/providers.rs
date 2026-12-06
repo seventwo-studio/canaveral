@@ -1,4 +1,4 @@
-use super::{CapabilityFuture, CapabilityResult};
+use super::{CapabilityFuture, CapabilityResult, DisplayStream};
 use canaveral_capability::{
     Advertisement, Error, Limits, Manifest, Operation, Reply, Request, VERSION,
 };
@@ -17,6 +17,15 @@ pub trait HostCapabilityProvider: Send + Sync {
         channel: Uuid,
         request: Request,
     ) -> CapabilityFuture<'_, Reply>;
+
+    fn open_display(
+        &self,
+        _target: LeaseTarget,
+        _channel: Uuid,
+        _args: canaveral_capability::DisplayFrames,
+    ) -> CapabilityFuture<'_, DisplayStream> {
+        Box::pin(async { Err(ErrorCode::CapabilityUnsupported) })
+    }
 
     /// Discard channel-scoped resources after its in-flight call is dropped.
     fn disconnected(&self, _target: LeaseTarget, _channel: Uuid) {}

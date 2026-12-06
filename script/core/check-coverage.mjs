@@ -163,6 +163,7 @@ function deriveCapabilities(contract, cli) {
     [`${daemon}/capability_host/providers.rs`, 'HostCapabilityProvider'],
     [`${daemon}/capability_host/lifecycle.rs`, 'LifecycleDriver'],
     [`${daemon}/capability_host/lifecycle.rs`, 'LifecycleAuthority'],
+    [`${daemon}/capability_host/rfb.rs`, 'RfbEndpoint'],
     // Register the public driver and adapter traits as their packages land.
   ];
   const replicationSurface = replicationCapabilities();

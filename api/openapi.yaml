@@ -196,6 +196,12 @@ paths:
         cancellation and channel loss. Tickets are single use and scoped to their live lease and channel.
         Network shares the same socket admission and live lease checks. Network streams
         have no Operation-Id, resume cursor, or replay.
+        For Display negotiate canaveral.display.v1 and send one DisplaySubscribe frame
+        within five seconds. Wait for open and grant 4194304 bytes to receive one current
+        image. Buffer the binary chunks after frame and present the PNG only after frame_end
+        and successful verification of the bytes and SHA-256 manifest. Resize precedes
+        the first image with new dimensions. Send close to end the subscription. Send
+        display.close on the capability PUT route to release the view.
       x-authorization:
         - action: invoke_capability
           actors: [lease_key]
@@ -218,6 +224,12 @@ paths:
           control: {$ref: '#/components/schemas/NetworkControl'}
           event: {$ref: '#/components/schemas/NetworkEvent'}
           problem: {$ref: '#/components/schemas/CapabilityFrame'}
+          binary: true
+        canaveral.display.v1:
+          firstRequest: {$ref: "#/components/schemas/DisplaySubscribe"}
+          control: {$ref: "#/components/schemas/DisplayControl"}
+          event: {$ref: "#/components/schemas/DisplayEvent"}
+          problem: {$ref: "#/components/schemas/CapabilityFrame"}
           binary: true
       x-websocket-refusals:
         "4400": [invalid_request, limit_exceeded]
@@ -3083,6 +3095,81 @@ components:
         accept_ms: {type: integer, minimum: 1, maximum: 10000}
         idle_ms: {type: integer, minimum: 1, maximum: 900000}
         lifetime_ms: {type: integer, minimum: 1, maximum: 3600000}
+    DisplaySubscribe:
+      type: object
+      additionalProperties: false
+      required: [channel, request]
+      properties:
+        channel: {$ref: '#/components/schemas/Id'}
+        request:
+          type: object
+          additionalProperties: false
+          required: [version, operation, arguments]
+          properties:
+            version: {const: 1}
+            operation: {const: display.frames}
+            arguments:
+              type: object
+              additionalProperties: false
+              required: [view, cursor, control]
+              properties:
+                view: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                cursor: {type: integer, minimum: 0, maximum: 18446744073709551615}
+                control: {type: integer, minimum: 1, maximum: 18446744073709551615}
+    DisplayControl:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: close}
+        - type: object
+          additionalProperties: false
+          required: [type, bytes]
+          properties:
+            type: {const: credit}
+            bytes: {const: 4194304}
+    DisplayEvent:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {const: open}
+        - type: object
+          additionalProperties: false
+          required: [type, sequence]
+          properties:
+            type: {const: frame_end}
+            sequence: {type: integer, minimum: 1, maximum: 18446744073709551615}
+        - type: object
+          additionalProperties: false
+          required: [type, width, height]
+          properties:
+            type: {const: resize}
+            width: {type: integer, minimum: 1, maximum: 1280}
+            height: {type: integer, minimum: 1, maximum: 1024}
+        - type: object
+          additionalProperties: false
+          required: [type, frame]
+          properties:
+            type: {const: frame}
+            frame:
+              type: object
+              additionalProperties: false
+              required: [sequence, width, height, mime, manifest]
+              properties:
+                sequence: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                width: {type: integer, minimum: 1, maximum: 1280}
+                height: {type: integer, minimum: 1, maximum: 1024}
+                mime: {const: image/png}
+                manifest:
+                  type: object
+                  additionalProperties: false
+                  required: [bytes, sha256]
+                  properties:
+                    bytes: {type: integer, minimum: 1, maximum: 4194304}
+                    sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
     NetworkOpen:
       type: object
       additionalProperties: false

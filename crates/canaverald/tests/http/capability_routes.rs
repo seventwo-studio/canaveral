@@ -4,6 +4,8 @@ use super::*;
 mod lifecycle;
 #[path = "capability_routes/providers.rs"]
 mod providers;
+#[path = "capability_routes/rfb.rs"]
+mod rfb;
 use canaveral_agent_protocol as wire;
 use canaveral_capability::{self as cap, conformance};
 use canaverald::{

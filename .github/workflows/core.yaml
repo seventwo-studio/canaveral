@@ -39,6 +39,20 @@ jobs:
       - run: cargo test -p canaveral-domain -p canaveral-store --all-features --locked
       - run: cargo build -p canaveral-agent --locked
       - run: cargo test -p canaverald --locked
+      - name: Report the RFB parser seed
+        run: cargo test -p canaverald --locked --lib seeded_hostile_frames -- --nocapture
+      - name: Install QEMU for the Unix-socket Display smoke test
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v qemu-system-x86_64; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends qemu-system-x86
+          fi
+      - name: Run RFB against QEMU software emulation
+        if: runner.os == 'Linux'
+        env:
+          CANAVERAL_RFB_QEMU_REQUIRED: '1'
+        run: cargo test -p canaverald --locked --test http display_qemu_software_smoke -- --nocapture
       - name: Check the daemon with an embedded dashboard fixture
         env:
           CANAVERAL_DASHBOARD_DIST: ${{ github.workspace }}/crates/canaverald/tests/fixtures/dashboard

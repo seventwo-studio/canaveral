@@ -1401,6 +1401,54 @@ coverage:
           - http::capability_routes::host_in_flight_streams_end_on_release_expiry_and_preemption
           - http::capability_routes::in_flight_streams_end_on_release_expiry_and_preemption
   - capabilities:
+      - trait:RfbEndpoint.connect
+      - trait:HostCapabilityProvider.open_display
+      - trait:CapabilityHop.open_display
+      - feature:host-rfb-endpoint-privacy
+      - feature:host-display-view-credit-coalescing-and-resize
+      - feature:host-display-same-view-resume
+      - feature:host-display-channel-activity
+      - feature:host-display-qemu-software-endpoint
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::heartbeat_tests::display_delivery_refreshes_the_mixed_channel_idle_deadline
+          - canaverald::capability_host::rfb::tests::superseded_display_images_are_released_while_the_viewer_is_stalled
+          - canaverald::capability_host::rfb::protocol::tests::png_uses_rgb24_and_stays_within_the_maximum_frame
+          - http::capability_routes::rfb::rfb_socket_refuses_public_paths_symlinks_and_regular_files
+          - http::capability_routes::rfb::display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpoint
+          - http::capability_routes::rfb::display_child_endpoint_refuses_excess_credit_and_allows_resume
+          - http::capability_routes::rfb::display_qemu_software_smoke
+  - capabilities:
+      - feature:host-display-live-revocation
+      - feature:host-display-lifecycle-endpoint-generation
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::api::capability_display::tests::revoked_image_has_no_completion_marker
+          - http::capability_routes::rfb::display_truncated_frame_never_completes_after_lease_end
+          - http::capability_routes::rfb::display_restart_ends_the_old_view_and_uses_the_new_endpoint
+  - capabilities:
+      - feature:host-rfb-hostile-parsing-and-io-bounds
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::rfb::protocol::tests::handshake_validates_dimensions_pixel_format_and_name_before_allocation
+          - canaverald::capability_host::rfb::protocol::tests::handshake_refuses_other_versions_security_and_failed_authentication
+          - canaverald::capability_host::rfb::protocol::tests::refuses_oversized_count_sizes_copy_source_and_unrequested_encodings
+          - canaverald::capability_host::rfb::protocol::tests::a_server_stalled_mid_rectangle_hits_the_total_read_deadline
+          - canaverald::capability_host::rfb::protocol::tests::seeded_hostile_frames_stay_within_the_allocated_surface
+          - canaverald::capability_host::rfb::protocol::tests::raw_copy_rect_and_desktop_size_are_bounded
+  - capabilities:
+      - feature:host-rfb-input-mapping-and-budget
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::capability_host::rfb::input::tests::key_table_round_trips_press_and_release_and_refuses_unmapped_keys
+          - canaverald::capability_host::rfb::input::tests::scroll_emits_bounded_wheel_pulses_and_preserves_held_buttons
+          - canaverald::capability_host::rfb::tests::input_budget_refuses_excess_and_refills_once_per_second
+          - http::capability_routes::rfb::display_credit_coalesces_updates_and_input_reaches_only_the_bound_endpoint
+  - capabilities:
       - trait:TargetConnector.lifecycle
       - trait:CapabilityHop.invoke_lifecycle
       - trait:LifecycleDriver.status

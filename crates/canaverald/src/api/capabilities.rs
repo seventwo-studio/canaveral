@@ -311,6 +311,11 @@ async fn upgrade<S: Store + 'static>(
         .any(|value| value == super::capability_network::SUBPROTOCOL)
     {
         super::capability_network::SUBPROTOCOL
+    } else if ws
+        .requested_protocols()
+        .any(|value| value == super::capability_display::SUBPROTOCOL)
+    {
+        super::capability_display::SUBPROTOCOL
     } else if ws.requested_protocols().any(|value| value == SUBPROTOCOL) {
         SUBPROTOCOL
     } else {
@@ -332,6 +337,8 @@ async fn upgrade<S: Store + 'static>(
                 result = async {
                     if protocol == super::capability_network::SUBPROTOCOL {
                         super::capability_network::serve(&state, &mut socket, caller).await
+                    } else if protocol == super::capability_display::SUBPROTOCOL {
+                        super::capability_display::serve(&state, &mut socket, caller).await
                     } else {
                         serve(&state, &mut socket, caller).await
                     }

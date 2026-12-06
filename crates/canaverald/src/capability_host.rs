@@ -15,11 +15,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 
 mod lifecycle;
 mod network;
+mod rfb;
+pub(crate) use rfb::MAX_FRAME_BYTES as DISPLAY_FRAME_BYTES;
+pub use rfb::{DisplayStream, Frame as DisplayImage, RfbEndpoint, RfbProvider, RfbSocket};
 mod providers;
 pub use lifecycle::{
     LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
@@ -98,6 +101,15 @@ pub trait CapabilityHop: Send + Sync {
         channel: Uuid,
         operation: NetworkOperation,
     ) -> CapabilityFuture<'_, NetworkHandle>;
+    fn open_display(
+        &self,
+        _caller: CapabilityCaller,
+        _channel: Uuid,
+        _args: contract::DisplayFrames,
+    ) -> CapabilityFuture<'_, DisplayStream> {
+        Box::pin(async { Err(ErrorCode::CapabilityUnsupported) })
+    }
+
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement>;
     fn invoke(&self, caller: CapabilityCaller, call: CapabilityCall)
         -> CapabilityFuture<'_, Reply>;
@@ -317,6 +329,7 @@ struct Session {
     lifecycle: mpsc::Sender<LifecycleCall>,
     queue_slots: Arc<Semaphore>,
     network: network::Outbound,
+    display_progress: Arc<Notify>,
     state: watch::Receiver<SessionState>,
 }
 
@@ -463,6 +476,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
         let (lifecycle, lifecycle_calls) = mpsc::channel(CAPABILITY_QUEUE_DEPTH);
         let (network, opens, lane) = network::channels();
         let (status, state) = watch::channel(SessionState::Connecting);
+        let display_progress = Arc::new(Notify::new());
         let session = Session {
             channel,
             verifier: caller.verifier,
@@ -470,6 +484,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
             lifecycle,
             queue_slots: Arc::new(Semaphore::new(CAPABILITY_QUEUE_DEPTH)),
             network,
+            display_progress: display_progress.clone(),
             state,
         };
         sessions.insert(scope, session.clone());
@@ -504,7 +519,7 @@ impl<S: Store + 'static> LocalCapabilityHop<S> {
                         &bindings,
                         lifecycle.as_deref(),
                         &status,
-                        Inputs { calls: inbound, opens, network: lane },
+                        Inputs { calls: inbound, opens, network: lane, display_progress },
                     ) => SessionExit::End(error),
                 };
                 bindings.disconnected(caller.target, channel);
@@ -564,6 +579,28 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
         })
     }
 
+    fn open_display(
+        &self,
+        caller: CapabilityCaller,
+        channel: Uuid,
+        args: contract::DisplayFrames,
+    ) -> CapabilityFuture<'_, DisplayStream> {
+        Box::pin(async move {
+            self.check(caller).await?;
+            let mut session = self.session(caller, Some(channel))?;
+            let active = session.ready().await?;
+            let Some(CapabilityProvider::Host(provider)) =
+                active.provider(contract::Operation::DisplayFrames)
+            else {
+                return Err(ErrorCode::CapabilityUnsupported);
+            };
+            let mut stream = provider.open_display(caller.target, channel, args).await?;
+            self.check(caller).await?;
+            stream.progress = Some(session.display_progress);
+            Ok(stream)
+        })
+    }
+
     fn advertisement(&self, caller: CapabilityCaller) -> CapabilityFuture<'_, TargetAdvertisement> {
         Box::pin(async move {
             let _permit = self.advertisements.take(caller.target.scope)?;
@@ -590,7 +627,9 @@ impl<S: Store + 'static> CapabilityHop for LocalCapabilityHop<S> {
             if advertisement.provider(call.request.operation).is_none() {
                 return Ok(Reply::Error(contract::Error::CapabilityUnsupported));
             }
-            if call.request.operation.capability() == contract::Capability::Network {
+            if call.request.operation.capability() == contract::Capability::Network
+                || call.request.operation == contract::Operation::DisplayFrames
+            {
                 return Err(ErrorCode::UpgradeRequired);
             }
             call.request.validate_arguments().map_err(contract_error)?;
@@ -770,6 +809,7 @@ struct Inputs {
     calls: mpsc::Receiver<Pending>,
     opens: mpsc::Receiver<network::Open>,
     network: network::Lane,
+    display_progress: Arc<Notify>,
 }
 
 enum Work {
@@ -806,6 +846,7 @@ async fn run(
         mut calls,
         mut opens,
         mut network,
+        display_progress,
     }: Inputs,
 ) -> ErrorCode {
     let caller = authority.caller;
@@ -876,7 +917,14 @@ async fn run(
             } else {
                 host_idle
             };
-            match tokio::time::timeout_at(when, calls.recv()).await {
+            let call = tokio::select! {
+                call = tokio::time::timeout_at(when, calls.recv()) => call,
+                () = display_progress.notified() => {
+                    host_idle = Instant::now() + CAPABILITY_SESSION_IDLE;
+                    continue;
+                }
+            };
+            match call {
                 Err(_) if poll_guest && refresh < host_idle => break,
                 Err(_) | Ok(None) => return ErrorCode::CapabilityChannelLost,
                 Ok(Some(call)) => {
@@ -922,6 +970,7 @@ async fn run(
         let idle = Instant::now();
         let mut replay = None;
         let mut guest_drift = false;
+        let mut displayed = false;
         let event = loop {
             let outbound = async {
                 loop {
@@ -929,6 +978,10 @@ async fn run(
                         waiting = Some(tokio::select! {
                             Some(call) = calls.recv() => Work::Call(call),
                             Some(open) = opens.recv() => Work::Network(open),
+                            () = display_progress.notified() => {
+                                displayed = true;
+                                return None;
+                            }
                             else => pending().await,
                         });
                     }
@@ -991,6 +1044,9 @@ async fn run(
                 event => break event,
             }
         };
+        if displayed && matches!(event, Ok(None)) {
+            continue;
+        }
         if guest_drift {
             return ErrorCode::CapabilityChannelLost;
         }

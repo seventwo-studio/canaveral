@@ -406,9 +406,10 @@ mutation returns its receipt. A changed request using that number returns
 
 The daemon's default connector refuses with `capability_unavailable`.
 Hosted fixtures exercise the guest and host routes with child processes.
-The real VM transport and power drivers, mesh hop, Display, Input,
-Accessibility, Apps and SSH and VNC/RDP fallbacks remain to be built.
-Native VM acceptance is tracked separately from the hosted fixtures.
+The real VM transport, power and framebuffer bindings, mesh hop, agent-side
+display, gestures, Accessibility, Apps, SSH and RDP fallbacks, clipboard
+and audio remain to be built. Native VM acceptance is tracked separately
+from the hosted fixtures.
 
 ## Lifecycle
 
@@ -535,3 +536,75 @@ those bytes independently. A `close` command on a duplex data socket
 cancels the stream. An abnormal end sends a typed problem followed by a
 WebSocket close frame. Network uses neither Operation-Id nor replay. After channel loss,
 rediscover the channel before explicitly opening a new stream.
+
+## Display and Input
+
+The supervisor binds an `RfbProvider` to an assigned lease target with a
+usable `RfbEndpoint`. The bound operations are advertised alongside any
+guest or other host providers. The Apple driver has no such endpoint and
+does not advertise these operations. Gestures return
+`capability_unsupported`.
+
+`display.open` opens one view per target and accepts a maximum width and
+height up to 1280 × 1024. The client calls `display.frames` on the lease's
+`capability-stream` route with WebSocket subprotocol `canaveral.display.v1`.
+Send the current channel, view ID, a nonzero control identity and the last
+completed frame sequence as the cursor. Use zero for a fresh view. After
+`open`, grant exactly 4,194,304 bytes with a `credit` control to receive at
+most one frame. Each grant is spent on that frame. Wait for it to complete
+before sending another grant.
+
+The stream sends a `frame` descriptor followed by binary chunks of at most
+32 KiB and a `frame_end` event with the same sequence. A descriptor names
+`image/png`, the current dimensions, and the length and SHA-256 digest of
+one complete lossless RGB24 PNG. Verify the manifest and wait for
+`frame_end` before presenting the image. A `resize` precedes the first
+frame with changed dimensions. A reconnect on the same view receives the
+latest frame newer than its cursor. Skipped sequences are normal. Send
+`close` to detach, or invoke `display.close` to release the view.
+
+The node sends at most four full frames a second, each up to 4 MiB. The
+adapter keeps the decoded surface, the newest encoded image and at most
+one snapshot held by the subscribed viewer. The encoder can construct one
+additional image while publishing a replacement. New snapshots replace the
+old ones while the viewer waits for credit. Read and encode work continues
+independently of viewer backpressure. An idle Display WebSocket closes
+after five minutes. Lease revocation interrupts frame delivery and
+prevents an incomplete image from being committed. A Lifecycle restart
+ends the old view with `capability_channel_lost`. Rediscover the channel
+and open a new view on the replacement execution.
+
+Input uses the ordinary lease capability PUT route and ordered mutation
+numbers. Pointer positions are framebuffer pixels. Button bits 0–2 are
+left, middle and right. Bits 3–6 request up, down, left and right scroll
+pulses. Each pulse sends a press and release while preserving held buttons.
+Keys use DOM physical code identifiers for letters, digits, punctuation,
+modifiers, navigation and F1–F12. Unmapped codes are refused. Each call
+allows up to 32 key codes. Text accepts up to 64 printable ASCII characters
+(U+0020 through U+007E), each typed as a press and release. A lease target
+allows 128 RFB input events per one-second window, including scroll pulses
+and text expansion. The node rechecks live lease access for every request.
+The provider writes input within the authorized call and holds no detached
+input queue.
+
+The adapter speaks RFB 3.8, chooses SecurityType None and selects 32-bit
+little-endian pixels with 24-bit RGB color and shifts 16, 8 and 0. It
+decodes Raw and CopyRect plus the DesktopSize pseudo-encoding. Frame and
+rectangle dimensions, source and destination geometry, pixel layout,
+encoding, name length and rectangle count are checked before using them.
+The parser caps the desktop name at 4 KiB, an update at 256 rectangles
+and the combined rectangle area at one surface. There is a three-second
+deadline on each read and write and on the whole handshake or update.
+SecurityType None is allowed on the supervisor's private Unix socket.
+The adapter treats the RFB server as hostile even over that socket.
+
+For QEMU the VM supervisor creates a mode-0700 directory owned by the node
+user, with a fresh socket name for each execution. Launch QEMU with
+`-vnc unix:/absolute/private/path` and no TCP VNC listener. The supervisor
+sets the socket to mode 0600 before passing it to `RfbSocket::connect`.
+The constructor checks the parent, socket type, owner, mode and connected
+peer UID. The supervisor retains the same per-lease provider across
+channel rediscovery and supplies the replacement execution's path after
+Lifecycle restart. Remove the old path only after the old execution has
+ended. The SDK and dashboard must adopt the authenticated subprotocol,
+frame credit and manifest check, and input mappings above.

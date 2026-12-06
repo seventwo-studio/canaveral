@@ -17,10 +17,11 @@ mod watch;
 pub use api::{router, router_with_connector, ApiConfig, API_ROUTES};
 pub use capability_host::{
     AgentConnection, CapabilityCall, CapabilityCaller, CapabilityFuture, CapabilityHop,
-    CapabilityProvider, CapabilityResult, HostCapabilityProvider, LifecycleAttempt,
-    LifecycleAuthority, LifecycleDriver, LifecycleObservation, LifecycleOperation, LifecyclePower,
-    LifecycleProvider, LifecycleSequence, LifecycleStatus, NetworkEvent, NetworkHandle,
-    NetworkOperation, ProviderBindings, TargetAdvertisement, TargetConnector,
+    CapabilityProvider, CapabilityResult, DisplayImage, DisplayStream, HostCapabilityProvider,
+    LifecycleAttempt, LifecycleAuthority, LifecycleDriver, LifecycleObservation,
+    LifecycleOperation, LifecyclePower, LifecycleProvider, LifecycleSequence, LifecycleStatus,
+    NetworkEvent, NetworkHandle, NetworkOperation, ProviderBindings, RfbEndpoint, RfbProvider,
+    RfbSocket, TargetAdvertisement, TargetConnector,
 };
 pub use dashboard::embedded_digest;
 pub use diagnostics::Diagnostics;

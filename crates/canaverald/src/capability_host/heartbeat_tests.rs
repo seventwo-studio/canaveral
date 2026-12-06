@@ -101,6 +101,7 @@ type Worker = (
     DuplexStream,
     tokio::task::JoinHandle<ErrorCode>,
     Arc<ClockProgress>,
+    Arc<Notify>,
 );
 
 async fn worker(store: Arc<Fixture>) -> Worker {
@@ -109,8 +110,10 @@ async fn worker(store: Arc<Fixture>) -> Worker {
     let (status, mut state) = watch::channel(SessionState::Connecting);
     let clock = Arc::new(ClockProgress::default());
     let _ = clock.sample(&*store).await;
+    let progress = Arc::new(Notify::new());
     let task = tokio::spawn({
         let clock = clock.clone();
+        let progress = progress.clone();
         async move {
             let (_network, opens, lane) = network::channels();
             run(
@@ -128,6 +131,7 @@ async fn worker(store: Arc<Fixture>) -> Worker {
                     calls: receive,
                     opens,
                     network: lane,
+                    display_progress: progress,
                 },
             )
             .await
@@ -156,7 +160,7 @@ async fn worker(store: Arc<Fixture>) -> Worker {
         .wait_for(|s| matches!(s, SessionState::Open(_)))
         .await
         .unwrap();
-    (send, peer, task, clock)
+    (send, peer, task, clock, progress)
 }
 
 async fn pong(peer: &mut DuplexStream) {
@@ -190,7 +194,7 @@ fn call(send: &mpsc::Sender<Pending>) -> oneshot::Receiver<CapabilityResult<Repl
 #[tokio::test(start_paused = true)]
 async fn keepalives_preserve_idle_call_and_revalidation() {
     let store = Fixture::new();
-    let (send, mut peer, worker, clock) = worker(store.clone()).await;
+    let (send, mut peer, worker, clock, _) = worker(store.clone()).await;
     pong(&mut peer).await;
     pong(&mut peer).await;
 
@@ -255,7 +259,7 @@ async fn clock_progress_expires_even_when_store_reports_availability() {
 #[tokio::test(start_paused = true)]
 async fn idle_channel_expires_even_when_peer_answers_keepalives() {
     let store = Fixture::new();
-    let (_send, mut peer, worker, _) = worker(store).await;
+    let (_send, mut peer, worker, _, _) = worker(store).await;
     for _ in 1..30 {
         pong(&mut peer).await;
     }
@@ -267,6 +271,21 @@ async fn idle_channel_expires_even_when_peer_answers_keepalives() {
             .unwrap(),
         ErrorCode::CapabilityChannelLost,
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn display_delivery_refreshes_the_mixed_channel_idle_deadline() {
+    let store = Fixture::new();
+    let (_send, mut peer, worker, _, progress) = worker(store).await;
+    for _ in 1..29 {
+        pong(&mut peer).await;
+    }
+    progress.notify_one();
+    for _ in 29..34 {
+        pong(&mut peer).await;
+    }
+    drop(peer);
+    assert_eq!(worker.await.unwrap(), ErrorCode::CapabilityChannelLost);
 }
 
 #[tokio::test(start_paused = true)]
