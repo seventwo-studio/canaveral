@@ -128,6 +128,25 @@ pub(super) fn fixture_mutation(code: &mut [Instruction], hook: &str) {
         Ok("revision") => 0xad,
         Ok("deadline") if hook == "to-outside" => 0x3d,
         Ok("egress") if matches!(hook, "overlay-out" | "from-inside" | "to-outside") => 0x3d,
+        Ok("generation") if hook == "to-outside" => {
+            let compare = Instruction::new(0x5d, 8, 9, 0, 0);
+            let guard = code
+                .iter_mut()
+                .find(|insn| insn.code == compare.code && insn.registers == compare.registers)
+                .unwrap();
+            *guard = Instruction::new(0x05, 0, 0, 0, 0);
+            return;
+        }
+        Ok("relay-deadline") if hook == "to-outside" => {
+            let clear = code
+                .iter()
+                .position(|insn| insn.code == 0x62 && insn.offset == MARK)
+                .unwrap();
+            let relay = code.iter().position(|insn| insn.code == 0x45).unwrap();
+            // Release relay-tagged frames even when their old permit is gone.
+            jump_to(code, relay, clear);
+            return;
+        }
         _ => return,
     };
     // The first deadline branch guards the whole mesh state. Leave the local

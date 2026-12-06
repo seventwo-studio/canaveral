@@ -882,6 +882,7 @@ coverage:
       - feature:linux-mesh-managed-queue-release-fence
       - feature:linux-mesh-live-renewal
       - feature:linux-mesh-egress-mutation-checks
+      - feature:linux-mesh-event-bounded-wire-captures
       - feature:linux-mesh-pin-integrity
     checks:
       - job: core/linux-mesh-wire

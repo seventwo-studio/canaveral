@@ -61,11 +61,13 @@ test('the drift probe uses a fresh capture only after the fence acknowledgement'
       scratch=$(mktemp -d)
       trap 'rm -rf "$scratch"' EXIT
       a=left
+      b=right
+      wire_a=filter
       command_to() {
         [[ $* == '1 reject-live-gate ^OK reject-live-gate$' ]]
         echo 'DRIFT_FENCE generation=17->18' >"$scratch/1.log"
       }
-      start_drift_capture() {
+      start_capture() {
         echo "capture start: $(basename "$1")"
         capture=42
         if [[ $PING_STATUS == 1 ]]; then echo '0 packets captured'; else echo '1 packet captured'; fi >"$1"
@@ -93,7 +95,7 @@ test('the drift probe uses a fresh capture only after the fence acknowledgement'
       'capture end: 42',
       ...(pingStatus === 0 ? [
         'WIRE_ASSERT_FAIL drift',
-        'expected zero new A datagrams (length any) / saw 1 at the far uplink',
+        'expected 0 matching packets in drift-wire.log / captured 1',
       ] : []),
       '',
     ].join('\n'));

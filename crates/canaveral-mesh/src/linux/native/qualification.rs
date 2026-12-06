@@ -341,6 +341,15 @@ fn linux_wire_fixture() {
                 mesh.set_gate(None).unwrap();
                 println!("OK close");
             }
+            ["keep-permits-on-death"] => {
+                assert_eq!(
+                    std::env::var("MESH_FIXTURE_MUTATION").as_deref(),
+                    Ok("killed")
+                );
+                assert!(mesh.gate.is_some_and(|gate| clock.now() < gate.deadline));
+                mesh.adapter.gate.keep_permits_on_death().unwrap();
+                println!("OK keep-permits-on-death");
+            }
             ["reject-gate" | "reject-live-gate"] => {
                 let stamp = mesh.enforced().unwrap();
                 let before = mesh.adapter.gate.state().unwrap();

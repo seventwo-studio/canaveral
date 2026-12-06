@@ -378,6 +378,19 @@ impl KernelGate {
         }
     }
 
+    #[cfg(all(test, feature = "linux-wire-tests"))]
+    pub(super) fn keep_permits_on_death(&self) -> io::Result<()> {
+        for (index, hook) in self.hooks.iter().enumerate() {
+            if let Some(permit) = &hook.permit {
+                object(
+                    &self.directory.join(format!("fixture-permit-{index}")),
+                    Some(permit),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn relay_permit(&self, mark: u32, generation: u32, deadline: u64) -> io::Result<()> {
         let mut bytes = [0; RELAY_LEN];
         put64(&mut bytes, 0, deadline);

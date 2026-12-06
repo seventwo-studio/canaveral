@@ -345,7 +345,10 @@ release have no measured deadline bound yet and are part of the hardware trial.
 The kernel reads `bpf_ktime_get_boot_ns`. A suspended or stopped process is
 unnecessary for expiry. Each hook has a pinned deny link. The preceding
 permit link is held only by a close-on-exec daemon descriptor, so process
-death removes permission and leaves deny installed. Restart verifies the
+death removes permission and leaves deny installed. After the process is reaped,
+the permit descriptors are closed and new traffic reaching the managed hooks
+is dropped even if the old deadline is still in the future. Frames already
+past the release hook can still reach the uplink. Restart verifies the
 owned interface, reciprocal veth, TCX links and deny program tags, then opens
 the journal with admission closed. Each pinned link has a program pin whose
 ID and tag must match the link and a freshly loaded deny program. An older
@@ -406,14 +409,14 @@ availability, first-grant and revision fencing, ten live renewals with traffic
 in both directions, removal and rotation, refusal to reopen after drift, a
 stopped and killed daemon, restart, relayed UDP, deadline and generation drops
 with an ordinary WireGuard datagram held in netem, ownership and uninstall.
-Far-uplink captures check fenced egress independently of the reply path. The
-drift check starts an empty capture after the adapter acknowledges the failed
-renewal and the new fence generation. It then sends a new overlay probe and
-requires zero WireGuard datagrams at the far uplink.
-Test binaries repeat selected scenarios with the egress, revision or release
-deadline check disabled individually, or with the grant left live after the
-same native drift rejection. Each mutation must fail its corresponding wire
-assertion. The required mesh-control matrix also runs the pure netlink codec
+Far-uplink captures check fenced egress independently of the reply path. Each
+probe opens its own capture after the transition it tests, including the drift
+acknowledgement and process reap. The queue checks arm before enqueueing their
+marked datagrams and keep the same capture through the release opportunity.
+The fixture reruns each denial with its admission or revocation condition
+removed. In the death mutation, temporary pins preserve the permit links
+across process reap. Each mutation must fail its corresponding wire assertion.
+The required mesh-control matrix also runs the pure netlink codec
 and instruction tests on Ubuntu, macOS and Windows. The hosted runner
 cannot establish physical suspend behavior or downstream NIC buffering.
 For trial 3, put an authorized physical Linux test node to sleep with
