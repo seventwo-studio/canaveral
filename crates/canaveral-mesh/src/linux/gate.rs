@@ -353,12 +353,14 @@ impl KernelGate {
             let Some(mode) = hook.mode else {
                 continue;
             };
-            #[allow(unused_mut)]
-            let mut instructions =
+            #[cfg(not(all(test, feature = "linux-wire-tests")))]
+            let instructions =
                 program::admit(mode, self.state_map.as_raw_fd(), self.relay_map.as_raw_fd());
             #[cfg(all(test, feature = "linux-wire-tests"))]
-            program::fixture_mutation(
-                &mut instructions,
+            let instructions = program::fixture_admit(
+                mode,
+                self.state_map.as_raw_fd(),
+                self.relay_map.as_raw_fd(),
                 hook.path.file_name().unwrap().to_str().unwrap(),
             );
             let prog = load(&instructions, hook.attach_type)?;

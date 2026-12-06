@@ -871,6 +871,7 @@ coverage:
           - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
           - linux-mesh-fixture::the fixture grants the acknowledged revision after drift recovery
           - linux-mesh-fixture::the drift probe uses a fresh capture only after the fence acknowledgement
+          - linux-mesh-fixture::failure footer identifies the assertion command status and stderr
   - capabilities:
       - mesh-linux-operation:LinuxAdapter.set_gate
       - mesh-linux-operation:LinuxClock.open
@@ -912,6 +913,7 @@ coverage:
           - canaveral_mesh::linux::wire::tests::peer_batches_replace_once_and_preserve_every_host_route
           - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
           - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
+          - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
 
 unhosted:
   - capability: linux-mesh-physical-suspend

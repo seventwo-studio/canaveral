@@ -22,32 +22,57 @@ assert_drift_fence() {
 
 assert_closed_wire() {
   local label=$1 log="$scratch/$1-wire.log" ping_status=0
+  local -a probe=(ip netns exec "$a" ping -n -c1 -W1 -w1 10.123.42.2)
   start_capture "$log" "$b" uplink 3 "$wire_a"
-  ip netns exec "$a" ping -n -c1 -W1 -w1 10.123.42.2 >/dev/null || ping_status=$?
+  "${probe[@]}" >/dev/null || ping_status=$?
   assert_capture "$label" "$log" "$capture" 0
   capture=''
   if [[ $ping_status != 1 ]]; then
     failure="expected post-fence overlay ping to time out / ping exit $ping_status"
+    printf -v failure_command '%q ' "${probe[@]}"
+    failure_status=$ping_status
     return 1
   fi
 }
 
 assert_capture() {
   local label=$1 log=$2 pid=$3 expected=$4 status=0 packets
+  local command
+  command=$(sed -n '1s/^Command: //p' "$log")
   wait "$pid" || status=$?
   if [[ $status != 0 && $status != 124 ]] || ! grep -Fxq '0 packets dropped by kernel' "$log" ||
     ! packets=$(awk '/^[0-9]+ packets? captured$/ { print $1; n++ } END { if (n != 1) exit 1 }' "$log"); then
     failure="expected completed lossless capture in ${log##*/} / tcpdump status $status or missing capture totals"
+    failure_command=${command:-"wait $pid (capture ${log##*/})"}
+    failure_status=$status
+    failure_output=$log
     return 1
   fi
   # Count all packets accepted by the capture filter, even if the ping received a reply.
   if [[ $packets != "$expected" ]]; then
     echo "WIRE_ASSERT_FAIL $label" >&2
     failure="expected $expected matching packets in ${log##*/} / captured $packets"
+    failure_command=${command:-"wait $pid (capture ${log##*/})"}
+    failure_status=$status
+    failure_output=$log
     echo "$failure" >&2
     delivery_state >&2
     return 1
   fi
+  if [[ ${MESH_FIXTURE_MUTATION:-} == "$label" ]]; then
+    failure="mutation escaped / capture matched the unmutated expectation"
+    failure_command=${command:-"wait $pid (capture ${log##*/})"}
+    failure_status=$status
+    failure_output=$log
+    return 1
+  fi
+}
+
+report_failure() {
+  local result=$1 details=$2
+  printf 'FAILED: %s: %s\nCommand: %s\nExit status: %s\nStderr or capture output (last 14 lines):\n%s\n' \
+    "$assertion" "${failure:-expected fixture success / exit $result}" \
+    "${failure_command:-exit $result}" "${failure_status:-$result}" "${details:-(empty)}" >&2
 }
 
 # Let the portable regressions exercise fixture sequencing without creating namespaces.
@@ -104,14 +129,19 @@ b="cnv-mesh-b-$$"
 pida='' pidb='' capture='' far_capture='' flow_a='' flow_b='' mounted=''
 assertion='preflight'
 failure=''
+failure_command='' failure_status='' failure_output=''
+stage_stderr="$scratch/stage-stderr.log"
+exec {report_fd}>&2 2>"$stage_stderr"
 stage() {
   assertion=$1
+  : >"$stage_stderr"
   echo "ASSERT $assertion"
 }
 
 record_failure() {
-  if [[ -z $failure ]]; then
-    failure="expected successful command / $2 exited $1"
+  if [[ -z $failure_command ]]; then
+    failure_command=$2
+    failure_status=$1
   fi
 }
 
@@ -119,6 +149,7 @@ trap 'record_failure "$?" "$BASH_COMMAND"' ERR
 cleanup() {
   local result=$?
   trap - EXIT ERR
+  exec 2>&"$report_fd"
   if [[ $result != 0 ]]; then
     echo "Mesh wire test failed. Fixture and capture logs:" >&2
     for log in "$scratch"/*.log; do
@@ -137,15 +168,23 @@ cleanup() {
     if ! umount "$pins"; then
       echo "Could not unmount fixture bpffs at $pins" >&2
       result=1
-      failure="expected bpffs unmounted / umount failed at $pins"
+      if [[ -z $failure_command ]]; then
+        failure="expected bpffs unmounted / umount failed at $pins"
+        record_failure 1 "umount $pins"
+      fi
     fi
   fi
+  local details
+  details=$(tail -n 14 "${failure_output:-$stage_stderr}" 2>/dev/null || true)
   if ! rm -rf "$scratch"; then
     result=1
-    failure="expected fixture directory removed / cleanup failed at $scratch"
+    if [[ -z $failure_command ]]; then
+      failure="expected fixture directory removed / cleanup failed at $scratch"
+      record_failure 1 "rm -rf $scratch"
+    fi
   fi
   if [[ $result != 0 ]]; then
-    echo "FAILED: $assertion: ${failure:-expected fixture success / exit $result}" >&2
+    report_failure "$result" "$details"
   fi
   exit "$result"
 }
@@ -236,7 +275,7 @@ invoke() {
 poll_log() {
   local file=$1 after=$2 pattern=$3
   for ((attempt=0; attempt<200; attempt++)); do
-    if tail -n "+$((after + 1))" "$file" | grep -Eq "$pattern"; then return 0; fi
+    if [[ -f $file ]] && tail -n "+$((after + 1))" "$file" | grep -E "$pattern" >/dev/null; then return 0; fi
     if grep -q 'panicked at' "$file"; then break; fi
     sleep .05
   done
@@ -261,6 +300,9 @@ start() {
   if ! poll_log "$log" 0 '^OK ready$'; then
     echo "Mesh adapter in namespace $ns failed to become ready. Adapter output follows:" >&2
     cat "$log" >&2
+    printf -v failure_command 'invoke %q %q %q' "$ns" "$node" "$key"
+    failure_status=1
+    failure_output=$log
     return 1
   fi
 }
@@ -269,8 +311,19 @@ command_to() {
   local node=$1 text=$2 pattern=$3
   local log="$scratch/$node.log" offset
   offset=$(wc -l <"$log")
+  if [[ $text =~ ^gate\ ([0-9]+)\ ([0-9]+)$ ]]; then
+    pattern="^OK gate [0-9]+ ${BASH_REMATCH[1]} ${BASH_REMATCH[2]}$"
+  fi
   if [[ $node == 1 ]]; then printf '%s\n' "$text" >&3; else printf '%s\n' "$text" >&4; fi
-  poll_log "$log" "$offset" "$pattern"
+  local status=0
+  poll_log "$log" "$offset" "$pattern" || status=$?
+  if [[ $status != 0 ]]; then
+    printf -v failure_command 'fixture node %q: %s' "$node" "$text"
+    failure_status=$status
+    # Keep the actual panic in the tail even when libtest prints a footer.
+    sed -n '/panicked at/,+2p' "$log" >&2
+    return "$status"
+  fi
 }
 
 delivery_state() {
@@ -293,11 +346,16 @@ delivery_state() {
 }
 
 expect_ping() {
-  local ns=$1 address=$2 attempt
+  local ns=$1 address=$2 attempt status=0
+  local -a probe=(ip netns exec "$ns" ping -n -c1 -W1 -w1 "$address")
   for ((attempt=0; attempt<15; attempt++)); do
-    if ip netns exec "$ns" ping -n -c1 -W1 -w1 "$address" >/dev/null; then return 0; fi
+    "${probe[@]}" >/dev/null && return 0
+    status=$?
+    [[ $status == 1 ]] || break
   done
   failure="expected overlay delivery from $ns to $address / no echo reply"
+  printf -v failure_command '%q ' "${probe[@]}"
+  failure_status=$status
   echo "$failure" >&2
   delivery_state >&2
   return 1
@@ -310,10 +368,18 @@ transport_672='udp[4:2] = 680'
 
 start_capture() {
   local log=$1 ns=$2 iface=$3 duration=$4 filter=$5
-  ip netns exec "$ns" timeout -k 2 -s INT "$duration" tcpdump --immediate-mode -n -l -tt -c1 \
-    -i "$iface" "$filter" >"$log" 2>&1 &
+  local -a command=(ip netns exec "$ns" timeout -k 2 -s INT "$duration" tcpdump --immediate-mode -n -l -tt -c1 -i "$iface" "$filter")
+  printf 'Command: %s\n' "$(printf '%q ' "${command[@]}")" >"$log"
+  "${command[@]}" >>"$log" 2>&1 &
   capture=$!
-  poll_log "$log" 0 "listening on $iface"
+  local status=0
+  poll_log "$log" 0 "listening on $iface" || status=$?
+  if [[ $status != 0 ]]; then
+    printf -v failure_command '%q ' "${command[@]}"
+    failure_status=$status
+    failure_output=$log
+    return "$status"
+  fi
 }
 
 assert_existing_session() {
@@ -338,6 +404,7 @@ assert_flow_loss() {
 
 wait_deadline() {
   local deadline=$1
+  [[ $deadline =~ ^[0-9]+$ ]]
   for ((attempt=0; attempt<200; attempt++)); do
     if awk -v deadline="$deadline" 'NR == 1 { exit !(1000*$1 >= deadline+30) }' /proc/uptime; then
       return 0
@@ -346,6 +413,25 @@ wait_deadline() {
   done
   echo "Boot clock did not reach the deadline" >&2
   return 1
+}
+
+wait_stopped() {
+  local pid=$1 attempt
+  for ((attempt=0; attempt<200; attempt++)); do
+    if awk '$1 == "State:" { stopped=($2 == "T") } END { exit !stopped }' "/proc/$pid/status"; then return 0; fi
+    sleep .05
+  done
+  echo "Process $pid did not reach the stopped state" >&2
+  record_failure 1 "wait_stopped $pid"
+  return 1
+}
+
+assert_netem_backlog() {
+  ip netns exec "$a" tc -s qdisc show dev g-in | grep -E 'backlog [1-9][0-9]*b [1-9][0-9]*p' >/dev/null
+}
+
+assert_netem_released() {
+  ip netns exec "$a" tc -s qdisc show dev g-in | grep -E 'Sent [1-9][0-9]* bytes [1-9][0-9]* pkt' >/dev/null
 }
 
 key_fixture() {
@@ -371,12 +457,13 @@ grep -q '^OK foreign$' "$scratch/unmarked.log"
 ip -n "$a" -d link show mesh-wg >"$scratch/unmarked-link.log"
 if grep -q 'alias ' "$scratch/unmarked-link.log"; then
   echo "Adapter marked an existing unowned WireGuard link" >&2
+  record_failure 0 "grep -q 'alias ' $scratch/unmarked-link.log"
   exit 1
 fi
 ip -n "$a" link set mesh-wg alias foreign-fixture
 (invoke "$a" 1 11 MESH_EXPECT_FOREIGN=1) >"$scratch/foreign.log" 2>&1
 grep -q '^OK foreign$' "$scratch/foreign.log"
-ip -n "$a" -d link show mesh-wg | grep -q 'alias foreign-fixture'
+ip -n "$a" -d link show mesh-wg | grep 'alias foreign-fixture' >/dev/null
 ip -n "$a" link del mesh-wg
 ip -n "$a" link add other-wg type wireguard
 ip -n "$a" link set other-wg alias foreign-fixture
@@ -395,8 +482,8 @@ created_index=$(ip -n "$a" -o link show mesh-wg | awk -F: '{print $1}')
 start "$a" 1 11
 [[ $(ip -n "$a" -o link show mesh-wg | awk -F: '{print $1}') == "$created_index" ]]
 [[ ! -e $intent ]]
-ip -n "$a" -d link show other-wg | grep -q 'alias foreign-fixture'
-ip -n "$a" -d link show mesh-wg | grep -q "alias canaveral/$installation/"
+ip -n "$a" -d link show other-wg | grep 'alias foreign-fixture' >/dev/null
+ip -n "$a" -d link show mesh-wg | grep "alias canaveral/$installation/" >/dev/null
 start "$b" 2 22
 command_to 1 "apply 1 2 $key_b 3 $key_spare" '^OK apply 1$'
 command_to 2 "apply 1 1 $key_a" '^OK apply 1$'
@@ -408,6 +495,7 @@ stage "default drop and required revision ahead"
 # A leaked WireGuard handshake would reach B even if B cannot reply.
 if [[ ${MESH_FIXTURE_MUTATION:-} == default ]]; then gate_applied 1 60000; fi
 assert_closed_wire default
+stage "grant requiring a newer revision blocks egress"
 command_to 1 'gate 2 60000' '^OK gate '
 # Initiate from A on the newly reset peer so rekey backoff cannot fake this drop.
 assert_closed_wire revision
@@ -489,6 +577,7 @@ stage "expired grant drops A's egress while the daemon is stopped"
 gate_applied 1 5000
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
 kill -STOP "$pida"
+wait_stopped "$pida"
 expect_ping "$a" 10.123.42.2
 wait_deadline "$deadline"
 # A's own ping would emit a WireGuard transport packet with the egress hooks open.
@@ -505,15 +594,16 @@ capture=''
 
 stage "ordinary WireGuard datagram queued before expiry is dropped without renewal"
 ip netns exec "$a" tc qdisc add dev g-in root netem delay 3000ms
+start_capture "$scratch/deadline-wire.log" "$b" uplink 5 "$wire_a and $transport_672"
 gate_applied 1 1500
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
-start_capture "$scratch/deadline-wire.log" "$b" uplink 5 "$wire_a and $transport_672"
 ip netns exec "$a" ping -n -c1 -W1 -w1 -s601 10.123.42.2 >/dev/null || true
-ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
+assert_netem_backlog
 wait_deadline "$deadline"
 # A marked WG transport datagram would cross to B if the release deadline check were removed.
 assert_capture deadline "$scratch/deadline-wire.log" "$capture" 0
 capture=''
+assert_netem_released
 ip netns exec "$a" tc qdisc del dev g-in root
 
 stage "normal WG queue from a closed generation stays excluded after fresh admission"
@@ -522,13 +612,14 @@ expect_reconnect "$a" 10.123.42.1 "$b" 10.123.42.2
 ip netns exec "$a" tc qdisc add dev g-in root netem delay 3000ms
 start_capture "$scratch/generation-wire.log" "$b" uplink 5 "$wire_a and $transport_672"
 ip netns exec "$a" ping -n -c1 -W1 -w1 -s601 10.123.42.2 >/dev/null || true
-ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
+assert_netem_backlog
 command_to 1 'close' '^OK close$'
 gate_applied 1 60000
-ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
+assert_netem_backlog
 # This ordinary datagram has no relay permit. Only its old generation can stop it now.
 assert_capture generation "$scratch/generation-wire.log" "$capture" 0
 capture=''
+assert_netem_released
 ip netns exec "$a" tc qdisc del dev g-in root
 
 stage "downstream qdisc is refused before grant opens"
@@ -557,12 +648,13 @@ start_capture "$scratch/queued.log" "$b" uplink 6 'udp dst port 4506'
 gate_applied 1 1500
 deadline=$(awk '/^OK gate / { deadline=$3 } END { print deadline }' "$scratch/1.log")
 command_to 1 'relay 2 3 5000' '^OK relay$'
-ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
+assert_netem_backlog
 wait_deadline "$deadline"
 gate_applied 1 60000
-ip netns exec "$a" tc -s qdisc show dev g-in | grep -Eq 'backlog [1-9][0-9]*b [1-9][0-9]*p'
+assert_netem_backlog
 assert_capture relay-deadline "$scratch/queued.log" "$capture" 0
 capture=
+assert_netem_released
 ip netns exec "$a" tc qdisc del dev g-in root
 
 stage "SIGKILL drops egress after the process is reaped"
@@ -604,8 +696,5 @@ pida=
 rmdir "$pin_dir/leftover"
 (invoke "$a" 1 11 MESH_FIXTURE_RESUME_UNINSTALL=1) >"$scratch/uninstall-retry.log" 2>&1
 grep -q '^OK uninstall-retry$' "$scratch/uninstall-retry.log"
-if ip -n "$a" link show mesh-wg; then
-  echo "Owned WireGuard link survived uninstall" >&2
-  exit 1
-fi
+ip -n "$a" -o link show | awk -F ': ' '$2 == "mesh-wg" { print "Owned WireGuard link survived uninstall" > "/dev/stderr"; exit 1 }'
 [[ ! -e $pin_dir ]]
