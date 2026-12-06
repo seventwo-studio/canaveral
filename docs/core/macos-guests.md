@@ -53,22 +53,30 @@ The private `.canaveral-macos-slots.ownership` directory holds the host-wide
 lock and ownership inventory. A helper waits up to two seconds for the lock
 before reporting `mac_os_slot_journal_unavailable`, which the caller can
 retry. The sequence advances in a service-account-owned Darwin POSIX
-shared memory object before any on-disk update. The object survives daemon
-and helper exits, lives in the kernel namespace, and has no pathname in
-the filesystem. Restoring both files in the same boot therefore holds
-admission. A commit interrupted before publication also holds admission
-when the files lag the kernel watermark. A previously valid snapshot can
-start a new watermark after a verified boot change.
+shared memory object before any on-disk update. The versioned object holds
+the boot UUID and the journal UUID alongside the sequence. It survives
+daemon and helper exits and has no filesystem pathname. Admission requires
+the object's identity and sequence to match the inventory. Restoring both
+files or interrupting publication can leave admission held.
+
+An empty kernel object can also result from removal during the same boot.
+Automatic recovery from it requires a different boot UUID on the same host
+and an empty live census of this account's VM helpers and virtualization
+services. A live or unidentifiable writer, an unavailable census, or an
+identity mismatch returns `mac_os_slot_journal_unavailable` and holds
+admission. The existing per-generation stop proofs still apply.
 
 For repair, retain the ownership inventory, independently account for
 every writer, and move the unreadable or rolled-back journal aside before
 provisioning. Use generation-matched stop receipts or operator attestations
-before clearing uncertain writers. Before upgrading from a helper that
-predates the kernel watermark, stop all legacy helpers and guests, move
-the old journal aside, and provision again. Use this helper for every
-pool. The service account needs access to POSIX shared memory. File restore
-operators must leave the kernel object alone and exclude other code
-running as that UID or root.
+before clearing uncertain writers. Before upgrading from a helper with
+an unversioned watermark, stop all legacy helpers and guests, move the
+old journal aside, and provision again. Use the same helper for every pool.
+The service account needs access to POSIX shared memory and must be
+dedicated to Canaveral. This mechanism assumes the account's processes
+remain visible to the census and the watermark's contents are trusted.
+A same-user or root process that can forge the watermark or hide or kill
+helper processes is outside that protection.
 
 The kernel host UUID and boot session UUID are recorded in the daemon's
 generation-bound protected owner record before it launches the helper.

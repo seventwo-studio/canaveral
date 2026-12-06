@@ -6,9 +6,13 @@
 
 typedef struct CNVSlotAnchor CNVSlotAnchor;
 
+#define CNV_SLOT_ID_SIZE 16
+
 CNVSlotAnchor *cnv_slot_open(const char *name);
-uint64_t cnv_slot_sequence(const CNVSlotAnchor *anchor);
-bool cnv_slot_advance(CNVSlotAnchor *anchor, uint64_t previous, uint64_t next);
+bool cnv_slot_read(const CNVSlotAnchor *anchor, uint64_t *sequence,
+                   uint8_t boot[CNV_SLOT_ID_SIZE], uint8_t journal[CNV_SLOT_ID_SIZE]);
+bool cnv_slot_advance(CNVSlotAnchor *anchor, uint64_t previous, uint64_t next,
+                      const uint8_t boot[CNV_SLOT_ID_SIZE], const uint8_t journal[CNV_SLOT_ID_SIZE]);
 void cnv_slot_close(CNVSlotAnchor *anchor);
 
 #endif

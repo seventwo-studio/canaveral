@@ -357,9 +357,7 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         do {
             // The framework dispatches start synchronously on the VM's
             // queue before cancellation can interleave on the main actor.
-            try await installOperation.run(progress: installer.progress) { completion in
-                installer.install(completionHandler: completion)
-            }
+            try await installOperation.run(installer)
         }
         catch let error as VZError where error.code == .virtualMachineLimitExceeded {
             throw PolicyError.guestLimit
@@ -380,16 +378,29 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     }
 }
 
+@MainActor protocol MacInstaller {
+    var progress: Progress { get }
+    func beginInstallation(_ completion: @escaping MacInstallerOperation.Completion)
+}
+
+#if arch(arm64)
+extension VZMacOSInstaller: MacInstaller {
+    func beginInstallation(_ completion: @escaping MacInstallerOperation.Completion) {
+        install(completionHandler: completion)
+    }
+}
+#endif
+
 @MainActor final class MacInstallerOperation {
     typealias Completion = @Sendable (Result<Void, Error>) -> Void
     private var active: Progress?
 
-    func run(progress: Progress, launch: (@escaping Completion) -> Void) async throws {
+    func run(_ installer: any MacInstaller) async throws {
         guard active == nil else { throw PolicyError.transition }
-        active = progress
+        active = installer.progress
         defer { active = nil }
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
-            launch { completion.resume(with: $0) }
+            installer.beginInstallation { completion.resume(with: $0) }
         }
     }
 

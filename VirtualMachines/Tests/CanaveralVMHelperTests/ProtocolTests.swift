@@ -1,5 +1,6 @@
 @testable import CanaveralVMHelper
 @testable import CanaveralVMHelperCore
+import CanaveralVMSlotAnchor
 import Darwin
 import CryptoKit
 import Foundation
@@ -197,6 +198,19 @@ final class ProtocolTests: XCTestCase {
     func pause() async throws { state = .paused }
     func resume() async throws { state = .running }
     func stop() async throws { state = .stopped }
+}
+
+@MainActor private final class ProtocolInstaller: MacInstaller {
+    let progress = Progress(totalUnitCount: 1)
+    let started: XCTestExpectation
+    var completion: MacInstallerOperation.Completion?
+
+    init(started: XCTestExpectation) { self.started = started }
+
+    func beginInstallation(_ completion: @escaping MacInstallerOperation.Completion) {
+        self.completion = completion
+        started.fulfill()
+    }
 }
 
 extension ProtocolTests {
@@ -606,6 +620,118 @@ extension ProtocolTests {
         }
     }
 
+    private func reserveAfterWatermarkLoss(
+        census: @escaping @Sendable () throws -> [String],
+        liveWriters: Bool
+    ) throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = MacHostBoot(host: UUID(), boot: UUID())
+        let current = MacHostBoot(host: old.host, boot: UUID())
+        let journal = root.appendingPathComponent("journal")
+        let older = slotFixture(directory: journal, session: old)
+        try older.initializeEmpty(roots: [root.path])
+        let paths = [journal.appendingPathComponent("slots.json"),
+                     journal.appendingPathExtension("ownership").appendingPathComponent("owners.json")]
+        let snapshots = try paths.map { try Data(contentsOf: $0) }
+        let writer = slotFixture(directory: journal, session: current)
+        var leases = [MacSlotLease]()
+        if liveWriters {
+            for run in [slotTestRun(), slotTestRun()] {
+                let instance = try own(run, in: root, session: current)
+                leases.append(try MacSlotLease(in: instance, create: true))
+                try writer.reserve(run, in: instance)
+                try writer.markStarted(run, in: instance)
+            }
+            XCTAssertEqual(shm_unlink(writer.watermark), 0)
+        }
+        for (path, snapshot) in zip(paths, snapshots) { try snapshot.write(to: path) }
+        let reopened = slotFixture(directory: journal, session: current, liveProcesses: census)
+        let candidate = slotTestRun()
+        let instance = try own(candidate, in: root, session: current)
+        try withExtendedLifetime(leases) {
+            do {
+                try reopened.reserve(candidate, in: instance)
+            } catch {
+                XCTAssertEqual(try paths.map { try Data(contentsOf: $0) }, snapshots)
+                throw error
+            }
+            try reopened.markStarted(candidate, in: instance)
+        }
+    }
+
+    func testLostWatermarkAndOlderBootFilesRefuseWithTwoWriters() throws {
+        XCTAssertThrowsError(try reserveAfterWatermarkLoss(
+            census: { ["first fixture writer", "second fixture writer"] }, liveWriters: true
+        )) { XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable) }
+    }
+
+    func testNewBootAndEmptyWriterCensusAllowFreshWatermark() throws {
+        try reserveAfterWatermarkLoss(census: { [] }, liveWriters: false)
+    }
+
+    func testFreshWatermarkRefusesUnavailableWriterCensus() throws {
+        XCTAssertThrowsError(try reserveAfterWatermarkLoss(
+            census: { throw POSIXError(.EPERM) }, liveWriters: false
+        )) { XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable) }
+    }
+
+    func testWatermarkRefusesMismatchedJournalIdentityAtMatchingSequence() throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = MacHostBoot(host: UUID(), boot: UUID())
+        let journal = root.appendingPathComponent("journal")
+        let slots = slotFixture(directory: journal, session: session)
+        try slots.initializeEmpty(roots: [root.path])
+        let run = slotTestRun()
+        let instance = try own(run, in: root, session: session)
+        try slots.reserve(run, in: instance)
+        try slots.markStarted(run, in: instance)
+        let replacement = UUID().uuidString
+        for file in [journal.appendingPathComponent("slots.json"),
+                     journal.appendingPathExtension("ownership").appendingPathComponent("owners.json")] {
+            var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+            snapshot["journalID"] = replacement
+            try json(snapshot).write(to: file)
+        }
+        // This would be a no-op on a valid journal; no commit is needed to
+        // detect the mismatch.
+        XCTAssertThrowsError(try slots.markStarted(run, in: instance)) {
+            XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable)
+        }
+    }
+
+    func testLegacyWatermarkNeedsExplicitProvisioning() throws {
+        let root = try privateFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = MacHostBoot(host: UUID(), boot: UUID())
+        let journal = root.appendingPathComponent("journal")
+        let slots = slotFixture(directory: journal, session: session)
+        try slots.initializeEmpty(roots: [root.path])
+        let owners = journal.appendingPathExtension("ownership").appendingPathComponent("owners.json")
+        let active = journal.appendingPathComponent("slots.json")
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: owners)) as? [String: Any])
+        snapshot.removeValue(forKey: "journalID")
+        try json(snapshot).write(to: owners)
+        try json(snapshot).write(to: active)
+        XCTAssertEqual(shm_unlink(slots.watermark), 0)
+        let view = try XCTUnwrap(cnv_slot_open(slots.watermark))
+        // Legacy stored just the sequence at the start of the mapping.
+        UnsafeMutableRawPointer(view).storeBytes(of: UInt64(1), as: UInt64.self)
+        cnv_slot_close(view)
+        let run = slotTestRun()
+        let instance = try own(run, in: root, session: session)
+        XCTAssertThrowsError(try slots.reserve(run, in: instance)) {
+            XCTAssertEqual($0 as? ConfigurationError, .slotJournalUnavailable)
+        }
+        try FileManager.default.removeItem(at: active)
+        // The candidate has not started. Register it only after provisioning
+        // has checked the old inventory and the empty live census.
+        try FileManager.default.removeItem(at: instance)
+        try slots.initializeEmpty(roots: [root.path])
+        try slots.reserve(run, in: own(run, in: root, session: session))
+    }
+
     func testRebootProofRequiresTheAnchoredOwnerSession() throws {
         let root = try privateFixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -675,19 +801,12 @@ extension ProtocolTests {
         let native = ProtocolGuest()
         let guest: any Guest = native
         XCTAssertFalse(native.installOperation.cancel())
-        let progress = Progress(totalUnitCount: 1)
-        let started = expectation(description: "framework installation started")
-        var finish: MacInstallerOperation.Completion?
-        let task = Task {
-            try await native.installOperation.run(progress: progress) { completion in
-                finish = completion
-                started.fulfill()
-            }
-        }
-        await fulfillment(of: [started], timeout: 2)
+        let installer = ProtocolInstaller(started: expectation(description: "framework installation started"))
+        let task = Task { try await native.installOperation.run(installer) }
+        await fulfillment(of: [installer.started], timeout: 2)
         guest.cancelInstallation()
-        XCTAssertTrue(progress.isCancelled)
-        try XCTUnwrap(finish)(.success(()))
+        XCTAssertTrue(installer.progress.isCancelled)
+        try XCTUnwrap(installer.completion)(.success(()))
         try await task.value
         XCTAssertFalse(native.installOperation.cancel())
     }

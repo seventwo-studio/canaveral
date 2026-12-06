@@ -871,6 +871,11 @@ coverage:
           - CanaveralVMHelperTests::ProtocolTests.testLostJournalCannotOpenEmptySlotsWithTwoWritersAfterRestart
           - CanaveralVMHelperTests::ProtocolTests.testRestoredOlderJournalRefusesThirdWriterAfterRestart
           - CanaveralVMHelperTests::ProtocolTests.testRestoringBothSlotFilesHoldsWithEitherOneOrTwoLiveWriters
+          - CanaveralVMHelperTests::ProtocolTests.testLostWatermarkAndOlderBootFilesRefuseWithTwoWriters
+          - CanaveralVMHelperTests::ProtocolTests.testNewBootAndEmptyWriterCensusAllowFreshWatermark
+          - CanaveralVMHelperTests::ProtocolTests.testFreshWatermarkRefusesUnavailableWriterCensus
+          - CanaveralVMHelperTests::ProtocolTests.testWatermarkRefusesMismatchedJournalIdentityAtMatchingSequence
+          - CanaveralVMHelperTests::ProtocolTests.testLegacyWatermarkNeedsExplicitProvisioning
           - CanaveralVMHelperTests::ProtocolTests.testSlotLockContentionReturnsTheBoundedRefusal
           - CanaveralVMHelperTests::ProtocolTests.testRebootProofRequiresTheAnchoredOwnerSession
           - CanaveralVMHelperTests::ProtocolTests.testReconcileFinishesInterruptedAttestationPublication
