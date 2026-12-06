@@ -1,8 +1,8 @@
 # Permanent resources
 
 Projects own VMs, services and routes. The API records desired state and
-host observations. A successful write commits intent. The phase does not
-start a workload, fetch media, inject a secret or configure ingress.
+host observations. A successful write commits intent. The local reconciliation interface can drive an injected engine. Media and
+secret resolution, actual engines and ingress are separate packages.
 
 ## Owner decisions, 6 December 2026
 
@@ -138,7 +138,7 @@ failover protection or egress policy is selected. Ingress still needs
 publication authority, DNS ownership, authenticated member TCP decisions
 and a verified readiness and lease feed before enabling traffic.
 
-The store uses schema and state format 14 and Raft format 11. Open refuses
+The store uses schema and state format 15 and Raft format 12. Open refuses
 earlier stores before replay. Snapshots include intent, observations,
 report permits, quota totals, live-list indexes and final tombstones.
 
@@ -158,3 +158,57 @@ Stack and Terraform need an address that survives re-creation while deleted
 IDs remain reserved. Stable stack addresses, name uniqueness and unattended
 manager identity require a separate decision. Project owners can assert a
 stack ID today. Project keys default to direct management.
+
+## Local reconciliation
+
+Control scans a bounded page of committed intent and handles one replica per
+turn. The scan cursor carries no execution state and can start over after a
+restart. Local placement uses the scheduler and the same node ledger as
+other work. `AssignPermanent` checks the desired generation and slot inside
+the reservation transaction and records the target incarnation. The
+reservation slot is stable across process restarts and desired revisions.
+The permit ID identifies one execution of that slot. A new desired
+generation retires the old local execution before placing its successor.
+The existing scale-down precondition requires the removed slots to stop and
+be unassigned before the conditional edit can commit. The local drain can
+stop those slots before retrying the edit.
+
+The host journals its pending operation before calling the driver. Its ID is
+stable across retries and daemon restarts. The driver labels its owned
+objects with the execution identity and must observe the effect of pending
+operations. An ambiguous operation remains held with its step and original
+ID. The local host integration can read and clear that hold through
+the `WorkloadHolds` handle while the daemon runs. Clearing resumes observation
+of the same operation. It grants no fence or stop proof. Deleting intent
+remains charged until the driver proves its owned objects are absent, the
+host reports stop evidence, and control removes the reservation and confirms
+the resource removal.
+
+Ready and unready are separate running observations. Ingress can consider a
+replica ready only with an observation for its current permit and desired
+generation. A health failure does not start, replace or reschedule the
+replica. A service adapter identifies the exited container and supplies
+monotonic exit and restart counts for the whole replica. Its container's
+restart policy applies after an observed exit. VM exits use the always
+policy. The host records the first logical observation of the exit and waits
+an exponential backoff of up to 64 seconds. Cleanup requires positive proof
+of terminal absence. A missing PID or unavailable engine carries no such
+evidence.
+
+`serve_with_workloads` runs the injected driver and control API in one
+process. The embedding daemon drives the existing committed logical clock.
+The standard binary has no registered engine in this package. VM
+adapters need generation-scoped engine ownership, idempotent operations and
+authoritative stop and cleanup evidence. Container adapters need the same
+for the whole service, plus per-container exit and readiness evidence.
+Reference resolution remains an adapter dependency. Routes never dispatch
+to a driver here.
+
+Remote delivery has no transport in this package. An authenticated control
+actor would deliver the resource and slot, target node incarnation, permit
+ID, desired generation and committed reservation revision. A recipient must
+authenticate the sender as control and use a linearizable read to verify the
+exact committed grant and its own incarnation before acting. Delivery and
+old replies carry no independent execution authority. Protected dispatch is
+refused before the local driver runs. P10 owns the lease and fencing checks
+that would authorize it.

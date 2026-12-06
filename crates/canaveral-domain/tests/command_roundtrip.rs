@@ -384,6 +384,25 @@ fn samples() -> Golden {
                 workload_id: id,
             },
         ),
+        (
+            Actor::Node(node),
+            Mutation::AssignPermanent {
+                object: Object {
+                    collection: Collection::Permanent {
+                        project: ProjectScope {
+                            organisation_id: id,
+                            project_id: id,
+                        },
+                        resource_kind: PermanentKind::Vm,
+                    },
+                    id,
+                },
+                replica: 0,
+                generation: 1,
+                node,
+                expected_revision: 2,
+            },
+        ),
     ];
     let spec = EphemeralSpec {
         kind: EphemeralKind::LinuxSandbox,

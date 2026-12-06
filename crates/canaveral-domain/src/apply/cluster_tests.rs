@@ -1126,7 +1126,7 @@ fn access_case(mutation: &Mutation) -> Option<AccessCase> {
         Mutation::ReplaceNodeEnrolmentKey { .. } => ReplaceKey,
         Mutation::RemoveNode { .. } => Remove,
         Mutation::RotateNodeIdentity { .. } => Rotate,
-        Mutation::Assign { .. } => Assign,
+        Mutation::Assign { .. } | Mutation::AssignPermanent { .. } => Assign,
         Mutation::Unassign { .. } => Unassign,
         Mutation::SetPlacementHold { .. } => Hold,
         Mutation::EditNode { .. } => EditNode,

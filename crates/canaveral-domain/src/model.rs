@@ -31,6 +31,7 @@ pub enum Collection {
         project: ProjectScope,
         resource_kind: PermanentKind,
     },
+    PermanentReconcile,
     PermanentLive {
         project: ProjectScope,
         resource_kind: PermanentKind,
@@ -572,6 +573,13 @@ pub enum Mutation {
     RotateNodeIdentity {
         node: NodeActor,
         identity: PublicNodeIdentity,
+    },
+    AssignPermanent {
+        object: Object,
+        replica: u16,
+        generation: Version,
+        node: NodeActor,
+        expected_revision: Version,
     },
     Assign {
         node: NodeActor,

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, configLimits, replicationCapabilities, swiftTestNames, workloadCapabilities } from './check-coverage.mjs';
+
+test('workload driver methods and reconciliation states are derived from Rust', () => {
+  const { trait, state } = workloadCapabilities();
+  assert.deepEqual(trait, ['observe', 'create', 'start', 'stop', 'destroy'].map(method => `WorkloadDriver.${method}`));
+  assert.ok(state.includes('OperationStatus.Indeterminate'));
+  assert.ok(state.includes('ReconcileStep.Held'));
+});
 
 function fixture() {
   const command = 'cargo test --locked';

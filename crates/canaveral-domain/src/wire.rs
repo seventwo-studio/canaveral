@@ -192,7 +192,9 @@ impl From<Object> for WireSubject {
                 PermanentKind::Route => "route",
             },
             Collection::Ephemeral { .. } => "ephemeral",
-            Collection::PermanentLive { .. } | Collection::EphemeralWaiting => {
+            Collection::PermanentLive { .. }
+            | Collection::PermanentReconcile
+            | Collection::EphemeralWaiting => {
                 unreachable!("internal row has no watch subject")
             }
             Collection::EphemeralHoldDeadline

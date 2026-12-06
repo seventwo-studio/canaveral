@@ -97,6 +97,7 @@ pub(super) fn mutation_access(mutation: &Mutation) -> Decision<Access> {
         PublishControlCa { node, .. } => {
             return Ok(cluster::internal_access("publish-control-ca", node.node_id))
         }
+        AssignPermanent { object, .. } => return permanent::internal_path(object, "assign"),
         Assign { .. } | Unassign { .. } => {
             return Ok(cluster::internal_access("scheduler", Uuid::nil()))
         }

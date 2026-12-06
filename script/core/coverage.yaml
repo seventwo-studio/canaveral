@@ -1511,3 +1511,60 @@ coverage:
         tests:
           - canaverald-bin::cli::permanent::tests::all_permanent_cli_responses_accept_additive_fields_at_each_level
           - canaverald-bin::cli::permanent::tests::cli_edit_preserves_future_intent_and_surfaces_the_conflict_etag
+
+  - capabilities:
+      - command:AssignPermanent
+      - query:PermanentReconcile
+      - query:PermanentExecution
+      - state:ReconcileStep.Idle
+      - state:ReconcileStep.Progress
+      - state:ReconcileStep.PlacementBlocked
+      - feature:local-reconcile-authoritative-grant
+      - feature:local-reconcile-bounded-placement
+      - feature:local-reconcile-quota-and-capacity
+      - feature:local-reconcile-scale-and-role-loss
+      - feature:local-reconcile-protected-refusal
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::stale_assignment_cannot_reserve_and_live_assignment_cannot_release
+          - http::reconcile_cases::assignment_commit_with_lost_reply_is_replayed_with_original_operation
+          - http::reconcile_cases::local_placement_propagates_architecture_role_and_capacity_denials
+          - http::reconcile_cases::reconciled_workload_occupies_capacity_and_quota_until_cleanup
+          - http::reconcile_cases::scale_keeps_slot_identity_and_retires_old_generations
+          - http::reconcile_cases::protected_and_superseded_grants_cannot_dispatch
+          - http::reconcile_cases::supersession_between_observation_and_effect_blocks_the_driver
+
+  - capabilities:
+      - trait:WorkloadDriver.observe
+      - trait:WorkloadDriver.create
+      - trait:WorkloadDriver.start
+      - trait:WorkloadDriver.stop
+      - trait:WorkloadDriver.destroy
+      - state:DriverState.Absent
+      - state:DriverState.Stopped
+      - state:DriverState.Running
+      - state:DriverState.Exited
+      - state:DriverState.Indeterminate
+      - state:DriverStep.Create
+      - state:DriverStep.Start
+      - state:DriverStep.Stop
+      - state:DriverStep.Destroy
+      - state:OperationStatus.Applied
+      - state:OperationStatus.NotApplied
+      - state:OperationStatus.Indeterminate
+      - state:ReconcileStep.Held
+      - feature:local-reconcile-observe-before-retry
+      - feature:local-reconcile-durable-hold
+      - feature:local-reconcile-health-and-restart
+      - feature:local-reconcile-crash-recovery
+      - feature:local-reconcile-injected-daemon
+    checks:
+      - job: core/foundation
+        tests:
+          - http::reconcile_cases::local_reconciliation_replays_and_cleans_up_with_a_restarted_controller
+          - http::reconcile_cases::local_reconciliation_holds_each_uncertain_effect_until_cleared
+          - http::reconcile_cases::observe_before_retry_and_seeded_restarts_keep_effects_and_capacity_consistent
+          - http::reconcile_cases::observed_container_exit_applies_restart_policy_and_backoff
+          - http::reconcile_cases::durable_reconciliation_survives_sigkill_across_commit_dispatch_and_report
+          - http::reconcile_cases::control_api_and_local_host_share_committed_notifications

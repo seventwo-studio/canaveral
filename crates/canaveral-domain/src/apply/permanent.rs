@@ -125,7 +125,7 @@ pub(super) fn internal_path(object: Object, action: &str) -> Decision<mutation::
     Ok(access)
 }
 
-fn row(reader: &impl Reader, object: Object) -> Decision<PermanentResource> {
+pub(super) fn row(reader: &impl Reader, object: Object) -> Decision<PermanentResource> {
     match required(reader, object)? {
         Resource::Permanent(value) => Ok(*value),
         _ => Err(StoreError::Corrupt.into()),
@@ -183,6 +183,18 @@ fn confirmed_stop(
                 .get(&RecordKey::PermanentExecutionFence(permit.id))?
                 .is_some(),
     )
+}
+
+pub(super) fn ensure_permanent_stopped(reader: &impl Reader, workload: Uuid) -> Decision<()> {
+    if let Some(Record::PermanentReservation(reservation)) =
+        reader.get(&RecordKey::PermanentReservation(workload))?
+    {
+        let resource = row(reader, reservation.object)?;
+        if !confirmed_stop(reader, reservation.object, &resource, reservation.replica)? {
+            return Err(ErrorCode::PermanentBusy.into());
+        }
+    }
+    Ok(())
 }
 
 fn execution_revision(reader: &impl Reader, key: RecordKey) -> StorageResult<Version> {
@@ -257,6 +269,13 @@ fn reservation_for_permit(
 ) -> Decision<Option<Version>> {
     if let Some(request) = value.spec.placement_for(value.project, node) {
         let id = permanent_assignment(object, replica);
+        if matches!(reader.get(&RecordKey::PermanentReservation(id))?,
+            Some(Record::PermanentReservation(reservation))
+                if reservation.generation != value.generation || reservation.node.node_id != node.id
+                    || reservation.node.incarnation != node.cluster.incarnation)
+        {
+            return Err(ErrorCode::PermanentReportAuthority.into());
+        }
         if !matches!(reader.get(&RecordKey::AssignmentNode(id))?, Some(Record::AssignmentNode(owner)) if owner == node.id)
         {
             return Err(ErrorCode::PermanentReportAuthority.into());
@@ -327,6 +346,74 @@ fn conditions(value: &PermanentResource) -> Vec<PermanentCondition> {
         .into_iter()
         .map(PermanentConditionType::condition)
         .collect()
+}
+
+fn reconcile_key(object: Object) -> RecordKey {
+    RecordKey::Subject(Subject::Object(obj(
+        Collection::PermanentReconcile,
+        permanent_assignment(object, 0),
+    )))
+}
+
+pub(super) fn execution(
+    reader: &impl Reader,
+    identity: Identity,
+    object: Object,
+    replica: u16,
+) -> Decision<PermanentExecution> {
+    let Identity::Node(actor) = identity else {
+        return Err(ErrorCode::Unauthenticated.into());
+    };
+    let caller = mutation::current_node(reader, actor)?;
+    let permit = report_permit(reader, object, replica)?;
+    let control = caller.cluster.roles.control && caller.cluster.state == NodeState::Active;
+    if !(control || permit.is_some_and(|grant| grant.node == actor)) {
+        return Err(ErrorCode::PermanentReportAuthority.into());
+    }
+    let resource = row(reader, object)?;
+    let runnable = match permit {
+        Some(grant)
+            if grant.node == actor
+                && grant.generation == resource.generation
+                && resource.state == PermanentState::Desired
+                && replica < resource.spec.replica_count()
+                && caller.cluster.state == NodeState::Active
+                && !caller.cluster.placement.fenced
+                && !caller.cluster.placement.draining
+                && execution_revision(reader, RecordKey::PermanentFence(actor))? < grant.id
+                && reader
+                    .get(&RecordKey::PermanentExecutionFence(grant.id))?
+                    .is_none() =>
+        {
+            if let Some(request) = resource.spec.placement_for(resource.project, &caller) {
+                if caller.cluster.roles.host.contains(&request.role) {
+                    match reservation_for_permit(reader, object, &resource, replica, &caller) {
+                        Ok(revision) => revision == grant.reservation_revision,
+                        Err(Failure::Rejected(_)) => false,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    let reservation = match reader.get(&RecordKey::PermanentReservation(permanent_assignment(
+        object, replica,
+    )))? {
+        Some(Record::PermanentReservation(reservation)) => Some(reservation),
+        None => None,
+        _ => return Err(StoreError::Corrupt.into()),
+    };
+    Ok(PermanentExecution {
+        resource,
+        permit,
+        runnable,
+        reservation,
+    })
 }
 
 fn publish(plan: &mut Plan, object: Object, mut value: PermanentResource) -> Decision<()> {
@@ -422,6 +509,7 @@ pub(super) fn prepare(
             return Err(ErrorCode::AlreadyExists.into());
         }
         update_quota(&mut plan, reader, project, None, Some(spec))?;
+        plan.put(reconcile_key(object), Record::PermanentObject(object));
         publish(
             &mut plan,
             object,
@@ -649,6 +737,7 @@ pub(super) fn prepare(
                 ))),
                 Record::Pruned,
             );
+            plan.put(reconcile_key(object), Record::Pruned);
             plan.delete(object, value.version)?;
             return Ok(plan);
         }

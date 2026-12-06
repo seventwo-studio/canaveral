@@ -117,6 +117,14 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    PermanentReconcile {
+        after: Option<Uuid>,
+        limit: u16,
+    },
+    PermanentExecution {
+        object: Object,
+        replica: u16,
+    },
     Clock,
     EphemeralPolicy(crate::EphemeralScope),
     EphemeralCeiling {
@@ -176,6 +184,11 @@ pub enum View {
     Resource(Resource),
     Me(Me),
     SetupUsable,
+    PermanentReconcile {
+        items: Vec<Object>,
+        next_after: Option<Uuid>,
+    },
+    PermanentExecution(Box<crate::PermanentExecution>),
     Clock(Timestamp),
     LocalCluster {
         installation_id: Uuid,

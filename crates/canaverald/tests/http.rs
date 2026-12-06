@@ -4577,3 +4577,6 @@ async fn permanent_partial_writes_require_versions_and_redact_write_only_receipt
 
     server.stop().await;
 }
+
+#[path = "http/reconcile.rs"]
+mod reconcile_cases;

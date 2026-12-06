@@ -113,7 +113,7 @@ impl fmt::Debug for Verifier {
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
-    pub(crate) fn bytes(self) -> [u8; 32] {
+    pub fn bytes(self) -> [u8; 32] {
         self.0
     }
 

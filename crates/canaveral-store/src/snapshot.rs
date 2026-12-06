@@ -1606,7 +1606,7 @@ async fn permanent_snapshot_round_trips_observations_permits_and_tombstones() {
     let mut image = build(&source.database).await.unwrap();
     let limits = crate::SnapshotLimits::default();
     let (header, bytes) = envelope(&mut image.snapshot, source.marker(), limits).unwrap();
-    assert_eq!(header.raft_format, 11);
+    assert_eq!(header.raft_format, 12);
     let mut present = std::collections::BTreeSet::new();
     visit(
         &header,

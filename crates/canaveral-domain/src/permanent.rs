@@ -296,6 +296,25 @@ pub struct ReportPermit {
     pub generation: Version,
 }
 
+/// Immutable identity of a committed declarative reservation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentReservation {
+    pub object: Object,
+    pub replica: u16,
+    pub generation: Version,
+    pub node: NodeActor,
+}
+
+/// Linearizable view for a scheduler or the node holding this execution grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PermanentExecution {
+    pub resource: PermanentResource,
+    pub permit: Option<ReportPermit>,
+    pub runnable: bool,
+    pub reservation: Option<PermanentReservation>,
+}
+
 impl PermanentSpec {
     pub fn kind(&self) -> PermanentKind {
         match self.workload {

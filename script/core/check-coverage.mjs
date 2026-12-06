@@ -87,6 +87,20 @@ export function replicationCapabilities() {
   };
 }
 
+export function workloadCapabilities() {
+  const variants = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  const sources = [
+    ['workload_host.rs', ['DriverState', 'DriverStep', 'OperationStatus']],
+    ['reconcile.rs', ['ReconcileStep']],
+  ];
+  return {
+    state: sources.flatMap(([file, declarations]) => declarations.flatMap(name =>
+      rustMembers(`${daemon}/${file}`, `pub enum ${name}`, variants).map(member => `${name}.${member}`))),
+    trait: rustMembers(`${daemon}/workload_host.rs`, 'pub trait WorkloadDriver\\b', /^    (?:async )?fn (\w+)\b/gm)
+      .map(method => `WorkloadDriver.${method}`),
+  };
+}
+
 function deriveCapabilities(contract, cli) {
   const sources = {};
   const add = (kind, names) => {
@@ -110,6 +124,8 @@ function deriveCapabilities(contract, cli) {
     .filter(([name]) => name.endsWith('State') || name === 'OwnerSetup')
     .flatMap(([name, schema]) => schema.enum?.map(value => `${name}.${value}`) ?? []));
   const variant = /^    ([A-Z][A-Za-z0-9_]*)[ \t]*[({,=]/gm;
+  const workload = workloadCapabilities();
+  add('state', workload.state);
   add('command', rustMembers(`${domain}/model.rs`, 'pub enum Mutation', variant));
   add('query', rustMembers(`${domain}/store.rs`, 'pub enum QueryKind', variant));
   add('watch-refusal', rustMembers(`${domain}/wire.rs`, 'pub enum WatchRefusal', variant));
@@ -120,13 +136,12 @@ function deriveCapabilities(contract, cli) {
     [`${domain}/store.rs`, 'Store'],
     [`${domain}/apply.rs`, 'Reader'],
     [`${domain}/apply.rs`, 'Transaction'],
-    // Register the public driver and adapter traits as their packages land.
   ];
   const replicationSurface = replicationCapabilities();
   add('trait', traits.flatMap(([path, name]) =>
     rustMembers(path, `pub trait ${name}\\b`, /^    (?:async )?fn (\w+)\b/gm)
       .map(method => `${name}.${method}`),
-  ).concat(replicationSurface.trait));
+  ).concat(replicationSurface.trait, workload.trait));
   for (const [kind, names] of Object.entries(replicationSurface)) {
     if (kind !== 'trait') add(kind, names);
   }
