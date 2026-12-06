@@ -1687,6 +1687,74 @@ coverage:
         tests:
           - canaveral_image_cache::tests::loopback_fixture_serves_exact_project_revision
 
+  - capabilities:
+      - image-limit:retirement_floors
+      - image-operation:forget_project
+      - feature:image-unpin-capacity-reserved
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::retired_projects_do_not_consume_release_capacity
+          - canaveral_image_cache::tests::release_reservation_survives_reopen_and_floor_forgetting_requires_drain
+  - capabilities:
+      - image-limit:per_project
+      - image-project-limit:total_bytes
+      - image-project-limit:entries
+      - image-project-limit:concurrent_fetches
+      - image-project-limit:pins
+      - image-project-limit:receipts
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::each_project_has_its_own_byte_entry_pin_and_receipt_budget
+          - canaveral_image_cache::tests::pending_ids_consume_project_receipts_and_conflict_before_commit
+  - capabilities:
+      - feature:image-quarantine-path-withdrawal
+      - feature:image-quarantine-repair
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::quarantined_referenced_image_can_be_repaired
+          - canaveral_image_cache::tests::quarantine_withdraws_path_even_with_a_live_descriptor
+          - canaveral_image_cache::tests::quarantine_and_repair_recover_each_intent_and_effect_cut
+          - canaveral_image_cache::tests::quarantine_collision_never_replaces_a_foreign_file
+  - capabilities:
+      - feature:image-concurrent-reverification
+      - feature:image-staged-content-readback
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::verification_allows_another_project_to_finish_and_keeps_its_own_file_locked
+          - canaveral_image_cache::tests::stage_is_read_back_after_flush
+          - canaveral_image_cache::tests::recovery_hashes_a_ready_stage_again_before_publishing_it
+  - capabilities:
+      - feature:image-ancestor-control-at-open
+      - feature:image-origin-eof
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::unsafe_ancestor_refuses_create_and_open
+          - canaveral_image_cache::tests::origin_must_return_eof_after_the_last_byte
+  - capabilities:
+      - image-error:RecoveryRequired
+      - image-error:DiskFull
+      - feature:image-recovery-space-reserve
+      - feature:image-watermark-flush-order
+      - feature:image-resumable-initialization
+      - feature:image-publication-cancellation-claim
+      - feature:image-strict-checkpoint-format
+    checks:
+      - job: core/storage-image
+        tests:
+          - canaveral_image_cache::tests::moved_root_fences_unresolved_fetch_until_recovery
+          - canaveral_image_cache::tests::recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_reserve
+          - canaveral_image_cache::tests::watermark_flush_failure_fences_before_checkpoint_rename
+          - canaveral_image_cache::tests::initialization_resumes_owned_cuts_and_refuses_a_foreign_lock
+          - canaveral_image_cache::tests::publication_claim_orders_cancellation_at_the_watermark
+          - canaveral_image_cache::tests::dropping_a_fetch_during_waiter_handoff_cancels_publication
+          - canaveral_image_cache::tests::checkpoint_and_watermark_reject_unknown_nested_fields
+          - canaveral_image_cache::tests::checkpoint_limit_is_inclusive_and_staging_nonce_is_bound_to_its_name
+
 unhosted:
   - capability: local-volume-native-writer-handoff
     reason: Requires production VM disk wiring and approved Linux and Apple guest I/O trials

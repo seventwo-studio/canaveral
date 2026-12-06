@@ -15,6 +15,7 @@ export function derive(add, rustMembers) {
     add(kind, rustMembers(`${src}/lib.rs`, `pub enum ${type}\\b`, /^    ([A-Z]\w*)[ {(,]/gm));
   }
   add('image-limit', rustMembers(`${src}/lib.rs`, 'pub struct Limits\\b', /^    pub (\w+):/gm));
+  add('image-project-limit', rustMembers(`${src}/lib.rs`, 'pub struct ProjectLimits\\b', /^    pub (\w+):/gm));
   add('image-operation', rustMembers(`${src}/cache.rs`, 'impl Cache\\b', /^    pub (?:async )?fn (\w+)\b/gm));
   add('image-pin', rustMembers(`${src}/cache.rs`, 'impl Pin\\b', /^    pub fn (\w+)\b/gm));
   add('trait', rustMembers(`${src}/origin.rs`, 'pub trait Origin\\b', /^    fn (\w+)\b/gm)

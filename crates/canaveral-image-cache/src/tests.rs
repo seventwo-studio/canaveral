@@ -84,7 +84,7 @@ fn classification(cache: &Cache, id: ImageId) -> Option<Classification> {
         .unwrap()
         .observations
         .into_iter()
-        .find(|observation| observation.name == id.name().as_str())
+        .find(|observation| observation.image == Some(id) || observation.name == id.name().as_str())
         .map(|observation| observation.state)
 }
 
@@ -585,6 +585,11 @@ async fn journal_rollback_is_refused_and_missing_and_unowned_are_classified() {
     fs::write(path.join("foreign"), b"foreign").unwrap();
     let (cache, recovery) = Cache::open(&path, Limits::default()).unwrap();
     assert_eq!(classification(&cache, id), Some(Classification::Missing));
+    assert_eq!(
+        fetch_bytes(&cache, id, revision, 8, CONTENT).await,
+        Err(Error::Pinned)
+    );
+    assert!(!path.join(id.name()).exists());
     assert!(recovery
         .observations
         .iter()
@@ -805,9 +810,16 @@ async fn crash_child() {
     let Some(path) = std::env::var_os(CHILD) else {
         return;
     };
+    let action = std::env::var("CANAVERAL_IMAGE_ACTION").unwrap();
+    if action == "create" {
+        Cache::create(Path::new(&path), Limits::default()).unwrap();
+        panic!("child passed requested initialisation boundary");
+    }
     let (cache, _) = Cache::open(Path::new(&path), Limits::default()).unwrap();
     let (id, revision) = asset(1, CONTENT);
-    match std::env::var("CANAVERAL_IMAGE_ACTION").unwrap().as_str() {
+    match action.as_str() {
+        "quarantine" => assert_eq!(cache.scrub(id), Err(Error::Corrupt)),
+        "repair" => fetch_bytes(&cache, id, revision, 5, CONTENT).await.unwrap(),
         "fetch" => fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap(),
         "pin" => {
             let _guard = cache
@@ -979,6 +991,9 @@ async fn recovery_reconciles_every_checkpoint_and_effect_boundary() {
             .observations
             .iter()
             .any(|entry| entry.state == Classification::Staging));
+        if case.action == "collect" && !case.present {
+            assert_eq!(cache.collect(id, op(4), &floors(1, &[id])), Ok(()));
+        }
         if case.present {
             assert_eq!(
                 cache.collect(id, op(9), &floors(2, &[])),
@@ -1071,7 +1086,894 @@ fn unsupported_filesystem_and_bounded_inventory_are_refused() {
         Err(Error::Invalid)
     ));
     assert!(matches!(
-        crate::journal::Journal::decode(b"CNVIMG02{}"),
+        crate::journal::Journal::decode(br#"CNVIMG01{"entries":[],"downloads":[],"deleting":null,"receipts":{},"retired":{},"floors":null}"#),
         Err(Error::Journal)
     ));
+}
+
+#[tokio::test]
+async fn retired_projects_do_not_consume_release_capacity() {
+    let (_temp, path) = fixture();
+    let limits = Limits {
+        receipts: 4,
+        ..Limits::default()
+    };
+    let cache = Cache::create(&path, limits).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    drop(
+        cache
+            .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+            .unwrap(),
+    );
+    for project_id in 100..103 {
+        cache.retire(project(project_id), op(1)).unwrap();
+    }
+    drop(cache);
+    let (cache, _) = Cache::open(&path, limits).unwrap();
+    cache.unpin(id, EXECUTION, op(3)).unwrap();
+    cache.unpin(id, EXECUTION, op(3)).unwrap();
+    assert_eq!(
+        cache.unpin(id, project(4), op(3)),
+        Err(Error::OperationConflict)
+    );
+    let (other, revision) = asset(2, CONTENT);
+    fetch_bytes(&cache, other, revision, 1, CONTENT)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn quarantined_referenced_image_can_be_repaired() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    fs::write(path.join(id.name()), b"damaged").unwrap();
+    assert_eq!(cache.scrub(id), Err(Error::Corrupt));
+    assert_eq!(
+        cache.collect(id, op(2), &floors(1, &[id])),
+        Err(Error::Referenced)
+    );
+    let origin = PausedOrigin::new(CONTENT);
+    let cloned = cache.clone();
+    let source = origin.clone();
+    let mut repair = tokio::spawn(async move {
+        cloned
+            .fetch(id, revision, op(3), source, &Cancellation::default())
+            .await
+    });
+    tokio::select! {
+        () = origin.entered.notified() => {}
+        result = &mut repair => panic!("repair refused before fetching: {result:?}"),
+    }
+    assert_eq!(cache.collect(id, op(4), &floors(2, &[])), Err(Error::Busy));
+    origin.release.notify_one();
+    repair.await.unwrap().unwrap();
+    assert_eq!(fs::read(path.join(id.name())).unwrap(), CONTENT);
+}
+
+#[tokio::test]
+async fn quarantine_withdraws_path_even_with_a_live_descriptor() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    let pin = cache.pin(id, EXECUTION, Exposure::Path, op(2)).unwrap();
+    let published = pin.path().unwrap();
+    fs::write(published, b"damaged").unwrap();
+    assert_eq!(cache.scrub(id), Err(Error::Corrupt));
+    assert!(!published.exists());
+    assert_eq!(pin.file().metadata().unwrap().len(), 7);
+    assert_eq!(
+        fetch_bytes(&cache, id, revision, 3, CONTENT).await,
+        Err(Error::Pinned)
+    );
+    cache.unpin(id, EXECUTION, op(4)).unwrap();
+    assert_eq!(
+        fetch_bytes(&cache, id, revision, 3, CONTENT).await,
+        Err(Error::Pinned)
+    );
+    drop(pin);
+    fetch_bytes(&cache, id, revision, 3, CONTENT).await.unwrap();
+}
+
+#[test]
+fn unsafe_ancestor_refuses_create_and_open() {
+    let (temp, path) = fixture();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        Cache::create(&path, Limits::default()),
+        Err(Error::PrivateRoot)
+    ));
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(
+        Cache::open(&path, Limits::default()),
+        Err(Error::PrivateRoot)
+    ));
+}
+
+#[tokio::test]
+async fn each_project_has_its_own_byte_entry_pin_and_receipt_budget() {
+    use crate::ProjectLimits;
+    let (a, revision) = asset(1, CONTENT);
+    let b = asset(1, b"x");
+    let (other, other_revision) = asset(2, CONTENT);
+    for per_project in [
+        ProjectLimits {
+            total_bytes: revision.size,
+            ..ProjectLimits::default()
+        },
+        ProjectLimits {
+            entries: 1,
+            ..ProjectLimits::default()
+        },
+        ProjectLimits {
+            receipts: 1,
+            ..ProjectLimits::default()
+        },
+    ] {
+        let (_temp, path) = fixture();
+        let cache = Cache::create(
+            &path,
+            Limits {
+                per_project,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        fetch_bytes(&cache, a, revision, 1, CONTENT).await.unwrap();
+        assert_eq!(
+            fetch_bytes(&cache, b.0, b.1, 2, b"x").await,
+            Err(Error::Quota)
+        );
+        fetch_bytes(&cache, other, other_revision, 1, CONTENT)
+            .await
+            .unwrap();
+        let projects = cache.inspect().unwrap().projects;
+        for id in [a, other] {
+            let usage = &projects[&id.project];
+            assert_eq!(
+                (usage.bytes, usage.entries, usage.receipts),
+                (revision.size, 1, 1)
+            );
+        }
+    }
+
+    let (_temp, path) = fixture();
+    let cache = Cache::create(
+        &path,
+        Limits {
+            per_project: ProjectLimits {
+                pins: 1,
+                ..ProjectLimits::default()
+            },
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    for id in [a, other] {
+        fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+        drop(
+            cache
+                .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+                .unwrap(),
+        );
+        assert_eq!(cache.inspect().unwrap().projects[&id.project].pins, 1);
+    }
+    assert_eq!(
+        cache.pin(a, project(9), Exposure::Descriptor, op(3)).err(),
+        Some(Error::Quota)
+    );
+}
+
+#[tokio::test]
+async fn pending_ids_consume_project_receipts_and_conflict_before_commit() {
+    let (_temp, path) = fixture();
+    let (first, r1) = asset(1, CONTENT);
+    let (same_project, r2) = asset(1, b"x");
+    let (other_project, r3) = asset(2, b"x");
+    let limits = Limits {
+        receipts: 3,
+        per_project: crate::ProjectLimits {
+            receipts: 2,
+            concurrent_fetches: 1,
+            ..crate::ProjectLimits::default()
+        },
+        ..Limits::default()
+    };
+    let cache = Cache::create(&path, limits).unwrap();
+    let origin = PausedOrigin::new(CONTENT);
+    let launch = |sequence| {
+        let cache = cache.clone();
+        let origin = origin.clone();
+        tokio::spawn(async move {
+            cache
+                .fetch(first, r1, op(sequence), origin, &Cancellation::default())
+                .await
+        })
+    };
+    let first_waiter = launch(1);
+    tokio::time::timeout(WAIT, origin.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch_bytes(&cache, same_project, r2, 1, b"x").await,
+        Err(Error::OperationConflict)
+    );
+    assert_eq!(
+        fetch_bytes(&cache, same_project, r2, 2, b"x").await,
+        Err(Error::Quota)
+    );
+    let second_waiter = launch(2);
+    participants(&cache, first, 2).await;
+    assert_eq!(
+        cache.inspect().unwrap().projects[&first.project].pending_receipts,
+        2
+    );
+    fetch_bytes(&cache, other_project, r3, 1, b"x")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch_bytes(&cache, asset(3, b"x").0, r3, 1, b"x").await,
+        Err(Error::Quota)
+    );
+    assert_eq!(
+        tokio::time::timeout(WAIT, fetch_bytes(&cache, first, r1, 3, CONTENT))
+            .await
+            .unwrap(),
+        Err(Error::Quota)
+    );
+    assert_eq!(cache.forget_project(first.project), Err(Error::Busy));
+    origin.release.notify_one();
+    first_waiter.await.unwrap().unwrap();
+    second_waiter.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn release_reservation_survives_reopen_and_floor_forgetting_requires_drain() {
+    let (_temp, path) = fixture();
+    let limits = Limits {
+        receipts: 3,
+        retirement_floors: 1,
+        per_project: crate::ProjectLimits {
+            receipts: 3,
+            ..crate::ProjectLimits::default()
+        },
+        ..Limits::default()
+    };
+    let cache = Cache::create(&path, limits).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    let (other, other_revision) = asset(2, b"x");
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    drop(
+        cache
+            .pin(id, EXECUTION, Exposure::Descriptor, op(2))
+            .unwrap(),
+    );
+    assert_eq!(cache.forget_project(id.project), Err(Error::Busy));
+    cache.retire(other.project, op(5)).unwrap();
+    assert_eq!(cache.retire(project(3), op(1)), Err(Error::Quota));
+    assert_eq!(
+        fetch_bytes(&cache, other, other_revision, 6, b"x").await,
+        Err(Error::Quota)
+    );
+    drop(cache);
+    let (cache, _) = Cache::open(&path, limits).unwrap();
+    cache.unpin(id, EXECUTION, op(3)).unwrap();
+    assert_eq!(cache.unpin(id, EXECUTION, op(3)), Ok(()));
+    assert_eq!(cache.collect(id, op(4), &floors(1, &[])), Err(Error::Quota));
+    assert_eq!(cache.retire(id.project, op(1)), Err(Error::Quota));
+    assert_eq!(
+        fetch_bytes(&cache, other, other_revision, 1, b"x").await,
+        Err(Error::Retired)
+    );
+    // The test stands in for a durable daemon tombstone for project 2.
+    cache.forget_project(other.project).unwrap();
+    cache.retire(id.project, op(3)).unwrap();
+    assert_eq!(cache.forget_project(id.project), Err(Error::Busy));
+    cache.collect(id, op(4), &floors(1, &[])).unwrap();
+    assert_eq!(cache.forget_project(id.project), Err(Error::Busy));
+    cache.retire(id.project, op(4)).unwrap();
+    cache.forget_project(id.project).unwrap();
+    assert!(cache.inspect().unwrap().projects.is_empty());
+    cache.retire(project(3), op(1)).unwrap();
+}
+
+#[tokio::test]
+async fn verification_allows_another_project_to_finish_and_keeps_its_own_file_locked() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (verifying, r1) = asset(1, CONTENT);
+    let (other, r2) = asset(2, b"x");
+    fetch_bytes(&cache, verifying, r1, 1, CONTENT)
+        .await
+        .unwrap();
+    let (started, wait_for_start) = tokio::sync::oneshot::channel();
+    let (resume, paused) = mpsc::channel();
+    cache.at_point("verify-begin", move || {
+        started.send(()).unwrap();
+        paused.recv_timeout(WAIT).unwrap();
+    });
+    let clone = cache.clone();
+    let scrub = tokio::task::spawn_blocking(move || clone.scrub(verifying));
+    tokio::time::timeout(WAIT, wait_for_start)
+        .await
+        .unwrap()
+        .unwrap();
+    let clone = cache.clone();
+    tokio::time::timeout(WAIT, async move {
+        fetch_bytes(&clone, other, r2, 1, b"x").await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            drop(
+                clone
+                    .pin(other, EXECUTION, Exposure::Descriptor, op(2))
+                    .unwrap(),
+            );
+            clone.unpin(other, EXECUTION, op(3)).unwrap();
+            assert_eq!(
+                clone.collect(verifying, op(2), &floors(1, &[])),
+                Err(Error::Pinned)
+            );
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    // A changed stamp after the descriptor was taken cannot be blessed.
+    fs::write(path.join(verifying.name()), b"damaged").unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(scrub.await.unwrap(), Err(Error::Busy));
+    fs::write(path.join(verifying.name()), CONTENT).unwrap();
+    cache.scrub(verifying).unwrap();
+}
+
+#[tokio::test]
+async fn stage_is_read_back_after_flush() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    let root = path.clone();
+    cache.at_point("fetch-flushed", move || {
+        let stage = fs::read_dir(root)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| crate::disk::Disk::stage_nonce(&entry.file_name()).is_some())
+            .unwrap();
+        let mut bytes = CONTENT.to_vec();
+        bytes[0] ^= 1;
+        fs::write(stage.path(), bytes).unwrap();
+    });
+    assert_eq!(
+        fetch_bytes(&cache, id, revision, 1, CONTENT).await,
+        Err(Error::Corrupt)
+    );
+    assert!(!path.join(id.name()).exists());
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+}
+
+struct ExactWithoutEof(Arc<Notify>);
+
+impl Origin for ExactWithoutEof {
+    async fn open(&self, _: ImageId, _: Revision) -> Result<OriginStream, Error> {
+        struct Reader(bool, Arc<Notify>);
+        impl tokio::io::AsyncRead for Reader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.0 {
+                    self.1.notify_one();
+                    return std::task::Poll::Pending;
+                }
+                self.0 = true;
+                buf.put_slice(CONTENT);
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        Ok(Box::new(Reader(false, self.0.clone())))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn origin_must_return_eof_after_the_last_byte() {
+    let (_temp, path) = fixture();
+    let limits = Limits {
+        fetch_time: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let cache = Cache::create(&path, limits).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    let entered = Arc::new(Notify::new());
+    let origin = Arc::new(ExactWithoutEof(entered.clone()));
+    let clone = cache.clone();
+    let pending = tokio::spawn(async move {
+        clone
+            .fetch(id, revision, op(1), origin, &Cancellation::default())
+            .await
+    });
+    let mut pending = pending;
+    tokio::select! {
+        () = entered.notified() => {}
+        result = &mut pending => panic!("fetch completed without EOF: {result:?}"),
+    }
+    tokio::time::advance(limits.fetch_time).await;
+    assert_eq!(pending.await.unwrap(), Err(Error::TimedOut));
+    assert!(!path.join(id.name()).exists());
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+}
+
+#[tokio::test]
+async fn moved_root_fences_unresolved_fetch_until_recovery() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    let origin = PausedOrigin::new(CONTENT);
+    let clone = cache.clone();
+    let source = origin.clone();
+    let download = tokio::spawn(async move {
+        clone
+            .fetch(id, revision, op(1), source, &Cancellation::default())
+            .await
+    });
+    tokio::time::timeout(WAIT, origin.entered.notified())
+        .await
+        .unwrap();
+    let displaced = path.with_file_name("displaced");
+    fs::rename(&path, &displaced).unwrap();
+    origin.release.notify_one();
+    assert_eq!(download.await.unwrap(), Err(Error::RecoveryRequired));
+    fs::rename(displaced, &path).unwrap();
+    assert_eq!(
+        fetch_bytes(&cache, id, revision, 1, CONTENT).await,
+        Err(Error::RecoveryRequired)
+    );
+    assert_eq!(
+        cache.retire(id.project, op(1)),
+        Err(Error::RecoveryRequired)
+    );
+    drop(cache);
+    let (cache, _) = Cache::open(&path, Limits::default()).unwrap();
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+}
+
+#[tokio::test]
+async fn publication_claim_orders_cancellation_at_the_watermark() {
+    let (id, revision) = asset(1, CONTENT);
+    for (point, result) in [
+        ("fetch-claim", Err(Error::Cancelled)),
+        ("publish-intent", Ok(())),
+    ] {
+        let (_temp, path) = fixture();
+        let cache = Cache::create(&path, Limits::default()).unwrap();
+        let cancellation = Cancellation::default();
+        let cancel = cancellation.clone();
+        cache.at_point(point, move || cancel.cancel());
+        let origin = Arc::new(MemoryOrigin(BTreeMap::from([(id, CONTENT.to_vec())])));
+        assert_eq!(
+            cache
+                .fetch(id, revision, op(1), origin, &cancellation)
+                .await,
+            result
+        );
+        assert_eq!(path.join(id.name()).exists(), result.is_ok());
+        drop(cache);
+        let (_cache, _) = Cache::open(&path, Limits::default()).unwrap();
+        assert_eq!(path.join(id.name()).exists(), result.is_ok());
+    }
+}
+
+type Fault = Box<dyn FnMut(&str) -> Result<(), Error>>;
+
+thread_local! {
+    static DISK_FAULT: RefCell<Option<Fault>> = RefCell::new(None);
+}
+
+pub(crate) fn disk_fault(point: &str) -> Result<(), Error> {
+    DISK_FAULT.with(|inject| {
+        inject
+            .borrow_mut()
+            .as_mut()
+            .map_or(Ok(()), |inject| inject(point))
+    })
+}
+
+fn with_disk_fault<T>(
+    fault: impl FnMut(&str) -> Result<(), Error> + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISK_FAULT.with(|inject| inject.borrow_mut().take());
+        }
+    }
+    DISK_FAULT.with(|inject| *inject.borrow_mut() = Some(Box::new(fault)));
+    let _reset = Reset;
+    run()
+}
+
+#[tokio::test]
+async fn recovery_reclaims_abandoned_space_before_writing_and_can_spend_its_reserve() {
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    kill_at(&path, "fetch", "journal-pinned", 0);
+    let mut first_attempt = true;
+    let root = path.clone();
+    let (cache, _) = with_disk_fault(
+        move |point| {
+            if point != "restore-checkpoint" {
+                return Ok(());
+            }
+            assert_eq!(root.join(".images.reserve").exists(), first_attempt);
+            if std::mem::take(&mut first_attempt) {
+                Err(Error::DiskFull)
+            } else {
+                Ok(())
+            }
+        },
+        || Cache::open(&path, Limits::default()).unwrap(),
+    );
+    assert!(path.join(".images.reserve").exists());
+    drop(cache);
+
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    kill_at(&path, "fetch", "fetch-flushed", 0);
+    let root = path.clone();
+    let mut first_attempt = true;
+    let (cache, recovery) = with_disk_fault(
+        move |point| {
+            if point != "checkpoint-before-stage" {
+                return Ok(());
+            }
+            assert!(!fs::read_dir(&root)
+                .unwrap()
+                .map(Result::unwrap)
+                .any(|entry| crate::disk::Disk::stage_nonce(&entry.file_name()).is_some()));
+            assert_eq!(root.join(".images.reserve").exists(), first_attempt);
+            if std::mem::take(&mut first_attempt) {
+                Err(Error::DiskFull)
+            } else {
+                Ok(())
+            }
+        },
+        || Cache::open(&path, Limits::default()).unwrap(),
+    );
+    assert!(recovery
+        .observations
+        .iter()
+        .any(|entry| entry.state == Classification::Staging));
+    assert!(path.join(".images.reserve").exists());
+
+    let (id, _) = asset(1, CONTENT);
+    assert_eq!(
+        with_disk_fault(
+            |point| if point == "checkpoint-before-stage" {
+                Err(Error::DiskFull)
+            } else {
+                Ok(())
+            },
+            || cache.collect(id, op(8), &floors(1, &[]))
+        ),
+        Err(Error::DiskFull)
+    );
+    assert!(cache.inspect().is_ok());
+}
+
+#[tokio::test]
+async fn watermark_flush_failure_fences_before_checkpoint_rename() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let checkpoint = path.join(".images");
+    let before = fs::read(&checkpoint).unwrap();
+    assert_eq!(
+        with_disk_fault(
+            |point| if point == "watermark-flush" {
+                Err(Error::DiskFull)
+            } else {
+                Ok(())
+            },
+            || cache.retire(project(81), op(1))
+        ),
+        Err(Error::RecoveryRequired)
+    );
+    assert_eq!(fs::read(checkpoint).unwrap(), before);
+    assert_eq!(cache.inspect(), Err(Error::RecoveryRequired));
+    drop(cache);
+    let (_, recovery) = Cache::open(&path, Limits::default()).unwrap();
+    assert_eq!(recovery.projects[&project(81)].retired_through, Some(op(1)));
+}
+
+#[test]
+fn initialization_resumes_owned_cuts_and_refuses_a_foreign_lock() {
+    for point in [
+        "create-marked",
+        "create-lock",
+        "journal-staged",
+        "journal-pinned",
+        "journal-renamed",
+        "journal-durable",
+        "create-completed",
+    ] {
+        let (_temp, path) = fixture();
+        kill_at(&path, "create", point, 0);
+        if point == "create-lock" {
+            drop(Cache::create(&path, Limits::default()).unwrap());
+        }
+        let (_, inventory) = Cache::open(&path, Limits::default()).unwrap();
+        assert!(inventory.observations.is_empty());
+    }
+    let (_temp, path) = fixture();
+    let foreign = path.join(".images.lock");
+    fs::write(&foreign, b"foreign").unwrap();
+    assert!(matches!(
+        Cache::create(&path, Limits::default()),
+        Err(Error::PrivateRoot)
+    ));
+    assert!(matches!(
+        Cache::open(&path, Limits::default()),
+        Err(Error::JournalBehind)
+    ));
+    assert_eq!(fs::read(foreign).unwrap(), b"foreign");
+
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    let dir = fs::File::open(&path).unwrap();
+    rustix::fs::fremovexattr(&dir, "user.canaveral.image-root-v1").unwrap();
+    for remove_checkpoint in [false, true] {
+        if remove_checkpoint {
+            fs::remove_file(path.join(".images")).unwrap();
+        }
+        assert!(matches!(
+            Cache::open(&path, Limits::default()),
+            Err(Error::JournalBehind)
+        ));
+        assert!(matches!(
+            Cache::create(&path, Limits::default()),
+            Err(Error::JournalBehind)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn quarantine_and_repair_recover_each_intent_and_effect_cut() {
+    let (id, revision) = asset(1, CONTENT);
+    for (action, point, repaired) in [
+        ("quarantine", "journal-pinned", false),
+        ("quarantine", "quarantine-intent", false),
+        ("quarantine", "quarantine-renamed", false),
+        ("quarantine", "quarantine-directory-synced", false),
+        ("repair", "fetch-intent", false),
+        ("repair", "repair-unlinked", false),
+        ("repair", "fetch-stage", false),
+        ("repair", "publish-intent", true),
+        ("repair", "blob-renamed", true),
+        ("repair", "publish-complete", true),
+    ] {
+        eprintln!("{action} {point}");
+        let (_temp, path) = fixture();
+        let cache = Cache::create(&path, Limits::default()).unwrap();
+        fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+        fs::write(path.join(id.name()), b"damaged").unwrap();
+        if action == "repair" {
+            assert_eq!(cache.scrub(id), Err(Error::Corrupt));
+        } else {
+            // A recorded path consumer survives even if its descriptor did not.
+            cache.assume_current_stamp(id);
+            drop(cache.pin(id, EXECUTION, Exposure::Path, op(2)).unwrap());
+        }
+        drop(cache);
+        kill_at(&path, action, point, 0);
+        let (cache, recovery) = Cache::open(&path, Limits::default()).unwrap();
+        assert_eq!(path.join(id.name()).exists(), repaired);
+        let entry = recovery
+            .observations
+            .iter()
+            .find(|entry| entry.image == Some(id))
+            .unwrap();
+        if repaired {
+            assert_eq!(entry.state, Classification::Unverified);
+        } else {
+            assert_eq!(entry.state, Classification::Quarantined);
+        }
+        if action == "quarantine" {
+            assert_eq!(entry.pins.iter().copied().collect::<Vec<_>>(), [EXECUTION]);
+            assert_eq!(
+                fetch_bytes(&cache, id, revision, 5, CONTENT).await,
+                Err(Error::Pinned)
+            );
+            cache.unpin(id, EXECUTION, op(3)).unwrap();
+        }
+        fetch_bytes(&cache, id, revision, 5, CONTENT).await.unwrap();
+        assert_eq!(fs::read(path.join(id.name())).unwrap(), CONTENT);
+    }
+}
+
+#[tokio::test]
+async fn quarantine_collision_never_replaces_a_foreign_file() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    fs::write(path.join(id.name()), b"damaged").unwrap();
+    let root = path.clone();
+    let found = Arc::new(std::sync::OnceLock::new());
+    let saved = found.clone();
+    assert_eq!(
+        with_disk_fault(
+            move |point| {
+                if point != "quarantine-before-rename" {
+                    return Ok(());
+                }
+                let journal =
+                    crate::journal::Journal::decode(&fs::read(root.join(".images")).unwrap())
+                        .unwrap();
+                let name = root.join(journal.entries[0].name());
+                fs::write(&name, b"foreign").unwrap();
+                saved.set(name).unwrap();
+                Ok(())
+            },
+            || cache.scrub(id)
+        ),
+        Err(Error::RecoveryRequired)
+    );
+    let collision = found.get().unwrap();
+    assert_eq!(fs::read(collision).unwrap(), b"foreign");
+    assert_eq!(cache.inspect(), Err(Error::RecoveryRequired));
+    drop(cache);
+    fs::remove_file(collision).unwrap();
+    let (cache, _) = Cache::open(&path, Limits::default()).unwrap();
+    assert_eq!(
+        classification(&cache, id),
+        Some(Classification::Quarantined)
+    );
+    assert!(!path.join(id.name()).exists());
+}
+
+#[tokio::test]
+async fn recovery_hashes_a_ready_stage_again_before_publishing_it() {
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    kill_at(&path, "fetch", "publish-intent", 0);
+    let journal =
+        crate::journal::Journal::decode(&fs::read(path.join(".images")).unwrap()).unwrap();
+    let stage = crate::disk::stage_name(journal.downloads[0].stage);
+    let mut bytes = CONTENT.to_vec();
+    bytes[0] ^= 1;
+    fs::write(path.join(stage), bytes).unwrap();
+    let (cache, _) = Cache::open(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    assert!(!path.join(id.name()).exists());
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    assert_eq!(fs::read(path.join(id.name())).unwrap(), CONTENT);
+}
+
+#[test]
+fn checkpoint_limit_is_inclusive_and_staging_nonce_is_bound_to_its_name() {
+    use crate::disk::{stage_name, Disk, CHECKPOINT_BYTES};
+    let (_temp, path) = fixture();
+    drop(Cache::create(&path, Limits::default()).unwrap());
+    let (disk, mark) = Disk::acquire(&path, false).unwrap();
+    let mut checkpoint = crate::journal::Journal::default().encode().unwrap();
+    checkpoint.resize(CHECKPOINT_BYTES, b' ');
+    let mark = disk.publish(mark, &checkpoint, || true).unwrap();
+    assert_eq!(disk.checkpoint(mark).unwrap().len(), CHECKPOINT_BYTES);
+    checkpoint.push(b' ');
+    assert_eq!(
+        disk.publish(Some(mark), &checkpoint, || true),
+        Err(Error::Quota)
+    );
+    let original = project(22);
+    let impostor = stage_name(project(23));
+    drop(disk.make_stage(original).unwrap());
+    fs::rename(path.join(stage_name(original)), path.join(&impostor)).unwrap();
+    drop(disk);
+    let (_, recovered) = Cache::open(&path, Limits::default()).unwrap();
+    assert!(recovered.observations.iter().any(|entry| {
+        entry.name == impostor.as_str() && entry.state == Classification::Unowned
+    }));
+    assert!(path.join(impostor).exists());
+}
+
+#[tokio::test]
+async fn checkpoint_and_watermark_reject_unknown_nested_fields() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
+    let bytes = fs::read(path.join(".images")).unwrap();
+    let checkpoint: serde_json::Value = serde_json::from_slice(&bytes[8..]).unwrap();
+    for pointer in [
+        "/entries/0",
+        "/entries/0/id",
+        "/entries/0/revision",
+        "/entries/0/binding",
+        "/entries/0/binding/file",
+    ] {
+        let mut tampered = checkpoint.clone();
+        tampered.pointer_mut(pointer).unwrap()["future"] = true.into();
+        let mut bytes = b"CNVIMG02".to_vec();
+        serde_json::to_writer(&mut bytes, &tampered).unwrap();
+        assert!(
+            matches!(crate::journal::Journal::decode(&bytes), Err(Error::Journal)),
+            "{pointer}"
+        );
+    }
+    drop(cache);
+    let dir = fs::File::open(&path).unwrap();
+    let tag = "user.canaveral.image-root-v1";
+    let mut marker = [0; 4096];
+    let len = rustix::fs::fgetxattr(&dir, tag, &mut marker[..]).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&marker[..len]).unwrap();
+    for pointer in ["", "/directory", "/lock"] {
+        let mut tampered = value.clone();
+        tampered.pointer_mut(pointer).unwrap()["future"] = true.into();
+        rustix::fs::fsetxattr(
+            &dir,
+            tag,
+            &serde_json::to_vec(&tampered).unwrap(),
+            rustix::fs::XattrFlags::REPLACE,
+        )
+        .unwrap();
+        assert!(
+            matches!(Cache::open(&path, Limits::default()), Err(Error::Journal)),
+            "{pointer}"
+        );
+    }
+    rustix::fs::fsetxattr(&dir, tag, &marker[..len], rustix::fs::XattrFlags::REPLACE).unwrap();
+    let (disk, mark) = crate::disk::Disk::acquire(&path, false).unwrap();
+    let mut prior = b"CNVIMG01".to_vec();
+    prior.extend_from_slice(&crate::journal::Journal::default().encode().unwrap()[8..]);
+    disk.publish(mark, &prior, || true).unwrap();
+    drop(disk);
+    assert!(matches!(
+        Cache::open(&path, Limits::default()),
+        Err(Error::Journal)
+    ));
+    assert_eq!(fs::read(path.join(".images")).unwrap(), prior);
+}
+
+#[tokio::test]
+async fn dropping_a_fetch_during_waiter_handoff_cancels_publication() {
+    let (_temp, path) = fixture();
+    let cache = Cache::create(&path, Limits::default()).unwrap();
+    let (id, revision) = asset(1, CONTENT);
+    let origin = PausedOrigin::new(CONTENT);
+    let (begun, wait_for_begin) = tokio::sync::oneshot::channel();
+    let (resume, paused) = mpsc::channel();
+    cache.at_point("fetch-waiter", move || {
+        begun.send(()).unwrap();
+        paused.recv_timeout(WAIT).unwrap();
+    });
+    let clone = cache.clone();
+    let source = origin.clone();
+    let pending = tokio::spawn(async move {
+        clone
+            .fetch(id, revision, op(1), source, &Cancellation::default())
+            .await
+    });
+    tokio::time::timeout(WAIT, wait_for_begin)
+        .await
+        .unwrap()
+        .unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    origin.release.notify_one();
+    // Finalization runs while the blocking admission task is still holding
+    // its result. A dropped caller must already have cancelled the flight.
+    tokio::time::timeout(WAIT, async {
+        while cache.participants(id) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    resume.send(()).unwrap();
+    assert!(!path.join(id.name()).exists());
+    fetch_bytes(&cache, id, revision, 1, CONTENT).await.unwrap();
 }

@@ -222,7 +222,7 @@ test('image cache derives its public surface and inventories the platform job', 
   const capabilities = new Map();
   derive((kind, names) => capabilities.set(kind, names), rustMembers);
   assert.deepEqual(capabilities.get('image-operation'), [
-    'create', 'open', 'retire', 'inspect', 'fetch', 'pin', 'unpin', 'scrub', 'collect',
+    'create', 'open', 'retire', 'forget_project', 'inspect', 'fetch', 'pin', 'unpin', 'scrub', 'collect',
   ]);
   assert.ok(capabilities.get('image-state').includes('Quarantined'));
   assert.ok(capabilities.get('image-error').includes('JournalBehind'));

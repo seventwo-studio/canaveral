@@ -1,5 +1,6 @@
 use crate::{Error, ImageId, Revision};
 use std::future::Future;
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::AsyncRead;
 use tokio::sync::watch;
 
@@ -7,6 +8,8 @@ pub type OriginStream = Box<dyn AsyncRead + Unpin + Send>;
 
 /// Opens an exact project revision. Implementations must yield cooperatively
 /// and stop their source work when the open future or returned stream is dropped.
+/// The stream must return EOF immediately after the declared number of bytes.
+/// The deadline includes an EOF probe that detects oversized bodies.
 pub trait Origin: Send + Sync + 'static {
     fn open(
         &self,
@@ -15,26 +18,86 @@ pub trait Origin: Send + Sync + 'static {
     ) -> impl Future<Output = Result<OriginStream, Error>> + Send;
 }
 
-#[derive(Clone)]
-pub struct Cancellation(watch::Sender<bool>);
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<CancelSource>);
 
-impl Default for Cancellation {
-    fn default() -> Self {
-        Self(watch::Sender::new(false))
-    }
+#[derive(Default)]
+struct CancelSource {
+    cancelled: watch::Sender<bool>,
+    flights: Mutex<Vec<Weak<Publication>>>,
 }
 
 impl Cancellation {
     pub fn cancel(&self) {
-        self.0.send_replace(true);
+        let mut flights = self.0.flights.lock().unwrap();
+        for flight in flights.drain(..).filter_map(|flight| flight.upgrade()) {
+            flight.cancel();
+        }
+        self.0.cancelled.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
+        *self.0.cancelled.borrow()
     }
 
     pub async fn cancelled(&self) {
-        let _ = self.0.subscribe().wait_for(|cancelled| *cancelled).await;
+        let _ = self
+            .0
+            .cancelled
+            .subscribe()
+            .wait_for(|cancelled| *cancelled)
+            .await;
+    }
+
+    pub(crate) fn link(&self, flight: &Arc<Publication>) {
+        let mut flights = self.0.flights.lock().unwrap();
+        if self.is_cancelled() {
+            flight.cancel();
+        } else {
+            flights.retain(|entry| entry.strong_count() > 0);
+            let flight = Arc::downgrade(flight);
+            if !flights.iter().any(|entry| entry.ptr_eq(&flight)) {
+                flights.push(flight);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Decision {
+    #[default]
+    Pending,
+    Cancelled,
+    Claimed,
+}
+
+#[derive(Default)]
+pub(crate) struct Publication(Mutex<Decision>, watch::Sender<bool>);
+
+impl Publication {
+    pub fn cancel(&self) {
+        let mut decision = self.0.lock().unwrap();
+        if *decision == Decision::Pending {
+            *decision = Decision::Cancelled;
+            self.1.send_replace(true);
+        }
+    }
+
+    pub fn claim(&self) -> bool {
+        let mut decision = self.0.lock().unwrap();
+        if *decision != Decision::Pending {
+            return false;
+        }
+        *decision = Decision::Claimed;
+        true
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.1.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let _ = self.1.subscribe().wait_for(|cancelled| *cancelled).await;
     }
 }
 

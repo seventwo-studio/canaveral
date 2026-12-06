@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub(crate) const JOURNAL: &str = ".images";
 const LOCK: &str = ".images.lock";
 const WATERMARK: &str = "user.canaveral.image-root-v1";
+const INITIALIZING: &str = "user.canaveral.image-init-v2";
+const RESERVE: &str = ".images.reserve";
 const OWNER: &str = "user.canaveral.image-file-v1";
 const STAGE: &str = ".image-stage-";
 const MAX_NAMES: usize = 32768;
@@ -19,6 +21,7 @@ pub(crate) const CHECKPOINT_BYTES: usize = 16 << 20;
 const PRIVATE: Mode = Mode::from_bits_truncate(0o600);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileId {
     device: u64,
     inode: u64,
@@ -34,6 +37,7 @@ impl From<&Metadata> for FileId {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Binding {
     root: Uuid,
     nonce: Uuid,
@@ -41,12 +45,21 @@ pub(crate) struct Binding {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Mark {
     root: Uuid,
     directory: FileId,
     lock: FileId,
     pub(crate) digest: Digest,
     stage: Uuid,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Initialization {
+    directory: FileId,
+    root: Uuid,
+    completed: bool,
 }
 
 pub(crate) struct Disk {
@@ -123,15 +136,16 @@ fn directory(path: &Path) -> Result<File, Error> {
     if parts.next() != Some(Component::RootDir) || path == Path::new("/") {
         return Err(Error::PrivateRoot);
     }
-    let mut current = fs::open("/", flags, Mode::empty())?;
+    let mut current = File::from(fs::open("/", flags, Mode::empty())?);
     for part in parts {
         let Component::Normal(name) = part else {
             return Err(Error::PrivateRoot);
         };
-        current =
-            fs::openat(&current, name, flags, Mode::empty()).map_err(|_| Error::PrivateRoot)?;
+        safe_ancestor(&current)?;
+        current = File::from(
+            fs::openat(&current, name, flags, Mode::empty()).map_err(|_| Error::PrivateRoot)?,
+        );
     }
-    let current = File::from(current);
     if !local_filesystem(&current) {
         return Err(Error::UnsupportedFilesystem);
     }
@@ -139,6 +153,18 @@ fn directory(path: &Path) -> Result<File, Error> {
         return Err(Error::PrivateRoot);
     }
     Ok(current)
+}
+
+fn safe_ancestor(file: &File) -> Result<(), Error> {
+    let owner = rustix::process::geteuid().as_raw();
+    let meta = file.metadata()?;
+    if (meta.uid() != 0 && meta.uid() != owner)
+        || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        || extended_acl(file)?
+    {
+        return Err(Error::PrivateRoot);
+    }
+    Ok(())
 }
 
 fn valid_file(file: &File) -> Result<bool, Error> {
@@ -207,28 +233,75 @@ fn file_at(dir: &File, name: &OsStr, flags: OFlags) -> Result<File, Errno> {
 impl Disk {
     pub(crate) fn acquire(path: &Path, create: bool) -> Result<(Self, Option<Mark>), Error> {
         let directory = directory(path)?;
-        let id = FileId::from(&directory.metadata()?);
-        let mark: Option<Mark> = attr(&directory, WATERMARK)?;
-        if create == mark.is_some() {
-            return Err(if create {
-                Error::PrivateRoot
-            } else {
-                Error::JournalBehind
-            });
-        }
-        if create && !Self::scan_names(&directory, 1)?.is_empty() {
+        if create && attr::<Mark>(&directory, WATERMARK)?.is_some() {
             return Err(Error::PrivateRoot);
         }
-        let lock_flags = if create {
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL
-        } else {
-            OFlags::RDWR
-        };
-        let lock =
-            file_at(&directory, OsStr::new(LOCK), lock_flags).map_err(|_| Error::PrivateRoot)?;
-        if create {
-            fs::fchmod(&lock, PRIVATE)?;
+        // Serialize initialization even before the lock file has been created.
+        take_lock(&directory, FlockOperation::NonBlockingLockExclusive)?;
+        let id = FileId::from(&directory.metadata()?);
+        let mark: Option<Mark> = attr(&directory, WATERMARK)?;
+        if create && mark.is_some() {
+            return Err(Error::PrivateRoot);
         }
+        let root = if let Some(mark) = mark {
+            mark.root
+        } else {
+            match attr::<Initialization>(&directory, INITIALIZING)? {
+                Some(initialization)
+                    if initialization.directory == id && !initialization.completed =>
+                {
+                    if !matches!(
+                        fs::statat(&directory, JOURNAL, AtFlags::SYMLINK_NOFOLLOW),
+                        Err(Errno::NOENT)
+                    ) {
+                        return Err(Error::JournalBehind);
+                    }
+                    initialization.root
+                }
+                Some(initialization) if initialization.directory == id => {
+                    return Err(Error::JournalBehind)
+                }
+                Some(_) => return Err(Error::PrivateRoot),
+                None if !create => return Err(Error::JournalBehind),
+                None => {
+                    if !Self::scan_names(&directory, 1)?.is_empty()
+                        || [LOCK, RESERVE].iter().any(|name| {
+                            !matches!(
+                                fs::statat(&directory, *name, AtFlags::SYMLINK_NOFOLLOW),
+                                Err(Errno::NOENT)
+                            )
+                        })
+                    {
+                        return Err(Error::PrivateRoot);
+                    }
+                    let initialization = Initialization {
+                        directory: id,
+                        root: Uuid::new_v4(),
+                        completed: false,
+                    };
+                    set_attr(&directory, INITIALIZING, initialization, XattrFlags::CREATE)?;
+                    flush(&directory)?;
+                    boundary("create-marked");
+                    initialization.root
+                }
+            }
+        };
+        let lock = match file_at(&directory, OsStr::new(LOCK), OFlags::RDWR) {
+            Ok(lock) => lock,
+            Err(Errno::NOENT) if mark.is_none() => {
+                let lock = file_at(
+                    &directory,
+                    OsStr::new(LOCK),
+                    OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+                )?;
+                fs::fchmod(&lock, PRIVATE)?;
+                flush(&lock)?;
+                flush(&directory)?;
+                boundary("create-lock");
+                lock
+            }
+            Err(_) => return Err(Error::PrivateRoot),
+        };
         if !valid_file(&lock)? {
             return Err(Error::PrivateRoot);
         }
@@ -240,13 +313,31 @@ impl Disk {
             id,
             lock,
             lock_id,
-            root: mark.map_or_else(Uuid::new_v4, |mark| mark.root),
+            root,
         };
         disk.check(mark)?;
-        if create && !disk.scan()?.is_empty() {
-            return Err(Error::PrivateRoot);
-        }
+
         Ok((disk, mark))
+    }
+
+    pub(crate) fn finish_initialization(&self) -> Result<(), Error> {
+        let mut initialization: Initialization =
+            attr(&self.directory, INITIALIZING)?.ok_or(Error::JournalBehind)?;
+        if initialization.directory != self.id || initialization.root != self.root {
+            return Err(Error::JournalBehind);
+        }
+        if !initialization.completed {
+            initialization.completed = true;
+            set_attr(
+                &self.directory,
+                INITIALIZING,
+                initialization,
+                XattrFlags::REPLACE,
+            )?;
+            self.sync()?;
+            boundary("create-completed");
+        }
+        Ok(())
     }
 
     pub(crate) fn check(&self, current: Option<Mark>) -> Result<(), Error> {
@@ -276,18 +367,7 @@ impl Disk {
     }
 
     pub(crate) fn expose(&self, name: &str) -> Result<PathBuf, Error> {
-        let owner = rustix::process::geteuid().as_raw();
-        for ancestor in self.path.ancestors().skip(1) {
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let file = File::from(fs::open(ancestor, flags, Mode::empty())?);
-            let meta = file.metadata()?;
-            if !matches!(meta.uid(), 0) && meta.uid() != owner
-                || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
-                || extended_acl(&file)?
-            {
-                return Err(Error::PrivateRoot);
-            }
-        }
+        directory(&self.path)?;
         Ok(self.path.join(name))
     }
 
@@ -365,11 +445,19 @@ impl Disk {
     }
 
     pub(crate) fn rename_blob(&self, stage: Uuid, name: &str) -> Result<(), Error> {
+        self.rename_noreplace(&stage_name(stage), name)?;
+        boundary("blob-renamed");
+        self.sync()?;
+        boundary("blob-directory-synced");
+        Ok(())
+    }
+
+    fn rename_noreplace(&self, source: &str, destination: &str) -> Result<(), Error> {
         fs::renameat_with(
             &self.directory,
-            stage_name(stage),
+            source,
             &self.directory,
-            name,
+            destination,
             RenameFlags::NOREPLACE,
         )
         .map_err(|error| {
@@ -378,11 +466,83 @@ impl Disk {
             } else {
                 error.into()
             }
-        })?;
-        boundary("blob-renamed");
-        self.sync()?;
-        boundary("blob-directory-synced");
+        })
+    }
+
+    pub(crate) fn quarantine(
+        &self,
+        source: &str,
+        target: &str,
+        binding: Binding,
+    ) -> Result<(), Error> {
+        if self.owned(target, binding)?.is_some() {
+            return Ok(());
+        }
+        match self.owned(source, binding) {
+            Ok(Some(_)) => {
+                #[cfg(test)]
+                crate::tests::disk_fault("quarantine-before-rename")?;
+                self.rename_noreplace(source, target)?;
+                boundary("quarantine-renamed");
+                self.sync()?;
+                boundary("quarantine-directory-synced");
+            }
+            Ok(None) | Err(Error::Unowned) => {}
+            Err(error) => return Err(error),
+        }
         Ok(())
+    }
+
+    pub(crate) fn ensure_reserve(&self) -> Result<(), Error> {
+        if let Some(file) = self.regular(OsStr::new(RESERVE))? {
+            if self.owner(&file)?.nonce != self.root
+                || file.metadata()?.len() != CHECKPOINT_BYTES as u64
+            {
+                return Err(Error::Unowned);
+            }
+            return Ok(());
+        }
+        let stage = self.root;
+        let (mut file, _) = self.make_stage(stage)?;
+        match fs::fallocate(
+            &file,
+            fs::FallocateFlags::empty(),
+            0,
+            CHECKPOINT_BYTES as u64,
+        ) {
+            Ok(()) => {}
+            Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+                std::io::copy(
+                    &mut std::io::repeat(0).take(CHECKPOINT_BYTES as u64),
+                    &mut file,
+                )?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        flush(&file)?;
+        self.rename_noreplace(&stage_name(stage), RESERVE)?;
+        self.sync()
+    }
+
+    pub(crate) fn with_recovery_space<T>(
+        &self,
+        mut recover: impl FnMut() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match recover() {
+            Err(Error::DiskFull) if self.release_reserve()? => recover(),
+            result => result,
+        }
+    }
+
+    fn release_reserve(&self) -> Result<bool, Error> {
+        let Some(file) = self.regular(OsStr::new(RESERVE))? else {
+            return Ok(false);
+        };
+        if self.owner(&file)?.nonce != self.root {
+            return Err(Error::Unowned);
+        }
+        self.remove(RESERVE, &file)?;
+        Ok(true)
     }
 
     pub(crate) fn remove(&self, name: &str, file: &File) -> Result<(), Error> {
@@ -407,7 +567,9 @@ impl Disk {
         for entry in fs::Dir::read_from(directory)? {
             let entry = entry?;
             let name = entry.file_name().to_bytes();
-            if matches!(name, b"." | b"..") || name == LOCK.as_bytes() {
+            if matches!(name, b"." | b"..")
+                || matches!(name, n if n == LOCK.as_bytes() || n == RESERVE.as_bytes())
+            {
                 continue;
             }
             if names.len() == limit {
@@ -452,6 +614,8 @@ impl Disk {
         if Digest::of(&bytes) != mark.digest {
             return Err(Error::JournalBehind);
         }
+        #[cfg(test)]
+        crate::tests::disk_fault("restore-checkpoint")?;
         fs::renameat(
             &self.directory,
             stage_name(mark.stage),
@@ -473,7 +637,18 @@ impl Disk {
         Ok(bytes)
     }
 
-    pub(crate) fn publish(&self, old: Option<Mark>, bytes: &[u8]) -> Result<Mark, Error> {
+    fn flush_watermark(&self) -> Result<(), Error> {
+        #[cfg(test)]
+        crate::tests::disk_fault("watermark-flush")?;
+        self.sync()
+    }
+
+    pub(crate) fn publish(
+        &self,
+        old: Option<Mark>,
+        bytes: &[u8],
+        claim: impl FnOnce() -> bool,
+    ) -> Result<Mark, Error> {
         self.check(old)?;
         if let Some(old) = old {
             // Validate the name before a checkpoint can replace it.
@@ -482,12 +657,23 @@ impl Disk {
         if bytes.len() > CHECKPOINT_BYTES {
             return Err(Error::Quota);
         }
+        #[cfg(test)]
+        crate::tests::disk_fault("checkpoint-before-stage")?;
         let stage = Uuid::new_v4();
         let (mut file, _) = self.make_stage(stage)?;
-        file.write_all(bytes)?;
-        flush(&file)?;
-        self.sync()?;
+        if let Err(error) = (|| {
+            file.write_all(bytes)?;
+            flush(&file)?;
+            self.sync()
+        })() {
+            self.remove(&stage_name(stage), &file)?;
+            return Err(error);
+        }
         boundary("journal-staged");
+        if !claim() {
+            self.remove(&stage_name(stage), &file)?;
+            return Err(Error::Cancelled);
+        }
         let mark = Mark {
             root: self.root,
             directory: self.id,
@@ -495,12 +681,16 @@ impl Disk {
             digest: Digest::of(bytes),
             stage,
         };
-        set_attr(&self.directory, WATERMARK, mark, XattrFlags::empty())?;
-        self.sync()?;
+        set_attr(&self.directory, WATERMARK, mark, XattrFlags::empty())
+            .map_err(|_| Error::RecoveryRequired)?;
+        boundary("journal-watermark-set");
+        self.flush_watermark()
+            .map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-pinned");
-        fs::renameat(&self.directory, stage_name(stage), &self.directory, JOURNAL)?;
+        fs::renameat(&self.directory, stage_name(stage), &self.directory, JOURNAL)
+            .map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-renamed");
-        self.sync()?;
+        self.sync().map_err(|_| Error::RecoveryRequired)?;
         boundary("journal-durable");
         Ok(mark)
     }

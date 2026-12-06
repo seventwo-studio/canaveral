@@ -14,7 +14,7 @@ pub use origin::{Cancellation, Origin, OriginStream};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -50,6 +50,7 @@ pub enum MediaKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Revision {
     pub digest: Digest,
     pub size: u64,
@@ -57,6 +58,7 @@ pub struct Revision {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImageId {
     pub project: Uuid,
     pub digest: Digest,
@@ -92,6 +94,8 @@ pub struct Limits {
     pub fetch_time: Duration,
     pub pins: usize,
     pub receipts: usize,
+    pub retirement_floors: usize,
+    pub per_project: ProjectLimits,
 }
 
 impl Default for Limits {
@@ -104,6 +108,8 @@ impl Default for Limits {
             fetch_time: Duration::from_secs(30 * 60),
             pins: 4096,
             receipts: 4096,
+            retirement_floors: 4096,
+            per_project: ProjectLimits::default(),
         }
     }
 }
@@ -118,7 +124,45 @@ impl Limits {
             && !self.fetch_time.is_zero()
             && (1..=16384).contains(&self.pins)
             && (1..=16384).contains(&self.receipts)
+            && (1..=16384).contains(&self.retirement_floors)
+            && self.per_project.total_bytes > 0
+            && (1..=4096).contains(&self.per_project.entries)
+            && (1..=32).contains(&self.per_project.concurrent_fetches)
+            && (1..=16384).contains(&self.per_project.pins)
+            && (1..=16384).contains(&self.per_project.receipts)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectLimits {
+    pub total_bytes: u64,
+    pub entries: usize,
+    pub concurrent_fetches: usize,
+    pub pins: usize,
+    pub receipts: usize,
+}
+
+impl Default for ProjectLimits {
+    fn default() -> Self {
+        Self {
+            total_bytes: 32 << 30,
+            entries: 512,
+            concurrent_fetches: 2,
+            pins: 2048,
+            receipts: 2048,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProjectUsage {
+    pub bytes: u64,
+    pub entries: usize,
+    pub transfers: usize,
+    pub pins: usize,
+    pub receipts: usize,
+    pub pending_receipts: usize,
+    pub retired_through: Option<OperationId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -143,12 +187,15 @@ pub struct Observation {
     pub image: Option<ImageId>,
     pub name: OsString,
     pub state: Classification,
+    /// Executions holding durable pins, including for unavailable bytes.
+    pub pins: BTreeSet<Uuid>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Recovery {
     /// Host-operator inventory. Never return this directly to a tenant.
     pub observations: Vec<Observation>,
+    pub projects: BTreeMap<Uuid, ProjectUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -158,6 +205,8 @@ pub enum Error {
     UnsupportedFilesystem,
     Busy,
     Io,
+    DiskFull,
+    RecoveryRequired,
     Journal,
     JournalBehind,
     DirectoryLimit,
@@ -179,13 +228,20 @@ pub enum Error {
 }
 
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
+    fn from(error: std::io::Error) -> Self {
+        if matches!(error.raw_os_error(), Some(raw) if raw == rustix::io::Errno::NOSPC.raw_os_error())
+        {
+            return Self::DiskFull;
+        }
         Self::Io
     }
 }
 
 impl From<rustix::io::Errno> for Error {
-    fn from(_: rustix::io::Errno) -> Self {
+    fn from(error: rustix::io::Errno) -> Self {
+        if matches!(error, rustix::io::Errno::NOSPC | rustix::io::Errno::DQUOT) {
+            return Self::DiskFull;
+        }
         Self::Io
     }
 }
