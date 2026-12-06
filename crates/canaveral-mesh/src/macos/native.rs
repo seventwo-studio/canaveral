@@ -450,7 +450,8 @@ impl Drop for MacosAdapter {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.close();
-        // Close the utun now rather than when the driver thread lets go.
+        // Close the utun, the UDP socket and the relay listeners now rather
+        // than when the driver thread lets go of the shared state.
         drop(
             self.shared
                 .devices
@@ -458,6 +459,11 @@ impl Drop for MacosAdapter {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
+        self.shared
+            .relay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.shared.wake();
     }
 }
@@ -1037,13 +1043,19 @@ impl Adapter for MacosAdapter {
             ));
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (shared, stopper) = (Arc::clone(&self.shared), Arc::clone(&self.shared));
+        let shared = Arc::clone(&self.shared);
+        // The handle holds only its own stop flag, the join handle and a weak
+        // reference to wake the thread: an old handle keeps no descriptor
+        // alive. If the shared state is gone, so is the thread.
+        let stopper = Arc::downgrade(&self.shared);
         let own = Arc::clone(&stop);
         let driver = PacketDriver::spawn(
             "canaveral-mesh-macos",
             move || {
                 stop.store(true, Ordering::SeqCst);
-                stopper.wake();
+                if let Some(shared) = stopper.upgrade() {
+                    shared.wake();
+                }
             },
             move || {
                 let result =
@@ -1602,5 +1614,72 @@ mod tests {
         }
         let error = count_send(&mut failures, refused()).unwrap_err();
         assert!(error.to_string().contains("32 times in a row"), "{error}");
+    }
+
+    fn free_port() -> SocketAddr {
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[test]
+    fn uninstall_and_drop_release_every_descriptor_while_an_old_handle_lives() {
+        let runtime = private_runtime();
+        let mut adapter = unprivileged(runtime.path());
+        // What configure hands over: a utun (a socketpair end here) and the
+        // bound UDP socket, through the same reset.
+        let (ours, utun) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let tunnel = Tunnel::for_test(File::from(OwnedFd::from(ours)), c"lo0").unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let listen = udp.local_addr().unwrap();
+        adapter.shared.reset(Some(Devices {
+            tunnel,
+            udp,
+            wire: Wire::new(&PrivateKey::new([11; 32]), [ip(1)].into()),
+            local: [ip(1)].into(),
+            hosts: BTreeSet::new(),
+            next_timer: Instant::now() + Duration::from_secs(3600),
+            send_failures: 0,
+        }));
+        let relay = free_port();
+        adapter.bind_relay(relay).unwrap();
+        let shared = Arc::downgrade(&adapter.shared);
+
+        // A failed driver whose handle the caller keeps.
+        let old = adapter.packet_driver().unwrap().unwrap();
+        adapter
+            .shared
+            .test
+            .inject_panic
+            .store(true, Ordering::SeqCst);
+        adapter.shared.wake();
+        until("the failed driver to end", || old.is_finished());
+
+        adapter.uninstall().unwrap();
+        let rebound = UdpSocket::bind(listen);
+        assert!(
+            rebound.is_ok(),
+            "the UDP port is still bound after uninstall: {rebound:?}"
+        );
+        assert!(
+            utun.send(b"x").is_err(),
+            "the utun descriptor outlived uninstall"
+        );
+        drop(rebound);
+
+        // Dropping the adapter releases the relay listener, the route monitor
+        // and the wake pipe, though the old handle is still alive.
+        drop(adapter);
+        until("the shared state to be released", || {
+            shared.upgrade().is_none()
+        });
+        assert!(
+            UdpSocket::bind(relay).is_ok(),
+            "the relay listener outlived the adapter"
+        );
+        assert!(old.stop().is_err());
     }
 }

@@ -1080,6 +1080,7 @@ coverage:
       - job: core/macos-mesh-wire
         tests:
           - canaveral_mesh::macos::native::tests::an_old_driver_handle_cannot_stop_its_replacement
+          - canaveral_mesh::macos::native::tests::uninstall_and_drop_release_every_descriptor_while_an_old_handle_lives
           - canaveral_mesh::macos::native::tests::drive_panic_closes_admission_and_relay_like_the_driver
           - canaveral_mesh::macos::native::tests::persistent_send_errors_close_after_a_bound_and_path_errors_do_not_count
           - canaveral_mesh::macos::native::qualification::macos_production_route_fixture

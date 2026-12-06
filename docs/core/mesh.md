@@ -360,7 +360,11 @@ the UDP socket, encrypts, decrypts and releases; nothing else encrypts or sends
 overlay traffic. The daemon holds the returned handle for as long as the mesh
 runs, and dropping or stopping it ends the thread. Each driver has its own stop
 flag, so stopping or dropping an old handle ends only its own thread, never a
-driver started after the adapter was configured again. A second driver is
+driver started after the adapter was configured again. A handle holds nothing but
+that flag, the thread's join handle and a weak reference used to wake the
+thread, so it keeps no descriptor alive. Uninstall closes the utun and the UDP
+socket before it returns, and dropping the adapter also closes the relay
+listeners, the route monitor and the wake pipe, whatever old handles remain. A second driver is
 refused while one runs. The thread waits with `poll` on the utun, the UDP socket and a
 wake pipe. On each wakeup it moves up to 64 frames from each descriptor, and
 every 250 ms it runs the WireGuard timers and resets GotaTun's per-source

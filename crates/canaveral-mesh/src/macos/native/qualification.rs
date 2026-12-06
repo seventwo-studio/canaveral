@@ -1580,6 +1580,9 @@ fn macos_production_route_fixture() {
     assert!(a.set_gate(Some(gate(&a, 1, 60_000))).is_err());
 
     println!("ASSERT a failed driver restarts after uninstall and configure, and the old handle stops only its own thread");
+    // The capture controls' clone of the adapter's UDP socket would keep
+    // its port bound through uninstall.
+    drop(socket);
     a.uninstall().unwrap();
     a.configure(&interface(&local))
         .expect("configure again after the driver failure");
