@@ -125,7 +125,8 @@ impl TryFrom<String> for ImageDigest {
         // arguments. Registry selection is the trusted image resolver's job.
         let mut components = repository.split('/');
         let registry = components.next().unwrap_or_default();
-        if value.len() > 384
+        if value.starts_with('-')
+            || value.len() > 384
             || !valid_hash(digest)
             || !registry.contains('.')
             || components.clone().next().is_none()
@@ -163,6 +164,15 @@ pub struct Limits {
     pub cpu_millis: u32,
     pub memory_bytes: u64,
     pub processes: u32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Limits {
+    pub(crate) fn valid(self) -> bool {
+        (1..=64_000).contains(&self.cpu_millis)
+            && (1024 * 1024..=1024 * 1024 * 1024 * 1024).contains(&self.memory_bytes)
+            && (1..=65536).contains(&self.processes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -258,9 +268,7 @@ impl ReplicaSpec {
                     && spec.environment.iter().all(|(key, value)| {
                         env_key(key) && value.len() <= 4096 && !value.contains('\0')
                     })
-                    && (1..=64_000).contains(&limits.cpu_millis)
-                    && (1024 * 1024..=1024 * 1024 * 1024 * 1024).contains(&limits.memory_bytes)
-                    && (1..=65536).contains(&limits.processes)
+                    && limits.valid()
                     && spec.ports.len() <= 64
                     && spec.ports.iter().all(|port| port.number != 0)
                     && spec.volumes.len() <= 32

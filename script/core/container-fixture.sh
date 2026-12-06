@@ -9,6 +9,9 @@ fixture=$CNV_CONTAINER_FIXTURE
 namespace=org-00000000000000000000000000000001
 socket=$fixture/run/containerd.sock
 engine=
+cgroup="/sys/fs/cgroup/canaveral-${fixture##*.}"
+cgroup=${cgroup,,}
+
 
 fixture_ctr() {
   sudo -n "$fixture/bin/ctr" --address "$socket" --timeout 5s --namespace "$namespace" "$@"
@@ -22,14 +25,16 @@ cleanup_container_fixture() {
       local task
       while IFS= read -r task; do
         [[ -n "$task" ]] || continue
-        fixture_ctr tasks kill --signal SIGKILL --all "$task" || true
-        fixture_ctr tasks delete --force "$task" || true
+        fixture_ctr tasks kill --signal SIGKILL --all -- "$task" || true
+        fixture_ctr tasks delete --force -- "$task" || true
       done < <(fixture_ctr tasks list --quiet || true)
       cat "$downloads/engine.log" >&2
     fi
     sudo -n kill -TERM "$engine" 2>/dev/null || true
     wait "$engine" 2>/dev/null || true
   fi
+  sudo umount -- "$fixture/root" 2>/dev/null || true
+  sudo find "$cgroup" -depth -type d -exec rmdir -- {} + 2>/dev/null || true
   sudo rm -rf -- "$fixture"
   rm -rf -- "$downloads"
   exit "$result"
@@ -49,7 +54,17 @@ fetch_pin() {
 }
 fetch_pin containerd
 fetch_pin runc
-sudo install -d -m 0700 "$fixture"/{run,journal,state,root}
+sudo install -d -m 0700 -- "$fixture"/{run,journal,state,root}
+# The engine's fixed-size ext4 image and the journal use different devices.
+truncate -s 256M -- "$downloads/cache.ext4"
+mkfs.ext4 -q -F "$downloads/cache.ext4"
+sudo mount -o loop,nodev,nosuid -- "$downloads/cache.ext4" "$fixture/root"
+sudo chmod 0700 -- "$fixture/root"
+printf '%s\n' '+cpu +memory +pids' | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+sudo mkdir -- "$cgroup"
+printf '%s\n' "$cgroup" | sudo tee "$fixture/cgroup" >/dev/null
+cc -std=c17 -O2 -Wall -Wextra -Werror -static -o "$downloads/isolation" crates/canaveral-container/tests/fixtures/isolation.c
+sudo install -m 0755 -- "$downloads/isolation" "$fixture/isolation"
 sudo tar -xzf "$downloads/containerd" --no-same-owner -C "$fixture"
 sudo install -m 0755 "$downloads/runc" "$fixture/bin/runc"
 for tool in ctr containerd-shim-runc-v2 runc; do

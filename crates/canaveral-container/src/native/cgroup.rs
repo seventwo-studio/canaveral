@@ -1,0 +1,206 @@
+use crate::{Error, Execution, Limits};
+use rustix::fs::{self, AtFlags, Mode, OFlags};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+const CGROUP2: u32 = 0x6367_7270;
+const UNIFIED: &str = "/sys/fs/cgroup";
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW);
+
+/// An empty, separately delegated cgroup outside the engine and daemon's
+/// own service cgroups. The adapter applies the aggregate workload budget.
+pub struct CgroupBudget {
+    pub parent: PathBuf,
+    pub limits: Limits,
+}
+
+pub(super) struct Cgroups {
+    pub hierarchy: File,
+    parent: File,
+    parent_name: String,
+    budget: Limits,
+}
+
+impl Cgroups {
+    pub(super) fn open(config: &CgroupBudget) -> Result<Self, Error> {
+        let hierarchy = File::from(fs::open(UNIFIED, DIRECTORY, Mode::empty())?);
+        if fs::fstatfs(&hierarchy)?.f_type as u32 != CGROUP2
+            || config.parent.parent() != Some(Path::new(UNIFIED))
+            || !config.limits.valid()
+        {
+            return Err(Error::PrivateDirectory);
+        }
+        let name = config
+            .parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Error::PrivateDirectory)?;
+        if !name.starts_with("canaveral-")
+            || name.len() > 63
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(Error::PrivateDirectory);
+        }
+        let parent = File::from(fs::openat(&hierarchy, name, DIRECTORY, Mode::empty())?);
+        if fs::fstatfs(&parent)?.f_type as u32 != CGROUP2
+            || parent.metadata()?.uid() != 0
+            || parent.metadata()?.mode() & 0o022 != 0
+            || !read(&parent, "cgroup.procs")?.trim().is_empty()
+        {
+            return Err(Error::PrivateDirectory);
+        }
+        let groups = Self {
+            hierarchy,
+            parent,
+            parent_name: name.into(),
+            budget: config.limits,
+        };
+        // Apply the aggregate limits before admitting any workload.
+        for (file, value) in groups.limits() {
+            write(&groups.parent, file, &value)?;
+        }
+        enable(&groups.parent)?;
+        groups.verify()?;
+        Ok(groups)
+    }
+
+    fn limits(&self) -> [(&'static str, String); 4] {
+        [
+            (
+                "cpu.max",
+                format!("{} 100000", u64::from(self.budget.cpu_millis) * 100),
+            ),
+            ("memory.max", self.budget.memory_bytes.to_string()),
+            ("memory.swap.max", "0".into()),
+            ("pids.max", self.budget.processes.to_string()),
+        ]
+    }
+
+    pub(super) fn verify(&self) -> Result<(), Error> {
+        let named = File::from(fs::openat(
+            &self.hierarchy,
+            self.parent_name.as_str(),
+            DIRECTORY,
+            Mode::empty(),
+        )?);
+        let attrs = named.metadata()?;
+        let original = self.parent.metadata()?;
+        if (attrs.dev(), attrs.ino()) != (original.dev(), original.ino()) {
+            return Err(Error::EngineUnavailable);
+        }
+        for (file, value) in self.limits() {
+            if read(&self.parent, file)?.trim() != value {
+                return Err(Error::EngineUnavailable);
+            }
+        }
+        Ok(())
+    }
+
+    fn replica(root: Uuid, execution: Execution) -> String {
+        let mut hash = Sha256::new();
+        hash.update(root.as_bytes());
+        hash.update(execution.owner());
+        format!("r-{:x}", hash.finalize())
+    }
+
+    pub(super) fn prepare(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
+        self.verify()?;
+        let name = Self::replica(root, execution);
+        fs::mkdirat(&self.parent, name.as_str(), Mode::RWXU)?;
+        let replica = File::from(fs::openat(
+            &self.parent,
+            name.as_str(),
+            DIRECTORY,
+            Mode::empty(),
+        )?);
+        enable(&replica)
+    }
+
+    pub(super) fn remove(&self, root: Uuid, execution: Execution) -> Result<(), Error> {
+        self.verify()?;
+        let name = Self::replica(root, execution);
+        match fs::unlinkat(&self.parent, name.as_str(), AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
+        }
+        if open(&self.parent, &name)?.is_some() {
+            return Err(Error::EngineUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(super) fn oci_path(&self, root: Uuid, execution: Execution, object: &str) -> String {
+        format!(
+            "/{}/{}/{object}",
+            self.parent_name,
+            Self::replica(root, execution)
+        )
+    }
+
+    pub(super) fn member(
+        &self,
+        root: Uuid,
+        execution: Execution,
+        object: &str,
+    ) -> Result<Option<File>, Error> {
+        self.verify()?;
+        let Some(replica) = open(&self.parent, &Self::replica(root, execution))? else {
+            return Ok(None);
+        };
+        open(&replica, object)
+    }
+}
+
+fn open(parent: &File, name: &str) -> Result<Option<File>, Error> {
+    match fs::openat(parent, name, DIRECTORY, Mode::empty()) {
+        Ok(file) => Ok(Some(File::from(file))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+fn enable(parent: &File) -> Result<(), Error> {
+    write(parent, "cgroup.subtree_control", "+cpu +memory +pids")?;
+    let actual = read(parent, "cgroup.subtree_control")?;
+    if ["cpu", "memory", "pids"]
+        .into_iter()
+        .all(|controller| actual.split_whitespace().any(|value| value == controller))
+    {
+        Ok(())
+    } else {
+        Err(Error::EngineUnavailable)
+    }
+}
+
+fn read(directory: &File, path: &str) -> Result<String, Error> {
+    let file = File::from(fs::openat(
+        directory,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let mut value = String::new();
+    file.take(4096).read_to_string(&mut value)?;
+    Ok(value)
+}
+
+fn write(directory: &File, path: &str, value: &str) -> Result<(), Error> {
+    let mut file = File::from(fs::openat(
+        directory,
+        path,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    file.write_all(value.as_bytes())?;
+    Ok(())
+}

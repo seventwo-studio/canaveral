@@ -17,6 +17,7 @@ struct Fixture {
     calls: Vec<Effect>,
     stop_after: Option<usize>,
     lose_reply: bool,
+    removed: BTreeSet<String>,
     unavailable: bool,
 }
 
@@ -36,6 +37,7 @@ impl Engine for Fake {
             .map(|member| {
                 let name = target.execution.object(&member.name);
                 match fixture.objects.get(&name) {
+                    None if fixture.removed.contains(&name) => EngineMember::Removed,
                     None => EngineMember::Missing,
                     Some(object)
                         if object.root != target.root
@@ -55,6 +57,10 @@ impl Engine for Fake {
             states,
             other: fixture.objects.keys().cloned().collect(),
         })
+    }
+
+    fn prune(&mut self, _: Uuid, _: Execution, _: &ImageDigest) -> Result<(), Error> {
+        Ok(())
     }
 
     fn dispatch(
@@ -110,6 +116,7 @@ impl Engine for Fake {
                 Effect::Stop => EngineMember::Stopped,
                 Effect::Destroy => {
                     fixture.objects.remove(id);
+                    fixture.removed.insert(id.clone());
                     continue;
                 }
             };
@@ -182,15 +189,21 @@ fn fixture() -> (tempfile::TempDir, Fake, Runtime) {
 }
 
 fn reopen(dir: &tempfile::TempDir, fake: &Fake) -> Runtime {
-    Runtime::build(&dir.path().canonicalize().unwrap(), Box::new(fake.clone())).unwrap()
+    Runtime::build(
+        &dir.path().canonicalize().unwrap(),
+        req(1).execution.organisation,
+        &AuthorityFloors::default(),
+        Box::new(fake.clone()),
+    )
+    .unwrap()
 }
 
 fn run(driver: &mut Runtime, effect: Effect, request: Request) -> Result<Outcome, Error> {
     match effect {
-        Effect::Create => driver.create(request, replica()),
-        Effect::Start => driver.start(request),
-        Effect::Stop => driver.stop(request),
-        Effect::Destroy => driver.destroy(request),
+        Effect::Create => driver.create(request, replica(), &AuthorityFloors::default()),
+        Effect::Start => driver.start(request, &AuthorityFloors::default()),
+        Effect::Stop => driver.stop(request, &AuthorityFloors::default()),
+        Effect::Destroy => driver.destroy(request, &AuthorityFloors::default()),
     }
 }
 
@@ -206,7 +219,10 @@ fn advance(driver: &mut Runtime, count: usize) {
 }
 
 fn observe(driver: &mut Runtime, operation: u64, readiness: Readiness) -> Observation {
-    let Outcome::Observed(observed) = driver.observe(req(operation), readiness).unwrap() else {
+    let Outcome::Observed(observed) = driver
+        .observe(req(operation), readiness, &AuthorityFloors::default())
+        .unwrap()
+    else {
         panic!("observation was refused");
     };
     observed
@@ -239,7 +255,9 @@ fn every_operation_replays_and_conflicts_are_refused() {
                 .environment
                 .insert("NEW".into(), "arg".into());
             assert_eq!(
-                driver.create(request, changed).unwrap(),
+                driver
+                    .create(request, changed, &AuthorityFloors::default())
+                    .unwrap(),
                 Outcome::Refused(Refusal::OperationConflict)
             );
         }
@@ -247,10 +265,14 @@ fn every_operation_replays_and_conflicts_are_refused() {
     let expected = observe(&mut driver, 5, Readiness::Ready);
     assert_eq!(observe(&mut driver, 5, Readiness::Ready), expected);
     assert_eq!(
-        driver.observe(req(5), Readiness::Unready).unwrap(),
+        driver
+            .observe(req(5), Readiness::Unready, &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Refused(Refusal::OperationConflict)
     );
-    driver.seal_operations_through(req(5).operation).unwrap();
+    driver
+        .seal_operations_through(req(5).operation, &AuthorityFloors::default())
+        .unwrap();
     drop(driver);
     let mut driver = reopen(&dir, &fake);
     for effect in EFFECTS {
@@ -260,7 +282,9 @@ fn every_operation_replays_and_conflicts_are_refused() {
         );
     }
     assert_eq!(
-        driver.observe(req(5), Readiness::Ready).unwrap(),
+        driver
+            .observe(req(5), Readiness::Ready, &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Refused(Refusal::OperationSealed)
     );
     assert_eq!(fake.0.lock().unwrap().calls, EFFECTS);
@@ -291,7 +315,9 @@ fn flushes_precede_each_effect_and_receipt() {
     observe(&mut driver, 5, Readiness::Ready);
     assert_eq!(driver.journal.trace, publication);
     driver.journal.trace.clear();
-    driver.seal_operations_through(req(5).operation).unwrap();
+    driver
+        .seal_operations_through(req(5).operation, &AuthorityFloors::default())
+        .unwrap();
     assert_eq!(driver.journal.trace, publication);
 }
 
@@ -313,17 +339,16 @@ fn every_journal_cut_fences_or_recovers_without_redispatch() {
             let observed = observe(&mut driver, 100, Readiness::Unknown);
             let replay = run(&mut driver, effect, request).unwrap();
             let reached_effect = cut >= 6;
-            if cut < 2 {
-                assert_eq!(replay, Outcome::Applied(effect));
-            } else if !reached_effect || (effect == Effect::Destroy && cut < 8) {
+            let can_replay = cut < 2 || reached_effect || effect != Effect::Create;
+            if can_replay {
+                assert_eq!(replay, Outcome::Applied(effect), "{effect:?} cut {cut}");
+            } else {
                 assert_eq!(replay, Outcome::Held, "{effect:?} cut {cut}");
                 assert!(observed.held, "{effect:?} cut {cut}");
-            } else {
-                assert_eq!(replay, Outcome::Applied(effect), "{effect:?} cut {cut}");
             }
             assert_eq!(
                 fake.0.lock().unwrap().calls.len(),
-                index + usize::from(cut < 2 || reached_effect)
+                index + usize::from(can_replay)
             );
         }
     }
@@ -336,19 +361,32 @@ fn restoring_checkpoint_or_removing_it_refuses_reopen() {
     let checkpoint = dir.path().join(crate::journal::NAME);
     let predecessor = std::fs::read(&checkpoint).unwrap();
     fake.0.lock().unwrap().lose_reply = true;
-    assert_eq!(driver.start(req(2)).unwrap(), Outcome::Held);
+    assert_eq!(
+        driver.start(req(2), &AuthorityFloors::default()).unwrap(),
+        Outcome::Held
+    );
     let successor = std::fs::read(&checkpoint).unwrap();
     drop(driver);
     std::fs::write(&checkpoint, predecessor).unwrap();
     let path = dir.path().canonicalize().unwrap();
     assert!(matches!(
-        Runtime::build(&path, Box::new(fake.clone())),
+        Runtime::build(
+            &path,
+            req(1).execution.organisation,
+            &AuthorityFloors::default(),
+            Box::new(fake.clone())
+        ),
         Err(Error::Journal)
     ));
     std::fs::write(&checkpoint, successor).unwrap();
     std::fs::remove_file(&checkpoint).unwrap();
     assert!(matches!(
-        Runtime::build(&path, Box::new(fake)),
+        Runtime::build(
+            &path,
+            req(1).execution.organisation,
+            &AuthorityFloors::default(),
+            Box::new(fake)
+        ),
         Err(Error::Journal)
     ));
 }
@@ -367,13 +405,18 @@ fn partial_replica_and_lost_engine_are_held() {
         assert!(observed.held);
         assert_eq!(observed.replica, Lifecycle::Unknown);
         assert_eq!(run(&mut driver, effect, req(4)).unwrap(), Outcome::Held);
-        assert_eq!(driver.stop(req(6)).unwrap(), Outcome::Held);
+        assert_eq!(
+            driver.stop(req(6), &AuthorityFloors::default()).unwrap(),
+            Outcome::Held
+        );
         fake.0.lock().unwrap().objects.clear();
         let observed = observe(&mut driver, 7, Readiness::Ready);
         assert!(observed.held);
         assert_eq!(observed.replica, Lifecycle::Unknown);
         assert_eq!(
-            driver.create(req(8), replica()).unwrap(),
+            driver
+                .create(req(8), replica(), &AuthorityFloors::default())
+                .unwrap(),
             Outcome::Refused(Refusal::StaleExecution)
         );
         assert_eq!(fake.0.lock().unwrap().calls.len(), count + 1);
@@ -385,23 +428,32 @@ fn matching_object_stamp_is_required_to_clear_a_hold() {
     let (dir, fake, mut driver) = fixture();
     advance(&mut driver, 1);
     fake.0.lock().unwrap().lose_reply = true;
-    assert_eq!(driver.start(req(2)).unwrap(), Outcome::Held);
+    assert_eq!(
+        driver.start(req(2), &AuthorityFloors::default()).unwrap(),
+        Outcome::Held
+    );
     let id = req(2).execution.object(&replica().containers[0].name);
     let actual = fake.0.lock().unwrap().objects[&id];
     fake.0.lock().unwrap().objects.get_mut(&id).unwrap().stamp = Uuid::nil();
     drop(driver);
     let mut driver = reopen(&dir, &fake);
     assert!(observe(&mut driver, 3, Readiness::Unknown).held);
-    assert_eq!(driver.stop(req(4)).unwrap(), Outcome::Held);
+    assert_eq!(
+        driver.stop(req(4), &AuthorityFloors::default()).unwrap(),
+        Outcome::Held
+    );
     fake.0.lock().unwrap().objects.insert(id, actual);
     let observed = observe(&mut driver, 5, Readiness::Unknown);
     assert!(!observed.held);
     assert_eq!(observed.replica, Lifecycle::Running);
     assert_eq!(
-        driver.start(req(2)).unwrap(),
+        driver.start(req(2), &AuthorityFloors::default()).unwrap(),
         Outcome::Applied(Effect::Start)
     );
-    assert_eq!(driver.stop(req(6)).unwrap(), Outcome::Applied(Effect::Stop));
+    assert_eq!(
+        driver.stop(req(6), &AuthorityFloors::default()).unwrap(),
+        Outcome::Applied(Effect::Stop)
+    );
 }
 
 #[test]
@@ -424,7 +476,7 @@ fn ownership_substitutions_and_foreign_objects_are_never_mutated() {
     assert!(observed.held);
     assert_eq!(observed.foreign, [id, "unsolicited".into()]);
     assert_eq!(
-        driver.start(req(6)).unwrap(),
+        driver.start(req(6), &AuthorityFloors::default()).unwrap(),
         Outcome::Refused(Refusal::Ownership)
     );
     assert_eq!(fake.0.lock().unwrap().calls, [Effect::Create]);
@@ -444,6 +496,14 @@ fn restart_evidence_is_monotonic_and_readiness_only_reports() {
     );
     let id = req(1).execution.object(&replica().containers[0].name);
     fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state = EngineMember::Exited(17);
+    let sibling = req(1).execution.object(&replica().containers[1].name);
+    fake.0
+        .lock()
+        .unwrap()
+        .objects
+        .get_mut(&sibling)
+        .unwrap()
+        .state = EngineMember::Exited(0);
     let Lifecycle::Exited {
         status: 17,
         sequence,
@@ -465,11 +525,13 @@ fn restart_evidence_is_monotonic_and_readiness_only_reports() {
         }
     );
     assert_eq!(
-        driver.stop(req(14)).unwrap(),
+        driver.stop(req(14), &AuthorityFloors::default()).unwrap(),
         Outcome::Applied(Effect::Stop)
     );
     assert_eq!(
-        driver.destroy(req(15)).unwrap(),
+        driver
+            .destroy(req(15), &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Applied(Effect::Destroy)
     );
     let Lifecycle::Absent { sequence: absent } =
@@ -484,21 +546,33 @@ fn restart_evidence_is_monotonic_and_readiness_only_reports() {
 fn invalid_inputs_and_wrong_phase_have_no_effect() {
     let (dir, fake, mut driver) = fixture();
     assert!(matches!(
-        Runtime::build(Path::new("."), Box::new(fake.clone())),
+        Runtime::build(
+            Path::new("."),
+            req(1).execution.organisation,
+            &AuthorityFloors::default(),
+            Box::new(fake.clone())
+        ),
         Err(Error::PrivateDirectory)
     ));
     assert!(matches!(
-        Runtime::build(&dir.path().canonicalize().unwrap(), Box::new(fake.clone())),
+        Runtime::build(
+            &dir.path().canonicalize().unwrap(),
+            req(1).execution.organisation,
+            &AuthorityFloors::default(),
+            Box::new(fake.clone())
+        ),
         Err(Error::Io(_))
     ));
     assert_eq!(
-        driver.start(req(1)).unwrap(),
+        driver.start(req(1), &AuthorityFloors::default()).unwrap(),
         Outcome::Refused(Refusal::StaleExecution)
     );
     let mut invalid = replica();
     invalid.containers[0].limits.cpu_millis = 0;
     assert_eq!(
-        driver.create(req(2), invalid).unwrap(),
+        driver
+            .create(req(2), invalid, &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Refused(Refusal::InvalidSpec)
     );
     let mut oversized = replica();
@@ -506,7 +580,9 @@ fn invalid_inputs_and_wrong_phase_have_no_effect() {
         .command
         .extend(vec!["x".repeat(4096); 5]);
     assert_eq!(
-        driver.create(req(20), oversized).unwrap(),
+        driver
+            .create(req(20), oversized, &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Refused(Refusal::InvalidSpec)
     );
     let limits = replica().containers[0].limits;
@@ -526,7 +602,9 @@ fn invalid_inputs_and_wrong_phase_have_no_effect() {
         let mut invalid = replica();
         invalid.containers[0].limits = limits;
         assert_eq!(
-            driver.create(req(21 + index as u64), invalid).unwrap(),
+            driver
+                .create(req(21 + index as u64), invalid, &AuthorityFloors::default())
+                .unwrap(),
             Outcome::Refused(Refusal::InvalidSpec)
         );
     }
@@ -537,7 +615,9 @@ fn invalid_inputs_and_wrong_phase_have_no_effect() {
         read_only: false,
     });
     assert_eq!(
-        driver.create(req(3), unsupported).unwrap(),
+        driver
+            .create(req(3), unsupported, &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Refused(Refusal::UnsupportedInput)
     );
     let mut secret = replica();
@@ -546,19 +626,26 @@ fn invalid_inputs_and_wrong_phase_have_no_effect() {
         destination: "/run/secret".into(),
     });
     assert_eq!(
-        driver.create(req(30), secret).unwrap(),
+        driver
+            .create(req(30), secret, &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Refused(Refusal::UnsupportedInput)
     );
     assert_eq!(
-        driver.create(req(4), replica()).unwrap(),
+        driver
+            .create(req(4), replica(), &AuthorityFloors::default())
+            .unwrap(),
         Outcome::Applied(Effect::Create)
     );
     assert_eq!(
-        driver.destroy(req(5)).unwrap(),
+        driver.destroy(req(5), &AuthorityFloors::default()).unwrap(),
         Outcome::Refused(Refusal::WrongPhase)
     );
     fake.0.lock().unwrap().unavailable = true;
-    assert_eq!(driver.start(req(6)).unwrap(), Outcome::Held);
+    assert_eq!(
+        driver.start(req(6), &AuthorityFloors::default()).unwrap(),
+        Outcome::Held
+    );
     assert_eq!(
         observe(&mut driver, 7, Readiness::Unknown).replica,
         Lifecycle::Unknown
@@ -577,8 +664,368 @@ fn invalid_inputs_and_wrong_phase_have_no_effect() {
             )
         }));
     assert_eq!(
-        driver.start(req(8)).unwrap(),
+        driver.start(req(8), &AuthorityFloors::default()).unwrap(),
         Outcome::Refused(Refusal::Capacity)
     );
     assert_eq!(fake.0.lock().unwrap().calls, [Effect::Create]);
+}
+
+#[test]
+fn reviewed_predispatch_stop_replays_after_restart() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 2);
+    driver.journal.cut = Some(5);
+    assert!(matches!(
+        driver.stop(req(3), &AuthorityFloors::default()),
+        Err(Error::Io(_))
+    ));
+    assert_eq!(
+        fake.0.lock().unwrap().calls,
+        [Effect::Create, Effect::Start]
+    );
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(
+        driver.stop(req(3), &AuthorityFloors::default()).unwrap(),
+        Outcome::Applied(Effect::Stop)
+    );
+}
+
+#[test]
+fn reviewed_lost_destroy_reply_finishes_from_positive_inventory() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 3);
+    fake.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        driver.destroy(req(4), &AuthorityFloors::default()).unwrap(),
+        Outcome::Held
+    );
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    observe(&mut driver, 5, Readiness::Unknown);
+    assert_eq!(
+        driver.destroy(req(4), &AuthorityFloors::default()).unwrap(),
+        Outcome::Applied(Effect::Destroy)
+    );
+}
+
+#[test]
+fn reviewed_restore_cannot_reopen_committed_seal() {
+    let (dir, fake, mut driver) = fixture();
+    let checkpoint = dir.path().join(crate::journal::NAME);
+    let root = std::fs::File::open(dir.path()).unwrap();
+    let mut attr = [0; 1024];
+    let len = rustix::fs::fgetxattr(&root, "user.canaveral.replica-v2", &mut attr[..]).unwrap();
+    let old = std::fs::read(&checkpoint).unwrap();
+    driver
+        .seal_operations_through(req(1).operation, &AuthorityFloors::default())
+        .unwrap();
+    drop(driver);
+    std::fs::write(&checkpoint, old).unwrap();
+    rustix::fs::fsetxattr(
+        &root,
+        "user.canaveral.replica-v2",
+        &attr[..len],
+        rustix::fs::XattrFlags::REPLACE,
+    )
+    .unwrap();
+    let request = req(1);
+    let floors = AuthorityFloors {
+        sealed: BTreeMap::from([(request.execution, request.operation)]),
+        destroyed: BTreeSet::new(),
+    };
+    let mut driver = Runtime::build(
+        &dir.path().canonicalize().unwrap(),
+        request.execution.organisation,
+        &floors,
+        Box::new(fake),
+    )
+    .unwrap();
+    assert_eq!(
+        driver
+            .create(request, replica(), &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::Refused(Refusal::OperationSealed)
+    );
+}
+
+#[test]
+fn reviewed_exited_member_does_not_report_replica_exit() {
+    let (_dir, fake, mut driver) = fixture();
+    advance(&mut driver, 2);
+    let id = req(1).execution.object(&replica().containers[0].name);
+    fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state = EngineMember::Exited(11);
+    let observed = observe(&mut driver, 3, Readiness::Ready);
+    assert_eq!(observed.replica, Lifecycle::Degraded);
+}
+
+#[test]
+fn reviewed_capacity_refusal_binds_operation() {
+    let (_dir, _fake, mut driver) = fixture();
+    driver
+        .state
+        .receipts
+        .extend((1..=MAX_RECEIPTS as u64).map(|id| {
+            (
+                req(id).operation,
+                Receipt {
+                    execution: req(1).execution,
+                    operation: Operation::Mutate(Effect::Stop),
+                    outcome: Outcome::Held,
+                },
+            )
+        }));
+    let request = req(MAX_RECEIPTS as u64 + 1);
+    assert_eq!(
+        driver
+            .create(request, replica(), &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::Refused(Refusal::Capacity)
+    );
+    driver
+        .seal_operations_through(
+            req(MAX_RECEIPTS as u64).operation,
+            &AuthorityFloors::default(),
+        )
+        .unwrap();
+    let mut changed = replica();
+    changed.containers[0].command.push("changed".into());
+    assert_eq!(
+        driver
+            .create(request, changed, &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::Refused(Refusal::OperationConflict)
+    );
+}
+
+#[test]
+fn reviewed_second_organisation_cannot_create() {
+    let (_dir, _fake, mut driver) = fixture();
+    advance(&mut driver, 1);
+    let mut request = req(2);
+    request.execution.organisation = Id::try_from(Uuid::from_u128(42)).unwrap();
+    assert_eq!(
+        driver
+            .create(request, replica(), &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::Refused(Refusal::Ownership)
+    );
+}
+
+#[test]
+fn reviewed_parser_guards_refuse_hash_parent_and_env_injection() {
+    for digest in ["g".repeat(64), "a".repeat(63), "A".repeat(64)] {
+        assert!(ImageDigest::try_from(format!("registry.example/test@sha256:{digest}")).is_err());
+    }
+    assert!(
+        ImageDigest::try_from(format!("-registry.example/test@sha256:{}", "a".repeat(64))).is_err()
+    );
+    let mut invalid = replica();
+    invalid.containers[0].command[0] = "/tmp/../bin/process".into();
+    assert!(!invalid.validate());
+    invalid.containers[0].command[0] = "/bin/process".into();
+    invalid.containers[0]
+        .environment
+        .insert("X=Y".into(), "value".into());
+    assert!(!invalid.validate());
+}
+
+#[test]
+fn exclusion_is_scoped_durable_and_survives_sealing() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 3);
+    fake.0.lock().unwrap().lose_reply = true;
+    assert_eq!(
+        driver.destroy(req(4), &AuthorityFloors::default()).unwrap(),
+        Outcome::Held
+    );
+    fake.0.lock().unwrap().removed.clear();
+    let mut wrong = req(4).execution;
+    wrong.slot += 1;
+    let proof = ExclusionProof {
+        execution: wrong,
+        evidence: wrong.permit,
+    };
+    assert_eq!(
+        driver
+            .record_attested_exclusion(req(5), proof, &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::Refused(Refusal::InvalidProof)
+    );
+    let execution = req(4).execution;
+    let proof = ExclusionProof {
+        execution,
+        evidence: execution.permit,
+    };
+    assert_eq!(
+        driver
+            .record_attested_exclusion(req(6), proof, &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::ExclusionRecorded
+    );
+    driver
+        .seal_operations_through(req(6).operation, &AuthorityFloors::default())
+        .unwrap();
+    drop(driver);
+    let driver = reopen(&dir, &fake);
+    assert_eq!(driver.state.replicas[0].exclusion, Some(proof));
+}
+
+#[test]
+fn per_call_authority_floor_refuses_destroyed_and_keeps_highest_seal() {
+    let (_dir, fake, mut driver) = fixture();
+    let request = req(12);
+    let floors = AuthorityFloors {
+        sealed: BTreeMap::from([(request.execution, request.operation)]),
+        destroyed: BTreeSet::new(),
+    };
+    assert_eq!(
+        driver.create(request, replica(), &floors).unwrap(),
+        Outcome::Refused(Refusal::OperationSealed)
+    );
+    assert_eq!(
+        driver
+            .create(request, replica(), &AuthorityFloors::default())
+            .unwrap(),
+        Outcome::Refused(Refusal::OperationSealed)
+    );
+    let floors = AuthorityFloors {
+        sealed: BTreeMap::new(),
+        destroyed: BTreeSet::from([request.execution]),
+    };
+    assert_eq!(
+        driver.create(req(13), replica(), &floors).unwrap(),
+        Outcome::Refused(Refusal::StaleExecution)
+    );
+    assert!(fake.0.lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn prune_is_journaled_and_refuses_referenced_digest() {
+    let (dir, fake, mut driver) = fixture();
+    let image = replica().containers[0].image.clone();
+    advance(&mut driver, 1);
+    let floors = AuthorityFloors::default();
+    assert_eq!(
+        driver
+            .prune_cached_image(req(10), image.clone(), &floors)
+            .unwrap(),
+        Outcome::Refused(Refusal::WrongPhase)
+    );
+    driver.stop(req(2), &floors).unwrap();
+    driver.destroy(req(3), &floors).unwrap();
+    driver.journal.cut = Some(3);
+    assert!(matches!(
+        driver.prune_cached_image(req(11), image.clone(), &floors),
+        Err(Error::Io(_))
+    ));
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(
+        driver
+            .prune_cached_image(req(11), image.clone(), &floors)
+            .unwrap(),
+        Outcome::CachePruned
+    );
+    assert_eq!(
+        driver.prune_cached_image(req(11), image, &floors).unwrap(),
+        Outcome::CachePruned
+    );
+}
+
+#[test]
+fn refusal_reserve_exhaustion_is_transport_backpressure() {
+    let (_dir, fake, mut driver) = fixture();
+    let filled = (MAX_RECEIPTS + RESERVED_REFUSALS) as u64;
+    driver.state.receipts.extend((1..=filled).map(|id| {
+        (
+            req(id).operation,
+            Receipt {
+                execution: req(1).execution,
+                operation: Operation::Mutate(Effect::Stop),
+                outcome: Outcome::Held,
+            },
+        )
+    }));
+    assert!(matches!(
+        driver.create(req(filled + 1), replica(), &AuthorityFloors::default()),
+        Err(Error::ReceiptCapacity)
+    ));
+    assert!(fake.0.lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn already_stopped_tasks_need_complete_cgroup_witness() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 2);
+    fake.0.lock().unwrap().lose_reply = true;
+    let floors = AuthorityFloors::default();
+    assert_eq!(driver.stop(req(3), &floors).unwrap(), Outcome::Held);
+    let id = req(3).execution.object(&replica().containers[0].name);
+    fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state = EngineMember::Unknown;
+    drop(driver);
+    let mut driver = reopen(&dir, &fake);
+    assert_eq!(driver.stop(req(3), &floors).unwrap(), Outcome::Held);
+    assert!(observe(&mut driver, 4, Readiness::Ready).held);
+    fake.0.lock().unwrap().objects.get_mut(&id).unwrap().state = EngineMember::Stopped;
+    assert!(matches!(
+        observe(&mut driver, 5, Readiness::Unknown).replica,
+        Lifecycle::Absent { .. }
+    ));
+    assert_eq!(
+        driver.stop(req(3), &floors).unwrap(),
+        Outcome::Applied(Effect::Stop)
+    );
+    assert_eq!(
+        fake.0.lock().unwrap().calls,
+        [Effect::Create, Effect::Start, Effect::Stop]
+    );
+}
+
+#[test]
+fn root_organisation_is_checked_at_reopen() {
+    let (dir, fake, driver) = fixture();
+    let other = Id::try_from(Uuid::from_u128(42)).unwrap();
+    drop(driver);
+    assert!(matches!(
+        Runtime::build(
+            &dir.path().canonicalize().unwrap(),
+            other,
+            &AuthorityFloors::default(),
+            Box::new(fake)
+        ),
+        Err(Error::PrivateDirectory)
+    ));
+}
+
+#[test]
+fn conflicting_destroy_floor_and_unacknowledged_seal_fail_closed() {
+    let (dir, fake, mut driver) = fixture();
+    advance(&mut driver, 2);
+    fake.0.lock().unwrap().lose_reply = true;
+    let floors = AuthorityFloors::default();
+    assert_eq!(driver.stop(req(3), &floors).unwrap(), Outcome::Held);
+    assert!(matches!(
+        driver.seal_operations_through(req(3).operation, &floors),
+        Err(Error::UnacknowledgedOperation)
+    ));
+    let floors = AuthorityFloors {
+        sealed: BTreeMap::new(),
+        destroyed: BTreeSet::from([req(3).execution]),
+    };
+    assert!(matches!(
+        driver.stop(req(3), &floors),
+        Err(Error::AuthorityFloor)
+    ));
+    drop(driver);
+    let path = dir.path().canonicalize().unwrap();
+    assert!(matches!(
+        Runtime::build(
+            &path,
+            req(3).execution.organisation,
+            &floors,
+            Box::new(fake)
+        ),
+        Err(Error::AuthorityFloor)
+    ));
 }

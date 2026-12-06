@@ -1,9 +1,16 @@
-mod oci;
+mod disk;
+use crate::image::{image_document, ImageDocument};
+use disk::Disk;
+pub use disk::ImageDiskBudget;
+mod cgroup;
+use crate::oci;
+pub use cgroup::CgroupBudget;
+use cgroup::Cgroups;
 mod rpc;
 mod wire;
 
 use crate::runtime::{Engine, EngineMember, Probe, Target};
-use crate::{spec, ContainerSpec, Effect, Error, Runtime};
+use crate::{spec, AuthorityFloors, ContainerSpec, Effect, Error, Id, Runtime};
 use prost::Message;
 use rustix::fs::{self, Mode, OFlags};
 use sha2::{Digest, Sha256};
@@ -72,6 +79,9 @@ impl VerifiedTool {
 }
 
 pub struct ContainerdConfig {
+    pub organisation: Id,
+    pub cgroups: CgroupBudget,
+    pub image_disk: ImageDiskBudget,
     pub socket: PathBuf,
     pub version: String,
     pub ctr: VerifiedTool,
@@ -85,12 +95,17 @@ pub type Containerd = Runtime;
 struct Native {
     config: ContainerdConfig,
     executor: tokio::runtime::Runtime,
-    cgroups: File,
+    cgroups: Cgroups,
+    disk: Disk,
     uid: u32,
 }
 
 impl Runtime {
-    pub fn open(path: &Path, config: ContainerdConfig) -> Result<Self, Error> {
+    pub fn open(
+        path: &Path,
+        config: ContainerdConfig,
+        floors: &AuthorityFloors,
+    ) -> Result<Self, Error> {
         let uid = rustix::process::geteuid().as_raw();
         verify_socket(&config.socket, uid)?;
         config.ctr.verify()?;
@@ -99,22 +114,17 @@ impl Runtime {
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let cgroups = File::from(fs::open(
-            "/sys/fs/cgroup",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        if fs::fstatfs(&cgroups)?.f_type as u32 != 0x6367_7270 {
-            return Err(Error::EngineUnavailable);
-        }
+        let disk = Disk::open(&config.image_disk, path)?;
+        let cgroups = Cgroups::open(&config.cgroups)?;
         let native = Native {
             config,
             executor,
             cgroups,
+            disk,
             uid,
         };
         native.executor.block_on(native.check_version())?;
-        Self::build(path, Box::new(native))
+        Self::build(path, native.config.organisation, floors, Box::new(native))
     }
 }
 
@@ -140,6 +150,65 @@ impl Engine for Native {
         self.executor.block_on(self.inspect(target))
     }
 
+    fn prune(
+        &mut self,
+        root: uuid::Uuid,
+        execution: crate::Execution,
+        image: &crate::ImageDigest,
+    ) -> Result<(), Error> {
+        self.executor.block_on(async {
+            self.check_version().await?;
+            self.disk.check_journal()?;
+            let org = execution.namespace();
+            let namespace = required(self.namespace(&org).await?)?;
+            if namespace.name != org
+                || namespace.labels.get(ROOT) != Some(&root.to_string())
+                || namespace.labels.get("canaveral.organisation")
+                    != Some(&uuid::Uuid::from(execution.organisation).to_string())
+            {
+                return Err(Error::EngineUnavailable);
+            }
+            let Some(registered) = self.registered_image(&org, image).await? else {
+                return Ok(());
+            };
+            let target = required(registered.target)?;
+            if registered.name != image.as_str()
+                || registered.labels.get(ROOT) != Some(&root.to_string())
+                || target.digest != image.digest()
+            {
+                return Err(Error::EngineUnavailable);
+            }
+            let containers = required(
+                self.rpc::<w::Containers>(&org, w::CONTAINERS, "List", w::Empty {})
+                    .await?,
+            )?;
+            if containers
+                .containers
+                .iter()
+                .any(|object| object.image == image.as_str())
+            {
+                return Err(Error::EngineUnavailable);
+            }
+            required(
+                self.rpc::<w::Empty>(
+                    &org,
+                    w::IMAGES,
+                    "Delete",
+                    w::DeleteImage {
+                        name: registered.name,
+                        sync: true,
+                        target: Some(target),
+                    },
+                )
+                .await?,
+            )?;
+            if self.registered_image(&org, image).await?.is_some() {
+                return Err(Error::EngineUnavailable);
+            }
+            Ok(())
+        })
+    }
+
     fn dispatch(
         &mut self,
         target: &Target<'_>,
@@ -148,6 +217,7 @@ impl Engine for Native {
     ) -> Result<(), Error> {
         self.executor.block_on(async {
             self.check_version().await?;
+            self.disk.check_journal()?;
             match effect {
                 Effect::Create => {
                     tokio::time::timeout(Duration::from_secs(180), self.create(target))
@@ -195,7 +265,7 @@ fn snapshot_key(id: &str) -> w::SnapshotKey {
 impl Native {
     fn socket(&self) -> Result<rpc::Socket<'_>, Error> {
         verify_socket(&self.config.socket, self.uid)?;
-        let hierarchy = self.cgroups.metadata()?;
+        let hierarchy = self.cgroups.hierarchy.metadata()?;
         Ok(rpc::Socket {
             path: &self.config.socket,
             uid: self.uid,
@@ -225,10 +295,17 @@ impl Native {
     }
 
     async fn namespace(&self, org: &str) -> Result<Option<w::Namespace>, Error> {
-        self.rpc::<w::NamespaceReply>(org, w::NAMESPACES, "Get", w::Name::from(org))
-            .await?
-            .map(|response| required(response.namespace))
-            .transpose()
+        // The pinned service's Get returns empty labels for both a missing
+        // namespace and an actual unlabeled namespace. List distinguishes
+        // them, without ever adopting an unlabeled object.
+        let listing = required(
+            self.rpc::<w::Namespaces>(org, w::NAMESPACES, "List", w::Empty {})
+                .await?,
+        )?;
+        Ok(listing
+            .namespaces
+            .into_iter()
+            .find(|namespace| namespace.name == org))
     }
 
     fn owns_namespace(target: &Target<'_>, namespace: &w::Namespace) -> bool {
@@ -268,8 +345,8 @@ impl Native {
             .transpose()
     }
 
-    fn task_in_cgroup(&self, id: &str, pid: u32) -> Result<bool, Error> {
-        if pid == 0 || self.cgroup_empty(id)? {
+    fn task_in_cgroup(&self, target: &Target<'_>, id: &str, pid: u32) -> Result<bool, Error> {
+        if pid == 0 || self.cgroup_empty(target, id)? {
             return Ok(false);
         }
         let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
@@ -278,13 +355,11 @@ impl Native {
             .any(|line| line.strip_prefix("0::/") == Some(id)))
     }
 
-    fn cgroup_empty(&self, id: &str) -> Result<bool, Error> {
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let group = match fs::openat(&self.cgroups, id, flags | OFlags::DIRECTORY, Mode::empty()) {
-            Ok(group) => group,
-            Err(rustix::io::Errno::NOENT) => return Ok(true),
-            Err(error) => return Err(error.into()),
+    fn cgroup_empty(&self, target: &Target<'_>, id: &str) -> Result<bool, Error> {
+        let Some(group) = self.cgroups.member(target.root, target.execution, id)? else {
+            return Ok(true);
         };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let events = File::from(fs::openat(group, "cgroup.events", flags, Mode::empty())?);
         let mut data = String::new();
         events.take(4096).read_to_string(&mut data)?;
@@ -303,7 +378,11 @@ impl Native {
         container: &w::Container,
     ) -> Result<bool, Error> {
         let owner = target.execution.owner();
-        let wanted = oci::spec(member, id, &owner)?;
+        let wanted = oci::spec(
+            member,
+            &self.cgroups.oci_path(target.root, target.execution, id),
+            &owner,
+        )?;
         let runtime = self.runc_options()?;
         Ok(container.id == id
             && has(&container.labels, &labels(target))
@@ -357,7 +436,7 @@ impl Native {
             let mut states = Vec::new();
             for member in &target.spec.containers {
                 states.push(
-                    if self.cgroup_empty(&target.execution.object(&member.name))? {
+                    if self.cgroup_empty(target, &target.execution.object(&member.name))? {
                         Missing
                     } else {
                         Unknown
@@ -375,8 +454,12 @@ impl Native {
             let container = self.container(&org, &id).await?;
             let snapshot = self.snapshot(&org, &id).await?;
             if container.is_none() && snapshot.is_none() {
-                let absent = self.task(&org, &id).await?.is_none() && self.cgroup_empty(&id)?;
-                states.push(if absent { Missing } else { Unknown });
+                let absent = self.task(&org, &id).await?.is_none()
+                    && self
+                        .cgroups
+                        .member(target.root, target.execution, &id)?
+                        .is_none();
+                states.push(if absent { Removed } else { Unknown });
                 continue;
             }
             let state = match (container, snapshot) {
@@ -389,17 +472,18 @@ impl Native {
                     } else {
                         match self.task(&org, &id).await? {
                             Some(task)
-                                if task.state == 2 && self.task_in_cgroup(&id, task.pid)? =>
+                                if task.state == 2
+                                    && self.task_in_cgroup(target, &id, task.pid)? =>
                             {
                                 Running
                             }
                             Some(task) if task.state == 3 && task.exited_at.is_some() => {
                                 Exited(task.exit_status)
                             }
-                            None if self.cgroup_empty(&id)? => {
+                            None if self.cgroup_empty(target, &id)? => {
                                 match container.labels.get(PHASE).map(String::as_str) {
                                     Some("prepared") => Prepared,
-                                    Some("stopped") => Stopped,
+                                    Some("stopped" | "stopping") => Stopped,
                                     _ => Unknown,
                                 }
                             }
@@ -460,7 +544,7 @@ impl Native {
         if !probe
             .states
             .iter()
-            .all(|state| *state == EngineMember::Missing)
+            .all(|state| matches!(state, EngineMember::Missing | EngineMember::Removed))
         {
             return Err(Error::EngineUnavailable);
         }
@@ -496,7 +580,7 @@ impl Native {
         let mut images = BTreeMap::new();
         for member in &target.spec.containers {
             if !images.contains_key(member.image.as_str()) {
-                let chain = self.pull(&org, &member.image).await?;
+                let chain = self.pull(target.root, &org, &member.image).await?;
                 images.insert(member.image.as_str(), chain);
             }
         }
@@ -529,7 +613,11 @@ impl Native {
                 }),
                 spec: Some(w::Any {
                     type_url: oci::SPEC_TYPE.into(),
-                    value: oci::spec(member, &id, &target.execution.owner())?,
+                    value: oci::spec(
+                        member,
+                        &self.cgroups.oci_path(target.root, target.execution, &id),
+                        &target.execution.owner(),
+                    )?,
                 }),
                 snapshotter: SNAPSHOTTER.into(),
                 snapshot_key: id,
@@ -559,47 +647,78 @@ impl Native {
         }
     }
 
-    async fn pull(&self, org: &str, image: &crate::ImageDigest) -> Result<String, Error> {
+    async fn registered_image(
+        &self,
+        org: &str,
+        image: &crate::ImageDigest,
+    ) -> Result<Option<w::Image>, Error> {
+        self.rpc::<w::ImageReply>(org, w::IMAGES, "Get", w::Name::from(image.as_str()))
+            .await?
+            .map(|reply| required(reply.image))
+            .transpose()
+    }
+
+    async fn pull(
+        &self,
+        root: uuid::Uuid,
+        org: &str,
+        image: &crate::ImageDigest,
+    ) -> Result<String, Error> {
         self.config.ctr.verify()?;
-        let mut command = tokio::process::Command::new(&self.config.ctr.path);
-        command
-            .env_clear()
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .arg("--address")
-            .arg(&self.config.socket)
-            .args([
-                "--namespace",
+        let label = format!("{ROOT}={root}");
+        if self.registered_image(org, image).await?.is_none() {
+            self.ctr(
                 org,
-                "--timeout",
-                "90s",
-                "images",
-                "pull",
-                "--local",
-                "--snapshotter",
-                SNAPSHOTTER,
-                "--sync-fs",
-                "--print-chainid",
-                image.as_str(),
-            ]);
-        let mut child = command.spawn()?;
-        let mut output = Vec::new();
-        let mut reader = child
-            .stdout
-            .take()
-            .ok_or(Error::EngineUnavailable)?
-            .take(2 * 1024 * 1024);
-        tokio::time::timeout(Duration::from_secs(100), async {
-            reader.read_to_end(&mut output).await?;
-            if reader.limit() == 0 || !child.wait().await?.success() {
-                return Err(Error::EngineUnavailable);
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| Error::EngineUnavailable)??;
+                &[
+                    "content",
+                    "fetch",
+                    "--metadata-only",
+                    "--label",
+                    &label,
+                    "--",
+                    image.as_str(),
+                ],
+            )
+            .await?;
+        }
+        let registered = required(self.registered_image(org, image).await?)?;
+        if registered.name != image.as_str()
+            || registered.labels.get(ROOT) != Some(&root.to_string())
+            || required(registered.target)?.digest != image.digest()
+        {
+            return Err(Error::EngineUnavailable);
+        }
+        let document = self
+            .ctr(org, &["content", "get", "--", image.digest()])
+            .await?;
+        let mut metadata = image_document(&document, image.digest(), self.disk.max_image_bytes)?;
+        if let ImageDocument::Manifest(digest) = metadata {
+            let selected = self.ctr(org, &["content", "get", "--", &digest]).await?;
+            metadata = image_document(&selected, &digest, self.disk.max_image_bytes)?;
+        }
+        let ImageDocument::Size(declared) = metadata else {
+            return Err(Error::EngineUnavailable);
+        };
+        self.disk
+            .check_cache(declared.saturating_add(16 * 1024 * 1024))?;
+        let output = self
+            .ctr(
+                org,
+                &[
+                    "images",
+                    "pull",
+                    "--local",
+                    "--snapshotter",
+                    SNAPSHOTTER,
+                    "--sync-fs",
+                    "--label",
+                    &label,
+                    "--print-chainid",
+                    "--",
+                    image.as_str(),
+                ],
+            )
+            .await?;
         let text = std::str::from_utf8(&output).map_err(|_| Error::EngineUnavailable)?;
         let mut chain = text
             .lines()
@@ -612,17 +731,57 @@ impl Native {
         {
             return Err(Error::EngineUnavailable);
         }
-        let reply = required(
-            self.rpc::<w::ImageReply>(org, w::IMAGES, "Get", w::Name::from(image.as_str()))
-                .await?,
-        )?;
-        let registered = required(reply.image)?;
-        if registered.name != image.as_str()
+        let registered = required(self.registered_image(org, image).await?)?;
+        if registered.labels.get(ROOT) != Some(&root.to_string())
             || required(registered.target)?.digest != image.digest()
         {
             return Err(Error::EngineUnavailable);
         }
         Ok(chain_id.into())
+    }
+
+    async fn ctr(&self, org: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
+        verify_socket(&self.config.socket, self.uid)?;
+        self.disk.check_cache(8 * 1024 * 1024)?;
+        let mut command = tokio::process::Command::new(&self.config.ctr.path);
+        command
+            .env_clear()
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .arg("--address")
+            .arg(&self.config.socket)
+            .args(["--namespace", org, "--timeout", "90s"])
+            .args(arguments);
+        let mut child = command.spawn()?;
+        let mut reader = child
+            .stdout
+            .take()
+            .ok_or(Error::EngineUnavailable)?
+            .take(2 * 1024 * 1024);
+        let transfer = async {
+            let mut output = Vec::new();
+            reader.read_to_end(&mut output).await?;
+            if reader.limit() == 0 || !child.wait().await?.success() {
+                return Err(Error::EngineUnavailable);
+            }
+            Ok(output)
+        };
+        let monitor = async {
+            let mut poll = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                poll.tick().await;
+                self.disk.check_cache(8 * 1024 * 1024)?;
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(100), async {
+            tokio::select! { result = transfer => result, result = monitor => result }
+        })
+        .await
+        .map_err(|_| Error::EngineUnavailable)?;
+        self.disk.check_cache(8 * 1024 * 1024)?;
+        result
     }
 
     async fn change(
@@ -662,25 +821,26 @@ impl Native {
         }
         match effect {
             Effect::Start => {
+                self.cgroups.prepare(target.root, target.execution)?;
                 self.config.runc.verify()?;
                 self.config.shim.verify()?;
                 for container in &containers {
-                    self.prepare_task(&org, &container.id).await?;
+                    self.prepare_task(target, &org, &container.id).await?;
                 }
                 for container in &containers {
-                    self.start_task(&org, &container.id).await?;
+                    self.start_task(target, &org, &container.id).await?;
                 }
             }
             Effect::Stop => {
                 for container in &mut containers {
-                    self.stop_task(&org, &container.id).await?;
+                    self.stop_task(target, &org, &container.id).await?;
                     self.mark(&org, target, container, "stopped").await?;
                 }
             }
             Effect::Destroy => {
                 for container in &containers {
                     let id = container.id.as_str();
-                    if self.task(&org, id).await?.is_some() || !self.cgroup_empty(id)? {
+                    if self.task(&org, id).await?.is_some() || !self.cgroup_empty(target, id)? {
                         return Err(Error::EngineUnavailable);
                     }
                     required(
@@ -697,6 +857,7 @@ impl Native {
                         return Err(Error::EngineUnavailable);
                     }
                 }
+                self.cgroups.remove(target.root, target.execution)?;
             }
             Effect::Create => unreachable!(),
         }
@@ -734,8 +895,8 @@ impl Native {
         Ok(())
     }
 
-    async fn prepare_task(&self, org: &str, id: &str) -> Result<(), Error> {
-        if self.task(org, id).await?.is_some() || !self.cgroup_empty(id)? {
+    async fn prepare_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
+        if self.task(org, id).await?.is_some() || !self.cgroup_empty(target, id)? {
             return Err(Error::EngineUnavailable);
         }
         let rootfs = required(
@@ -766,22 +927,22 @@ impl Native {
         Ok(())
     }
 
-    async fn start_task(&self, org: &str, id: &str) -> Result<(), Error> {
+    async fn start_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
         required(
             self.rpc::<w::Empty>(org, w::TASKS, "Start", w::Name::from(id))
                 .await?,
         )?;
         match required(self.task(org, id).await?)? {
-            task if task.state == 2 && self.task_in_cgroup(id, task.pid)? => Ok(()),
+            task if task.state == 2 && self.task_in_cgroup(target, id, task.pid)? => Ok(()),
             task if task.state == 3 && task.exited_at.is_some() => Ok(()),
             _ => Err(Error::EngineUnavailable),
         }
     }
 
-    async fn stop_task(&self, org: &str, id: &str) -> Result<(), Error> {
+    async fn stop_task(&self, target: &Target<'_>, org: &str, id: &str) -> Result<(), Error> {
         if let Some(task) = self.task(org, id).await? {
             if task.state != 3 {
-                if task.state != 2 || !self.task_in_cgroup(id, task.pid)? {
+                if task.state != 2 || !self.task_in_cgroup(target, id, task.pid)? {
                     return Err(Error::EngineUnavailable);
                 }
                 self.signal(org, id, 15, false).await?;
@@ -797,7 +958,7 @@ impl Native {
                     .await?,
             )?;
         }
-        if self.task(org, id).await?.is_none() && self.cgroup_empty(id)? {
+        if self.task(org, id).await?.is_none() && self.cgroup_empty(target, id)? {
             Ok(())
         } else {
             Err(Error::EngineUnavailable)

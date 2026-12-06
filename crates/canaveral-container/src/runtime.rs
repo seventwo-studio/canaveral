@@ -10,10 +10,12 @@ const MAX_INVENTORY_NAMES: usize = 32;
 const MAX_OBJECT_NAME: usize = 128;
 const MAX_REPLICAS: usize = 1024;
 const MAX_RECEIPTS: usize = 4096;
+const RESERVED_REFUSALS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EngineMember {
     Missing,
+    Removed,
     Prepared,
     Running,
     Exited(u32),
@@ -37,6 +39,12 @@ pub(crate) struct Target<'a> {
 
 pub(crate) trait Engine: Send {
     fn probe(&mut self, target: &Target<'_>) -> Result<Probe, Error>;
+    fn prune(
+        &mut self,
+        root: Uuid,
+        organisation: Execution,
+        image: &ImageDigest,
+    ) -> Result<(), Error>;
     fn dispatch(
         &mut self,
         target: &Target<'_>,
@@ -70,6 +78,7 @@ struct Entry {
     pending: Option<Pending>,
     evidence: Vec<Lifecycle>,
     replica_evidence: Lifecycle,
+    exclusion: Option<ExclusionProof>,
 }
 
 impl Entry {
@@ -100,6 +109,8 @@ enum Operation {
     Create([u8; 32]),
     Mutate(Effect),
     Observe(Readiness),
+    Attest(ExclusionProof),
+    Prune(ImageDigest),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -109,11 +120,13 @@ struct Receipt {
     outcome: Outcome,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct State {
+    organisation: Id,
     replicas: Vec<Entry>,
     receipts: BTreeMap<OperationId, Receipt>,
     floor: Option<OperationId>,
+    cache_prunes: BTreeMap<OperationId, ImageDigest>,
     sequence: u64,
 }
 
@@ -123,19 +136,38 @@ pub struct Runtime {
     journal: Journal,
     state: State,
     root: Uuid,
+    authority: AuthorityFloors,
 }
 
 impl Runtime {
-    pub(crate) fn build(path: &Path, engine: Box<dyn Engine>) -> Result<Self, Error> {
+    pub(crate) fn build(
+        path: &Path,
+        organisation: Id,
+        floors: &AuthorityFloors,
+        engine: Box<dyn Engine>,
+    ) -> Result<Self, Error> {
         let mut journal = Journal::open(path)?;
-        let state: State = journal.load()?;
+        let state = journal.load(State {
+            organisation,
+            replicas: Vec::new(),
+            receipts: BTreeMap::new(),
+            floor: None,
+            cache_prunes: BTreeMap::new(),
+            sequence: 0,
+        })?;
+        if state.organisation != organisation {
+            return Err(Error::PrivateDirectory);
+        }
         let root = journal.root()?;
-        Ok(Self {
+        let mut runtime = Self {
             engine,
             journal,
             state,
             root,
-        })
+            authority: AuthorityFloors::default(),
+        };
+        runtime.refresh_floors(floors)?;
+        Ok(runtime)
     }
 
     fn namespace_owner(&self, execution: Execution) -> Option<Execution> {
@@ -153,14 +185,47 @@ impl Runtime {
             .position(|entry| entry.execution == execution)
     }
 
-    fn reply(&self, request: Request, operation: &Operation) -> Result<Option<Outcome>, Error> {
+    fn refresh_floors(&mut self, floors: &AuthorityFloors) -> Result<(), Error> {
+        for (&execution, &incoming) in &floors.sealed {
+            self.authority
+                .sealed
+                .entry(execution)
+                .and_modify(|previous| {
+                    *previous = (*previous).max(incoming);
+                })
+                .or_insert(incoming);
+        }
+        self.authority.destroyed.extend(&floors.destroyed);
+        if self.state.replicas.iter().any(|entry| {
+            entry.phase != Phase::Destroyed && self.authority.destroyed.contains(&entry.execution)
+        }) {
+            return Err(Error::AuthorityFloor);
+        }
+        Ok(())
+    }
+
+    fn sealed(&self, execution: Execution, operation: OperationId) -> bool {
+        self.state.floor.is_some_and(|floor| operation <= floor)
+            || self
+                .authority
+                .sealed
+                .get(&execution)
+                .is_some_and(|floor| operation <= *floor)
+    }
+
+    fn reply(
+        &mut self,
+        request: Request,
+        operation: &Operation,
+        floors: &AuthorityFloors,
+    ) -> Result<Option<Outcome>, Error> {
         self.journal.healthy()?;
-        if self
-            .state
-            .floor
-            .is_some_and(|floor| request.operation <= floor)
-        {
+        self.refresh_floors(floors)?;
+        if self.sealed(request.execution, request.operation) {
             return Ok(Some(Outcome::Refused(Refusal::OperationSealed)));
+        }
+        if self.authority.destroyed.contains(&request.execution) {
+            return Ok(Some(Outcome::Refused(Refusal::StaleExecution)));
         }
         if let Some(receipt) = self.state.receipts.get(&request.operation) {
             return Ok(Some(
@@ -171,8 +236,19 @@ impl Runtime {
                 },
             ));
         }
-        Ok((self.state.receipts.len() >= MAX_RECEIPTS)
-            .then_some(Outcome::Refused(Refusal::Capacity)))
+        if self.state.receipts.len() >= MAX_RECEIPTS + RESERVED_REFUSALS {
+            return Err(Error::ReceiptCapacity);
+        }
+        let refusal = if request.execution.organisation != self.state.organisation {
+            Some(Refusal::Ownership)
+        } else if self.state.receipts.len() >= MAX_RECEIPTS {
+            Some(Refusal::Capacity)
+        } else {
+            None
+        };
+        refusal
+            .map(|refusal| self.record(request, operation.clone(), Outcome::Refused(refusal)))
+            .transpose()
     }
 
     fn record(
@@ -207,7 +283,12 @@ impl Runtime {
         };
         self.state.replicas[index].pending = Some(pending);
         self.record(request, operation, Outcome::Held)?;
+        self.send(index, pending)
+    }
+
+    fn send(&mut self, index: usize, pending: Pending) -> Result<Outcome, Error> {
         self.journal.boundary(Boundary::Dispatch)?;
+        let effect = pending.effect;
         let entry = &self.state.replicas[index];
         let namespace_owner = self.namespace_owner(entry.execution);
         let prior = (effect != Effect::Create).then_some(entry.stamp);
@@ -238,9 +319,24 @@ impl Runtime {
         Ok(())
     }
 
-    fn change(&mut self, request: Request, effect: Effect) -> Result<Outcome, Error> {
+    fn change(
+        &mut self,
+        request: Request,
+        effect: Effect,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
         let operation = Operation::Mutate(effect);
-        if let Some(outcome) = self.reply(request, &operation)? {
+        if let Some(outcome) = self.reply(request, &operation, floors)? {
+            if outcome == Outcome::Held {
+                if let Some(index) = self.find(request.execution) {
+                    if self.state.replicas[index]
+                        .pending
+                        .is_some_and(|pending| pending.operation == request.operation)
+                    {
+                        return self.retry(index);
+                    }
+                }
+            }
             return Ok(outcome);
         }
         let Some(index) = self.find(request.execution) else {
@@ -287,6 +383,49 @@ impl Runtime {
         self.dispatch(index, request, operation, effect)
     }
 
+    fn retry(&mut self, index: usize) -> Result<Outcome, Error> {
+        let entry = &self.state.replicas[index];
+        let pending = entry.pending.ok_or(Error::Journal)?;
+        let mut target = entry.target(self.root, self.namespace_owner(entry.execution));
+        if self.sealed(entry.execution, pending.operation)
+            || self.authority.destroyed.contains(&entry.execution)
+        {
+            return Ok(Outcome::Held);
+        }
+        if self
+            .engine
+            .probe(&target)
+            .is_ok_and(|probe| confirms(&probe.states, entry.spec.containers.len(), pending.effect))
+        {
+            self.complete(index, pending)?;
+            self.journal.store(&self.state)?;
+            return Ok(Outcome::Applied(pending.effect));
+        }
+        if pending.effect == Effect::Create {
+            return Ok(Outcome::Held);
+        }
+        target.stamp = entry.stamp;
+        if self.engine.probe(&target).is_ok_and(|probe| {
+            probe.states.len() == entry.spec.containers.len()
+                && probe
+                    .states
+                    .iter()
+                    .all(|member| match (entry.phase, pending.effect) {
+                        (Phase::Created, Effect::Start | Effect::Stop) => {
+                            *member == EngineMember::Prepared
+                        }
+                        (Phase::Started, Effect::Stop) => {
+                            matches!(member, EngineMember::Running | EngineMember::Exited(_))
+                        }
+                        (Phase::Stopped, Effect::Destroy) => *member == EngineMember::Stopped,
+                        _ => false,
+                    })
+        }) {
+            return self.send(index, pending);
+        }
+        Ok(Outcome::Held)
+    }
+
     fn inspect(
         &mut self,
         execution: Execution,
@@ -325,17 +464,7 @@ impl Runtime {
         let mut foreign: BTreeSet<_> = self.untracked(execution, probe.other).into_iter().collect();
         let correct_count = probe.states.len() == entry.spec.containers.len();
         if let Some(pending) = entry.pending {
-            let confirmed = correct_count
-                && probe.states.iter().all(|state| match pending.effect {
-                    Effect::Create => *state == EngineMember::Prepared,
-                    Effect::Start => {
-                        matches!(state, EngineMember::Running | EngineMember::Exited(_))
-                    }
-                    Effect::Stop => *state == EngineMember::Stopped,
-                    // Disappearance alone cannot reconcile a dispatch that lost
-                    // its reply. A successful destroy records the terminal receipt.
-                    Effect::Destroy => false,
-                });
+            let confirmed = confirms(&probe.states, entry.spec.containers.len(), pending.effect);
             if confirmed {
                 self.complete(index, pending)?;
             }
@@ -362,7 +491,7 @@ impl Runtime {
                     Lifecycle::Absent { sequence: 0 }
                 }
                 EngineMember::Stopped => Lifecycle::Absent { sequence: 0 },
-                EngineMember::Missing if entry.phase == Phase::Destroyed => {
+                EngineMember::Removed if entry.phase == Phase::Destroyed => {
                     Lifecycle::Absent { sequence: 0 }
                 }
                 _ => Lifecycle::Unknown,
@@ -385,10 +514,17 @@ impl Runtime {
             .all(|member| member.lifecycle == Lifecycle::Running)
         {
             Lifecycle::Running
-        } else if let Some(status) = members.iter().find_map(|member| match member.lifecycle {
-            Lifecycle::Exited { status, .. } => Some(status),
-            _ => None,
-        }) {
+        } else if members
+            .iter()
+            .all(|member| matches!(member.lifecycle, Lifecycle::Exited { .. }))
+        {
+            let status = members
+                .iter()
+                .find_map(|member| match member.lifecycle {
+                    Lifecycle::Exited { status, .. } if status != 0 => Some(status),
+                    _ => None,
+                })
+                .unwrap_or(0);
             Lifecycle::Exited {
                 status,
                 sequence: 0,
@@ -399,8 +535,7 @@ impl Runtime {
         {
             Lifecycle::Absent { sequence: 0 }
         } else {
-            held = true;
-            Lifecycle::Unknown
+            Lifecycle::Degraded
         };
         let replica = assign_sequence(
             replica,
@@ -444,6 +579,16 @@ impl Runtime {
     }
 }
 
+fn confirms(states: &[EngineMember], count: usize, effect: Effect) -> bool {
+    states.len() == count
+        && states.iter().all(|state| match effect {
+            Effect::Create => *state == EngineMember::Prepared,
+            Effect::Start => matches!(state, EngineMember::Running | EngineMember::Exited(_)),
+            Effect::Stop => *state == EngineMember::Stopped,
+            Effect::Destroy => *state == EngineMember::Removed,
+        })
+}
+
 fn assign_sequence(
     current: Lifecycle,
     previous: &mut Lifecycle,
@@ -479,11 +624,16 @@ fn assign_sequence(
 }
 
 impl ContainerRuntime for Runtime {
-    fn create(&mut self, request: Request, spec: ReplicaSpec) -> Result<Outcome, Error> {
+    fn create(
+        &mut self,
+        request: Request,
+        spec: ReplicaSpec,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
         use sha2::{Digest, Sha256};
         let spec_bytes = serde_json::to_vec(&spec).map_err(|_| Error::Journal)?;
         let operation = Operation::Create(Sha256::digest(&spec_bytes).into());
-        if let Some(outcome) = self.reply(request, &operation)? {
+        if let Some(outcome) = self.reply(request, &operation, floors)? {
             return Ok(outcome);
         }
         let refusal = if spec_bytes.len() > MAX_SPEC_BYTES || !spec.validate() {
@@ -506,10 +656,19 @@ impl ContainerRuntime for Runtime {
         if let Some(refusal) = refusal {
             return self.record(request, operation, Outcome::Refused(refusal));
         }
+        if self
+            .state
+            .cache_prunes
+            .values()
+            .any(|digest| spec.containers.iter().any(|member| &member.image == digest))
+        {
+            return self.record(request, operation, Outcome::Held);
+        }
         let candidate = Entry {
             execution: request.execution,
             evidence: vec![Lifecycle::Unknown; spec.containers.len()],
             replica_evidence: Lifecycle::Unknown,
+            exclusion: None,
             spec,
             phase: Phase::Creating,
             stamp: Uuid::nil(),
@@ -519,11 +678,9 @@ impl ContainerRuntime for Runtime {
         let prior = self.engine.probe(&target);
         match prior {
             Ok(probe)
-                if probe
-                    .states
-                    .iter()
-                    .all(|state| *state == EngineMember::Missing)
-                    && probe.states.len() == candidate.spec.containers.len() => {}
+                if probe.states.iter().all(|state| {
+                    matches!(state, EngineMember::Missing | EngineMember::Removed)
+                }) && probe.states.len() == candidate.spec.containers.len() => {}
             Ok(probe)
                 if probe.states.iter().any(|state| {
                     matches!(
@@ -545,35 +702,129 @@ impl ContainerRuntime for Runtime {
         self.dispatch(index, request, operation, Effect::Create)
     }
 
-    fn start(&mut self, request: Request) -> Result<Outcome, Error> {
-        self.change(request, Effect::Start)
+    fn start(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error> {
+        self.change(request, Effect::Start, floors)
     }
 
-    fn stop(&mut self, request: Request) -> Result<Outcome, Error> {
-        self.change(request, Effect::Stop)
+    fn stop(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error> {
+        self.change(request, Effect::Stop, floors)
     }
 
-    fn destroy(&mut self, request: Request) -> Result<Outcome, Error> {
-        self.change(request, Effect::Destroy)
+    fn destroy(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error> {
+        self.change(request, Effect::Destroy, floors)
     }
 
-    fn observe(&mut self, request: Request, readiness: Readiness) -> Result<Outcome, Error> {
+    fn observe(
+        &mut self,
+        request: Request,
+        readiness: Readiness,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
         let operation = Operation::Observe(readiness);
-        if let Some(outcome) = self.reply(request, &operation)? {
+        if let Some(outcome) = self.reply(request, &operation, floors)? {
             return Ok(outcome);
         }
         let observed = self.inspect(request.execution, readiness)?;
         self.record(request, operation, Outcome::Observed(observed))
     }
 
-    fn seal_operations_through(&mut self, through: OperationId) -> Result<(), Error> {
+    fn record_attested_exclusion(
+        &mut self,
+        request: Request,
+        proof: ExclusionProof,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        let operation = Operation::Attest(proof);
+        if let Some(outcome) = self.reply(request, &operation, floors)? {
+            return Ok(outcome);
+        }
+        if proof.execution != request.execution {
+            return self.record(request, operation, Outcome::Refused(Refusal::InvalidProof));
+        }
+        if let Some((index, pending)) = self.find(request.execution).and_then(|index| {
+            self.state.replicas[index]
+                .pending
+                .filter(|pending| pending.effect == Effect::Destroy)
+                .map(|pending| (index, pending))
+        }) {
+            self.complete(index, pending)?;
+            self.state.replicas[index].exclusion = Some(proof);
+            return self.record(request, operation, Outcome::ExclusionRecorded);
+        }
+        self.record(request, operation, Outcome::Refused(Refusal::WrongPhase))
+    }
+
+    fn prune_cached_image(
+        &mut self,
+        request: Request,
+        image: ImageDigest,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error> {
+        let operation = Operation::Prune(image.clone());
+        let reply = self.reply(request, &operation, floors)?;
+        if let Some(outcome) = reply {
+            if outcome != Outcome::Held || !self.state.cache_prunes.contains_key(&request.operation)
+            {
+                return Ok(outcome);
+            }
+        } else {
+            if self.state.replicas.iter().any(|entry| {
+                entry.phase != Phase::Destroyed
+                    && entry
+                        .spec
+                        .containers
+                        .iter()
+                        .any(|member| member.image == image)
+            }) || self
+                .state
+                .cache_prunes
+                .values()
+                .any(|other| other == &image)
+            {
+                return self.record(request, operation, Outcome::Refused(Refusal::WrongPhase));
+            }
+            self.state
+                .cache_prunes
+                .insert(request.operation, image.clone());
+            self.record(request, operation.clone(), Outcome::Held)?;
+        }
+        self.journal.boundary(Boundary::Dispatch)?;
+        if self
+            .engine
+            .prune(self.root, request.execution, &image)
+            .is_err()
+        {
+            return Ok(Outcome::Held);
+        }
+        self.state.cache_prunes.remove(&request.operation);
+        self.record(request, operation, Outcome::CachePruned)
+    }
+
+    fn seal_operations_through(
+        &mut self,
+        through: OperationId,
+        floors: &AuthorityFloors,
+    ) -> Result<(), Error> {
         self.journal.healthy()?;
+        self.refresh_floors(floors)?;
         if self.state.floor.is_some_and(|floor| through <= floor) {
             return Ok(());
         }
-        self.state
-            .receipts
-            .retain(|operation, _| *operation > through);
+        if self.state.replicas.iter().any(|entry| {
+            entry
+                .pending
+                .is_some_and(|pending| pending.operation <= through)
+        }) || self
+            .state
+            .cache_prunes
+            .keys()
+            .any(|operation| *operation <= through)
+        {
+            return Err(Error::UnacknowledgedOperation);
+        }
+        self.state.receipts.retain(|operation, _| {
+            *operation > through || self.state.cache_prunes.contains_key(operation)
+        });
         self.state.floor = Some(through);
         self.journal.store(&self.state)
     }

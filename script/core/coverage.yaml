@@ -1405,6 +1405,71 @@ coverage:
       - job: core/container-native
         tests: [containerd_native::pinned_containerd_replica_lifecycle]
 
+  - capabilities:
+      - feature:container-positive-stop-recovery
+      - feature:container-independent-authority-floors
+      - feature:container-capacity-refusal-binding
+      - container-error:ReceiptCapacity
+      - container-error:AuthorityFloor
+      - container-error:UnacknowledgedOperation
+      - container-lifecycle:Degraded
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::reviewed_predispatch_stop_replays_after_restart
+          - canaveral_container::runtime::tests::already_stopped_tasks_need_complete_cgroup_witness
+          - canaveral_container::runtime::tests::reviewed_restore_cannot_reopen_committed_seal
+          - canaveral_container::runtime::tests::per_call_authority_floor_refuses_destroyed_and_keeps_highest_seal
+          - canaveral_container::runtime::tests::reviewed_capacity_refusal_binds_operation
+          - canaveral_container::runtime::tests::refusal_reserve_exhaustion_is_transport_backpressure
+          - canaveral_container::runtime::tests::conflicting_destroy_floor_and_unacknowledged_seal_fail_closed
+          - canaveral_container::runtime::tests::reviewed_exited_member_does_not_report_replica_exit
+  - capabilities:
+      - container-operation:record_attested_exclusion
+      - container-outcome:ExclusionRecorded
+      - container-refusal:InvalidProof
+      - feature:container-positive-destroy-recovery
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::reviewed_lost_destroy_reply_finishes_from_positive_inventory
+          - canaveral_container::runtime::tests::exclusion_is_scoped_durable_and_survives_sealing
+  - capabilities:
+      - container-operation:prune_cached_image
+      - container-outcome:CachePruned
+    checks:
+      - job: core/container
+        tests: [canaveral_container::runtime::tests::prune_is_journaled_and_refuses_referenced_digest]
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+  - capabilities:
+      - feature:container-organisation-binding
+      - feature:container-spec-input-guards
+      - feature:container-portable-oci-spec
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::runtime::tests::reviewed_second_organisation_cannot_create
+          - canaveral_container::runtime::tests::root_organisation_is_checked_at_reopen
+          - canaveral_container::runtime::tests::reviewed_parser_guards_refuse_hash_parent_and_env_injection
+          - canaveral_container::oci::tests::oci_golden
+          - canaveral_container::oci::tests::oci_limits_and_syscalls_are_deny_by_default
+  - capabilities:
+      - feature:containerd-aggregate-cgroup-budget
+      - feature:containerd-owned-image-disk-budget
+      - feature:containerd-in-task-denials
+    checks:
+      - job: core/container-native
+        tests: [containerd_native::pinned_containerd_replica_lifecycle]
+
+  - capabilities:
+      - feature:container-image-manifest-budget
+    checks:
+      - job: core/container
+        tests:
+          - canaveral_container::image::tests::manifest_budget_checks_digest_size_and_external_layers
+          - canaveral_container::image::tests::image_index_selects_the_local_linux_architecture
+
 unhosted:
   - capability: vm-native-kvm-boot
     reason: Requires approved Linux KVM hardware and pinned native QEMU and boot inputs

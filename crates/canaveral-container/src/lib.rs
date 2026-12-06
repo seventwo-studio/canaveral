@@ -4,25 +4,32 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[cfg(any(target_os = "linux", test))]
+mod image;
+#[cfg(any(target_os = "linux", test))]
 mod journal;
 #[cfg(target_os = "linux")]
 mod native;
+#[cfg(any(target_os = "linux", test))]
+#[path = "native/oci.rs"]
+mod oci;
 #[cfg(any(target_os = "linux", test))]
 mod runtime;
 mod spec;
 
 #[cfg(target_os = "linux")]
-pub use native::{Containerd, ContainerdConfig, VerifiedTool};
+pub use native::{CgroupBudget, Containerd, ContainerdConfig, ImageDiskBudget, VerifiedTool};
 #[cfg(any(target_os = "linux", test))]
 pub use runtime::Runtime;
 pub use spec::*;
 
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Lifecycle {
     Running,
+    Degraded,
     Exited { status: u32, sequence: u64 },
     Absent { sequence: u64 },
     Unknown,
@@ -62,6 +69,8 @@ pub enum Effect {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Outcome {
     Applied(Effect),
+    ExclusionRecorded,
+    CachePruned,
     Observed(Observation),
     Held,
     Refused(Refusal),
@@ -75,6 +84,7 @@ pub enum Refusal {
     OperationSealed,
     StaleExecution,
     WrongPhase,
+    InvalidProof,
     Ownership,
     Capacity,
 }
@@ -85,6 +95,9 @@ pub enum Error {
     Journal,
     PrivateDirectory,
     EngineUnavailable,
+    ReceiptCapacity,
+    AuthorityFloor,
+    UnacknowledgedOperation,
 }
 
 impl From<io::Error> for Error {
@@ -109,15 +122,56 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Authority read from committed state independently of the runtime's disk.
+#[derive(Clone, Debug, Default)]
+pub struct AuthorityFloors {
+    pub sealed: BTreeMap<Execution, OperationId>,
+    pub destroyed: BTreeSet<Execution>,
+}
+
+/// A trusted supervisor or operator attests that the exact execution is
+/// excluded and no outstanding call can recreate its tasks.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ExclusionProof {
+    pub execution: Execution,
+    pub evidence: Id,
+}
+
 /// Only a trusted local reconciler may invoke this interface. A readiness
 /// sample is carried in the response and supplies no lifecycle authority.
 pub trait ContainerRuntime {
-    fn create(&mut self, request: Request, spec: ReplicaSpec) -> Result<Outcome, Error>;
-    fn start(&mut self, request: Request) -> Result<Outcome, Error>;
-    fn stop(&mut self, request: Request) -> Result<Outcome, Error>;
-    fn destroy(&mut self, request: Request) -> Result<Outcome, Error>;
-    fn observe(&mut self, request: Request, readiness: Readiness) -> Result<Outcome, Error>;
+    fn create(
+        &mut self,
+        request: Request,
+        spec: ReplicaSpec,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
+    fn start(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error>;
+    fn stop(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error>;
+    fn destroy(&mut self, request: Request, floors: &AuthorityFloors) -> Result<Outcome, Error>;
+    fn observe(
+        &mut self,
+        request: Request,
+        readiness: Readiness,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
+    fn record_attested_exclusion(
+        &mut self,
+        request: Request,
+        proof: ExclusionProof,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
+    fn prune_cached_image(
+        &mut self,
+        request: Request,
+        image: ImageDigest,
+        floors: &AuthorityFloors,
+    ) -> Result<Outcome, Error>;
     /// Retire an acknowledged prefix permanently. The reconciler must keep
     /// operation IDs monotonically assigned within this journal.
-    fn seal_operations_through(&mut self, through: OperationId) -> Result<(), Error>;
+    fn seal_operations_through(
+        &mut self,
+        through: OperationId,
+        floors: &AuthorityFloors,
+    ) -> Result<(), Error>;
 }
