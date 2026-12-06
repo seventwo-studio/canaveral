@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs, io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 use uuid::Uuid;
@@ -35,6 +35,12 @@ struct Guest {
     supervised: bool,
     started: bool,
     epoch: Option<u64>,
+    configure_gate: Option<ConfigureGate>,
+}
+
+struct ConfigureGate {
+    entered: mpsc::SyncSender<()>,
+    resume: mpsc::Receiver<()>,
 }
 
 #[derive(Clone)]
@@ -51,6 +57,10 @@ impl Channel for FakeChannel {
             Request::Configure {
                 run, supervised, ..
             } if run == guest.run => {
+                if let Some(gate) = guest.configure_gate.take() {
+                    gate.entered.send(()).unwrap();
+                    gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
                 guest.supervised = supervised;
                 guest.state = VmState::Paused;
                 Reply::Ack
@@ -144,9 +154,14 @@ impl Channel for FakeChannel {
 struct FakeBackend {
     live: Arc<Mutex<HashMap<Uuid, FakeChannel>>>,
     cut: Arc<Mutex<Option<LaunchCut>>>,
+    configure_gate: Arc<Mutex<Option<ConfigureGate>>>,
+    helper_exit_unknown: bool,
 }
 
 impl Backend for FakeBackend {
+    fn helper_exit_proves_containment(&self) -> bool {
+        !self.helper_exit_unknown
+    }
     fn probe(&self) -> Result<Probe> {
         Ok(Probe {
             architectures: vec![Architecture::Aarch64],
@@ -176,6 +191,7 @@ impl Backend for FakeBackend {
             supervised: false,
             started: false,
             epoch: None,
+            configure_gate: self.configure_gate.lock().unwrap().take(),
         };
         let channel = FakeChannel(Arc::new(Mutex::new(guest)));
         self.live
@@ -293,6 +309,65 @@ impl Fixture for TestFixture {
 #[test]
 fn apple_driver_conforms() {
     driver_conformance(&TestFixture::new());
+}
+
+#[test]
+fn configuring_one_instance_does_not_block_observe_or_stop_of_another() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let first = driver
+        .prepare(first, &fixture.spec(first))
+        .unwrap()
+        .instance;
+    let second = driver
+        .prepare(second, &fixture.spec(second))
+        .unwrap()
+        .instance;
+    let running = driver.start(&second).unwrap();
+    let (entered, waiting) = mpsc::sync_channel(0);
+    let (resume, parked) = mpsc::channel();
+    *fixture.backend.configure_gate.lock().unwrap() = Some(ConfigureGate {
+        entered,
+        resume: parked,
+    });
+    let peer = driver.clone();
+    let start = std::thread::spawn(move || peer.start(&first));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let observation = driver.observe(&second);
+    let stop = driver.force_stop(&running);
+    resume.send(()).unwrap();
+    start.join().unwrap().unwrap();
+    assert_eq!(observation.unwrap().state, VmState::Running);
+    assert_eq!(stop, Ok(StopOutcome::Stopped));
+}
+
+#[test]
+fn helper_exit_cannot_authorize_stop_acknowledgement_or_destroy() {
+    let mut fixture = TestFixture::new();
+    fixture.backend.helper_exit_unknown = true;
+    let driver = fixture.reopen();
+    let id = Uuid::new_v4();
+    let instance = driver.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let run = driver.start(&instance).unwrap();
+    fixture.channel(&run).0.lock().unwrap().fault = Some(Fault::IgnoreStop);
+    let unknown = DriverError::OutcomeUnknown(ErrorCode::RunContainmentUnverified);
+    assert_eq!(driver.force_stop(&run), Err(unknown));
+    let successor = fixture.reopen();
+    assert_eq!(successor.observe(&instance), Err(unknown));
+    assert_eq!(successor.acknowledge_exit(&run), Err(unknown));
+    assert_eq!(successor.destroy(&instance), Err(unknown));
+    let file = fixture.root.path().join(id.to_string()).join("run.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    legacy["state"] = serde_json::json!(VmState::Stopped);
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("framework_stop_confirmed");
+    fs::write(file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(successor.force_stop(&run), Err(unknown));
+    assert_eq!(successor.destroy(&instance), Err(unknown));
 }
 
 #[test]

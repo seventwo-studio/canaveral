@@ -110,9 +110,11 @@ public func continuousNanoseconds() -> UInt64 {
         }
     }
 
-    public func wake() async {
+    public func wake(acknowledged: Bool) async {
+        if !acknowledged || expired {
+            _ = await forceStop()
+        }
         sleeping = false
-        if expired { _ = await forceStop() }
     }
 
     public func tick() async -> Bool {
@@ -147,4 +149,10 @@ public func continuousNanoseconds() -> UInt64 {
         try? await guest.stop()
         return guest.state == .stopped
     }
+}
+
+/// Darwin accept and duplicated descriptors can carry the nonblocking flag.
+public func makeBlockingRelayDescriptor(_ fd: Int32) -> Bool {
+    let flags = fcntl(fd, F_GETFL)
+    return flags >= 0 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0
 }

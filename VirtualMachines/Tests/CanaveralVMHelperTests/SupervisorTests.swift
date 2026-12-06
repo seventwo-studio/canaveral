@@ -1,4 +1,5 @@
-import CanaveralVMHelperCore
+import Darwin
+@testable import CanaveralVMHelperCore
 import Foundation
 import XCTest
 
@@ -15,10 +16,16 @@ private final class Clock: @unchecked Sendable {
     var proveStop = true
     var pauseGate: CheckedContinuation<Void, Never>?
     var delayPause = false
+    var onPause: (() -> Void)?
     func start() async throws { events.append("start"); state = .running }
     func pause() async throws {
         events.append("pause")
-        if delayPause { await withCheckedContinuation { pauseGate = $0 } }
+        if delayPause {
+            await withCheckedContinuation {
+                pauseGate = $0
+                onPause?()
+            }
+        }
         state = .paused
     }
     func resume() async throws { events.append("resume"); state = .running }
@@ -75,13 +82,13 @@ final class SupervisorTests: XCTestCase {
         let outcome5 = await supervisor.sleep()
         XCTAssertTrue(outcome5)
         XCTAssertEqual(guest.events, ["start", "pause"])
-        await supervisor.wake()
+        await supervisor.wake(acknowledged: true)
         XCTAssertEqual(guest.state, .paused)
         try await supervisor.resume()
         let outcome6 = await supervisor.sleep()
         XCTAssertTrue(outcome6)
         clock.set(31)
-        await supervisor.wake()
+        await supervisor.wake(acknowledged: true)
         XCTAssertEqual(guest.events, ["start", "pause", "resume", "pause", "stop"])
         do { try await supervisor.resume(); XCTFail("expired resume succeeded") }
         catch { XCTAssertEqual(error as? PolicyError, .expired) }
@@ -92,16 +99,101 @@ final class SupervisorTests: XCTestCase {
         let supervisor = Supervisor(guest: guest, supervised: false)
         try await supervisor.resume()
         guest.delayPause = true
-        var acknowledged = false
-        let sleep = Task { @MainActor in
-            acknowledged = await supervisor.sleep()
-        }
-        while guest.pauseGate == nil { await Task.yield() }
-        XCTAssertTrue(!acknowledged)
+        let pausing = expectation(description: "guest pause started")
+        guest.onPause = { pausing.fulfill() }
+        let sleep = Task { @MainActor in await supervisor.sleep() }
+        await fulfillment(of: [pausing], timeout: 2)
         XCTAssertEqual(guest.state, .running)
         guest.pauseGate?.resume()
-        await sleep.value
+        let acknowledged = await sleep.value
         XCTAssertTrue(acknowledged)
         XCTAssertEqual(guest.state, .paused)
+    }
+}
+
+extension SupervisorTests {
+    @MainActor func testUnacknowledgedWakeFencesRunningGuest() async throws {
+        let guest = FakeGuest()
+        let supervisor = Supervisor(guest: guest, supervised: false)
+        try await supervisor.resume()
+        await supervisor.wake(acknowledged: false)
+        XCTAssertEqual(guest.events, ["start", "stop"])
+    }
+
+    @MainActor func testWakeDuringPausePreventsResumeAndStopsAfterPauseCompletes() async throws {
+        let guest = FakeGuest()
+        let supervisor = Supervisor(guest: guest, supervised: false)
+        try await supervisor.resume()
+        guest.delayPause = true
+        let pausing = expectation(description: "guest pause started")
+        guest.onPause = { pausing.fulfill() }
+        let sleep = Task { @MainActor in await supervisor.sleep() }
+        await fulfillment(of: [pausing], timeout: 2)
+        await supervisor.wake(acknowledged: false)
+        do { try await supervisor.resume(); XCTFail("resume succeeded during an unacknowledged wake") }
+        catch { XCTAssertEqual(error as? PolicyError, .expired) }
+        guest.pauseGate?.resume()
+        _ = await sleep.value
+        let stopped = await supervisor.tick()
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(guest.events, ["start", "pause", "stop"])
+    }
+
+    @MainActor func testGracePausesBeforeAttachAndNeverResumesAutomatically() async throws {
+        let guest = FakeGuest()
+        let supervisor = Supervisor(guest: guest, supervised: true)
+        try supervisor.arm(instant: continuousNanoseconds() + 10_000_000_000, epoch: 1)
+        try await supervisor.resume()
+        let detached = await supervisor.detach()
+        XCTAssertTrue(detached)
+        XCTAssertEqual(guest.state, .paused)
+        do { try await supervisor.resume(); XCTFail("resume succeeded before attachment") }
+        catch { XCTAssertEqual(error as? PolicyError, .expired) }
+        supervisor.reattach()
+        XCTAssertEqual(guest.state, .paused)
+        try await supervisor.resume()
+        XCTAssertEqual(guest.events, ["start", "pause", "resume"])
+    }
+
+    @MainActor func testIndependentDeadlineAndParentFallbackWhileActorIsBlocked() throws {
+        let clock = Clock()
+        let stopping = DispatchSemaphore(value: 0)
+        let expired = DispatchSemaphore(value: 0)
+        let parent = DispatchSemaphore(value: 0)
+        let lease = FenceWatch(now: clock.get, notice: { stopping.signal() }, hardExit: { expired.signal() })
+        let owner = FenceWatch(now: clock.get, notice: {}, hardExit: { parent.signal() })
+        try lease.arm(instant: 30, epoch: 2)
+        try lease.arm(instant: 60, epoch: 2)
+        XCTAssertThrowsError(try lease.arm(instant: UInt64.max, epoch: 1))
+        let token = UUID()
+        owner.watchParent(token)
+        let queued = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { owner.parentLost(token); queued.signal() }
+        XCTAssertEqual(queued.wait(timeout: .now() + 2), .success)
+        clock.set(60)
+        XCTAssertEqual(stopping.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(expired.wait(timeout: .now()), .timedOut)
+        clock.set(1_000_000_040)
+        XCTAssertEqual(parent.wait(timeout: .now() + 1), .success)
+        lease.check()
+        XCTAssertEqual(expired.wait(timeout: .now()), .timedOut)
+        clock.set(1_000_000_060)
+        XCTAssertEqual(expired.wait(timeout: .now() + 1), .success)
+        withExtendedLifetime((lease, owner)) {}
+    }
+
+    func testRelaySwitchesAnInheritedNonblockingSocket() {
+        var sockets: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+        defer { sockets.forEach { close($0) } }
+        let fd = sockets[0]
+        XCTAssertEqual(fcntl(fd, F_SETFL, O_NONBLOCK), 0)
+        XCTAssertTrue(makeBlockingRelayDescriptor(fd))
+        XCTAssertEqual(fcntl(fd, F_GETFL) & O_NONBLOCK, 0)
+        var sent: UInt8 = 42
+        var received: UInt8 = 0
+        XCTAssertEqual(write(sockets[1], &sent, 1), 1)
+        XCTAssertEqual(read(fd, &received, 1), 1)
+        XCTAssertEqual(received, sent)
     }
 }

@@ -41,10 +41,10 @@ CanaveralPowerWatch *canaveral_power_watch(void *context, CanaveralPowerCallback
         free(watch);
         return NULL;
     }
-    IONotificationPortSetDispatchQueue(watch->port, dispatch_get_main_queue());
+    IONotificationPortSetDispatchQueue(watch->port, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     return watch;
 }
 
-void canaveral_power_acknowledge(CanaveralPowerWatch *watch, intptr_t acknowledgement) {
-    IOAllowPowerChange(watch->connection, acknowledgement);
+bool canaveral_power_acknowledge(CanaveralPowerWatch *watch, intptr_t acknowledgement) {
+    return IOAllowPowerChange(watch->connection, acknowledgement) == kIOReturnSuccess;
 }

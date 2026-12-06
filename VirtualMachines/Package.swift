@@ -26,6 +26,6 @@ let package = Package(
         .target(name: "CanaveralVMHelperCore"),
         .target(name: "CanaveralVMHelperPower", linkerSettings: [.linkedFramework("IOKit")]),
         .executableTarget(name: "CanaveralVMHelper", dependencies: ["CanaveralVMHelperCore", "CanaveralVMHelperPower"]),
-        .testTarget(name: "CanaveralVMHelperTests", dependencies: ["CanaveralVMHelperCore"]),
+        .testTarget(name: "CanaveralVMHelperTests", dependencies: ["CanaveralVMHelper", "CanaveralVMHelperCore"]),
         .testTarget(name: "CanaveralMachineTests", dependencies: ["CanaveralVMCore", "CanaveralMachines"])
     ])

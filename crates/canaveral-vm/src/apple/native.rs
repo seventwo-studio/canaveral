@@ -3,12 +3,16 @@ use crate::{apple_protocol, Architecture, Limits};
 use std::{
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::Instant,
 };
 
 type Work = (Frame<Request>, mpsc::SyncSender<io::Result<Frame<Reply>>>);
+const FIFO_NAMES: [&str; 2] = ["attach.in", "attach.out"];
 
 #[derive(Clone)]
 struct ProcessChannel {
@@ -61,6 +65,8 @@ pub struct NativeBackend {
     grace: Duration,
     live: Arc<Mutex<HashMap<Uuid, ProcessChannel>>>,
     attached: Arc<Mutex<HashMap<Uuid, SharedFifo>>>,
+    #[cfg(feature = "testing")]
+    test_boot_session: Option<Uuid>,
 }
 
 impl NativeBackend {
@@ -73,7 +79,23 @@ impl NativeBackend {
             grace: Duration::ZERO,
             live: Arc::default(),
             attached: Arc::default(),
+            #[cfg(feature = "testing")]
+            test_boot_session: None,
         })
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn with_test_boot_session(mut self, boot: Uuid) -> Self {
+        self.test_boot_session = Some(boot);
+        self
+    }
+
+    fn boot_session(&self) -> Result<Uuid> {
+        #[cfg(feature = "testing")]
+        if let Some(boot) = self.test_boot_session {
+            return Ok(boot);
+        }
+        boot_session()
     }
 }
 
@@ -137,7 +159,8 @@ impl Backend for NativeBackend {
     }
 
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>> {
-        for name in ["attach.in", "attach.out"] {
+        let mut fifos = Vec::new();
+        for name in FIFO_NAMES {
             let path = directory.join(name);
             if let Err(error) = fs::remove_file(&path) {
                 if error.kind() != io::ErrorKind::NotFound {
@@ -145,16 +168,18 @@ impl Backend for NativeBackend {
                 }
             }
             if !self.grace.is_zero() {
-                private_fifo(&path, true).map_err(|_| unknown())?;
+                let file = private_fifo(&path, true).map_err(|_| unknown())?;
+                fifos.push(FifoIdentity::of(&file.metadata().map_err(|_| unknown())?));
             }
         }
         save(
             &directory.join("attach.json"),
             &Rendezvous {
                 generation: run.generation,
-                boot: boot_session()?,
+                boot: self.boot_session()?,
                 ticket: Uuid::new_v4(),
                 grace_nanos: self.grace.as_nanos() as u64,
+                fifos,
             },
         )?;
         let mut command = Command::new(&self.helper);
@@ -184,44 +209,69 @@ impl Backend for NativeBackend {
         let mut child = command
             .spawn()
             .map_err(|_| DriverError::Failed(ErrorCode::CannotLaunchWatchdog))?;
+        let record_identity = helper_identity(child.id())
+            .ok()
+            .flatten()
+            .ok_or_else(unknown)
+            .and_then(|helper| {
+                save(
+                    &directory.join("helper-process.json"),
+                    &(run.generation, helper),
+                )
+            });
+        if let Err(error) = record_identity {
+            // No request has been sent to this child.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         let mut input = child.stdin.take().ok_or_else(unknown)?;
         let mut output = child.stdout.take().ok_or_else(unknown)?;
         let (sender, receiver) = mpsc::sync_channel::<Work>(1);
-        thread::Builder::new()
-            .spawn(move || {
-                while let Ok((frame, reply)) = receiver.recv() {
-                    let result = apple_protocol::write(&mut input, &frame)
-                        .and_then(|_| apple_protocol::read(&mut output));
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
-                    if failed {
-                        break;
-                    }
+        let worker = thread::Builder::new().spawn(move || {
+            while let Ok((frame, reply)) = receiver.recv() {
+                let result = apple_protocol::write(&mut input, &frame)
+                    .and_then(|_| apple_protocol::read(&mut output));
+                let failed = result.is_err();
+                let _ = reply.send(result);
+                if failed {
+                    break;
                 }
-            })
-            .map_err(|_| unknown())?;
+            }
+        });
+        if worker.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(unknown());
+        }
         let channel = ProcessChannel {
             child: Arc::new(Mutex::new(child)),
             sender,
         };
-        let mut live = self.live.lock().map_err(|_| unknown())?;
-        live.retain(|_, connected| !connected.clone().reaped().unwrap_or(false));
-        live.insert(run.generation, channel.clone());
+        self.live
+            .lock()
+            .map_err(|_| unknown())?
+            .insert(run.generation, channel.clone());
         Ok(Box::new(channel))
     }
 
     fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery> {
-        if let Some(channel) = self
-            .attached
+        {
+            let mut attached = self.attached.lock().map_err(|_| unknown())?;
+            if let Some(channel) = attached.get(&run.generation) {
+                if !channel.broken() {
+                    return Ok(Recovery::Connected(Box::new(channel.clone())));
+                }
+                attached.remove(&run.generation);
+            }
+        }
+        let owned = self
+            .live
             .lock()
             .map_err(|_| unknown())?
             .get(&run.generation)
-            .cloned()
-        {
-            return Ok(Recovery::Connected(Box::new(channel)));
-        }
-        let live = self.live.lock().map_err(|_| unknown())?;
-        Ok(match live.get(&run.generation).cloned() {
+            .cloned();
+        Ok(match owned {
             Some(mut channel) => {
                 if channel.reaped().map_err(|_| unknown())? {
                     Recovery::Reaped
@@ -232,15 +282,36 @@ impl Backend for NativeBackend {
             None => return self.attach(run, directory),
         })
     }
+    fn release(&self, run: &RunRef) {
+        if let Ok(mut attached) = self.attached.lock() {
+            attached.remove(&run.generation);
+        }
+        if let Ok(mut live) = self.live.lock() {
+            if let Some(channel) = live.remove(&run.generation) {
+                let child = channel.child.clone();
+                drop(channel);
+                // A terminal generation needs no control channel. Kill any
+                // remaining directly owned child so a blocked pipe read ends.
+                let _ = thread::Builder::new().spawn(move || {
+                    if let Ok(mut child) = child.lock() {
+                        if matches!(child.try_wait(), Ok(None)) {
+                            let _ = child.kill();
+                        }
+                        let _ = child.wait();
+                    }
+                });
+            }
+        }
+    }
+
     fn stopped_proof(&self, run: &RunRef, directory: &Path) -> Result<bool> {
         if load::<Uuid>(&directory.join("framework-stopped.json"))? == Some(run.generation) {
             return Ok(true);
         }
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
-            // The launched helper requires a durably published manifest.
-            return Ok(true);
+            return Ok(false);
         };
-        Ok(record.generation != run.generation || record.boot != boot_session()?)
+        Ok(record.generation == run.generation && record.boot != self.boot_session()?)
     }
 }
 
@@ -250,6 +321,62 @@ struct Rendezvous {
     boot: Uuid,
     ticket: Uuid,
     grace_nanos: u64,
+    #[serde(default)]
+    fifos: Vec<FifoIdentity>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+struct FifoIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl FifoIdentity {
+    fn of(info: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: info.dev(),
+            inode: info.ino(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+struct HelperIdentity {
+    pid: u32,
+    start_seconds: u64,
+    start_micros: u64,
+}
+
+fn helper_identity(pid: u32) -> io::Result<Option<HelperIdentity>> {
+    let pid_native = i32::try_from(pid).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut buffer = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: proc_pidinfo writes at most size bytes into our aligned storage.
+    let count = unsafe {
+        libc::proc_pidinfo(
+            pid_native,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            buffer.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if count != size {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: a full record was delivered by proc_pidinfo above.
+    let record = unsafe { buffer.assume_init() };
+    Ok(Some(HelperIdentity {
+        pid,
+        start_seconds: record.pbi_start_tvsec,
+        start_micros: record.pbi_start_tvusec,
+    }))
 }
 
 fn boot_session() -> Result<Uuid> {
@@ -275,18 +402,32 @@ fn boot_session() -> Result<Uuid> {
 }
 
 #[derive(Clone)]
-struct SharedFifo(Arc<Mutex<FifoChannel>>);
+struct SharedFifo {
+    wire: Arc<Mutex<FifoChannel>>,
+    helper: HelperIdentity,
+    broken: Arc<AtomicBool>,
+}
 
 impl Channel for SharedFifo {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
-        self.0
+        let id = frame.id;
+        let result = self
+            .wire
             .lock()
             .map_err(|_| io::ErrorKind::Other)?
-            .exchange(frame, limit)
+            .exchange(frame, limit);
+        if result.as_ref().is_err() || result.as_ref().is_ok_and(|reply| reply.id != id) {
+            self.broken.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn broken(&self) -> bool {
+        self.broken.load(Ordering::Acquire)
     }
 
     fn reaped(&mut self) -> io::Result<bool> {
-        Ok(false)
+        helper_identity(self.helper.pid).map(|current| current != Some(self.helper))
     }
     fn terminate(&mut self, _: Duration) -> io::Result<bool> {
         Ok(false)
@@ -322,8 +463,27 @@ fn private_fifo(path: &Path, create: bool) -> io::Result<File> {
 }
 
 struct FifoChannel {
+    directory: PathBuf,
     request: File,
     reply: File,
+    identities: [FifoIdentity; 2],
+}
+
+impl FifoChannel {
+    fn verify(&self) -> io::Result<()> {
+        for ((file, name), identity) in [&self.request, &self.reply]
+            .into_iter()
+            .zip(FIFO_NAMES)
+            .zip(self.identities)
+        {
+            if FifoIdentity::of(&file.metadata()?) != identity
+                || FifoIdentity::of(&fs::symlink_metadata(self.directory.join(name))?) != identity
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Budgeted<'a> {
@@ -364,6 +524,7 @@ impl io::Write for Budgeted<'_> {
 
 impl Channel for FifoChannel {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>> {
+        self.verify()?;
         let deadline = Instant::now() + limit;
         apple_protocol::write(
             Budgeted {
@@ -372,6 +533,7 @@ impl Channel for FifoChannel {
             },
             &frame,
         )?;
+        self.verify()?;
         apple_protocol::read(Budgeted {
             file: &mut self.reply,
             deadline,
@@ -399,15 +561,31 @@ impl NativeBackend {
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
             return Ok(Recovery::Unknown);
         };
-        if record.generation != run.generation
-            || record.boot != boot_session()?
-            || record.grace_nanos == 0
-        {
+        if record.generation != run.generation || record.boot != self.boot_session()? {
+            return Ok(Recovery::Unknown);
+        }
+        let Some((generation, helper)) =
+            load::<(Uuid, HelperIdentity)>(&directory.join("helper-process.json"))?
+        else {
+            return Ok(Recovery::Unknown);
+        };
+        if generation != run.generation {
+            return Ok(Recovery::Unknown);
+        }
+        if helper_identity(helper.pid).map_err(|_| unknown())? != Some(helper) {
+            return Ok(Recovery::Reaped);
+        }
+        let Ok(identities) = record.fifos.try_into() else {
+            return Ok(Recovery::Unknown);
+        };
+        if record.grace_nanos == 0 {
             return Ok(Recovery::Unknown);
         }
         let mut channel = FifoChannel {
+            directory: directory.to_owned(),
             request: private_fifo(&directory.join("attach.in"), false).map_err(|_| unknown())?,
             reply: private_fifo(&directory.join("attach.out"), false).map_err(|_| unknown())?,
+            identities,
         };
         let request = Request::Attach {
             run: run.clone(),
@@ -427,7 +605,11 @@ impl NativeBackend {
                 id: reply_id,
                 message: Reply::Ack,
             }) if reply_id == id => {
-                let shared = SharedFifo(Arc::new(Mutex::new(channel)));
+                let shared = SharedFifo {
+                    wire: Arc::new(Mutex::new(channel)),
+                    helper,
+                    broken: Arc::default(),
+                };
                 self.attached
                     .lock()
                     .map_err(|_| unknown())?

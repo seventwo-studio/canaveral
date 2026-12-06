@@ -10,33 +10,78 @@ enum ConfigurationError: String, Error {
     case invalidBase = "base_image_verification_failed"
 }
 
-struct Spec: Decodable, Sendable {
-    struct Disk: Decodable, Sendable { let base: String; let sha256: [UInt8] }
-    struct Kernel: Decodable, Sendable { let kernel: String; let initrd: String?; let command_line: String }
-    enum Boot: Decodable, Sendable {
-        case kernel(Kernel), efi, macOS
+struct Spec: Codable, Sendable {
+    struct Disk: Codable, Sendable { let base: String; let sha256: [UInt8] }
+    struct Kernel: Codable, Sendable {
+        let kernel: String
+        let initrd: String?
+        let command_line: String
+
+        private enum CodingKeys: String, CodingKey { case kernel, initrd, command_line }
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(kernel, forKey: .kernel)
+            try fields.encode(initrd, forKey: .initrd)
+            try fields.encode(command_line, forKey: .command_line)
+        }
+    }
+    enum Boot: Codable, Sendable {
+        case kernel(Kernel), efi, macOS, unknown
+        private enum Tag: String, CodingKey { case Kernel }
         init(from decoder: Decoder) throws {
             if let value = try? decoder.singleValueContainer().decode(String.self) {
                 switch value {
                 case "Efi": self = .efi
                 case "MacOs": self = .macOS
-                default: throw ConfigurationError.unsupportedBoot
+                default: self = .unknown
                 }
             } else {
-                struct Direct: Decodable { let Kernel: Kernel }
-                self = .kernel(try Direct(from: decoder).Kernel)
+                let fields = try decoder.container(keyedBy: Tag.self)
+                self = try fields.decodeIfPresent(Kernel.self, forKey: .Kernel).map(Self.kernel) ?? .unknown
+            }
+        }
+        func encode(to encoder: Encoder) throws {
+            switch self {
+            case .kernel(let boot):
+                var fields = encoder.container(keyedBy: Tag.self)
+                try fields.encode(boot, forKey: .Kernel)
+            case .efi, .macOS, .unknown:
+                var value = encoder.singleValueContainer()
+                switch self {
+                case .efi: try value.encode("Efi")
+                case .macOS: try value.encode("MacOs")
+                default: try value.encode("Unknown")
+                }
             }
         }
     }
-    enum Network: Decodable, Sendable {
-        case none, named(String)
+    enum Network: Codable, Sendable {
+        case none, named(String), unknown
+        private enum Tag: String, CodingKey { case NamedAttachment }
         init(from decoder: Decoder) throws {
-            if (try? decoder.singleValueContainer().decode(String.self)) == "None" { self = .none }
-            else {
-                struct Named: Decodable { let NamedAttachment: String }
-                self = .named(try Named(from: decoder).NamedAttachment)
+            if let value = try? decoder.singleValueContainer().decode(String.self) {
+                self = value == "None" ? .none : .unknown
+            } else {
+                let fields = try decoder.container(keyedBy: Tag.self)
+                self = try fields.decodeIfPresent(String.self, forKey: .NamedAttachment).map(Self.named) ?? .unknown
             }
         }
+        func encode(to encoder: Encoder) throws {
+            switch self {
+            case .named(let name):
+                var fields = encoder.container(keyedBy: Tag.self)
+                try fields.encode(name, forKey: .NamedAttachment)
+            case .none, .unknown:
+                var value = encoder.singleValueContainer()
+                if case .none = self { try value.encode("None") }
+                else { try value.encode("Unknown") }
+            }
+        }
+    }
+    var isKnown: Bool {
+        if case .unknown = boot { return false }
+        if case .unknown = network { return false }
+        return architecture == "x86_64" || architecture == "aarch64"
     }
     let architecture: String
     let vcpus: Int
@@ -57,15 +102,33 @@ private func checkedFile(_ handle: FileHandle, readOnly: Bool) throws -> stat {
     return info
 }
 
-/// Copy bytes from the verified descriptor into the disposable disk. The
-/// writable handle stays open from staging through framework attachment.
-private func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
+private struct DiskIdentity: Codable, Equatable {
+    let device: Int32
+    let inode: UInt64
+    let size: Int64
+    let base_sha256: [UInt8]
+
+    init(_ info: stat, base: [UInt8]) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        base_sha256 = base
+    }
+}
+
+/// Copy bytes from the verified base descriptor into the disposable disk.
+/// The writable handle stays open from staging through framework attachment.
+func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     let path = directory.appendingPathComponent("disk.raw")
-    let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW
+    let flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
     let existing = open(path.path, flags)
     if existing >= 0 {
         let handle = FileHandle(fileDescriptor: existing, closeOnDealloc: true)
-        _ = try checkedFile(handle, readOnly: false)
+        let info = try checkedFile(handle, readOnly: false)
+        let bytes = try Data(contentsOf: directory.appendingPathComponent("disk-identity.json"))
+        let recorded = try JSONDecoder().decode(DiskIdentity.self, from: bytes)
+        guard info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              recorded == DiskIdentity(info, base: disk.sha256) else { throw ConfigurationError.invalidBase }
         return handle
     }
     guard errno == ENOENT, disk.base.hasPrefix("/") else { throw ConfigurationError.invalidBase }
@@ -101,6 +164,8 @@ private func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle 
     else { throw ConfigurationError.invalidBase }
     try destination.seek(toOffset: 0)
     try destination.synchronize()
+    let identity = DiskIdentity(try checkedFile(destination, readOnly: false), base: disk.sha256)
+    try JSONEncoder().encode(identity).write(to: directory.appendingPathComponent("disk-identity.json"), options: .atomic)
     guard rename(scratch.path, path.path) == 0 else { throw ConfigurationError.invalidBase }
     return destination
 }
@@ -112,7 +177,7 @@ private func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle 
     private var started = false
     private var agent: AgentRelay?
 
-    init(spec: Spec, directory: URL) throws {
+    init(spec: Spec, directory: URL, preparedDisk: FileHandle) throws {
         #if arch(arm64)
         let nativeArchitecture = "aarch64"
         #else
@@ -146,10 +211,10 @@ private func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle 
             let display = VZVirtioGraphicsDeviceConfiguration()
             display.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1024, heightInPixels: 768)]
             config.graphicsDevices = [display]
-        case .macOS:
+        case .macOS, .unknown:
             throw ConfigurationError.unsupportedBoot
         }
-        disk = try diskHandle(spec.disk, directory: directory)
+        disk = preparedDisk
         diskPath = directory.appendingPathComponent("disk.raw")
         try Self.verifyDisk(path: diskPath, against: disk)
         let attachment = try VZDiskImageStorageDeviceAttachment(url: diskPath, readOnly: false,
