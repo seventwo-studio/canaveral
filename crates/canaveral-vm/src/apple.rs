@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const RPC_BOUND: Duration = Duration::from_secs(2);
 const STOP_BOUND: Duration = Duration::from_secs(3);
+const LOCK_BOUND: Duration = Duration::from_millis(250);
 
 pub trait Channel: Send {
     fn exchange(&mut self, frame: Frame<Request>, limit: Duration) -> io::Result<Frame<Reply>>;
@@ -206,27 +207,65 @@ impl<B: Backend> AppleDriver<B> {
         })
     }
 
-    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
-        let (directory, _) = self.owned(instance)?;
-        let lock = fs::OpenOptions::new()
+    fn open_lock(path: &Path) -> Result<File> {
+        fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("instance.lock"))
-            .map_err(|_| unknown())?;
-        let limit = std::time::Instant::now() + Duration::from_millis(250);
-        while lock.try_lock().is_err() {
-            if std::time::Instant::now() >= limit {
-                return Err(DriverError::OutcomeUnknown(
-                    ErrorCode::InstanceLockUnavailable,
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(5));
+            .open(path)
+            .map_err(|_| unknown())
+    }
+
+    fn lock_namespace(&self, limit: std::time::Instant) -> Result<File> {
+        let lock = Self::open_lock(&self.root.join(".instance-namespace.lock"))?;
+        while !Self::try_lock_file(&lock)? {
+            Self::wait_for_lock(limit)?;
         }
-        // The directory may have been destroyed and recreated while we waited.
-        let (directory, owner) = self.owned(instance)?;
-        Ok((lock, directory, owner))
+        Ok(lock)
+    }
+
+    fn try_lock_file(lock: &File) -> Result<bool> {
+        match lock.try_lock() {
+            Ok(()) => Ok(true),
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(_)) => Err(unknown()),
+        }
+    }
+
+    fn wait_for_lock(limit: std::time::Instant) -> Result<()> {
+        let remaining = limit.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(DriverError::OutcomeUnknown(
+                ErrorCode::InstanceLockUnavailable,
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        Ok(())
+    }
+
+    fn lock_owned(&self, instance: &InstanceHandle) -> Result<(File, PathBuf, Record)> {
+        if instance.installation != self.installation
+            || !self
+                .directory(instance.id)
+                .try_exists()
+                .map_err(|_| unknown())?
+        {
+            return Err(DriverError::Refused(ErrorCode::InstanceNotOwned));
+        }
+        let limit = std::time::Instant::now() + LOCK_BOUND;
+        loop {
+            {
+                let _namespace = self.lock_namespace(limit)?;
+                let (directory, owner) = self.owned(instance)?;
+                let lock = Self::open_lock(&directory.join("instance.lock"))?;
+                if Self::try_lock_file(&lock)? {
+                    return Ok((lock, directory, owner));
+                }
+                // Close failed contenders before releasing the namespace lock.
+            }
+            Self::wait_for_lock(limit)?;
+        }
     }
 
     fn instance_sessions(&self, id: Uuid) -> Result<Sessions> {
@@ -499,6 +538,7 @@ impl<B: Backend> Driver for AppleDriver<B> {
             {
                 continue;
             }
+            let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
             if let Some(record) = load::<Record>(&path.join("owner.json"))? {
                 if record.instance.installation == self.installation {
                     owned.push(record.prepared(&path));
@@ -510,7 +550,11 @@ impl<B: Backend> Driver for AppleDriver<B> {
     }
     fn prepare(&self, id: Uuid, spec: &VmSpec) -> Result<Prepared> {
         let directory = self.directory(id);
-        if let Some(record) = load::<Record>(&directory.join("owner.json"))? {
+        let existing = {
+            let _namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
+            load::<Record>(&directory.join("owner.json"))?
+        };
+        if let Some(record) = existing {
             if record.instance.installation == self.installation && record.spec == *spec {
                 sync_directory(&self.root)?;
                 return Ok(record.prepared(&directory));
@@ -545,8 +589,11 @@ impl<B: Backend> Driver for AppleDriver<B> {
         };
         save(&stage.path().join("owner.json"), &record)?;
         // A competing preparer cannot replace an already populated directory.
+        let namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
         if fs::rename(stage.path(), &directory).is_err() {
-            if let Some(existing) = load::<Record>(&directory.join("owner.json"))? {
+            let existing = load::<Record>(&directory.join("owner.json"))?;
+            drop(namespace);
+            if let Some(existing) = existing {
                 if existing.instance.installation == self.installation && existing.spec == *spec {
                     sync_directory(&self.root)?;
                     return Ok(existing.prepared(&directory));
@@ -557,6 +604,7 @@ impl<B: Backend> Driver for AppleDriver<B> {
             }
             return Err(unknown());
         }
+        drop(namespace);
         sync_directory(&self.root)?;
         Ok(record.prepared(&directory))
     }
@@ -652,9 +700,13 @@ impl<B: Backend> Driver for AppleDriver<B> {
             .map_err(|_| unknown())?
             .remove(&instance.id);
         let scratch = tempfile::tempdir_in(&self.root).map_err(|_| unknown())?;
-        fs::rename(directory, scratch.path().join("instance")).map_err(|_| unknown())?;
-        sync_directory(&self.root)?;
+        // Windows cannot rename a directory with an open descendant. Keep the
+        // namespace locked across closing the instance lock and detaching it.
+        let namespace = self.lock_namespace(std::time::Instant::now() + LOCK_BOUND)?;
         drop(lock);
+        fs::rename(directory, scratch.path().join("instance")).map_err(|_| unknown())?;
+        drop(namespace);
+        sync_directory(&self.root)?;
         scratch
             .close()
             .map_err(|_| DriverError::Failed(ErrorCode::CannotRemoveDetachedInstanceFiles))

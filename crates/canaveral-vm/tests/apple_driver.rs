@@ -453,7 +453,11 @@ fn destroy_reclaims_lock_and_old_handle_cannot_touch_recreated_instance() {
             );
         }
         driver.destroy(&instance).unwrap();
-        assert_eq!(fs::read_dir(fixture.root.path()).unwrap().count(), 0);
+        let remaining: Vec<_> = fs::read_dir(fixture.root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(remaining, [".instance-namespace.lock"]);
         previous = Some(instance);
     }
 }
