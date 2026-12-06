@@ -14,7 +14,89 @@ const LEGACY_VERSION: u8 = 2;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 8192;
 const DIGEST_SIZE: usize = 32;
-const TRANSITION_SIZE: usize = 2 * DIGEST_SIZE;
+const TRANSITION_MAGIC: &[u8; 4] = b"CNVT";
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+struct Floor {
+    placement: Placement,
+    admitted: bool,
+    required_revocation: u64,
+    applied_revocation: u64,
+    process_counter: u64,
+}
+
+impl From<&Record> for Floor {
+    fn from(record: &Record) -> Self {
+        Self {
+            placement: record.placement,
+            admitted: record.admitted,
+            required_revocation: record.required_revocation,
+            applied_revocation: record.applied_revocation,
+            process_counter: record.process_counter,
+        }
+    }
+}
+
+impl Floor {
+    fn permits(self, next: Self) -> bool {
+        next.placement.epoch >= self.placement.epoch
+            && next.placement.incarnation >= self.placement.incarnation
+            && next.placement.generation >= self.placement.generation
+            && next.process_counter >= self.process_counter
+            && (next.placement.epoch != self.placement.epoch
+                || (next.required_revocation >= self.required_revocation
+                    && next.applied_revocation >= self.applied_revocation))
+            && (self.admitted
+                || !next.admitted
+                || next.placement != self.placement
+                || next.applied_revocation > self.required_revocation.max(self.applied_revocation))
+    }
+
+    fn recover(self, record: &mut Record) {
+        record.placement = self.placement;
+        record.admitted = self.admitted;
+        record.required_revocation = self.required_revocation;
+        record.applied_revocation = self.applied_revocation;
+        record.process_counter = self.process_counter;
+        // The predecessor contributes identity and physical inventory evidence.
+        // Its request, admission proof and deadline cannot authorize this floor.
+        record.caught_up = false;
+        record.outstanding = None;
+        record.request = None;
+        record.duration_ns = 0;
+        record.deadline = None;
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct TransitionReceipt {
+    previous: [u8; DIGEST_SIZE],
+    next: [u8; DIGEST_SIZE],
+    floor: Floor,
+}
+
+impl TransitionReceipt {
+    fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        let payload = serde_json::to_vec(self).map_err(|_| RecordError::Malformed)?;
+        let mut bytes = TRANSITION_MAGIC.to_vec();
+        bytes.extend_from_slice(&Sha256::digest(&payload));
+        bytes.extend_from_slice(&payload);
+        Ok(bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let body = bytes
+            .strip_prefix(TRANSITION_MAGIC)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        let (checksum, payload) = body
+            .split_at_checked(DIGEST_SIZE)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        if checksum != &Sha256::digest(payload)[..] {
+            return Err(RecordError::ReceiptMismatch);
+        }
+        serde_json::from_slice(payload).map_err(|_| RecordError::ReceiptMismatch)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
@@ -190,15 +272,23 @@ impl FileStore {
         File::open(&self.path)?
             .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
-        let record = Record::decode(&bytes)?;
+        let mut record = Record::decode(&bytes)?;
         let digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
         let mut receipt = Vec::new();
         File::open(self.receipt())?
-            .take((TRANSITION_SIZE + 1) as u64)
+            .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut receipt)?;
-        let (digests, remainder) = receipt.as_chunks::<DIGEST_SIZE>();
-        if !remainder.is_empty() || !matches!(digests.len(), 1 | 2) || !digests.contains(&digest) {
-            return Err(RecordError::ReceiptMismatch);
+        if receipt != digest {
+            let transition = TransitionReceipt::decode(&receipt)?;
+            let floor = Floor::from(&record);
+            if digest == transition.previous
+                && digest != transition.next
+                && floor.permits(transition.floor)
+            {
+                transition.floor.recover(&mut record);
+            } else if digest != transition.next || floor != transition.floor {
+                return Err(RecordError::ReceiptMismatch);
+            }
         }
         Ok((record, digest))
     }
@@ -213,20 +303,19 @@ impl Store for FileStore {
         let (previous, previous_digest) = self.read_committed()?;
         if record.target != previous.target
             || record.supervisor_token != previous.supervisor_token
-            || record.placement.epoch < previous.placement.epoch
-            || record.placement.incarnation < previous.placement.incarnation
-            || record.placement.generation < previous.placement.generation
-            || record.process_counter < previous.process_counter
+            || !Floor::from(&previous).permits(Floor::from(record))
         {
             return Err(RecordError::ReceiptMismatch);
         }
         let bytes = record.encode()?;
         let next_digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
-        let mut transition = [0; TRANSITION_SIZE];
-        transition[..DIGEST_SIZE].copy_from_slice(&previous_digest);
-        transition[DIGEST_SIZE..].copy_from_slice(&next_digest);
+        let transition = TransitionReceipt {
+            previous: previous_digest,
+            next: next_digest,
+            floor: Floor::from(record),
+        };
         let receipt = self.receipt();
-        self.write(&receipt, &transition, true)?;
+        self.write(&receipt, &transition.encode()?, true)?;
         self.write(&self.path, &bytes, true)?;
         // The caller can change driver state only after this durable
         // narrowing. A completed save therefore cannot be rolled back by

@@ -118,16 +118,23 @@ reprovisioning to become protected.
 Only the placement path can initialize a record through `FileStore::provision`
 with a `FirstPlacement` marker asserting verified first placement. Provisioning
 durably claims a separate one-shot receipt before creating the authority file.
-An update first syncs a receipt containing SHA-256 digests of the previous
-and next complete authority records. It then syncs the next record and narrows
-the receipt to its digest before returning success. A restart can load either
-record during the transition. Driver arming starts only after the save
-succeeds, so an interrupted update cannot extend authority beyond the loaded
-record. Recovery starts with no usable authority and requires a fresh grant.
-The receipt holds digests only, and normal saves preserve the token.
-A record older than the previous one is refused even during a transition.
-Keep the receipt current when restoring data. Restoring both files from the
-same old snapshot removes the local rollback protection.
+An update first syncs a checksummed transition receipt containing both record
+digests and the next authority floor. The floor covers epoch, incarnation,
+placement generation, admission, revocation watermarks and the process counter.
+The store then syncs the next record and narrows the receipt to its digest.
+Returning success requires the final directory sync. If the predecessor is
+present during recovery, its token and previous physical inventory remain
+available under the newer floor. Its outstanding challenge, proof of
+revocation catch-up and deadline are cleared. Recovery requires fresh
+authority at or above the floor, even if a crash happened before the next
+record was published. An interrupted update from the older digest-only
+transition format lacks this floor and fails closed.
+
+The receipt holds no token. Under the local threat model, restoring the
+authority record alone cannot lower the floor. Restoring a matching older
+record and receipt together can roll back both files. Keeping the receipt
+outside the record's restore set narrows accidental rollback. Preventing
+deliberate paired rollback requires an external monotonic anchor.
 
 Removing both files is a deliberate operator reset. Before doing so, prove the
 previous placement is stopped, quiesce or contain every supervisor and driver
