@@ -164,6 +164,21 @@ fn macos_restore_spec_roundtrips_with_legacy_boot_and_refuses_linux_routing() {
         firecracker::select_engine(&spec, firecracker::SandboxBoundary::HostCredentials),
         Err(DriverError::Refused(ErrorCode::WrongGuestOs))
     );
+    assert_eq!(
+        restore.staging_policy,
+        canaveral_vm::MacOsRestoreStaging::CopyFallback
+    );
+    let mut clone_only = fixture.clone();
+    clone_only["boot"]["MacOsRestore"]["restore"]["staging_policy"] = json!("clone-only");
+    let explicit: VmSpec = serde_json::from_value(clone_only.clone()).unwrap();
+    let Boot::MacOsRestore { restore } = &explicit.boot else {
+        panic!("restore boot variant missing")
+    };
+    assert_eq!(
+        restore.staging_policy,
+        canaveral_vm::MacOsRestoreStaging::CloneOnly
+    );
+    assert_eq!(serde_json::to_value(explicit).unwrap(), clone_only);
     let mut legacy = fixture;
     legacy["boot"] = json!("MacOs");
     let restored: VmSpec = serde_json::from_value(legacy.clone()).unwrap();

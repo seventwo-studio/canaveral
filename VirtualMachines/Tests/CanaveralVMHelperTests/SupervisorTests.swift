@@ -26,6 +26,8 @@ private final class Clock: @unchecked Sendable {
     var onInstall: (() -> Void)?
     var onInstallExit: (() -> Void)?
     var installationRecords: [InstallPhase] = []
+    var failingOutcome: InstallPhase?
+    var onOutcomeWriteFailure: (() -> Void)?
 
     func install() async throws {
         events.append("install")
@@ -38,6 +40,10 @@ private final class Clock: @unchecked Sendable {
     }
     func cancelInstallation() { events.append("cancel install") }
     func recordInstallation(_ phase: InstallPhase, reason: PolicyError?) throws {
+        if failingOutcome == phase {
+            onOutcomeWriteFailure?()
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
         installationRecords.append(phase)
         if phase == .installed { requiresInstallation = false }
     }
@@ -63,6 +69,43 @@ private final class Clock: @unchecked Sendable {
 }
 
 final class SupervisorTests: XCTestCase {
+    @MainActor func testTerminalInstallWriteFailureHoldsProofUntilPersistenceRecovers() async throws {
+        for terminal in [InstallPhase.install_failed, .install_cancelled] {
+            let clock = Clock()
+            let guest = FakeGuest()
+            guest.requiresInstallation = true
+            let supervisor = Supervisor(guest: guest, supervised: true, now: clock.get)
+            try supervisor.arm(instant: 30, epoch: 1)
+            let entered = expectation(description: "installer entered")
+            guest.onInstall = { entered.fulfill() }
+            try supervisor.install()
+            await fulfillment(of: [entered], timeout: 2)
+            if terminal == .install_cancelled {
+                let stopped = await supervisor.forceStop()
+                XCTAssertFalse(stopped)
+            }
+            let writeFailed = expectation(description: "terminal receipt write failed")
+            guest.failingOutcome = terminal
+            guest.onOutcomeWriteFailure = { writeFailed.fulfill() }
+            guest.installationGate?.resume(returning: false)
+            await fulfillment(of: [writeFailed], timeout: 2)
+            guest.onOutcomeWriteFailure = nil
+            XCTAssertEqual(supervisor.state, .unknown)
+            XCTAssertTrue(supervisor.installOutcomeUnavailable)
+            XCTAssertFalse(supervisor.stopConfirmed)
+            let blocked = await supervisor.forceStop()
+            XCTAssertFalse(blocked)
+            XCTAssertEqual(guest.installationRecords, [.installing])
+
+            guest.failingOutcome = nil
+            let recovered = await supervisor.forceStop()
+            XCTAssertTrue(recovered)
+            XCTAssertTrue(supervisor.stopConfirmed)
+            XCTAssertFalse(supervisor.installOutcomeUnavailable)
+            XCTAssertEqual(guest.installationRecords, [.installing, terminal])
+        }
+    }
+
     @MainActor func testInterruptedInstallRetainsWriterUntilCallback() async throws {
         let clock = Clock()
         let guest = FakeGuest()

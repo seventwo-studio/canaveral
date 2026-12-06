@@ -733,6 +733,7 @@ fn mac_spec(fixture: &TestFixture) -> VmSpec {
     spec.serial_log = false;
     spec.boot = Boot::MacOsRestore {
         restore: canaveral_vm::MacOsRestoreImage {
+            staging_policy: Default::default(),
             path,
             sha256: Sha256::digest(b"deterministic fixture").into(),
         },
@@ -879,9 +880,33 @@ fn macos_install_outcome_replays_and_keeps_typed_failure_after_helper_loss() {
         .path()
         .join(instance.id.to_string())
         .join(format!("mac-install-{}.json", run.generation));
+    let initial = canaveral_vm::apple::MacOsInstallation {
+        generation: run.generation,
+        state: VmState::Installing,
+        reason: None,
+    };
+    fs::write(&receipt, serde_json::to_vec(&initial).unwrap()).unwrap();
+    let live = fixture
+        .backend
+        .live
+        .lock()
+        .unwrap()
+        .get(&run.generation)
+        .unwrap()
+        .clone();
+    live.0.lock().unwrap().state = VmState::Installing;
+    assert_eq!(
+        driver.observe_macos_install(&run, &token).unwrap(),
+        Some(initial)
+    );
     fixture.backend.live.lock().unwrap().remove(&run.generation);
+    assert_eq!(
+        fixture.reopen().observe_macos_install(&run, &token),
+        Err(DriverError::OutcomeUnknown(
+            ErrorCode::MacOsInstallOutcomeUnavailable
+        ))
+    );
     for (state, reason) in [
-        (VmState::Installing, None),
         (VmState::InstallFailed, Some(ErrorCode::MacOsInstallFailed)),
         (VmState::InstallCancelled, None),
         (VmState::Installed, None),

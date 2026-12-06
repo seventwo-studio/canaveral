@@ -40,6 +40,12 @@ const rustRuns = [
 const nodeRuns = [
   {
     job: 'validate',
+    command: 'npm run test:tools',
+    files: ['script/check_no_python.test.mjs'],
+    target: 'interpreter-scanner',
+  },
+  {
+    job: 'validate',
     command: 'node --test script/core/check-coverage.test.mjs',
     files: ['script/core/check-coverage.test.mjs'],
     target: 'coverage-checker',

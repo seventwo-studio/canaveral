@@ -10,6 +10,7 @@ enum ConfigurationError: String, Error {
     case invalidBase = "base_image_verification_failed"
     case restoreRequired = "mac_os_restore_required"
     case restoreUnverified = "mac_os_restore_unverified"
+    case restoreCloneUnavailable = "mac_os_restore_clone_unavailable"
     case restoreUnsupported = "mac_os_restore_unsupported"
     case wrongOS = "wrong_guest_os"
     case guestLimit = "mac_os_guest_limit_reached"
@@ -32,7 +33,18 @@ struct Spec: Codable, Sendable {
         }
     }
     struct RestoreBoot: Codable, Sendable {
-        struct Image: Codable, Sendable { let path: String; let sha256: [UInt8] }
+        struct Image: Codable, Sendable {
+            enum StagingPolicy: String, Codable, CaseIterable, Sendable {
+                case copyFallback = "copy-fallback"
+                case cloneOnly = "clone-only"
+            }
+
+            let path: String
+            let sha256: [UInt8]
+            var staging_policy: StagingPolicy? = nil
+
+            var stagingPolicy: StagingPolicy { staging_policy ?? .copyFallback }
+        }
         let restore: Image
     }
     enum Boot: Codable, Sendable {
@@ -193,7 +205,7 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     return destination
 }
 
-@MainActor final class VirtualGuest: Guest {
+@MainActor final class VirtualGuest: MacInstallerCancellation {
     let vm: VZVirtualMachine
     private let disk: FileHandle
     private let diskPath: URL
@@ -337,7 +349,9 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         #if arch(arm64)
         guard let macMedia, let image = macMedia.image, !installed else { return }
         try Self.verifyDisk(path: diskPath, against: disk)
-        let installer = VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: image)
+        let installer = try image.withVerifiedURL {
+            VZMacOSInstaller(virtualMachine: vm, restoringFromImageAt: $0)
+        }
         self.installer = installer
         defer { self.installer = nil }
         do {
@@ -356,9 +370,11 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
         #endif
     }
 
-    func cancelInstallation() {
+    var activeInstallerProgress: Progress? {
         #if arch(arm64)
-        if let progress = installer?.progress { cancelMacInstallerProgress(progress) }
+        installer?.progress
+        #else
+        nil
         #endif
     }
 
@@ -372,6 +388,12 @@ func diskHandle(_ disk: Spec.Disk, directory: URL) throws -> FileHandle {
     }
 }
 
-func cancelMacInstallerProgress(_ progress: Progress) {
-    if !progress.isCancelled { progress.cancel() }
+@MainActor protocol MacInstallerCancellation: Guest {
+    var activeInstallerProgress: Progress? { get }
+}
+
+extension MacInstallerCancellation {
+    func cancelInstallation() {
+        if let progress = activeInstallerProgress, !progress.isCancelled { progress.cancel() }
+    }
 }
