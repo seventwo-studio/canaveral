@@ -135,6 +135,66 @@ fn packet(peer: PeerIdentity, revision: u64) -> OverlayPacket {
 }
 
 #[test]
+fn unsupported_overlap_preserves_live_gate_and_does_not_reserve_revision() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    wire.disable_receive_overlap();
+    assert!(!mesh.capabilities().receive_only_key_overlap);
+    let old = peer(2, address(2));
+    let stamp = mesh.apply(plan(1, [old.clone()])).unwrap();
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    let mut updated = old.clone();
+    updated.identity.public_key = [22; 32];
+    updated.rotation = Some(Rotation {
+        id: 2,
+        previous_key: old.identity.public_key,
+        max_overlap: seconds(5),
+    });
+    assert!(matches!(
+        mesh.apply(plan(2, [updated.clone()])),
+        Err(MeshError::UnsupportedPlan)
+    ));
+    assert_eq!(mesh.enforced(), Some(stamp));
+    assert!(wire.release_overlay(packet(old.identity, 1)));
+    updated.rotation.as_mut().unwrap().max_overlap = Tick::ZERO;
+    assert_eq!(mesh.apply(plan(2, [updated])).unwrap().revision, 2);
+}
+
+#[test]
+fn mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle() {
+    let clock = Clock::default();
+    let (mut mesh, wire) = mesh(&clock, 1);
+    let peer = peer(2, address(2));
+    let stamp = mesh.apply(plan(1, [peer.clone()])).unwrap();
+    let listener = address(10);
+    mesh.bind_relay(listener).unwrap();
+    let mut bytes = [0; MAX_DATAGRAM_BYTES + 1];
+    assert_eq!(mesh.receive_relay(listener, &mut bytes).unwrap(), None);
+    assert_eq!(
+        mesh.kernel_endpoints().unwrap()[&peer.identity.public_key],
+        None
+    );
+    mesh.observe_path(PathEvidence {
+        scope: scope(),
+        revision: stamp.revision,
+        peer: peer.identity,
+        path: Path::Direct(address(2)),
+        sent_at: clock.now(),
+    })
+    .unwrap();
+    assert_eq!(
+        mesh.kernel_endpoints().unwrap()[&peer.identity.public_key],
+        Some(address(2))
+    );
+    mesh.set_gate(Some(gate(1, 100))).unwrap();
+    mesh.uninstall().unwrap();
+    assert!(mesh.enforced().is_none());
+    assert!(mesh.kernel_endpoints().unwrap().is_empty());
+    assert!(!wire.release_overlay(packet(peer.identity, 1)));
+    assert!(mesh.receive_relay(listener, &mut bytes).is_err());
+}
+
+#[test]
 fn marks_only_live_read_back_as_applied() {
     let clock = Clock::default();
     let (mut mesh, wire) = mesh(&clock, 1);

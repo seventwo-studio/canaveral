@@ -1,7 +1,11 @@
 //! Platform-neutral peer admission, path selection and opaque relay forwarding.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod journal;
+#[cfg(any(target_os = "linux", test))]
+pub mod linux;
+#[cfg(not(any(target_os = "linux", test)))]
+pub mod linux {}
 pub mod memory;
 mod path;
 mod relay;
@@ -63,6 +67,15 @@ pub fn admits(now: Tick, enforced: Option<AppliedRevision>, gate: Option<Gate>) 
             && enforced.epoch == gate.epoch
             && enforced.revision >= gate.required_revision
     })
+}
+
+pub(crate) fn continuous_grant(
+    now: Tick,
+    stamp: Option<AppliedRevision>,
+    previous: Option<Gate>,
+    next: Option<Gate>,
+) -> bool {
+    admits(now, stamp, previous) && admits(now, stamp, next)
 }
 
 pub struct InterfaceConfig {
@@ -153,18 +166,37 @@ pub struct PeerStats {
     pub last_handshake: Option<Tick>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdapterCapabilities {
+    pub receive_only_key_overlap: bool,
+    pub deadline_in_kernel: bool,
+}
+
 /// The native adapter owns the interface, packet gate and final relay egress.
 /// It must implement the failure, queue and read-back semantics in the mesh contract.
 pub trait Adapter {
+    fn capabilities(&self) -> AdapterCapabilities;
     fn configure(&mut self, config: &InterfaceConfig) -> io::Result<()>;
+    /// Renew a still-admitting grant for the installed stamp in place. A closed
+    /// or expired grant must invalidate queued admissions before opening again.
     fn set_gate(&mut self, gate: Option<Gate>) -> io::Result<()>;
     fn install(&mut self, enforcement: &Enforcement) -> io::Result<()>;
     /// Reject any native allowed prefix other than an IPv4 /32 or IPv6 /128.
     fn read_back(&self) -> io::Result<Option<Enforcement>>;
     fn peer_stats(&self, peer: PeerIdentity) -> io::Result<Option<PeerStats>>;
+    fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>>;
     fn set_path(&mut self, peer: PeerIdentity, path: Option<Path>) -> io::Result<()>;
+    fn bind_relay(&mut self, listener: SocketAddr) -> io::Result<()>;
+    fn receive_relay(
+        &self,
+        listener: SocketAddr,
+        buffer: &mut [u8],
+    ) -> io::Result<Option<(usize, SocketAddr)>>;
     fn revoke_relay(&mut self, pair: Pair) -> io::Result<()>;
     fn send_relay(&mut self, packet: RelayDatagram<'_>) -> io::Result<bool>;
+    /// Close admission and remove owned native resources, including after a
+    /// prior teardown was interrupted.
+    fn uninstall(&mut self) -> io::Result<()>;
 }
 
 #[derive(Debug)]
@@ -172,6 +204,7 @@ pub enum MeshError {
     WrongScope,
     StaleRevision,
     InvalidPlan,
+    UnsupportedPlan,
     InvalidEvidence,
     ReadBackMismatch,
     Adapter(io::Error),
@@ -184,6 +217,7 @@ impl std::fmt::Display for MeshError {
             Self::WrongScope => "mesh scope differs",
             Self::StaleRevision => "mesh revision is stale",
             Self::InvalidPlan => "mesh plan is invalid",
+            Self::UnsupportedPlan => "mesh adapter cannot enforce the requested plan",
             Self::InvalidEvidence => "mesh path evidence is invalid",
             Self::ReadBackMismatch => "mesh adapter read-back differs",
             Self::Adapter(_) => "mesh adapter failed",
@@ -352,6 +386,37 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         self.verified.as_ref().map(PeerPlan::stamp)
     }
 
+    pub fn capabilities(&self) -> AdapterCapabilities {
+        self.adapter.capabilities()
+    }
+
+    pub fn kernel_endpoints(&self) -> Result<BTreeMap<PublicKey, Option<SocketAddr>>, MeshError> {
+        self.adapter.kernel_endpoints().map_err(MeshError::Adapter)
+    }
+
+    pub fn bind_relay(&mut self, listener: SocketAddr) -> Result<(), MeshError> {
+        self.adapter
+            .bind_relay(listener)
+            .map_err(MeshError::Adapter)
+    }
+
+    pub fn receive_relay(
+        &self,
+        listener: SocketAddr,
+        buffer: &mut [u8],
+    ) -> Result<Option<(usize, SocketAddr)>, MeshError> {
+        self.adapter
+            .receive_relay(listener, buffer)
+            .map_err(MeshError::Adapter)
+    }
+
+    pub fn uninstall(&mut self) -> Result<(), MeshError> {
+        self.verified = None;
+        self.gate = None;
+        self.paths.clear();
+        self.adapter.uninstall().map_err(MeshError::Adapter)
+    }
+
     pub fn peer(&self, peer: NodeId) -> Option<&Peer> {
         self.verified.as_ref()?.peers.get(&peer)
     }
@@ -431,6 +496,7 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
         };
         let mut rotations = BTreeMap::new();
         let boot_id = self.clock.boot_id();
+        let supports_overlap = self.capabilities().receive_only_key_overlap;
         for (&node, peer) in &plan.peers {
             let identity = peer.identity;
             if identity.node != node
@@ -476,6 +542,9 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
                     || !keys.insert(rotation.previous_key)
                 {
                     return Err(MeshError::InvalidPlan);
+                }
+                if !supports_overlap && !rotation.max_overlap.is_zero() {
+                    return Err(MeshError::UnsupportedPlan);
                 }
                 let record = if let Some(record) = self
                     .state

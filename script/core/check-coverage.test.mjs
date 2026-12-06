@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkRegistry, checkSkippedTests } from './check-coverage.mjs';
+import { checkRegistry, checkSkippedTests, selectRustTests } from './check-coverage.mjs';
+
+test('privileged inventory selects only its explicitly launched ignored cases', () => {
+  const all = ['portable', 'preflight', 'wire', 'unrelated'];
+  const ignored = ['preflight', 'wire', 'unrelated'];
+  assert.deepEqual(selectRustTests(all, ignored, ['preflight', 'wire']), {
+    names: ['preflight', 'wire'], skipped: [],
+  });
+  assert.throws(() => selectRustTests(all, ignored, ['missing']), /Missing explicit ignored test/);
+  assert.throws(() => selectRustTests(all, ignored, ['portable']), /Missing explicit ignored test/);
+});
 
 function fixture() {
   const command = 'cargo test --locked';

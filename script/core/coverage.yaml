@@ -570,6 +570,25 @@ coverage:
           - coverage-checker::undeclared skipped test fails
           - coverage-checker::expired quarantine fails
   - capabilities:
+      - trait:Adapter.capabilities
+      - mesh-operation:Mesh.capabilities
+      - error:MeshError.UnsupportedPlan
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::unsupported_overlap_preserves_live_gate_and_does_not_reserve_revision]
+  - capabilities:
+      - trait:Adapter.bind_relay
+      - trait:Adapter.receive_relay
+      - trait:Adapter.kernel_endpoints
+      - trait:Adapter.uninstall
+      - mesh-operation:Mesh.bind_relay
+      - mesh-operation:Mesh.receive_relay
+      - mesh-operation:Mesh.kernel_endpoints
+      - mesh-operation:Mesh.uninstall
+    checks:
+      - job: core/mesh-control
+        tests: [mesh::mesh_exposes_native_listener_endpoint_and_uninstall_lifecycle]
+  - capabilities:
       - trait:Adapter.configure
       - trait:Adapter.set_gate
       - trait:Adapter.install
@@ -813,8 +832,97 @@ coverage:
         tests:
           - mesh::random_plans_and_fault_schedules_never_admit_a_partial_plan_or_absent_peer
 
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.open
+      - mesh-linux-operation:LinuxAdapter.configure
+      - mesh-linux-operation:LinuxAdapter.uninstall
+      - mesh-linux-operation:LinuxAdapter.resume_uninstall
+      - mesh-linux-operation:LinuxConfig.ownership_marker
+      - mesh-linux-operation:LinuxConfig.owner_directory
+      - feature:linux-mesh-ownership
+      - feature:linux-mesh-fenced-restart
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::wireguard_ownership_distinguishes_existing_and_unmarked_links
+          - canaveral_mesh::linux::wire::tests::abandoned_link_requires_matching_intent_and_inert_native_state
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.install
+      - mesh-linux-operation:LinuxAdapter.capabilities
+      - mesh-linux-operation:LinuxAdapter.read_back
+      - mesh-linux-operation:LinuxAdapter.peer_stats
+      - mesh-linux-operation:LinuxAdapter.set_path
+      - mesh-linux-operation:LinuxAdapter.kernel_endpoints
+      - feature:linux-mesh-key-rotation-zero-overlap
+      - feature:linux-mesh-native-read-back
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
+      - feature:linux-mesh-reconnect-after-session-flush
+      - feature:linux-mesh-wire-grant-after-drift-recovery
+      - feature:linux-mesh-live-drift-fence-at-release
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+          - linux-mesh-fixture::a rebuilt WireGuard peer initiates before reverse delivery is tested
+          - linux-mesh-fixture::the fixture grants the acknowledged revision after drift recovery
+          - linux-mesh-fixture::the drift probe uses a fresh capture only after the fence acknowledgement
+          - linux-mesh-fixture::failure footer identifies the assertion command status and stderr
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.set_gate
+      - mesh-linux-operation:LinuxClock.open
+      - mesh-linux-operation:LinuxClock.now
+      - mesh-linux-operation:LinuxClock.boot_id
+      - feature:linux-mesh-kernel-default-drop
+      - feature:linux-mesh-kernel-deadline-and-revision
+      - feature:linux-mesh-deny-outlives-daemon
+      - feature:linux-mesh-managed-queue-release-fence
+      - feature:linux-mesh-live-renewal
+      - feature:linux-mesh-egress-mutation-checks
+      - feature:linux-mesh-event-bounded-wire-captures
+      - feature:linux-mesh-pin-integrity
+    checks:
+      - job: core/linux-mesh-wire
+        tests:
+          - canaveral_mesh::linux::native::qualification::linux_kernel_preflight
+          - canaveral_mesh::linux::native::qualification::linux_wire_fixture
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::renews_only_across_continuous_admission
+          - canaveral_mesh::linux::wire::tests::downstream_accepts_only_one_owned_queue_free_uplink
+  - capabilities:
+      - mesh-linux-operation:LinuxAdapter.bind_relay
+      - mesh-linux-operation:LinuxAdapter.receive_relay
+      - mesh-linux-operation:LinuxAdapter.send_relay
+      - mesh-linux-operation:LinuxAdapter.revoke_relay
+    checks:
+      - job: core/linux-mesh-wire
+        tests: [canaveral_mesh::linux::native::qualification::linux_wire_fixture]
+  - capabilities:
+      - feature:linux-mesh-netlink-codec
+      - feature:linux-mesh-gate-rule-generation
+    checks:
+      - job: core/mesh-control
+        tests:
+          - canaveral_mesh::linux::wire::tests::encodes_exclusive_owned_link_and_validates_frames
+          - canaveral_mesh::linux::wire::tests::capped_ack_validates_request_header_and_exposes_extended_error
+          - canaveral_mesh::linux::wire::tests::peer_batches_replace_once_and_preserve_every_host_route
+          - canaveral_mesh::linux::wire::tests::decodes_wireguard_dump_and_rejects_wider_native_prefix
+          - canaveral_mesh::linux::program::tests::gate_program_checks_deadline_revision_epoch_generation_and_relay_permit
+          - canaveral_mesh::linux::program::tests::relay_expiry_mutation_has_no_unreachable_instructions
+
 unhosted:
+  - capability: linux-mesh-physical-suspend
+    reason: Architecture trial 3 needs real suspend and resume with packets queued before the deadline
+  - capability: linux-mesh-downstream-nic-buffering
+    reason: The namespace fixture measures the managed veth queue and cannot observe physical NIC buffering
+  - capability: linux-mesh-integrated-trials
+    reason: The authority lane and VM supervisor must run together on approved hosts for trials 5 and 9
   - capability: mesh-native-packet-enforcement
-    reason: WireGuard adapters and real-machine fencing, sleep and queue trials are outside this package
+    reason: Native macOS WireGuard and full real-machine fencing trials are outside this package
   - capability: mesh-physical-nat-and-durability
     reason: Physical NAT, firewall and power-loss behavior need approved real machines
