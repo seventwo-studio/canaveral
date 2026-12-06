@@ -5,6 +5,7 @@
 mod api;
 mod asset_types;
 mod auth;
+pub mod control_proof;
 mod cursor;
 mod dashboard;
 mod diagnostics;

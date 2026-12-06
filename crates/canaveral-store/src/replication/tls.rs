@@ -33,11 +33,16 @@ pub struct TlsTransport {
     identity: PeerIdentity,
 }
 
+/// Exact enrolled public keys (DER SubjectPublicKeyInfo), scoped to the node's
+/// installation, incarnation and epoch. Omitted peers cannot open a channel.
+pub type EnrolledPeers = HashMap<PeerIdentity, Vec<u8>>;
+
 struct Credentials {
     client: TlsConnector,
     server: TlsAcceptor,
     leaf: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
+    enrolled: Option<Arc<EnrolledPeers>>,
 }
 
 struct Handshake<'a> {
@@ -65,10 +70,37 @@ impl TlsTransport {
         certificates: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> io::Result<Self> {
+        Self::bind_with_peers(address, authorities, certificates, key, None).await
+    }
+
+    pub async fn bind_enrolled(
+        address: SocketAddr,
+        authorities: RootCertStore,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        enrolled: EnrolledPeers,
+    ) -> io::Result<Self> {
+        Self::bind_with_peers(
+            address,
+            authorities,
+            vec![leaf],
+            key,
+            Some(Arc::new(enrolled)),
+        )
+        .await
+    }
+
+    async fn bind_with_peers(
+        address: SocketAddr,
+        authorities: RootCertStore,
+        certificates: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        enrolled: Option<Arc<EnrolledPeers>>,
+    ) -> io::Result<Self> {
         let [leaf]: [CertificateDer<'static>; 1] =
             certificates.try_into().map_err(|_| refused())?;
         let identity = certificate_identity(&leaf)?;
-        let credentials = Credentials::new(authorities, leaf, key)?;
+        let credentials = Credentials::new(authorities, leaf, key, enrolled)?;
         let (trust_revision, _) = tokio::sync::watch::channel(0);
         Ok(Self {
             listener: TcpListener::bind(address).await?,
@@ -85,7 +117,28 @@ impl TlsTransport {
             authorities,
             credentials.leaf.clone(),
             credentials.key.clone_key(),
+            credentials.enrolled.clone(),
         )?;
+        *credentials = replacement;
+        self.trust_revision
+            .send_modify(|value| *value = value.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Atomically renew the local certificate and update all peer pins and
+    /// roots. Existing channels close when they observe the new generation.
+    pub fn replace_enrolment(
+        &self,
+        authorities: RootCertStore,
+        leaf: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        enrolled: EnrolledPeers,
+    ) -> io::Result<()> {
+        if certificate_identity(&leaf)? != self.identity {
+            return Err(refused());
+        }
+        let replacement = Credentials::new(authorities, leaf, key, Some(Arc::new(enrolled)))?;
+        let mut credentials = self.credentials.lock().unwrap();
         *credentials = replacement;
         self.trust_revision
             .send_modify(|value| *value = value.wrapping_add(1));
@@ -115,6 +168,7 @@ impl Credentials {
         authorities: RootCertStore,
         leaf: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
+        enrolled: Option<Arc<EnrolledPeers>>,
     ) -> io::Result<Self> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client_verifier = WebPkiClientVerifier::builder_with_provider(
@@ -144,6 +198,7 @@ impl Credentials {
             server: TlsAcceptor::from(Arc::new(server)),
             leaf,
             key,
+            enrolled,
         })
     }
 }
@@ -160,10 +215,20 @@ impl Transport for TlsTransport {
             }
             let name = ServerName::try_from(peer.identity.certificate_dns_name())
                 .map_err(|_| refused())?;
-            let (client, revision) = {
+            let (client, enrolled, revision) = {
                 let credentials = self.credentials.lock().unwrap();
-                (credentials.client.clone(), self.trust_revision.subscribe())
+                (
+                    credentials.client.clone(),
+                    credentials.enrolled.clone(),
+                    self.trust_revision.subscribe(),
+                )
             };
+            if enrolled
+                .as_ref()
+                .is_some_and(|peers| !peers.contains_key(&peer.identity))
+            {
+                return Err(refused());
+            }
             for address in &peer.addresses {
                 let Ok(socket) = TcpStream::connect(address).await else {
                     continue;
@@ -174,7 +239,11 @@ impl Transport for TlsTransport {
                     .await
                     .map_err(|_| refused())?;
                 let (_, tls) = stream.get_ref();
-                let identity = tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
+                let identity = tls_identity(
+                    tls.peer_certificates(),
+                    tls.alpn_protocol(),
+                    enrolled.as_deref(),
+                )?;
                 if identity != peer.identity {
                     return Err(refused());
                 }
@@ -188,14 +257,22 @@ impl Transport for TlsTransport {
         Box::pin(async move {
             let (socket, address) = self.listener.accept().await?;
             let _slot = self.permit(address.ip())?;
-            let (server, revision) = {
+            let (server, enrolled, revision) = {
                 let credentials = self.credentials.lock().unwrap();
-                (credentials.server.clone(), self.trust_revision.subscribe())
+                (
+                    credentials.server.clone(),
+                    credentials.enrolled.clone(),
+                    self.trust_revision.subscribe(),
+                )
             };
             socket.set_nodelay(true)?;
             let stream = server.accept(socket).await.map_err(|_| refused())?;
             let (_, tls) = stream.get_ref();
-            let identity = tls_identity(tls.peer_certificates(), tls.alpn_protocol())?;
+            let identity = tls_identity(
+                tls.peer_certificates(),
+                tls.alpn_protocol(),
+                enrolled.as_deref(),
+            )?;
             if !self.identity.same_group(identity) {
                 return Err(refused());
             }
@@ -220,6 +297,7 @@ impl PeerIdentity {
 fn tls_identity(
     certificates: Option<&[CertificateDer<'_>]>,
     alpn: Option<&[u8]>,
+    enrolled: Option<&EnrolledPeers>,
 ) -> io::Result<PeerIdentity> {
     if alpn != Some(ALPN) {
         return Err(refused());
@@ -227,7 +305,14 @@ fn tls_identity(
     let [leaf] = certificates.ok_or_else(refused)? else {
         return Err(refused());
     };
-    certificate_identity(leaf)
+    let identity = certificate_identity(leaf)?;
+    if let Some(peers) = enrolled {
+        let (_, certificate) = parse_x509_certificate(leaf.as_ref()).map_err(|_| refused())?;
+        if peers.get(&identity).map(Vec::as_slice) != Some(certificate.public_key().raw) {
+            return Err(refused());
+        }
+    }
+    Ok(identity)
 }
 
 fn certificate_identity(leaf: &CertificateDer<'_>) -> io::Result<PeerIdentity> {

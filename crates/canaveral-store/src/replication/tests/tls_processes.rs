@@ -770,6 +770,82 @@ async fn trust_bundle_replacement_disconnects_removed_authority() {
     );
 }
 
+#[tokio::test]
+async fn enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins() {
+    let ca = issuer();
+    let identity = |node| PeerIdentity {
+        installation_id: Uuid::from_u128(194),
+        node_id: Uuid::from_u128(node),
+        epoch: 1,
+        incarnation: 1,
+    };
+    let (a_leaf, a_key) = certificate(&ca, identity(1));
+    let (b_leaf, b_key) = certificate(&ca, identity(2));
+    let (forged_leaf, forged_key) = certificate(&ca, identity(2));
+    let (_, parsed) = x509_parser::parse_x509_certificate(&b_leaf).unwrap();
+    let enrolled = [(identity(2), parsed.public_key().raw.to_vec())]
+        .into_iter()
+        .collect();
+    let first = TlsTransport::bind_enrolled(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        a_leaf.clone(),
+        a_key.clone_key(),
+        enrolled,
+    )
+    .await
+    .unwrap();
+    let forged = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![forged_leaf],
+        forged_key,
+    )
+    .await
+    .unwrap();
+    let legitimate = TlsTransport::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        roots(ca.der().clone()),
+        vec![b_leaf],
+        b_key,
+    )
+    .await
+    .unwrap();
+    let peer = Peer {
+        identity: first.identity(),
+        addresses: vec![first.local_addr().unwrap()],
+    };
+    let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), forged.open(&peer))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.err().unwrap().to_string(), REFUSED);
+    let (inbound, outbound) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), legitimate.open(&peer))
+    })
+    .await
+    .unwrap();
+    let mut inbound = inbound.unwrap();
+    let mut outbound = outbound.unwrap();
+    outbound.send.send(vec![1]).await.unwrap();
+    assert_eq!(inbound.receive.receive().await.unwrap(), [1]);
+
+    first
+        .replace_enrolment(roots(ca.der().clone()), a_leaf, a_key, EnrolledPeers::new())
+        .unwrap();
+    assert_eq!(
+        inbound.receive.receive().await.unwrap_err().to_string(),
+        REFUSED
+    );
+    let (inbound, _) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(first.accept(), legitimate.open(&peer))
+    })
+    .await
+    .unwrap();
+    assert_eq!(inbound.err().unwrap().to_string(), REFUSED);
+}
+
 struct StalledHandshakeClock;
 impl Clock for StalledHandshakeClock {
     fn now(&self) -> Instant {

@@ -1157,6 +1157,55 @@ coverage:
         tests:
           - canaveral_domain::apply::cluster_tests::reservation_limit_bounds_fencing_cleanup
           - http::edit_node_budget_refusal_matches_contract
+  - capabilities:
+      - api:getNodeUsage
+      - query:NodeUsage
+      - api:getJoinMaterial
+      - query:JoinMaterial
+    checks:
+      - job: core/foundation
+        tests:
+          - http::openapi_conformance
+          - http::tenant_matrix
+          - canaveral_domain::apply::cluster_tests::operator_node_usage_aggregates_charges_without_exposing_assignments
+  - capabilities:
+      - cli:node usage
+      - cli:join-token material
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::joined_daemon_reports_over_mtls_and_survives_restart
+  - capabilities:
+      - feature:shared-join-string-wire-golden
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::join_string_matches_shared_wire_golden
+  - capabilities:
+      - feature:control-checkpoint-quorum-verification
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald::control_proof::tests::rejects_one_former_control_and_conflicting_same_position
+          - canaverald::control_proof::tests::verifies_both_joint_majorities_and_refuses_a_skipped_joint_step
+          - canaverald::control_proof::tests::refuses_sole_pin_expansion_and_preserves_anchor_on_a_fork
+          - canaverald::control_proof::tests::signer_requires_matching_evidence_at_the_requested_position
+  - capabilities:
+      - feature:replication-enrolment-identity
+    checks:
+      - job: core/foundation
+        tests:
+          - canaverald-bin::node_enrolment::control::tests::legacy_leaf_can_renew_into_matching_dual_identity
+          - canaveral_store::replication::tests::tls_processes::enrolled_transport_rejects_a_trusted_ca_forgery_and_cuts_removed_pins
+  - capabilities:
+      - feature:durable-one-voter-daemon-provisioning
+      - membership-op:applied_control_snapshot
+      - membership-op:read_control_snapshot
+    checks:
+      - job: core/foundation
+        tests:
+          - durable::provisioned_replica_refuses_to_bootstrap_after_database_loss
+          - durable::acknowledged_cli_writes_survive_sigkill
 
   # The workflows check the generated contract, SDK and dashboard independently of the daemon’s Rust tests.
   - capabilities: ["sdk-method:getInstallation"]

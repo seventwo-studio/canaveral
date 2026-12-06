@@ -75,6 +75,12 @@ trust distribution and mesh behavior belong to the transport and mesh
 packages. The public HTTP API exposes operator configuration, token
 management, node records and placement previews.
 
+An operator can read `GET /installation/join-material` for the installation
+ID, advertised enrolment addresses and public CA certificates with their
+SHA-256 fingerprints. The client generates the credential secret and
+combines it with this material. The [join string fixture](../../api/fixtures/join-string-v1.json)
+pins the exact version-one encoding.
+
 ## Capacity ledger
 
 | Rule | Enforcement |
@@ -151,6 +157,14 @@ revision. For example, an assignment blocked by a reservation on another
 node can succeed once that reservation is released. Other command quotas
 and windows keep their foundation values.
 
+The operator-only `GET /nodes/{nodeId}/usage` reads aggregate capacity at
+one ledger revision. Each bucket reports its configured budget, charged
+reservations and free budget per resource. Free budget is clamped at
+zero. A borrowed permanent reservation counts against the ephemeral
+bucket. The response includes configured headroom and omits assignment
+and organisation identifiers. Use placement previews to check whether a
+specific new workload can run on a node.
+
 ### Open placement decisions
 
 The owner has yet to decide whether non-preemptible ephemeral environments
@@ -216,3 +230,20 @@ version 1. SQLite schema and state format are both 10. Raft format 7 identifies
 the combined scheduler, enrolment and replication state. The store rejects
 the parent formats and older prototypes at open.
 For development, use a fresh state directory.
+
+### Replicated control constraints
+
+The fresh control process provisions one voter in epoch 1. Its ready marker
+requires the original database and local identity. An enrolled host stays
+outside the replica until committed membership authorizes its exact
+incarnation. Two voters require both votes for quorum and therefore
+lose write and linearizable read availability when either is unavailable.
+There is no survivor bootstrap or automatic removal. Reads and forwarded
+writes continue to use the store's ReadIndex and receipt rules.
+
+Membership transitions must use one policy hook so a later package can
+refuse a transition while a lease grant is unexpired. Loss-decision commits
+remain disabled. The store boundary still requires effective configuration
+at the decision index, atomic pin retirement with domain apply, and assigned
+index admission for membership changes before a lease integration can
+enable those decisions.

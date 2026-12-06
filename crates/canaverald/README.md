@@ -289,8 +289,18 @@ no copy of the token. Only one daemon or join operation can own the state
 directory at a time. The daemon checks the state directory and its parents
 for trusted ownership and refuses symlink traversal through the data tree.
 Whole-directory backups include private keys. Exclude `control-ca.json`,
-`node-enrolment.json` and any protected join offer or bootstrap credential
+`node-enrolment.json`, `replica-bootstrap.json` and any protected join offer or bootstrap credential
 files from backups intended to contain cluster state only.
+
+A fresh control daemon provisions a one-voter replica. It writes the
+local key and installation/node marker before creating the SQLite store.
+After committing bootstrap and publishing its CA, it seals the local
+provision before opening the API. On restart a sealed provision requires
+the original database and identity marker. A missing database or a
+missing provision on a replicated store makes startup fail closed.
+`--replication-bind` sets the address at provisioning. The default is
+an ephemeral loopback port for a standalone installation. An advertised
+replication peer needs a stable address.
 
 Replication can read the current installation ID, node records and
 trusted public CA entries with `QueryKind::LocalCluster`. A

@@ -117,6 +117,10 @@ pub enum QueryKind {
         node_id: Uuid,
     },
     LocalCluster,
+    NodeUsage {
+        node_id: Uuid,
+    },
+    JoinMaterial,
     NodeDefaults,
     ExplainPlacement(crate::PlacementRequest),
     PlanPlacement {
@@ -169,6 +173,8 @@ pub enum View {
         installation_id: Uuid,
         nodes: Vec<crate::Node>,
     },
+    NodeUsage(crate::NodeUsage),
+    JoinMaterial(crate::JoinMaterial),
     CapacityLedger(crate::CapacityLedger),
     Placement(crate::PlacementExplanation),
     PlacementDecision(crate::PlacementDecision),

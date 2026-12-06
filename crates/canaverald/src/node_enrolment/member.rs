@@ -100,6 +100,7 @@ pub(crate) async fn join(args: Join) -> Result<serde_json::Value, Failure> {
         "identity.json",
         "operator-setup.token",
         "control-ca.json",
+        super::control::replica::BOOTSTRAP_FILE,
         "store",
         "state.sqlite3",
     ] {
