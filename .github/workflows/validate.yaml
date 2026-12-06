@@ -89,8 +89,8 @@ jobs:
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
       # The new core crates are checked by the core workflow on the platforms
       # that can host a node, and are not built on Windows.
-      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --locked
+      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-vm --locked
   core:
     uses: ./.github/workflows/core.yaml
   validate:

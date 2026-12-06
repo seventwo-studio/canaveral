@@ -44,3 +44,22 @@ fn future_wire_values_stay_unknown() {
         StopOutcome::Unknown
     );
 }
+
+#[test]
+fn complete_wire_vocabulary_roundtrips() {
+    fn check<T: DeserializeOwned + Serialize>(golden: &Value, key: &str) {
+        for value in golden[key].as_array().unwrap() {
+            let item: T = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(item).unwrap(),
+                *value,
+                "{key}: {value}"
+            );
+        }
+    }
+
+    let golden = serde_json::from_str(include_str!("contract-v1.json")).unwrap();
+    check::<VmState>(&golden, "vm_states");
+    check::<StopOutcome>(&golden, "stop_outcomes");
+    check::<ErrorCode>(&golden, "error_codes");
+}
