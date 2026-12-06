@@ -57,6 +57,13 @@ const RELEASED: [&str; 2] = ["pf disabled", "disable request successful"];
 pub(super) const CLEARED: &str = "rules cleared";
 /// What pfctl prints, with a zero exit, for an anchor that does not exist.
 pub(super) const NO_ANCHOR: &str = "pfctl: DIOCGETRULES: Invalid argument";
+/// What macOS 15 pfctl prints on its diagnostic stream for every `-f` load,
+/// anchors included, before the ALTQ notice and a blank line.
+const LOAD_NOTICE: [&str; 3] = [
+    "pfctl: Use of -f option, could result in flushing of rules",
+    "present in the main ruleset added by the system at startup.",
+    "See /etc/pf.conf for further details.",
+];
 
 /// Why the packet filter does not hold. Each one closes the gate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,6 +271,29 @@ pub(super) fn quiet(what: &str, run: &Run, allowed: &[&str]) -> Result<(), Filte
     }
     match notices(run).find(|line| !allowed.contains(line)) {
         Some(line) => Err(unrecognised(what, line)),
+        None => Ok(()),
+    }
+}
+
+/// `pfctl -a <anchor> -f -`: the load succeeded. The diagnostic stream may
+/// hold the ALTQ notice and, whole and in order, the `-f` notice macOS 15
+/// prints for every load; nothing else, and nothing on standard output.
+pub(super) fn parse_load(run: &Run) -> Result<(), FilterRefusal> {
+    if !run.success {
+        return Err(failed("-f", run));
+    }
+    let notices: Vec<&str> = notices(run).collect();
+    if !(notices.is_empty() || notices == LOAD_NOTICE) {
+        // Name the first line that departs from the notice.
+        let line = notices
+            .iter()
+            .enumerate()
+            .find(|(index, line)| LOAD_NOTICE.get(*index) != Some(*line))
+            .map_or(notices[0], |(_, line)| *line);
+        return Err(unrecognised("-f", line));
+    }
+    match run.stdout.lines().find(|line| !line.is_empty()) {
+        Some(line) => Err(unrecognised("-f", line)),
         None => Ok(()),
     }
 }
@@ -597,7 +627,7 @@ impl PacketFilter {
             })
         } else {
             self.run(&["-a", anchor, "-f", "-"], Some(&text(&state.pass)))
-                .and_then(|run| quiet("-f", &run, &[]))
+                .and_then(|run| parse_load(&run))
         };
         // After a failure the anchor may still hold utun passes: keep
         // treating it so, so the watcher withdraws again.
@@ -765,18 +795,25 @@ pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// pfctl output as the parser expects it. Captured on the hosted
-    /// `core / macOS mesh wire` runner (macOS 15.8.2, build 24H232) from its
-    /// `PFCTL_RECORD` lines: `ALTQ`, `INFO_DISABLED`, `MAIN`, `SIBLINGS`
-    /// and `ANCHOR_ABSENT`. Not yet captured, because the first
-    /// hosted run stopped before them: `ENABLE` is the shape published macOS
-    /// tools record, and `INFO_ENABLED` is `INFO_DISABLED` with the status
-    /// line pfctl prints for a running pf. The fixtures' survey prints and
-    /// parses each of them on every hosted run.
+    /// pfctl output captured on the hosted `core / macOS mesh wire` runner
+    /// (macOS 15.8.2, build 24H232) from its `PFCTL_RECORD` lines, over two
+    /// runs. Every constant here is a capture; the fixtures' survey prints
+    /// and parses each shape again on every hosted run.
     pub(in crate::macos) mod recorded {
         pub const ALTQ: &str = "No ALTQ support in kernel\nALTQ related functions disabled\n";
-        pub const ENABLE: &str = "No ALTQ support in kernel\nALTQ related functions disabled\npf enabled\nToken : 14957632257996401531\n";
-        pub const INFO_ENABLED: &str = "Status: Enabled for 0 days 00:00:12           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                              24            2.0/s\n  inserts                                0            0.0/s\n  removals                               0            0.0/s\nCounters\n  match                                 24            2.0/s\n  bad-offset                             0            0.0/s\n  fragment                               0            0.0/s\n  short                                  0            0.0/s\n  normalize                              0            0.0/s\n  memory                                 0            0.0/s\n  bad-timestamp                          0            0.0/s\n  congestion                             0            0.0/s\n  ip-option                              0            0.0/s\n  proto-cksum                            0            0.0/s\n  state-mismatch                         0            0.0/s\n  state-insert                           0            0.0/s\n  state-limit                            0            0.0/s\n  src-limit                              0            0.0/s\n  synproxy                               0            0.0/s\n  dummynet                               0            0.0/s\n  invalid-port                           0            0.0/s\n";
+        pub const ENABLE: &str = "No ALTQ support in kernel\nALTQ related functions disabled\npf enabled\nToken : 17095634679207649166\n";
+        /// `pfctl -X <token>` releasing the last reference.
+        pub const RELEASE: &str =
+            "No ALTQ support in kernel\nALTQ related functions disabled\npf disabled\n";
+        /// `pfctl -a <anchor> -f -`: the diagnostic stream of every load.
+        pub const LOAD: &str = "pfctl: Use of -f option, could result in flushing of rules\npresent in the main ruleset added by the system at startup.\nSee /etc/pf.conf for further details.\n\nNo ALTQ support in kernel\nALTQ related functions disabled\n";
+        /// The block anchor read back after loading IPv4 and IPv6 prefixes.
+        pub const BLOCK_READ_BACK: &str = "block drop quick inet from any to 198.18.221.0/24\nblock drop quick inet from 198.18.221.0/24 to any\nblock drop quick inet6 from any to fd42:7a3e:221::/64\nblock drop quick inet6 from fd42:7a3e:221::/64 to any\n";
+        /// A pass anchor's lo0 rules read back, IPv4 and IPv6.
+        pub const PASS_READ_BACK: &str = "pass quick on lo0 inet from any to 198.18.221.9 no state\npass quick on lo0 inet from 198.18.221.9 to any no state\npass quick on lo0 inet6 from any to fd42:7a3e:221::9 no state\npass quick on lo0 inet6 from fd42:7a3e:221::9 to any no state\n";
+        pub const INFO_ENABLED: &str = "Status: Enabled for 0 days 00:00:00           Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                               0               \n  inserts                                0               \n  removals                               0               \nCounters\n  match                                  0               \n  bad-offset                             0               \n  fragment                               0               \n  short                                  0               \n  normalize                              0               \n  memory                                 0               \n  bad-timestamp                          0               \n  congestion                             0               \n  ip-option                              0               \n  proto-cksum                            0               \n  state-mismatch                         0               \n  state-insert                           0               \n  state-limit                            0               \n  src-limit                              0               \n  synproxy                               0               \n  dummynet                               0               \n  invalid-port                           0               \n";
+        /// `pfctl -s info` after the last reference was released.
+        pub const INFO_RELEASED: &str = "Status: Disabled for 0 days 00:00:00          Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                               0               \n  inserts                                0               \n  removals                               0               \nCounters\n  match                                  0               \n  bad-offset                             0               \n  fragment                               0               \n  short                                  0               \n  normalize                              0               \n  memory                                 0               \n  bad-timestamp                          0               \n  congestion                             0               \n  ip-option                              0               \n  proto-cksum                            0               \n  state-mismatch                         0               \n  state-insert                           0               \n  state-limit                            0               \n  src-limit                              0               \n  synproxy                               0               \n  dummynet                               0               \n  invalid-port                           0               \n";
         pub const INFO_DISABLED: &str = "Status: Disabled                              Debug: Urgent\n\nState Table                          Total             Rate\n  current entries                        0               \n  searches                               0            0.0/s\n  inserts                                0            0.0/s\n  removals                               0            0.0/s\nCounters\n  match                                  0            0.0/s\n  bad-offset                             0            0.0/s\n  fragment                               0            0.0/s\n  short                                  0            0.0/s\n  normalize                              0            0.0/s\n  memory                                 0            0.0/s\n  bad-timestamp                          0            0.0/s\n  congestion                             0            0.0/s\n  ip-option                              0            0.0/s\n  proto-cksum                            0            0.0/s\n  state-mismatch                         0            0.0/s\n  state-insert                           0            0.0/s\n  state-limit                            0            0.0/s\n  src-limit                              0            0.0/s\n  synproxy                               0            0.0/s\n  dummynet                               0            0.0/s\n  invalid-port                           0            0.0/s\n";
         /// `pfctl -a com.apple/001.canaveral -s rules` before provisioning:
         /// a zero exit, no standard output, and this diagnostic stream.
@@ -885,7 +922,11 @@ pub(super) mod tests {
                         .map(str::to_owned)
                         .collect();
                     pf.anchors.insert((*anchor).into(), rules);
-                    ok(String::new(), "")
+                    Ok(Run {
+                        success: true,
+                        stdout: String::new(),
+                        stderr: recorded::LOAD.into(),
+                    })
                 }
                 ["-a", anchor, "-F", "rules"] => {
                     pf.anchors.remove(*anchor);
@@ -979,7 +1020,7 @@ pub(super) mod tests {
     fn pfctl_output_is_parsed_strictly() {
         assert_eq!(
             parse_token(&run("", recorded::ENABLE)),
-            Ok(14957632257996401531)
+            Ok(17095634679207649166)
         );
         // The token on standard output is the same token.
         assert_eq!(parse_token(&run("Token : 5\n", recorded::ALTQ)), Ok(5));
@@ -1090,6 +1131,58 @@ pub(super) mod tests {
         assert_eq!(
             anchor_rules(&run("", recorded::ALTQ)),
             Ok(Anchor::Rules(Vec::new()))
+        );
+    }
+
+    /// The hosted captures of a load, a release and pf's rendering of the
+    /// rules parse as the adapter needs them.
+    #[test]
+    fn loads_releases_and_rule_renderings_match_the_hosted_captures() {
+        assert_eq!(parse_load(&run("", recorded::LOAD)), Ok(()));
+        assert_eq!(parse_load(&run("", recorded::ALTQ)), Ok(()));
+        let refused = |run: &Run| {
+            assert!(
+                matches!(parse_load(run), Err(FilterRefusal::Unavailable(_))),
+                "{run:?}"
+            )
+        };
+        // The notice only whole, in order, beside a successful load.
+        refused(&Run {
+            success: false,
+            ..run("", recorded::LOAD)
+        });
+        refused(&run("anything\n", recorded::LOAD));
+        refused(&run("", &format!("{}\n", LOAD_NOTICE[0])));
+        refused(&run(
+            "",
+            &format!("{}\n{}\n", LOAD_NOTICE[1], LOAD_NOTICE[0]),
+        ));
+        refused(&run(
+            "",
+            &format!("{}pfctl: Syntax error in config file\n", recorded::LOAD),
+        ));
+        refused(&run("", "pfctl: Syntax error in config file\n"));
+
+        assert_eq!(parse_release(&run("", recorded::RELEASE)), Ok(()));
+        assert_eq!(
+            parse_enabled(&run(recorded::INFO_RELEASED, recorded::ALTQ)),
+            Ok(false)
+        );
+
+        // pf renders the rules exactly as the adapter writes them.
+        let prefixes = [prefix(), prefix6()];
+        assert_eq!(
+            anchor_rules(&run(recorded::BLOCK_READ_BACK, recorded::ALTQ)),
+            Ok(Anchor::Rules(block_rules(&prefixes)))
+        );
+        let local: BTreeSet<IpAddr> = [
+            IpAddr::from([198, 18, 221, 9]),
+            "fd42:7a3e:221::9".parse().unwrap(),
+        ]
+        .into();
+        assert_eq!(
+            anchor_rules(&run(recorded::PASS_READ_BACK, recorded::ALTQ)),
+            Ok(Anchor::Rules(pass_rules(&prefixes, &local, None)))
         );
     }
 

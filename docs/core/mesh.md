@@ -491,7 +491,14 @@ exact shape, for the one anchor asked for, reads as absent; any other
 diagnostic line is still unrecognised. Absence is accepted only where nothing
 is expected: the pass anchor before anything is loaded or after it is
 flushed. A block anchor that is absent or empty is `NotProvisioned`, and a
-pass anchor that is absent while rules are loaded is `PassDrift`.
+pass anchor that is absent while rules are loaded is `PassDrift`. Every `-f` load prints a
+fixed three-line notice about flushing main-ruleset rules; a load is accepted
+with that notice only whole and in order beside a zero exit. Read-back compares
+text with what was loaded, which pf renders unchanged (pinned by hosted
+captures for IPv4 and IPv6). pfctl's default optimizer drops a rule that is a
+subset of an earlier `quick` rule; none of the adapter's rules is, since each
+names its own interface and direction, and any rewrite would fail the
+comparison and close the gate.
 
 **Enable references.** `pfctl -E` returns a token that keeps pf enabled until
 it is released. XNU drops no token when a process exits, and `pfctl -d`

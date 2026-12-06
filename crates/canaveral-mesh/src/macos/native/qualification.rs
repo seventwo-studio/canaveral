@@ -579,13 +579,12 @@ fn survey() {
     survey.note("-s info while enabled", enabled == Ok(true), &enabled);
 
     let block = block_rules(&prefixes);
-    let passes = filter::pass_rules(&prefixes, &local, Some("lo0"));
+    // A utun name distinct from lo0: on lo0 the utun-form rules would be
+    // subsets of the lo0 rules, and pfctl's default optimizer drops them.
+    let passes = filter::pass_rules(&prefixes, &local, Some("utun99"));
     for (anchor, rules) in [(BLOCK_ANCHOR, &block), (pass.as_str(), &passes)] {
-        let loaded = filter::quiet(
-            "-f",
-            &pfctl(&["-a", anchor, "-f", "-"], Some(&rules_text(rules))),
-            &[],
-        );
+        let loaded =
+            filter::parse_load(&pfctl(&["-a", anchor, "-f", "-"], Some(&rules_text(rules))));
         survey.note(&format!("{anchor} -f"), loaded.is_ok(), &loaded);
         let found = filter::anchor_rules(&pfctl(&["-a", anchor, "-s", "rules"], None));
         survey.note(
@@ -688,8 +687,11 @@ impl Provisioned {
     }
 
     fn load_block(&self, rules: &[String]) {
-        let run = pfctl(&["-a", BLOCK_ANCHOR, "-f", "-"], Some(&rules_text(rules)));
-        assert!(run.success, "load the block anchor");
+        filter::parse_load(&pfctl(
+            &["-a", BLOCK_ANCHOR, "-f", "-"],
+            Some(&rules_text(rules)),
+        ))
+        .expect("load the block anchor");
     }
 
     fn reprovision(&mut self) {
