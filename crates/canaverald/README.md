@@ -148,8 +148,19 @@ file when one is pending.
 
 Linux uses `~/.config` and `~/.local/state` when the corresponding XDG
 variables are unset. When `XDG_RUNTIME_DIR` is unset, it uses `runtime` in the
-foreground state directory. The CLI always defaults to `session.json` in the
-foreground state directory. The first startup writes `operator-setup.token` in the state directory
+selected foreground state directory, including when `--state-dir` overrides
+the default. The CLI always defaults to `session.json` in the foreground
+state directory.
+
+The daemon creates the owner-only `store/` subdirectory of the state
+directory for `state.sqlite3`, its lock and its sidecars. Keep credentials,
+TLS files and runtime files outside `store/`. The installer continues to
+create the state directory and pass it as `--state-dir`. Development state
+with a flat `state.sqlite3` layout is refused. Use a new `--state-dir` for a
+fresh installation or the earlier daemon to reopen the old state. An
+`identity.json` without its matching store is a fatal startup error.
+
+The first startup writes `operator-setup.token` in the state directory
 with mode 0600 before committing the bootstrap verifier. A foreground
 daemon prints the file path on first startup. In system mode the installer
 reports that path. The file stays in persistent state across restarts and
