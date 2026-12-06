@@ -1,0 +1,15 @@
+//! Deterministic host-side self-stop for protected VMs.
+
+mod driver;
+mod record;
+mod state;
+mod timing;
+
+pub use driver::{Dispatch, DriverBinding};
+pub use record::{FileStore, Record, RecordError, Store};
+pub use state::{
+    Admission, AppliedPlacement, ClockOrigin, Command, Completion, Condition, Decision, Event,
+    Grant, Machine, Outcome, Placement, Recovery, Report, Request, Target, UnsupportedAuthority,
+    VerifiedEnvelope,
+};
+pub use timing::{Deadline, Instant, InvalidTiming, Timing, TimingLimits};

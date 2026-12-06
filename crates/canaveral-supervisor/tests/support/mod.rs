@@ -1,0 +1,286 @@
+use canaveral_supervisor::*;
+use canaveral_vm::{testing::MemoryDriver, *};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+use uuid::Uuid;
+
+pub const SECOND: u64 = 1_000_000_000;
+pub const L: u64 = SECOND / 5;
+pub const S: u64 = SECOND;
+pub const PAD: u64 = L + S;
+pub const INSTALLATION: Uuid = Uuid::from_u128(1);
+pub const TARGET: Target = Target {
+    installation: INSTALLATION,
+    host: Uuid::from_u128(2),
+    workload: Uuid::from_u128(3),
+};
+pub const PLACEMENT: Placement = Placement {
+    epoch: 2,
+    incarnation: 2,
+    generation: 2,
+};
+
+pub struct TestVm {
+    pub memory: MemoryDriver,
+    pub handle: InstanceHandle,
+    /// Helper is gone while the framework's VM service keeps running.
+    pub helper_gone: AtomicBool,
+    /// Model a main actor stuck in a driver whose timer shares the actor.
+    pub timer_blocked: AtomicBool,
+    pub observe_busy: AtomicBool,
+    pub pause_delay: AtomicU64,
+}
+
+impl TestVm {
+    pub fn new() -> Self {
+        let memory = MemoryDriver::new(INSTALLATION);
+        let spec = VmSpec {
+            architecture: Architecture::Aarch64,
+            vcpus: 1,
+            memory_mib: 128,
+            disk: BootDisk {
+                base: "unused".into(),
+                sha256: [0; 32],
+            },
+            boot: Boot::Efi,
+            network: Network::None,
+            serial_log: false,
+            agent_channel: false,
+        };
+        let handle = memory.prepare(TARGET.workload, &spec).unwrap().instance;
+        Self {
+            memory,
+            handle,
+            helper_gone: false.into(),
+            timer_blocked: false.into(),
+            observe_busy: false.into(),
+            pause_delay: 0.into(),
+        }
+    }
+
+    pub fn physical(&self) -> Observation {
+        self.memory.observe(&self.handle).unwrap()
+    }
+
+    pub fn advance(&self, ns: u64) {
+        self.memory.advance(Duration::from_nanos(ns));
+    }
+
+    pub fn now(&self) -> Instant {
+        Instant(
+            self.memory
+                .continuous_now()
+                .unwrap()
+                .elapsed()
+                .as_nanos()
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    pub fn interlock_before_wake(&self) {
+        let physical = self.physical();
+        if physical.state == VmState::Running {
+            self.memory
+                .pause(&RunRef {
+                    instance: self.handle.clone(),
+                    generation: physical.generation.unwrap(),
+                })
+                .unwrap();
+        }
+    }
+}
+
+impl Driver for TestVm {
+    fn probe(&self) -> canaveral_vm::Result<Probe> {
+        self.memory.probe()
+    }
+    fn list(&self) -> canaveral_vm::Result<Vec<Prepared>> {
+        self.memory.list()
+    }
+    fn prepare(&self, id: Uuid, spec: &VmSpec) -> canaveral_vm::Result<Prepared> {
+        self.memory.prepare(id, spec)
+    }
+    fn start(&self, instance: &InstanceHandle) -> canaveral_vm::Result<RunRef> {
+        self.memory.start(instance)
+    }
+    fn start_paused(&self, instance: &InstanceHandle) -> canaveral_vm::Result<RunRef> {
+        self.memory.start_paused(instance)
+    }
+    fn continuous_now(&self) -> canaveral_vm::Result<ContinuousInstant> {
+        self.memory.continuous_now()
+    }
+    fn arm_deadline(
+        &self,
+        run: &RunRef,
+        due: ContinuousInstant,
+        epoch: u64,
+    ) -> canaveral_vm::Result<()> {
+        // Model worst-case watchdog completion, separately from supervisor
+        // checks. The stalled timer fault delays it outside the test horizon.
+        let delay = if self.timer_blocked.load(Relaxed) {
+            1000 * SECOND
+        } else {
+            PAD
+        };
+        self.memory.arm_deadline(
+            run,
+            due.checked_add(Duration::from_nanos(delay)).unwrap(),
+            epoch,
+        )
+    }
+    fn pause(&self, run: &RunRef) -> canaveral_vm::Result<()> {
+        self.advance(self.pause_delay.swap(0, Relaxed));
+        self.memory.pause(run)
+    }
+    fn resume(&self, run: &RunRef) -> canaveral_vm::Result<()> {
+        self.memory.resume(run)
+    }
+    fn force_stop(&self, run: &RunRef) -> canaveral_vm::Result<StopOutcome> {
+        if self.helper_gone.load(Relaxed) {
+            return Ok(StopOutcome::ExitedUnverified);
+        }
+        self.memory.force_stop(run)
+    }
+    fn observe(&self, instance: &InstanceHandle) -> canaveral_vm::Result<Observation> {
+        if self.observe_busy.swap(false, Relaxed) {
+            return Err(DriverError::OutcomeUnknown(
+                ErrorCode::InstanceLockUnavailable,
+            ));
+        }
+        let observation = self.memory.observe(instance)?;
+        if self.helper_gone.load(Relaxed) {
+            return Ok(Observation::new(
+                VmState::ExitedUnverified,
+                observation.generation,
+            ));
+        }
+        Ok(observation)
+    }
+    fn acknowledge_exit(&self, run: &RunRef) -> canaveral_vm::Result<()> {
+        self.memory.acknowledge_exit(run)
+    }
+    fn destroy(&self, instance: &InstanceHandle) -> canaveral_vm::Result<()> {
+        self.memory.destroy(instance)
+    }
+    fn stop_bound(&self) -> Duration {
+        Duration::from_nanos(S)
+    }
+}
+
+#[derive(Default)]
+pub struct MemoryStore {
+    pub record: Option<Record>,
+    pub crash_on_request: Option<Request>,
+    pub fail: bool,
+}
+
+impl Store for MemoryStore {
+    fn save(&mut self, record: &Record) -> std::result::Result<(), RecordError> {
+        if self.fail {
+            return Err(RecordError::Malformed);
+        }
+        self.record = Some(*record);
+        assert_ne!(
+            self.crash_on_request,
+            Some(record.request),
+            "power cut after store commit"
+        );
+        Ok(())
+    }
+}
+
+pub fn limits() -> TimingLimits {
+    TimingLimits {
+        fast_rate_ppm: 1_000_000,
+        max_duration_ns: 20 * SECOND,
+        initiation_real_ns: L,
+        completion_host_ns: S,
+        lost_host_ns: 0,
+        timer_quantum_ns: 1,
+    }
+}
+
+pub fn origin(boot: u128, supervisor: u128) -> ClockOrigin {
+    ClockOrigin {
+        boot: Uuid::from_u128(boot),
+        supervisor: Uuid::from_u128(supervisor),
+    }
+}
+
+pub fn binding<'a>(
+    vm: &'a TestVm,
+    store: &'a mut MemoryStore,
+    clock: ClockOrigin,
+    protected: bool,
+    has_other_node: bool,
+    recovery: Recovery<'_>,
+) -> DriverBinding<'a, TestVm, MemoryStore> {
+    let machine = Machine::new(
+        TARGET,
+        clock,
+        Timing::new(limits()).unwrap(),
+        protected,
+        has_other_node,
+        vm.now(),
+        recovery,
+    );
+    DriverBinding::new(vm, store, &vm.handle, machine).unwrap()
+}
+
+pub fn envelope(
+    request: Request,
+    place: Placement,
+    ns: u64,
+    applied: u64,
+    required: u64,
+    admitted: bool,
+) -> VerifiedEnvelope {
+    VerifiedEnvelope::from_verified(
+        Grant {
+            target: TARGET,
+            placement: place,
+            request,
+            duration_ns: ns,
+        },
+        AppliedPlacement {
+            target: TARGET,
+            placement: place,
+        },
+        Admission {
+            target: TARGET,
+            placement: place,
+            admitted,
+            applied_revocation: applied,
+            required_revocation: required,
+        },
+    )
+}
+
+pub fn mint(
+    binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
+    place: Placement,
+    ns: u64,
+) -> VerifiedEnvelope {
+    envelope(binding.record_request().unwrap(), place, ns, 4, 4, true)
+}
+
+pub fn launch(
+    binding: &mut DriverBinding<'_, TestVm, MemoryStore>,
+    duration: u64,
+) -> VerifiedEnvelope {
+    assert_eq!(
+        binding.dispatch(Event::Tick).report.inventory.state,
+        VmState::Stopped
+    );
+    let grant = mint(binding, PLACEMENT, duration);
+    assert!(matches!(
+        binding.dispatch(Event::Authority(&grant)).outcome,
+        Some(Outcome::Accepted(_))
+    ));
+    assert_eq!(
+        binding.dispatch(Event::Start).report.inventory.state,
+        VmState::Running
+    );
+    grant
+}

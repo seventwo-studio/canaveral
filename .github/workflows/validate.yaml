@@ -89,8 +89,25 @@ jobs:
           cargo check -p canaveral-apple-native --target aarch64-unknown-linux-gnu --locked
       # The new core crates are checked by the foundation job on the platforms
       # that can host a node, and are not built on Windows.
-      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --locked
+      - run: cargo clippy --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-supervisor --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude canaveral-domain --exclude canaveral-store --exclude canaverald --exclude canaveral-supervisor --locked
+  host-supervisor:
+    name: Host supervisor (${{ matrix.os }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cargo fmt -p canaveral-supervisor --check
+      - run: cargo clippy -p canaveral-supervisor --all-targets --locked -- -D warnings
+      - run: cargo test -p canaveral-supervisor --locked
   foundation:
     name: Foundation (${{ matrix.os }})
     permissions:
@@ -402,7 +419,7 @@ jobs:
           done
   ci-required:
     if: ${{ always() }}
-    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","foundation","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
+    needs: ["typescript-parallel-1","typescript-parallel-2","typescript-timed-1","typescript-timed-2","rust","foundation","host-supervisor","validate","dashboard","container-images","native-compile","workflow-lint","runner-conformance","model-conformance","apple-satellite-conformance","remote-tls-acceptance","browser-vm-image"]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
