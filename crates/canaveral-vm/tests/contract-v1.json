@@ -95,6 +95,7 @@
     "deadline_or_launch_generation_expired",
     "deadline_required",
     "deadline_unsupported",
+    "protected_helper_protocol_unsupported",
     "exit_not_acknowledgeable",
     "hypervisor_did_not_change_state",
     "instance_already_running",

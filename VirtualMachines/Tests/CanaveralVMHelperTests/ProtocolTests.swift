@@ -1,5 +1,5 @@
 @testable import CanaveralVMHelper
-import CanaveralVMHelperCore
+@testable import CanaveralVMHelperCore
 import Darwin
 import Foundation
 import XCTest
@@ -63,7 +63,7 @@ final class ProtocolTests: XCTestCase {
         }
         let oldHello = try XCTUnwrap(fixture()["requests"])[0]
         try await check(oldHello, .hello(.init(version: 1)))
-        try await check(requests[2], .error(["Refused": "deadline_unsupported"]))
+        try await check(requests[2], .error(["Refused": "protected_helper_protocol_unsupported"]))
         try await check(requests[0], .hello(.init(version: 2)))
         var noOwner = requests[2]
         noOwner.removeValue(forKey: "owner")
@@ -194,4 +194,65 @@ final class ProtocolTests: XCTestCase {
     func pause() async throws { state = .paused }
     func resume() async throws { state = .running }
     func stop() async throws { state = .stopped }
+}
+
+extension ProtocolTests {
+    @MainActor func testRefusedProtectedAttachPreservesParentFenceAndTicket() async throws {
+        let requests = try XCTUnwrap(fixture(version: 2)["requests"])
+        let attach = try JSONDecoder().decode(Request.self, from: json(requests[1]))
+        let generation = try XCTUnwrap(attach.message.body?.run?.generation)
+        let ticket = try XCTUnwrap(attach.message.body?.ticket)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("attach.json")
+        let rendezvous = Rendezvous(generation: generation, ticket: ticket, boot: UUID(),
+                                    grace_nanos: 5_000_000_000, fifos: [])
+        let service = Service(rendezvous: rendezvous, rendezvousURL: url, now: { 100 },
+                              makeGuest: { _, _ in ProtocolGuest() })
+        _ = try await service.handle(json(requests[0]))
+        _ = try await service.handle(json(requests[2]))
+        XCTAssertNotNil(service.supervisor)
+        XCTAssertTrue(service.watchParent(getpid()))
+        await service.parentDied(getpid())
+        let grace = try XCTUnwrap(service.detachUntil)
+        let fence = try XCTUnwrap(service.fence.parentFenceDeadline)
+        let parentWatch = try XCTUnwrap(service.parentToken)
+        XCTAssertFalse(service.fence.permitsResume)
+
+        var valid = requests[1]
+        var message = try XCTUnwrap(valid["message"] as? [String: Any])
+        var body = try XCTUnwrap(message["body"] as? [String: Any])
+        body["parent_pid"] = getpid()
+        message["body"] = body
+        valid["message"] = message
+
+        let scenarios: [([String]?, String)] = [
+            (nil, "supervisor_token_required"),
+            (["00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000004"],
+             "supervisor_token_mismatch")
+        ]
+        for (owner, code) in scenarios {
+            var refused = valid
+            refused["owner"] = owner
+            let result = try await service.handle(json(refused))
+            let expected = try Reply.frame(id: attach.id, .error(["Refused": code]))
+            XCTAssertEqual(try json(JSONSerialization.jsonObject(with: result)),
+                           try json(JSONSerialization.jsonObject(with: expected)))
+            XCTAssertTrue(service.parentLost)
+            XCTAssertEqual(service.parentToken, parentWatch)
+            XCTAssertEqual(service.detachUntil, grace)
+            XCTAssertEqual(service.fence.parentFenceDeadline, fence)
+            XCTAssertFalse(service.fence.permitsResume)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+        let result = try await service.handle(json(valid))
+        XCTAssertEqual(try JSONDecoder().decode(Reply.self, from: result).message.body.kind, .ack)
+        XCTAssertFalse(service.parentLost)
+        XCTAssertNotEqual(service.parentToken, parentWatch)
+        XCTAssertNil(service.detachUntil)
+        XCTAssertNil(service.fence.parentFenceDeadline)
+        let rotated = try JSONDecoder().decode(Rendezvous.self, from: Data(contentsOf: url))
+        XCTAssertNotEqual(rotated.ticket, ticket)
+    }
 }

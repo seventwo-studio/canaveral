@@ -3,10 +3,10 @@
 use canaveral_vm::{
     apple::{AppleDriver, Backend, Channel, Recovery},
     apple_protocol::{self, Frame, Reply, Request},
-    testing::{driver_conformance, Fixture, LaunchCut, RecoveryCut, StopCut},
+    testing::{driver_conformance, verify_supervisor, Fixture, LaunchCut, RecoveryCut, StopCut},
     Architecture, Boot, BootDisk, ContinuousInstant, Driver, DriverError, ErrorCode,
-    InstanceHandle, Limits, Network, Observation, Probe, Result, RunRef, StopOutcome, VmSpec,
-    VmState,
+    InstanceHandle, Limits, Network, Observation, Probe, Result, RunRef, StopOutcome,
+    SupervisorToken, VmSpec, VmState,
 };
 use std::{
     collections::HashMap,
@@ -27,7 +27,9 @@ enum Fault {
 
 struct Guest {
     protocol_version: u16,
-    supervisor: Option<canaveral_vm::SupervisorToken>,
+    supervisor_verifier: Option<[u8; 32]>,
+    detached: bool,
+    attach_attempts: usize,
     run: RunRef,
     state: VmState,
     exited: bool,
@@ -54,96 +56,109 @@ impl Channel for FakeChannel {
         apple_protocol::write(&mut bytes, &frame)?;
         let frame = apple_protocol::read::<_, Request>(&bytes[..])?;
         let guest = &mut *self.0.lock().unwrap();
-        if matches!(
-            frame.message,
-            Request::Arm { .. }
-                | Request::Start { .. }
-                | Request::Pause { .. }
-                | Request::Resume { .. }
-                | Request::Stop { .. }
-        ) {
-            assert_eq!(frame.owner, guest.supervisor);
-        }
-        let reply = match frame.message {
-            Request::Hello { versions } if versions.contains(&guest.protocol_version) => {
-                Reply::Hello {
-                    version: guest.protocol_version,
-                }
-            }
+        let auth = match &frame.message {
             Request::Configure {
-                run,
-                supervised,
                 supervisor_verifier,
                 ..
-            } if run == guest.run => {
-                assert_eq!(supervisor_verifier.is_some(), frame.owner.is_some());
-                guest.supervisor = frame.owner;
-                if let Some(gate) = guest.configure_gate.take() {
-                    gate.entered.send(()).unwrap();
-                    gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                guest.supervised = supervised;
-                guest.state = VmState::Paused;
-                Reply::Ack
+            } => verify_supervisor(*supervisor_verifier, frame.owner),
+            Request::Attach { .. } => {
+                guest.attach_attempts += 1;
+                verify_supervisor(guest.supervisor_verifier, frame.owner)
             }
-            Request::Start { run } if run == guest.run && guest.started => Reply::Ack,
-            Request::Start { run } | Request::Resume { run } if run == guest.run => {
-                if guest.supervised && guest.epoch.is_none() {
-                    Reply::Error(DriverError::Refused(ErrorCode::DeadlineRequired))
-                } else {
-                    guest.state = VmState::Running;
-                    guest.started = true;
-                    if guest.launch_cut.take() == Some(LaunchCut::AfterExecutionBeforeAck) {
+            Request::Arm { .. }
+            | Request::Start { .. }
+            | Request::Pause { .. }
+            | Request::Resume { .. }
+            | Request::Stop { .. } => verify_supervisor(guest.supervisor_verifier, frame.owner),
+            _ => Ok(()),
+        };
+        let reply = if let Err(error) = auth {
+            Reply::Error(error)
+        } else {
+            match frame.message {
+                Request::Hello { versions } if versions.contains(&guest.protocol_version) => {
+                    Reply::Hello {
+                        version: guest.protocol_version,
+                    }
+                }
+                Request::Configure {
+                    run,
+                    supervised,
+                    supervisor_verifier,
+                    ..
+                } if run == guest.run => {
+                    guest.supervisor_verifier = supervisor_verifier;
+                    if let Some(gate) = guest.configure_gate.take() {
+                        gate.entered.send(()).unwrap();
+                        gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    guest.supervised = supervised;
+                    guest.state = VmState::Paused;
+                    Reply::Ack
+                }
+                Request::Attach { run, .. } if run == guest.run && guest.detached => {
+                    guest.detached = false;
+                    Reply::Ack
+                }
+                Request::Start { run } if run == guest.run && guest.started => Reply::Ack,
+                Request::Start { run } | Request::Resume { run } if run == guest.run => {
+                    if guest.supervised && guest.epoch.is_none() {
+                        Reply::Error(DriverError::Refused(ErrorCode::DeadlineRequired))
+                    } else {
+                        guest.state = VmState::Running;
+                        guest.started = true;
+                        if guest.launch_cut.take() == Some(LaunchCut::AfterExecutionBeforeAck) {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                        Reply::Ack
+                    }
+                }
+                Request::Pause { run } if run == guest.run => {
+                    guest.state = VmState::Paused;
+                    Reply::Ack
+                }
+                Request::Arm { run, epoch, .. } if run == guest.run => {
+                    if guest.epoch.is_some_and(|highest| epoch < highest) {
+                        Reply::Error(DriverError::Refused(ErrorCode::DeadlineEpochStale))
+                    } else {
+                        guest.epoch = Some(epoch);
+                        Reply::Ack
+                    }
+                }
+                Request::Stop { run } if run == guest.run => {
+                    if guest.fault == Some(Fault::IgnoreStop) {
                         return Err(io::ErrorKind::TimedOut.into());
                     }
-                    Reply::Ack
+                    guest.exited = true;
+                    guest.state = VmState::Stopped;
+                    let outcome = match guest.stop_cut {
+                        None => StopOutcome::Stopped,
+                        Some(StopCut::LoseHaltProof) => StopOutcome::ExitedUnverified,
+                        Some(StopCut::ObscureExit) => StopOutcome::Unknown,
+                    };
+                    Reply::Stopped {
+                        generation: run.generation,
+                        outcome,
+                    }
                 }
+                Request::Observe { run } if run == guest.run => {
+                    if matches!(guest.fault, Some(Fault::Hang))
+                        || guest.stop_cut == Some(StopCut::ObscureExit)
+                    {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    if guest.fault == Some(Fault::Garble) {
+                        return apple_protocol::read(&b"bad!"[..]);
+                    }
+                    let generation = if guest.fault == Some(Fault::StaleGeneration) {
+                        Uuid::nil()
+                    } else {
+                        run.generation
+                    };
+                    Reply::Observed(Observation::new(guest.state, Some(generation)))
+                }
+                _ => Reply::Error(DriverError::Refused(ErrorCode::StaleRun)),
             }
-            Request::Pause { run } if run == guest.run => {
-                guest.state = VmState::Paused;
-                Reply::Ack
-            }
-            Request::Arm { run, epoch, .. } if run == guest.run => {
-                if guest.epoch.is_some_and(|highest| epoch < highest) {
-                    Reply::Error(DriverError::Refused(ErrorCode::DeadlineEpochStale))
-                } else {
-                    guest.epoch = Some(epoch);
-                    Reply::Ack
-                }
-            }
-            Request::Stop { run } if run == guest.run => {
-                if guest.fault == Some(Fault::IgnoreStop) {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                guest.exited = true;
-                guest.state = VmState::Stopped;
-                let outcome = match guest.stop_cut {
-                    None => StopOutcome::Stopped,
-                    Some(StopCut::LoseHaltProof) => StopOutcome::ExitedUnverified,
-                    Some(StopCut::ObscureExit) => StopOutcome::Unknown,
-                };
-                Reply::Stopped {
-                    generation: run.generation,
-                    outcome,
-                }
-            }
-            Request::Observe { run } if run == guest.run => {
-                if matches!(guest.fault, Some(Fault::Hang))
-                    || guest.stop_cut == Some(StopCut::ObscureExit)
-                {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                if guest.fault == Some(Fault::Garble) {
-                    return apple_protocol::read(&b"bad!"[..]);
-                }
-                let generation = if guest.fault == Some(Fault::StaleGeneration) {
-                    Uuid::nil()
-                } else {
-                    run.generation
-                };
-                Reply::Observed(Observation::new(guest.state, Some(generation)))
-            }
-            _ => Reply::Error(DriverError::Refused(ErrorCode::StaleRun)),
         };
         let mut bytes = Vec::new();
         apple_protocol::write(
@@ -206,7 +221,9 @@ impl Backend for FakeBackend {
         let cut = self.cut.lock().unwrap().take();
         let guest = Guest {
             protocol_version: if self.legacy_protocol { 1 } else { 2 },
-            supervisor: None,
+            supervisor_verifier: None,
+            detached: false,
+            attach_attempts: 0,
             run: run.clone(),
             state: VmState::LaunchUnknown,
             exited: cut == Some(LaunchCut::AfterIdentityBeforeExec),
@@ -233,12 +250,32 @@ impl Backend for FakeBackend {
         }
     }
 
-    fn recover(&self, run: &RunRef, _: &Path) -> Result<Recovery> {
-        let live = self.live.lock().unwrap();
-        Ok(match live.get(&run.generation).cloned() {
-            Some(channel) => Recovery::Connected(Box::new(channel)),
-            None => Recovery::Unknown,
-        })
+    fn recover(&self, run: &RunRef, _: &Path, owner: Option<SupervisorToken>) -> Result<Recovery> {
+        let Some(mut channel) = self.live.lock().unwrap().get(&run.generation).cloned() else {
+            return Ok(Recovery::Unknown);
+        };
+        let detached = channel.0.lock().unwrap().detached;
+        if detached {
+            let frame = Frame {
+                id: 1,
+                owner,
+                message: Request::Attach {
+                    run: run.clone(),
+                    ticket: Uuid::nil(),
+                    parent_pid: std::process::id(),
+                },
+            };
+            match channel
+                .exchange(frame, Duration::from_secs(2))
+                .unwrap()
+                .message
+            {
+                Reply::Ack => {}
+                Reply::Error(error) => return Err(error),
+                _ => return Ok(Recovery::Unknown),
+            }
+        }
+        Ok(Recovery::Connected(Box::new(channel)))
     }
 }
 
@@ -554,10 +591,53 @@ fn protected_start_never_configures_a_legacy_helper() {
     let instance = scoped.prepare(id, &fixture.spec(id)).unwrap().instance;
     assert_eq!(
         scoped.start_paused(&instance),
-        Err(DriverError::Refused(ErrorCode::DeadlineUnsupported))
+        Err(DriverError::Refused(
+            ErrorCode::ProtectedHelperProtocolUnsupported
+        ))
     );
     let live = fixture.backend.live.lock().unwrap();
     let guest = live.values().next().unwrap().0.lock().unwrap();
     assert_eq!(guest.state, VmState::LaunchUnknown);
-    assert!(guest.supervisor.is_none());
+    assert!(guest.supervisor_verifier.is_none());
+}
+
+#[test]
+fn observing_a_detached_protected_helper_does_not_claim_it() {
+    let fixture = TestFixture::new();
+    let driver = fixture.reopen();
+    let owner = SupervisorToken::issue();
+    let unrelated = SupervisorToken::issue();
+    let scoped = driver.for_supervisor(&owner);
+    let id = Uuid::new_v4();
+    let instance = scoped.prepare(id, &fixture.spec(id)).unwrap().instance;
+    let run = scoped.start_paused(&instance).unwrap();
+    let channel = fixture.channel(&run);
+    channel.0.lock().unwrap().detached = true;
+
+    let restarted = fixture.reopen();
+    let unknown = Observation::new(VmState::Unknown, Some(run.generation));
+    assert_eq!(restarted.observe(&instance).unwrap(), unknown);
+    assert_eq!(
+        restarted
+            .for_supervisor(&unrelated)
+            .observe(&instance)
+            .unwrap(),
+        unknown
+    );
+    assert_eq!(channel.0.lock().unwrap().attach_attempts, 0);
+    for (token, code) in [
+        (None, ErrorCode::SupervisorTokenRequired),
+        (Some(unrelated), ErrorCode::SupervisorTokenMismatch),
+    ] {
+        assert!(matches!(
+            fixture.backend.recover(&run, fixture.root.path(), token),
+            Err(DriverError::Refused(actual)) if actual == code
+        ));
+        assert!(channel.0.lock().unwrap().detached);
+    }
+
+    let recovered = restarted.for_supervisor(&owner);
+    assert_eq!(recovered.observe(&instance).unwrap().state, VmState::Paused);
+    assert_eq!(channel.0.lock().unwrap().attach_attempts, 3);
+    assert_eq!(recovered.force_stop(&run).unwrap(), StopOutcome::Stopped);
 }

@@ -52,7 +52,12 @@ pub trait Backend: Send + Sync + 'static {
     fn probe(&self) -> Result<Probe>;
     fn now(&self) -> Result<ContinuousInstant>;
     fn launch(&self, run: &RunRef, directory: &Path) -> Result<Box<dyn Channel>>;
-    fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery>;
+    fn recover(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Recovery>;
     fn stopped_proof(&self, _run: &RunRef, _directory: &Path) -> Result<bool> {
         Ok(false)
     }
@@ -125,7 +130,9 @@ impl Session {
         owner: Option<SupervisorToken>,
     ) -> Result<Reply> {
         if owner.is_some() && self.version != VERSION {
-            return Err(DriverError::Refused(ErrorCode::DeadlineUnsupported));
+            return Err(DriverError::Refused(
+                ErrorCode::ProtectedHelperProtocolUnsupported,
+            ));
         }
         self.sequence = self.sequence.checked_add(1).ok_or_else(unknown)?;
         let frame = self
@@ -362,7 +369,10 @@ impl<B: Backend> AppleDriver<B> {
             Entry::Occupied(entry) => return Ok(Some(entry.into_mut())),
             Entry::Vacant(entry) => entry,
         };
-        match self.backend.recover(&run.reference, directory)? {
+        match self
+            .backend
+            .recover(&run.reference, directory, self.supervisor)?
+        {
             Recovery::Connected(channel) => Ok(Some(entry.insert(Session::open(channel)?))),
             Recovery::Reaped => Ok(None),
             Recovery::Unknown => Err(unknown()),
@@ -469,7 +479,7 @@ impl<B: Backend> AppleDriver<B> {
         let configured = session.call_with_bound(
             Request::Configure {
                 run: reference.clone(),
-                spec: owner.spec,
+                spec: Box::new(owner.spec),
                 supervised,
                 supervisor_verifier: owner.supervisor_verifier,
             },
@@ -700,20 +710,30 @@ impl<B: Backend> Driver for AppleDriver<B> {
     }
 
     fn observe(&self, instance: &InstanceHandle) -> Result<Observation> {
-        let (_lock, directory, _) = match self.lock_owned(instance) {
+        let (_lock, directory, owner) = match self.lock_owned(instance) {
             Ok(owned) => owned,
             Err(DriverError::Refused(ErrorCode::InstanceNotOwned)) => {
                 return Ok(Observation::new(VmState::NotOwned, None))
             }
             Err(error) => return Err(error),
         };
-        let cache = self.instance_sessions(instance.id)?;
-        let mut sessions = cache.lock().map_err(|_| unknown())?;
         match load::<Run>(&directory.join("run.json"))? {
-            Some(run) => Ok(Observation::new(
-                self.observe_run(&mut sessions, &directory, &run)?,
-                Some(run.reference.generation),
-            )),
+            Some(run) => {
+                let state = if owner.supervisor_verifier.is_some()
+                    && authorize_supervisor(owner.supervisor_verifier, self.supervisor).is_err()
+                {
+                    if self.has_stop_proof(&directory, &run)? {
+                        VmState::Stopped
+                    } else {
+                        VmState::Unknown
+                    }
+                } else {
+                    let cache = self.instance_sessions(instance.id)?;
+                    let mut sessions = cache.lock().map_err(|_| unknown())?;
+                    self.observe_run(&mut sessions, &directory, &run)?
+                };
+                Ok(Observation::new(state, Some(run.reference.generation)))
+            }
             None => Ok(Observation::new(VmState::Stopped, None)),
         }
     }
@@ -796,7 +816,7 @@ mod tests {
         fn launch(&self, _: &RunRef, _: &Path) -> Result<Box<dyn Channel>> {
             unreachable!()
         }
-        fn recover(&self, _: &RunRef, _: &Path) -> Result<Recovery> {
+        fn recover(&self, _: &RunRef, _: &Path, _: Option<SupervisorToken>) -> Result<Recovery> {
             unreachable!()
         }
     }

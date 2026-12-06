@@ -255,7 +255,12 @@ impl Backend for NativeBackend {
         Ok(Box::new(channel))
     }
 
-    fn recover(&self, run: &RunRef, directory: &Path) -> Result<Recovery> {
+    fn recover(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Recovery> {
         {
             let mut attached = self.attached.lock().map_err(|_| unknown())?;
             if let Some(channel) = attached.get(&run.generation) {
@@ -279,7 +284,7 @@ impl Backend for NativeBackend {
                     Recovery::Connected(Box::new(channel))
                 }
             }
-            None => return self.attach(run, directory),
+            None => return self.attach(run, directory, owner),
         })
     }
     fn release(&self, run: &RunRef) {
@@ -589,7 +594,12 @@ impl NativeBackend {
         Ok(self)
     }
 
-    fn attach(&self, run: &RunRef, directory: &Path) -> Result<Recovery> {
+    fn attach(
+        &self,
+        run: &RunRef,
+        directory: &Path,
+        owner: Option<SupervisorToken>,
+    ) -> Result<Recovery> {
         let Some(record) = load::<Rendezvous>(&directory.join("attach.json"))? else {
             return Ok(Recovery::Unknown);
         };
@@ -630,7 +640,7 @@ impl NativeBackend {
             Frame {
                 id,
                 message: request,
-                owner: None,
+                owner,
             },
             RPC_BOUND,
         ) {

@@ -37,7 +37,7 @@ pub enum Request {
     },
     Configure {
         run: RunRef,
-        spec: VmSpec,
+        spec: Box<VmSpec>,
         supervised: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supervisor_verifier: Option<[u8; 32]>,

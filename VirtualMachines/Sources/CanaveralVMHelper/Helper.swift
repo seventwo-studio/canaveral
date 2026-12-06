@@ -50,22 +50,27 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     private var supervisorVerifier: [UInt8]?
     private var reference: Reference?
     var supervisor: Supervisor?
-    private var parentLost = false
+    private(set) var parentLost = false
     private var watchedPID: Int32?
-    private var parentToken: UUID?
+    private(set) var parentToken: UUID?
     private var watch: DispatchSourceProcess?
     private var rendezvous: Rendezvous
-    lazy var fence = FenceWatch(notice: { [weak self] in
+    private let rendezvousURL: URL
+    lazy var fence = FenceWatch(now: now, notice: { [weak self] in
         Task { @MainActor in await self?.tick() }
     })
-    private var detachUntil: UInt64?
+    private(set) var detachUntil: UInt64?
     private var fifoStarted = false
     private(set) var terminal = false
     private let makeGuest: @MainActor (Spec, URL) async throws -> any Guest
+    private let now: @Sendable () -> UInt64
 
-    init(rendezvous: Rendezvous,
+    init(rendezvous: Rendezvous, rendezvousURL: URL = URL(fileURLWithPath: "attach.json"),
+         now: @escaping @Sendable () -> UInt64 = continuousNanoseconds,
          makeGuest: @escaping @MainActor (Spec, URL) async throws -> any Guest = Service.virtualGuest) {
         self.rendezvous = rendezvous
+        self.rendezvousURL = rendezvousURL
+        self.now = now
         self.makeGuest = makeGuest
     }
 
@@ -96,14 +101,17 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             try Reply.frame(id: request.id, .error([kind: code]))
         }
         if request.message.kind == .attach {
-            guard parentLost, let end = detachUntil, continuousNanoseconds() < end,
+            if let error = ownerRefusal(supervisorVerifier, token: request.owner) {
+                return try failureReply(error)
+            }
+            guard parentLost, let end = detachUntil, now() < end,
                   let run = body?.run, run == reference, run.generation == rendezvous.generation,
                   body?.ticket == rendezvous.ticket, let pid = body?.parent_pid, watchParent(pid),
                   rendezvous.rotateTicket(body?.ticket)
             else { return try failureReply("instance_not_owned") }
             // Publish the next ticket before acknowledging this attachment.
             do {
-                try JSONEncoder().encode(rendezvous).write(to: URL(fileURLWithPath: "attach.json"), options: .atomic)
+                try JSONEncoder().encode(rendezvous).write(to: rendezvousURL, options: .atomic)
             } catch {
                 await terminate()
                 throw error
@@ -133,7 +141,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             }
             let verifier = body?.supervisor_verifier
             if verifier != nil && (negotiated != 2 || !supervised) {
-                return try failureReply("deadline_unsupported")
+                return try failureReply("protected_helper_protocol_unsupported")
             }
             if let error = ownerRefusal(verifier, token: request.owner) {
                 return try failureReply(error)
@@ -245,7 +253,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
             return
         }
         guard await supervisor.detach() else { await terminate(); return }
-        let until = continuousNanoseconds() + rendezvous.grace_nanos
+        let until = now() + rendezvous.grace_nanos
         detachUntil = until
         fence.parentPaused(until: until)
         if !fifoStarted {
@@ -271,7 +279,7 @@ func ownerRefusal(_ verifier: [UInt8]?, token: [UUID]?) -> String? {
     }
 
     func tick() async {
-        let now = continuousNanoseconds()
+        let now = self.now()
         if let end = detachUntil, now >= end { await terminate() }
         guard let supervisor, supervisor.needsFence, !terminal else { return }
         fence.stopPending()

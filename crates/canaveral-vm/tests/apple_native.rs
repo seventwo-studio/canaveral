@@ -15,7 +15,9 @@ mod native {
     use canaveral_vm::{
         apple::{AppleDriver, Backend, Channel, NativeBackend, Recovery},
         apple_protocol::{self, Frame, Reply, Request},
-        Driver, DriverError, InstanceHandle, RunRef, StopOutcome, VmState,
+        testing::verify_supervisor,
+        Driver, DriverError, InstanceHandle, Observation, RunRef, StopOutcome, SupervisorToken,
+        VmState,
     };
     use serde_json::{json, Value};
     use std::{
@@ -96,6 +98,11 @@ mod native {
         .unwrap();
         let golden: Value = serde_json::from_str(include_str!("apple-protocol-v1.json")).unwrap();
         let spec = &golden["requests"][2]["message"]["body"]["spec"];
+        let protected_golden: Value =
+            serde_json::from_str(include_str!("apple-protocol-v2.json")).unwrap();
+        let configure = &protected_golden["requests"][2];
+        let token: SupervisorToken = serde_json::from_value(configure["owner"].clone()).unwrap();
+        let verifier = &configure["message"]["body"]["supervisor_verifier"];
 
         // Hold one intentionally inheritable FD. The helper must never see it.
         let guard = File::create(root.path().join("host-only")).unwrap();
@@ -107,7 +114,13 @@ mod native {
         let _owned = unsafe { File::from_raw_fd(inherited) };
         let baseline = fd_count();
 
-        for hang in [false, false, false, false, true] {
+        for (hang, protected) in [
+            (false, false),
+            (false, true),
+            (false, false),
+            (false, false),
+            (true, false),
+        ] {
             let run = RunRef {
                 instance: InstanceHandle::issue(instance.installation, Uuid::new_v4()),
                 generation: Uuid::new_v4(),
@@ -117,11 +130,13 @@ mod native {
             let path = directory.as_path();
             // Seed daemon records from before the restart. A real prepare would
             // probe hypervisor support, which this child-process test doesn't use.
-            fs::write(
-                path.join("owner.json"),
-                json!({"instance": run.instance, "spec": spec}).to_string(),
-            )
-            .unwrap();
+            let mut ownership = json!({"instance": run.instance, "spec": spec});
+            if protected {
+                ownership["supervisor_verifier"] = verifier.clone();
+                ownership = json!({"protected_owner_v1": ownership});
+                fs::write(path.join("fixture-verifier"), verifier.to_string()).unwrap();
+            }
+            fs::write(path.join("owner.json"), ownership.to_string()).unwrap();
             fs::write(
                 path.join("run.json"),
                 json!({"reference": run, "supervised": true, "state": VmState::Paused}).to_string(),
@@ -142,22 +157,32 @@ mod native {
                 call(&mut *original, Request::Pause { run: run.clone() }),
                 Reply::Ack
             );
+            let scoped = recovered.for_supervisor(&token);
+            let controller: &dyn Driver = if protected {
+                assert_eq!(
+                    recovered.observe(&run.instance).unwrap(),
+                    Observation::new(VmState::Unknown, Some(run.generation))
+                );
+                &*scoped
+            } else {
+                &recovered
+            };
             assert!(matches!(
-                recovered.observe(&run.instance),
+                controller.observe(&run.instance),
                 Err(DriverError::OutcomeUnknown(_))
             ));
             if hang {
                 assert_eq!(
-                    recovered.force_stop(&run),
+                    controller.force_stop(&run),
                     Err(DriverError::OutcomeUnknown(
                         canaveral_vm::ErrorCode::RunContainmentUnverified
                     ))
                 );
                 assert!(!successor.stopped_proof(&run, path).unwrap());
             } else {
-                assert_eq!(recovered.force_stop(&run).unwrap(), StopOutcome::Stopped);
+                assert_eq!(controller.force_stop(&run).unwrap(), StopOutcome::Stopped);
                 assert!(successor.stopped_proof(&run, path).unwrap());
-                recovered.destroy(&run.instance).unwrap();
+                controller.destroy(&run.instance).unwrap();
                 assert!(!path.exists());
             }
             let ceiling = Instant::now() + BOUND;
@@ -185,7 +210,7 @@ mod native {
         hello(&mut *channel);
         assert!(channel.terminate(BOUND).unwrap());
         assert!(matches!(
-            successor.recover(&run, directory.path()),
+            successor.recover(&run, directory.path(), None),
             Ok(Recovery::Reaped)
         ));
         assert!(!successor.stopped_proof(&run, directory.path()).unwrap());
@@ -233,8 +258,14 @@ mod native {
 
         let mut input = fifo("attach.in");
         let mut output = fifo("attach.out");
+        let verifier = match fs::read("fixture-verifier") {
+            Ok(bytes) => Some(serde_json::from_slice::<[u8; 32]>(&bytes).unwrap()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => panic!("read fixture verifier: {error}"),
+        };
         for garble in [true, false] {
             let attach = next(&mut input);
+            verify_supervisor(verifier, attach.owner).unwrap();
             let Request::Attach {
                 run: recovered,
                 ticket,
@@ -253,7 +284,13 @@ mod native {
             respond(&mut output, attach.id, Reply::Ack);
             let hello = next(&mut input);
             assert!(matches!(hello.message, Request::Hello { .. }));
-            respond(&mut output, hello.id, Reply::Hello { version: 1 });
+            respond(
+                &mut output,
+                hello.id,
+                Reply::Hello {
+                    version: if verifier.is_some() { 2 } else { 1 },
+                },
+            );
             if garble {
                 assert_eq!(
                     next(&mut input).message,
@@ -263,6 +300,7 @@ mod native {
             }
         }
         let stop = next(&mut input);
+        verify_supervisor(verifier, stop.owner).unwrap();
         assert_eq!(stop.message, Request::Stop { run: run.clone() });
         if Path::new("hang-stop").exists() {
             let _ = next(&mut input);

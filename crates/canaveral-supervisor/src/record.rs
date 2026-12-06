@@ -13,6 +13,8 @@ const VERSION: u8 = 3;
 const LEGACY_VERSION: u8 = 2;
 const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 8192;
+const DIGEST_SIZE: usize = 32;
+const TRANSITION_SIZE: usize = 2 * DIGEST_SIZE;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Record {
@@ -182,27 +184,33 @@ impl FileStore {
         File::open(directory)?.sync_all()?;
         Ok(())
     }
-}
 
-impl Store for FileStore {
-    fn load(&self) -> Result<Record, RecordError> {
+    fn read_committed(&self) -> Result<(Record, [u8; DIGEST_SIZE]), RecordError> {
         let mut bytes = Vec::new();
         File::open(&self.path)?
             .take((MAX_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
         let record = Record::decode(&bytes)?;
+        let digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
         let mut receipt = Vec::new();
         File::open(self.receipt())?
-            .take(33)
+            .take((TRANSITION_SIZE + 1) as u64)
             .read_to_end(&mut receipt)?;
-        if receipt != Sha256::digest(&bytes)[..] {
+        let (digests, remainder) = receipt.as_chunks::<DIGEST_SIZE>();
+        if !remainder.is_empty() || !matches!(digests.len(), 1 | 2) || !digests.contains(&digest) {
             return Err(RecordError::ReceiptMismatch);
         }
-        Ok(record)
+        Ok((record, digest))
+    }
+}
+
+impl Store for FileStore {
+    fn load(&self) -> Result<Record, RecordError> {
+        self.read_committed().map(|(record, _)| record)
     }
 
     fn save(&mut self, record: &Record) -> Result<(), RecordError> {
-        let previous = self.load()?;
+        let (previous, previous_digest) = self.read_committed()?;
         if record.target != previous.target
             || record.supervisor_token != previous.supervisor_token
             || record.placement.epoch < previous.placement.epoch
@@ -213,7 +221,16 @@ impl Store for FileStore {
             return Err(RecordError::ReceiptMismatch);
         }
         let bytes = record.encode()?;
-        self.write(&self.receipt(), &Sha256::digest(&bytes), true)?;
-        self.write(&self.path, &bytes, true)
+        let next_digest: [u8; DIGEST_SIZE] = Sha256::digest(&bytes).into();
+        let mut transition = [0; TRANSITION_SIZE];
+        transition[..DIGEST_SIZE].copy_from_slice(&previous_digest);
+        transition[DIGEST_SIZE..].copy_from_slice(&next_digest);
+        let receipt = self.receipt();
+        self.write(&receipt, &transition, true)?;
+        self.write(&self.path, &bytes, true)?;
+        // The caller can change driver state only after this durable
+        // narrowing. A completed save therefore cannot be rolled back by
+        // restoring its predecessor alone.
+        self.write(&receipt, &next_digest, true)
     }
 }

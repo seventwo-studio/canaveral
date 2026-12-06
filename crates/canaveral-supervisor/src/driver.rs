@@ -340,7 +340,10 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                 };
                 let generation = if quiesced {
                     // Even a known prior handle can refer to an older generation.
-                    match driver.observe(&instance) {
+                    match owner.map_or_else(
+                        || driver.observe(&instance),
+                        |owner| driver.for_supervisor(&owner).observe(&instance),
+                    ) {
                         Ok(obs)
                             if obs.state == VmState::Stopped
                                 && obs.generation.is_some()
@@ -491,8 +494,11 @@ impl<'a, D: Driver + 'static, S: Store> DriverBinding<'a, D, S> {
                     generation,
                 };
                 if command == Command::Observe {
-                    return driver
-                        .observe(&instance)
+                    return owner
+                        .map_or_else(
+                            || driver.observe(&instance),
+                            |owner| driver.for_supervisor(&owner).observe(&instance),
+                        )
                         .map(Completion::Observed)
                         .unwrap_or(Completion::Failed);
                 }

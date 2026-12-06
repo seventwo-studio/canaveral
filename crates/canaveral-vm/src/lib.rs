@@ -9,6 +9,8 @@ pub mod apple;
 pub mod apple_protocol;
 #[cfg(target_os = "linux")]
 pub mod qemu;
+#[cfg(any(test, target_os = "linux"))]
+mod qemu_owner;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -339,6 +341,7 @@ pub enum ErrorCode {
     DeadlineOrLaunchGenerationExpired,
     DeadlineRequired,
     DeadlineUnsupported,
+    ProtectedHelperProtocolUnsupported,
     ExitNotAcknowledgeable,
     HypervisorDidNotChangeState,
     InstanceAlreadyRunning,
@@ -373,4 +376,21 @@ pub enum ErrorCode {
     WatchdogAcknowledgementUnavailable,
     #[serde(other)]
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supervisor_token_verifier_matches_shared_apple_golden() {
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/apple-protocol-v2.json")).unwrap();
+        let configure = &wire["requests"][2];
+        let token: SupervisorToken = serde_json::from_value(configure["owner"].clone()).unwrap();
+        let verifier: [u8; 32] =
+            serde_json::from_value(configure["message"]["body"]["supervisor_verifier"].clone())
+                .unwrap();
+        assert_eq!(token.verifier(), verifier);
+    }
 }

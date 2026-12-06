@@ -951,6 +951,11 @@ fn file_recovery_fences_on_every_load_failure() {
             timeout,
         );
         assert_eq!(vm.physical().state, VmState::Running);
+        assert_eq!(supervisor.report().inventory.state, VmState::Unknown);
+        assert_eq!(
+            supervisor.report().condition,
+            Some(Condition::StopUnconfirmed)
+        );
         assert_eq!(
             supervisor.record_request(),
             Err(Outcome::DurableStateUnavailable)
@@ -1505,4 +1510,128 @@ fn placement_receipt_commits_the_v3_token_without_storing_it() {
     assert!(Record::decode(&substituted).is_ok());
     std::fs::write(&path, substituted).unwrap();
     assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+}
+
+#[test]
+fn authority_save_crash_points_recover_without_accepting_older_records() {
+    use sha2::{Digest, Sha256};
+
+    for (name, paired, next_written, finalized) in [
+        ("before receipt write", false, false, false),
+        ("between receipt and record writes", true, false, false),
+        ("after record write", true, true, false),
+        ("after receipt narrowed", false, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority");
+        let receipt = dir.path().join("authority.placed");
+        let mut store = FileStore::new(path.clone());
+        store.provision(first_placement(TARGET)).unwrap();
+        let older = std::fs::read(&path).unwrap();
+        let mut previous = store.load().unwrap();
+        previous.placement.epoch += 1;
+        store.save(&previous).unwrap();
+        let previous_bytes = std::fs::read(&path).unwrap();
+        let mut next = previous;
+        next.placement.epoch += 1;
+        let next_bytes = next.encode().unwrap();
+        let expected = if next_written { next } else { previous };
+        let expected_bytes = if next_written {
+            &next_bytes
+        } else {
+            &previous_bytes
+        };
+
+        if paired {
+            let mut digests = Sha256::digest(&previous_bytes).to_vec();
+            digests.extend_from_slice(&Sha256::digest(&next_bytes));
+            std::fs::write(&receipt, digests).unwrap();
+        }
+        if next_written {
+            std::fs::write(&path, &next_bytes).unwrap();
+        }
+        if finalized {
+            std::fs::write(&receipt, Sha256::digest(&next_bytes)).unwrap();
+        }
+        std::fs::write(&path, &older).unwrap();
+        assert!(
+            matches!(store.load(), Err(RecordError::ReceiptMismatch)),
+            "{name}"
+        );
+        std::fs::write(&path, expected_bytes).unwrap();
+        assert_eq!(store.load().unwrap(), expected, "{name}");
+        let vm = TestVm::new();
+        {
+            let mut binding = open(
+                &vm,
+                &mut store,
+                origin(8, 0).boot,
+                limits(),
+                true,
+                true,
+                std::time::Duration::from_secs(2),
+            );
+            assert_eq!(
+                binding.dispatch(Event::Start).outcome,
+                Some(Outcome::StartRefused),
+                "{name}"
+            );
+            let request = binding.record_request().unwrap();
+            let grant = envelope(request, expected.placement, 3 * SECOND, 4, 4, true);
+            assert!(
+                matches!(
+                    binding.dispatch(Event::Authority(&grant)).outcome,
+                    Some(Outcome::Accepted(_))
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                binding.dispatch(Event::Start).report.inventory.state,
+                VmState::Running,
+                "{name}"
+            );
+        }
+        let persisted = store.load().unwrap();
+        assert_eq!(
+            persisted.placement.epoch, expected.placement.epoch,
+            "{name}"
+        );
+        assert_eq!(
+            persisted.supervisor_token, expected.supervisor_token,
+            "{name}"
+        );
+        assert_eq!(std::fs::metadata(receipt).unwrap().len(), 32, "{name}");
+    }
+}
+
+#[test]
+fn legacy_empty_receipt_blocks_supervisor_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority");
+    let mut store = FileStore::new(path.clone());
+    let record = Record {
+        supervisor_token: None,
+        ..initial_record(TARGET, PLACEMENT)
+    };
+    std::fs::write(&path, record.encode().unwrap()).unwrap();
+    std::fs::write(dir.path().join("authority.placed"), []).unwrap();
+    assert!(matches!(store.load(), Err(RecordError::ReceiptMismatch)));
+    let vm = TestVm::new();
+    let mut binding = open(
+        &vm,
+        &mut store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        std::time::Duration::from_secs(2),
+    );
+    assert_eq!(
+        binding.record_request(),
+        Err(Outcome::DurableStateUnavailable)
+    );
+    assert_eq!(
+        binding.dispatch(Event::Start).outcome,
+        Some(Outcome::StartRefused)
+    );
 }

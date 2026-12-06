@@ -11,6 +11,11 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// Validate the same proof a native helper checks, for wire fixtures.
+pub fn verify_supervisor(verifier: Option<[u8; 32]>, token: Option<SupervisorToken>) -> Result<()> {
+    authorize_supervisor(verifier, token)
+}
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -336,7 +341,7 @@ pub fn driver_conformance(fixture: &impl Fixture) {
         .checked_add(Duration::from_secs(30))
         .unwrap();
     let renewal = later.checked_add(Duration::from_secs(30)).unwrap();
-    assert_eq!(driver.observe(instance).unwrap().state, Paused);
+    assert_eq!(scoped.observe(instance).unwrap().state, Paused);
     assert_eq!(driver.arm_deadline(&run, later, 7), Err(required));
     assert_eq!(
         driver.for_supervisor(&wrong).arm_deadline(&run, later, 7),
@@ -360,7 +365,12 @@ pub fn driver_conformance(fixture: &impl Fixture) {
     assert_eq!(recovered.prepare(id, &spec).unwrap(), protected);
     recovered.arm_deadline(&run, renewal, 7).unwrap();
     recovered.resume(&run).unwrap();
-    assert_eq!(reopened.observe(instance).unwrap().state, Running);
+    assert_eq!(recovered.observe(instance).unwrap().state, Running);
+    assert_eq!(reopened.force_stop(&run), Err(required));
+    assert_eq!(
+        reopened.observe(instance).unwrap(),
+        Observation::new(Unknown, Some(run.generation))
+    );
     recovered.pause(&run).unwrap();
     assert_eq!(recovered.force_stop(&run), Ok(StopOutcome::Stopped));
     recovered.acknowledge_exit(&run).unwrap();
@@ -745,6 +755,17 @@ impl Driver for MemoryDriver {
             Ok(instance) if instance.stop_cut == Some(StopCut::ObscureExit) => Err(
                 DriverError::OutcomeUnknown(ErrorCode::CannotVerifyWorkloadStop),
             ),
+            Ok(instance)
+                if instance.supervisor_verifier.is_some()
+                    && instance.observation.state != VmState::Stopped
+                    && authorize_supervisor(instance.supervisor_verifier, self.supervisor)
+                        .is_err() =>
+            {
+                Ok(Observation::new(
+                    VmState::Unknown,
+                    instance.observation.generation,
+                ))
+            }
             Ok(instance) => Ok(instance.observation),
             Err(_) => Ok(Observation::new(VmState::NotOwned, None)),
         })

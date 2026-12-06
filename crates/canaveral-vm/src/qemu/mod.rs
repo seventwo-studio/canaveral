@@ -1,6 +1,6 @@
 //! Linux QEMU/KVM driver. The caller supplies host-owned paths and a private
 //! per-installation state directory on a local filesystem.
-use crate::{authorize_supervisor, OwnerFile, SupervisorToken};
+use crate::{authorize_supervisor, qemu_owner::Record, OwnerFile, SupervisorToken};
 use crate::{ContinuousInstant, ErrorCode, Prepared, RunRef, StopOutcome, VmState};
 
 mod args;
@@ -86,17 +86,6 @@ pub struct QemuDriver {
     software: bool,
     #[cfg(feature = "testing")]
     cut: std::sync::Arc<std::sync::Mutex<Option<crate::testing::LaunchCut>>>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Record {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    supervisor_verifier: Option<[u8; 32]>,
-    handle: InstanceHandle,
-    spec: VmSpec,
-    firmware_code: Option<PathBuf>,
-    #[serde(default)]
-    base_stamp: Option<disk::BaseStamp>,
 }
 
 fn read_owner(path: &Path) -> io::Result<Record> {
@@ -980,7 +969,7 @@ impl Driver for QemuDriver {
     }
 
     fn observe(&self, handle: &InstanceHandle) -> Result<Observation> {
-        let (_lock, dir, _) = match self.lock_owned(handle) {
+        let (_lock, dir, owner) = match self.lock_owned(handle) {
             Ok(owned) => owned,
             Err(DriverError::Refused(_)) => return Ok(Observation::new(VmState::NotOwned, None)),
             Err(error) => return Err(error),
@@ -989,6 +978,13 @@ impl Driver for QemuDriver {
             return Ok(Observation::new(VmState::Stopped, None));
         };
         let state = match process_for(&run, self.boot)? {
+            Some(_)
+                if owner.supervisor_verifier.is_some()
+                    && authorize_supervisor(owner.supervisor_verifier, self.supervisor)
+                        .is_err() =>
+            {
+                VmState::Unknown
+            }
             Some(process) => {
                 let deadline = BootInstant::after(QMP_TIMEOUT);
                 match process
@@ -1062,15 +1058,5 @@ impl Driver for QemuDriver {
 
     fn stop_bound(&self) -> Duration {
         STOP_BOUND
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn qemu_owner_record_roundtrips_with_legacy_compatibility() {
-        crate::testing::assert_owner_golden::<super::Record>("qemu", |record| {
-            record.supervisor_verifier.is_some()
-        });
     }
 }

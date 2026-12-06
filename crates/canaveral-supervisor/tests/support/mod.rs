@@ -130,7 +130,10 @@ impl TestVm {
     }
 
     pub fn physical(&self) -> Observation {
-        self.memory.observe(&self.handle).unwrap()
+        self.memory
+            .scoped(&fixture_owner())
+            .observe(&self.handle)
+            .unwrap()
     }
 
     pub fn advance(&self, ns: u64) {
