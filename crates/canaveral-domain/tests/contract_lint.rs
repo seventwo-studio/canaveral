@@ -451,7 +451,7 @@ fn conforms(root: &Value, schema: &Value, value: &Value) -> bool {
                     }),
                 pattern => panic!("unsupported pattern {pattern}"),
             },
-            "description" => true,
+            "description" | "readOnly" => true,
             other => panic!("unsupported schema keyword {other}"),
         };
         if !passed {
@@ -474,11 +474,25 @@ fn resource_event_and_problem_samples_match_the_contract() {
     let object = |collection, id| Subject::Object(Object { collection, id });
     let cursor = "sealed-fixture".to_owned();
     for outcome in golden["outcomes"].as_array().unwrap() {
-        let Outcome::V1(Applied::Resource(resource)) =
+        let Outcome::V1(Applied::Resource(mut resource)) =
             serde_json::from_value(outcome.clone()).unwrap()
         else {
             continue;
         };
+        match &mut resource {
+            Resource::OrganisationMember(member) => {
+                member.display_name = Some("Test account".into());
+                let mut pending = member.clone();
+                pending.account_id = None;
+                pending.display_name = None;
+                let body = Resource::OrganisationMember(pending).api_body().unwrap();
+                assert!(body["displayName"].is_null());
+                assert!(conforms(&root, &schemas["OrganisationMember"], &body));
+            }
+            Resource::ProjectMember(member) => member.display_name = Some("Test account".into()),
+            Resource::SetupAudit(audit) => audit.note = Some("For a new member".into()),
+            _ => {}
+        }
         let (schema, subject) = match &resource {
             Resource::Installation(_) => ("Installation", Subject::Installation),
             Resource::Node(value) => ("Node", object(Collection::Nodes, value.id)),
@@ -546,6 +560,21 @@ fn resource_event_and_problem_samples_match_the_contract() {
         seen.insert(schema);
         let body = resource.api_body().unwrap();
         assert!(conforms(&root, &schemas[schema], &body), "{schema}: {body}");
+        if matches!(schema, "OrganisationMember" | "ProjectMember") {
+            assert_eq!(
+                schemas[schema]["properties"]["displayName"]["readOnly"],
+                true
+            );
+            assert_eq!(body["displayName"], "Test account");
+            let mut unnamed = body.clone();
+            unnamed.as_object_mut().unwrap().remove("displayName");
+            assert!(!conforms(&root, &schemas[schema], &unnamed));
+            for suffix in ["Put", "Patch"] {
+                assert!(
+                    schemas[format!("{schema}{suffix}")]["properties"]["displayName"].is_null()
+                );
+            }
+        }
         let list = resource.api_list_body().unwrap();
         let list_schema = match schema {
             "Organisation" => Some("OrganisationListItem"),
