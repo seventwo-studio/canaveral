@@ -22,12 +22,13 @@ pub const PLACEMENT: Placement = Placement {
 };
 
 type Block = (mpsc::Sender<()>, mpsc::Receiver<()>);
+type SaveWait = Box<dyn FnMut(&mpsc::Receiver<()>, Duration) -> bool + Send>;
 
 #[derive(Default)]
 pub struct ManualWait {
     expiry: Mutex<Option<(usize, mpsc::Receiver<()>)>>,
     pub elapsed: AtomicU64,
-    pub blocked_save: Mutex<Option<(mpsc::Receiver<()>, TestVm)>>,
+    pub blocked_save: Mutex<Option<SaveWait>>,
 }
 
 impl ManualWait {
@@ -66,13 +67,13 @@ impl DriverWaitClock for ManualWait {
     }
 
     fn wait_for_save(&self, completed: &mpsc::Receiver<()>, budget: Duration) -> bool {
-        let blocked = self.blocked_save.lock().unwrap().take();
-        if let Some((entered, vm)) = blocked {
-            entered.recv_timeout(Duration::from_secs(5)).unwrap();
-            let elapsed = budget.as_nanos().try_into().unwrap();
-            vm.advance(elapsed);
-            self.elapsed.fetch_add(elapsed, Relaxed);
-            return false;
+        let script = self.blocked_save.lock().unwrap().take();
+        if let Some(mut script) = script {
+            let done = script(completed, budget);
+            if !done {
+                *self.blocked_save.lock().unwrap() = Some(script);
+            }
+            return done;
         }
         assert_ne!(
             completed.recv_timeout(Duration::from_secs(5)),
@@ -250,7 +251,7 @@ impl Driver for TestVm {
             return Ok(StopOutcome::ExitedUnverified);
         }
         let result = self.memory.force_stop(run);
-        if let Some(signal) = self.stop_signal.lock().unwrap().take() {
+        if let Some(signal) = self.stop_signal.lock().unwrap().as_ref() {
             let _ = signal.send(self.now());
         }
         result
@@ -335,6 +336,19 @@ impl Store for MemoryStore {
     fn load_expiries(&self) -> std::result::Result<Vec<ProtectedLeaseExpired>, RecordError> {
         Ok(self.expiries.clone())
     }
+
+    fn acknowledge_expiries(
+        &mut self,
+        through: ProtectedLeaseExpired,
+    ) -> std::result::Result<(), RecordError> {
+        let index = self
+            .expiries
+            .iter()
+            .position(|event| *event == through)
+            .ok_or(RecordError::ReceiptMismatch)?;
+        self.expiries.drain(..=index);
+        Ok(())
+    }
 }
 
 pub fn limits() -> TimingLimits {
@@ -367,11 +381,19 @@ pub fn fixture_owner() -> SupervisorToken {
 }
 
 pub fn initial_record(target: Target, placement: Placement) -> Record {
-    FirstPlacement::from_verified_new_placement(
+    let first = FirstPlacement::from_verified_new_placement(
         AppliedPlacement { target, placement },
         fixture_owner(),
-    )
-    .initial_record()
+    );
+    if placement == PLACEMENT && target.installation == TARGET.installation {
+        return first
+            .with_renewal_configuration(
+                crate::renewal_tests::ScriptedControl::fixture_configuration(),
+            )
+            .unwrap()
+            .initial_record();
+    }
+    first.initial_record()
 }
 
 pub fn binding<'a>(

@@ -1,5 +1,6 @@
 use crate::renewal::{
-    AppliedRenewalTrust, Execution, Heartbeat, Journal, Message, VerifiedEnvelope, JOURNAL_LIMIT,
+    AppliedRenewalTrust, ConfigurationIdentity, Execution, Heartbeat, Journal, Message,
+    VerifiedEnvelope, JOURNAL_LIMIT,
 };
 use crate::{Deadline, Instant, Record, Timing};
 use canaveral_vm::{DriverError, Observation, StopOutcome, VmState};
@@ -64,6 +65,7 @@ pub struct PlacementAuthority {
     grant: Grant,
     applied: AppliedPlacement,
     admission: Admission,
+    watermarks_only: bool,
 }
 
 impl PlacementAuthority {
@@ -72,6 +74,20 @@ impl PlacementAuthority {
             grant,
             applied,
             admission,
+            watermarks_only: false,
+        }
+    }
+
+    /// An authenticated admission update without execution authority.
+    /// The grant fields bind the placement and bound the update's freshness.
+    pub fn from_verified_watermarks(
+        grant: Grant,
+        applied: AppliedPlacement,
+        admission: Admission,
+    ) -> Self {
+        Self {
+            watermarks_only: true,
+            ..Self::from_verified(grant, applied, admission)
         }
     }
 }
@@ -234,8 +250,9 @@ pub struct Machine {
     durable: Option<Record>,
     staged: Option<Record>,
     renewal_journal: Option<Journal>,
-    applied_renewal_trust: Option<AppliedRenewalTrust>,
+    applied_renewal_trust: Option<ConfigurationIdentity>,
     renewal_pending: bool,
+    watermarks_pending: bool,
     pause_requested: Option<Instant>,
     // Authority usable for the current placement. Recovery never restores it.
     eligible: Option<Deadline>,
@@ -282,6 +299,7 @@ impl Machine {
             renewal_journal: durable.and_then(|record| record.renewal_journal),
             applied_renewal_trust: None,
             renewal_pending: false,
+            watermarks_pending: false,
             pause_requested: None,
             eligible: None,
             pending: None,
@@ -363,8 +381,8 @@ impl Machine {
         std::time::Duration::from_nanos(self.timing.completion_host_ns())
     }
 
-    pub(crate) fn storage_wait_budget(&self) -> std::time::Duration {
-        self.timing.storage_wait_budget()
+    pub(crate) fn storage_poll_interval(&self) -> std::time::Duration {
+        self.timing.storage_poll_interval()
     }
 
     pub(crate) fn report_to_persist(&self) -> Option<Record> {
@@ -505,6 +523,7 @@ impl Machine {
         &mut self,
         trust: Option<AppliedRenewalTrust>,
     ) -> Result<Option<Record>, Outcome> {
+        let trust = trust.map(AppliedRenewalTrust::identity);
         self.applied_renewal_trust = trust;
         let mut record = self.durable.ok_or(Outcome::DurableStateUnavailable)?;
         let Some(trust) = trust else {
@@ -523,12 +542,12 @@ impl Machine {
                 record.renewal_disabled = true;
                 record.renewal_journal = None;
             }
-            None => record.renewal_policy = Some(trust.policy),
+            None => return Err(Outcome::WrongRenewalPolicy),
         }
         Ok(Some(record))
     }
 
-    fn renewal_trust(&self, record: &Record) -> Option<AppliedRenewalTrust> {
+    fn renewal_trust(&self, record: &Record) -> Option<ConfigurationIdentity> {
         self.applied_renewal_trust.filter(|trust| {
             !record.renewal_disabled
                 && trust.epoch == record.placement.epoch
@@ -664,7 +683,11 @@ impl Machine {
     }
 
     pub(crate) fn expiry_saved(&mut self, expiry: ProtectedLeaseExpired) {
-        self.report.protected_lease_expired = Some(expiry);
+        if self.report.protected_lease_expired.is_none_or(|previous| {
+            crate::record::expiry_order(previous) <= crate::record::expiry_order(expiry)
+        }) {
+            self.report.protected_lease_expired = Some(expiry);
+        }
         if self.pending_expiry == Some(expiry) {
             self.pending_expiry = None;
         }
@@ -723,7 +746,8 @@ impl Machine {
                     self.note_expiry();
                     self.persisted_renewal(record)
                 } else {
-                    self.persisted(record)
+                    let watermarks_only = std::mem::take(&mut self.watermarks_pending);
+                    self.persisted(record, watermarks_only)
                 }
             }
             (Command::Persist, Completion::Failed) => self.persistence_failed(),
@@ -817,6 +841,7 @@ impl Machine {
             grant,
             applied,
             admission,
+            watermarks_only,
         } = envelope;
         if self.blocked {
             return Self::outcome(Outcome::DurableStateUnavailable);
@@ -875,13 +900,22 @@ impl Machine {
         let mut deadline = self.timing.deadline(grant.request.sent, grant.duration_ns);
         let mut origin_request = grant.request;
         let mut duration_ns = grant.duration_ns;
-        if self.report.placement == Some(p)
-            && admission.admitted
-            && !still_denied
-            && applied >= required
+        let current_admission = admission.admitted && !still_denied && applied >= required;
+        if watermarks_only
+            && (self.report.placement != Some(p)
+                || !matches!(
+                    self.report.inventory.state,
+                    VmState::Running | VmState::Paused
+                )
+                || self.report.armed.is_none()
+                || (current_admission
+                    && deadline.is_none_or(|candidate| candidate.due <= self.now)))
         {
+            return Self::outcome(Outcome::StartRefused);
+        }
+        if self.report.placement == Some(p) && current_admission {
             if let Some((next, current)) = deadline.zip(self.report.armed) {
-                if next.due > current.due {
+                if watermarks_only || next.due > current.due {
                     match self.report.inventory.state {
                         VmState::Running | VmState::Paused => {
                             // Admission updates can release a wake pause or advance
@@ -922,10 +956,11 @@ impl Machine {
             pending_expiry: self.pending_expiry,
         };
         self.staged = Some(record);
+        self.watermarks_pending = watermarks_only;
         self.issue(Command::Persist)
     }
 
-    fn persisted(&mut self, record: Record) -> Decision {
+    fn persisted(&mut self, record: Record, watermarks_only: bool) -> Decision {
         let changed = self.report.placement.is_some_and(|p| p != record.placement);
         self.durable = Some(record);
         self.report.placement = Some(record.placement);
@@ -985,6 +1020,9 @@ impl Machine {
             let mut decision = self.fence(None);
             decision.outcome = Some(Outcome::NonForwardDeadline);
             return decision;
+        }
+        if watermarks_only {
+            return Self::outcome(Outcome::Accepted(deadline));
         }
         self.eligible = Some(deadline);
         let mut decision = if self.report.inventory.state == VmState::Running {

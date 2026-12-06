@@ -66,8 +66,8 @@ impl Timing {
         self.initiation_host_ns
     }
 
-    pub(crate) fn storage_wait_budget(self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.limits.initiation_real_ns / 2)
+    pub(crate) fn storage_poll_interval(self) -> std::time::Duration {
+        std::time::Duration::from_nanos((self.limits.initiation_real_ns / 4).max(1))
     }
 
     pub fn completion_host_ns(self) -> u64 {

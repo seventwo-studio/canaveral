@@ -147,9 +147,11 @@ pub struct Roster {
 }
 
 impl Roster {
-    /// The caller must obtain this roster and duration from authenticated
-    /// applied configuration, independently of any incoming renewal.
-    pub fn applied_trust(&self, duration: LeaseDuration) -> AppliedRenewalTrust {
+    pub fn policy(&self, duration: LeaseDuration) -> RenewalPolicy {
+        self.identity(duration).policy
+    }
+
+    fn identity(&self, duration: LeaseDuration) -> ConfigurationIdentity {
         let mut digest = Sha256::new();
         digest.update(b"canaveral/renewal/voter-keys/v1\0");
         for (voter, key) in &self.keys {
@@ -157,7 +159,7 @@ impl Roster {
             digest.update((key.len() as u64).to_be_bytes());
             digest.update(key);
         }
-        AppliedRenewalTrust {
+        ConfigurationIdentity {
             installation: self.installation,
             epoch: self.epoch,
             policy: RenewalPolicy {
@@ -167,23 +169,66 @@ impl Roster {
             },
         }
     }
+
+    /// Digest of the authenticated configuration projection. The configuration
+    /// verifier must derive its pin from its own applied evidence.
+    pub fn configuration_digest(&self, duration: LeaseDuration) -> [u8; 32] {
+        self.identity(duration).digest()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AppliedRenewalTrust {
+pub(crate) struct ConfigurationIdentity {
     pub(crate) installation: Uuid,
     pub(crate) epoch: u64,
     pub(crate) policy: RenewalPolicy,
 }
 
-impl AppliedRenewalTrust {
-    pub fn policy(self) -> RenewalPolicy {
-        self.policy
+impl ConfigurationIdentity {
+    fn digest(self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"canaveral/renewal/configuration/v1\0");
+        digest.update(self.installation.as_bytes());
+        digest.update(self.epoch.to_be_bytes());
+        digest.update(self.policy.roster.term.to_be_bytes());
+        digest.update(self.policy.roster.index.to_be_bytes());
+        digest.update(self.policy.roster.leader.as_bytes());
+        digest.update(self.policy.duration.0.to_be_bytes());
+        digest.update(self.policy.voter_keys_digest);
+        digest.finalize().into()
+    }
+}
+
+/// Inputs owned by the authenticated configuration path. The pin must come
+/// from independently verified applied control evidence.
+#[derive(Clone, Copy)]
+pub struct ConfigurationInput<'a> {
+    pub roster: &'a Roster,
+    pub duration: LeaseDuration,
+    pub authenticated_digest: [u8; 32],
+}
+
+impl ConfigurationInput<'_> {
+    pub(crate) fn verify(self) -> Result<AppliedRenewalTrust, WireError> {
+        let identity = self.roster.identity(self.duration);
+        if identity.digest() != self.authenticated_digest {
+            return Err(WireError::WrongRoster);
+        }
+        Ok(AppliedRenewalTrust(identity))
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct VerifiedEnvelope(Message, AppliedRenewalTrust);
+pub(crate) struct AppliedRenewalTrust(ConfigurationIdentity);
+
+impl AppliedRenewalTrust {
+    pub(crate) fn identity(self) -> ConfigurationIdentity {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedEnvelope(Message, ConfigurationIdentity);
 
 impl VerifiedEnvelope {
     pub fn verify(bytes: &[u8], signature: &[u8], roster: &Roster) -> Result<Self, WireError> {
@@ -196,7 +241,7 @@ impl VerifiedEnvelope {
             Message::Refusal(reply) => (reply.heartbeat, reply.issuer, reply.term),
             Message::Request(_) => return Err(WireError::UnexpectedRequest),
         };
-        let trust = roster.applied_trust(heartbeat.policy.duration);
+        let trust = roster.identity(heartbeat.policy.duration);
         if heartbeat.policy != trust.policy
             || heartbeat.execution.target.installation != roster.installation
             || heartbeat.execution.placement.epoch != roster.epoch
@@ -222,7 +267,7 @@ impl VerifiedEnvelope {
         self.0
     }
 
-    pub(crate) fn trust(self) -> AppliedRenewalTrust {
+    pub(crate) fn trust(self) -> ConfigurationIdentity {
         self.1
     }
 }

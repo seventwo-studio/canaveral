@@ -1,5 +1,6 @@
 use super::*;
 use canaveral_supervisor::renewal::*;
+use canaveral_vm::StopOutcome;
 use ring::{
     rand::SystemRandom,
     signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
@@ -44,7 +45,7 @@ impl ScriptedControl {
         )
         .unwrap();
         let control = Self::with_key(key);
-        assert_eq!(control.trust().policy(), POLICY);
+        assert_eq!(control.roster.policy(POLICY.duration), POLICY);
         control
     }
 
@@ -66,8 +67,21 @@ impl ScriptedControl {
         Self { key, roster }
     }
 
-    pub(super) fn trust(&self) -> AppliedRenewalTrust {
-        self.roster.applied_trust(POLICY.duration)
+    pub(super) fn configuration(&self) -> ConfigurationInput<'_> {
+        Self::configuration_for(&self.roster)
+    }
+
+    pub(super) fn fixture_configuration() -> ConfigurationInput<'static> {
+        static ROSTER: std::sync::OnceLock<Roster> = std::sync::OnceLock::new();
+        Self::configuration_for(ROSTER.get_or_init(|| Self::new().roster))
+    }
+
+    fn configuration_for(roster: &Roster) -> ConfigurationInput<'_> {
+        ConfigurationInput {
+            roster,
+            duration: POLICY.duration,
+            authenticated_digest: roster.configuration_digest(POLICY.duration),
+        }
     }
 
     fn verify(&self, message: Message) -> Result<VerifiedEnvelope, WireError> {
@@ -216,6 +230,36 @@ fn signed_envelope_goldens_and_refusals() {
 }
 
 #[test]
+fn configuration_delivery_cannot_create_the_first_pin() {
+    let vm = TestVm::new();
+    let forged = ScriptedControl::with_other_key();
+    let mut store = MemoryStore {
+        record: Some(first_placement(TARGET).initial_record()),
+        ..MemoryStore::default()
+    };
+    let mut runner = open(
+        &vm,
+        &mut store,
+        origin(8, 0).boot,
+        limits(),
+        true,
+        true,
+        std::time::Duration::from_secs(2),
+    );
+    launch(&mut runner, POLICY.duration.0);
+    vm.advance(SECOND);
+    assert_eq!(
+        runner.apply_renewal_configuration(Some(forged.configuration())),
+        Err(Outcome::WrongRenewalPolicy)
+    );
+    assert_eq!(
+        runner.renewal_client().record_request(None),
+        Err(Outcome::WrongRenewalPolicy)
+    );
+    assert_eq!(runner.report().armed.unwrap().due, Instant(8 * SECOND));
+}
+
+#[test]
 fn applied_keys_bind_both_verification_and_consumption() {
     let vm = TestVm::new();
     let mut store = MemoryStore::default();
@@ -232,12 +276,28 @@ fn applied_keys_bind_both_verification_and_consumption() {
         );
         launch(&mut runner, POLICY.duration.0);
         assert_eq!(
-            runner.record_request(None),
+            runner.apply_renewal_configuration(Some(ConfigurationInput {
+                roster: &other.roster,
+                ..control.configuration()
+            })),
             Err(Outcome::WrongRenewalPolicy)
         );
-        runner.apply_renewal_trust(Some(control.trust())).unwrap();
+        assert_eq!(
+            runner.apply_renewal_configuration(Some(ConfigurationInput {
+                duration: LeaseDuration(9 * SECOND),
+                ..control.configuration()
+            })),
+            Err(Outcome::WrongRenewalPolicy)
+        );
+        assert_eq!(
+            runner.renewal_client().record_request(None),
+            Err(Outcome::WrongRenewalPolicy)
+        );
+        runner
+            .apply_renewal_configuration(Some(control.configuration()))
+            .unwrap();
         vm.advance(SECOND);
-        let heartbeat = runner.record_request(None).unwrap();
+        let heartbeat = runner.renewal_client().record_request(None).unwrap();
         let prepared = control.grant(heartbeat, 1);
         assert_eq!(
             other.verify(Message::Grant(grant(heartbeat, 1))),
@@ -246,7 +306,7 @@ fn applied_keys_bind_both_verification_and_consumption() {
 
         let different = other.grant(
             Heartbeat {
-                policy: other.trust().policy(),
+                policy: other.roster.policy(POLICY.duration),
                 ..heartbeat
             },
             1,
@@ -256,14 +316,16 @@ fn applied_keys_bind_both_verification_and_consumption() {
             runner.dispatch(Event::Renewal(&different)).outcome,
             Some(Outcome::WrongRenewalPolicy)
         );
-        runner.apply_renewal_trust(Some(other.trust())).unwrap();
+        runner
+            .apply_renewal_configuration(Some(other.configuration()))
+            .unwrap();
         assert_eq!(
             runner.dispatch(Event::Renewal(&prepared)).outcome,
             Some(Outcome::WrongRenewalPolicy)
         );
         assert_eq!(runner.report().armed, before);
         assert_eq!(
-            runner.record_request(None),
+            runner.renewal_client().record_request(None),
             Err(Outcome::WrongRenewalPolicy)
         );
     }
@@ -277,7 +339,7 @@ fn applied_keys_bind_both_verification_and_consumption() {
         Recovery::Restored(&saved),
     );
     assert_eq!(
-        restored.apply_renewal_trust(Some(control.trust())),
+        restored.apply_renewal_configuration(Some(control.configuration())),
         Err(Outcome::WrongRenewalPolicy)
     );
 }
@@ -352,33 +414,94 @@ fn storage_stall_stops_without_a_working_driver_timer() {
         std::thread::scope(|scope| {
             let mut runner = open_manual(&vm, &mut store, Arc::clone(&clock)).unwrap();
             launch(&mut runner, POLICY.duration.0);
-            runner.apply_renewal_trust(Some(control.trust())).unwrap();
+            runner
+                .apply_renewal_configuration(Some(control.configuration()))
+                .unwrap();
             vm.advance(SECOND);
-            let reply = renew.then(|| control.grant(runner.record_request(None).unwrap(), 1));
+            let reply = renew
+                .then(|| control.grant(runner.renewal_client().record_request(None).unwrap(), 1));
             let old = runner.report().armed.unwrap();
-            vm.advance(old.due.0 - vm.now().0 - L / 4);
+            let timeout = Duration::from_secs(5);
+
+            // The first save finishes late while the lease is still valid.
+            let (entered, saving) = mpsc::channel();
+            let (release, stalled) = mpsc::channel();
+            let (checked_validity, after_first_poll) = mpsc::channel();
+            let mut first = true;
+            let vm_clock = vm.clone();
+            *clock.blocked_save.lock().unwrap() = Some(Box::new(move |completed, _| {
+                if std::mem::take(&mut first) {
+                    saving.recv_timeout(timeout).unwrap();
+                    vm_clock.advance(L / 2);
+                    return false;
+                }
+                checked_validity.send(()).unwrap();
+                completed.recv_timeout(timeout).is_ok()
+            }));
+            *blocker.lock().unwrap() = Some((entered, stalled));
+            let vm_ref = &vm;
+            let monitor = scope.spawn(move || {
+                let checked = after_first_poll.recv_timeout(timeout);
+                let state = vm_ref.physical().state;
+                let _ = release.send(());
+                checked.unwrap();
+                assert_eq!(state, VmState::Running);
+            });
+            assert!(runner.renewal_client().record_request(None).is_ok());
+            monitor.join().unwrap();
+            assert_eq!(runner.storage_stop_attempts().0, 0);
+            assert_eq!(runner.report().armed, Some(old));
+
+            // Keep the second write blocked until an uncertain stop is retried
+            // and proven. The injected clock jumps like a suspend/resume.
             let (entered, saving) = mpsc::channel();
             let (release, stalled) = mpsc::channel();
             let (stop, initiated) = mpsc::channel();
-            *clock.blocked_save.lock().unwrap() = Some((saving, vm.clone()));
-            *blocker.lock().unwrap() = Some((entered, stalled));
+            vm.memory.inject(
+                Operation::ForceStop,
+                Injection::Before,
+                DriverError::OutcomeUnknown(ErrorCode::InstanceLockUnavailable),
+            );
             *vm.stop_signal.lock().unwrap() = Some(stop);
-            let vm_ref = &vm;
+            let vm_clock = vm.clone();
+            let mut first = true;
+            *clock.blocked_save.lock().unwrap() = Some(Box::new(move |_, budget| {
+                if std::mem::take(&mut first) {
+                    saving.recv_timeout(timeout).unwrap();
+                    vm_clock.advance(old.due.0 - vm_clock.now().0);
+                } else {
+                    vm_clock.advance(budget.as_nanos().try_into().unwrap());
+                }
+                false
+            }));
+            *blocker.lock().unwrap() = Some((entered, stalled));
             let monitor = scope.spawn(move || {
-                let at = initiated.recv_timeout(Duration::from_secs(5));
+                let first = initiated.recv_timeout(timeout);
+                let second = initiated.recv_timeout(timeout);
+                let state = vm_ref.physical().state;
+                *clock.blocked_save.lock().unwrap() = None;
+                *vm_ref.stop_signal.lock().unwrap() = None;
                 let _ = release.send(());
-                let at = at.unwrap();
-                assert!(old.due <= at && at <= old.initiate_by);
-                assert_eq!(vm_ref.physical().state, VmState::Stopped);
+                assert_eq!(first.unwrap(), old.due);
+                assert!(second.unwrap() <= old.initiate_by);
+                assert_eq!(state, VmState::Stopped);
             });
             let failure = if let Some(reply) = reply {
-                runner.dispatch(Event::Renewal(&reply)).outcome.unwrap()
+                runner.renewal_client().deliver(&reply).outcome.unwrap()
             } else {
-                runner.record_request(None).unwrap_err()
+                runner.renewal_client().record_request(None).unwrap_err()
             };
             monitor.join().unwrap();
             assert_eq!(failure, Outcome::DurableStateUnavailable);
-            assert_eq!(clock.elapsed.load(Relaxed), L / 2);
+            let (count, attempts) = runner.storage_stop_attempts();
+            assert_eq!(count, 2);
+            assert_eq!(
+                attempts[0].result,
+                Err(DriverError::OutcomeUnknown(
+                    ErrorCode::InstanceLockUnavailable
+                ))
+            );
+            assert_eq!(attempts[1].result, Ok(StopOutcome::Stopped));
             assert_eq!(
                 runner.dispatch(Event::Start).outcome,
                 Some(Outcome::StartRefused)
@@ -401,13 +524,17 @@ fn renewal_retries_and_reordered_grants_follow_send_time_maximum() {
         Recovery::Provision,
     );
     launch(&mut runner, POLICY.duration.0);
-    runner.apply_renewal_trust(Some(control.trust())).unwrap();
+    runner
+        .apply_renewal_configuration(Some(control.configuration()))
+        .unwrap();
     vm.advance(SECOND);
-    let earlier = runner.record_request(None).unwrap();
+    let earlier = runner.renewal_client().record_request(None).unwrap();
     vm.advance(SECOND);
-    let later = runner.record_request(None).unwrap();
+    let later = runner.renewal_client().record_request(None).unwrap();
     assert_eq!(
-        runner.record_request(Some(earlier.request.challenge)),
+        runner
+            .renewal_client()
+            .record_request(Some(earlier.request.challenge)),
         Ok(earlier)
     );
     vm.advance(SECOND);
@@ -434,10 +561,66 @@ fn renewal_retries_and_reordered_grants_follow_send_time_maximum() {
         Some(Outcome::Expired)
     );
     assert_eq!(
-        runner.record_request(Some(earlier.request.challenge)),
+        runner
+            .renewal_client()
+            .record_request(Some(earlier.request.challenge)),
         Err(Outcome::NoOutstandingRequest)
     );
     assert_eq!(runner.report().armed, result.report.armed);
+}
+
+#[test]
+fn watermark_only_update_keeps_the_older_arm_request() {
+    let vm = TestVm::new();
+    let mut store = MemoryStore::default();
+    let control = ScriptedControl::new();
+    let armed = {
+        let mut runner = binding(
+            &vm,
+            &mut store,
+            origin(8, 1),
+            true,
+            true,
+            Recovery::Provision,
+        );
+        launch(&mut runner, POLICY.duration.0);
+        runner
+            .apply_renewal_configuration(Some(control.configuration()))
+            .unwrap();
+        let arm = runner.report();
+        vm.advance(SECOND);
+        let request = runner.record_placement_request().unwrap();
+        let update = PlacementAuthority::from_verified_watermarks(
+            Grant {
+                target: TARGET,
+                placement: PLACEMENT,
+                request,
+                duration_ns: 6 * SECOND,
+            },
+            AppliedPlacement {
+                target: TARGET,
+                placement: PLACEMENT,
+            },
+            Admission {
+                target: TARGET,
+                placement: PLACEMENT,
+                admitted: true,
+                required_revocation: 5,
+                applied_revocation: 5,
+            },
+        );
+        let result = runner.dispatch(Event::Authority(&update));
+        assert_eq!(result.outcome, arm.armed.map(Outcome::Accepted));
+        assert_eq!(result.report.armed_request, arm.armed_request);
+        assert_eq!(result.report.armed, arm.armed);
+        assert_eq!(vm.physical().state, VmState::Running);
+        arm
+    };
+    let persisted = store.record.unwrap();
+    assert_eq!(persisted.applied_revocation, 5);
+    assert_eq!(persisted.required_revocation, 5);
+    assert_eq!(persisted.request, armed.armed_request);
+    assert_eq!(persisted.deadline, armed.armed);
 }
 
 #[test]
@@ -454,8 +637,10 @@ fn renewal_checks_execution_admission_and_local_journal() {
         Recovery::Provision,
     );
     launch(&mut runner, POLICY.duration.0);
-    runner.apply_renewal_trust(Some(control.trust())).unwrap();
-    let heartbeat = runner.record_request(None).unwrap();
+    runner
+        .apply_renewal_configuration(Some(control.configuration()))
+        .unwrap();
+    let heartbeat = runner.renewal_client().record_request(None).unwrap();
     let before = runner.report().armed;
     let update = runner.record_placement_request().unwrap();
     let placement = envelope(update, PLACEMENT, POLICY.duration.0 + SECOND, 5, 5, true);
@@ -577,7 +762,7 @@ fn renewal_checks_execution_admission_and_local_journal() {
     );
     assert_eq!(runner.report().armed, before);
     vm.advance(SECOND);
-    let heartbeat = runner.record_request(None).unwrap();
+    let heartbeat = runner.renewal_client().record_request(None).unwrap();
     let caught_up = control
         .verify(Message::Grant(RenewalGrant {
             required_revocation: 5,
@@ -609,17 +794,27 @@ fn journal_is_bounded_and_renewal_never_reopens_a_fenced_vm() {
             true,
             Recovery::Provision,
         );
-        assert_eq!(runner.record_request(None), Err(Outcome::StartRefused));
+        assert_eq!(
+            runner.renewal_client().record_request(None),
+            Err(Outcome::StartRefused)
+        );
         assert_eq!(runner.allow_reconciler_start(), Err(Outcome::StartRefused));
         launch(&mut runner, POLICY.duration.0);
-        runner.apply_renewal_trust(Some(control.trust())).unwrap();
-        let first = runner.record_request(None).unwrap();
+        runner
+            .apply_renewal_configuration(Some(control.configuration()))
+            .unwrap();
+        let first = runner.renewal_client().record_request(None).unwrap();
         for _ in 1..JOURNAL_LIMIT {
-            runner.record_request(None).unwrap();
+            runner.renewal_client().record_request(None).unwrap();
         }
-        assert_eq!(runner.record_request(None), Err(Outcome::JournalFull));
         assert_eq!(
-            runner.record_request(Some(first.request.challenge)),
+            runner.renewal_client().record_request(None),
+            Err(Outcome::JournalFull)
+        );
+        assert_eq!(
+            runner
+                .renewal_client()
+                .record_request(Some(first.request.challenge)),
             Ok(first)
         );
         let reply = control.grant(first, 1);
@@ -705,9 +900,12 @@ fn renewal_restarts_and_suspend_at_every_boundary() {
                     Recovery::Provision,
                 );
                 launch(&mut runner, POLICY.duration.0);
-                runner.apply_renewal_trust(Some(control.trust())).unwrap();
+                runner
+                    .apply_renewal_configuration(Some(control.configuration()))
+                    .unwrap();
                 vm.advance(SECOND);
-                let request = (cut > 0).then(|| runner.record_request(None).unwrap());
+                let request =
+                    (cut > 0).then(|| runner.renewal_client().record_request(None).unwrap());
                 let mut signed = request.filter(|_| cut >= 2).map(|h| control.grant(h, 1));
                 if cut == 3 {
                     assert!(matches!(
@@ -820,8 +1018,10 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
                 runner.dispatch(Event::Start).report.inventory.state,
                 VmState::Running
             );
-            runner.apply_renewal_trust(Some(control.trust())).unwrap();
-            let first = runner.record_request(None).unwrap();
+            runner
+                .apply_renewal_configuration(Some(control.configuration()))
+                .unwrap();
+            let first = runner.renewal_client().record_request(None).unwrap();
             let mut reference = due(started);
             let mut term_floor = first.term_floor;
             let mut revocations = base;
@@ -856,7 +1056,7 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
                 let now = vm.now().0;
                 let (heartbeat, term, required) = match index {
                     0 => (
-                        runner.record_request(None).unwrap(),
+                        runner.renewal_client().record_request(None).unwrap(),
                         term_floor.max(1) + 1,
                         base,
                     ),
@@ -885,7 +1085,7 @@ fn generated_renewal_schedules_match_receive_in_the_model() {
                             revocations = base + 1;
                         }
                         if now < reference && index < 12 {
-                            sent.push(runner.record_request(None).unwrap());
+                            sent.push(runner.renewal_client().record_request(None).unwrap());
                         }
                         if now >= due(first.request.sent) && now < reference && !reached[0] {
                             (first, term_floor + 1, base)
@@ -958,8 +1158,14 @@ fn file_journal_and_term_floor_are_durable_before_exposure() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority");
     let mut store = FileStore::new(path.clone());
-    store.provision(first_placement(TARGET)).unwrap();
     let control = ScriptedControl::new();
+    store
+        .provision(
+            first_placement(TARGET)
+                .with_renewal_configuration(control.configuration())
+                .unwrap(),
+        )
+        .unwrap();
     let prior = {
         let mut runner = open(
             &vm,
@@ -977,9 +1183,11 @@ fn file_journal_and_term_floor_are_durable_before_exposure() {
             runner.dispatch(Event::Start).report.inventory.state,
             VmState::Running
         );
-        runner.apply_renewal_trust(Some(control.trust())).unwrap();
+        runner
+            .apply_renewal_configuration(Some(control.configuration()))
+            .unwrap();
         vm.advance(SECOND);
-        let heartbeat = runner.record_request(None).unwrap();
+        let heartbeat = runner.renewal_client().record_request(None).unwrap();
         // Inspect through a separate reader after the challenge is exposed.
         let durable = serde_json::to_value(FileStore::new(path.clone()).load().unwrap()).unwrap();
         assert_eq!(
@@ -1013,8 +1221,10 @@ fn file_journal_and_term_floor_are_durable_before_exposure() {
         runner.dispatch(Event::Start).report.inventory.state,
         VmState::Running
     );
-    runner.apply_renewal_trust(Some(control.trust())).unwrap();
-    let next = runner.record_request(None).unwrap();
+    runner
+        .apply_renewal_configuration(Some(control.configuration()))
+        .unwrap();
+    let next = runner.renewal_client().record_request(None).unwrap();
     assert_eq!(next.term_floor, 4);
     assert_eq!(
         control.verify(Message::Grant(grant(next, 3))),

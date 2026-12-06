@@ -36,8 +36,14 @@ Revocation watermarks advance within an epoch. A newer placement fences any
 older run and requires another fresh challenge before a new start. A stored
 admission denial for the same placement requires fresh proof at a later applied
 revocation position before readmission. These are conservative rules for the
-independent package. A shorter deadline on an existing arm forces stop because
-the driver interface offers only forward renewal. An equal deadline can reuse a
+independent package. An authenticated message whose purpose is to update only
+admission and revocation positions uses
+`PlacementAuthority::from_verified_watermarks`. Its candidate window bounds
+freshness. Successful updates preserve the arm and its originating request
+and confer no start or resume authority. A shorter deadline in a
+`PlacementAuthority::from_verified` execution grant is a reduction, and the
+supervisor forces stop. Admission denial and incomplete catch-up still fence
+running workloads. An equal deadline can reuse a
 still-valid arm for the same run and epoch. Once an expiry or stop is observed
 or initiated, late replies cannot reopen the run. A subsequent start requires
 stop proof, a fresh grant, and a new explicit start request.
@@ -84,8 +90,16 @@ Log positions and term floors are ordinal. Stamps are nanoseconds on the
 node's boot-local continuous clock. `LeaseDuration` is a host duration in
 nanoseconds. The wire carries no controller time or receipt time.
 
-Apply authenticated installation, epoch, roster and fixed duration through
-`DriverBinding::apply_renewal_trust`. The durable policy includes the
+The authenticated configuration owner obtains the digest in
+`ConfigurationInput` from independently verified applied control evidence.
+The internal verifier checks the installation, epoch, roster log ID, fixed
+duration and exact voter map against that digest before creating
+`AppliedRenewalTrust`. The placement owner installs it through
+`FirstPlacement::with_renewal_configuration` during durable provisioning. A record
+without that pin cannot acquire its first one from configuration delivery.
+The supervisor owner holds the binding and supplies current applied trust
+through `DriverBinding::apply_renewal_configuration`. Renewal transport receives only
+`RenewalClient`, with request and deliver methods. The durable policy includes the
 applied roster's log ID and a SHA-256 digest of all voter identities and keys.
 The map is hashed in UUID order with the prefix
 `canaveral/renewal/voter-keys/v1\0` and each voter's UUID bytes, big-endian
@@ -96,7 +110,7 @@ the pinned policy durably disables renewals for the epoch while leaving the
 installed deadline in force. Restore applied trust on restart independently
 of reply verification.
 
-Use `DriverBinding::record_request` at the five-second heartbeat cadence.
+Use `RenewalClient::record_request` at the five-second heartbeat cadence.
 It requires a live armed execution and syncs each new request before sending.
 A retry supplies the original challenge and returns the original request.
 The journal admits up to 32 simultaneous requests and never evicts a still
@@ -122,12 +136,15 @@ Expiry initiates stop before writing evidence. An occurrence becomes visible
 in `Report::protected_lease_expired` after its own durable write. On failure,
 the authority record and its transition receipt carry the unpublished
 evidence for retry on recovery. The binding refuses a new start while
-evidence is pending. `DriverBinding::expiry_evidence` returns the
-durable history, including previous boots. API and dashboard consumers key
-occurrences by execution UUID. The file store keeps a sidecar per occurrence
-in the private authority directory. Production watchdogs must supply
-durable expiry evidence if they can fire without the binding observing
-expiry. Recovering a different boot alone supplies no proof of its cause.
+evidence is pending. `DriverBinding::expiry_evidence` returns up to 32
+unacknowledged occurrences, oldest first, including previous boots. API and
+dashboard consumers key by execution UUID and acknowledge a processed prefix
+through `acknowledge_expiries`. The file store syncs an acknowledgement cursor
+before removing consumed sidecars. Retry acknowledgement to finish interrupted
+compaction. Production watchdogs must supply generation-bound expiry evidence
+through a durable channel independent of the binding. The native drivers
+currently lack that channel. Recovering a different boot alone supplies no
+proof of its cause.
 
 The control signer must meet these obligations:
 
@@ -235,7 +252,8 @@ deliberate paired rollback requires an external monotonic anchor.
 Removing both files is a deliberate operator reset. Before doing so, prove the
 previous placement is stopped, quiesce or contain every supervisor and driver
 worker, and reconcile the placement with the control plane. Archive the
-expiry sidecars with the retired placement's history before reprovisioning.
+expiry sidecars and acknowledgement cursor with the retired placement's
+history before reprovisioning.
 Reprovision only with a fresh verified placement at a current epoch and
 incarnation.
 
@@ -267,11 +285,14 @@ multiple instances, so the platform watchdog remains necessary. Each
 synchronous driver call has a bounded wait. Expiry of that wait disables further admission on the binding
 and starts a separate escalation attempt. Rust cannot cancel a blocked driver
 call. Each binding can retain one timed-out driver worker and one escalation worker.
-During a save with an armed generation, a scoped worker initiates a
-stop if the write outlasts half of `L` or the shorter binding timeout.
-The runner joins the worker before it can arm again, and a timed-out save
-fences the binding. The rest of `L` covers guard scheduling and stop dispatch.
-Native qualification still has to measure that budget and the watchdog.
+During a save with an armed generation, a scoped worker polls the
+suspend-counting clock at a configured interval of at most a quarter of `L`.
+It initiates stop only once the installed arm is due, and retries an
+uncertain result while the save remains blocked. The runner joins the worker
+before it can arm again. The binding retains the total attempt count and the
+last 16 results. Native qualification must measure scheduling and dispatch
+within `L` and physical completion within `S`. The native watchdog remains
+necessary if a driver clock read or stop call itself hangs.
 An in-process lease blocks replacement for the same ownership handle while
 either worker remains active. A halt result obtained while a mutation is
 pending leaves inventory unknown. Once the mutation returns, the binding reads

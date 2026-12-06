@@ -1,4 +1,4 @@
-use crate::renewal::{Journal, RenewalPolicy};
+use crate::renewal::{ConfigurationInput, Journal, RenewalPolicy};
 use crate::{
     AppliedPlacement, Deadline, Placement, ProtectedLeaseExpired, Report, Request, Target,
 };
@@ -18,6 +18,11 @@ const HEADER: usize = MAGIC.len() + 1 + 32;
 const MAX_SIZE: usize = 32768;
 const DIGEST_SIZE: usize = 32;
 const TRANSITION_MAGIC: &[u8; 4] = b"CNVT";
+pub const EXPIRY_BATCH: usize = 32;
+
+pub(crate) fn expiry_order(expiry: ProtectedLeaseExpired) -> (u64, crate::Instant, uuid::Uuid) {
+    (expiry.origin.supervisor, expiry.due, expiry.execution)
+}
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 struct Floor {
@@ -235,26 +240,56 @@ pub trait Store {
     /// Idempotently persist an occurrence keyed by execution, independently
     /// of the replaceable authority record.
     fn save_expiry(&mut self, expiry: ProtectedLeaseExpired) -> Result<(), RecordError>;
+    /// Fetch at most one batch, oldest first.
     fn load_expiries(&self) -> Result<Vec<ProtectedLeaseExpired>, RecordError>;
+    /// Acknowledge a contiguous prefix of the current batch after consumption.
+    fn acknowledge_expiries(&mut self, through: ProtectedLeaseExpired) -> Result<(), RecordError>;
 }
 
 /// One-use capability issued by the placement path for a newly placed workload.
 /// Recreating it for an existing placement requires operator reprovisioning.
-pub struct FirstPlacement(AppliedPlacement, SupervisorToken);
+pub struct FirstPlacement {
+    placement: AppliedPlacement,
+    owner: SupervisorToken,
+    renewal_policy: Option<RenewalPolicy>,
+}
 
 impl FirstPlacement {
     pub fn from_verified_new_placement(
         placement: AppliedPlacement,
         owner: SupervisorToken,
     ) -> Self {
-        Self(placement, owner)
+        Self {
+            placement,
+            owner,
+            renewal_policy: None,
+        }
+    }
+
+    /// Pin the authenticated configuration while provisioning the placement,
+    /// before renewal traffic can reach its binding.
+    pub fn with_renewal_configuration(
+        mut self,
+        config: ConfigurationInput<'_>,
+    ) -> Result<Self, RecordError> {
+        let identity = config
+            .verify()
+            .map_err(|_| RecordError::ReceiptMismatch)?
+            .identity();
+        if identity.installation != self.placement.target.installation
+            || identity.epoch != self.placement.placement.epoch
+        {
+            return Err(RecordError::ReceiptMismatch);
+        }
+        self.renewal_policy = Some(identity.policy);
+        Ok(self)
     }
 
     pub fn initial_record(self) -> Record {
         Record {
-            supervisor_token: Some(self.1),
-            target: self.0.target,
-            placement: self.0.placement,
+            supervisor_token: Some(self.owner),
+            target: self.placement.target,
+            placement: self.placement.placement,
             admitted: true,
             required_revocation: 0,
             applied_revocation: 0,
@@ -265,7 +300,7 @@ impl FirstPlacement {
             duration_ns: 0,
             deadline: None,
             last_report: None,
-            renewal_policy: None,
+            renewal_policy: self.renewal_policy,
             renewal_term: 0,
             renewal_disabled: false,
             renewal_journal: None,
@@ -319,6 +354,37 @@ impl FileStore {
             .to_os_string();
         prefix.push(".expired-");
         Ok(prefix)
+    }
+
+    fn expiry_cursor_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_os_string();
+        path.push(".expiry-cursor");
+        path.into()
+    }
+
+    fn expiry_cursor(&self) -> Result<Option<ProtectedLeaseExpired>, RecordError> {
+        match Self::read_expiry(&self.expiry_cursor_path()) {
+            Ok(expiry) => Ok(Some(expiry)),
+            Err(RecordError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn expiry_files(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<PathBuf, RecordError>>, RecordError> {
+        let prefix = self.expiry_prefix()?;
+        Ok(self
+            .directory()?
+            .read_dir()?
+            .filter_map(move |entry| match entry {
+                Ok(entry) => entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(prefix.as_encoded_bytes())
+                    .then(|| Ok(entry.path())),
+                Err(error) => Some(Err(error.into())),
+            }))
     }
 
     fn read_expiry(path: &std::path::Path) -> Result<ProtectedLeaseExpired, RecordError> {
@@ -380,6 +446,12 @@ impl Store for FileStore {
     }
 
     fn save_expiry(&mut self, expiry: ProtectedLeaseExpired) -> Result<(), RecordError> {
+        if self
+            .expiry_cursor()?
+            .is_some_and(|cursor| expiry_order(expiry) <= expiry_order(cursor))
+        {
+            return Ok(());
+        }
         let mut name = self.expiry_prefix()?;
         name.push(expiry.execution.to_string());
         let directory = self.directory()?;
@@ -400,23 +472,48 @@ impl Store for FileStore {
     }
 
     fn load_expiries(&self) -> Result<Vec<ProtectedLeaseExpired>, RecordError> {
-        let prefix = self.expiry_prefix()?;
-        let mut evidence = Vec::new();
-        for entry in self.directory()?.read_dir()? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(prefix.as_encoded_bytes())
-            {
-                evidence.push(Self::read_expiry(&entry.path())?);
+        let cursor = self.expiry_cursor()?.map(expiry_order);
+        let mut evidence = Vec::with_capacity(EXPIRY_BATCH);
+        for path in self.expiry_files()? {
+            let expiry = Self::read_expiry(&path?)?;
+            let key = expiry_order(expiry);
+            if cursor.is_none_or(|cursor| key > cursor) {
+                let position = evidence.partition_point(|entry| expiry_order(*entry) < key);
+                if position < EXPIRY_BATCH {
+                    if evidence.len() == EXPIRY_BATCH {
+                        evidence.pop();
+                    }
+                    evidence.insert(position, expiry);
+                }
             }
         }
         if !evidence.is_empty() {
             File::open(self.directory()?)?.sync_all()?;
         }
-        evidence.sort_by_key(|expiry| (expiry.origin.supervisor, expiry.due, expiry.execution));
         Ok(evidence)
+    }
+
+    fn acknowledge_expiries(&mut self, through: ProtectedLeaseExpired) -> Result<(), RecordError> {
+        let cutoff = expiry_order(through);
+        if self
+            .expiry_cursor()?
+            .is_none_or(|cursor| expiry_order(cursor) < cutoff)
+        {
+            if !self.load_expiries()?.contains(&through) {
+                return Err(RecordError::ReceiptMismatch);
+            }
+            let bytes = serde_json::to_vec(&through).map_err(|_| RecordError::Malformed)?;
+            // Return paths interrupted during compaction to this durable cursor.
+            self.write(&self.expiry_cursor_path(), &bytes, true)?;
+        }
+        for path in self.expiry_files()? {
+            let path = path?;
+            if expiry_order(Self::read_expiry(&path)?) <= cutoff {
+                std::fs::remove_file(path)?;
+            }
+        }
+        File::open(self.directory()?)?.sync_all()?;
+        Ok(())
     }
 }
 
@@ -595,5 +692,43 @@ mod tests {
             FileStore::new(path).load_expiries().unwrap(),
             [previous, current]
         );
+    }
+
+    #[test]
+    fn expiry_acknowledgement_bounds_reads_and_survives_interrupted_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority");
+        let mut store = FileStore::new(path.clone());
+        let evidence: Vec<_> = (0..EXPIRY_BATCH + 2)
+            .map(|index| ProtectedLeaseExpired {
+                execution: Uuid::from_u128(index as u128 + 1),
+                origin: ClockOrigin {
+                    boot: Uuid::from_u128(2),
+                    supervisor: 3,
+                },
+                due: Instant(index as u64 + 1),
+            })
+            .collect();
+        for &expiry in evidence.iter().rev() {
+            store.save_expiry(expiry).unwrap();
+        }
+        assert_eq!(store.load_expiries().unwrap(), evidence[..EXPIRY_BATCH]);
+        assert!(store.acknowledge_expiries(evidence[EXPIRY_BATCH]).is_err());
+        let last = evidence[EXPIRY_BATCH - 1];
+        let old_sidecar = dir
+            .path()
+            .join(format!("authority.expired-{}", last.execution));
+        let bytes = std::fs::read(&old_sidecar).unwrap();
+        store.acknowledge_expiries(last).unwrap();
+        assert!(!old_sidecar.exists());
+
+        // A crash after the cursor sync but before this unlink leaves this file.
+        std::fs::write(&old_sidecar, bytes).unwrap();
+        let mut reopened = FileStore::new(path);
+        assert_eq!(reopened.load_expiries().unwrap(), evidence[EXPIRY_BATCH..]);
+        reopened.acknowledge_expiries(last).unwrap();
+        reopened.save_expiry(last).unwrap();
+        assert!(!old_sidecar.exists());
+        assert_eq!(reopened.load_expiries().unwrap(), evidence[EXPIRY_BATCH..]);
     }
 }

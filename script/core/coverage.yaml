@@ -2439,7 +2439,9 @@ coverage:
       - feature:lease-node-live-placement-watermarks
     checks:
       - job: core/host-supervisor
-        tests: [supervision::renewal_tests::renewal_checks_execution_admission_and_local_journal]
+        tests:
+          - supervision::renewal_tests::renewal_checks_execution_admission_and_local_journal
+          - supervision::renewal_tests::watermark_only_update_keeps_the_older_arm_request
   - capabilities:
       - supervisor-outcome:JournalFull
       - feature:lease-node-bounded-journal
@@ -2467,9 +2469,12 @@ coverage:
 
   - capabilities:
       - feature:lease-renewal-applied-trust-revision
+      - feature:lease-renewal-provisioned-first-trust
     checks:
       - job: core/host-supervisor
-        tests: [supervision::renewal_tests::applied_keys_bind_both_verification_and_consumption]
+        tests:
+          - supervision::renewal_tests::applied_keys_bind_both_verification_and_consumption
+          - supervision::renewal_tests::configuration_delivery_cannot_create_the_first_pin
   - capabilities:
       - trait:SupervisorStore.save_expiry
       - trait:SupervisorStore.load_expiries
@@ -2479,6 +2484,12 @@ coverage:
         tests:
           - supervision::renewal_tests::expiry_is_published_only_after_durable_evidence_and_keeps_history
           - canaveral_supervisor::record::tests::expiry_files_survive_boot_changes_and_deduplicate_by_execution
+  - capabilities:
+      - trait:SupervisorStore.acknowledge_expiries
+      - feature:lease-expiry-acknowledgement-and-compaction
+    checks:
+      - job: core/host-supervisor
+        tests: [canaveral_supervisor::record::tests::expiry_acknowledgement_bounds_reads_and_survives_interrupted_compaction]
   - capabilities:
       - feature:lease-renewal-stalled-storage-stop
     checks:
