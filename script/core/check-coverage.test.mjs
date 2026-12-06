@@ -91,7 +91,7 @@ test('lease inventory rejects a missing configuration before starting TLC', () =
     copyFileSync(new URL('../../models/lease/check.sh', import.meta.url), runner);
     const result = spawnSync('sh', [runner, 'inventory'], { encoding: 'utf8' });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /Missing TLC configuration or module: KernelBase.cfg/);
+    assert.match(result.stderr, /^Missing TLC configuration or module: \w+\.cfg \/ \w+\.tla\n$/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

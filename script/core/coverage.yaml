@@ -577,6 +577,48 @@ coverage:
 
   # Bounded model evidence. The lease acceptance table records the remaining gates.
   - capabilities:
+      - feature:lease-model-proof-ordinary-renewal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::full/OrdinaryRenewal/none/pass
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-renewal-deadline
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/OrdinaryRenewal/receipt-clock/Deadline
+  - capabilities:
+      - feature:lease-model-mutation-ordinary-renewal-signing
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::mutations/OrdinaryRenewal/ignore-effective/Certified
+          - lease-model::mutations/OrdinaryRenewal/sign-inherited/Certified
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-delivery
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoDelayed/NoDelayed
+          - lease-model::witnesses/OrdinaryRenewal/none/NoReorder/NoReorder
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-turnover
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoInherited/NoInherited
+          - lease-model::witnesses/OrdinaryRenewal/none/NoTermRetry/NoTermRetry
+          - lease-model::witnesses/OrdinaryRenewal/none/NoCommittedBeforeReplyCrash/NoCommittedBeforeReplyCrash
+  - capabilities:
+      - feature:lease-model-witness-ordinary-renewal-roster-refusal
+    checks:
+      - job: core/lease-protocol-model
+        tests:
+          - lease-model::witnesses/OrdinaryRenewal/none/NoJointInFlight/NoJointInFlight
+          - lease-model::witnesses/OrdinaryRenewal/none/NoLearnerAfterRestart/NoLearnerAfterRestart
+          - lease-model::witnesses/OrdinaryRenewal/none/NoOverwrittenAfterRestart/NoOverwrittenAfterRestart
+  - capabilities:
       - feature:lease-model-proof-reservation-kernel
     checks:
       - job: core/lease-protocol-model

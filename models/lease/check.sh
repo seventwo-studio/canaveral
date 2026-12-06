@@ -90,6 +90,14 @@ check() (
 )
 
 proofs() {
+    check OrdinaryRenewal OrdinaryRenewal none pass
+    check OrdinaryRenewal OrdinaryRenewal receipt-clock Deadline
+    check OrdinaryRenewal OrdinaryRenewal ignore-effective Certified
+    check OrdinaryRenewal OrdinaryRenewal sign-inherited Certified
+    for target in NoDelayed NoReorder NoInherited NoTermRetry NoCommittedBeforeReplyCrash \
+        NoJointInFlight NoLearnerAfterRestart NoOverwrittenAfterRestart; do
+        check OrdinaryRenewal OrdinaryRenewal none "$target" "$target"
+    done
     for name in KernelBase KernelInduction KernelRun KernelPairBase KernelPairInduction; do
         check "$name" ReservationKernel none pass
     done
