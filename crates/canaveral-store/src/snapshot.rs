@@ -21,7 +21,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CNVSNP03";
+const MAGIC: &[u8; 8] = b"CNVSNP04";
 const FOOTER: u64 = 16;
 const CHUNK: usize = 64 * 1024;
 pub(crate) const MAX_FRAME: u64 = 32 * 1024 * 1024;
@@ -209,6 +209,7 @@ pub(crate) struct Header {
     floor: u64,
     latest: u64,
     records: u64,
+    control: crate::replication::ControlState,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -379,6 +380,9 @@ fn envelope(
     {
         return Err(invalid("invalid snapshot members"));
     }
+    if !header.control.valid_snapshot(identity, id, membership) {
+        return Err(invalid("invalid snapshot control state"));
+    }
     Ok((header, body))
 }
 
@@ -405,6 +409,7 @@ pub(crate) async fn build(db: &Database) -> io::Result<Snapshot> {
                 )
                 .map_err(sql)?;
             let header = Header {
+                control: crate::replication::control_state(&tx).map_err(io_error)?,
                 raft_format: crate::database::RAFT_FORMAT,
                 installation: identity.installation_id,
                 epoch: identity.epoch,
@@ -667,6 +672,7 @@ pub(crate) async fn install(
                 #[cfg(test)]
                 handle.fault.as_ref(),
             )?;
+            crate::replication::save_control_state(&tx, &header.control).map_err(io_error)?;
             save_raft_state(&tx, APPLIED, &header.meta.last_log_id.unwrap()).map_err(io_error)?;
             save_raft_state(&tx, MEMBERSHIP, &header.meta.last_membership).map_err(io_error)?;
             tx.execute(
@@ -881,6 +887,7 @@ async fn preflight_rejects_malformed_bodies_with_valid_checksums() {
     let wrong = Header {
         raft_format: crate::database::RAFT_FORMAT - 1,
         meta: header.meta.clone(),
+        control: header.control.clone(),
         ..header
     };
     write_frame(&mut incompatible, &[&encode(&wrong).unwrap()]).unwrap();

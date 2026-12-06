@@ -279,6 +279,7 @@ impl Server {
             health: |_| {
                 Box::pin(async {
                     Ok(StoreHealth {
+                        peer_progress: Default::default(),
                         schema_version: 0,
                         raft_running: true,
                         size_bytes: 0,
