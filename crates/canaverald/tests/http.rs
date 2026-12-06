@@ -684,7 +684,6 @@ impl Fixture {
         let other = project(&s, foreign.actor, foreign_org, 30).await;
         let mut auth = HashMap::from([
             ("operator", operator.auth),
-            ("operator_pending_first_owner", Auth::default()),
             ("organisation_owner", owner.auth),
             ("foreign_organisation_owner", foreign.auth),
             ("unauthenticated", Auth::default()),
@@ -759,7 +758,6 @@ impl Fixture {
             time(),
         )
         .await;
-        auth.insert("operator_pending_first_owner", auth["operator"].clone());
         proposal(
             &s,
             actors[0],
@@ -875,23 +873,20 @@ fn route_case(template: &str, operation: &str, actor: &str, f: &Fixture) -> Case
             (operation == "editOrganisationMember").then(|| json!({"role": "member"}))
         }
         "issueSetupCredential" => {
-            ids.insert(
-                "setupId",
-                if actor == "operator_pending_first_owner" {
-                    id(905)
-                } else {
-                    id(904)
-                },
-            );
-            let member = if actor == "operator_pending_first_owner" {
-                ids.insert("organisationId", id(11));
-                id(1)
-            } else {
-                id(8)
-            };
+            ids.insert("setupId", id(904));
             Some(
-                json!({"memberId": member, "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800}),
+                json!({"memberId": id(8), "token": credential(CredentialKind::Setup), "expiresAt": time() + 1800}),
             )
+        }
+        "issueFirstOwnerSetup" => {
+            if matches!(actor, "operator" | "operator_member") {
+                ids.insert("organisationId", id(11));
+            }
+            Some(json!({
+                "id": if actor == "operator_member" { id(905) } else { id(906) },
+                "token": credential(CredentialKind::Setup),
+                "expiresAt": time() + 1800
+            }))
         }
         "createProject" => {
             ids.insert("projectId", id(906));
@@ -1001,6 +996,64 @@ async fn openapi_conformance() {
 }
 
 #[tokio::test]
+async fn first_owner_setup_receipt_replays_after_redemption() {
+    let f = Fixture::build().await;
+    let server = f.serve().await;
+    let org = id(11);
+    let path = format!("/organisations/{org}/first-owner-setup");
+    let operator = f.auth("operator");
+    let token = credential(CredentialKind::Setup);
+    let body = json!({
+        "id": id(905), "token": token, "expiresAt": time() + 1800, "note": "Replacement",
+    });
+    let operation = Uuid::new_v4();
+
+    server
+        .send_id(
+            Method::PUT,
+            &path,
+            operator,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+        .await
+        .assert_status(204);
+    server
+        .send(
+            Method::PUT,
+            "/auth/setup",
+            &Auth::default(),
+            Some(setup_body(&token)),
+            None,
+        )
+        .await
+        .assert_status(201);
+    server
+        .send_id(
+            Method::PUT,
+            &path,
+            operator,
+            Some(body.clone()),
+            None,
+            operation,
+        )
+        .await
+        .assert_status(204);
+    server
+        .send(Method::PUT, &path, operator, Some(body.clone()), None)
+        .await
+        .code(ErrorCode::FirstOwnerSetupComplete);
+    let mut changed = body;
+    changed["note"] = json!("Another note");
+    server
+        .send_id(Method::PUT, &path, operator, Some(changed), None, operation)
+        .await
+        .code(ErrorCode::OperationConflict);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn tenant_matrix() {
     for (method, template, operation) in operations() {
         let f = Fixture::build().await;
@@ -1024,15 +1077,7 @@ async fn tenant_matrix() {
                 };
                 accepted.iter().any(|entry| entry.as_str() == Some(role))
             };
-            let mut actors = f
-                .auth
-                .keys()
-                .copied()
-                .filter(|actor| match *actor {
-                    "operator_pending_first_owner" => name == "issueSetupCredential",
-                    _ => true,
-                })
-                .collect::<Vec<_>>();
+            let mut actors = f.auth.keys().copied().collect::<Vec<_>>();
             // Failures must see the state before any allowed edit or deletion.
             actors.sort_by_key(|actor| (is_allowed(*actor), *actor));
             for (index, actor) in actors.into_iter().enumerate() {
@@ -1148,6 +1193,22 @@ async fn tenant_matrix() {
                     && !is_allowed(actor)
                 {
                     reply.code(ErrorCode::NotFound);
+                }
+                if name == "issueFirstOwnerSetup" {
+                    if is_allowed(actor) {
+                        reply.assert_status(204);
+                    } else if matches!(
+                        actor,
+                        "unauthenticated"
+                            | "revoked_session"
+                            | "expired_setup"
+                            | "used_setup"
+                            | "usable_setup"
+                    ) {
+                        reply.code(ErrorCode::Unauthenticated);
+                    } else {
+                        reply.code(ErrorCode::NotFound);
+                    }
                 }
                 if !is_allowed(actor) {
                     assert!(
@@ -2060,13 +2121,19 @@ async fn cli_end_to_end() {
     )
     .await;
     let org = organisation["organisation"]["id"].as_str().unwrap();
+    assert_eq!(organisation["organisation"]["ownerSetup"], "pending");
+    let replaced = cli(&server, &operator_session, &["org", "replace-setup", org]).await;
     private_test_file(
         &owner_setup_path,
-        organisation["setupCredential"].as_str().unwrap(),
+        replaced["setupCredential"].as_str().unwrap(),
     );
     let mut args = vec!["setup"];
     args.extend(file(owner_setup_path.to_str().unwrap()));
     let owner = cli(&server, &owner_session, &args).await;
+    assert_eq!(
+        cli(&server, &operator_session, &["org", "show", org]).await["ownerSetup"],
+        "complete"
+    );
     cli(
         &server,
         &owner_session,
@@ -2300,7 +2367,9 @@ async fn existing_account_accepts_invitation() {
         )
         .await;
     response.assert_status(200);
-    assert_eq!(response.json().as_object().unwrap().len(), 6);
+    let organisation = response.json();
+    assert_eq!(organisation.as_object().unwrap().len(), 7);
+    assert_eq!(organisation["ownerSetup"], "complete");
     server
         .send(
             Method::GET,

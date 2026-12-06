@@ -40,7 +40,9 @@ inside an exclusive SQLite transaction.
 
 The log and vote use Openraft's serialization under the exact version pin.
 Changing that pin requires a checked migration of the persisted values and a
-bump to `raft_format`. Schema 2 adds that field.
+bump to `raft_format`. Schema 2 adds that field. Format 2 adds the first-owner
+setup state to organisation records and their persisted outcomes and changes.
+The store refuses format 1 prototype databases.
 Unversioned phase 0 prototype stores are refused because they may carry old
 domain commands and voter shapes. Voter data carries the node ID and an
 optional address list.

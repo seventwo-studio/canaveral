@@ -483,7 +483,6 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
         Identity::Person { account, operator } => {
             let mut organisation_role = None;
             let mut project_role = None;
-            let mut pending_first_owner = false;
             visible |= operator
                 && matches!(
                     target,
@@ -502,22 +501,6 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                                 ..
                             })
                     );
-                    if let Target::Object(
-                        object @ Object {
-                            collection: Collection::OrganisationMembers { .. },
-                            ..
-                        },
-                    ) = target
-                    {
-                        if action == Action::IssueSetup
-                            && organisation(reader, org_id)?
-                                .is_some_and(|org| org.member_count == 1)
-                        {
-                            pending_first_owner = matches!(object_resource(reader, object)?,
-                                Some(Resource::OrganisationMember(value))
-                                    if value.role == OrganisationRole::Owner && value.account_id.is_none());
-                        }
-                    }
                 }
                 if organisation(reader, org_id)?
                     .is_some_and(|org| org.state == OrganisationState::Active)
@@ -562,7 +545,6 @@ fn check(reader: &impl Reader, identity: Identity, action: Action, target: Targe
                 operator,
                 organisation: organisation_role,
                 project: project_role,
-                pending_first_owner,
             }
         }
     };
@@ -1103,6 +1085,12 @@ fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> De
             return Err(StoreError::Corrupt.into());
         }
         for mut record in rows {
+            if matches!(record.change, Change::OwnerSetupCompleted { .. })
+                && scope.watch != WatchScope::Installation
+            {
+                cursor = record.cursor;
+                continue;
+            }
             if let Some((action, target)) = watch_target(scope.watch, record.subject) {
                 match check(reader, identity, action, target) {
                     Ok(()) if records.len() == limit => {
@@ -1113,6 +1101,11 @@ fn change_snapshot(reader: &impl Reader, scope: Scope, mut cursor: Cursor) -> De
                         })
                     }
                     Ok(()) => {
+                        if let Change::OwnerSetupCompleted { organisation } = record.change {
+                            record.change = Change::Upsert {
+                                resource: Resource::Organisation(organisation),
+                            };
+                        }
                         if let Change::Upsert { resource } = &mut record.change {
                             project_member_name(reader, resource).map_err(projection_failure)?;
                         }
