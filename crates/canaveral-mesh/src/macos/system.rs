@@ -33,6 +33,7 @@ const RTF_BLACKHOLE: i32 = 0x1000;
 const RTF_IFSCOPE: i32 = 0x100_0000;
 const RTA_DST: i32 = 1;
 const RTA_GATEWAY: i32 = 2;
+#[cfg(test)]
 const RTA_NETMASK: i32 = 4;
 const RTA_IFP: i32 = 16;
 const RTA_IFA: i32 = 32;
@@ -638,20 +639,22 @@ impl Route {
     }
 }
 
-fn parse_route(bytes: &[u8]) -> io::Result<Route> {
-    let mut addresses = bytes
-        .get(HEADER..)
-        .ok_or_else(|| invalid("short PF_ROUTE message"))?;
-    let bits = i32_at(bytes, ADDRS);
+const RTAX_DST: usize = 0;
+const RTAX_NETMASK: usize = 2;
+const RTAX_IFA: usize = 5;
+const RTAX_BRD: usize = 7;
+const ADDRESS_SLOTS: usize = libc::RTAX_MAX as usize;
+
+/// The sockaddrs that follow a routing message header, by RTAX slot.
+/// Unknown address bits and trailing bytes are refused.
+fn sockaddrs(mut addresses: &[u8], bits: i32) -> io::Result<[Option<&[u8]>; ADDRESS_SLOTS]> {
     if bits & !((1 << libc::RTAX_MAX) - 1) != 0 {
         return Err(invalid("unknown PF_ROUTE address bits"));
     }
-    let mut destination = None;
-    let mut mask = None;
+    let mut fields = [None; ADDRESS_SLOTS];
     let mut last = 0;
-    for slot in 0..libc::RTAX_MAX {
-        let bit = 1 << slot;
-        if bits & bit == 0 {
+    for (slot, field) in fields.iter_mut().enumerate() {
+        if bits & (1 << slot) == 0 {
             continue;
         }
         let len = usize::from(
@@ -659,43 +662,12 @@ fn parse_route(bytes: &[u8]) -> io::Result<Route> {
                 .first()
                 .ok_or_else(|| invalid("missing route sockaddr"))?,
         );
-        let field = addresses
-            .get(..len)
-            .ok_or_else(|| invalid("short route sockaddr"))?;
+        *field = Some(
+            addresses
+                .get(..len)
+                .ok_or_else(|| invalid("short route sockaddr"))?,
+        );
         last = len;
-        match bit {
-            RTA_DST => {
-                destination = match field.get(1).copied().map(i32::from) {
-                    Some(libc::AF_INET) => field
-                        .get(4..8)
-                        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
-                        .map(IpAddr::from),
-                    Some(libc::AF_INET6) => field
-                        .get(8..24)
-                        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-                        .map(IpAddr::from),
-                    _ => None,
-                }
-            }
-            RTA_NETMASK => {
-                let (offset, width) = if destination.is_some_and(|ip| ip.is_ipv4()) {
-                    (4, 4)
-                } else {
-                    (8, 16)
-                };
-                let mut value = [0u8; 16];
-                for (input, output) in field.iter().skip(offset).zip(&mut value[..width]) {
-                    *output = *input;
-                }
-                let value = u128::from_be_bytes(value);
-                let length = value.leading_ones();
-                if value.count_ones() != length {
-                    return Err(invalid("noncontiguous native route mask"));
-                }
-                mask = Some(length as u8);
-            }
-            _ => {}
-        }
         // XNU pads between addresses but may omit padding on the last one.
         if bits >> (slot + 1) != 0 {
             addresses = addresses
@@ -708,12 +680,55 @@ fn parse_route(bytes: &[u8]) -> io::Result<Route> {
     if rest.len() > aligned(last) - last || rest.iter().any(|&byte| byte != 0) {
         return Err(invalid("trailing bytes after PF_ROUTE addresses"));
     }
+    Ok(fields)
+}
+
+/// The IPv4 or IPv6 address in a sockaddr, if it holds one.
+fn sockaddr_ip(field: &[u8]) -> Option<IpAddr> {
+    match field.get(1).copied().map(i32::from) {
+        Some(libc::AF_INET) => field
+            .get(4..8)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(IpAddr::from),
+        Some(libc::AF_INET6) => field
+            .get(8..24)
+            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+            .map(IpAddr::from),
+        _ => None,
+    }
+}
+
+fn netmask(field: &[u8], ipv4: bool) -> io::Result<u8> {
+    let (offset, width) = if ipv4 { (4, 4) } else { (8, 16) };
+    let mut value = [0u8; 16];
+    for (input, output) in field.iter().skip(offset).zip(&mut value[..width]) {
+        *output = *input;
+    }
+    let value = u128::from_be_bytes(value);
+    let length = value.leading_ones();
+    if value.count_ones() != length {
+        return Err(invalid("noncontiguous native route mask"));
+    }
+    Ok(length as u8)
+}
+
+fn parse_route(bytes: &[u8]) -> io::Result<Route> {
+    let fields = sockaddrs(
+        bytes
+            .get(HEADER..)
+            .ok_or_else(|| invalid("short PF_ROUTE message"))?,
+        i32_at(bytes, ADDRS),
+    )?;
+    let destination = fields[RTAX_DST]
+        .and_then(sockaddr_ip)
+        .ok_or_else(|| invalid("missing IPv4 or IPv6 route destination"))?;
     Ok(Route {
         flags: i32_at(bytes, FLAGS),
         index: u16::from_ne_bytes(bytes[INDEX..INDEX + 2].try_into().unwrap()),
-        destination: destination
-            .ok_or_else(|| invalid("missing IPv4 or IPv6 route destination"))?,
-        mask,
+        destination,
+        mask: fields[RTAX_NETMASK]
+            .map(|field| netmask(field, destination.is_ipv4()))
+            .transpose()?,
         expires: i32_at(bytes, EXPIRE),
     })
 }
@@ -742,20 +757,70 @@ pub(super) struct Owned<'a> {
     pub local: &'a std::collections::BTreeSet<IpAddr>,
 }
 
+/// How a route's destination range relates to an overlay prefix.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Relation {
+    /// No address in common.
+    Apart,
+    /// Inside the prefix and at least as specific: the guard itself, a
+    /// route equal to it, or a more specific one.
+    Inside,
+    /// Less specific than the prefix and covering it, but not a default.
+    Covering,
+    /// A default route (length 0), which covers every prefix.
+    Default,
+}
+
 impl Route {
+    fn relation(&self, prefix: OverlayPrefix) -> Relation {
+        if self.destination.is_ipv4() != prefix.network.is_ipv4() {
+            return Relation::Apart;
+        }
+        let bits = if self.destination.is_ipv4() { 32 } else { 128 };
+        // XNU treats a route without a netmask as a host route.
+        let length = match self.mask {
+            Some(mask) if self.flags & RTF_HOST == 0 => mask,
+            _ => bits,
+        };
+        if length >= prefix.length {
+            if prefix.contains(self.destination) {
+                Relation::Inside
+            } else {
+                Relation::Apart
+            }
+        } else if length == 0 {
+            Relation::Default
+        } else if super::mask(self.destination, length) == super::mask(prefix.network, length) {
+            Relation::Covering
+        } else {
+            Relation::Apart
+        }
+    }
+
     /// True when this route can carry traffic for an address in `prefix`
     /// on a path other than the guard or the owned utun.
+    ///
+    /// Unscoped lookups pick the longest match, so an unscoped route that is
+    /// less specific than the guard never wins. A scoped lookup (a socket
+    /// bound to an interface, or to an address on it) prefers that
+    /// interface's scoped route, so a scoped route that overlaps the prefix
+    /// can bypass the guard however wide it is. The one exception is a
+    /// scoped default route: XNU's scoped lookup (`rt_lookup_common`) keeps
+    /// the unscoped result when the scoped one is a default route and the
+    /// unscoped one is not, so the guard wins over every interface's scoped
+    /// default. The hosted fixture checks that rule on the runner.
     fn shadows(&self, prefix: OverlayPrefix, loopback: u16, owned: Option<&Owned<'_>>) -> bool {
-        let specific =
-            self.flags & RTF_HOST != 0 || self.mask.is_none_or(|mask| mask >= prefix.length);
-        if !prefix.contains(self.destination) || !specific {
+        let relation = self.relation(prefix);
+        if matches!(relation, Relation::Apart | Relation::Default) {
             return false;
         }
-        // A reject or blackhole route never carries a packet. A scoped route
-        // does: XNU can select it for a socket bound to its interface, so it
-        // gets no exemption.
+        // A reject or blackhole route never carries a packet.
         if self.flags & (RTF_REJECT | RTF_BLACKHOLE) != 0 {
             return false;
+        }
+        if relation == Relation::Covering {
+            return self.flags & RTF_IFSCOPE != 0
+                && owned.is_none_or(|owned| self.index != owned.tunnel);
         }
         let Some(owned) = owned else {
             return true;
@@ -888,21 +953,71 @@ impl RouteMonitor {
 }
 
 const RTM_CHANGE: u8 = 3;
+const RTM_LOSING: u8 = 5;
+const RTM_REDIRECT: u8 = 6;
+const RTM_MISS: u8 = 7;
+const RTM_LOCK: u8 = 8;
+const RTM_OLDADD: u8 = 9;
+const RTM_OLDDEL: u8 = 0xa;
+const RTM_RESOLVE: u8 = 0xb;
+const RTM_NEWADDR: u8 = 0xc;
+const RTM_DELADDR: u8 = 0xd;
+const RTM_IFINFO: u8 = 0xe;
+const RTM_NEWMADDR: u8 = 0xf;
+const RTM_DELMADDR: u8 = 0x10;
+const RTM_GET_SILENT: u8 = 0x11;
+const RTM_IFINFO2: u8 = 0x12;
+const RTM_NEWMADDR2: u8 = 0x13;
+const RTM_GET2: u8 = 0x14;
+const RTM_GET_EXT: u8 = 0x15;
+const IFA_HEADER: usize = size_of::<libc::ifa_msghdr>();
+const IFA_ADDRS: usize = offset_of!(libc::ifa_msghdr, ifam_addrs);
 
+impl Route {
+    /// Whether a change to this route can alter forwarding for `prefix`:
+    /// anything inside it, and a scoped route that covers it. An unscoped
+    /// covering route or a default route cannot while the guard exists, and
+    /// a change to the guard is inside the prefix.
+    fn alters(&self, prefix: OverlayPrefix) -> bool {
+        match self.relation(prefix) {
+            Relation::Inside => true,
+            Relation::Covering => self.flags & RTF_IFSCOPE != 0,
+            Relation::Apart | Relation::Default => false,
+        }
+    }
+}
+
+/// Whether one routing socket message can alter forwarding for a prefix.
+/// Route changes, redirects, losing and resolve notices, and interface
+/// address changes count when they concern a prefix. Lookups, misses,
+/// metric locks, interface state and multicast membership do not. A
+/// damaged or unknown message counts.
 fn route_message_touches(message: &[u8], prefixes: &[OverlayPrefix]) -> bool {
-    if message.len() < HEADER
+    if message.len() < 4
         || message[VERSION] != libc::RTM_VERSION as u8
         || usize::from(u16::from_ne_bytes([message[0], message[1]])) != message.len()
     {
         return true;
     }
     match message[TYPE] {
-        RTM_ADD | RTM_DELETE | RTM_CHANGE => parse_route(message).map_or(true, |route| {
-            prefixes
-                .iter()
-                .any(|prefix| prefix.contains(route.destination))
+        RTM_ADD | RTM_DELETE | RTM_CHANGE | RTM_LOSING | RTM_REDIRECT | RTM_OLDADD | RTM_OLDDEL
+        | RTM_RESOLVE => parse_route(message).map_or(true, |route| {
+            prefixes.iter().any(|&prefix| route.alters(prefix))
         }),
-        _ => false,
+        RTM_NEWADDR | RTM_DELADDR => message
+            .get(IFA_HEADER..)
+            .ok_or_else(|| invalid("short interface address message"))
+            .and_then(|addresses| sockaddrs(addresses, i32_at(message, IFA_ADDRS)))
+            .map_or(true, |fields| {
+                [fields[RTAX_IFA], fields[RTAX_BRD]]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(sockaddr_ip)
+                    .any(|address| prefixes.iter().any(|prefix| prefix.contains(address)))
+            }),
+        RTM_GET | RTM_GET2 | RTM_GET_SILENT | RTM_GET_EXT | RTM_MISS | RTM_LOCK | RTM_IFINFO
+        | RTM_IFINFO2 | RTM_NEWMADDR | RTM_DELMADDR | RTM_NEWMADDR2 => false,
+        _ => true,
     }
 }
 
@@ -1284,6 +1399,182 @@ mod tests {
         // Without an owned utun every unscoped live route inside counts.
         assert!(route(host, tunnel, peer, None).shadows(prefix, loopback, None));
         assert!(!planted[9].shadows(prefix, loopback, None));
+
+        // Less specific routes: only a scoped one that covers the prefix
+        // can win a scoped lookup over the guard, and a scoped default
+        // cannot (XNU keeps the more specific unscoped result).
+        let wide = IpAddr::from([198, 18, 0, 0]);
+        let scoped = RTF_UP | RTF_IFSCOPE;
+        let tolerated = [
+            route(scoped | RTF_GATEWAY, other, [0, 0, 0, 0].into(), Some(0)),
+            route(scoped | RTF_GATEWAY, loopback, [0, 0, 0, 0].into(), Some(0)),
+            route(RTF_UP | RTF_GATEWAY, other, wide, Some(16)),
+            route(scoped | RTF_REJECT, other, wide, Some(16)),
+            route(scoped | RTF_BLACKHOLE, loopback, wide, Some(15)),
+            route(scoped, tunnel, wide, Some(16)),
+            route(scoped, other, [198, 19, 0, 0].into(), Some(16)),
+            route(scoped, other, "fd42::".parse().unwrap(), Some(16)),
+        ];
+        for route in &tolerated {
+            assert!(!route.shadows(prefix, loopback, Some(&owned)), "{route:?}");
+        }
+        let covering = [
+            route(scoped, other, wide, Some(16)),
+            route(scoped | RTF_GATEWAY, other, [192, 0, 0, 0].into(), Some(3)),
+            route(scoped, loopback, [198, 18, 220, 0].into(), Some(23)),
+        ];
+        for route in &covering {
+            assert!(route.shadows(prefix, loopback, Some(&owned)), "{route:?}");
+            assert!(route.shadows(prefix, loopback, None), "{route:?}");
+        }
+        assert!(route(scoped, tunnel, wide, Some(16)).shadows(prefix, loopback, None));
+    }
+
+    /// A route message with a netmask and flags.
+    fn masked_message(kind: u8, destination: IpAddr, mask: u8, flags: i32) -> Vec<u8> {
+        let mut bytes = vec![0u8; HEADER];
+        bytes[VERSION] = libc::RTM_VERSION as u8;
+        bytes[TYPE] = kind;
+        bytes[FLAGS..FLAGS + 4].copy_from_slice(&flags.to_ne_bytes());
+        bytes[ADDRS..ADDRS + 4].copy_from_slice(&(RTA_DST | RTA_NETMASK).to_ne_bytes());
+        let netmask = match destination {
+            IpAddr::V4(_) => IpAddr::from(
+                (u32::MAX.checked_shl(32 - u32::from(mask)).unwrap_or(0)).to_be_bytes(),
+            ),
+            IpAddr::V6(_) => IpAddr::from(
+                (u128::MAX.checked_shl(128 - u32::from(mask)).unwrap_or(0)).to_be_bytes(),
+            ),
+        };
+        for address in [destination, netmask] {
+            let address = sockaddr(address);
+            let start = bytes.len();
+            bytes.extend(&address);
+            bytes.resize(start + aligned(address.len()), 0);
+        }
+        let length = bytes.len() as u16;
+        bytes[..2].copy_from_slice(&length.to_ne_bytes());
+        bytes
+    }
+
+    /// An interface address message carrying one address.
+    fn address_message(kind: u8, address: IpAddr) -> Vec<u8> {
+        let mut bytes = vec![0u8; IFA_HEADER];
+        bytes[VERSION] = libc::RTM_VERSION as u8;
+        bytes[TYPE] = kind;
+        bytes[IFA_ADDRS..IFA_ADDRS + 4].copy_from_slice(&RTA_IFA.to_ne_bytes());
+        let address = sockaddr(address);
+        bytes.extend(&address);
+        bytes.resize(IFA_HEADER + aligned(address.len()), 0);
+        let length = bytes.len() as u16;
+        bytes[..2].copy_from_slice(&length.to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn route_monitor_closes_on_every_message_that_can_alter_prefix_forwarding() {
+        let prefixes = [
+            OverlayPrefix::new([198, 18, 221, 0].into(), 24).unwrap(),
+            OverlayPrefix::new("fd42::".parse().unwrap(), 64).unwrap(),
+        ];
+        let inside = IpAddr::from([198, 18, 221, 9]);
+        let outside = IpAddr::from([198, 18, 222, 9]);
+        // Redirects, losing and resolve notices and the old forms change
+        // forwarding as an add or delete does.
+        for kind in [
+            RTM_LOSING,
+            RTM_REDIRECT,
+            RTM_OLDADD,
+            RTM_OLDDEL,
+            RTM_RESOLVE,
+        ] {
+            assert!(
+                route_message_touches(&route_message(kind, inside, &[]), &prefixes),
+                "{kind}"
+            );
+            assert!(
+                !route_message_touches(&route_message(kind, outside, &[]), &prefixes),
+                "{kind}"
+            );
+        }
+        // Lookups, misses, locks, interface state and multicast do not.
+        for kind in [
+            RTM_GET,
+            RTM_GET2,
+            RTM_GET_SILENT,
+            RTM_GET_EXT,
+            RTM_MISS,
+            RTM_LOCK,
+            RTM_IFINFO,
+            RTM_IFINFO2,
+            RTM_NEWMADDR,
+            RTM_DELMADDR,
+            RTM_NEWMADDR2,
+        ] {
+            assert!(
+                !route_message_touches(&route_message(kind, inside, &[]), &prefixes),
+                "{kind}"
+            );
+        }
+        // An unknown message type counts.
+        assert!(route_message_touches(
+            &route_message(0x30, outside, &[]),
+            &prefixes
+        ));
+
+        // Less specific routes: a scoped covering route counts, an unscoped
+        // one or a default does not.
+        let wide = IpAddr::from([198, 18, 0, 0]);
+        for kind in [RTM_ADD, RTM_DELETE, RTM_CHANGE] {
+            assert!(route_message_touches(
+                &masked_message(kind, wide, 16, RTF_IFSCOPE),
+                &prefixes
+            ));
+            assert!(route_message_touches(
+                &masked_message(kind, "fd42::".parse().unwrap(), 48, RTF_IFSCOPE),
+                &prefixes
+            ));
+            assert!(!route_message_touches(
+                &masked_message(kind, wide, 16, 0),
+                &prefixes
+            ));
+            assert!(!route_message_touches(
+                &masked_message(kind, [0, 0, 0, 0].into(), 0, RTF_IFSCOPE),
+                &prefixes
+            ));
+            assert!(!route_message_touches(
+                &masked_message(kind, [198, 19, 0, 0].into(), 16, RTF_IFSCOPE),
+                &prefixes
+            ));
+            assert!(route_message_touches(
+                &masked_message(kind, network(), 24, 0),
+                &prefixes
+            ));
+        }
+
+        // Interface addresses inside a prefix count; others do not.
+        for kind in [RTM_NEWADDR, RTM_DELADDR] {
+            assert!(route_message_touches(
+                &address_message(kind, inside),
+                &prefixes
+            ));
+            assert!(route_message_touches(
+                &address_message(kind, "fd42::5".parse().unwrap()),
+                &prefixes
+            ));
+            assert!(!route_message_touches(
+                &address_message(kind, outside),
+                &prefixes
+            ));
+            let mut damaged = address_message(kind, outside);
+            damaged.push(1);
+            let length = damaged.len() as u16;
+            damaged[..2].copy_from_slice(&length.to_ne_bytes());
+            assert!(route_message_touches(&damaged, &prefixes));
+        }
+    }
+
+    fn network() -> IpAddr {
+        [198, 18, 221, 0].into()
     }
 
     fn route_message(kind: u8, destination: IpAddr, extra: &[u8]) -> Vec<u8> {

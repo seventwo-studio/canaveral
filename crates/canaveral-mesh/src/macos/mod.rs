@@ -6,7 +6,7 @@ mod system;
 mod wire;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use native::{MacosAdapter, MacosClock, MacosConfig};
+pub use native::{DataPlaneHealth, MacosAdapter, MacosClock, MacosConfig, OutputHealth};
 
 use crate::{AppliedRevision, EnforcedPeer, Enforcement, Gate, PublicKey, Tick};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +52,13 @@ fn invalid(message: &'static str) -> io::Error {
 struct Admission {
     stamp: Option<AppliedRevision>,
     grant: Option<Gate>,
+    /// The route generation the grant's full route scan was taken at. The
+    /// native adapter admits only while it is still current.
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    routes: u64,
 }
 
 impl Admission {

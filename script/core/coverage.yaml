@@ -1032,6 +1032,7 @@ coverage:
   - capabilities:
       - feature:macos-mesh-guard-shadow-scan
       - feature:macos-mesh-guard-removal-closes-the-gate
+      - feature:macos-mesh-scoped-overlap-refused-and-scoped-defaults-yield-the-guard
     checks:
       - job: core/macos-mesh-wire
         tests:
@@ -1064,13 +1065,21 @@ coverage:
           - canaveral_mesh::macos::native::tests::renewal_without_a_stall_keeps_sessions_and_queued_traffic
           - canaveral_mesh::macos::native::tests::renewal_stalled_past_the_old_deadline_is_a_fresh_admission
           - canaveral_mesh::macos::native::tests::fresh_admission_discards_input_that_arrives_during_the_drain
+          - canaveral_mesh::macos::native::tests::fresh_admission_keeps_draining_after_udp_input_in_the_last_pass
+          - canaveral_mesh::macos::native::tests::fresh_admission_discards_queued_relay_input
+          - canaveral_mesh::macos::native::tests::a_fence_that_never_empties_fails_the_grant
           - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
   - capabilities:
       - feature:macos-mesh-route-monitor-closes-the-gate
+      - feature:macos-mesh-route-monitor-reads-every-forwarding-message-type
+      - feature:macos-mesh-route-generation-gates-relay-sends-and-renewals
     checks:
       - job: core/macos-mesh-wire
         tests:
           - canaveral_mesh::macos::system::tests::route_monitor_closes_on_any_change_inside_a_prefix
+          - canaveral_mesh::macos::system::tests::route_monitor_closes_on_every_message_that_can_alter_prefix_forwarding
+          - canaveral_mesh::macos::native::tests::a_relay_send_reads_route_changes_before_it_sends
+          - canaveral_mesh::macos::native::tests::renewal_after_a_route_change_is_a_fresh_admission
           - canaveral_mesh::macos::system::tests::route_parser_refuses_unknown_address_bits_and_trailing_bytes
           - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
   - capabilities:
@@ -1084,6 +1093,21 @@ coverage:
           - canaveral_mesh::macos::native::tests::drive_panic_closes_admission_and_relay_like_the_driver
           - canaveral_mesh::macos::native::tests::persistent_send_errors_close_after_a_bound_and_path_errors_do_not_count
           - canaveral_mesh::macos::native::qualification::macos_production_route_fixture
+  - capabilities:
+      - mesh-macos-operation:MacosAdapter.output_health
+      - feature:macos-mesh-per-direction-output-backoff
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::an_unavailable_direction_backs_off_alone_with_a_growing_capped_interval
+          - canaveral_mesh::macos::native::tests::persistent_send_errors_close_after_a_bound_and_path_errors_do_not_count
+  - capabilities:
+      - feature:macos-mesh-drop-joins-the-driver-and-closes-every-descriptor
+    checks:
+      - job: core/macos-mesh-wire
+        tests:
+          - canaveral_mesh::macos::native::tests::drop_joins_a_running_driver_and_closes_every_descriptor
+          - canaveral_mesh::macos::native::tests::uninstall_and_drop_release_every_descriptor_while_an_old_handle_lives
   - capabilities:
       - feature:macos-mesh-strict-per-peer-endpoint
     checks:

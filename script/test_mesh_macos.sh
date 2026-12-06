@@ -34,24 +34,27 @@ ran_exactly() {
 # run_fixture NAME [MUTATION LABEL]
 # Without a mutation the fixture must pass. With one, the test-only switch
 # disables that admission check and the fixture must fail at LABEL: the
-# designated assertion, not an earlier or unrelated one.
+# designated assertion, not an earlier or unrelated one, with egress the lo0
+# capture observed. A timeout or a missing precondition prints no
+# captured count, so it never qualifies.
 run_fixture() {
   local name=$1 mutation=${2:-} label=${3:-}
-  local log="$logs/$name${mutation:+-$mutation}.log" status=0
+  local log="$logs/$name${mutation:+-$mutation}.log" status=0 captured
   # Keep the diagnostics readable by the runner account after the privileged test.
   # shellcheck disable=SC2024
   sudo -n /usr/bin/env MESH_MACOS_HOSTED=1 ${mutation:+MESH_MACOS_MUTATION=$mutation} "$fixture" \
     --exact "macos::native::qualification::$name" --ignored --nocapture >"$log" 2>&1 || status=$?
   if [[ -n $mutation ]]; then
+    captured=$(sed -nE "s/^.*WIRE_ASSERT_FAIL $label captured=([1-9][0-9]*)$/\1/p" "$log" | head -n 1)
     if ((status != 0)) && ran_exactly "$log" failed && grep -qx "MUTATION $mutation" "$log" &&
-      grep -q "WIRE_ASSERT_FAIL $label$" "$log"; then
+      [[ -n $captured ]]; then
       grep -E '^(MUTATION |ASSERT )|WIRE_ASSERT_FAIL ' "$log"
-      echo "MUTATION_RUN mutation=$mutation fixture=$name failed_at=$label required_failure=yes" | tee -a "$ran"
+      echo "MUTATION_RUN mutation=$mutation fixture=$name failed_at=$label captured=$captured required_failure=yes" | tee -a "$ran"
       return
     fi
     cat "$log" >&2
     observed=$(awk '/WIRE_ASSERT_FAIL / { sub(/^.*WIRE_ASSERT_FAIL /, ""); print; exit }' "$log")
-    printf 'FAILED: mutation %s: expected WIRE_ASSERT_FAIL %s / %s\n' "$mutation" "$label" "${observed:-fixture exited $status}" >&2
+    printf 'FAILED: mutation %s: expected WIRE_ASSERT_FAIL %s captured=N with N > 0 / %s\n' "$mutation" "$label" "${observed:-fixture exited $status}" >&2
     exit 1
   fi
   if ((status == 0)) && ran_exactly "$log" ok; then
@@ -79,11 +82,11 @@ run_fixture macos_production_route_fixture revision required-revision-egress
 expected=(
   "FIXTURE_RUN fixture=macos_wire_fixture result=passed"
   "FIXTURE_RUN fixture=macos_production_route_fixture result=passed"
-  "MUTATION_RUN mutation=deadline fixture=macos_production_route_fixture failed_at=deadline-egress required_failure=yes"
-  "MUTATION_RUN mutation=revision fixture=macos_production_route_fixture failed_at=required-revision-egress required_failure=yes"
+  "MUTATION_RUN mutation=deadline fixture=macos_production_route_fixture failed_at=deadline-egress captured=[1-9][0-9]* required_failure=yes"
+  "MUTATION_RUN mutation=revision fixture=macos_production_route_fixture failed_at=required-revision-egress captured=[1-9][0-9]* required_failure=yes"
 )
 for line in "${expected[@]}"; do
-  if ! grep -qxF "$line" "$ran"; then
+  if ! grep -qx "$line" "$ran"; then
     printf 'FAILED: missing run record: %s\n' "$line" >&2
     exit 1
   fi

@@ -17,8 +17,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -62,6 +62,88 @@ const BATCH: usize = 64;
 /// Consecutive failed sends after which the driver closes admission and
 /// ends with the last error. Congestion (a full queue) is not a failure.
 const SEND_FAILURE_LIMIT: u32 = 32;
+/// Consecutive sends in one direction that fail because the path is
+/// unavailable before that direction backs off.
+const UNAVAILABLE_BEFORE_BACKOFF: u32 = 8;
+/// The first backoff, doubled after each further failed attempt, up to
+/// `BACKOFF_LIMIT`.
+const BACKOFF_FIRST: std::time::Duration = std::time::Duration::from_millis(10);
+const BACKOFF_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Reads that a fresh admission's fence may discard before the grant fails.
+const FENCE_BUDGET: usize = 4096;
+
+/// The state of one output direction: to the network (UDP) or to the
+/// utun. An operator reads it through `MacosAdapter::output_health`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutputHealth {
+    /// Consecutive sends that failed with an error that counts toward
+    /// closing the adapter.
+    pub errors: u32,
+    /// Consecutive sends that failed because the path is unavailable (a
+    /// full queue or an unreachable underlay).
+    pub unavailable: u32,
+    /// The current backoff interval, zero while the direction is healthy.
+    pub backoff: std::time::Duration,
+    /// Until this tick, outputs in this direction are dropped without a
+    /// send attempt, and utun input for the network is dropped unencrypted.
+    pub backoff_until: Option<Tick>,
+    /// Outputs dropped without a send attempt during backoff, in total.
+    pub skipped: u64,
+}
+
+/// Both output directions of the macOS data plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataPlaneHealth {
+    pub network: OutputHealth,
+    pub tunnel: OutputHealth,
+}
+
+impl OutputHealth {
+    fn backing_off(&self, now: Tick) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    /// Record one send. Success resets this direction only. A path error
+    /// drops the datagram and, once it persists, backs the direction off
+    /// for a growing, capped interval. Any other error counts toward
+    /// `SEND_FAILURE_LIMIT`, which fails the adapter closed.
+    fn record(&mut self, now: Tick, sent: io::Result<()>) -> io::Result<()> {
+        match sent {
+            Ok(()) => {
+                *self = Self {
+                    skipped: self.skipped,
+                    ..Self::default()
+                };
+                Ok(())
+            }
+            Err(error) if transient(&error) => {
+                self.unavailable = self.unavailable.saturating_add(1);
+                if !self.backoff.is_zero() || self.unavailable >= UNAVAILABLE_BEFORE_BACKOFF {
+                    self.backoff = if self.backoff.is_zero() {
+                        BACKOFF_FIRST
+                    } else {
+                        (self.backoff * 2).min(BACKOFF_LIMIT)
+                    };
+                    self.backoff_until = Some(now + self.backoff);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.errors += 1;
+                if self.errors < SEND_FAILURE_LIMIT {
+                    return Ok(());
+                }
+                Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "macOS overlay output failed {} times in a row: {error}",
+                        self.errors
+                    ),
+                ))
+            }
+        }
+    }
+}
 
 struct Devices {
     tunnel: Tunnel,
@@ -70,20 +152,28 @@ struct Devices {
     local: BTreeSet<IpAddr>,
     hosts: BTreeSet<IpAddr>,
     next_timer: Instant,
-    send_failures: u32,
+    health: DataPlaneHealth,
 }
 
 /// The data plane that the adapter methods and the packet driver share.
-/// Locks are taken in the order devices, relay, admission. A poisoned lock
-/// fails closed: nothing is admitted until the devices are configured again.
+/// Locks are taken in the order devices, relay, admission. The monitor lock is
+/// a leaf: nothing else is taken while it is held. A poisoned lock fails
+/// closed: nothing is admitted until the devices are configured again.
 struct Shared {
     clock: MacosClock,
     prefixes: Vec<OverlayPrefix>,
     devices: Mutex<Option<Devices>>,
     relay: Mutex<BTreeMap<SocketAddr, UdpSocket>>,
     admission: Mutex<Admission>,
-    /// Route changes between full scans close admission.
-    monitor: RouteMonitor,
+    /// Route changes between full scans close admission. Whoever reads a
+    /// change bumps `routes` before releasing this lock.
+    monitor: Mutex<RouteMonitor>,
+    monitor_descriptor: std::os::fd::RawFd,
+    /// The route generation: bumped on every change the monitor reports. A
+    /// grant admits only under the generation its full scan was taken at,
+    /// so a caller thread sees a change with one atomic read once anyone
+    /// has read it from the monitor.
+    routes: AtomicU64,
     /// Nonblocking pipe: the read end, then the write end.
     wake: (File, File),
     /// The adapter has been dropped; every driver ends.
@@ -99,6 +189,8 @@ struct Shared {
 #[derive(Default)]
 struct TestHooks {
     skew_nanos: std::sync::atomic::AtomicU64,
+    /// When not zero, the clock stands at this reading (plus the skew).
+    frozen_nanos: std::sync::atomic::AtomicU64,
     inject_panic: AtomicBool,
     /// Driver loop passes, to observe that a driver still runs.
     passes: std::sync::atomic::AtomicU64,
@@ -108,6 +200,13 @@ struct TestHooks {
     renewal: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs inside the fresh-admission drain, after the utun queue.
     drain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The next route monitor read reports a change.
+    route_change: AtomicBool,
+    /// An errno each send in that direction fails with instead of sending,
+    /// zero for none: the network, then the utun.
+    send_errno: [std::sync::atomic::AtomicI32; 2],
+    /// Send attempts per direction, injected failures included.
+    attempts: [std::sync::atomic::AtomicU64; 2],
 }
 
 #[cfg(test)]
@@ -119,6 +218,15 @@ impl TestHooks {
         }
     }
 
+    /// Count one send attempt and return the injected failure, if any.
+    fn send(&self, direction: Direction) -> Option<io::Result<()>> {
+        self.attempts[direction as usize].fetch_add(1, Ordering::SeqCst);
+        match self.send_errno[direction as usize].load(Ordering::SeqCst) {
+            0 => None,
+            errno => Some(Err(io::Error::from_raw_os_error(errno))),
+        }
+    }
+
     fn skew(&self, by: std::time::Duration) {
         self.skew_nanos
             .fetch_add(by.as_nanos() as u64, Ordering::SeqCst);
@@ -127,13 +235,16 @@ impl TestHooks {
 
 impl Shared {
     fn new(clock: MacosClock, prefixes: Vec<OverlayPrefix>) -> io::Result<Self> {
+        let monitor = RouteMonitor::open()?;
         Ok(Self {
             clock,
             prefixes,
             devices: Mutex::new(None),
             relay: Mutex::new(BTreeMap::new()),
             admission: Mutex::new(Admission::default()),
-            monitor: RouteMonitor::open()?,
+            monitor_descriptor: monitor.descriptor(),
+            monitor: Mutex::new(monitor),
+            routes: AtomicU64::new(0),
             wake: system::pipe().map(|(read, write)| (read.into(), write.into()))?,
             closed: AtomicBool::new(false),
             driving: AtomicBool::new(false),
@@ -146,8 +257,10 @@ impl Shared {
     fn now(&self) -> Tick {
         let now = self.clock.now();
         #[cfg(test)]
-        let now =
-            now + std::time::Duration::from_nanos(self.test.skew_nanos.load(Ordering::SeqCst));
+        let now = match self.test.frozen_nanos.load(Ordering::SeqCst) {
+            0 => now,
+            frozen => std::time::Duration::from_nanos(frozen),
+        } + std::time::Duration::from_nanos(self.test.skew_nanos.load(Ordering::SeqCst));
         now
     }
 
@@ -158,7 +271,41 @@ impl Shared {
             && self
                 .admission
                 .lock()
-                .is_ok_and(|admission| admission.admits(self.now()))
+                .is_ok_and(|admission| self.current(&admission) && admission.admits(self.now()))
+    }
+
+    /// The grant was decided under the current route generation.
+    fn current(&self, admission: &Admission) -> bool {
+        admission.routes == self.routes.load(Ordering::SeqCst)
+    }
+
+    /// Read every pending route message. A change bumps the route
+    /// generation before the monitor lock is released, so any thread that
+    /// reads the generation afterwards sees it, and closes admission. Returns
+    /// the generation that includes every message read so far.
+    fn sync_routes(&self) -> u64 {
+        let changed = match self.monitor.lock() {
+            Ok(monitor) => {
+                #[cfg(test)]
+                let injected = self.test.route_change.swap(false, Ordering::SeqCst);
+                #[cfg(not(test))]
+                let injected = false;
+                let changed = monitor.touched(&self.prefixes) | injected;
+                if changed {
+                    self.routes.fetch_add(1, Ordering::SeqCst);
+                }
+                changed
+            }
+            // Fails closed until configure clears the poison.
+            Err(_) => {
+                self.routes.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        };
+        if changed {
+            self.revoke();
+        }
+        self.routes.load(Ordering::SeqCst)
     }
 
     /// Time left on an admitting grant, or `None` while closed.
@@ -168,8 +315,7 @@ impl Shared {
         }
         let admission = self.admission.lock().ok()?;
         let now = self.now();
-        admission
-            .admits(now)
+        (self.current(&admission) && admission.admits(now))
             .then(|| {
                 admission
                     .grant
@@ -227,6 +373,7 @@ impl Shared {
         self.devices.clear_poison();
         self.relay.clear_poison();
         self.admission.clear_poison();
+        self.monitor.clear_poison();
         self.failed.store(false, Ordering::SeqCst);
         self.wake();
     }
@@ -254,6 +401,9 @@ pub struct MacosAdapter {
     runtime: RuntimeDirectory,
     record: String,
     shared: Arc<Shared>,
+    /// One per driver thread started, disconnected once that thread has
+    /// let go of the shared state. Drop waits on each.
+    workers: Vec<mpsc::Receiver<()>>,
     routing: RefCell<RoutingSocket>,
     _lock: File,
 }
@@ -309,6 +459,7 @@ impl MacosAdapter {
             runtime,
             record: format!("{owner}.utun"),
             shared,
+            workers: Vec::new(),
             routing,
             _lock: lock,
         })
@@ -317,6 +468,17 @@ impl MacosAdapter {
     pub fn interface_name(&self) -> Option<String> {
         let devices = self.shared.devices().ok()?;
         Some(devices.as_ref()?.tunnel.name().to_str().ok()?.to_owned())
+    }
+
+    /// Send health per output direction, or `None` while no utun is
+    /// configured. A direction that keeps failing because its path is
+    /// unavailable backs off and drops outputs without a send attempt.
+    pub fn output_health(&self) -> io::Result<Option<DataPlaneHealth>> {
+        Ok(self
+            .shared
+            .devices()?
+            .as_ref()
+            .map(|devices| devices.health))
     }
 
     pub fn kernel_endpoints(&self) -> io::Result<BTreeMap<PublicKey, Option<SocketAddr>>> {
@@ -465,6 +627,13 @@ impl Drop for MacosAdapter {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.shared.wake();
+        // Wait until every driver thread has returned and released the
+        // shared state, so the route monitor and the wake pipe close when
+        // this drop does. No lock is held here, every socket is
+        // nonblocking and the wakeup ends the driver's wait.
+        for worker in self.workers.drain(..) {
+            let _ = worker.recv();
+        }
     }
 }
 
@@ -483,6 +652,7 @@ fn admit(
     relay: &BTreeMap<SocketAddr, UdpSocket>,
     admission: &mut Admission,
     gate: Gate,
+    routes: u64,
 ) -> io::Result<Admitted> {
     let previous = admission.grant;
     let now = shared.now();
@@ -494,7 +664,11 @@ fn admit(
         admission.grant = None;
         return Err(invalid("no macOS WireGuard revision is installed"));
     }
-    if crate::continuous_grant(now, admission.stamp, previous, Some(gate)) {
+    // A grant from before a route change admits nothing, so nothing
+    // continues from it.
+    if admission.routes == routes
+        && crate::continuous_grant(now, admission.stamp, previous, Some(gate))
+    {
         #[cfg(test)]
         TestHooks::run(&shared.test.renewal);
         admission.grant = Some(gate);
@@ -504,8 +678,9 @@ fn admit(
         let lapsed = Admission {
             stamp: admission.stamp,
             grant: previous,
+            routes,
         };
-        if lapsed.admits(shared.now()) {
+        if lapsed.admits(shared.now()) && shared.routes.load(Ordering::SeqCst) == routes {
             return Ok(Admitted::Renewed);
         }
     }
@@ -513,6 +688,7 @@ fn admit(
     devices.wire.clear_sessions();
     // Open first, then discard everything queued: whatever is still queued
     // after the drain arrived after the gate opened.
+    admission.routes = routes;
     admission.grant = Some(gate);
     if let Err(error) = fence(shared, devices, relay) {
         admission.grant = None;
@@ -527,7 +703,7 @@ fn fence(
     devices: &mut Devices,
     relay: &BTreeMap<SocketAddr, UdpSocket>,
 ) -> io::Result<()> {
-    let mut budget = 4096;
+    let mut budget = FENCE_BUDGET;
     loop {
         let mut read = discard(&mut budget, |buffer| devices.tunnel.read(buffer))?;
         #[cfg(test)]
@@ -572,7 +748,7 @@ fn run(shared: &Shared, stop: &AtomicBool) -> io::Result<()> {
         let (descriptors, timeout) = {
             let devices = shared.devices()?;
             let relay = shared.relay()?;
-            let mut descriptors = vec![shared.wake.0.as_raw_fd(), shared.monitor.descriptor()];
+            let mut descriptors = vec![shared.wake.0.as_raw_fd(), shared.monitor_descriptor];
             let mut timeout = TIMER_PERIOD;
             if let Some(devices) = devices.as_ref() {
                 descriptors.extend([devices.tunnel.descriptor(), devices.udp.as_raw_fd()]);
@@ -608,9 +784,7 @@ fn batch(shared: &Shared, devices: Option<&mut Devices>) -> io::Result<()> {
     }
     // Route messages first: a change since the last full scan closes the
     // gate before anything else is released.
-    if shared.monitor.touched(&shared.prefixes) {
-        shared.revoke();
-    }
+    shared.sync_routes();
     if let Some(devices) = devices {
         drive_devices(shared, devices)?;
     }
@@ -638,6 +812,13 @@ fn drive_devices(shared: &Shared, devices: &mut Devices) -> io::Result<()> {
         };
         shared.observe();
         if !shared.admits() {
+            continue;
+        }
+        // While the network direction backs off, frames are dropped
+        // before they are encrypted.
+        let network = &mut devices.health.network;
+        if network.backing_off(shared.now()) {
+            network.skipped += 1;
             continue;
         }
         if let Some(output) =
@@ -678,24 +859,59 @@ fn utun_payload(frame: &[u8]) -> Option<&[u8]> {
     (frame[..4] == family.to_be_bytes()).then_some(payload)
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    Network = 0,
+    Tunnel = 1,
+}
+
+impl DataPlaneHealth {
+    fn direction(&mut self, direction: Direction) -> &mut OutputHealth {
+        match direction {
+            Direction::Network => &mut self.network,
+            Direction::Tunnel => &mut self.tunnel,
+        }
+    }
+}
+
 /// Send one output if admission holds at this instant. A stall between this
-/// check and the syscall can let at most this one datagram leave late.
+/// check and the syscall can let at most this one datagram leave late. A
+/// direction that backs off drops the output without a send attempt.
 fn release(shared: &Shared, devices: &mut Devices, output: Output) -> io::Result<()> {
-    let sent = match output {
-        Output::Network(destination, packet) => {
-            if !shared.admits() {
-                return Ok(());
-            }
-            devices.udp.send_to(packet.as_ref(), destination).map(drop)
-        }
-        Output::Tunnel(packet) => {
-            if !shared.admits() {
-                return Ok(());
-            }
-            devices.tunnel.write(packet.as_ref()).map(drop)
-        }
+    let direction = match output {
+        Output::Network(..) => Direction::Network,
+        Output::Tunnel(_) => Direction::Tunnel,
     };
-    count_send(&mut devices.send_failures, sent)
+    let now = shared.now();
+    let health = devices.health.direction(direction);
+    if health.backing_off(now) {
+        health.skipped += 1;
+        return Ok(());
+    }
+    if !shared.admits() {
+        return Ok(());
+    }
+    let sent = match injected(shared, direction) {
+        Some(sent) => sent,
+        None => match output {
+            Output::Network(destination, packet) => {
+                devices.udp.send_to(packet.as_ref(), destination).map(drop)
+            }
+            Output::Tunnel(packet) => devices.tunnel.write(packet.as_ref()).map(drop),
+        },
+    };
+    devices.health.direction(direction).record(now, sent)
+}
+
+/// Test-only: count the attempt and fail it with an injected errno.
+#[cfg(test)]
+fn injected(shared: &Shared, direction: Direction) -> Option<io::Result<()>> {
+    shared.test.send(direction)
+}
+
+#[cfg(not(test))]
+fn injected(_: &Shared, _: Direction) -> Option<io::Result<()>> {
+    None
 }
 
 /// Send errors that describe one datagram's path, not the adapter: a full
@@ -713,30 +929,6 @@ fn transient(error: &io::Error) -> bool {
                     | libc::ENETDOWN
             )
         )
-}
-
-/// A transient error drops the datagram. Any other error counts;
-/// `SEND_FAILURE_LIMIT` consecutive failures end the batch with an error,
-/// which fails the adapter closed. Each attempt answers one input or timer,
-/// so a broken output cannot spin the driver.
-fn count_send(failures: &mut u32, sent: io::Result<()>) -> io::Result<()> {
-    match sent {
-        Ok(()) => {
-            *failures = 0;
-            Ok(())
-        }
-        Err(error) if transient(&error) => Ok(()),
-        Err(error) => {
-            *failures += 1;
-            if *failures < SEND_FAILURE_LIMIT {
-                return Ok(());
-            }
-            Err(io::Error::new(
-                error.kind(),
-                format!("macOS overlay output failed {failures} times in a row: {error}"),
-            ))
-        }
-    }
 }
 
 fn nonblocking<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -847,7 +1039,7 @@ impl Adapter for MacosAdapter {
             local: config.overlay_addresses.clone(),
             hosts,
             next_timer: Instant::now(),
-            send_failures: 0,
+            health: DataPlaneHealth::default(),
         }));
         Ok(())
     }
@@ -868,7 +1060,7 @@ impl Adapter for MacosAdapter {
         }
         // Route messages so far are covered by the full scan below; the
         // driver reacts to any later one.
-        let _ = shared.monitor.touched(&shared.prefixes);
+        let routes = shared.sync_routes();
         let verified = devices
             .as_ref()
             .ok_or_else(|| invalid("no macOS utun is configured"))
@@ -885,6 +1077,7 @@ impl Adapter for MacosAdapter {
             &relay,
             &mut admission,
             gate,
+            routes,
         )
         .map(drop)
     }
@@ -1008,15 +1201,19 @@ impl Adapter for MacosAdapter {
         let socket = relay
             .get(&packet.registration.listener)
             .ok_or_else(|| invalid("unknown macOS relay listener"))?;
+        // Route messages still queued, or read by the driver but not yet
+        // acted on, close admission before this send, as before a batch.
+        let routes = self.shared.sync_routes();
         // Checked immediately before the syscall, as for overlay release.
         let admitted = !self.shared.failed.load(Ordering::SeqCst)
             && self.shared.admission.lock().is_ok_and(|admission| {
-                admission.relay(
-                    self.shared.now(),
-                    packet.enforced,
-                    packet.gate,
-                    packet.registration.deadline,
-                )
+                admission.routes == routes
+                    && admission.relay(
+                        self.shared.now(),
+                        packet.enforced,
+                        packet.gate,
+                        packet.registration.deadline,
+                    )
             });
         if !admitted {
             return Ok(false);
@@ -1044,6 +1241,7 @@ impl Adapter for MacosAdapter {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&self.shared);
+        let (done, finished) = mpsc::channel::<()>();
         // The handle holds only its own stop flag, the join handle and a weak
         // reference to wake the thread: an old handle keeps no descriptor
         // alive. If the shared state is gone, so is the thread.
@@ -1065,12 +1263,17 @@ impl Adapter for MacosAdapter {
                     shared.fail();
                 }
                 shared.driving.store(false, Ordering::SeqCst);
+                drop(shared);
+                drop(done);
                 result
             },
         );
         if driver.is_err() {
             self.shared.driving.store(false, Ordering::SeqCst);
         }
+        self.workers
+            .retain(|worker| matches!(worker.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        self.workers.push(finished);
         driver.map(Some)
     }
 }
@@ -1349,7 +1552,7 @@ mod tests {
                     hosts: [ip(2)].into(),
                     // Timers stay out of these single-batch tests.
                     next_timer: Instant::now() + Duration::from_secs(3600),
-                    send_failures: 0,
+                    health: DataPlaneHealth::default(),
                 },
                 utun,
                 peer,
@@ -1379,6 +1582,7 @@ mod tests {
 
         fn open(&self, millis: u64) {
             let mut admission = self.shared.admission.lock().unwrap();
+            admission.routes = self.shared.routes.load(Ordering::SeqCst);
             admission.stamp = Some(self.stamp);
             admission.grant = Some(self.gate(millis));
         }
@@ -1403,15 +1607,46 @@ mod tests {
         }
 
         fn admit(&mut self, gate: Gate) -> Admitted {
+            self.admit_with(gate, &BTreeMap::new()).unwrap()
+        }
+
+        /// What set_gate does once the route scan has passed.
+        fn admit_with(
+            &mut self,
+            gate: Gate,
+            relay: &BTreeMap<SocketAddr, UdpSocket>,
+        ) -> io::Result<Admitted> {
+            let routes = self.shared.sync_routes();
             let mut admission = self.shared.admission.lock().unwrap();
             admit(
                 &self.shared,
                 &mut self.devices,
-                &BTreeMap::new(),
+                relay,
                 &mut admission,
                 gate,
+                routes,
             )
-            .unwrap()
+        }
+
+        /// Queue one encrypted datagram from the peer and wait until the
+        /// adapter's socket can read it.
+        fn queue_from_peer(&mut self) {
+            let (destination, data) = network(self.peer.outgoing(&packet(2, 1)));
+            self.peer_udp.send_to(&data, destination).unwrap();
+            let mut buffer = [0; 1];
+            until("the datagram from the peer", || {
+                nonblocking(self.devices.udp.peek_from(&mut buffer))
+                    .unwrap()
+                    .is_some()
+            });
+        }
+
+        fn health(&self) -> DataPlaneHealth {
+            self.devices.health
+        }
+
+        fn attempts(&self, direction: Direction) -> u64 {
+            self.shared.test.attempts[direction as usize].load(Ordering::SeqCst)
         }
 
         /// What one driver batch releases: datagrams to the peer and frames
@@ -1589,7 +1824,8 @@ mod tests {
 
     #[test]
     fn persistent_send_errors_close_after_a_bound_and_path_errors_do_not_count() {
-        let mut failures = 0;
+        let mut health = OutputHealth::default();
+        let now = Tick::ZERO;
         let refused = || Err(io::Error::from_raw_os_error(libc::EIO));
         for _ in 0..1000 {
             for errno in [
@@ -1599,21 +1835,414 @@ mod tests {
                 libc::EHOSTDOWN,
                 libc::ENETDOWN,
             ] {
-                count_send(&mut failures, Err(io::Error::from_raw_os_error(errno))).unwrap();
+                health
+                    .record(now, Err(io::Error::from_raw_os_error(errno)))
+                    .unwrap();
             }
-            count_send(&mut failures, Err(io::ErrorKind::WouldBlock.into())).unwrap();
+            health
+                .record(now, Err(io::ErrorKind::WouldBlock.into()))
+                .unwrap();
         }
-        assert_eq!(failures, 0);
+        assert_eq!(health.errors, 0, "path errors counted toward the limit");
+        assert_eq!(health.unavailable, 6000);
         for _ in 1..SEND_FAILURE_LIMIT {
-            count_send(&mut failures, refused()).unwrap();
+            health.record(now, refused()).unwrap();
         }
-        count_send(&mut failures, Ok(())).unwrap();
-        assert_eq!(failures, 0, "a success resets the count");
+        health.record(now, Ok(())).unwrap();
+        assert_eq!(health, OutputHealth::default(), "a success resets");
         for _ in 1..SEND_FAILURE_LIMIT {
-            count_send(&mut failures, refused()).unwrap();
+            health.record(now, refused()).unwrap();
         }
-        let error = count_send(&mut failures, refused()).unwrap_err();
+        let error = health.record(now, refused()).unwrap_err();
         assert!(error.to_string().contains("32 times in a row"), "{error}");
+    }
+
+    #[test]
+    fn an_unavailable_direction_backs_off_alone_with_a_growing_capped_interval() {
+        let mut plane = Plane::new();
+        plane.open(600_000);
+        // Only the skew moves the clock, so no backoff lapses on its own.
+        let now = plane.shared.clock.now().as_nanos() as u64;
+        plane.shared.test.frozen_nanos.store(now, Ordering::SeqCst);
+        let network = Direction::Network;
+        plane.shared.test.send_errno[network as usize].store(libc::ENOBUFS, Ordering::SeqCst);
+        // Each failure drops its datagram; the direction keeps trying until
+        // the failures persist.
+        for _ in 0..UNAVAILABLE_BEFORE_BACKOFF {
+            plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        }
+        assert_eq!(plane.released(), (0, 0));
+        assert_eq!(
+            plane.attempts(network),
+            u64::from(UNAVAILABLE_BEFORE_BACKOFF)
+        );
+        let backing = plane.health().network;
+        assert_eq!(backing.backoff, BACKOFF_FIRST);
+        assert_eq!(backing.unavailable, UNAVAILABLE_BEFORE_BACKOFF);
+        assert_eq!(backing.errors, 0);
+
+        // During the backoff, utun input is dropped without a send
+        // attempt, while the other direction still delivers.
+        for _ in 0..5 {
+            plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        }
+        plane.queue_from_peer();
+        assert_eq!(plane.released(), (0, 1));
+        assert_eq!(
+            plane.attempts(network),
+            u64::from(UNAVAILABLE_BEFORE_BACKOFF)
+        );
+        assert_eq!(plane.attempts(Direction::Tunnel), 1);
+        assert_eq!(plane.health().network.skipped, 5);
+        assert_eq!(plane.health().tunnel, OutputHealth::default());
+
+        // Each further failed attempt doubles the interval, up to the cap.
+        let mut expected = BACKOFF_FIRST;
+        while expected < BACKOFF_LIMIT {
+            plane.shared.test.skew(plane.health().network.backoff);
+            plane.utun.send(&frame(&packet(1, 2))).unwrap();
+            assert_eq!(plane.released(), (0, 0));
+            expected = (expected * 2).min(BACKOFF_LIMIT);
+            assert_eq!(plane.health().network.backoff, expected);
+        }
+        plane.shared.test.skew(BACKOFF_LIMIT);
+        plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        assert_eq!(plane.released(), (0, 0));
+        assert_eq!(plane.health().network.backoff, BACKOFF_LIMIT);
+        let attempts = plane.attempts(network);
+
+        // Once the path recovers, the first send after the interval succeeds
+        // and resets this direction only; the skipped total remains.
+        plane.shared.test.send_errno[network as usize].store(0, Ordering::SeqCst);
+        plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        assert_eq!(plane.released(), (0, 0), "sent during the backoff");
+        assert_eq!(plane.attempts(network), attempts);
+        plane.shared.test.skew(BACKOFF_LIMIT);
+        plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        assert_eq!(plane.released(), (1, 0));
+        assert_eq!(
+            plane.health().network,
+            OutputHealth {
+                skipped: 6,
+                ..OutputHealth::default()
+            }
+        );
+
+        // The utun direction backs off on its own count, at release, while
+        // the network direction stays healthy.
+        let tunnel = Direction::Tunnel;
+        plane.shared.test.send_errno[tunnel as usize].store(libc::ENOBUFS, Ordering::SeqCst);
+        for _ in 0..UNAVAILABLE_BEFORE_BACKOFF {
+            plane.queue_from_peer();
+            assert_eq!(plane.released(), (0, 0));
+        }
+        let attempts = plane.attempts(tunnel);
+        assert_eq!(plane.health().tunnel.backoff, BACKOFF_FIRST);
+        plane.queue_from_peer();
+        assert_eq!(plane.released(), (0, 0));
+        assert_eq!(plane.attempts(tunnel), attempts, "sent during the backoff");
+        assert_eq!(plane.health().tunnel.skipped, 1);
+        plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        assert_eq!(plane.released(), (1, 0));
+        assert_eq!(plane.health().network.backoff, Duration::ZERO);
+    }
+
+    #[test]
+    fn renewal_after_a_route_change_is_a_fresh_admission() {
+        let mut plane = Plane::new();
+        plane.open(60_000);
+        plane.queue();
+        // Another thread read a route change and has not yet closed the
+        // grant: the grant admits nothing, and nothing continues from it.
+        plane.shared.routes.fetch_add(1, Ordering::SeqCst);
+        assert!(!plane.shared.admits());
+        assert_eq!(plane.shared.open_for(), None);
+        assert_eq!(plane.admit(plane.gate(60_000)), Admitted::Fresh);
+        assert_eq!(plane.handshake(), None, "sessions were not cleared");
+        assert_eq!(plane.released(), (0, 0));
+        assert!(plane.shared.admits());
+    }
+
+    #[test]
+    fn fresh_admission_discards_queued_relay_input() {
+        let mut plane = Plane::new();
+        plane.shared.admission.lock().unwrap().stamp = Some(plane.stamp);
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        plane
+            .peer_udp
+            .send_to(b"held relay payload", address)
+            .unwrap();
+        let mut buffer = [0; 64];
+        until("the queued relay datagram", || {
+            nonblocking(listener.peek_from(&mut buffer))
+                .unwrap()
+                .is_some()
+        });
+        let relay = BTreeMap::from([(address, listener)]);
+        assert_eq!(
+            plane.admit_with(plane.gate(60_000), &relay).unwrap(),
+            Admitted::Fresh
+        );
+        assert!(
+            nonblocking(relay[&address].recv_from(&mut buffer))
+                .unwrap()
+                .is_none(),
+            "relay input from before the gate opened survived admission"
+        );
+    }
+
+    /// A drain hook that keeps the utun queue busy: each pass it queues as
+    /// many frames as fit, until `total` frames have been queued.
+    fn feeder(
+        shared: std::sync::Weak<Shared>,
+        utun: UnixDatagram,
+        fed: Arc<std::sync::atomic::AtomicUsize>,
+        total: usize,
+    ) -> Box<dyn FnOnce() + Send> {
+        Box::new(move || {
+            while fed.load(Ordering::SeqCst) < total {
+                match utun.send(&frame(&packet(1, 2))) {
+                    Ok(_) => fed.fetch_add(1, Ordering::SeqCst),
+                    // A full local datagram queue reports either.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            || error.raw_os_error() == Some(libc::ENOBUFS) =>
+                    {
+                        break
+                    }
+                    Err(error) => panic!("feeding the utun: {error}"),
+                };
+            }
+            if fed.load(Ordering::SeqCst) < total {
+                if let Some(shared) = shared.upgrade() {
+                    let next = feeder(Arc::downgrade(&shared), utun, fed, total);
+                    *shared.test.drain.lock().unwrap() = Some(next);
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_fence_that_never_empties_fails_the_grant() {
+        let mut plane = Plane::new();
+        plane.shared.admission.lock().unwrap().stamp = Some(plane.stamp);
+        plane.utun.send(&frame(&packet(1, 2))).unwrap();
+        let fed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total = FENCE_BUDGET + 64;
+        *plane.shared.test.drain.lock().unwrap() = Some(feeder(
+            Arc::downgrade(&plane.shared),
+            plane.utun.try_clone().unwrap(),
+            Arc::clone(&fed),
+            total,
+        ));
+        let error = plane.admit_with(plane.gate(60_000), &BTreeMap::new());
+        let error = error.expect_err("a busy fence admitted");
+        assert!(error.to_string().contains("remained busy"), "{error}");
+        assert_eq!(plane.shared.admission.lock().unwrap().grant, None);
+        assert!(!plane.shared.admits());
+        assert!(fed.load(Ordering::SeqCst) < total, "the budget never bound");
+    }
+
+    #[test]
+    fn fresh_admission_keeps_draining_after_udp_input_in_the_last_pass() {
+        // Nothing is queued before admission, so the only input of the
+        // first pass is UDP. That read alone must keep the fence going for
+        // the utun frame that arrived in the same pass.
+        let mut plane = Plane::new();
+        plane.shared.admission.lock().unwrap().stamp = Some(plane.stamp);
+        let utun = plane.utun.try_clone().unwrap();
+        let peer_udp = plane.peer_udp.try_clone().unwrap();
+        let udp = plane.devices.udp.try_clone().unwrap();
+        let mut peer = Wire::new(&PrivateKey::new([22; 32]), [ip(2)].into());
+        peer.replace([key(11)], [(ip(1), key(11))].into()).unwrap();
+        peer.set_endpoint(key(11), Some(udp.local_addr().unwrap()))
+            .unwrap();
+        *plane.shared.test.drain.lock().unwrap() = Some(Box::new(move || {
+            utun.send(&frame(&packet(1, 2))).unwrap();
+            let (_, init) = network(peer.outgoing(&packet(2, 1)));
+            peer_udp.send_to(&init, udp.local_addr().unwrap()).unwrap();
+            let mut buffer = [0; 1];
+            until("the datagram sent during the drain", || {
+                nonblocking(udp.peek_from(&mut buffer)).unwrap().is_some()
+            });
+        }));
+        assert_eq!(plane.admit(plane.gate(60_000)), Admitted::Fresh);
+        assert!(plane.shared.test.drain.lock().unwrap().is_none());
+        assert_eq!(
+            plane.released(),
+            (0, 0),
+            "a frame queued during the last drain pass was released"
+        );
+    }
+
+    /// A relay registration through a bound loopback listener, with an open
+    /// grant under the current route generation.
+    struct RelayCase {
+        second: UdpSocket,
+        listener: SocketAddr,
+        registration: crate::Registration,
+        stamp: crate::AppliedRevision,
+        gate: Gate,
+        _first: UdpSocket,
+    }
+
+    impl RelayCase {
+        fn new(adapter: &mut MacosAdapter) -> Self {
+            let (first, second) = (
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+                UdpSocket::bind("127.0.0.1:0").unwrap(),
+            );
+            second
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let listener = (0..16)
+                .find_map(|_| {
+                    let free = free_port();
+                    adapter.bind_relay(free).ok().map(|()| free)
+                })
+                .expect("bind a loopback relay listener");
+            let stamp = crate::AppliedRevision {
+                epoch: 1,
+                revision: 1,
+            };
+            let gate = Gate {
+                deadline: adapter.shared.now() + std::time::Duration::from_secs(60),
+                required_revision: 1,
+                epoch: 1,
+            };
+            {
+                let mut admission = adapter.shared.admission.lock().unwrap();
+                admission.stamp = Some(stamp);
+                admission.grant = Some(gate);
+                admission.routes = adapter.shared.routes.load(Ordering::SeqCst);
+            }
+            let identity = |node: u128, key: u8| PeerIdentity {
+                node: Uuid::from_u128(node),
+                incarnation: 1,
+                public_key: [key; 32],
+            };
+            let endpoints = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+            let registration = crate::Registration {
+                scope: scope(),
+                relay: Uuid::from_u128(2),
+                revision: 1,
+                pair: Pair::new(identity(1, 1), identity(3, 3)).unwrap(),
+                sequence: 1,
+                listener,
+                endpoints,
+                deadline: gate.deadline,
+            };
+            Self {
+                second,
+                listener,
+                registration,
+                stamp,
+                gate,
+                _first: first,
+            }
+        }
+
+        fn datagram<'a>(&self, payload: &'a [u8]) -> RelayDatagram<'a> {
+            RelayDatagram {
+                registration: self.registration,
+                enforced: self.stamp,
+                gate: self.gate,
+                direction: crate::Direction::FirstToSecond,
+                destination: self.registration.endpoints[1],
+                payload,
+            }
+        }
+
+        fn delivered(&self, payload: &[u8]) {
+            let mut buffer = [0; 64];
+            let (size, from) = self.second.recv_from(&mut buffer).unwrap();
+            assert_eq!((&buffer[..size], from), (payload, self.listener));
+        }
+    }
+
+    #[test]
+    fn a_relay_send_reads_route_changes_before_it_sends() {
+        let runtime = private_runtime();
+        let mut adapter = unprivileged(runtime.path());
+        let case = RelayCase::new(&mut adapter);
+        let payload = b"relay payload";
+        assert!(adapter.send_relay(case.datagram(payload)).unwrap());
+        case.delivered(payload);
+
+        // A route message still queued on the monitor: the caller thread
+        // reads it before the send, with no driver running.
+        adapter
+            .shared
+            .test
+            .route_change
+            .store(true, Ordering::SeqCst);
+        assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
+        assert_eq!(adapter.shared.admission.lock().unwrap().grant, None);
+        // Reopening the grant without a new scan admits nothing.
+        adapter.shared.admission.lock().unwrap().grant = Some(case.gate);
+        assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
+
+        // A grant under the current generation releases again, until
+        // another thread reads a change and bumps the generation, even
+        // before that thread closes the grant.
+        adapter.shared.admission.lock().unwrap().routes =
+            adapter.shared.routes.load(Ordering::SeqCst);
+        assert!(adapter.send_relay(case.datagram(payload)).unwrap());
+        case.delivered(payload);
+        adapter.shared.routes.fetch_add(1, Ordering::SeqCst);
+        assert!(adapter.shared.admission.lock().unwrap().grant.is_some());
+        assert!(!adapter.send_relay(case.datagram(payload)).unwrap());
+        assert!(!adapter.shared.admits());
+
+        case.second.set_nonblocking(true).unwrap();
+        let mut buffer = [0; 64];
+        assert!(nonblocking(case.second.recv_from(&mut buffer))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn drop_joins_a_running_driver_and_closes_every_descriptor() {
+        let runtime = private_runtime();
+        let mut adapter = unprivileged(runtime.path());
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let listen = udp.local_addr().unwrap();
+        let (ours, utun) = UnixDatagram::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        adapter.shared.reset(Some(Devices {
+            tunnel: Tunnel::for_test(File::from(OwnedFd::from(ours)), c"lo0").unwrap(),
+            udp,
+            wire: Wire::new(&PrivateKey::new([11; 32]), [ip(1)].into()),
+            local: [ip(1)].into(),
+            hosts: BTreeSet::new(),
+            next_timer: Instant::now() + Duration::from_secs(3600),
+            health: DataPlaneHealth::default(),
+        }));
+        let relay = free_port();
+        adapter.bind_relay(relay).unwrap();
+        let shared = Arc::downgrade(&adapter.shared);
+        let driver = adapter.packet_driver().unwrap().unwrap();
+        let passes = adapter.shared.test.passes.load(Ordering::SeqCst);
+        adapter.shared.wake();
+        until("the driver to run", || {
+            adapter.shared.test.passes.load(Ordering::SeqCst) > passes
+        });
+
+        // When drop returns, the driver has ended and released everything:
+        // no wait is needed.
+        drop(adapter);
+        assert!(shared.upgrade().is_none(), "the shared state outlived drop");
+        assert!(driver.is_finished());
+        assert!(
+            UdpSocket::bind(listen).is_ok(),
+            "the UDP port outlived drop"
+        );
+        assert!(UdpSocket::bind(relay).is_ok(), "the relay outlived drop");
+        assert!(utun.send(b"x").is_err(), "the utun outlived drop");
+        driver.stop().unwrap();
     }
 
     fn free_port() -> SocketAddr {
@@ -1642,7 +2271,7 @@ mod tests {
             local: [ip(1)].into(),
             hosts: BTreeSet::new(),
             next_timer: Instant::now() + Duration::from_secs(3600),
-            send_failures: 0,
+            health: DataPlaneHealth::default(),
         }));
         let relay = free_port();
         adapter.bind_relay(relay).unwrap();
@@ -1673,9 +2302,7 @@ mod tests {
         // Dropping the adapter releases the relay listener, the route monitor
         // and the wake pipe, though the old handle is still alive.
         drop(adapter);
-        until("the shared state to be released", || {
-            shared.upgrade().is_none()
-        });
+        assert!(shared.upgrade().is_none(), "the shared state outlived drop");
         assert!(
             UdpSocket::bind(relay).is_ok(),
             "the relay listener outlived the adapter"

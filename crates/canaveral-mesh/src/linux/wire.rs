@@ -420,12 +420,26 @@ pub fn get_peers(index: u32) -> Vec<u8> {
 pub fn append_wiped(buffer: &mut zeroize::Zeroizing<Vec<u8>>, bytes: &[u8]) {
     let needed = buffer.len() + bytes.len();
     if needed > buffer.capacity() {
-        let mut grown =
-            zeroize::Zeroizing::new(Vec::with_capacity(needed.max(2 * buffer.capacity())));
+        // The copy has the capacity it needs, so filling it cannot move it.
+        let mut grown = Vec::with_capacity(needed.max(2 * buffer.capacity()));
         grown.extend_from_slice(buffer);
-        *buffer = grown;
+        wipe(std::mem::replace(&mut **buffer, grown));
     }
     buffer.extend_from_slice(bytes);
+}
+
+/// Zero a buffer's whole allocation, then free it.
+fn wipe(mut old: Vec<u8>) {
+    use zeroize::Zeroize;
+    old.zeroize();
+    #[cfg(test)]
+    WIPED.with(|wiped| wiped.borrow_mut().push(old.capacity()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the capacity of every allocation `wipe` zeroed on this thread.
+    static WIPED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The exact size of a `set_device` request, so building it never moves the
@@ -715,8 +729,10 @@ mod tests {
     #[test]
     fn key_buffers_grow_by_copy_and_keep_their_contents() {
         use zeroize::{Zeroize, Zeroizing};
+        WIPED.with(|wiped| wiped.borrow_mut().clear());
         let mut buffer = Zeroizing::new(Vec::with_capacity(4));
         let mut expected = Vec::new();
+        let mut outgrown = Vec::new();
         for round in 0u8..40 {
             let bytes = [round; 7];
             let before = buffer.capacity();
@@ -725,8 +741,13 @@ mod tests {
             assert_eq!(*buffer, expected);
             if buffer.capacity() != before {
                 assert!(buffer.capacity() >= 2 * before);
+                outgrown.push(before);
             }
         }
+        // Every allocation the buffer outgrew was zeroed by `wipe`, not
+        // released by `Vec` growth.
+        assert!(outgrown.len() > 3);
+        assert_eq!(WIPED.with(|wiped| wiped.borrow().clone()), outgrown);
         buffer.zeroize();
         assert!(buffer.is_empty());
     }

@@ -48,10 +48,18 @@ fn node_id(node: u8) -> NodeId {
     Uuid::from_u128(node.into())
 }
 
-/// Print the label the mutation runs look for, then fail.
+/// Print the label of an assertion that observed a failure, then fail.
 fn fail(label: &str, detail: impl std::fmt::Display) -> ! {
     println!("WIRE_ASSERT_FAIL {label}");
     panic!("{label}: {detail}");
+}
+
+/// A negative window observed egress: the lo0 capture recorded `captured`
+/// datagrams from the watched socket. Only this line qualifies a mutation
+/// run; a timeout or a missing precondition is a plain fixture failure.
+fn egress_observed(label: &str, captured: usize, detail: impl std::fmt::Display) -> ! {
+    println!("WIRE_ASSERT_FAIL {label} captured={captured}");
+    panic!("{label}: {detail}; the lo0 capture recorded {captured} adapter datagrams");
 }
 
 fn until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
@@ -200,9 +208,27 @@ fn window(expected: bool) -> Duration {
     }
 }
 
-/// Send repeatedly from `sender` and watch `receiver`. Both adapters move
-/// packets on their own driver threads.
-fn delivery(sender: &UdpSocket, receiver: &UdpSocket, expected: bool, label: &str) {
+/// Delivery from `sender` to `receiver` must happen.
+fn delivery(sender: &UdpSocket, receiver: &UdpSocket, label: &str) {
+    if let Err(detail) = watch_delivery(sender, receiver, true) {
+        fail(label, detail);
+    }
+}
+
+/// A negative window: what was delivered, if anything. The caller judges it
+/// together with the capture.
+fn leak(sender: &UdpSocket, receiver: &UdpSocket) -> Option<String> {
+    watch_delivery(sender, receiver, false).ok()
+}
+
+/// Send repeatedly from `sender` and watch `receiver` for the window. Both
+/// adapters move packets on their own driver threads. Ok describes a
+/// delivery, Err its absence.
+fn watch_delivery(
+    sender: &UdpSocket,
+    receiver: &UdpSocket,
+    expected: bool,
+) -> Result<String, String> {
     let payload = next_payload();
     let until = Instant::now() + window(expected);
     let destination = receiver.local_addr().unwrap();
@@ -222,22 +248,13 @@ fn delivery(sender: &UdpSocket, receiver: &UdpSocket, expected: bool, label: &st
                 continue;
             }
             assert_eq!(source, sender.local_addr().unwrap());
-            if !expected {
-                fail(
-                    label,
-                    format!("unexpected overlay delivery to {destination}"),
-                );
-            }
-            return;
+            return Ok(format!("overlay delivery to {destination}"));
         }
         thread::sleep(Duration::from_millis(1));
     }
-    if expected {
-        fail(
-            label,
-            format!("expected overlay delivery to {destination}, last send error {last_error:?}"),
-        );
-    }
+    Err(format!(
+        "expected overlay delivery to {destination}, last send error {last_error:?}"
+    ))
 }
 
 fn check_relay(adapter: &mut MacosAdapter) {
@@ -364,6 +381,70 @@ impl Drop for RejectRoute {
             let _ = self.change("delete");
         }
     }
+}
+
+/// An interface-scoped route on another interface, as `route` arguments
+/// after the verb. Deleted on drop.
+struct ScopedRoute {
+    arguments: Vec<String>,
+    installed: bool,
+}
+
+impl ScopedRoute {
+    fn add(interface: &str, destination: &[&str]) -> Self {
+        let mut arguments = vec!["-ifscope".to_owned(), interface.to_owned()];
+        arguments.extend(destination.iter().map(|&part| part.to_owned()));
+        arguments.extend(["-interface".to_owned(), interface.to_owned()]);
+        let route_add: Vec<&str> = std::iter::once("add")
+            .chain(arguments.iter().map(String::as_str))
+            .collect();
+        route(&route_add).expect("add an interface-scoped route on the foreign utun");
+        Self {
+            arguments,
+            installed: true,
+        }
+    }
+
+    fn delete(mut self) {
+        self.remove().expect("delete the interface-scoped route");
+    }
+
+    fn remove(&mut self) -> Result<(), String> {
+        let route_delete: Vec<&str> = std::iter::once("delete")
+            .chain(self.arguments.iter().map(String::as_str))
+            .collect();
+        route(&route_delete)?;
+        self.installed = false;
+        Ok(())
+    }
+}
+
+impl Drop for ScopedRoute {
+    fn drop(&mut self) {
+        if self.installed {
+            let _ = self.remove();
+        }
+    }
+}
+
+/// Whether an IPv4 packet to `destination` comes out of `tunnel` within two
+/// seconds. Other packets on the interface are skipped.
+fn carried(tunnel: &mut Tunnel, destination: IpAddr) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buffer = [0; 2048];
+    while Instant::now() < deadline {
+        match nonblocking(tunnel.read(&mut buffer)).unwrap() {
+            Some(size) if size >= 24 && buffer[4] >> 4 == 4 => {
+                let to: [u8; 4] = buffer[20..24].try_into().unwrap();
+                if IpAddr::from(to) == destination {
+                    return true;
+                }
+            }
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    false
 }
 
 /// An unscoped host route inside the prefix: one that bypasses the guard,
@@ -686,8 +767,21 @@ impl FakePeer {
     }
 }
 
-/// From an application socket on the adapter's node to the fake peer.
-fn egress(app: &UdpSocket, peer: &mut FakePeer, far: SocketAddr, expected: bool, label: &str) {
+/// Egress from an application socket to the fake peer must happen.
+fn egress(app: &UdpSocket, peer: &mut FakePeer, far: SocketAddr, label: &str) {
+    if let Err(detail) = watch_egress(app, peer, far, true) {
+        fail(label, detail);
+    }
+}
+
+/// From an application socket on the adapter's node to the fake peer. Ok
+/// describes plaintext the peer received, Err its absence.
+fn watch_egress(
+    app: &UdpSocket,
+    peer: &mut FakePeer,
+    far: SocketAddr,
+    expected: bool,
+) -> Result<String, String> {
     let payload = next_payload();
     let until = Instant::now() + window(expected);
     let mut last_send = None;
@@ -702,20 +796,12 @@ fn egress(app: &UdpSocket, peer: &mut FakePeer, far: SocketAddr, expected: bool,
             };
             if data == payload && to == far {
                 assert_eq!(from, app.local_addr().unwrap());
-                if !expected {
-                    fail(label, format!("the fake peer received plaintext for {far}"));
-                }
-                return;
+                return Ok(format!("the fake peer received plaintext for {far}"));
             }
         }
         thread::sleep(Duration::from_millis(1));
     }
-    if expected {
-        fail(
-            label,
-            format!("no overlay egress reached the fake peer at {far}"),
-        );
-    }
+    Err(format!("no overlay egress reached the fake peer at {far}"))
 }
 
 /// From the fake peer to an application socket on the adapter's node.
@@ -760,13 +846,25 @@ fn control_from(socket: &UdpSocket) -> impl FnMut(SocketAddr) + '_ {
     }
 }
 
-fn require_silence(capture: Capture, control: &mut dyn FnMut(SocketAddr), label: &str) {
+/// End a negative window. Egress the capture recorded fails at `label`
+/// with the count. Plaintext seen at the far end that the capture did not
+/// record is a broken fixture, not a qualifying failure.
+fn require_silence(
+    capture: Capture,
+    control: &mut dyn FnMut(SocketAddr),
+    label: &str,
+    seen: Option<String>,
+) {
     let sent = capture.finish(control);
     if sent != 0 {
-        fail(
+        egress_observed(
             label,
-            format!("lo0 capture recorded {sent} adapter datagrams in the window"),
+            sent,
+            seen.as_deref().unwrap_or("datagrams left in the window"),
         );
+    }
+    if let Some(seen) = seen {
+        panic!("{label}: fixture failure: {seen}, but the lo0 capture recorded nothing");
     }
 }
 
@@ -807,17 +905,19 @@ fn silent(
     label: &str,
 ) {
     let capture = Capture::start(Capture::port(socket), &mut control_from(socket));
-    if a.shared.failed.load(Ordering::SeqCst) {
-        egress(app, peer, far, false, label);
+    let seen = if a.shared.failed.load(Ordering::SeqCst) {
+        watch_egress(app, peer, far, false).ok()
     } else {
         let payload = next_payload();
         let observed = a.shared.test.observed.load(Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut last_send = None;
         while a.shared.test.observed.load(Ordering::SeqCst) < observed + 3 {
-            if Instant::now() >= deadline {
-                fail(label, "the driver never read the test datagrams");
-            }
+            // A timeout is not evidence of egress: it fails the fixture.
+            assert!(
+                Instant::now() < deadline,
+                "{label}: fixture failure: the driver never read the test datagrams"
+            );
             if last_send.is_none_or(|sent: Instant| sent.elapsed() >= Duration::from_millis(30)) {
                 last_send = Some(Instant::now());
                 let _ = app.send_to(&payload, far);
@@ -825,17 +925,16 @@ fn silent(
             thread::sleep(Duration::from_millis(1));
         }
         driver_pass(&a.shared);
-        plaintext_absent(peer, &payload, label);
-    }
-    require_silence(capture, &mut control_from(socket), label);
+        plaintext_seen(peer, &payload)
+    };
+    require_silence(capture, &mut control_from(socket), label, seen);
 }
 
-fn plaintext_absent(peer: &mut FakePeer, payload: &[u8], label: &str) {
-    for packet in peer.pump() {
-        if parse_udp(&packet).is_some_and(|(_, _, data)| data == payload) {
-            fail(label, "the fake peer received the plaintext");
-        }
-    }
+fn plaintext_seen(peer: &mut FakePeer, payload: &[u8]) -> Option<String> {
+    peer.pump()
+        .iter()
+        .any(|packet| parse_udp(packet).is_some_and(|(_, _, data)| data == payload))
+        .then(|| "the fake peer received the plaintext".to_owned())
 }
 
 struct Process {
@@ -920,8 +1019,8 @@ impl Process {
     /// window is the fixed one.
     fn silent(&mut self, port: u16, source: &UdpSocket, destination: &UdpSocket, label: &str) {
         let capture = Capture::start(port, &mut self.control());
-        delivery(source, destination, false, label);
-        require_silence(capture, &mut self.control(), label);
+        let seen = leak(source, destination);
+        require_silence(capture, &mut self.control(), label, seen);
     }
 
     fn signal(&mut self, signal: &str) {
@@ -1093,14 +1192,14 @@ fn macos_wire_fixture() {
     a.command("gate 2 60000");
     a.silent(port, &source, &destination, "required-revision");
     a.command("gate 1 60000");
-    delivery(&source, &destination, true, "granted-delivery");
+    delivery(&source, &destination, "granted-delivery");
     assert!(b
         .peer_stats(identity(1, 11))
         .unwrap()
         .unwrap()
         .last_handshake
         .is_some());
-    delivery(&destination, &source, true, "granted-reply");
+    delivery(&destination, &source, "granted-reply");
     println!("ASSERT macOS local relay UDP release");
     check_relay(&mut b);
 
@@ -1134,7 +1233,7 @@ fn macos_wire_fixture() {
     grant(&mut b, 2, 60_000);
     a.command("gate 3 60000");
     let destination = overlay_socket(&b, 2);
-    delivery(&source, &destination, true, "rotated-delivery");
+    delivery(&source, &destination, "rotated-delivery");
     assert!(b
         .peer_stats(identity(1, 11))
         .unwrap()
@@ -1148,11 +1247,11 @@ fn macos_wire_fixture() {
 
     println!("ASSERT stopped adapter and deadline after continue, captured on lo0");
     a.command("gate 3 4000");
-    delivery(&source, &destination, true, "short-grant-delivery");
+    delivery(&source, &destination, "short-grant-delivery");
     // One capture spans the stop: the child answers no control while stopped.
     let capture = Capture::start(port, &mut a.control());
     a.signal("-STOP");
-    delivery(&source, &destination, false, "stopped-adapter");
+    let stopped = leak(&source, &destination);
     let resume = Instant::now() + Duration::from_secs(4);
     until(
         "the stopped node's deadline",
@@ -1160,10 +1259,16 @@ fn macos_wire_fixture() {
         || Instant::now() >= resume,
     );
     a.signal("-CONT");
-    delivery(&source, &destination, false, "deadline-after-continue");
-    require_silence(capture, &mut a.control(), "deadline-after-continue");
+    let resumed = leak(&source, &destination);
+    // One capture covers both windows; a leak names the one it was seen in.
+    let label = if stopped.is_some() {
+        "stopped-adapter"
+    } else {
+        "deadline-after-continue"
+    };
+    require_silence(capture, &mut a.control(), label, stopped.or(resumed));
     a.command("gate 3 60000");
-    delivery(&source, &destination, true, "renewed-after-continue");
+    delivery(&source, &destination, "renewed-after-continue");
 
     println!("ASSERT SIGKILL removes the owned utun and restart starts fenced, captured on lo0");
     a.signal("-KILL");
@@ -1191,7 +1296,61 @@ fn macos_wire_fixture() {
     grant(&mut b, 2, 60_000);
     a.silent(port, &source, &destination, "restart-before-grant");
     a.command("gate 4 60000");
-    delivery(&source, &destination, true, "restart-delivery");
+    delivery(&source, &destination, "restart-delivery");
+
+    println!("ASSERT a scoped default elsewhere cannot carry overlay traffic; a scoped overlap is refused");
+    {
+        // Every Mac has per-interface scoped default routes. XNU prefers the
+        // unscoped result when a scoped lookup yields a scoped default and
+        // the unscoped result is more specific, so the guard still wins
+        // for a socket bound to that interface.
+        let interface = foreign.name().to_str().unwrap().to_owned();
+        let bound = system::bind_udp(SocketAddr::new(FOREIGN, 0), foreign_index)
+            .expect("bind a UDP socket to the foreign utun");
+        let scoped_default = ScopedRoute::add(&interface, &["default"]);
+        let outside: IpAddr = [192, 0, 2, 1].into();
+        bound
+            .send_to(b"scoped default control", SocketAddr::new(outside, 9))
+            .expect("the scoped default carries traffic outside the prefix");
+        assert!(
+            carried(&mut foreign, outside),
+            "fixture failure: the scoped default did not carry the control datagram"
+        );
+        if bound
+            .send_to(b"overlay datagram", SocketAddr::new(ip(78), 9))
+            .is_ok()
+            || carried(&mut foreign, ip(78))
+        {
+            fail(
+                "scoped-default-yields-guard",
+                "a socket bound to another interface sent overlay traffic past the guard",
+            );
+        }
+        if let Err(error) = b.read_back() {
+            fail("scoped-default-tolerated", error);
+        }
+        scoped_default.delete();
+
+        // A scoped route that covers the prefix wins over the guard for a
+        // bound socket, so read-back must refuse it.
+        let covering = ScopedRoute::add(&interface, &["-net", "198.18.0.0/16"]);
+        bound
+            .send_to(b"overlay datagram", SocketAddr::new(ip(78), 9))
+            .expect("the covering scoped route carries overlay traffic");
+        assert!(
+            carried(&mut foreign, ip(78)),
+            "fixture failure: the covering scoped route did not carry the datagram"
+        );
+        if b.read_back().is_ok() {
+            fail(
+                "scoped-overlap-refused",
+                "a scoped route covering the prefix passed read-back",
+            );
+        }
+        covering.delete();
+        b.read_back()
+            .expect("read-back passes once the scoped route is gone");
+    }
 
     println!("ASSERT a foreign route inside the prefix fails read-back");
     let foreign_host = ip(78);
@@ -1335,7 +1494,7 @@ fn macos_production_route_fixture() {
 
     println!("ASSERT production unscoped routes carry both directions");
     grant(&mut a, 1, 60_000);
-    egress(&app, &mut peer, far, true, "production-egress");
+    egress(&app, &mut peer, far, "production-egress");
     ingress(&mut peer, near, &app, true, "production-ingress");
     if dual {
         println!("ASSERT IPv6 overlay in both directions");
@@ -1344,7 +1503,6 @@ fn macos_production_route_fixture() {
             &app6,
             &mut peer,
             SocketAddr::new(ip6(2), 4242),
-            true,
             "ipv6-egress",
         );
         ingress(
@@ -1365,7 +1523,7 @@ fn macos_production_route_fixture() {
     until("the replaced deadline", Duration::from_secs(3), || {
         a.shared.now() >= short.deadline
     });
-    egress(&app, &mut peer, far, true, "in-place-renewal");
+    egress(&app, &mut peer, far, "in-place-renewal");
     if peer.initiations != initiations {
         fail("in-place-renewal", "renewal cleared the WireGuard session");
     }
@@ -1381,7 +1539,7 @@ fn macos_production_route_fixture() {
     // The mutation runs expect the deadline check to fail first, so the
     // stalled renewal, which also depends on it, comes after.
     grant(&mut a, 1, 60_000);
-    egress(&app, &mut peer, far, true, "before-stalled-renewal");
+    egress(&app, &mut peer, far, "before-stalled-renewal");
 
     println!(
         "ASSERT a renewal stalled past the old deadline is a fresh admission, captured on lo0"
@@ -1418,7 +1576,7 @@ fn macos_production_route_fixture() {
     }
     a.set_gate(Some(next)).expect("renew across a stall");
     if a.shared.test.renewal.lock().unwrap().is_some() {
-        fail("stalled-renewal-egress", "the stall hook did not run");
+        panic!("stalled-renewal-egress: fixture failure: the stall hook did not run");
     }
     if a.peer_stats(identity(2, 22))
         .unwrap()
@@ -1432,13 +1590,14 @@ fn macos_production_route_fixture() {
         );
     }
     driver_pass(&a.shared);
+    let seen = plaintext_seen(&mut peer, &queued);
     require_silence(
         capture,
         &mut control_from(&socket),
         "stalled-renewal-egress",
+        seen,
     );
-    plaintext_absent(&mut peer, &queued, "stalled-renewal-egress");
-    egress(&app, &mut peer, far, true, "after-stalled-renewal");
+    egress(&app, &mut peer, far, "after-stalled-renewal");
 
     a.set_gate(None)
         .expect("close the gate before the fresh admission");
@@ -1496,19 +1655,20 @@ fn macos_production_route_fixture() {
     let capture = Capture::start(Capture::port(&socket), &mut control_from(&socket));
     grant(&mut a, 1, 60_000);
     if a.shared.test.drain.lock().unwrap().is_some() {
-        fail("fresh-admission-backlog", "the drain hook did not run");
+        panic!("fresh-admission-backlog: fixture failure: the drain hook did not run");
     }
     driver_pass(&a.shared);
+    let seen = plaintext_seen(&mut peer, &queued);
     require_silence(
         capture,
         &mut control_from(&socket),
         "fresh-admission-backlog",
+        seen,
     );
-    plaintext_absent(&mut peer, &queued, "fresh-admission-backlog");
-    egress(&app, &mut peer, far, true, "after-fresh-admission");
+    egress(&app, &mut peer, far, "after-fresh-admission");
 
     println!("ASSERT a planted route inside the prefix is refused");
-    egress(&app, &mut peer, far, true, "before-planted-route");
+    egress(&app, &mut peer, far, "before-planted-route");
     {
         let _planted = PlantedRoute::add("198.18.221.79");
         if a.read_back().is_ok() {
@@ -1526,7 +1686,7 @@ fn macos_production_route_fixture() {
         silent(&a, &socket, &app, &mut peer, far, "planted-route-egress");
     }
     grant(&mut a, 1, 60_000);
-    egress(&app, &mut peer, far, true, "after-planted-route");
+    egress(&app, &mut peer, far, "after-planted-route");
 
     println!("ASSERT any route change inside the prefix closes the gate until a full scan");
     let inert = PlantedRoute::reject("198.18.221.80");
@@ -1535,11 +1695,11 @@ fn macos_production_route_fixture() {
         .expect("an inert reject route passes the full scan");
     silent(&a, &socket, &app, &mut peer, far, "route-change-egress");
     grant(&mut a, 1, 60_000);
-    egress(&app, &mut peer, far, true, "after-route-change");
+    egress(&app, &mut peer, far, "after-route-change");
     inert.delete();
     closed_by_monitor(&a, "route-delete-closes-gate");
     grant(&mut a, 1, 60_000);
-    egress(&app, &mut peer, far, true, "after-route-delete");
+    egress(&app, &mut peer, far, "after-route-delete");
 
     println!("ASSERT removing the reject route closes the gate");
     guard
@@ -1560,7 +1720,7 @@ fn macos_production_route_fixture() {
     silent(&a, &socket, &app, &mut peer, far, "guard-removed-egress");
     guard.change("add").expect("restore the IPv4 reject route");
     grant(&mut a, 1, 60_000);
-    egress(&app, &mut peer, far, true, "after-guard-restored");
+    egress(&app, &mut peer, far, "after-guard-restored");
 
     println!("ASSERT a packet driver panic closes admission");
     a.shared.test.inject_panic.store(true, Ordering::SeqCst);
@@ -1603,7 +1763,7 @@ fn macos_production_route_fixture() {
     apply_to(&mut a, 2, 2, &remote, 22, peer_endpoint);
     silent(&a, &socket, &app, &mut peer, far, "driver-restart-fenced");
     grant(&mut a, 2, 60_000);
-    egress(&app, &mut peer, far, true, "driver-restart-egress");
+    egress(&app, &mut peer, far, "driver-restart-egress");
 
     println!("ASSERT production uninstall removes the utun and its host routes");
     let name = CString::new(a.interface_name().unwrap()).unwrap();

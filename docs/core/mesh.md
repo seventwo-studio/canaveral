@@ -214,6 +214,16 @@ and no forwarding. A spoofed datagram that matches a verified tuple can be
 forwarded once and is charged to that tuple. WireGuard at the endpoints
 authenticates and decrypts the datagrams.
 
+The payload carries no admission generation of its own: `Relay::forward`
+judges it under whatever grant is current when it is called. The caller
+contract is therefore that a payload returned by `Mesh::receive_relay` is
+forwarded before any other call on that mesh, and is never held across
+`set_gate`, `apply`, `uninstall` or `configure`. Input still queued in a
+listener when a fresh admission opens is the adapter's: the macOS adapter
+discards it in the admission's fence
+(`fresh_admission_discards_queued_relay_input`). No production caller exists
+yet; the daemon that adds one must keep this contract.
+
 Renewal or rebinding within a revision requires a higher registration
 sequence and fresh authorization. The old egress is revoked before a
 replacement becomes active. Explicit authenticated revoke removes the
@@ -303,27 +313,65 @@ prefix. Provisioning must exclude unrelated more-specific routes into those
 prefixes. The adapter verifies the guard before adding owned utun host routes
 and during grant read-back. At configure, install, every grant and every
 read-back it also dumps the routing table for each prefix's address family and
-refuses any route inside the prefix, at least as specific as the prefix, that
-could carry a packet past the guard. It allows only the guard itself, reject
-and blackhole routes (scoped or not), and exactly the routes the adapter and
-XNU install for the owned utun: a direct host route on the owned utun to an
-owned peer address or to a local address (the point-to-point destination
-route), and a direct host route on `lo0` to a local address. Anything else is
-refused, in both address families, including an interface-scoped route on any
-other interface. A more specific route anywhere in the prefix would otherwise
-outlive the daemon and carry plaintext. A refused check closes the gate.
+refuses any route that could carry a packet for an overlay address past the
+guard:
 
-Between full scans the adapter listens on a `PF_ROUTE` socket. Any add,
-change or delete message whose destination is inside a prefix closes the gate
-on the driver's next pass, whatever the route is and whoever changed it (the
-guard and the adapter's own routes included). A message that does not parse, a
-read error, or a queue that does not empty counts as a change. The gate stays
-closed until a grant passes a full scan again; the grant first discards the
-messages already queued, under the same lock as its scan, so its own installs
-do not close it. The monitor cannot see:
+- An unscoped route inside a prefix (equal or more specific). A less specific
+  unscoped route, such as the underlay default, loses to the guard by longest
+  match.
+- An interface-scoped route on any interface other than the owned utun that
+  overlaps a prefix: inside it, equal to it, or covering it. A socket bound to
+  that interface (`IP_BOUND_IF`, or a source address on it) searches its
+  scope first, and XNU keeps a scoped net route over a more specific unscoped
+  one, so a scoped `/16` on `en0` would carry overlay traffic past a `/24`
+  guard.
 
-- changes while no driver runs: only the driver thread and `drive` read it,
-  and the next grant's full scan covers what they missed;
+It allows the guard itself, reject and blackhole routes (scoped or not), and
+exactly the routes the adapter and XNU install for the owned utun: a direct
+host route on the owned utun to an owned peer address or to a local address
+(the point-to-point destination route), and a direct host route on `lo0` to a
+local address. A route that outlived the daemon would otherwise carry
+plaintext. A refused check closes the gate.
+
+Scoped default routes are tolerated, because they are ordinary: macOS keeps
+one per active interface with a router. They cannot carry overlay traffic. When
+a scoped lookup yields a scoped default and the unscoped lookup yields a route
+that is not a default route, XNU uses the unscoped result (`rt_lookup_common`),
+and for an overlay address the unscoped result is the guard or something more
+specific that the scan already allows. The overlay prefixes are dedicated, so
+on a normal Mac the scoped defaults are the only overlapping routes besides the
+guard; link-local, multicast and LAN routes do not intersect them. The two-node
+hosted fixture checks this on the kernel: with a scoped default on a foreign
+utun, a socket bound to that utun reaches an address outside the prefix through
+it, but its send to an overlay address is refused by the guard and nothing
+leaves the utun (`scoped-default-yields-guard`), and read-back still passes
+(`scoped-default-tolerated`). A scoped `/16` covering the prefix on the same
+utun does carry the overlay datagram, and read-back refuses it
+(`scoped-overlap-refused`).
+
+Between full scans the adapter listens on a `PF_ROUTE` socket. Every message
+type that can alter forwarding for a prefix counts as a change, whatever the
+route is and whoever made it (the guard and the adapter's own routes
+included): `RTM_ADD`, `RTM_CHANGE`, `RTM_DELETE`, `RTM_REDIRECT`,
+`RTM_LOSING`, `RTM_RESOLVE`, `RTM_OLDADD` and `RTM_OLDDEL` for a route inside
+a prefix or a scoped route covering one, and `RTM_NEWADDR` or `RTM_DELADDR`
+for an interface address inside a prefix. Lookups and their replies
+(`RTM_GET` and its variants), misses, metric locks, interface state and
+multicast membership do not change which route a packet takes and are
+ignored. An unknown type, a message that does not parse, a read error, or a
+queue that does not empty counts as a change.
+
+A change bumps the adapter's route generation before the monitor's lock is
+released, and a grant admits only under the generation its full scan was
+taken at. The driver reads the monitor before each batch, a grant before its
+scan, and a relay send on a caller's thread before its admission check. So a
+relay send sees a change that is still queued, and also one the driver has
+read but not yet acted on, with one atomic read. The gate stays closed until a
+grant passes a full scan again; the grant reads the messages already queued
+before its scan, so its own installs do not close it. The monitor cannot see:
+
+- changes while no driver runs and no grant or relay send reads it; the next
+  grant's full scan covers what was missed;
 - messages XNU drops from a full socket buffer without reporting an error;
 - anything that is not a route message, such as packet filter rules, NECP and
   content filter policy, or an interface address change except through the
@@ -363,8 +411,12 @@ flag, so stopping or dropping an old handle ends only its own thread, never a
 driver started after the adapter was configured again. A handle holds nothing but
 that flag, the thread's join handle and a weak reference used to wake the
 thread, so it keeps no descriptor alive. Uninstall closes the utun and the UDP
-socket before it returns, and dropping the adapter also closes the relay
-listeners, the route monitor and the wake pipe, whatever old handles remain. A second driver is
+socket before it returns. Dropping the adapter closes the devices and the
+relay listeners, stops every driver thread it started and waits until each has
+returned and released the shared state, so the route monitor and the wake pipe
+are closed when the drop returns, whatever old handles remain. The wait cannot
+deadlock: the drop holds no lock while it waits, the thread's sockets are
+nonblocking, and the wakeup ends its `poll`. A second driver is
 refused while one runs. The thread waits with `poll` on the utun, the UDP socket and a
 wake pipe. On each wakeup it moves up to 64 frames from each descriptor, and
 every 250 ms it runs the WireGuard timers and resets GotaTun's per-source
@@ -375,7 +427,8 @@ grow with the peer count; the timer pass is O(peers) every 250 ms, up to the
 1,024-peer limit. `MacosAdapter::drive` runs one such batch without waiting.
 
 Adapter methods and the driver share the devices, the relay sockets and the
-admission state under three locks, always taken in that order. Closing the
+admission state under three locks, always taken in that order. The route
+monitor has its own lock, under which nothing else is taken. Closing the
 gate takes the devices lock first, so it returns only after any batch in
 flight has finished. If a batch returns an error or panics, on the driver
 thread or in `drive`, it closes admission and the adapter fails; it then
@@ -391,10 +444,20 @@ error and the adapter fails closed as above, so a persistent error is reported
 and neither spins the driver nor ends it silently. Each send answers one input
 or timer, so failed sends cannot loop on their own.
 
+The two output directions, to the network and to the utun, are tracked
+separately. After 8 consecutive unavailable-path failures in one direction,
+that direction backs off: for 10 ms, doubling after each further failed
+attempt up to 1 s, it drops its outputs without a send attempt, and utun input
+bound for the network is dropped before it is encrypted. The first successful
+send resets that direction only. `MacosAdapter::output_health` reports, per
+direction, the consecutive counted and unavailable failures, the current
+backoff, when it ends, and how many outputs it has dropped in total, so an
+operator can see a path that keeps failing.
+
 **Admission.** Set-gate holds the devices lock, so no batch runs while it
 decides. It checks the routes, then decides under the admission lock whether
 the grant renews a live one, assigns it, and decides again from a clock read
-taken after the assignment. If the old grant has lapsed by then, including
+taken after the assignment. A grant taken before a route change never renews. If the old grant has lapsed by then, including
 after a stall between the first decision and the assignment, the grant is a
 fresh admission: the adapter clears every WireGuard session, then discards
 everything queued on the utun, the UDP socket and the relay sockets, in full
@@ -440,8 +503,9 @@ The required `macOS mesh wire` job runs two privileged fixtures on a disposable
 Apple silicon runner. The two-node fixture puts both adapters on one host and
 therefore uses interface-scoped routes with an IP gateway; it checks
 first-grant and revision fencing, relay release, removal and rotation,
-host-route drift, a stopped and killed daemon, restart, and that a foreign route
-inside the prefix fails read-back. Each node's route monitor closes its gate on
+host-route drift, a stopped and killed daemon, restart, the scoped-default and
+scoped-overlap checks above, and that a foreign route inside the prefix fails
+read-back. Each node's route monitor closes its gate on
 the other node's route changes, so the fixture grants a node again after the
 other one installs routes. Its negative checks are captured on `lo0` from node
 1's UDP socket; node 1 runs in a child process, so their windows are the fixed
@@ -470,9 +534,15 @@ runner refuses it with `EPERM`, `EACCES` or `EOPNOTSUPP`, and prints
 reruns the production-route fixture twice with a test-only switch
 (`MESH_MACOS_MUTATION=deadline` and `revision`) that disables one admission
 check; each run must fail its own labelled assertion (`deadline-egress` and
-`required-revision-egress`). Every run must show that libtest ran exactly
-one test, and the job prints one `FIXTURE_RUN` or `MUTATION_RUN` line per
-run and fails if any of the four is missing.
+`required-revision-egress`) with egress the `lo0` capture observed: the
+fixture prints `WIRE_ASSERT_FAIL <label> captured=<count>` only when the
+capture recorded datagrams from the watched socket in that window, and the
+job requires a count above zero. A timeout, such as a driver that never read
+the test datagrams, or a missing precondition prints no label and fails the
+fixture plainly, so it can never qualify a mutation run. Every run must show
+that libtest ran exactly one test, and the job prints one `FIXTURE_RUN` or
+`MUTATION_RUN` line per run (the latter with the captured count) and fails if
+any of the four is missing.
 
 Remaining native gaps on macOS:
 

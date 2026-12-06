@@ -292,6 +292,14 @@ impl<T: RelayAuthority> Relay<T> {
 
     /// The listener and source come from UDP receive metadata. Sends at most
     /// one unchanged datagram and returns false for a dropped packet.
+    ///
+    /// Caller contract: `payload` is a datagram just returned by
+    /// `Mesh::receive_relay`, forwarded before any other call on `mesh`.
+    /// It must not be held across `set_gate`, `apply`, `uninstall` or
+    /// `configure`: the payload carries no admission generation, so this
+    /// call judges it under whatever grant is current. Input still queued in
+    /// the listener when a fresh admission opens is discarded by the
+    /// adapter's fence; only a payload already copied out is the caller's.
     pub fn forward<A: Adapter, C: ContinuousClock, S: RevisionStore>(
         &mut self,
         mesh: &mut Mesh<A, C, S>,

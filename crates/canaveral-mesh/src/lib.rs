@@ -501,6 +501,10 @@ impl<A: Adapter, C: ContinuousClock, S: RevisionStore> Mesh<A, C, S> {
             .map_err(MeshError::Adapter)
     }
 
+    /// Read one relay datagram, admitted under the current grant. Forward
+    /// it with `Relay::forward` before any other call on this mesh; a
+    /// payload held across a gate or revision change would be judged under
+    /// the new grant (see the contract on `Relay::forward`).
     pub fn receive_relay(
         &self,
         listener: SocketAddr,
