@@ -54,6 +54,12 @@ curl --silent --show-error --output /dev/null --write-out '%{http_code}\n' \
 
 The installer should print the setup file path. Expect a private state directory and a mode-0600 setup file owned by the service account. The installed binary and service definition should be owned by root. The unauthenticated API request should return 401.
 
+Confirm the daemon account cannot write the binary.
+
+```sh
+! sudo -u "$account" test -w "$installed"
+```
+
 On macOS, inspect the job and process.
 
 ```sh
@@ -87,7 +93,21 @@ Redeem the credential with the CLI reading the file directly.
 sudo ./canaverald setup --credential-file "$state/operator-setup.token" --display-name "Trial operator"
 ```
 
-Sign in as the resulting account using `./canaverald login ACCOUNT_UUID` and check `./canaverald status`. After the daemon processes redemption, verify that the setup file disappears and a second install omits the setup file path. Inspect the unit's journal on Linux with `sudo journalctl -u canaveral-core.service --no-pager`, or the macOS unified log with `sudo log show --last 1h --predicate 'process == "canaverald"'`. Record the result without exporting any credential or password.
+Sign in as the resulting account using `./canaverald login ACCOUNT_UUID` and check `./canaverald status`. After the daemon processes redemption, verify that the setup file disappears and a second install omits the setup file path.
+
+Look for the daemon startup event in the service logs. On macOS, confirm the account owns the mode-0700 log directory and launchd reports both configured paths.
+
+```sh
+# macOS
+sudo ls -ld "$base/logs"
+sudo ls -l "$base/logs/stdout.log" "$base/logs/stderr.log"
+sudo tail -n 25 "$base/logs/stderr.log"
+
+# Linux
+sudo journalctl -u canaveral-core.service --no-pager -n 25
+```
+
+Record the result without exporting any credential or password.
 
 ## Upgrade, rollback and recovery
 
@@ -103,7 +123,21 @@ sudo cmp ./canaverald-next "$installed"
 ./canaverald status
 ```
 
-Expect the first upgrade to preserve the account, installation and acknowledged state. Expect the unready upgrade to exit nonzero and report restoration of the previous service. Recheck the service manager after both runs. The rollback restores the binary and service definition. Run this trial only with releases that can both read the existing database schema.
+Expect the first upgrade to preserve the account, installation and acknowledged state. Expect the unready upgrade to exit nonzero and report restoration of the previous service. Recheck the service manager after both runs.
+
+Rollback restores the binary and service definition. Database contents and schema changes remain on disk. For the rollback above, confirm all three binaries report the same value with `--state-format-version`.
+
+To test the compatibility gate, prepare a fourth higher-version binary that reports a different format as `./canaverald-format-change`. Run the following against the working installation.
+
+```sh
+./canaverald-next --state-format-version
+./canaverald-format-change --state-format-version
+sudo ./canaverald-format-change install
+sudo cmp ./canaverald-next "$installed"
+./canaverald status
+```
+
+Expect refusal and the same running PID. The explicit `--allow-state-format-change` option is for deliberate changes with an independently verified backup and restore plan.
 
 For a real interruption test, take a fresh snapshot, start an installation and interrupt it before completion by powering off the test machine. After reboot, run the same installer again. Check the service, account, API and setup handoff using the commands above. Repeat from a snapshot with the interruption during an upgrade.
 
@@ -145,11 +179,72 @@ sudo test ! -L "$ledger.owner"
 
 On Linux run `systemctl status canaveral-core.service`. On macOS run `sudo launchctl print system/com.canaveral.core`. The service should be absent. Compare any existing 0.9 installation against the pre-trial observations.
 
+The private lock directory is a permanent coordination point so simultaneous invocations keep locking the same file. On a disposable trial machine, remove it only after confirming all installer invocations have exited.
+
+```sh
+sudo rm "${ledger%/*}/.canaveral-core-installer-lock/lock"
+sudo rmdir "${ledger%/*}/.canaveral-core-installer-lock"
+```
+
+## Refusal cases
+
+Use a fresh disposable snapshot for each case. Record the reserved paths, service status and service account records before each attempt. A refusal should leave them unchanged and create no journal, binary or new account.
+
+Create a foreign service definition and leave it unloaded. Expect an ownership error and a byte-for-byte match after the install attempt.
+
+```sh
+printf '%s\n' '# foreign test definition' > foreign-definition
+sudo test ! -e "$definition"
+sudo install -m 0644 foreign-definition "$definition"
+sudo ./canaverald install
+sudo cmp foreign-definition "$definition"
+sudo test ! -e "$ledger"
+sudo test ! -e "$installed"
+sudo rm "$definition"
+rm foreign-definition
+```
+
+On an empty system, create a colliding account through the platform's account tools. On macOS, create an intentionally incomplete Open Directory record. On Linux, create a locked system user without its own group.
+
+```sh
+# macOS
+sudo dscl /Local/Default -create "/Users/$account"
+sudo ./canaverald install
+sudo dscl /Local/Default -read "/Users/$account"
+sudo dscl /Local/Default -delete "/Users/$account"
+
+# Linux
+sudo useradd --system --no-create-home --no-user-group --gid "$(id -g nobody)" \
+  --shell /usr/sbin/nologin "$account"
+getent passwd "$account" > foreign-account
+sudo ./canaverald install
+getent passwd "$account" | cmp foreign-account -
+sudo userdel "$account"
+rm foreign-account
+```
+
+Expect an ownership error and no installed service in either case.
+
+On Linux, test a read-only `/usr` in a private mount namespace while the test machine runs systemd. The mount vanishes when the shell exits.
+
+```sh
+sudo unshare --mount --propagation private /bin/sh -eu -c '
+  mount --bind /usr /usr
+  mount -o remount,bind,ro /usr
+  ! ./canaverald install
+  test ! -e /var/lib/.canaveral-core-install.json
+  test ! -e /etc/systemd/system/canaveral-core.service
+  ! getent passwd canaveral-core
+'
+```
+
+Repeat on a separate Linux test machine booted with a non-systemd init. Run `sudo ./canaverald install` and the same absence checks. Both cases should report the unsupported host or filesystem before creating resources.
+
 ## Privileges and platform checks
 
-Linux uses `useradd` with a locked password, a non-login shell, no home, and the system's existing nobody primary group. The unit grants no capabilities, uses a private temporary directory and limits writable system paths and address families. State directories use mode 0700.
+Linux uses `useradd` with a locked password, a non-login shell, no home, and an installer-owned primary group. The unit grants no capabilities, uses a private temporary directory and limits writable system paths and address families. State directories use mode 0700.
 
-macOS imports a single hidden Open Directory record with a preselected unused UID, an ownership UUID, no login shell or home, and the built-in daemon primary group. launchd drops to that account and applies a private umask. Dedicated group creation would add a second database mutation to recover. The service uses private directories on both platforms. macOS inherits the standard launchd process restrictions. It has no equivalent here to the Linux filesystem namespace and capability settings.
+macOS imports a hidden Open Directory user with a preselected unused UID, an ownership UUID, and no login shell or home. Its dedicated primary group has its own ownership UUID. The installer journals both records so it can recover the group if user creation is interrupted. launchd runs the job as that account, applies a private umask and writes its process logs to the dedicated log directory.
 
 These trials establish whether the local account database and service manager accept the definitions, whether a cold boot preserves the setup handoff, and whether the native service actually runs with its intended permissions. If account provisioning fails on a Mac, use foreground `canaverald serve` under a non-root account while investigating the Directory Services failure. The system service requires its dedicated account.
 

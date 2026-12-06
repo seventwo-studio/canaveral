@@ -1,7 +1,9 @@
 use super::*;
 use crate::host::scratch_path;
 use crate::layout::{ENABLED, LABEL, LAUNCH_TARGET, UNIT};
-use std::{cell::RefCell, collections::BTreeMap, fs, path::Path, process::Command};
+#[cfg(unix)]
+use std::process::Command;
+use std::{cell::RefCell, collections::BTreeMap, fs, path::Path};
 
 const MARKER: &str = "1e1394fc-1558-478a-939c-457a9c5e0cb9";
 const OLD: &[u8] = b"working daemon image";
@@ -21,6 +23,10 @@ struct FakeState {
     links: BTreeMap<String, PathBuf>,
     commands: Vec<Vec<String>>,
     account: bool,
+    group: bool,
+    incomplete_import: bool,
+    unsupported: bool,
+    candidate_format: Option<u32>,
     foreign_account: bool,
     loaded: bool,
     running: bool,
@@ -39,6 +45,7 @@ impl Fake {
             disk: tempfile::tempdir().unwrap(),
             state: RefCell::new(FakeState {
                 image: OLD.into(),
+                candidate_format: Some(1),
                 ..FakeState::default()
             }),
         }
@@ -60,9 +67,14 @@ impl Fake {
     }
 
     fn gid(&self) -> u32 {
-        match self.layout.platform {
-            Platform::Linux => 65534,
-            Platform::MacOs => 1,
+        self.uid()
+    }
+
+    fn account(&self) -> Account {
+        Account {
+            uid: self.uid(),
+            gid: self.gid(),
+            marker: MARKER.into(),
         }
     }
 
@@ -117,7 +129,7 @@ impl Fake {
 
     fn start(&self) {
         let mut state = self.state.borrow_mut();
-        assert!(state.account);
+        assert!(state.account && state.group);
         assert!(state.entries.contains_key(self.layout.binary));
         state.loaded = true;
         state.running = true;
@@ -161,8 +173,22 @@ fn output(status: i32, stdout: impl Into<Vec<u8>>) -> Output {
 impl Host for Fake {
     type Lock = ();
 
+    fn preflight(&self, _layout: Layout, _install: bool) -> Result<()> {
+        if self.state.borrow().unsupported {
+            Err(Error::Unsupported)
+        } else {
+            Ok(())
+        }
+    }
+
     fn lock(&self, path: &str) -> Result<()> {
-        assert_eq!(path, parent(self.layout.manifest));
+        assert_eq!(
+            path,
+            format!(
+                "{}/.canaveral-core-installer-lock",
+                parent(self.layout.manifest)
+            )
+        );
         Ok(())
     }
 
@@ -278,6 +304,9 @@ impl Host for Fake {
         let comment = format!("Canaveral Core {marker}");
         let record = format!("/Users/{account}");
         let import = format!("{}/account.import", self.layout.assets);
+        let group = self.account().group();
+        let group_record = format!("/Groups/{group}");
+        let group_import = format!("{}/group.import", self.layout.assets);
         match (program, args) {
             ("/usr/bin/getent", ["passwd", name]) if *name == account || *name == uid => {
                 return Ok(if present {
@@ -294,38 +323,89 @@ impl Host for Fake {
             ("/usr/bin/getent", ["shadow", name]) if *name == account => {
                 return Ok(output(0, format!("{account}:!:1::::::\n")))
             }
-            ("/usr/bin/id", ["-g", "nobody" | "daemon"]) => {
-                return Ok(output(0, format!("{gid}\n")))
+            ("/usr/bin/getent", ["group", key]) if *key == group || *key == gid => {
+                return Ok(if state.group {
+                    output(0, format!("{group}:x:{gid}:\n"))
+                } else {
+                    output(2, "")
+                });
             }
             ("/usr/bin/id", ["-G", name]) if *name == account => {
-                return Ok(output(0, format!("{gid}\n")))
+                return Ok(output(0, format!("{gid}\n")));
             }
-            ("/usr/bin/dscacheutil", ["-q", "user", "-a", "name", name]) if *name == account => {
+            ("/usr/bin/dscacheutil", ["-q", "user", "-a", field, key])
+                if (*field == "name" && *key == account) || (*field == "uid" && *key == uid) =>
+            {
                 return Ok(output(
                     0,
                     if present {
-                        format!("name: {account}\nuid: {uid}\n")
+                        include_str!("../fixtures/dscacheutil-user.txt")
+                    } else {
+                        ""
+                    },
+                ));
+            }
+            ("/usr/bin/dscacheutil", ["-q", "group", "-a", field, key])
+                if (*field == "name" && *key == group) || (*field == "gid" && *key == gid) =>
+            {
+                return Ok(output(
+                    0,
+                    if state.group {
+                        format!("name: {group}\npassword: *\ngid: {gid}\n\n")
                     } else {
                         String::new()
                     },
                 ));
             }
-            ("/usr/bin/dscacheutil", ["-q", "user", "-a", "uid", id]) if *id == uid => {
+            ("/usr/bin/dscl", ["-plist", "/Local/Default", "-read", file]) if *file == record => {
+                if !present {
+                    return Ok(output(185, "DS Error: -14136 (eDSRecordNotFound)"));
+                }
+                let mut record = serde_json::json!({
+                    "dsAttrTypeStandard:GeneratedUID": [marker.to_ascii_uppercase()],
+                    "dsAttrTypeNative:IsHidden": ["1"],
+                    "dsAttrTypeStandard:NFSHomeDirectory": ["/nonexistent"],
+                    "dsAttrTypeStandard:Password": ["*"],
+                    "dsAttrTypeStandard:PrimaryGroupID": [gid],
+                    "dsAttrTypeStandard:RealName": [comment],
+                    "dsAttrTypeStandard:RecordName": [account],
+                    "dsAttrTypeStandard:UniqueID": [uid],
+                    "dsAttrTypeStandard:UserShell": ["/usr/bin/false"],
+                });
+                if state.incomplete_import {
+                    record
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("dsAttrTypeNative:IsHidden");
+                }
+                return Ok(output(0, serde_json::to_vec(&record).unwrap()));
+            }
+            ("/usr/bin/dscl", ["-plist", "/Local/Default", "-read", file])
+                if *file == group_record =>
+            {
+                if !state.group {
+                    return Ok(output(185, "DS Error: -14136 (eDSRecordNotFound)"));
+                }
                 return Ok(output(
                     0,
-                    if present {
-                        format!("name: {account}\nuid: {uid}\n")
-                    } else {
-                        String::new()
-                    },
+                    serde_json::to_vec(&serde_json::json!({
+                        "dsAttrTypeStandard:RecordName": [group],
+                        "dsAttrTypeStandard:GeneratedUID": [self.account().group_marker()],
+                        "dsAttrTypeStandard:PrimaryGroupID": [gid],
+                        "dsAttrTypeStandard:GroupMembers": [],
+                    }))
+                    .unwrap(),
                 ));
             }
-            ("/usr/bin/dscl", ["/Local/Default", "-read", file]) if *file == record => {
-                assert!(present);
-                return Ok(output(0, format!(
-                    "GeneratedUID: {}\nIsHidden: 1\nNFSHomeDirectory: /nonexistent\nPassword: *\nPrimaryGroupID: {gid}\nRealName: {comment}\nRecordName: {account}\nUniqueID: {uid}\nUserShell: /usr/bin/false\n",
-                    marker.to_ascii_uppercase()
-                )));
+            ("/usr/sbin/groupadd", ["--system", "--gid", id, name])
+                if *id == gid && *name == group =>
+            {
+                assert!(!state.group);
+                state.group = true;
+            }
+            ("/usr/sbin/groupdel", [name]) if *name == group => {
+                assert!(!state.account);
+                state.group = false;
             }
             ("/usr/sbin/useradd", options) => {
                 assert_eq!(
@@ -355,16 +435,30 @@ impl Host for Fake {
             }
             ("/usr/bin/dsimport", [path, "/Local/Default", "I"]) if *path == import => {
                 let file = fs::read_to_string(self.path(path)).unwrap();
-                assert!(file.ends_with(&format!(
-                    "{account}:*:{uid}:{gid}:{comment}:/nonexistent:/usr/bin/false:{}:1\n",
-                    MARKER.to_ascii_uppercase()
-                )));
-                assert!(!present);
+                assert_eq!(
+                    file,
+                    account::import_document(self.layout, &self.account(), false)
+                );
+                assert!(!present && state.group);
                 state.account = true;
+            }
+            ("/usr/bin/dsimport", [path, "/Local/Default", "I"]) if *path == group_import => {
+                let file = fs::read_to_string(self.path(path)).unwrap();
+                assert_eq!(
+                    file,
+                    account::import_document(self.layout, &self.account(), true)
+                );
+                assert!(!state.group);
+                state.group = true;
             }
             ("/usr/sbin/userdel", [name]) if *name == account => state.account = false,
             ("/usr/bin/dscl", ["/Local/Default", "-delete", path]) if *path == record => {
-                state.account = false
+                state.account = false;
+                state.incomplete_import = false;
+            }
+            ("/usr/bin/dscl", ["/Local/Default", "-delete", path]) if *path == group_record => {
+                assert!(!state.account);
+                state.group = false;
             }
             (
                 "/usr/bin/systemctl",
@@ -372,6 +466,8 @@ impl Host for Fake {
             ) => {
                 return Ok(if state.foreign_service {
                     output(0, "LoadState=loaded\nFragmentPath=/run/systemd/system/canaveral-core.service\nDropInPaths=\nActiveState=active\nMainPID=1\n")
+                } else if state.running {
+                    output(0, include_str!("../fixtures/systemctl-show.txt"))
                 } else if state.loaded {
                     let (active, pid) = if state.running {
                         ("active", 100)
@@ -415,6 +511,8 @@ impl Host for Fake {
                         0,
                         format!("state = running\npath = /foreign/{LABEL}.plist\npid = 100\n"),
                     )
+                } else if state.running {
+                    output(0, include_str!("../fixtures/launchctl-print.txt"))
                 } else if state.loaded {
                     let pid = if state.running { "pid = 100\n" } else { "" };
                     output(0, format!("path = {}\n{pid}", self.layout.definition))
@@ -445,35 +543,55 @@ impl Host for Fake {
                 self.failed()?;
                 return Ok(output(0, ""));
             }
-            ("/usr/sbin/runuser" | "/usr/bin/sudo", status_args) => {
-                let mut expected = if program == "/usr/bin/sudo" {
-                    vec!["-n", "-u", account, "--"]
-                } else {
-                    vec!["-u", account, "--"]
-                };
-                expected.extend([
-                    self.layout.binary,
-                    "status",
-                    "--local",
-                    "--system",
-                    "--state-dir",
-                    self.layout.state,
-                    "--runtime-dir",
-                    self.layout.runtime,
-                    "--output",
-                    "json",
-                ]);
-                assert_eq!(status_args, expected);
-                assert!(state.account);
-                return Ok(output(0, serde_json::to_vec(&serde_json::json!({
-                    "daemonRunning": state.running, "raftRunning": state.running, "installationName": INSTALLATION
-                })).unwrap()));
-            }
             _ => panic!("unexpected OS command {program} {args:?}"),
         }
         drop(state);
         self.failed()?;
         Ok(output(0, ""))
+    }
+
+    fn run_as(
+        &self,
+        program: &str,
+        args: &[&str],
+        owner: (u32, u32),
+        timeout: std::time::Duration,
+    ) -> Result<Output> {
+        assert_eq!(program, self.layout.binary);
+        assert_eq!(owner, (self.uid(), self.gid()));
+        assert!(timeout <= service::STATUS_TIMEOUT);
+        assert_eq!(
+            args,
+            [
+                "status",
+                "--local",
+                "--system",
+                "--state-dir",
+                self.layout.state,
+                "--runtime-dir",
+                self.layout.runtime,
+                "--output",
+                "json",
+            ]
+        );
+        let state = self.state.borrow();
+        assert!(state.account && state.group);
+        Ok(output(0, serde_json::to_vec(&serde_json::json!({
+            "daemonRunning": state.running, "raftRunning": state.running, "installationName": INSTALLATION
+        })).unwrap()))
+    }
+
+    fn plist_json(&self, bytes: &[u8], _attributes: &[&str]) -> Result<Vec<u8>> {
+        Ok(bytes.into())
+    }
+
+    fn state_format(&self, installed: Option<(&str, (u32, u32))>) -> Option<u32> {
+        if let Some((binary, owner)) = installed {
+            assert_eq!(binary, self.layout.binary);
+            assert_eq!(owner, self.account().owner());
+            return Some(1);
+        }
+        self.state.borrow().candidate_format
     }
 
     fn source_image(&self) -> Result<Vec<u8>> {
@@ -602,6 +720,17 @@ fn fresh_install() {
                     mode: 0o777,
                     uid: 0,
                     gid: 0,
+                },
+            );
+        }
+        if let Some(logs) = l.logs {
+            expected.insert(
+                logs.into(),
+                Entry {
+                    kind: Kind::Directory,
+                    mode: 0o700,
+                    uid: host.uid(),
+                    gid: host.gid(),
                 },
             );
         }
@@ -802,6 +931,7 @@ fn setup_credential_not_logged() {
 }
 
 #[test]
+#[cfg(unix)]
 fn service_definitions_lint_when_available() {
     let dir = tempfile::tempdir().unwrap();
     let plist = dir.path().join("com.canaveral.core.plist");
@@ -984,4 +1114,130 @@ fn failed_first_activation_can_be_replaced() {
         installer.install("1.1.0").unwrap();
         assert!(host.state.borrow().running);
     }
+}
+
+#[test]
+fn incomplete_macos_identity_can_be_repaired_or_purged() {
+    for purge in [false, true] {
+        let host = Fake::new(Platform::MacOs);
+        let installer = host.installer();
+        host.state.borrow_mut().incomplete_import = true;
+        assert!(matches!(installer.install("1.0.0"), Err(Error::Invalid(_))));
+        assert!(host.state.borrow().account);
+        assert!(host.state.borrow().group);
+        assert!(!host.state.borrow().running);
+        if purge {
+            installer.uninstall(Removal::DeleteAllState).unwrap();
+            assert!(!host.state.borrow().account);
+            assert!(!host.state.borrow().group);
+        } else {
+            installer.install("1.0.0").unwrap();
+            assert!(host.state.borrow().running);
+            assert!(!host.state.borrow().incomplete_import);
+        }
+    }
+}
+
+#[test]
+fn state_format_gate_refuses_before_stopping_and_allows_explicit_override() {
+    for platform in PLATFORMS {
+        for format in [None, Some(2)] {
+            let host = Fake::new(platform);
+            let installer = host.installer();
+            installer.install("1.0.0").unwrap();
+            let snapshot = host.snapshot();
+            let mutations = host.state.borrow().mutations;
+            {
+                let mut state = host.state.borrow_mut();
+                state.candidate_format = format;
+                state.image = NEW.into();
+            }
+            assert!(matches!(
+                installer.install("1.1.0"),
+                Err(Error::StateFormatChange)
+            ));
+            assert!(host.snapshot() == snapshot);
+            assert_eq!(host.state.borrow().mutations, mutations);
+            assert!(host.state.borrow().running);
+            assert_eq!(
+                installer
+                    .install_with_options(
+                        "1.1.0",
+                        InstallOptions {
+                            allow_state_format_change: true,
+                        }
+                    )
+                    .unwrap()
+                    .change,
+                InstallChange::Upgraded
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_preflight_precedes_every_mutation() {
+    let host = Fake::new(Platform::Linux);
+    host.state.borrow_mut().unsupported = true;
+    assert!(matches!(
+        host.installer().install("1.0.0"),
+        Err(Error::Unsupported)
+    ));
+    assert!(matches!(
+        host.installer().uninstall(Removal::DeleteAllState),
+        Err(Error::Unsupported)
+    ));
+    assert!(host.state.borrow().commands.is_empty());
+    assert_eq!(host.state.borrow().mutations, 0);
+}
+
+#[test]
+fn dedicated_group_is_retained_with_state_and_purged_after_account() {
+    for platform in PLATFORMS {
+        let host = Fake::new(platform);
+        let installer = host.installer();
+        installer.install("1.0.0").unwrap();
+        assert!(host.state.borrow().group);
+        installer.uninstall(Removal::KeepState).unwrap();
+        assert!(host.state.borrow().account && host.state.borrow().group);
+        installer.uninstall(Removal::DeleteAllState).unwrap();
+        assert!(!host.state.borrow().account && !host.state.borrow().group);
+    }
+}
+
+#[test]
+fn macos_logs_are_private_and_removed_with_service() {
+    let host = Fake::new(Platform::MacOs);
+    let installer = host.installer();
+    let logs = host.layout.logs.unwrap();
+    installer.install("1.0.0").unwrap();
+    assert_eq!(
+        host.entry(logs).unwrap(),
+        Some(Entry {
+            kind: Kind::Directory,
+            uid: host.uid(),
+            gid: host.gid(),
+            mode: 0o700,
+        })
+    );
+    host.file(
+        &format!("{logs}/stderr.log"),
+        b"fixture diagnostic",
+        0o600,
+        host.uid(),
+        host.gid(),
+    );
+    installer.uninstall(Removal::KeepState).unwrap();
+    assert!(host.entry(logs).unwrap().is_none());
+    assert!(host.entry(host.layout.state).unwrap().is_some());
+}
+
+#[cfg(not(unix))]
+#[test]
+fn native_entry_points_report_unsupported() {
+    assert!(matches!(install_current("1.0.0"), Err(Error::Unsupported)));
+    assert!(matches!(
+        uninstall_current(Removal::KeepState),
+        Err(Error::Unsupported)
+    ));
 }

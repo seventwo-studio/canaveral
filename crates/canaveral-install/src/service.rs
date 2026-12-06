@@ -4,7 +4,10 @@ use crate::{
     Error, Host, Kind, Layout, Platform, Result,
 };
 use serde::Deserialize;
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const LAUNCHCTL: &str = "/bin/launchctl";
@@ -17,6 +20,26 @@ pub(crate) struct Service {
 }
 
 pub(crate) fn inspect(host: &impl Host, layout: Layout, managed: bool) -> Result<Service> {
+    inspect_inner(host, layout, managed, None)
+}
+
+fn inspect_inner(
+    host: &impl Host,
+    layout: Layout,
+    managed: bool,
+    deadline: Option<Instant>,
+) -> Result<Service> {
+    let run = |program: &str, args: &[&str]| {
+        if let Some(deadline) = deadline {
+            let time_left = deadline.saturating_duration_since(Instant::now());
+            if time_left.is_zero() {
+                return Err(Error::Unhealthy);
+            }
+            host.run_with_timeout(program, args, time_left.min(Duration::from_secs(5)))
+        } else {
+            host.run(program, args)
+        }
+    };
     let foreign = || Error::Foreign(format!("service {}", layout.service));
     match layout.platform {
         Platform::Linux => {
@@ -31,7 +54,7 @@ pub(crate) fn inspect(host: &impl Host, layout: Layout, managed: bool) -> Result
                 }
                 Some(_) => return Err(foreign()),
             };
-            let output = host.run(
+            let output = run(
                 SYSTEMCTL,
                 &[
                     "show",
@@ -77,7 +100,10 @@ pub(crate) fn inspect(host: &impl Host, layout: Layout, managed: bool) -> Result
             })
         }
         Platform::MacOs => {
-            let disabled = command(host, LAUNCHCTL, &["print-disabled", "system"])?;
+            let disabled = run(LAUNCHCTL, &["print-disabled", "system"])?;
+            if !disabled.success() {
+                return Err(Error::Command(format!("{LAUNCHCTL} print-disabled")));
+            }
             if output_text(&disabled)?
                 .lines()
                 .filter_map(|line| line.split_once(" => "))
@@ -88,7 +114,7 @@ pub(crate) fn inspect(host: &impl Host, layout: Layout, managed: bool) -> Result
             {
                 return Err(foreign());
             }
-            let output = host.run(LAUNCHCTL, &["print", LAUNCH_TARGET])?;
+            let output = run(LAUNCHCTL, &["print", LAUNCH_TARGET])?;
             if !output.success() {
                 let err = String::from_utf8_lossy(&output.stderr);
                 if output.status == Some(113)
@@ -218,13 +244,20 @@ pub(crate) struct Status {
     pub installation_name: Option<String>,
 }
 
-pub(crate) fn local_status(host: &impl Host, layout: Layout) -> Result<Status> {
-    let mut args = match layout.platform {
-        Platform::Linux => vec!["-u", layout.account, "--"],
-        Platform::MacOs => vec!["-n", "-u", layout.account, "--"],
-    };
-    args.extend([
-        layout.binary,
+pub(crate) const STATUS_TIMEOUT: Duration = Duration::from_secs(8);
+
+pub(crate) fn local_status(
+    host: &impl Host,
+    layout: Layout,
+    owner: (u32, u32),
+    timeout: Duration,
+) -> Result<Status> {
+    if owner.0 == 0 || owner.1 == 0 {
+        return Err(Error::Invalid(
+            "local status requires an unprivileged account",
+        ));
+    }
+    let args = [
         "status",
         "--local",
         "--system",
@@ -234,30 +267,50 @@ pub(crate) fn local_status(host: &impl Host, layout: Layout) -> Result<Status> {
         layout.runtime,
         "--output",
         "json",
-    ]);
-    let program = match layout.platform {
-        Platform::Linux => "/usr/sbin/runuser",
-        Platform::MacOs => "/usr/bin/sudo",
-    };
-    let output = host.run(program, &args)?;
+    ];
+    let output = host.run_as(layout.binary, &args, owner, timeout)?;
     if !output.success() {
         return Ok(Status::default());
     }
     Ok(serde_json::from_slice(&output.stdout).unwrap_or_default())
 }
 
-pub(crate) fn healthy(host: &impl Host, layout: Layout) -> Result<bool> {
+pub(crate) fn healthy(host: &impl Host, layout: Layout, owner: (u32, u32)) -> Result<bool> {
     if !inspect(host, layout, true)?.running {
         return Ok(false);
     }
-    let status = local_status(host, layout)?;
+    let status = local_status(host, layout, owner, STATUS_TIMEOUT)?;
     Ok(status.daemon_running && status.raft_running && host.api_ready())
 }
 
-pub(crate) fn wait_healthy(host: &impl Host, layout: Layout) -> Result<()> {
+pub(crate) fn wait_healthy(host: &impl Host, layout: Layout, owner: (u32, u32)) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
     for _ in 0..80 {
-        if healthy(host, layout)? {
-            return Ok(());
+        if Instant::now() >= deadline {
+            break;
+        }
+        let service = match inspect_inner(host, layout, true, Some(deadline)) {
+            Ok(service) => service,
+            Err(Error::Command(_)) if Instant::now() >= deadline => break,
+            Err(error) => return Err(error),
+        };
+        if service.running {
+            let time_left = deadline.saturating_duration_since(Instant::now());
+            // Reserve enough time for the loopback connection, write and read.
+            let time_left = time_left.saturating_sub(Duration::from_secs(1));
+            if time_left.is_zero() {
+                break;
+            }
+            match local_status(host, layout, owner, time_left.min(STATUS_TIMEOUT)) {
+                Ok(status) if status.daemon_running && status.raft_running && host.api_ready() => {
+                    return Ok(())
+                }
+                Ok(_) | Err(Error::Command(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(250) {
+            break;
         }
         host.pause();
     }

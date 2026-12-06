@@ -8,7 +8,9 @@ mod layout;
 mod ledger;
 mod service;
 
-pub use host::{Entry, Host, Kind, NativeHost, Output};
+#[cfg(unix)]
+pub use host::NativeHost;
+pub use host::{Entry, Host, Kind, Output};
 pub use layout::{Layout, Platform, SETUP_FILE};
 pub use semver::Version;
 
@@ -35,6 +37,7 @@ pub enum Error {
     Command(String),
     Downgrade,
     VersionConflict,
+    StateFormatChange,
     ConfirmationRequired,
     Unhealthy,
     RolledBack,
@@ -43,7 +46,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported => out.write_str("system installation requires Linux with systemd or an Apple silicon Mac"),
+            Self::Unsupported => out.write_str("system installation requires Linux with systemd or an Apple silicon Mac and writable installation paths"),
             Self::RootRequired => out.write_str("run the service installer as root"),
             Self::Busy => out.write_str("another installer operation is in progress"),
             Self::Io(error) => write!(out, "installer filesystem operation failed: {error}"),
@@ -51,6 +54,7 @@ impl fmt::Display for Error {
             Self::Foreign(path) => write!(out, "refusing to alter unowned or modified resource {path}"),
             Self::Command(command) => write!(out, "installer command failed: {command}"),
             Self::Downgrade => out.write_str("an installed newer release cannot be downgraded"),
+            Self::StateFormatChange => out.write_str("state-format version differs or is unavailable; an upgrade requires --allow-state-format-change"),
             Self::VersionConflict => out.write_str("the installed release has this version with a different binary"),
             Self::ConfirmationRequired => out.write_str("purge requires the current installation name in an interactive terminal or --yes-delete-all-state"),
             Self::Unhealthy => out.write_str("the service did not pass its local health check"),
@@ -95,6 +99,8 @@ struct Release {
     version: String,
     binary_sha256: String,
     definition_sha256: String,
+    #[serde(default)]
+    state_format: Option<u32>,
 }
 
 impl Release {
@@ -112,6 +118,7 @@ struct Paths {
     config: String,
     state: String,
     runtime: String,
+    logs: Option<String>,
     account: String,
     service: String,
     enablement: Option<String>,
@@ -126,6 +133,7 @@ impl From<Layout> for Paths {
             config: layout.config.into(),
             state: layout.state.into(),
             runtime: layout.runtime.into(),
+            logs: layout.logs.map(str::to_owned),
             account: layout.account.into(),
             service: layout.service.into(),
             enablement: (layout.platform == Platform::Linux).then(|| layout::ENABLED.into()),
@@ -176,12 +184,39 @@ enum Phase {
 /// Install, repair or upgrade the current executable as the platform service.
 /// Use the daemon package's release version here.
 pub fn install_current(version: &str) -> Result<InstallReport> {
-    Installer::new(&NativeHost::new()?, Platform::native()?).install(version)
+    install_current_with_options(version, InstallOptions::default())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InstallOptions {
+    /// Allow a new release to change the database format without a state backup.
+    pub allow_state_format_change: bool,
+}
+
+pub fn install_current_with_options(
+    version: &str,
+    options: InstallOptions,
+) -> Result<InstallReport> {
+    let platform = Platform::native()?;
+    #[cfg(unix)]
+    return Installer::new(&NativeHost::new()?, platform).install_with_options(version, options);
+    #[cfg(not(unix))]
+    {
+        let _ = (platform, version, options);
+        Err(Error::Unsupported)
+    }
 }
 
 /// Stop and remove the installed service. The default removal keeps state.
 pub fn uninstall_current(removal: Removal) -> Result<()> {
-    Installer::new(&NativeHost::new()?, Platform::native()?).uninstall(removal)
+    let platform = Platform::native()?;
+    #[cfg(unix)]
+    return Installer::new(&NativeHost::new()?, platform).uninstall(removal);
+    #[cfg(not(unix))]
+    {
+        let _ = (platform, removal);
+        Err(Error::Unsupported)
+    }
 }
 
 /// Installs against an explicit operating-system boundary for fixtures and integration.
@@ -199,9 +234,17 @@ impl<'a, H: Host> Installer<'a, H> {
     }
 
     pub fn install(&self, version: &str) -> Result<InstallReport> {
+        self.install_with_options(version, InstallOptions::default())
+    }
+
+    pub fn install_with_options(
+        &self,
+        version: &str,
+        options: InstallOptions,
+    ) -> Result<InstallReport> {
         let version = Version::parse(version)
             .map_err(|_| Error::Invalid("expected a semantic release version"))?;
-        let _lock = self.host.lock(parent(self.layout.manifest))?;
+        let _lock = self.lock(true)?;
         self.recover_scratch()?;
         let manifest = match self.load()? {
             Some(mut manifest) => {
@@ -228,7 +271,7 @@ impl<'a, H: Host> Installer<'a, H> {
                     }) => {
                         self.resume_remove(&mut manifest, purge, interrupted_target.as_ref())?;
                         if purge {
-                            return self.install_unlocked(version, None);
+                            return self.install_unlocked(version, None, options);
                         }
                     }
                     None => {}
@@ -237,13 +280,14 @@ impl<'a, H: Host> Installer<'a, H> {
             }
             None => None,
         };
-        self.install_unlocked(version, manifest)
+        self.install_unlocked(version, manifest, options)
     }
 
     fn install_unlocked(
         &self,
         version: Version,
         manifest: Option<Manifest>,
+        options: InstallOptions,
     ) -> Result<InstallReport> {
         let active = manifest.as_ref().is_some_and(|data| data.active);
         if let Some(data) = &manifest {
@@ -260,14 +304,33 @@ impl<'a, H: Host> Installer<'a, H> {
             version: version.to_string(),
             binary_sha256: hash(&binary),
             definition_sha256: hash(definition.as_bytes()),
+            state_format: self.host.state_format(None),
         };
-        if let Some(current) = manifest.as_ref().and_then(|data| data.release.as_ref()) {
+        if let Some((data, current)) = manifest
+            .as_ref()
+            .and_then(|data| data.release.as_ref().map(|release| (data, release)))
+        {
             match version.cmp_precedence(&current.version()?) {
                 std::cmp::Ordering::Less => return Err(Error::Downgrade),
                 std::cmp::Ordering::Equal if target.binary_sha256 != current.binary_sha256 => {
                     return Err(Error::VersionConflict);
                 }
                 _ => {}
+            }
+            if version.cmp_precedence(&current.version()?).is_gt()
+                && !options.allow_state_format_change
+            {
+                let previous_format = current.state_format.or_else(|| {
+                    if active && data.account.uid != 0 && data.account.gid != 0 {
+                        self.host
+                            .state_format(Some((self.layout.binary, data.account.owner())))
+                    } else {
+                        None
+                    }
+                });
+                if previous_format.is_none() || previous_format != target.state_format {
+                    return Err(Error::StateFormatChange);
+                }
             }
             if active
                 && current == &target
@@ -280,7 +343,7 @@ impl<'a, H: Host> Installer<'a, H> {
                     .entry(&self.asset(&current.definition_sha256))?
                     .is_some()
                 && self.files_present()?
-                && service::healthy(self.host, self.layout)?
+                && service::healthy(self.host, self.layout, data.account.owner())?
                 && service::inspect(self.host, self.layout, true)?.enabled
             {
                 return self.report(
@@ -344,7 +407,7 @@ impl<'a, H: Host> Installer<'a, H> {
     /// The purge decision is persisted before any service or filesystem mutation.
     /// A retry resumes an already authorized purge.
     pub fn uninstall(&self, removal: Removal) -> Result<()> {
-        let _lock = self.host.lock(parent(self.layout.manifest))?;
+        let _lock = self.lock(false)?;
         self.recover_scratch()?;
         let Some(mut manifest) = self.load()? else {
             self.check_unclaimed()?;
@@ -375,7 +438,12 @@ impl<'a, H: Host> Installer<'a, H> {
             if self.host.entry(self.layout.binary)?.is_none() {
                 return Err(Error::ConfirmationRequired);
             }
-            let status = service::local_status(self.host, self.layout)?;
+            let status = service::local_status(
+                self.host,
+                self.layout,
+                manifest.account.owner(),
+                service::STATUS_TIMEOUT,
+            )?;
             let name = status
                 .installation_name
                 .filter(|_| status.daemon_running && status.raft_running)
@@ -384,7 +452,12 @@ impl<'a, H: Host> Installer<'a, H> {
                 return Err(Error::ConfirmationRequired);
             }
             // Avoid confirming a stale name if it changed while the prompt was open.
-            let status = service::local_status(self.host, self.layout)?;
+            let status = service::local_status(
+                self.host,
+                self.layout,
+                manifest.account.owner(),
+                service::STATUS_TIMEOUT,
+            )?;
             if !status.daemon_running
                 || !status.raft_running
                 || status.installation_name.as_deref() != Some(&name)
@@ -399,6 +472,18 @@ impl<'a, H: Host> Installer<'a, H> {
         });
         self.save(&manifest)?;
         self.resume_remove(&mut manifest, purge, interrupted_target.as_ref())
+    }
+
+    fn lock(&self, install: bool) -> Result<H::Lock> {
+        self.host.preflight(self.layout, install)?;
+        if self.host.entry(self.layout.manifest)?.is_none() && !self.owns_scratch()? {
+            self.check_unclaimed()?;
+        }
+        let directory = format!(
+            "{}/.canaveral-core-installer-lock",
+            parent(self.layout.manifest)
+        );
+        self.host.lock(&directory)
     }
 
     fn report(&self, manifest: &Manifest, change: InstallChange) -> Result<InstallReport> {
@@ -427,8 +512,9 @@ impl<'a, H: Host> Installer<'a, H> {
             self.set_phase(manifest, target.clone(), Phase::Start)?;
         }
         if matches!(phase, Phase::Prepare | Phase::Start) {
-            let result = service::start(self.host, self.layout)
-                .and_then(|()| service::wait_healthy(self.host, self.layout));
+            let result = service::start(self.host, self.layout).and_then(|()| {
+                service::wait_healthy(self.host, self.layout, manifest.account.owner())
+            });
             if let Err(error) = result {
                 // A failed probe is an upgrade failure. Transport/filesystem
                 // errors leave intent in place so a rerun can observe the effect.
@@ -471,7 +557,7 @@ impl<'a, H: Host> Installer<'a, H> {
             self.set_phase(manifest, target, Phase::RestoreStart)?;
         }
         service::start(self.host, self.layout)?;
-        service::wait_healthy(self.host, self.layout)?;
+        service::wait_healthy(self.host, self.layout, manifest.account.owner())?;
         manifest.operation = None;
         manifest.cleanup = true;
         self.save(manifest)?;
@@ -491,6 +577,9 @@ impl<'a, H: Host> Installer<'a, H> {
         self.ensure_dir(self.layout.state, 0o700, manifest.account.owner())?;
         if self.layout.platform == Platform::MacOs {
             self.ensure_dir(self.layout.runtime, 0o700, manifest.account.owner())?;
+        }
+        if let Some(logs) = self.layout.logs {
+            self.ensure_dir(logs, 0o700, manifest.account.owner())?;
         }
         self.put(self.layout.config, CONFIG, 0o644)?;
         let bytes = self.blob(&release.binary_sha256)?;
@@ -515,6 +604,9 @@ impl<'a, H: Host> Installer<'a, H> {
         self.host.remove_file(self.layout.definition)?;
         service::reload(self.host, self.layout)?;
         self.host.remove_file(self.layout.binary)?;
+        if let Some(logs) = self.layout.logs {
+            self.host.remove_directory(logs, true)?;
+        }
         if self.layout.platform == Platform::Linux {
             self.remove_empty(parent(self.layout.binary))?;
         }
@@ -561,6 +653,9 @@ impl<'a, H: Host> Installer<'a, H> {
         {
             return Ok(false);
         }
+        if let Some(logs) = self.layout.logs {
+            return Ok(self.host.entry(logs)?.is_some());
+        }
         Ok(true)
     }
 
@@ -584,7 +679,7 @@ impl<'a, H: Host> Installer<'a, H> {
 
     fn check(&self, manifest: &Manifest, target: Option<&Release>, recovering: bool) -> Result<()> {
         let current = manifest.release.as_ref().filter(|_| manifest.active);
-        account::owned(self.host, self.layout, &manifest.account)?;
+        account::check(self.host, self.layout, &manifest.account, !manifest.active)?;
         for path in [parent(self.layout.binary), parent(self.layout.config)] {
             self.check_dir(path, 0o755, ROOT, recovering)?;
         }
@@ -600,6 +695,9 @@ impl<'a, H: Host> Installer<'a, H> {
             manifest.account.owner(),
             recovering && self.layout.platform == Platform::MacOs,
         )?;
+        if let Some(logs) = self.layout.logs {
+            self.check_dir(logs, 0o700, manifest.account.owner(), recovering)?;
+        }
         if manifest.enable_parent_owned {
             self.check_dir(parent(layout::ENABLED), 0o755, ROOT, false)?;
         }
@@ -641,7 +739,7 @@ impl<'a, H: Host> Installer<'a, H> {
         for directory in [parent(self.layout.binary), parent(self.layout.config)] {
             for name in self.host.children(directory)? {
                 let child = format!("{directory}/{name}");
-                if !paths.contains(&child.as_str()) {
+                if !paths.contains(&child.as_str()) && self.layout.logs != Some(child.as_str()) {
                     return Err(Error::Foreign(child));
                 }
             }

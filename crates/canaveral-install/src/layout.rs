@@ -15,6 +15,7 @@ pub struct Layout {
     pub service: &'static str,
     pub state: &'static str,
     pub runtime: &'static str,
+    pub logs: Option<&'static str>,
     pub config: &'static str,
     pub manifest: &'static str,
     pub assets: &'static str,
@@ -48,6 +49,7 @@ impl Platform {
                 service: UNIT,
                 state: "/var/lib/canaveral-core",
                 runtime: "/run/canaveral-core",
+                logs: None,
                 config: "/etc/canaveral-core/config.json",
                 manifest: "/var/lib/.canaveral-core-install.json",
                 assets: "/var/lib/.canaveral-core-install-assets",
@@ -60,6 +62,7 @@ impl Platform {
                 service: LABEL,
                 state: "/Library/Application Support/Canaveral Core/state",
                 runtime: "/Library/Application Support/Canaveral Core/runtime",
+                logs: Some("/Library/Application Support/Canaveral Core/logs"),
                 config: "/Library/Application Support/Canaveral Core/config.json",
                 manifest: "/Library/Application Support/.canaveral-core-install.json",
                 assets: "/Library/Application Support/.canaveral-core-install-assets",
@@ -109,6 +112,7 @@ impl Layout {
                     .iter()
                     .map(|arg| format!("        <string>{arg}</string>\n"))
                     .collect();
+                let logs = self.logs.expect("macOS log directory");
                 format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                      <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -118,6 +122,8 @@ impl Layout {
                      \x20   <array>\n{args}\x20   </array>\n\
                      \x20   <key>UserName</key><string>{}</string>\n\
                      \x20   <key>Umask</key><integer>63</integer>\n\
+                     \x20   <key>StandardOutPath</key><string>{logs}/stdout.log</string>\n\
+                     \x20   <key>StandardErrorPath</key><string>{logs}/stderr.log</string>\n\
                      \x20   <key>RunAtLoad</key><true/>\n\
                      \x20   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n\
                      \x20   <key>AbandonProcessGroup</key><false/>\n\

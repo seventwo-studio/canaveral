@@ -103,8 +103,14 @@ impl<H: Host> Installer<'_, H> {
     pub(super) fn check_assets(&self, manifest: &Manifest) -> Result<()> {
         for name in self.host.children(self.layout.assets)? {
             let path = self.asset(&name);
-            if name == "account.import" && self.layout.platform == Platform::MacOs {
-                let bytes = account::import_document(self.layout, &manifest.account);
+            if matches!(name.as_str(), "account.import" | "group.import")
+                && self.layout.platform == Platform::MacOs
+            {
+                let bytes = account::import_document(
+                    self.layout,
+                    &manifest.account,
+                    name == "group.import",
+                );
                 self.check_file(&path, 0o600, [&hash(bytes.as_bytes())[..]])?;
             } else {
                 if !manifest.blobs.contains(&name) {
@@ -148,7 +154,7 @@ impl<H: Host> Installer<'_, H> {
         format!("{}.owner", self.layout.manifest)
     }
 
-    fn owns_scratch(&self) -> Result<bool> {
+    pub(super) fn owns_scratch(&self) -> Result<bool> {
         let path = self.owner_path();
         match self.host.entry(&path)? {
             None => Ok(false),

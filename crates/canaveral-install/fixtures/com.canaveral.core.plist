@@ -21,6 +21,8 @@
     </array>
     <key>UserName</key><string>_canaveral_core</string>
     <key>Umask</key><integer>63</integer>
+    <key>StandardOutPath</key><string>/Library/Application Support/Canaveral Core/logs/stdout.log</string>
+    <key>StandardErrorPath</key><string>/Library/Application Support/Canaveral Core/logs/stderr.log</string>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
     <key>AbandonProcessGroup</key><false/>

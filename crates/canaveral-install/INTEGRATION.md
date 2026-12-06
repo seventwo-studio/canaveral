@@ -9,7 +9,10 @@ canaveral-install = { path = "../canaveral-install" }
 Add the subcommands to `cli::Operation`.
 
 ```rust
-Install,
+Install {
+    #[arg(long)]
+    allow_state_format_change: bool,
+},
 Uninstall {
     #[arg(long)]
     purge: bool,
@@ -22,9 +25,14 @@ Dispatch these local operations at the beginning of `cli::run`, before opening t
 
 ```rust
 match &args.command {
-    Operation::Install => {
-        let report = canaveral_install::install_current(env!("CARGO_PKG_VERSION"))
-            .map_err(|error| Failure::Startup(error.to_string()))?;
+    Operation::Install { allow_state_format_change } => {
+        let report = canaveral_install::install_current_with_options(
+            env!("CARGO_PKG_VERSION"),
+            canaveral_install::InstallOptions {
+                allow_state_format_change: *allow_state_format_change,
+            },
+        )
+        .map_err(|error| Failure::Startup(error.to_string()))?;
         let change = match report.change {
             canaveral_install::InstallChange::Installed => "installed",
             canaveral_install::InstallChange::Repaired => "repaired",
@@ -50,8 +58,10 @@ match &args.command {
 }
 ```
 
-Add `Operation::Install | Operation::Uninstall { .. } => unreachable!(),` to the subsequent exhaustive API dispatch.
+Add `Operation::Install { .. } | Operation::Uninstall { .. } => unreachable!(),` to the subsequent exhaustive API dispatch.
 
 The system service uses `serve --system` with explicit `--config`, `--bind`, `--origin`, `--state-dir` and `--runtime-dir` flags. The managed config file contains an empty JSON object. System mode writes `operator-setup.token` in the state directory before proposing initialisation. It preserves the file across restarts until redemption or expiry, then removes it. Only the installer report contains the path. On Linux and macOS an operator can redeem the credential by passing that path directly to `sudo ./canaverald setup --credential-file PATH --display-name NAME`.
 
 Health verification runs the installed executable as the service account with `status --local --system --state-dir PATH --runtime-dir PATH --output json`. It expects camelCase boolean fields `daemonRunning` and `raftRunning` from the local status. Confirmation by name also needs `installationName` from a current committed observation. Health checks additionally expect HTTP 401 from an unauthenticated loopback `GET /api/v1/installation`.
+
+The standalone `canaverald --state-format-version` prints one positive decimal `u32` and a newline, then exits successfully without opening state or initializing configuration or logging. Use the store's on-disk compatibility constant for this value. The installer refuses upgrades with different or unavailable state-format versions unless the caller explicitly opts in.
