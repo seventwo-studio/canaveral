@@ -859,6 +859,7 @@ coverage:
       - job: core/foundation
         tests:
           - canaveral_store::replication::tests::promoted_snapshot_learner_pins_its_latest_durably_applied_roster
+          - canaverald-bin::node_enrolment::control::renewal_replication_tests::follower_and_deposed_leader_refuse_and_successor_keeps_send_stamp
   - capabilities:
       - feature:leader-command-term-and-command-equality
     checks:

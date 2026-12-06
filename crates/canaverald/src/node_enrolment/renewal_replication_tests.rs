@@ -5,16 +5,27 @@ use super::{
 use crate::node_enrolment::member::connect;
 use canaveral_store::{
     replication::{
-        ControlEndpoints, MembershipChange, MembershipError, MembershipIntent, MemoryNetwork, Peer,
-        ReplicationOptions, TokioClock, TrustCheckpointArchive,
+        ConsensusGate, ControlEndpoints, DurableChange, MembershipChange, MembershipError,
+        MembershipIntent, MemoryNetwork, Peer, ReplicationOptions, TokioClock,
+        TrustCheckpointArchive,
     },
-    OpenOptions, StoreMarker,
+    CompactionOptions, OpenOptions, StartupOptions, StoreMarker,
 };
 use canaveral_supervisor::renewal::{Heartbeat, Message};
 use canaverald::{control_renewal::ControlRenewalGate, ControlDomainEffect};
 use std::collections::BTreeSet;
 
 const SEED: u64 = 9077;
+
+struct BootstrapPurge(tokio::sync::watch::Sender<u64>);
+
+impl ConsensusGate for BootstrapPurge {
+    fn persisted(&self, change: &DurableChange<'_>) {
+        if let DurableChange::Purge { through } = change {
+            self.0.send_replace(through.index);
+        }
+    }
+}
 
 struct TestVoter {
     directory: tempfile::TempDir,
@@ -279,13 +290,23 @@ async fn three_fixed_voters() -> (
     let network = MemoryNetwork::new(SEED, Arc::new(TokioClock));
     let first = &voters[0];
     let disabled = OrdinaryRenewal::Disabled;
+    let (purged, mut purged_through) = tokio::sync::watch::channel(0);
+    let mut bootstrap = first.options(&network, first, disabled);
+    bootstrap.gate = Arc::new(BootstrapPurge(purged));
     let leader = SqliteStore::create_replicated(
         first.path(),
-        OpenOptions {
-            installation_id: Some(first.subject.installation_id),
-            node_id: Some(first.subject.node_id),
+        StartupOptions {
+            identity: OpenOptions {
+                installation_id: Some(first.subject.installation_id),
+                node_id: Some(first.subject.node_id),
+            },
+            compaction: CompactionOptions {
+                entries: None,
+                bytes: Some(1),
+                retained_entries: 0,
+            },
         },
-        first.options(&network, first, disabled),
+        bootstrap,
     )
     .await
     .unwrap();
@@ -303,23 +324,10 @@ async fn three_fixed_voters() -> (
     )
     .await
     .unwrap();
-    let mut stores = vec![leader];
     for (index, voter) in voters.iter().enumerate().skip(1) {
-        let leader = &stores[0];
-        enrol_voter(leader, operator, first, voter, index as u128).await;
-        let learner = SqliteStore::create_replicated_learner(
-            voter.path(),
-            StoreMarker {
-                installation_id: voter.subject.installation_id,
-                node_id: voter.subject.node_id,
-                epoch: 1,
-            },
-            voter.options(&network, first, disabled),
-        )
-        .await
-        .unwrap();
+        enrol_voter(&leader, operator, first, voter, index as u128).await;
         commit_membership(
-            leader,
+            &leader,
             MembershipChange::AddLearner {
                 peer: voter.peer(),
                 ca: voter.ca.certificate.clone(),
@@ -331,7 +339,7 @@ async fn three_fixed_voters() -> (
         )
         .await;
         commit_membership(
-            leader,
+            &leader,
             MembershipChange::UpdateEndpoints {
                 identity: voter.peer().identity,
                 endpoints: ControlEndpoints {
@@ -345,8 +353,43 @@ async fn three_fixed_voters() -> (
             &voters,
         )
         .await;
+    }
+    let through = leader.leader_barrier().await.unwrap().through.index;
+    // Wait for durable purge so an empty learner must install the snapshot.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        purged_through.wait_for(|purged| *purged >= through),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("seed {SEED}: log through {through} was not purged"))
+    .unwrap();
+    let mut stores = Vec::new();
+    for voter in &voters[1..] {
+        let learner = SqliteStore::create_replicated_learner(
+            voter.path(),
+            StoreMarker {
+                installation_id: voter.subject.installation_id,
+                node_id: voter.subject.node_id,
+                epoch: 1,
+            },
+            voter.options(&network, first, disabled),
+        )
+        .await
+        .unwrap();
+        wait_snapshot(&learner, through).await;
         stores.push(learner);
     }
+    // Keep the installed learner snapshots older than the promoted roster.
+    let marker = leader.marker();
+    leader.shutdown().await.unwrap();
+    let leader = SqliteStore::open_replicated(
+        first.path(),
+        marker,
+        first.options(&network, first, disabled),
+    )
+    .await
+    .unwrap();
+    stores.insert(0, leader);
     let revision = stores[0].view().await.unwrap().committed.revision.unwrap();
     wait_applied(&stores, revision.index).await;
     let target: BTreeSet<_> = voters.iter().map(|voter| voter.subject.node_id).collect();
@@ -392,8 +435,41 @@ async fn three_fixed_voters() -> (
         );
     }
     wait_applied(&fixed, admission_frontier).await;
+    for learner in &fixed[1..] {
+        let snapshot = learner.health().await.unwrap().snapshot_last_index.unwrap();
+        assert!(
+            snapshot < checkpoint.position.index,
+            "seed {SEED}: learner lost its pre-promotion snapshot"
+        );
+    }
     let fixed = fixed.into_iter().map(Arc::new).collect();
     (voters, fixed, network, heartbeat)
+}
+
+async fn wait_snapshot(store: &SqliteStore, index: u64) {
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            poll.tick().await;
+            if store
+                .health()
+                .await
+                .unwrap()
+                .snapshot_last_index
+                .is_some_and(|last| last >= index)
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    if result.is_err() {
+        panic!(
+            "seed {SEED}: node {} has no snapshot through {index}: {:?}",
+            store.identity().node_id,
+            store.health().await.unwrap()
+        );
+    }
 }
 
 async fn wait_applied(stores: &[SqliteStore], index: u64) {
@@ -427,6 +503,7 @@ async fn assert_follower_refuses(
     endpoint: SocketAddr,
     heartbeat: Heartbeat,
 ) {
+    let cutoff = follower.renewal_cutoff().await.unwrap();
     let reply = heartbeat_exchange(
         endpoint,
         &voters[follower_index].ca.certificate,
@@ -443,7 +520,7 @@ async fn assert_follower_refuses(
         panic!("seed {SEED}: follower did not return a leader hint");
     };
     assert_eq!((hint.id, hint.address), leader);
-    assert_eq!(follower.renewal_cutoff().await.unwrap(), None);
+    assert_eq!(follower.renewal_cutoff().await.unwrap(), cutoff);
 }
 
 #[tokio::test]
