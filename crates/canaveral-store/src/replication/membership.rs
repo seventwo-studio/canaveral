@@ -110,13 +110,12 @@ pub enum PromotionBlocker {
 pub struct LeaderBarrier {
     pub leader: super::PeerIdentity,
     pub through: LogPosition,
-    pub api_address: std::net::SocketAddr,
+    pub api_address: Option<std::net::SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeaderBarrierError {
     QuorumUnavailable,
-    MissingApiAddress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,6 +220,7 @@ impl Replication {
             position: None,
             command: None,
             voter_sets: Some(proposed.get_joint_config()),
+            leader_command: None,
         }];
         let last_membership_log_id = *old.log_id();
         self.allow_local(&entries)
@@ -261,6 +261,29 @@ impl Replication {
         } else {
             Vec::new()
         };
+        if let Some((pending, _)) = intent.filter(|_| step != MembershipStep::Final) {
+            let request = pending.intent.clone();
+            let database = self.database.clone();
+            let eligible = self
+                .database
+                .run(move |handle| {
+                    let tx = handle
+                        .connection
+                        .transaction()
+                        .map_err(crate::database::sql_error)?;
+                    control::eligible_admission(
+                        &tx,
+                        database.marker(),
+                        &request,
+                        database.membership_domain_effect(),
+                    )
+                })
+                .await
+                .map_err(|_| MembershipError::Unavailable)?;
+            if !eligible {
+                return Err(MembershipError::PolicyRefused);
+            }
+        }
         let mut flushed = self.database.flushed_appends();
         flushed.borrow_and_update();
         let leader = vote.leader_id().to_committed();
@@ -632,20 +655,28 @@ impl SqliteStore {
             let (mut responses, first) = writer
                 .submit_batch(vec![Prepared::MembershipIntent(Box::new(request))])
                 .await?;
-            match first {
+            let reply = match first {
                 Some(first) => first,
                 None => responses.next().await,
             }
             .and_then(Result::ok)
             .and_then(Result::ok)
             .ok_or_else(super::unavailable)?;
-            Ok(())
+            Ok(reply.response)
         });
-        deadline(cluster.clock(), RPC_TIMEOUT, async {
+        let outcome = deadline(cluster.clock(), RPC_TIMEOUT, async {
             task.await.map_err(std::io::Error::other)?
         })
         .await
         .map_err(|_| MembershipError::Unavailable)?;
+        if matches!(
+            outcome,
+            Some(canaveral_domain::Outcome::V1(
+                canaveral_domain::Applied::Rejected(canaveral_domain::ErrorCode::Forbidden)
+            ))
+        ) {
+            return Err(MembershipError::PolicyRefused);
+        }
         let pending = self
             .read_control_state()
             .await?
@@ -810,7 +841,7 @@ impl SqliteStore {
     }
 
     /// Confirm a quorum read and bind its producing leadership to a
-    /// committed HTTP API endpoint. Daemons own HTTP request forwarding.
+    /// committed HTTP API endpoint when configured. Daemons own forwarding.
     pub async fn leader_barrier(&self) -> Result<LeaderBarrier, LeaderBarrierError> {
         let cluster = self
             .replication
@@ -846,8 +877,7 @@ impl SqliteStore {
             .get(&identity.node_id)
             .filter(|(peer, _)| *peer == identity)
             .and_then(|_| observed.endpoints.get(&identity.node_id))
-            .and_then(|endpoints| endpoints.api)
-            .ok_or(LeaderBarrierError::MissingApiAddress)?;
+            .and_then(|endpoints| endpoints.api);
         Ok(LeaderBarrier {
             leader: identity,
             through,
@@ -952,7 +982,7 @@ impl Replication {
             .ok_or(MembershipError::LeafKeyInactive)
     }
 
-    async fn catch_up_sample(
+    pub(super) async fn catch_up_sample(
         self: &std::sync::Arc<Self>,
         old: &Membership,
         target: &BTreeSet<Uuid>,

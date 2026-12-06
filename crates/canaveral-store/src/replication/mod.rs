@@ -5,10 +5,16 @@ pub(crate) use archive::apply_trust_archive;
 pub use archive::TrustCheckpointArchive;
 mod control;
 mod diagnostics;
+mod leader_command;
+pub(crate) use leader_command::{
+    confirmed, pending, pending_survives, rejected as rejected_leader_command, save_pending, stage,
+    LeaderCommand, PendingLeaderCommand,
+};
+pub use leader_command::{LeaderCommandAuthority, LeaderCommandPhase, LeaderCommandReceipt};
 mod membership;
 pub(crate) use control::{
-    applied_trust, apply_control_membership, commit_control_intent, withdraw_control_intent,
-    MembershipEffect,
+    applied_trust, apply_control_membership, commit_control_intent, permits_node_writes,
+    withdraw_control_intent, MembershipEffect,
 };
 pub(crate) use control::{
     control_state, save_control_state, valid_control_endpoints, valid_pin, ControlState,
@@ -20,6 +26,8 @@ pub use control::{
 };
 mod memory;
 mod persistence;
+pub(crate) mod renewal;
+pub use renewal::{RenewalCommitEvidence, RenewalCutoff, RenewalError, RenewalInstant};
 mod session;
 mod tls;
 mod transport;
@@ -132,6 +140,7 @@ pub struct GateEntry<'a> {
     pub position: Option<LogPosition>,
     pub command: Option<&'a Command>,
     pub voter_sets: Option<&'a [std::collections::BTreeSet<Uuid>]>,
+    pub leader_command: Option<LeaderCommandPhase>,
 }
 
 pub enum GateRequest<'a> {
@@ -178,6 +187,64 @@ pub trait ConsensusGate: Send + Sync {
         _state: &mut GateState<'_>,
     ) -> io::Result<GateDecision> {
         Ok(GateDecision::Allow)
+    }
+
+    /// Select proof-only command kinds. Every voter and learner must use the
+    /// same classification, including during replay. Enable durable admission.
+    fn requires_leader_proof(&self, _command: &Command) -> bool {
+        false
+    }
+
+    /// Observe a newly applied, proven command in the FULL apply transaction.
+    /// Persist local cutoff and clock origin here. Run no network operations.
+    fn apply_leader_command(
+        &self,
+        _authority: LeaderCommandAuthority,
+        _position: LogPosition,
+        _command: &Command,
+        _outcome: &Outcome,
+        _state: &mut GateState<'_>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Classify renewal commands identically on every replica. This class
+    /// uses the leader proof path and requires durable admission.
+    fn is_renewal(&self, _command: &Command) -> bool {
+        false
+    }
+
+    /// Read this replica's suspend-counting clock. Return None if continuity
+    /// is uncertain. This callback must be fast, local and safe to call in apply.
+    fn renewal_clock(&self) -> Option<RenewalInstant> {
+        None
+    }
+
+    /// Recheck the exact request against applied placement and authority in
+    /// the signing transaction. The caller owns the domain eligibility rule.
+    fn validate_renewal_signing(
+        &self,
+        _command: &Command,
+        _rows: &dyn canaveral_domain::Reader,
+    ) -> bool {
+        false
+    }
+
+    /// Voter relay is explicit and scoped to the exact authenticated sender,
+    /// requested node actor and command. Learners can speak only for themselves.
+    fn allow_node_relay(
+        &self,
+        _sender: PeerIdentity,
+        _actor: canaveral_domain::NodeActor,
+        _command: &Command,
+    ) -> bool {
+        false
+    }
+
+    /// Select commands that require a same-term proof in one stable voter.
+    /// Provision the same classifier on every replica with durable admission.
+    fn requires_single_voter(&self, _command: &Command) -> bool {
+        false
     }
 
     /// Observe one committed change under the writer lock.
@@ -247,6 +314,7 @@ pub(crate) struct Replication {
     sessions: session::Sessions,
     authority: Arc<Mutex<()>>,
     membership_operation: Arc<Mutex<()>>,
+    leader_command_operation: Mutex<()>,
     last_contact: StateLock<Instant>,
     contacts: StateLock<std::collections::BTreeMap<Uuid, PeerContact>>,
     has_history: AtomicBool,
@@ -254,6 +322,8 @@ pub(crate) struct Replication {
     pause_install: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_membership_submission: StateLock<Option<tests::Pause>>,
+    #[cfg(test)]
+    pause_leader_confirmation: StateLock<Option<tests::Pause>>,
     #[cfg(test)]
     pause_snapshot_reply: StateLock<Option<tests::Pause>>,
 }
@@ -306,6 +376,7 @@ impl Replication {
             sessions: session::Sessions::default(),
             authority: Arc::new(Mutex::new(())),
             membership_operation: Arc::new(Mutex::new(())),
+            leader_command_operation: Mutex::new(()),
             last_contact: StateLock::new(started),
             contacts: StateLock::default(),
             has_history: AtomicBool::new(false),
@@ -313,6 +384,8 @@ impl Replication {
             pause_install: StateLock::default(),
             #[cfg(test)]
             pause_membership_submission: StateLock::default(),
+            #[cfg(test)]
+            pause_leader_confirmation: StateLock::default(),
             #[cfg(test)]
             pause_snapshot_reply: StateLock::default(),
         }))
@@ -464,14 +537,14 @@ impl Replication {
     }
 
     async fn authorize(&self, peer: PeerIdentity) -> io::Result<()> {
-        self.authorize_role(peer, false).await
+        self.authorize_role(peer, false).await.map(|_| ())
     }
 
     async fn authorize_voter(&self, peer: PeerIdentity) -> io::Result<()> {
-        self.authorize_role(peer, true).await
+        self.authorize_role(peer, true).await.map(|_| ())
     }
 
-    async fn authorize_role(&self, peer: PeerIdentity, voter_required: bool) -> io::Result<()> {
+    async fn authorize_role(&self, peer: PeerIdentity, voter_required: bool) -> io::Result<bool> {
         if !peer.valid() || !self.local.same_group(peer) || peer.node_id == self.local.node_id {
             return Err(refused());
         }
@@ -479,12 +552,17 @@ impl Replication {
             .node()?
             .with_raft_state(move |state| {
                 let effective = state.membership_state.effective();
+                let committed = state.membership_state.committed();
                 (
                     effective.log_id().is_some(),
                     effective
                         .get_node(&peer.node_id)
                         .map(|member| member.incarnation()),
                     !voter_required || effective.voter_ids().any(|id| id == peer.node_id),
+                    committed.voter_ids().any(|id| id == peer.node_id)
+                        && committed
+                            .get_node(&peer.node_id)
+                            .is_some_and(|member| member.incarnation() == peer.incarnation),
                 )
             })
             .await
@@ -499,10 +577,33 @@ impl Replication {
         };
         if allowed {
             self.record_contact(peer, None);
-            Ok(())
+            Ok(membership.3)
         } else {
             Err(refused())
         }
+    }
+
+    async fn authorize_forwarded_command(
+        &self,
+        from: PeerIdentity,
+        command: &Command,
+    ) -> io::Result<()> {
+        let committed_voter = self.authorize_role(from, false).await?;
+        let Command::V2(body) = command;
+        if matches!(body.actor, canaveral_domain::Actor::Node(actor)
+            if actor.node_id == from.node_id && actor.incarnation == from.incarnation)
+        {
+            return Ok(());
+        }
+        // Require a committed voter. Effective membership alone may contain
+        // a learner that has not yet joined the voting configuration.
+        if !committed_voter
+            || matches!(body.actor, canaveral_domain::Actor::Node(actor)
+            if !self.options.gate.allow_node_relay(from, actor, command))
+        {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     fn record_contact(&self, identity: PeerIdentity, applied: Option<crate::raft::LogId>) {
@@ -553,7 +654,10 @@ impl Replication {
             })
             .await
             .map_err(|_| unavailable())?;
-        if !voter {
+        if !voter
+            || (entries.iter().any(|entry| entry.voter_sets.is_some())
+                && renewal::membership_fenced(&self.database).await?)
+        {
             return Err(refused());
         }
         self.gate(GateRequest::Append {
@@ -595,12 +699,22 @@ impl Replication {
         Ok(())
     }
 
+    pub(crate) fn requires_leader_proof(&self, command: &Command) -> bool {
+        self.options.gate.requires_leader_proof(command)
+            || self.options.gate.requires_single_voter(command)
+            || self.options.gate.is_renewal(command)
+    }
+
     pub(crate) async fn write_local(&self, command: Command) -> io::Result<Outcome> {
+        if self.requires_leader_proof(&command) {
+            return Err(refused());
+        }
         self.allow_local(&[GateEntry {
             index: None,
             position: None,
             command: Some(&command),
             voter_sets: None,
+            leader_command: None,
         }])
         .await?;
         let (reply, result) = oneshot::channel();
@@ -648,20 +762,65 @@ impl Replication {
         &self,
         commands: Vec<Prepared>,
     ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
+        self.submit_batch_bound(commands, None).await
+    }
+
+    async fn submit_batch_bound(
+        &self,
+        commands: Vec<Prepared>,
+        stamped: Option<LeaderCommandAuthority>,
+    ) -> io::Result<(WriteStream, Option<Option<WriteReply>>)> {
         use futures_util::StreamExt;
         use openraft::raft::WriteOption;
         let node = self.node()?;
-        let guard = if self.database.gate().is_some() {
+        let mut commands_for_policy = commands.iter().filter_map(|prepared| match prepared {
+            Prepared::Command(command) => Some(command.as_ref()),
+            Prepared::LeaderIntent(request) | Prepared::LeaderConfirmation { request, .. } => {
+                Some(request.command())
+            }
+            _ => None,
+        });
+        let single_voter = commands_for_policy
+            .clone()
+            .any(|command| self.options.gate.requires_single_voter(command));
+        let renewal = commands_for_policy.any(|command| self.options.gate.is_renewal(command));
+        if (single_voter || renewal) && stamped.is_none() {
+            return Err(refused());
+        }
+        let guard = if self.database.gate().is_some() || stamped.is_some() {
             Some(self.authority.lock().await)
         } else {
             None
         };
         let (expected, mut flushed, options) = if guard.is_some() {
-            let vote = node
-                .with_raft_state(|state| *state.vote_ref())
+            let pinned = if renewal {
+                Some(self.signing_roster().await.map_err(|_| refused())?)
+            } else {
+                None
+            };
+            let (vote, membership, stable_single, engine_tail, roster_matches) = node
+                .with_raft_state(move |state| {
+                    let effective = state.membership_state.effective();
+                    let stable_single = matches!(effective.get_joint_config().as_slice(), [voters] if voters.len() == 1)
+                        && state.membership_state.committed().log_id() == effective.log_id();
+                    (*state.vote_ref(), effective.log_id().map(Revision::from_log_id), stable_single,
+                        state.log_ids.last().copied(), pinned.is_none_or(|roster| renewal::agrees(state, &roster)))
+                })
                 .await
                 .map_err(|_| unavailable())?;
-            if !vote.is_committed() || *vote.leader_id().node_id() != self.local.node_id {
+            if !roster_matches {
+                self.refuse_renewal().await.map_err(|_| unavailable())?;
+                return Err(refused());
+            }
+            if !vote.is_committed()
+                || *vote.leader_id().node_id() != self.local.node_id
+                || (single_voter && !stable_single)
+                || stamped.is_some_and(|authority| {
+                    authority.leader != self.local
+                        || authority.term != vote.leader_id().term()
+                        || Some(authority.membership) != membership
+                })
+            {
                 return Err(unavailable());
             }
             let mut flushed = self.database.flushed_appends();
@@ -680,6 +839,9 @@ impl Replication {
             else {
                 return Err(io::ErrorKind::WouldBlock.into());
             };
+            if (single_voter || renewal) && Some(tail) != engine_tail {
+                return Err(unavailable());
+            }
             let options =
                 WriteOption::expect_leader(vote.leader_id().to_committed()).with_last_log_id(tail);
             (Some(expected), Some(flushed), options)
@@ -839,12 +1001,14 @@ impl Replication {
                     return Err(invalid());
                 }
                 let entries = persistence::gate_entries(&request.entries);
-                if self.options.gate.check(GateRequest::Append {
-                    leader: from,
-                    term,
-                    committed_index: request.leader_commit.map(|id| id.index),
-                    entries: &entries,
-                }) == GateDecision::Refuse
+                if (entries.iter().any(|entry| entry.voter_sets.is_some())
+                    && renewal::membership_fenced(&self.database).await?)
+                    || self.options.gate.check(GateRequest::Append {
+                        leader: from,
+                        term,
+                        committed_index: request.leader_commit.map(|id| id.index),
+                        entries: &entries,
+                    }) == GateDecision::Refuse
                 {
                     return Ok(Response::Deferred);
                 }
@@ -931,7 +1095,7 @@ impl Replication {
                 Ok(Response::Boundary(*boundary.log_id()))
             }
             Request::Propose(command) => {
-                self.authorize(from).await?;
+                self.authorize_forwarded_command(from, &command).await?;
                 let identity = crate::Identity {
                     installation_id: from.installation_id,
                     node_id: from.node_id,

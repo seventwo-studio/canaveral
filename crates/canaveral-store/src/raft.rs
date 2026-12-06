@@ -3,7 +3,7 @@ use crate::{
     records::Rows,
     snapshot::{self, SNAPSHOT_META},
 };
-use canaveral_domain::{apply, Command, Outcome, StorageResult, StoreError};
+use canaveral_domain::{apply, Applied, Command, ErrorCode, Outcome, StorageResult, StoreError};
 use futures_util::{Stream, TryStreamExt};
 use openraft::{
     async_runtime::WatchReceiver,
@@ -506,6 +506,7 @@ impl RaftLogStorage<Types> for Backend {
                         next += 1;
                     }
                 }
+                crate::replication::renewal::appended(&tx, &entries)?;
                 tx.commit().map_err(sql_error)?;
                 if let Some(change) = change {
                     notify_storage(&db, &change);
@@ -624,6 +625,29 @@ impl RaftLogStorage<Types> for Backend {
     }
 }
 
+fn apply_domain_command(
+    database: &Database,
+    tx: &Connection,
+    mut rows: Rows<'_>,
+    command: Command,
+) -> StorageResult<Outcome> {
+    let Some(effect) = database.membership_domain_effect() else {
+        return apply(&mut rows, command);
+    };
+    tx.execute_batch("SAVEPOINT control_command")
+        .map_err(sql_error)?;
+    rows.track_node_writes();
+    let outcome = apply(&mut rows, command)?;
+    if !crate::replication::permits_node_writes(tx, database.marker(), &rows, effect)? {
+        tx.execute_batch("ROLLBACK TO control_command; RELEASE control_command")
+            .map_err(sql_error)?;
+        return Ok(Applied::Rejected(ErrorCode::Forbidden).into());
+    }
+    tx.execute_batch("RELEASE control_command")
+        .map_err(sql_error)?;
+    Ok(outcome)
+}
+
 impl RaftStateMachine<Types> for Backend {
     type SnapshotData = snapshot::SnapshotFile;
     type SnapshotBuilder = snapshot::Builder;
@@ -685,27 +709,85 @@ impl RaftStateMachine<Types> for Backend {
                 let result = (|| {
                 let tx = handle.connection.transaction().map_err(sql_error)?;
                 let mut previous = last_applied(&tx)?;
+                let mut pending = crate::replication::pending(&tx)?;
+                let mut changed_pending = false;
                 let mut responses = Vec::with_capacity(entries.len());
                 for (entry, responder) in entries {
                     if previous.map_or(0, |id| id.index + 1) != entry.log_id.index {
                         return Err(StoreError::Corrupt);
                     }
+                    if pending.as_ref().is_some_and(|pending| {
+                        matches!(entry.payload, Payload::Membership(_) | Payload::Control(..))
+                            || !crate::replication::pending_survives(pending, entry.log_id)
+                    }) {
+                        pending = None;
+                        changed_pending = true;
+                    }
+                    let roster_may_change = matches!(
+                        entry.payload,
+                        Payload::Membership(_) | Payload::Control(..)
+                            | Payload::Normal(Prepared::MembershipIntent(_) | Prepared::WithdrawMembership { .. })
+                    );
                     let outcome = match entry.payload {
-                        Payload::Normal(Prepared::Command(command)) => Some(apply(
-                            &mut Rows::new(
-                                &tx,
-                                #[cfg(test)]
-                                handle.fault.as_ref(),
-                            ),
-                            *command,
-                        )?),
+                        Payload::Normal(Prepared::Command(command)) => {
+                            if database.gate().is_some_and(|(_, gate)| gate.requires_leader_proof(&command) || gate.requires_single_voter(&command) || gate.is_renewal(&command)) {
+                                Some(crate::replication::rejected_leader_command())
+                            } else {
+                                Some(apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), *command)?)
+                            }
+                        }
+                        Payload::Normal(Prepared::LeaderIntent(request)) => {
+                            pending = crate::replication::stage(&tx, entry.log_id, marker, *request)?;
+                            changed_pending = true;
+                            None
+                        }
+                        Payload::Normal(Prepared::LeaderConfirmation { intent, request }) => {
+                            let matches = crate::replication::confirmed(&tx, entry.log_id, marker, intent, &request, pending.as_ref())?;
+                            if !matches {
+                                Some(crate::replication::rejected_leader_command())
+                            } else {
+                                let (_, gate) = database.gate().ok_or(StoreError::Unavailable)?;
+                                let renewal = gate.is_renewal(&request.command);
+                                if !gate.requires_leader_proof(&request.command) && !gate.requires_single_voter(&request.command) && !renewal {
+                                    return Err(StoreError::Unavailable);
+                                }
+                                if gate.requires_single_voter(&request.command) {
+                                    let membership: Membership = raft_state(&tx, MEMBERSHIP)?.ok_or(StoreError::Corrupt)?;
+                                    if !matches!(membership.get_joint_config().as_slice(), [voters] if voters.len() == 1) {
+                                        previous = Some(entry.log_id);
+                                        responses.push((Some(crate::replication::rejected_leader_command()), responder));
+                                        continue;
+                                    }
+                                }
+                                let outcome = apply_domain_command(&database, &tx, Rows::new(&tx, #[cfg(test)] handle.fault.as_ref()), request.command.clone())?;
+                                if renewal && !matches!(outcome, Outcome::V1(Applied::Rejected(_))) {
+                                    crate::replication::renewal::applied(
+                                        &tx, &database, intent,
+                                        crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                        &request,
+                                    )?;
+                                }
+                                gate.apply_leader_command(
+                                    request.authority,
+                                    crate::replication::LogPosition::from_log_id(&entry.log_id),
+                                    &request.command,
+                                    &outcome,
+                                    &mut crate::replication::GateState::new(&tx),
+                                ).map_err(|_| StoreError::Unavailable)?;
+                                pending = None;
+                                changed_pending = true;
+                                Some(outcome)
+                            }
+                        }
                         Payload::Normal(Prepared::ArchiveTrust(archive)) => {
                             crate::replication::apply_trust_archive(&tx, *archive)?;
                             None
                         }
                         Payload::Normal(Prepared::MembershipIntent(intent)) => {
-                            crate::replication::commit_control_intent(&tx, entry.log_id, *intent)?;
-                            None
+                            let eligible = crate::replication::commit_control_intent(
+                                &tx, entry.log_id, marker, *intent, database.membership_domain_effect(),
+                            )?;
+                            (!eligible).then(|| Applied::Rejected(ErrorCode::Forbidden).into())
                         }
                         Payload::Normal(Prepared::WithdrawMembership { operation_id, intent_position }) => {
                             crate::replication::withdraw_control_intent(&tx, entry.log_id, operation_id, intent_position)?;
@@ -748,8 +830,14 @@ impl RaftStateMachine<Types> for Backend {
                         Payload::Blank => None,
                         Payload::ControlProposal(_) => return Err(StoreError::Corrupt),
                     };
+                    if roster_may_change {
+                        crate::replication::renewal::observe_applied(&tx, &database)?;
+                    }
                     previous = Some(entry.log_id);
                     responses.push((outcome, responder));
+                }
+                if changed_pending {
+                    crate::replication::save_pending(&tx, &pending)?;
                 }
                 save_raft_state(&tx, APPLIED, &previous.ok_or(StoreError::Corrupt)?)?;
                 #[cfg(test)]
@@ -852,6 +940,11 @@ pub(crate) fn io_error(error: StoreError) -> io::Error {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Prepared {
     Command(Box<Command>),
+    LeaderIntent(Box<crate::replication::LeaderCommand>),
+    LeaderConfirmation {
+        intent: crate::replication::LogPosition,
+        request: Box<crate::replication::LeaderCommand>,
+    },
     MembershipIntent(Box<crate::replication::MembershipIntent>),
     ArchiveTrust(Box<crate::replication::TrustCheckpointArchive>),
     WithdrawMembership {
